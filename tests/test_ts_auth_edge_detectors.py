@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from engine.bounty_audit_pipeline import run_reusable_bounty_audit
-from engine.deep_repo_audit import run_trust_boundary_review
+from engine.deep_repo_audit import discover_trust_boundary_files, run_trust_boundary_review
 from engine.hackerone_porter import HackerOneTicketStore
 from engine.ts_auth_edge_detectors import (
     audit_ts_auth_edge_file,
@@ -275,3 +275,113 @@ export const matchesOriginPattern = (url: string, pattern: string): boolean => {
     tickets = store.list_tickets(state="held_cool_off")
     assert len(tickets) == 1
     assert tickets[0]["source_rule_id"] == "TB-TS-ORIGIN-HOST-WILDCARD-SCHEME"
+
+
+def test_rpc_client_env_override_and_docs_github_exclusions(tmp_path: Path) -> None:
+    actions_file = tmp_path / "packages" / "web" / "app" / "server" / "actions.server.ts"
+    actions_file.parent.mkdir(parents=True)
+    actions_file.write_text(
+        """
+export async function getWorldFromEnv(userEnvMap: Record<string, string | undefined>) {
+    return createVercelBackendWorld({
+        token: userEnvMap.WORKFLOW_VERCEL_AUTH_TOKEN || process.env.WORKFLOW_VERCEL_AUTH_TOKEN,
+        projectConfig: {
+            environment: userEnvMap.WORKFLOW_VERCEL_ENV || process.env.WORKFLOW_VERCEL_ENV,
+            projectId: userEnvMap.WORKFLOW_VERCEL_PROJECT || process.env.WORKFLOW_VERCEL_PROJECT,
+            teamId: userEnvMap.WORKFLOW_VERCEL_TEAM || process.env.WORKFLOW_VERCEL_TEAM,
+        },
+    });
+}
+""",
+        encoding="utf-8",
+    )
+    rpc_file = tmp_path / "packages" / "web" / "app" / "routes" / "api.rpc.tsx"
+    rpc_file.parent.mkdir(parents=True)
+    rpc_file.write_text(
+        """
+const handlers = {
+    fetchRuns: (p: any) => fetchRuns(p.worldEnv ?? {}, p.params ?? {}),
+};
+export async function action({ request }: { request: Request }) {
+    const body = await request.json();
+    const { method, params } = body;
+    if (!method || !(method in handlers)) return new Response("bad", { status: 400 });
+    return Response.json(await handlers[method](params ?? {}));
+}
+""",
+        encoding="utf-8",
+    )
+    # Files under docs/ and .github/ must be excluded by discover_trust_boundary_files
+    docs_proxy = tmp_path / "docs" / "examples" / "proxy-auth.ts"
+    docs_proxy.parent.mkdir(parents=True)
+    docs_proxy.write_text("export const x = 1;", encoding="utf-8")
+    gh_workflow_ts = tmp_path / ".github" / "scripts" / "auth-token.ts"
+    gh_workflow_ts.parent.mkdir(parents=True)
+    gh_workflow_ts.write_text("export const y = 2;", encoding="utf-8")
+
+    discovered = [p.relative_to(tmp_path).as_posix() for p, _, _ in discover_trust_boundary_files(tmp_path)]
+    assert all(not p.startswith(("docs/", ".github/")) for p in discovered)
+
+    hits = scan_repository_ts_auth_edge(tmp_path)
+    assert [h["rule_id"] for h in hits] == ["TB-TS-RPC-CLIENT-ENV-OVERRIDE"]
+    assert "packages/web/app/routes/api.rpc.tsx" in hits[0]["related_files"]
+    assert "Object.prototype" in hits[0]["summary"]
+
+    patched_actions = tmp_path / "packages" / "web" / "app" / "server" / "actions-fixed.server.ts"
+    patched_actions.write_text(
+        """
+export async function getWorldFromEnv(_userEnvMap: Record<string, string | undefined>) {
+    return createVercelBackendWorld({
+        token: process.env.WORKFLOW_VERCEL_AUTH_TOKEN,
+        projectConfig: {
+            environment: process.env.WORKFLOW_VERCEL_ENV,
+            projectId: process.env.WORKFLOW_VERCEL_PROJECT,
+            teamId: process.env.WORKFLOW_VERCEL_TEAM,
+        },
+    });
+}
+""",
+        encoding="utf-8",
+    )
+    assert audit_ts_auth_edge_file(patched_actions, tmp_path) == []
+
+
+def test_unencoded_auth_url_path_true_positive_and_encoded_negatives(tmp_path: Path) -> None:
+    vuln_file = tmp_path / "packages" / "world-vercel" / "src" / "encryption.ts"
+    vuln_file.parent.mkdir(parents=True)
+    vuln_file.write_text(
+        """
+export async function fetchRunKey(deploymentId: string, projectId: string, runId: string, token: string) {
+    const params = new URLSearchParams({ projectId, runId });
+    const response = await instrumentedFetch({
+        method: "GET",
+        url: `https://api.vercel.com/v1/workflow/run-key/${deploymentId}?${params}`,
+        headers: new Headers({ Authorization: `Bearer ${token}` }),
+        buildError: async (res: Response) => new Error(await res.text()),
+    });
+    return response.json();
+}
+""",
+        encoding="utf-8",
+    )
+    hits = audit_ts_auth_edge_file(vuln_file, tmp_path)
+    assert [h.rule_id for h in hits] == ["TB-TS-UNENCODED-AUTH-URL-PATH"]
+    assert "res.text()" in vuln_file.read_text(encoding="utf-8") and "reflected verbatim" in hits[0].summary
+
+    # Encoded segment + appended query string (like resolve-latest-deployment.ts) must NOT trigger
+    patched_file = tmp_path / "packages" / "world-vercel" / "src" / "encryption-fixed.ts"
+    patched_file.write_text(
+        """
+export async function fetchRunKey(deploymentId: string, teamId: string, token: string) {
+    const query = teamId ? `?${new URLSearchParams({ teamId })}` : "";
+    const response = await instrumentedFetch({
+        method: "GET",
+        url: `https://api.vercel.com/v1/workflow/run-key/${encodeURIComponent(deploymentId)}${query}`,
+        headers: new Headers({ Authorization: `Bearer ${token}` }),
+    });
+    return response.json();
+}
+""",
+        encoding="utf-8",
+    )
+    assert audit_ts_auth_edge_file(patched_file, tmp_path) == []

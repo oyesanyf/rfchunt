@@ -60,6 +60,7 @@ LIVE_PROBE_TRIALS = 3
 _EXCLUDED_DIRS = frozenset(
     {
         ".git",
+        ".github",
         ".hg",
         ".svn",
         "node_modules",
@@ -67,6 +68,7 @@ _EXCLUDED_DIRS = frozenset(
         "build",
         "target",
         "out",
+        "docs",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",

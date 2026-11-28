@@ -33,6 +33,16 @@ OAuth 2.0/OIDC providers) and edge/serverless routing frameworks (e.g. Nitro/Ver
      (`Location: /$1` / `dest: .../$1`) into static CDN routing configs using
      unconstrained wildcard capture without path-traversal or leading-separator
      guards.
+  6. `TB-TS-RPC-CLIENT-ENV-OVERRIDE` (HIGH / CWE-284):
+     Server action / backend factory merges untrusted client-supplied environment
+     or tenant-scope overrides (`userEnvMap.PROJECT || process.env.PROJECT`,
+     `worldEnv`) alongside server-side credentials (`process.env.*_TOKEN`),
+     enabling cross-project/cross-team/cross-environment confused-deputy pivots.
+  7. `TB-TS-UNENCODED-AUTH-URL-PATH` (HIGH / CWE-22):
+     Authenticated outbound HTTP request (`Authorization: Bearer ...`) interpolates
+     an unencoded identifier (`${deploymentId}` / `${id}`) directly into an HTTPS
+     API URL path segment without `encodeURIComponent()` or strict segment
+     validation, enabling path traversal / arbitrary same-origin GET dispatch.
 
 Safety & Epistemic Invariants:
   - Strictly read-only, deterministic static analysis (zero network, zero shell).
@@ -54,6 +64,7 @@ TS_JS_EXTS = frozenset({".ts", ".tsx", ".js", ".mjs", ".cjs"})
 _EXCLUDED_DIRS = frozenset(
     {
         ".git",
+        ".github",
         ".hg",
         ".svn",
         "node_modules",
@@ -148,6 +159,40 @@ _CDN_RULE_PRESET_CTX_RE = re.compile(
 _CDN_TRAVERSAL_LOOKAHEAD_RE = re.compile(
     r"""(?:LEADING_SEPARATOR_RUN_RE|assertTargetInScope|assertTargetOrigin|\(\?!.*(?:%2[ef]|%5c|\\\\|\.\.))""",
     re.IGNORECASE,
+)
+
+# ── Detector 6: RPC / Server-Action Client-Supplied Env & Tenant Override ─────
+_ENV_OVERRIDE_FN_RE = re.compile(
+    r"""(?:function\s+[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*(?:userEnvMap|worldEnv|clientEnv|envOverride|envMap)\b|"""
+    r"""(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*(?:async\s*)?\(\s*(?:userEnvMap|worldEnv|clientEnv|envOverride|envMap)\b)"""
+)
+_CLIENT_ENV_OR_PROCESS_ENV_RE = re.compile(
+    r"""\b(userEnvMap|worldEnv|clientEnv|envOverride|envMap)\s*\.\s*([A-Z][A-Z0-9_]{3,})\s*(?:\|\||\?\?)\s*process\.env\.\2\b"""
+)
+_TENANT_SCOPE_ENV_KEY_RE = re.compile(r"(?:PROJECT|TEAM|ORG|TENANT|ENV|ACCOUNT|WORKSPACE)", re.IGNORECASE)
+_SERVER_CREDENTIAL_ENV_RE = re.compile(
+    r"""\bprocess\.env\.[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL|AUTH)\b"""
+)
+_ENV_OVERRIDE_GUARD_RE = re.compile(
+    r"""(?:Object\.keys\s*\(\s*(?:userEnvMap|worldEnv|clientEnv|envOverride|envMap)\s*\)\s*\.length|"""
+    r"""\b(?:assertTrustedEnv|assertAuthorizedTenant|validateWorldEnv|allowedProjectIds|allowedTeamIds)\b)"""
+)
+_RPC_WORLD_ENV_ROUTE_RE = re.compile(r"""\b(?:p|params|body)\.worldEnv\b""")
+_RPC_BODY_DECODE_RE = re.compile(r"""(?:\brequest\.json\s*\(|\bdecode\s*\()""")
+_RPC_PROTO_IN_CHECK_RE = re.compile(r"""!\s*\(\s*method\s+in\s+handlers\s*\)""")
+
+# ── Detector 7: Unencoded Path Interpolation in Authenticated Outbound URL ───
+_AUTH_HTTPS_TEMPLATE_URL_RE = re.compile(
+    r"""`https?://[A-Za-z0-9.-]+(?::\d+)?(/[^`?#\n]*)"""
+)
+_TEMPLATE_INTERP_RE = re.compile(r"\$\{([^}]+)\}")
+_AUTH_BEARER_HEADER_RE = re.compile(
+    r"""(?:['"]?Authorization['"]?\s*[:,]\s*(?:`Bearer\s+\$|['"]Bearer\s+|new\s+Headers)|"""
+    r"""headers\.set\s*\(\s*['"]Authorization['"])""",
+    re.IGNORECASE,
+)
+_SAFE_URL_PATH_SEG_NAMES = frozenset(
+    {"path", "pathname", "endpoint", "route", "prefix", "basePath", "query", "qs", "queryString", "search"}
 )
 
 
@@ -300,7 +345,7 @@ def audit_ts_auth_edge_file(
     text: Optional[str] = None,
 ) -> List[TsAuthEdgeFinding]:
     """
-    Runs all 5 deterministic TypeScript/JavaScript auth & edge structural invariant
+    Runs all 7 deterministic TypeScript/JavaScript auth & edge structural invariant
     detectors against a single source file.
     """
     fp = Path(file_path)
@@ -607,40 +652,219 @@ def audit_ts_auth_edge_file(
                     )
                     break
 
+    # ── 6. TB-TS-RPC-CLIENT-ENV-OVERRIDE ──────────────────────────────────────
+    for i, line in enumerate(code_lines):
+        if not _ENV_OVERRIDE_FN_RE.search(line):
+            continue
+        fn_block, fn_end_1 = _extract_brace_block(code_lines, i, max_lines=60)
+        if _ENV_OVERRIDE_GUARD_RE.search(fn_block):
+            continue
+        env_matches = list(_CLIENT_ENV_OR_PROCESS_ENV_RE.finditer(fn_block))
+        if not env_matches:
+            continue
+        matched_keys = [m.group(2) for m in env_matches]
+        has_tenant_scope_override = any(_TENANT_SCOPE_ENV_KEY_RE.search(k) for k in matched_keys)
+        has_server_cred = bool(_SERVER_CREDENTIAL_ENV_RE.search(fn_block))
+        if not (has_tenant_scope_override and has_server_cred):
+            continue
+        fn_name = _find_enclosing_function_name(code_lines, i, "getWorldFromEnv")
+        param_name = env_matches[0].group(1)
+        findings.append(
+            TsAuthEdgeFinding(
+                rule_id="TB-TS-RPC-CLIENT-ENV-OVERRIDE",
+                severity="HIGH",
+                cwe="CWE-284",
+                category="authz_policy_fail_closed",
+                file_path=str(fp),
+                rel_path=rel_path,
+                line_number=i + 1,
+                end_line=fn_end_1,
+                function_name=fn_name,
+                title=(
+                    f"Client-supplied `{param_name}` overrides tenant/project/team scope alongside "
+                    f"server credentials in {rel_path}:{i + 1}"
+                ),
+                summary=(
+                    f"`{fn_name}` constructs a backend client using untrusted client-provided "
+                    f"`{param_name}` tenant/environment overrides ({', '.join(sorted(set(matched_keys)))}) "
+                    "paired with server-side `process.env` credentials without an authorization or "
+                    "allowlist guard, enabling cross-project, cross-team, and cross-environment "
+                    "confused-deputy pivots."
+                ),
+                impact=(
+                    "Any caller able to reach the RPC/action layer can override tenant-scoping "
+                    "variables (`WORKFLOW_VERCEL_PROJECT`, `WORKFLOW_VERCEL_TEAM`, `WORKFLOW_VERCEL_ENV`) "
+                    "while reusing the server's privileged API token to read run payloads, exfiltrate "
+                    "hook secrets and encryption keys, or mutate/cancel runs across arbitrary projects."
+                ),
+                evidence=raw_lines[i].strip()[:220],
+                remediation=(
+                    f"Ignore client-supplied `{param_name}` entirely in single-tenant/dashboard "
+                    "deployments (read server `process.env.*` exclusively, matching non-Vercel worlds), "
+                    "or reject any non-empty override unless verified against an authenticated user's "
+                    "explicitly authorized project/team allowlist."
+                ),
+                keywords=[
+                    "worldEnv",
+                    "userEnvMap",
+                    "getWorldFromEnv",
+                    "confused deputy",
+                    "cross-tenant",
+                    "CWE-284",
+                ],
+            )
+        )
+
+    # ── 7. TB-TS-UNENCODED-AUTH-URL-PATH ──────────────────────────────────────
+    for i, line in enumerate(code_lines):
+        for url_m in _AUTH_HTTPS_TEMPLATE_URL_RE.finditer(line):
+            path_part = url_m.group(1)
+            interps = [m.group(1).strip() for m in _TEMPLATE_INTERP_RE.finditer(path_part)]
+            if not interps:
+                continue
+            win_start = max(0, i - 16)
+            win_end = min(n, i + 18)
+            auth_window = "\n".join(code_lines[win_start:win_end])
+            if not _AUTH_BEARER_HEADER_RE.search(auth_window):
+                continue
+            fn_start = _find_enclosing_function_start(code_lines, i)
+            fn_prefix = "\n".join(code_lines[fn_start : i + 1])
+            unencoded_vars: List[str] = []
+            for expr in interps:
+                if expr.startswith(("encodeURIComponent(", "encodeURI(")):
+                    continue
+                ident_m = re.match(r"^([A-Za-z_$][A-Za-z0-9_$]*)$", expr)
+                if not ident_m:
+                    continue
+                ident = ident_m.group(1)
+                if ident in _SAFE_URL_PATH_SEG_NAMES:
+                    continue
+                if re.search(rf"\b{re.escape(ident)}\s*=[^;\n]*(?:\?|URLSearchParams)", fn_prefix):
+                    continue
+                seg_guard_re = re.compile(
+                    rf"(?:encodeURIComponent\s*\(\s*{re.escape(ident)}\s*\)|"
+                    rf"\.test\s*\(\s*{re.escape(ident)}\s*\)|"
+                    rf"assertSafe\w*\s*\(\s*{re.escape(ident)}\s*\))"
+                )
+                if not seg_guard_re.search(fn_prefix):
+                    unencoded_vars.append(ident)
+            if not unencoded_vars:
+                continue
+            fn_name = _find_enclosing_function_name(code_lines, i, "fetchWithAuth")
+            vars_str = ", ".join(f"`{v}`" for v in unencoded_vars)
+            body_reflection_note = (
+                " Non-2xx response bodies are also reflected verbatim into the thrown error message."
+                if "res.text()" in auth_window or "response.text()" in auth_window
+                else ""
+            )
+            findings.append(
+                TsAuthEdgeFinding(
+                    rule_id="TB-TS-UNENCODED-AUTH-URL-PATH",
+                    severity="HIGH",
+                    cwe="CWE-22",
+                    category="http_proxy_parser",
+                    file_path=str(fp),
+                    rel_path=rel_path,
+                    line_number=i + 1,
+                    end_line=min(n, i + 15),
+                    function_name=fn_name,
+                    title=(
+                        f"Unencoded path interpolation ({vars_str}) in authenticated outbound API "
+                        f"request in {rel_path}:{i + 1}"
+                    ),
+                    summary=(
+                        f"`{fn_name}` interpolates {vars_str} raw into an authenticated HTTPS API URL "
+                        "path template without `encodeURIComponent()` or strict identifier validation, "
+                        "while attaching an `Authorization` header."
+                        + body_reflection_note
+                    ),
+                    impact=(
+                        "Permits URL path traversal (`../`), query-parameter injection (`?`), and "
+                        "fragment truncation (`#`) against the target API origin using the server's "
+                        "`Authorization: Bearer` credential (and leaks non-2xx upstream API error bodies "
+                        "when reflected into server error responses)."
+                    ),
+                    evidence=raw_lines[i].strip()[:220],
+                    remediation=(
+                        f"Wrap each dynamic path segment in `encodeURIComponent(...)` and enforce a "
+                        f"strict allowlist regex (e.g. `/^[A-Za-z0-9_-]+$/`) on {vars_str} before URL "
+                        "construction; sanitize upstream HTTP error bodies before returning them to callers."
+                    ),
+                    keywords=[
+                        "encodeURIComponent",
+                        "path traversal",
+                        "Authorization",
+                        "Bearer",
+                        "fetchRunKey",
+                        "CWE-22",
+                    ],
+                )
+            )
+            break
+
     return findings
 
 
-def _find_expo_cookie_forwarding_hooks(root: Path) -> List[str]:
-    """Detects deep-link cookie-forwarding hooks (e.g. `@better-auth/expo`) in `root`."""
-    hits: List[str] = []
+def _iter_repo_ts_files(root: Path, *, max_files: Optional[int] = None) -> List[Tuple[Path, str]]:
+    """Yields `(abs_path, rel_posix)` for non-test TS/JS source files under `root`."""
+    collected: List[Tuple[Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames if d.lower() not in _EXCLUDED_DIRS and d.lower() not in _TEST_DIR_NAMES
         ]
         cur = Path(dirpath)
         for fname in filenames:
+            if max_files is not None and len(collected) >= max_files:
+                return collected
             fp = cur / fname
             if fp.suffix.lower() not in TS_JS_EXTS:
                 continue
             rel = fp.relative_to(root)
             if _is_test_rel_path(rel):
                 continue
-            rel_posix = rel.as_posix()
-            if not re.search(r"(expo|deep.?link|mobile|cookie|callback)", rel_posix, re.IGNORECASE):
+            collected.append((fp, rel.as_posix()))
+    return collected
+
+
+def _find_matching_rel_files(
+    root: Path,
+    path_re: re.Pattern,
+    required_res: Sequence[re.Pattern],
+) -> List[Tuple[str, str]]:
+    """Finds `(rel_posix, text)` pairs matching `path_re` and all `required_res`."""
+    hits: List[Tuple[str, str]] = []
+    for fp, rel_posix in _iter_repo_ts_files(root):
+        if not path_re.search(rel_posix):
+            continue
+        try:
+            if fp.stat().st_size > MAX_FILE_BYTES:
                 continue
-            try:
-                if fp.stat().st_size > MAX_FILE_BYTES:
-                    continue
-                txt = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if (
-                _EXPO_COOKIE_HOOK_RE.search(txt)
-                and _EXPO_SET_COOKIE_READ_RE.search(txt)
-                and _EXPO_TRUSTED_CHECK_RE.search(txt)
-            ):
-                hits.append(rel_posix)
-    return sorted(hits)
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if all(rx.search(txt) for rx in required_res):
+            hits.append((rel_posix, txt))
+    return sorted(hits, key=lambda item: item[0])
+
+
+def _find_expo_cookie_forwarding_hooks(root: Path) -> List[str]:
+    """Detects deep-link cookie-forwarding hooks (e.g. `@better-auth/expo`) in `root`."""
+    hits = _find_matching_rel_files(
+        root,
+        re.compile(r"(expo|deep.?link|mobile|cookie|callback)", re.IGNORECASE),
+        (_EXPO_COOKIE_HOOK_RE, _EXPO_SET_COOKIE_READ_RE, _EXPO_TRUSTED_CHECK_RE),
+    )
+    return [rel for rel, _ in hits]
+
+
+def _find_rpc_world_env_routes(root: Path) -> List[Tuple[str, bool]]:
+    """Detects HTTP RPC routes forwarding `worldEnv` from request payloads."""
+    hits = _find_matching_rel_files(
+        root,
+        re.compile(r"(rpc|route|action|api)", re.IGNORECASE),
+        (_RPC_WORLD_ENV_ROUTE_RE, _RPC_BODY_DECODE_RE),
+    )
+    return [(rel, bool(_RPC_PROTO_IN_CHECK_RE.search(txt))) for rel, txt in hits]
 
 
 def scan_repository_ts_auth_edge(
@@ -649,34 +873,17 @@ def scan_repository_ts_auth_edge(
     max_files: int = 2500,
 ) -> List[Dict[str, Any]]:
     """
-    Scans a TypeScript/JavaScript repository for all 5 auth & edge structural
-    invariant classes, enriching host-wildcard findings with cross-plugin
-    cookie-exfiltration sinks (e.g. `@better-auth/expo`) when present.
+    Scans a TypeScript/JavaScript repository for all 7 auth & edge structural
+    invariant classes, enriching findings with cross-file ingress/exfiltration
+    chains (`@better-auth/expo`, `/api/rpc` `worldEnv` ingress) when present.
     """
     root = Path(repo_path).resolve(strict=False)
     if not root.is_dir():
         return []
 
     raw_findings: List[TsAuthEdgeFinding] = []
-    scanned = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d for d in dirnames if d.lower() not in _EXCLUDED_DIRS and d.lower() not in _TEST_DIR_NAMES
-        ]
-        cur = Path(dirpath)
-        for fname in filenames:
-            if scanned >= max_files:
-                break
-            fp = cur / fname
-            if fp.suffix.lower() not in TS_JS_EXTS:
-                continue
-            rel = fp.relative_to(root)
-            if _is_test_rel_path(rel):
-                continue
-            scanned += 1
-            raw_findings.extend(audit_ts_auth_edge_file(fp, root))
-        if scanned >= max_files:
-            break
+    for fp, _ in _iter_repo_ts_files(root, max_files=max_files):
+        raw_findings.extend(audit_ts_auth_edge_file(fp, root))
 
     # Cross-plugin chain enrichment for TB-TS-ORIGIN-HOST-WILDCARD-SCHEME
     if any(f.rule_id == "TB-TS-ORIGIN-HOST-WILDCARD-SCHEME" for f in raw_findings):
@@ -687,6 +894,23 @@ def scan_repository_ts_auth_edge(
                     f.related_files.extend(cookie_hooks)
                     f.keywords.append("expo")
                     f.evidence = f"{f.rel_path}:{f.line_number}-{f.end_line} + {', '.join(cookie_hooks)}"
+
+    # Cross-file ingress enrichment for TB-TS-RPC-CLIENT-ENV-OVERRIDE
+    if any(f.rule_id == "TB-TS-RPC-CLIENT-ENV-OVERRIDE" for f in raw_findings):
+        rpc_routes = _find_rpc_world_env_routes(root)
+        if rpc_routes:
+            route_rels = [rel for rel, _ in rpc_routes]
+            has_proto_lookup = any(proto for _, proto in rpc_routes)
+            for f in raw_findings:
+                if f.rule_id == "TB-TS-RPC-CLIENT-ENV-OVERRIDE":
+                    f.related_files.extend(route_rels)
+                    f.keywords.append("api.rpc")
+                    f.evidence = f"{f.rel_path}:{f.line_number}-{f.end_line} <- {', '.join(route_rels)}"
+                    if has_proto_lookup:
+                        f.summary += (
+                            " Ingress RPC route also checks `!(method in handlers)` (allowing "
+                            "Object.prototype method dispatch rather than `Object.hasOwn`)."
+                        )
 
     sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     raw_findings.sort(key=lambda x: (sev_rank.get(x.severity.upper(), 9), x.rel_path, x.line_number))
