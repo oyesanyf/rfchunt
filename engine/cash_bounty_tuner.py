@@ -614,6 +614,11 @@ def score_finding_cash_ev(
         # PROVEN_STATIC_INVARIANT without live execution yet
         p_valid = 0.55
 
+    # Discount P(Valid) when package README/SECURITY.md carries a no-auth / trusted-network
+    # disclaimer (heightened HackerOne N/A or Informative triage risk even on explicit guard bypass).
+    if stride_v.verdict == "CASH_GRADE_BOUNDARY_VIOLATION" and getattr(stride_v, "na_risk_disclaimer", ""):
+        p_valid = round(p_valid * 0.60, 3)
+
     # 6. Expected Gross Payout & Net Cash EV
     sev_low = str(finding.get("severity") or "medium").strip().lower()
     sev_mult = _SEV_PAYOUT_MULT.get(sev_low, 0.5)
@@ -624,7 +629,7 @@ def score_finding_cash_ev(
 
     # 7. Exact Routing & SQLite Ticket State Decision
     if stride_v.verdict == "DOCUMENTED_AS_DESIGNED":
-        route = "HOLD_DO_NOT_SUBMIT"
+        route = "GITHUB_HARDENING_PR" if stride_v.recommended_channel == "github_hardening_pr" else "HOLD_DO_NOT_SUBMIT"
         t_state = "informative_prevented"
     elif stride_v.verdict == "BOUNDARY_NOT_CROSSED":
         route = "HOLD_DO_NOT_SUBMIT"
@@ -758,13 +763,16 @@ _HISTORICAL_39_INVENTORY: Tuple[Dict[str, Any], ...] = (
     {"id": "INV-37", "program": "arc-bbp", "program_name": "Circle Arc", "offers_bounties": True, "asset": "Arc/RPC(sync-5)", "remote_id": "", "title": "Arc RPC & State-Sync Boundary Defect #5", "severity": "medium", "cwe": "CWE-841", "state": "draft_local", "runtime": "rust_cargo", "poc_ok": False, "ev": 780.0, "stride": "Denial of Service", "verdict": "CASH_GRADE_BOUNDARY_VIOLATION"},
     {"id": "INV-38", "program": "arc-bbp", "program_name": "Circle Arc", "offers_bounties": True, "asset": "Arc/RPC(sync-6)", "remote_id": "", "title": "Arc RPC & State-Sync Boundary Defect #6", "severity": "medium", "cwe": "CWE-841", "state": "draft_local", "runtime": "rust_cargo", "poc_ok": False, "ev": 780.0, "stride": "Denial of Service", "verdict": "CASH_GRADE_BOUNDARY_VIOLATION"},
     {"id": "INV-39", "program": "arc-bbp", "program_name": "Circle Arc", "offers_bounties": True, "asset": "Arc/RPC(sync-7)", "remote_id": "", "title": "Arc RPC & State-Sync Boundary Defect #7", "severity": "medium", "cwe": "CWE-200", "state": "draft_local", "runtime": "rust_cargo", "poc_ok": False, "ev": 750.0, "stride": "Information Disclosure", "verdict": "CASH_GRADE_BOUNDARY_VIOLATION"},
+    # 5. Ruby — HackerOne (1 Historical N/A Lesson: trusted-client README.md#security disclaimer)
+    {"id": "INV-40", "program": "ruby", "program_name": "Ruby", "offers_bounties": True, "asset": "ruby/drb", "remote_id": "#4243711", "title": "DRb::DRbSSLSocket Omits TLS Hostname Verification (post_connection_check / hostname) Even When VERIFY_PEER Is Configured", "severity": "medium", "cwe": "CWE-297", "state": "not_applicable", "runtime": "ruby", "poc_ok": True, "ev": 0.0, "stride": "Spoofing", "verdict": "DOCUMENTED_AS_DESIGNED", "notes": "Closed N/A by ktou: dRuby is for trusted client (https://github.com/ruby/drb/blob/master/README.md#security); open public GitHub issue instead."},
 )
 
 
 def seed_historical_findings_inventory(ticket_store: Any) -> Dict[str, Any]:
     """
-    Idempotently imports all 39 empirical RFCHunt findings (Google, Anthropic, Shopify, Circle Arc)
-    plus the verified paid HackerOne bounty programs into SQLite (`HackerOneTicketStore`).
+    Idempotently imports the empirical RFCHunt historical findings portfolio (Google, Anthropic,
+    Shopify, Circle Arc, Ruby #4243711 N/A lesson) plus the verified paid HackerOne bounty
+    programs into SQLite (`HackerOneTicketStore`).
     """
     from engine.hackerone_porter import HACKERONE_BASE_URL, HackerOneReportDraft
 
@@ -802,11 +810,11 @@ def seed_historical_findings_inventory(ticket_store: Any) -> Dict[str, Any]:
             state=item["state"],
             program_name=item["program_name"],
             offers_bounties=item["offers_bounties"],
-            reason="imported_from_39_finding_inventory",
+            reason=item.get("notes") or "imported_from_historical_inventory",
             actor="inventory_seeder",
             cash_ev_usd=item["ev"],
             expected_payout_usd=max(item["ev"], 0.0),
-            p_valid=0.9 if item["poc_ok"] else 0.55,
+            p_valid=0.02 if item["state"] in ("not_applicable", "informative") else (0.9 if item["poc_ok"] else 0.55),
             p_duplicate=0.5 if item["state"] == "duplicate" else 0.12,
             stride_category=item["stride"],
             stride_boundary_verdict=item["verdict"],

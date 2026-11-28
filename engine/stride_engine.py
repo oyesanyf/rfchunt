@@ -345,6 +345,52 @@ _NON_GOAL_LINE_RX = re.compile(
     re.IGNORECASE,
 )
 
+# Real-world README.md#security / SECURITY.md disclaimers that trigger HackerOne N/A closures
+# (empirical precedent: Ruby #4243711 drb — "dRuby is for trusted client: README.md#security").
+_TRUSTED_ENV_DISCLAIMER_RX = re.compile(
+    r"(?:"
+    r"\bfor\s+trusted\s+(?:clients?|users?|peers?|networks?|environments?|callers?)\b"
+    r"|\btrusted\s+(?:clients?|users?|peers?|networks?|environments?)\s+only\b"
+    r"|\bassumes?\s+(?:a\s+)?trusted\s+(?:network|client|environment|caller|peer|lan)\b"
+    r"|\b(?:designed|intended|meant)\s+(?:to\s+be\s+used|for\s+use)\s+(?:only\s+)?(?:in|on|within|for)\s+(?:a\s+)?trusted\b"
+    r"|\b(?:only\s+(?:be\s+)?used|safe\s+only|use\s+only)\s+(?:in|on|within|for)\s+(?:a\s+)?trusted\b"
+    r"|\b(?:do\s+not|never|must\s+not|should\s+not)\s+expose\b.{0,45}\b(?:untrusted|public|internet)\b"
+    r"|\bnot\s+(?:safe|intended|designed|meant)\s+(?:to\s+be\s+exposed|for\s+(?:use\s+on\s+)?(?:untrusted|public|the\s+internet))\b"
+    r"|\bexposing\s+(?:it|this)\s+to\s+untrusted\b.{0,45}\b(?:at\s+your\s+own\s+risk|not\s+supported|unauthorized)\b"
+    r"|\bdoes\s+not\s+(?:include|provide|have|implement)\s+(?:any\s+)?authentication(?:\s+or\s+authorization)?\b"
+    r"|\bno\s+built[- ]?in\s+authentication\b"
+    r"|\b(?:must|should)\s+(?:place|put|run|deploy)\s+(?:it|this)\s+behind\s+(?:your\s+own\s+)?(?:(?:authentication|auth)\s+layer|vpn|reverse\s+proxy\s+with\s+auth)\b"
+    r"|\bnot\s+(?:intended|designed)\s+for\s+untrusted\s+(?:clients?|networks?|users?|inputs?)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PACKAGE_CONTAINER_DIRS: Tuple[str, ...] = (
+    "packages",
+    "apps",
+    "libs",
+    "lib",
+    "crates",
+    "gems",
+    "ext",
+    "modules",
+    "services",
+)
+
+_EXPLICIT_IN_PACKAGE_GUARD_BYPASS_RX = re.compile(
+    r"(?:"
+    r"\bdns\s+rebinding\b"
+    r"|\ballowed[- ]?hosts?\b"
+    r"|\bhost\s+header\s+(?:guard|check|bypass)\b"
+    r"|\borigin\s+(?:guard|check|bypass)\b"
+    r"|\bintentionally\s+do\s+not\s+trust\b"
+    r"|\bclient[- ]?supplied\s+(?:worldenv|env|tenant)\s+override\b"
+    r"|\bcross[- ]?(?:project|team|tenant|environment)\s+(?:pivot|override|escalation|bypass)\b"
+    r"|\b(?:path\s+traversal|ssrf|rce|command\s+injection|sandbox\s+escape)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 _TRUST_BOUNDARY_LINE_RX = re.compile(
     r"(?:trust\s+boundary|security\s+boundary|isolates?\s+|sandboxes?\s+|prevents?\s+(?:untrusted|guest|buyer|remote|byzantine))",
     re.IGNORECASE,
@@ -416,6 +462,8 @@ class TargetThreatModelSpec:
     explicit_trust_boundaries: List[str] = field(default_factory=list)
     explicit_non_goals: List[str] = field(default_factory=list)
     high_value_assets: List[str] = field(default_factory=list)
+    trusted_environment_disclaimers: List[str] = field(default_factory=list)
+    package_security_disclaimers: Dict[str, List[str]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -432,6 +480,7 @@ class StrideBoundaryVerdict:
     matched_non_goal: str = ""
     rationale: str = ""
     recommended_channel: str = "hackerone_bounty"  # hackerone_bounty | github_hardening_pr | do_not_submit
+    na_risk_disclaimer: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -464,6 +513,11 @@ class DynamicStrideThreatEngine:
     def _sev_rank(sev: str) -> int:
         return {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}.get(str(sev or "INFO").upper(), 0)
 
+    @staticmethod
+    def _normalize_doc_line(raw_line: str) -> str:
+        clean_raw = re.sub(r"[*_`>]+", " ", raw_line)
+        return " ".join(clean_raw.strip(" -•\t").split())
+
     @classmethod
     def extract_target_threat_model_spec(
         cls,
@@ -473,13 +527,15 @@ class DynamicStrideThreatEngine:
         component_ids: Optional[Sequence[str]] = None,
     ) -> TargetThreatModelSpec:
         """
-        Parses SECURITY.md, THREAT_MODEL.md, README.md security notes, and HackerOne RoE policy text
-        to extract target-specific trust boundaries, explicit non-goals/accepted risks,
-        high-value assets, and deployment model.
+        Parses SECURITY.md, THREAT_MODEL.md, README.md security notes (including monorepo
+        package-level README/SECURITY notices), and HackerOne RoE policy text to extract
+        target-specific trust boundaries, explicit non-goals/accepted risks, trusted-client/
+        trusted-network disclaimers (N/A prevention), high-value assets, and deployment model.
         """
         root = Path(target_path).resolve(strict=False)
         source_docs: List[str] = []
         corpus_chunks: List[str] = []
+        package_disclaimers: Dict[str, List[str]] = {}
 
         if root.is_dir():
             for rel_doc in _THREAT_DOC_CANDIDATES:
@@ -492,18 +548,65 @@ class DynamicStrideThreatEngine:
                             corpus_chunks.append(txt)
                     except OSError:
                         continue
+
+            # Monorepo package-scoped security disclaimers (e.g., packages/web/README.md)
+            scanned_pkgs = 0
+            for container in _PACKAGE_CONTAINER_DIRS:
+                cdir = root / container
+                if not cdir.is_dir():
+                    continue
+                try:
+                    children = sorted(cdir.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for child in children:
+                    if scanned_pkgs >= 120:
+                        break
+                    if not child.is_dir() or child.name.startswith(".") or child.name.lower() == "node_modules":
+                        continue
+                    scanned_pkgs += 1
+                    rel_pkg = f"{container}/{child.name}"
+                    found_lines: List[str] = []
+                    for doc_name in ("SECURITY.md", "THREAT_MODEL.md", "README.md"):
+                        pdoc = child / doc_name
+                        if not pdoc.is_file():
+                            continue
+                        try:
+                            ptxt = pdoc.read_text(encoding="utf-8", errors="ignore")[:20_000]
+                        except OSError:
+                            continue
+                        for raw_line in ptxt.splitlines():
+                            line = cls._normalize_doc_line(raw_line)
+                            if len(line) < 12 or len(line) > 280:
+                                continue
+                            if _TRUSTED_ENV_DISCLAIMER_RX.search(line) and line not in found_lines:
+                                found_lines.append(line)
+                        if found_lines:
+                            doc_rel = f"{rel_pkg}/{doc_name}"
+                            if doc_rel not in source_docs:
+                                source_docs.append(doc_rel)
+                    if found_lines:
+                        package_disclaimers[rel_pkg] = found_lines[:8]
+
         if policy_text and str(policy_text).strip():
             source_docs.append("hackerone_program_policy")
             corpus_chunks.append(str(policy_text)[:24_000])
 
         boundaries: List[str] = []
         non_goals: List[str] = []
+        trusted_env_disclaimers: List[str] = []
         for chunk in corpus_chunks:
             for raw_line in chunk.splitlines():
-                line = " ".join(raw_line.strip(" -*•\t").split())
-                if len(line) < 12 or len(line) > 260:
+                line = cls._normalize_doc_line(raw_line)
+                if len(line) < 12 or len(line) > 280:
                     continue
-                if _NON_GOAL_LINE_RX.search(line) and line not in non_goals:
+                is_trusted_disc = bool(_TRUSTED_ENV_DISCLAIMER_RX.search(line))
+                if is_trusted_disc:
+                    if line not in trusted_env_disclaimers:
+                        trusted_env_disclaimers.append(line)
+                    if line not in non_goals:
+                        non_goals.append(line)
+                elif _NON_GOAL_LINE_RX.search(line) and line not in non_goals:
                     non_goals.append(line)
                 elif _TRUST_BOUNDARY_LINE_RX.search(line) and line not in boundaries:
                     boundaries.append(line)
@@ -541,10 +644,12 @@ class DynamicStrideThreatEngine:
 
         return TargetThreatModelSpec(
             deployment_model=dep_model,
-            source_docs=source_docs[:10],
+            source_docs=source_docs[:16],
             explicit_trust_boundaries=boundaries[:20],
             explicit_non_goals=non_goals[:25],
             high_value_assets=assets[:10],
+            trusted_environment_disclaimers=trusted_env_disclaimers[:10],
+            package_security_disclaimers=package_disclaimers,
         )
 
     @classmethod
@@ -559,6 +664,13 @@ class DynamicStrideThreatEngine:
         Precision STRIDE per-finding trust-boundary & non-goal gate:
           - Rejects `DOCUMENTED_AS_DESIGNED` findings matching explicit non-goals in
             SECURITY.md / THREAT_MODEL.md / program policy (prevents Informative reports).
+          - Rejects `DOCUMENTED_AS_DESIGNED` -> `github_hardening_pr` findings on repos or
+            packages whose README/SECURITY.md explicitly declares a trusted-client /
+            trusted-network-only threat model (prevents HackerOne N/A closures such as
+            Ruby #4243711 `drb`).
+          - Attaches `na_risk_disclaimer` warnings on monorepo packages that disclaim built-in
+            auth (e.g., `packages/web/README.md`) when a finding still crosses an explicit
+            in-package security guard.
           - Rejects `BOUNDARY_NOT_CROSSED` local CLI self-execution where attacker == victim.
           - Routes `HARDENING_CANDIDATE_NOT_BOUNTY` fallbacks (without PoE=3 exploit impact)
             to public GitHub PRs instead of burning HackerOne slots.
@@ -576,11 +688,20 @@ class DynamicStrideThreatEngine:
 
         spec_dict = (stride_model or {}).get("target_threat_model_spec") or {}
         non_goals: List[str] = list(spec_dict.get("explicit_non_goals") or [])
+        trusted_disclaimers: List[str] = list(spec_dict.get("trusted_environment_disclaimers") or [])
+        pkg_disclaimers_map: Dict[str, List[str]] = dict(spec_dict.get("package_security_disclaimers") or {})
         dep_model = str(spec_dict.get("deployment_model") or "")
         if policy_text:
             for raw_line in str(policy_text).splitlines():
-                line = " ".join(raw_line.strip(" -*•\t").split())
-                if len(line) >= 12 and _NON_GOAL_LINE_RX.search(line) and line not in non_goals:
+                line = cls._normalize_doc_line(raw_line)
+                if len(line) < 12:
+                    continue
+                if _TRUSTED_ENV_DISCLAIMER_RX.search(line):
+                    if line not in trusted_disclaimers:
+                        trusted_disclaimers.append(line)
+                    if line not in non_goals:
+                        non_goals.append(line)
+                elif _NON_GOAL_LINE_RX.search(line) and line not in non_goals:
                     non_goals.append(line)
 
         # Infer primary STRIDE category and trust boundary
@@ -594,6 +715,8 @@ class DynamicStrideThreatEngine:
         else:
             cwe_stride = {
                 "CWE-287": "Spoofing",
+                "CWE-295": "Spoofing",
+                "CWE-297": "Spoofing",
                 "CWE-306": "Spoofing",
                 "CWE-345": "Spoofing",
                 "CWE-89": "Tampering",
@@ -618,7 +741,7 @@ class DynamicStrideThreatEngine:
             }
             stride_cat = cwe_stride.get(cwe, "Elevation of Privilege")
 
-        # 1. Explicit Non-Goal / Working-As-Designed Check (e.g., Anthropic #4235888 OpenProcess)
+        # 1a. Explicit Non-Goal / Working-As-Designed Check (e.g., Anthropic #4235888 OpenProcess)
         stop_words = {
             "this", "that", "with", "from", "into", "against", "does", "working", "designed",
             "model", "threat", "scope", "security", "boundary", "explicitly", "excluded",
@@ -629,6 +752,8 @@ class DynamicStrideThreatEngine:
             t for t in re.findall(r"[a-z0-9_]{4,}", blob_low) if t not in stop_words
         }
         for ng in non_goals:
+            if ng in trusted_disclaimers:
+                continue  # Handled with higher precision & hardening_pr channel in step 1b
             ng_tokens = {
                 t for t in re.findall(r"[a-z0-9_]{4,}", ng.lower()) if t not in stop_words
             }
@@ -643,6 +768,56 @@ class DynamicStrideThreatEngine:
                     rationale=f"Matches documented threat-model non-goal ({', '.join(sorted(overlap)[:4])}); high Informative risk.",
                     recommended_channel="do_not_submit",
                 )
+
+        # 1b. Repo-Wide Trusted-Client / Trusted-Network-Only Disclaimer Check
+        # (Prevents HackerOne N/A closures like Ruby #4243711 drb README.md#security)
+        if trusted_disclaimers and not bool(finding.get("overrides_trusted_env_disclaimer")):
+            disc = trusted_disclaimers[0][:200]
+            return StrideBoundaryVerdict(
+                verdict="DOCUMENTED_AS_DESIGNED",
+                stride_category=stride_cat,
+                target_boundary=matched_boundary,
+                crosses_trust_boundary=False,
+                matched_non_goal=disc,
+                na_risk_disclaimer=disc,
+                rationale=(
+                    "Target repository explicitly declares a trusted-client / trusted-network-only "
+                    "threat model in README/SECURITY.md; high HackerOne N/A risk (precedent: Ruby #4243711 drb). "
+                    "Open a public GitHub issue or hardening PR instead of burning a HackerOne slot."
+                ),
+                recommended_channel="github_hardening_pr",
+            )
+
+        # 1c. Monorepo Package-Scoped Security Disclaimer Check (e.g., packages/web/README.md)
+        pkg_na_warning = ""
+        fp_norm = fp.replace("\\", "/").lstrip("./").lower()
+        for pkg_key, p_disclaimers in pkg_disclaimers_map.items():
+            if not p_disclaimers:
+                continue
+            pk_low = pkg_key.replace("\\", "/").strip("/").lower()
+            if not pk_low:
+                continue
+            if fp_norm == pk_low or fp_norm.startswith(pk_low + "/") or f"/{pk_low}/" in f"/{fp_norm}":
+                tagged_disc = f"[{pkg_key}] {p_disclaimers[0]}"[:200]
+                if not _EXPLICIT_IN_PACKAGE_GUARD_BYPASS_RX.search(blob) and not bool(
+                    finding.get("overrides_trusted_env_disclaimer")
+                ):
+                    return StrideBoundaryVerdict(
+                        verdict="DOCUMENTED_AS_DESIGNED",
+                        stride_category=stride_cat,
+                        target_boundary=matched_boundary,
+                        crosses_trust_boundary=False,
+                        matched_non_goal=tagged_disc,
+                        na_risk_disclaimer=tagged_disc,
+                        rationale=(
+                            f"Package `{pkg_key}` README/SECURITY.md disclaims built-in authentication or "
+                            "assumes a trusted network/operator without an explicit in-package guard bypass; "
+                            "high HackerOne N/A risk. Route to public GitHub issue/PR."
+                        ),
+                        recommended_channel="github_hardening_pr",
+                    )
+                pkg_na_warning = tagged_disc
+                break
 
         # 2. Local CLI Self-Execution Check (attacker == victim; e.g., Shopify #24 ucp-cli)
         has_remote_vector = bool(
@@ -684,16 +859,23 @@ class DynamicStrideThreatEngine:
                 stride_category=stride_cat,
                 target_boundary=matched_boundary,
                 crosses_trust_boundary=False,
+                na_risk_disclaimer=pkg_na_warning,
                 rationale="Valid defense-in-depth hardening fallback without proven direct exploitation; route to public GitHub PR rather than a paid HackerOne slot.",
                 recommended_channel="github_hardening_pr",
             )
 
+        base_rationale = f"Crosses {matched_boundary} ({stride_cat} / {cwe or 'security invariant'})."
+        if pkg_na_warning:
+            base_rationale += (
+                f" [TRIAGER N/A RISK WARNING: {pkg_na_warning} — verify explicit boundary violation before submitting]"
+            )
         return StrideBoundaryVerdict(
             verdict="CASH_GRADE_BOUNDARY_VIOLATION",
             stride_category=stride_cat,
             target_boundary=matched_boundary,
             crosses_trust_boundary=True,
-            rationale=f"Crosses {matched_boundary} ({stride_cat} / {cwe or 'security invariant'}).",
+            na_risk_disclaimer=pkg_na_warning,
+            rationale=base_rationale,
             recommended_channel="hackerone_bounty",
         )
 

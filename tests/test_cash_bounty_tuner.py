@@ -218,14 +218,15 @@ def test_sqlite_ticket_store_lifecycle_dry_run_and_39_finding_inventory_seeder(t
     assert tk_full is not None and len(tk_full["history"]) == 3
     assert porter.ticket_store.get_state_summary()["total_bounty_usd"] == 2500.0
 
-    # 3. 39-finding historical inventory seeder is idempotent and accurately tracks all 39 rows + paid programs
+    # 3. Historical inventory seeder is idempotent and accurately tracks all 40 empirical rows + paid programs
     inv_store = HackerOneTicketStore(tmp_path / "inventory.db")
     seed1 = seed_historical_findings_inventory(inv_store)
     seed2 = seed_historical_findings_inventory(inv_store)
-    assert seed1["tickets_seeded"] == 39
-    assert seed2["summary"]["total_tickets"] == 39
+    assert seed1["tickets_seeded"] == 40
+    assert seed2["summary"]["total_tickets"] == 40
     assert seed2["summary"]["tracked_bounty_programs"] >= 12
     assert seed2["summary"]["by_state"]["duplicate"] == 4  # 3 Anthropic + Circle Arc #4234132
+    assert seed2["summary"]["by_state"]["not_applicable"] == 1  # Ruby #4243711 drb
     assert seed2["summary"]["by_state"]["submitted"] == 1  # Shopify #4234525
     assert seed2["summary"]["by_state"]["queued_cooldown"] == 1  # Shopify #4236500
     assert seed2["summary"]["by_state"]["needs_live_poc"] == 5  # Shopify #19-#23
@@ -238,3 +239,112 @@ def test_sqlite_ticket_store_lifecycle_dry_run_and_39_finding_inventory_seeder(t
     # Ranked submission queue puts verified queued/held tickets ahead of unexecuted needs_live_poc
     q = rank_submission_queue(inv_store.list_tickets(limit=100))
     assert q[0]["draft_id"] == "H1-SHOPIFY-INV-18"  # #4236500 queued_cooldown verified Rust PoC
+
+
+def test_trusted_client_and_package_security_disclaimers_prevent_na_reports(tmp_path: Path) -> None:
+    # 1. Ruby #4243711 regression: repo-wide README.md#security "for trusted clients" MUST block HackerOne submission
+    drb_repo = tmp_path / "drb"
+    drb_repo.mkdir()
+    (drb_repo / "README.md").write_text(
+        "# dRuby\n\n## Security\n"
+        "dRuby is designed to be used in a trusted network and is for trusted clients only.\n"
+        "Never expose dRuby to untrusted networks or the public internet.\n",
+        encoding="utf-8",
+    )
+    (drb_repo / "lib").mkdir()
+    (drb_repo / "lib" / "ssl.rb").write_text("class DRbSSLSocket; end\n", encoding="utf-8")
+
+    drb_stride = DynamicStrideThreatEngine.analyze_repository(str(drb_repo))
+    drb_spec = drb_stride["target_threat_model_spec"]
+    assert len(drb_spec["trusted_environment_disclaimers"]) >= 1
+
+    ev_drb = score_finding_cash_ev(
+        {
+            "rule_id": "RUBY-DRB-TLS-01",
+            "title": "DRb::DRbSSLSocket Omits TLS Hostname Verification (post_connection_check) Even When VERIFY_PEER Is Configured",
+            "severity": "MEDIUM",
+            "cwe": "CWE-297",
+            "file_path": "lib/drb/ssl.rb",
+            "poe_level": 3,
+            "epistemic_status": "PROVEN_RUNTIME",
+            "runtime_poe_verified": True,
+        },
+        stride_model=drb_stride,
+    )
+    assert ev_drb.stride_verdict["verdict"] == "DOCUMENTED_AS_DESIGNED"
+    assert ev_drb.stride_verdict["recommended_channel"] == "github_hardening_pr"
+    assert ev_drb.stride_verdict["na_risk_disclaimer"]
+    assert ev_drb.recommended_route == "GITHUB_HARDENING_PR"
+    assert ev_drb.target_ticket_state == "informative_prevented"
+    assert ev_drb.p_valid <= 0.05
+
+    # 2. Monorepo package-scoped disclaimer (e.g. packages/web/README.md) scopes strictly to packages/web
+    mono = tmp_path / "workflow_mono"
+    (mono / "packages" / "web" / "app" / "routes").mkdir(parents=True)
+    (mono / "packages" / "world-vercel" / "src").mkdir(parents=True)
+    (mono / "README.md").write_text("# Workflow Monorepo\n", encoding="utf-8")
+    (mono / "packages" / "web" / "README.md").write_text(
+        "# @workflow/web\n\n"
+        "> **Security notice:** The `@workflow/web` package does not include authentication or authorization.\n"
+        "> If you self-host this UI, you **must** place it behind your own authentication layer.\n",
+        encoding="utf-8",
+    )
+    (mono / "packages" / "web" / "app" / "routes" / "api.rpc.tsx").write_text("export async function action() {}\n", encoding="utf-8")
+    (mono / "packages" / "world-vercel" / "src" / "encryption.ts").write_text("export async function fetchRunKey() {}\n", encoding="utf-8")
+
+    mono_stride = DynamicStrideThreatEngine.analyze_repository(str(mono))
+    mono_spec = mono_stride["target_threat_model_spec"]
+    assert mono_spec["trusted_environment_disclaimers"] == []
+    assert "packages/web" in mono_spec["package_security_disclaimers"]
+
+    # 2a. Plain missing-auth finding inside packages/web -> blocked as DOCUMENTED_AS_DESIGNED
+    ev_noauth = score_finding_cash_ev(
+        {
+            "rule_id": "WEB-NOAUTH-01",
+            "title": "Unauthenticated access to @workflow/web dashboard RPC endpoint",
+            "severity": "HIGH",
+            "cwe": "CWE-306",
+            "file_path": "packages/web/app/routes/api.rpc.tsx",
+            "poe_level": 2,
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        },
+        stride_model=mono_stride,
+    )
+    assert ev_noauth.stride_verdict["verdict"] == "DOCUMENTED_AS_DESIGNED"
+    assert ev_noauth.recommended_route == "GITHUB_HARDENING_PR"
+    assert ev_noauth.target_ticket_state == "informative_prevented"
+
+    # 2b. Explicit in-package boundary violation inside packages/web -> carries N/A risk warning & discounted p_valid
+    ev_guard = score_finding_cash_ev(
+        {
+            "rule_id": "TB-TS-RPC-CLIENT-ENV-OVERRIDE",
+            "title": "POST /api/rpc forwards client-supplied worldEnv override enabling cross-project pivot",
+            "severity": "HIGH",
+            "cwe": "CWE-284",
+            "file_path": "packages/web/app/routes/api.rpc.tsx",
+            "poe_level": 2,
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        },
+        stride_model=mono_stride,
+    )
+    assert ev_guard.stride_verdict["verdict"] == "CASH_GRADE_BOUNDARY_VIOLATION"
+    assert "[packages/web]" in ev_guard.stride_verdict["na_risk_disclaimer"]
+    assert "TRIAGER N/A RISK WARNING" in ev_guard.stride_verdict["rationale"]
+    assert ev_guard.p_valid < 0.55
+
+    # 2c. Sibling package packages/world-vercel MUST NOT inherit packages/web's disclaimer
+    ev_sibling = score_finding_cash_ev(
+        {
+            "rule_id": "TB-TS-UNENCODED-AUTH-URL-PATH",
+            "title": "Unencoded deploymentId path traversal in authenticated fetchRunKey API request",
+            "severity": "MEDIUM",
+            "cwe": "CWE-22",
+            "file_path": "packages/world-vercel/src/encryption.ts",
+            "poe_level": 2,
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        },
+        stride_model=mono_stride,
+    )
+    assert ev_sibling.stride_verdict["verdict"] == "CASH_GRADE_BOUNDARY_VIOLATION"
+    assert ev_sibling.stride_verdict["na_risk_disclaimer"] == ""
+    assert ev_sibling.p_valid == 0.55
