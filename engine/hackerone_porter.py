@@ -1804,6 +1804,7 @@ class HackerOneTicketStore:
                 roe_tier TEXT NOT NULL DEFAULT '',
                 max_rps REAL NOT NULL DEFAULT 2.0,
                 payout_score REAL NOT NULL DEFAULT 0.0,
+                signal_required REAL NOT NULL DEFAULT 0.0,
                 discovered_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1853,6 +1854,10 @@ class HackerOneTicketStore:
         for col_name, col_def in additions:
             if col_name not in existing:
                 conn.execute(f"ALTER TABLE tickets ADD COLUMN {col_name} {col_def}")
+
+        existing_prog = {str(r["name"]) for r in conn.execute("PRAGMA table_info(bounty_programs)").fetchall()}
+        if existing_prog and "signal_required" not in existing_prog:
+            conn.execute("ALTER TABLE bounty_programs ADD COLUMN signal_required REAL NOT NULL DEFAULT 0.0")
 
     def _index_signature_conn(
         self,
@@ -2255,6 +2260,7 @@ class HackerOneTicketStore:
         roe_tier: str = "",
         max_rps: float = 2.0,
         automated_scanning_prohibited: bool = False,
+        signal_required: float = 0.0,
     ) -> Dict[str, Any]:
         clean_h = validate_hackerone_handle(handle)
         safe_url = validate_hackerone_url(url or f"{HACKERONE_BASE_URL}/{clean_h}")
@@ -2276,8 +2282,8 @@ class HackerOneTicketStore:
                     handle, name, url, offers_bounties, min_bounty_usd,
                     avg_bounty_low_usd, avg_bounty_high_usd, resolved_count,
                     launched_at, has_source_code_scope, in_scope_repos_json,
-                    roe_tier, max_rps, payout_score, discovered_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    roe_tier, max_rps, payout_score, signal_required, discovered_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(handle) DO UPDATE SET
                     name = excluded.name,
                     url = excluded.url,
@@ -2295,6 +2301,7 @@ class HackerOneTicketStore:
                     roe_tier = CASE WHEN excluded.roe_tier != '' THEN excluded.roe_tier ELSE bounty_programs.roe_tier END,
                     max_rps = excluded.max_rps,
                     payout_score = excluded.payout_score,
+                    signal_required = excluded.signal_required,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -2312,6 +2319,7 @@ class HackerOneTicketStore:
                     str(roe_tier or ""),
                     float(max_rps if max_rps is not None else 2.0),
                     score,
+                    float(signal_required if signal_required is not None else 0.0),
                     now,
                     now,
                 ),

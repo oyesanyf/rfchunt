@@ -116,6 +116,7 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         "in_scope_repos": [],
         "roe_tier": "in_scope_only_manual_verify",
         "max_rps": 2.0,
+        "signal_required": -1.0,  # Verified live: OPEN (form unlocked, no signal requirement)
     },
     {
         "handle": "vercel",
@@ -131,6 +132,7 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         "in_scope_repos": [],
         "roe_tier": "in_scope_only_manual_verify",
         "max_rps": 2.0,
+        "signal_required": 1.0,  # Verified live: BLOCKED (Signal Required: 1.0)
     },
     {
         "handle": "shopify",
@@ -152,6 +154,7 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         ],
         "roe_tier": "in_scope_only_manual_verify",
         "max_rps": 2.0,
+        "signal_required": 1.0,  # Verified live: BLOCKED (Signal Required: 1.0)
     },
     {
         "handle": "arc-bbp",
@@ -167,6 +170,7 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         "in_scope_repos": [],
         "roe_tier": "in_scope_only_manual_verify",
         "max_rps": 2.0,
+        "signal_required": 3.0,  # Verified live: BLOCKED (Signal Required: 3.0)
     },
     {
         "handle": "omarchy",
@@ -182,6 +186,7 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         "in_scope_repos": [],
         "roe_tier": "in_scope_only_manual_verify",
         "max_rps": 2.0,
+        "signal_required": 0.0,  # Verified live: BLOCKED (Signal Required: 0.0)
     },
     {
         "handle": "northerntechhq",
@@ -197,6 +202,7 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         "in_scope_repos": [],
         "roe_tier": "in_scope_only_manual_verify",
         "max_rps": 2.0,
+        "signal_required": 4.0,  # Verified live: BLOCKED (Signal Required: 4.0)
     },
     {
         "handle": "gitlab",
