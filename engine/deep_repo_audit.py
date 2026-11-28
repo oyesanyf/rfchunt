@@ -51,6 +51,7 @@ from engine.differential_oracle import (
 )
 from engine.fuzz_bridge import run_fuzz_bridge_scan
 from engine.poc_generator import _resolve_constant_binding, _STATIC_LITERAL_RE
+from engine.ts_auth_edge_detectors import audit_ts_auth_edge_file
 
 MAX_FILE_BYTES = 512 * 1024
 DEFAULT_MAX_TRUST_FILES = 80
@@ -89,12 +90,12 @@ _TRUST_CATEGORIES: Tuple[Tuple[str, int, re.Pattern], ...] = (
     (
         "http_proxy_parser",
         10,
-        re.compile(r"(proxy|http|request|header|parser|frame|mitm|tls|forwarding|routing|url|host)", re.IGNORECASE),
+        re.compile(r"(proxy|http|request|header|parser|frame|mitm|tls|forwarding|routing|url|host|redirect|isr|vercel|expo)", re.IGNORECASE),
     ),
     (
         "authz_policy_fail_closed",
         9,
-        re.compile(r"(authz|policy|filter|decider|acl|dacl|seccomp|guard|allowlist|deny|rule|permission|wfp|firewall|netfilter|ebpf)", re.IGNORECASE),
+        re.compile(r"(authz|policy|filter|decider|acl|dacl|seccomp|guard|allowlist|deny|rule|permission|wfp|firewall|netfilter|ebpf|origin|consent|oauth)", re.IGNORECASE),
     ),
     (
         "path_confinement",
@@ -968,6 +969,22 @@ def _audit_single_trust_file(
                             ),
                         )
                     )
+
+    if ext in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
+        for ts_hit in audit_ts_auth_edge_file(file_path, repo_root, text=text):
+            findings.append(
+                TrustBoundaryFinding(
+                    rule_id=ts_hit.rule_id,
+                    severity=ts_hit.severity,
+                    category=ts_hit.category,
+                    file_path=str(file_path),
+                    line_number=ts_hit.line_number,
+                    title=ts_hit.title,
+                    description=ts_hit.summary,
+                    evidence=ts_hit.evidence,
+                    remediation=ts_hit.remediation,
+                )
+            )
 
     return findings
 
