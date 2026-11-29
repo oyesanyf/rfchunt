@@ -2261,6 +2261,7 @@ class HackerOneTicketStore:
         max_rps: float = 2.0,
         automated_scanning_prohibited: bool = False,
         signal_required: float = 0.0,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         clean_h = validate_hackerone_handle(handle)
         safe_url = validate_hackerone_url(url or f"{HACKERONE_BASE_URL}/{clean_h}")

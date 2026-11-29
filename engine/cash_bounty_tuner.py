@@ -119,6 +119,23 @@ DEFAULT_VERIFIED_BOUNTY_PROGRAMS: Tuple[Dict[str, Any], ...] = (
         "signal_required": -1.0,  # Verified live: OPEN (form unlocked, no signal requirement)
     },
     {
+        "handle": "oppo_bbp",
+        "name": "Oppo Mobile / ColorOS",
+        "url": "https://hackerone.com/oppo_bbp",
+        "offers_bounties": True,
+        "min_bounty_usd": 100.0,
+        "avg_bounty_low_usd": 1000.0,
+        "avg_bounty_high_usd": 5000.0,
+        "resolved_count": 85,
+        "launched_at": "2020-01",
+        "has_source_code_scope": True,
+        "in_scope_repos": ["https://github.com/oppo-source/kernel"],
+        "roe_tier": "in_scope_only_manual_verify",
+        "max_rps": 2.0,
+        "signal_required": 1.0,
+        "min_evidence_standard": 4,  # Level 4: Physical Hardware Artifacts Required
+    },
+    {
         "handle": "vercel",
         "name": "Vercel",
         "url": "https://hackerone.com/vercel",
@@ -334,6 +351,7 @@ class CashEvEvaluation:
     duplicate_risk: Dict[str, Any]
     recommended_route: str  # SUBMIT_NEXT_SLOT | QUEUE_COOL_OFF | RUN_LIVE_POC_FIRST | GITHUB_HARDENING_PR | HOLD_DO_NOT_SUBMIT
     target_ticket_state: str
+    evidence_standard: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -633,7 +651,11 @@ def score_finding_cash_ev(
     slot_cost = max(0.0, float(cooldown_slot_cost_usd)) if offers_bounties else 0.0
     cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
-    # 7. Exact Routing & SQLite Ticket State Decision
+    # 7. Exact Routing & SQLite Ticket State Decision (Enforcing Program Evidence Standard Gate)
+    from engine.evidence_standard_gate import EvidenceStandardGate
+
+    ev_v = EvidenceStandardGate.evaluate(finding, pm)
+
     if stride_v.verdict == "DOCUMENTED_AS_DESIGNED":
         route = "GITHUB_HARDENING_PR" if stride_v.recommended_channel == "github_hardening_pr" else "HOLD_DO_NOT_SUBMIT"
         t_state = "informative_prevented"
@@ -646,6 +668,9 @@ def score_finding_cash_ev(
     elif dedup_gate.gate_verdict in ("HOLD_CROSS_REPORT_DUPLICATE", "HOLD_LIKELY_PATCHED_UPSTREAM"):
         route = "HOLD_DO_NOT_SUBMIT"
         t_state = "duplicate_risk_hold"
+    elif not ev_v.is_eligible:
+        route = ev_v.recommended_route
+        t_state = ev_v.target_ticket_state
     elif not poc_assess.poc_verified_runtime:
         # Mandatory Runtime PoE Execution Barrier:
         # Static code traces alone cannot be submitted; must execute a live runtime PoC
@@ -675,6 +700,7 @@ def score_finding_cash_ev(
         duplicate_risk=dup_dict,
         recommended_route=route,
         target_ticket_state=t_state,
+        evidence_standard=ev_v.to_dict(),
     )
 
 
