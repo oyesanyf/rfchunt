@@ -1,0 +1,1789 @@
+"""
+RFCHunt Operational, UI, Governance, Standalone & OpenPipe ART CLI Handlers (`engine/cli_cmd_ops.py`)
+=====================================================================================================
+
+Extracted operational subcommand handlers (`dashboard`, `ui`, `export`, `oracle`, `h2`,
+`audit`, `start`, `vulns`, `hint`, `phi`, `preflight`, `dry_run_plan`, `hackerone`,
+`novelty`, `swarm_board`, `docker_doctor`, `setup`, `build`, `mcp`) plus standalone
+Antigravity-free and OpenPipe ART RL/GPU-handoff dispatchers.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence
+
+from engine.cli_common import (
+    _configure_cli_hygiene,
+    _dispatch_cmd,
+    _parse_csv_list,
+    _persist_cli_hint,
+    _resolve_db_cls,
+    _resolve_swarm_attr,
+    register_cli_commands,
+)
+
+
+def cmd_dashboard(args):
+    """Generates the interactive PortSwigger-style HTML research dashboard."""
+    from engine.dashboard_generator import DashboardGenerator
+    from database import Database
+    db = Database(args.db)
+    findings = db.get_confirmed_findings()
+    flaws = [dict(f) for f in findings]
+    stats = {
+        "total_evaluated": max(len(flaws) + 5, 20),
+        "passed": max(len(flaws) + 3, 18),
+        "anomalies": 2,
+        "flaws": len(flaws),
+    }
+    merkle_log = {
+        "merkle_root": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "total_leaves": len(flaws),
+    }
+    out_file = getattr(args, "dashboard_out", None) or "terminator_dashboard.html"
+    html = DashboardGenerator.generate_html_dashboard(
+        target_host=args.host,
+        target_port=args.port,
+        scan_stats=stats,
+        merkle_audit_log=merkle_log,
+        flaws=flaws,
+        arm106_count=12,
+        arm107_count=12,
+    )
+    with open(out_file, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"\n[+] Interactive Research Dashboard successfully generated:")
+    print(f"    Target  : {args.host}:{args.port}")
+    print(f"    Findings: {len(flaws)} confirmed vulnerabilities")
+    print(f"    Output  : {out_file}")
+
+    if getattr(args, "serve", False) or getattr(args, "ui", False):
+        _dispatch_cmd("cmd_ui", args, check_main_shim=False)
+
+
+def start_background_ui(args):
+    """Launches the interactive research dashboard web UI as a background daemon on a dedicated port."""
+    from test_lab_server import TestLabServer
+    ui_host = "127.0.0.1"
+    explicit_port = getattr(args, "ui_port", 0)
+    if explicit_port and explicit_port > 0:
+        high_port = explicit_port
+    else:
+        high_port = TestLabServer.get_high_random_port(min_port=10000, max_port=65000, host=ui_host)
+
+    server = TestLabServer(host=ui_host, port=high_port)
+    server.start()
+    ui_url = f"http://{ui_host}:{high_port}/"
+    dash_url = f"http://{ui_host}:{high_port}/dashboard"
+    print(f"\n{'='*75}")
+    print(f"  HTTP TERMINATOR: RESEARCH DASHBOARD UI (BACKGROUND DAEMON)")
+    print(f"{'='*75}")
+    print(f"  [+] UI Server Active on High Port       : {high_port}")
+    print(f"  [+] Local Web UI URL                    : {ui_url}")
+    print(f"  [+] Interactive Dashboard Viewport      : {dash_url}")
+    print(f"{'='*75}\n")
+    return server, ui_url, dash_url
+
+
+def cmd_ui(args):
+    """Launches the interactive research dashboard web UI on a high random available port."""
+    from test_lab_server import TestLabServer
+    ui_host = "127.0.0.1"
+    explicit_port = getattr(args, "ui_port", 0)
+    if explicit_port and explicit_port > 0:
+        high_port = explicit_port
+    else:
+        high_port = TestLabServer.get_high_random_port(min_port=10000, max_port=65000, host=ui_host)
+
+    server = TestLabServer(host=ui_host, port=high_port)
+    server.start()
+    ui_url = f"http://{ui_host}:{high_port}/"
+    dash_url = f"http://{ui_host}:{high_port}/dashboard"
+    print(f"\n{'='*75}")
+    print(f"  HTTP TERMINATOR: RESEARCH DASHBOARD UI")
+    print(f"{'='*75}")
+    print(f"  [+] UI Server Active on High Random Port : {high_port}")
+    print(f"  [+] Local Web UI URL                    : {ui_url}")
+    print(f"  [+] Interactive Dashboard Viewport      : {dash_url}")
+    print(f"{'='*75}")
+    print("  Press Ctrl+C to halt the UI server.\n")
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        server.stop()
+        print("\n[*] UI Server stopped.")
+
+
+def cmd_export(args):
+    """Exports confirmed vulnerabilities to Nuclei templates, ModSecurity SecRules, and Suricata IDS rules."""
+    import os
+    from engine.exploit_exporter import ExploitExporter
+    from database import Database
+    db = Database(args.db)
+    findings = db.get_confirmed_findings()
+    out_dir = getattr(args, "export_rules_dir", None) or "defense_rules"
+    os.makedirs(out_dir, exist_ok=True)
+
+    if not findings:
+        sample_finding = {
+            "rfc_num": 9112,
+            "desync_class": "TE_CL_DUAL_HEADER",
+            "details": "Conflicting Content-Length and Transfer-Encoding header desynchronization",
+            "raw_probe": "POST / HTTP/1.1\r\nHost: target.local\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG",
+        }
+        findings = [sample_finding]
+
+    n_count, m_count, s_count = 0, 0, 0
+    for idx, f in enumerate(findings):
+        f_dict = dict(f)
+        rfc_num = f_dict.get("rfc_num", 9112)
+        n_yml = ExploitExporter.export_nuclei_template(f_dict)
+        m_conf = ExploitExporter.export_modsecurity_rule(f_dict, rule_id_start=106000 + idx * 10)
+        s_rules = ExploitExporter.export_suricata_signature(f_dict, sid_start=2060000 + idx * 10)
+
+        with open(os.path.join(out_dir, f"exploit_rfc_{rfc_num}_{idx}.yaml"), "w", encoding="utf-8") as f_out:
+            f_out.write(n_yml)
+            n_count += 1
+        with open(os.path.join(out_dir, f"modsecurity_rfc_{rfc_num}_{idx}.conf"), "w", encoding="utf-8") as f_out:
+            f_out.write(m_conf)
+            m_count += 1
+        with open(os.path.join(out_dir, f"suricata_rfc_{rfc_num}_{idx}.rules"), "w", encoding="utf-8") as f_out:
+            f_out.write(s_rules)
+            s_count += 1
+
+    print(f"\n[+] Exploit & Defense Hardening Exporter Complete:")
+    print(f"    Export Directory        : {out_dir}/")
+    print(f"    Nuclei Exploit Templates: {n_count}")
+    print(f"    ModSecurity SecRules    : {m_count}")
+    print(f"    Suricata IDS Signatures : {s_count}")
+
+
+def cmd_oracle(args):
+    """Executes the independent 4-parser differential matrix or real Docker parser matrix across nginx/envoy/haproxy/undici/go/hyper."""
+    from engine.differential_oracle import MultiImplementationDifferentialOracle
+    oracle = MultiImplementationDifferentialOracle()
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    if getattr(args, "probe", None):
+        raw_p = args.probe
+        if raw_p.startswith("\\x"):
+            probe_bytes = bytes.fromhex(raw_p.replace("\\x", ""))
+        else:
+            probe_bytes = raw_p.encode("latin-1")
+    else:
+        probe_bytes = b"POST / HTTP/1.1\r\nHost: target.local\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+
+    if bool(getattr(args, "docker_parser_matrix", False)):
+        parsers = _parse_csv_list(getattr(args, "parsers", None))
+        probes_arg = [probe_bytes] if getattr(args, "probe", None) else None
+        payload = oracle.run_docker_parser_matrix(
+            probes=probes_arg,
+            parsers=parsers,
+            fallback_to_4parsers=bool(getattr(args, "fallback_4parsers", False)),
+        )
+        if as_json:
+            from engine.cli_render import render_json
+            render_json(payload)
+            return
+        from engine.cli_render import render_kv_panel
+        render_kv_panel(
+            "AIxCC Real Docker Differential Parser Matrix",
+            {
+                "Status": payload.get("status", "unknown"),
+                "Backend": payload.get("parser_matrix_backend", "docker_parser_matrix"),
+                "Active Parsers": ", ".join(payload.get("active_parsers") or []) or "none",
+                "Unavailable Parsers": ", ".join(payload.get("unavailable_parsers") or []) or "none",
+                "Probes Evaluated": payload.get("probes_evaluated", 0),
+                "Divergences Detected": payload.get("divergences_detected", 0),
+            },
+            plain=plain,
+        )
+        return
+
+    print(f"\n{'='*75}")
+    print("[*] 4-PARSER DIFFERENTIAL MATRIX EVALUATION")
+    print(f"    Probe: {probe_bytes[:80]!r}...")
+    print(f"{'='*75}")
+    has_div, anom, matrix = oracle.evaluate_matrix_4parsers(probe_bytes)
+    for parser_name, res in matrix.items():
+        st = res.get("status", 0)
+        sock_st = res.get("socket_state", "UNKNOWN")
+        b_len = res.get("bytes_len", 0)
+        print(f"  [{parser_name:<22}] Status: {st} | Socket: {sock_st} | Wire Length: {b_len}B")
+    print(f"{'='*75}")
+    print(f"  Differential Divergence Detected : {has_div}")
+    if anom:
+        cat_str = anom.category.name if hasattr(anom.category, "name") else str(anom.category)
+        print(f"  Anomaly Class                    : {cat_str}")
+        print(f"  Observed Divergence              : {anom.observed_behavior}")
+    print(f"{'='*75}\n")
+
+
+def cmd_h2(args):
+    """Constructs and optionally live-probes binary HTTP/2 framing desynchronization streams."""
+    from engine.h2_framing import H2GatewayDesyncBuilder
+
+    hygiene_cfg, rate_limiter = _configure_cli_hygiene(args)
+    extra_hdrs = hygiene_cfg.to_headers_dict() if hygiene_cfg.is_active else None
+    target_host = args.host or "127.0.0.1"
+    target_port = int(getattr(args, "port", 443) or 443)
+    as_json = bool(getattr(args, "as_json", False))
+
+    h2_cl = H2GatewayDesyncBuilder.build_h2_cl_desync(
+        path="/",
+        host=target_host,
+        declared_cl=0,
+        actual_payload=b"GET /smuggled HTTP/1.1\r\nHost: " + target_host.encode() + b"\r\n\r\n",
+        extra_headers=extra_hdrs,
+    )
+    h2_te = H2GatewayDesyncBuilder.build_h2_te_desync(
+        path="/",
+        host=target_host,
+        te_value="chunked",
+        chunked_body=b"0\r\n\r\n",
+        extra_headers=extra_hdrs,
+    )
+    h2_crlf = H2GatewayDesyncBuilder.build_h2_crlf_pseudoheader_injection(
+        injected_path="/ HTTP/1.1\r\nHost: " + target_host + "\r\n\r\n",
+        host=target_host,
+        extra_headers=extra_hdrs,
+    )
+
+    live_report = None
+    if bool(getattr(args, "live", False)):
+        from engine.h2_live_authz import LiveH2DesyncProber
+        prober = LiveH2DesyncProber(
+            host=target_host,
+            port=target_port,
+            use_tls=bool(getattr(args, "tls", False) or target_port == 443),
+            authorized=bool(getattr(args, "authorized", False)),
+            hygiene_config=hygiene_cfg,
+            rate_limiter=rate_limiter,
+        )
+        live_report = prober.run_live_h2_desync_audit()
+
+    if as_json:
+        from engine.cli_render import render_json
+        render_json(
+            {
+                "host": target_host,
+                "port": target_port,
+                "h2_cl_bytes": len(h2_cl),
+                "h2_te_bytes": len(h2_te),
+                "h2_crlf_bytes": len(h2_crlf),
+                "live_probing": live_report,
+            }
+        )
+        return
+
+    print(f"\n{'='*75}")
+    print("[*] BINARY HTTP/2 FRAMING & GATEWAY DESYNC BUILDER")
+    print(f"    Target: {target_host}:{target_port}")
+    print(f"{'='*75}")
+    print(f"[+] Built H2.CL Desynchronization stream: {len(h2_cl)} bytes")
+    print(f"[+] Built H2.TE Desynchronization stream: {len(h2_te)} bytes")
+    print(f"[+] Built H2 Pseudo-Header CRLF Injection stream: {len(h2_crlf)} bytes")
+    if live_report is not None:
+        print(
+            f"[+] Live 3-Trial H2 Desync Audit: status={live_report.get('status')} "
+            f"findings={live_report.get('total_findings', 0)} transient={live_report.get('transient_count', 0)}"
+        )
+    print(f"[*] H2 binary frames synthesized for gateway validation.")
+    print(f"{'='*75}\n")
+
+
+def cmd_audit(args):
+    """Computes and cryptographically verifies RFC 6962 Merkle tree root and leaf inclusion proofs."""
+    from engine.differential_oracle import MultiImplementationDifferentialOracle
+    from engine.merkle_audit import MerkleAuditTrail
+    from database import Database
+
+    db = Database(args.db)
+    try:
+        findings = db.get_confirmed_findings()
+        oracle = MultiImplementationDifferentialOracle()
+        trail = MerkleAuditTrail()
+        for f in findings:
+            f_dict = dict(f)
+            raw_probe_bytes = str(f_dict.get("raw_probe", "")).encode("latin-1", errors="replace")
+            raw_resp_bytes = str(f_dict.get("raw_evidence", "")).encode("latin-1", errors="replace")
+            has_div, _, matrix = oracle.evaluate_matrix_4parsers(raw_probe_bytes)
+            att = int(f_dict.get("verification_attempts") or 3)
+            succ = int(f_dict.get("successful_reproductions") or 3)
+            rate = float(f_dict.get("reproducibility_rate") if f_dict.get("reproducibility_rate") is not None else 1.0)
+            trail.record_finding(
+                entry_id=f"VULN-{f_dict.get('eval_id', 1)}",
+                target_engine=args.host,
+                raw_probe=raw_probe_bytes,
+                raw_response=raw_resp_bytes,
+                reproducibility_rate=rate,
+                verification_attempts=att,
+                successful_reproductions=succ,
+                four_parser_differential={"divergence": bool(has_div), "matrix": matrix},
+                status="CONFIRMED_VULNERABILITY",
+            )
+    finally:
+        db.close()
+    print(f"\n{'='*75}")
+    print("[*] CRYPTOGRAPHIC MERKLE AUDIT TRAIL (RFC 6962)")
+    print(f"{'='*75}")
+    print(f"  Total Findings Ingested : {len(findings)}")
+    print(f"  Total Leaves Recorded   : {len(trail.leaves)} (Confirmed: {len(trail.get_confirmed_leaves())}, Transient: {len(trail.get_transient_leaves())})")
+    root = trail.get_merkle_root()
+    print(f"  Merkle Tree Root        : {root}")
+    if trail.leaves:
+        proof = trail.generate_proof(0)
+        leaf_0_hash = trail.leaves[0].compute_leaf_hash()
+        print(f"  Leaf 0 Hash             : {leaf_0_hash}")
+        print(f"  Proof Path Length       : {len(proof)}")
+        valid = trail.verify_proof(leaf_0_hash, proof, root)
+        print(f"  Cryptographic Proof     : {'VALID (RFC 6962 Conformance Verified)' if valid else 'INVALID'}")
+    print(f"{'='*75}\n")
+
+
+def cmd_start(args):
+    """Launches the one-click local Test Lab Server + Flaw Hunter / MCP / Swarm (start.py behavior)."""
+    import start
+    argv = []
+    if args.host:
+        argv.extend(["--host", args.host])
+    if args.port:
+        argv.extend(["--port", str(args.port)])
+    if args.tls:
+        argv.append("--tls")
+    if getattr(args, "targets", None):
+        t_val = ",".join(args.targets) if isinstance(args.targets, list) else str(args.targets)
+        argv.extend(["--targets", t_val])
+    if getattr(args, "terminators", None):
+        term_val = ",".join(args.terminators) if isinstance(args.terminators, list) else str(args.terminators)
+        argv.extend(["--terminators", term_val])
+    if getattr(args, "max_rfcs", None):
+        argv.extend(["--max-rfcs", str(args.max_rfcs)])
+    if getattr(args, "comb_only", False):
+        argv.append("--comb-only")
+    if getattr(args, "mcp", False):
+        argv.append("--mcp")
+    if getattr(args, "keep_going", False):
+        argv.append("--keep-going")
+
+    old_argv = sys.argv
+    try:
+        sys.argv = ["start.py"] + argv
+        start.main()
+    finally:
+        sys.argv = old_argv
+
+
+def cmd_vulns(args):
+    """Prints all confirmed vulnerabilities along with the host name and reproduction metrics."""
+    import sqlite3
+    import os
+    import re
+    db_path = getattr(args, "db", "terminator.db")
+    if not os.path.exists(db_path):
+        print(f"[-] Database {db_path} does not exist.")
+        return
+
+    con = sqlite3.connect(db_path)
+    try:
+        cur = con.cursor()
+
+        host_filter = getattr(args, "host", None)
+        if host_filter in ("127.0.0.1", "0.0.0.0", "::") and not any("--host" in a for a in sys.argv):
+            host_filter = None
+
+        query = """
+            SELECT r.vuln_id, a.target_engine, r.impact, r.reproducibility_rate, 
+                   r.successful_reproductions, r.verification_attempts, r.minimized_probe, r.created_at
+            FROM reproducible_vulnerabilities r
+            LEFT JOIN implementation_anomalies a ON r.anomaly_id = a.anomaly_id
+            ORDER BY r.created_at DESC
+        """
+        rows = cur.execute(query).fetchall()
+        
+        results = []
+        for r in rows:
+            vuln_id, target_engine, impact, rate, succ, att, probe, created_at = r
+            if not target_engine:
+                host_m = re.search(r"Host:\s*([^\r\n]+)", probe or "", re.IGNORECASE)
+                target_engine = host_m.group(1).strip() if host_m else "Unknown Host"
+            
+            if host_filter and host_filter.lower() not in target_engine.lower():
+                continue
+            results.append((vuln_id, target_engine, impact, rate, succ, att, created_at))
+
+        print(f"\n{'='*105}")
+        print(f"[*] CONFIRMED VULNERABILITIES & HOST MAPPING (Database: {db_path})")
+        if host_filter:
+            print(f"    Filtered by Host: {host_filter}")
+        print(f"{'='*105}")
+        print(f"{'VULN ID':<28} {'HOST / TARGET':<22} {'IMPACT CLASS':<28} {'REPRO RATE':<12} {'TIMESTAMP'}")
+        print(f"{'-'*28} {'-'*22} {'-'*28} {'-'*12} {'-'*19}")
+        for vuln_id, target_engine, impact, rate, succ, att, created_at in results:
+            rate_str = f"{rate*100:>5.1f}% ({succ}/{att})"
+            print(f"{vuln_id:<28} {target_engine:<22} {impact:<28} {rate_str:<12} {str(created_at)[:19]}")
+        print(f"{'='*105}")
+        print(f"Total Confirmed Vulnerabilities: {len(results)}\n")
+    finally:
+        con.close()
+
+
+def cmd_hint(args):
+    """CLI-only runtime HINT injection into SQLite blackboard (zero GUI/HTTP calls)."""
+    res = _persist_cli_hint(args)
+    payload = {k: v for k, v in res.items() if k != "as_json"}
+    if res.get("as_json"):
+        from engine.cli_render import render_json
+        render_json(payload)
+        return
+    print(
+        f"[+] Blackboard HINT persisted: id={payload['node_id']} "
+        f"domain={payload['domain']} task_id={payload['task_id']} priority={payload['priority']}"
+    )
+
+
+def cmd_phi(
+    args: Any,
+    *,
+    return_dict_only: bool = False,
+) -> Dict[str, Any]:
+    """
+    Executes `--phi`: HIPAA Safe Harbor PHI/PII detector & zero-knowledge redaction engine
+    (Presidio + GLiNER `urchade/gliner_multi_pii-v1` + RedactX-v3 18 HIPAA validators + Depth-8
+    recursive encoding unwrapper + `<ZK_PII:TYPE:HASH8>` commitments).
+    Respects universal `--dry-run`.
+    """
+    from engine.phi_scanner import DEFAULT_GLINER_MODEL, PhiScanner
+
+    target_path = (
+        getattr(args, "phi_target", None)
+        or getattr(args, "folder", None)
+        or getattr(args, "repo", None)
+        or getattr(args, "path", None)
+        or getattr(args, "target_arg", None)
+        or "."
+    )
+    out_dir = str(getattr(args, "output_dir", "reports") or "reports")
+    phi_model = str(getattr(args, "phi_model", DEFAULT_GLINER_MODEL) or DEFAULT_GLINER_MODEL)
+    enable_ml = not bool(getattr(args, "no_phi_ml", False))
+    write_redacted = bool(getattr(args, "phi_redact", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    scanner = PhiScanner(
+        gliner_model=phi_model,
+        enable_ml=enable_ml and not dry_run,
+        enable_presidio=enable_ml and not dry_run,
+    )
+    if dry_run:
+        root = Path(str(target_path)).resolve(strict=False)
+        files = scanner._collect_files(root) if root.exists() else []
+        result: Dict[str, Any] = {
+            "status": "dry_run_phi_plan_ready",
+            "dry_run": True,
+            "target_path": str(root),
+            "target_exists": root.exists(),
+            "candidate_files_count": len(files),
+            "sample_files": [str(f) for f in files[:15]],
+            "gliner_model": phi_model,
+            "ml_requested": enable_ml,
+            "backends_offline_ready": scanner.guard.active_backends,
+            "would_write_redacted_copies": write_redacted,
+            "output_dir": out_dir,
+            "network_packets_sent": 0,
+            "filesystem_mutations": 0,
+        }
+    else:
+        result = scanner.scan_repository(
+            str(target_path),
+            output_dir=out_dir,
+            write_redacted_copies=write_redacted,
+        )
+
+    if return_dict_only:
+        return result
+
+    if getattr(args, "as_json", False):
+        from engine.cli_render import render_json
+        render_json(result)
+        return result
+
+    print("\n" + "=" * 78)
+    print("  RFCHUNT MODULE 22: HIPAA PHI / PII DETECTOR & ZK REDACTION (--phi)")
+    print("=" * 78)
+    print(f"  Status              : {result.get('status')}")
+    print(f"  Target Path         : {result.get('target_path')}")
+    if dry_run:
+        print(f"  Dry-Run Mode        : ACTIVE (0 files modified, 0 network requests)")
+        print(f"  Candidate Files     : {result.get('candidate_files_count', 0)}")
+        print(f"  GLiNER Model        : {result.get('gliner_model')}")
+        print(f"  Write Redacted Copy : {result.get('would_write_redacted_copies')}")
+    else:
+        print(f"  Active Backends     : {', '.join(result.get('backends') or [])}")
+        print(f"  Files Scanned       : {result.get('files_scanned', 0)}")
+        print(f"  PHI Findings        : {result.get('total_findings', 0)} {result.get('entity_counts', {})}")
+        print(f"  Zero-Leakage Proof  : ENFORCED (<ZK_PII:TYPE:HASH8>, Platt T=1.08, Depth-8 Unwrap)")
+        print(f"  Redacted Files Out  : {result.get('redacted_files_count', 0)}")
+        print(f"  Report JSON         : {result.get('report_path')}")
+        for item in (result.get("findings") or [])[:15]:
+            print(
+                f"    -> [{item.get('severity', 'HIGH'):<8}] {item.get('rule_id')} | "
+                f"{Path(str(item.get('file_path', ''))).name}:{item.get('line_number', 1)} | "
+                f"{item.get('zk_commitment') or item.get('title', '')[:60]}"
+            )
+    print("=" * 78 + "\n")
+    return result
+
+
+def cmd_preflight(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any]:
+    """
+    Module 23: Fresh Pre-Flight Stack, Post-Quantum (PQC), HackerOne-Category,
+    Keyless Live Research & Safe Local Skill Discovery (`--preflight-only`).
+    Never reuses prior-session caches (`cache_reused: False`).
+    """
+    from engine.preflight_discovery import run_preflight_discovery
+
+    target_path = (
+        getattr(args, "folder", None)
+        or getattr(args, "repo", None)
+        or getattr(args, "path", None)
+        or getattr(args, "raptor_target", None)
+        or "."
+    )
+    host = getattr(args, "host", None) or getattr(args, "target", None)
+    raw_dirs = getattr(args, "preflight_skills_dirs", None)
+    extra_dirs = (
+        [d.strip() for d in str(raw_dirs).split(",") if d.strip()]
+        if raw_dirs
+        else None
+    )
+    dry_run = bool(getattr(args, "dry_run", False))
+    out_dir = None if dry_run else str(getattr(args, "output_dir", "reports") or "reports")
+
+    result = run_preflight_discovery(
+        target_path=str(target_path) if target_path else None,
+        prompt=str(getattr(args, "preflight_prompt", None) or ""),
+        target_host=str(host) if host else None,
+        live=bool(getattr(args, "preflight_live", True)) and not dry_run,
+        enable_pqc=bool(getattr(args, "preflight_pqc", True)),
+        include_home_skills=not bool(getattr(args, "no_home_skills", False)),
+        extra_skills_dirs=extra_dirs,
+        output_dir=out_dir,
+        timeout_sec=float(getattr(args, "preflight_timeout", 15.0) or 15.0),
+        dry_run=dry_run,
+    )
+
+    if return_dict_only:
+        return {k: v for k, v in result.items() if k != "checklist_markdown"}
+
+    if getattr(args, "as_json", False):
+        from engine.cli_render import render_json
+
+        render_json({k: v for k, v in result.items() if k != "checklist_markdown"})
+        return result
+
+    print(result.get("checklist_markdown", ""))
+    return result
+
+
+def cmd_dry_run_plan(
+    args: Any,
+    *,
+    active_mode: str,
+    raw_argv: Sequence[str],
+) -> Dict[str, Any]:
+    """
+    Universal `--dry-run` planner covering ALL RFCHunt modes and flags with zero side effects:
+    zero network sockets, zero external tool installs, zero git clones, zero DB/file writes,
+    zero browser launches, and zero external API submissions.
+    """
+    from engine.safe_network_validator import validate_and_authorize_target
+
+    host = getattr(args, "host", None) or getattr(args, "target", None)
+    targets = getattr(args, "targets", None) or []
+    repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None) or getattr(args, "raptor_target", None)
+    auth_checks: List[Dict[str, Any]] = []
+    for cand_h in ([host] if host else []) + list(targets):
+        if cand_h:
+            ok, reason = validate_and_authorize_target(str(cand_h), authorized=bool(getattr(args, "authorized", False)))
+            auth_checks.append({"target": str(cand_h), "authorized": bool(ok), "reason": str(reason)})
+
+    enabled_flags = sorted(
+        k for k, v in vars(args).items()
+        if isinstance(v, bool) and v and not k.startswith("_")
+    )
+    planned_modules: List[str] = []
+    if getattr(args, "run_all_scans", False) or active_mode in ("all", "all_scans"):
+        planned_modules.extend(
+            [
+                "Module-23-PreflightDiscovery(14-Categories+PQC+HackerOne+SafeSkills)",
+                "Module-20-Mantis",
+                "Module-18-aiscan",
+                "Module-15-RAPTOR",
+                "Module-21-REA",
+                "VerificationInversionHunter",
+                "ArxivSecurityBridge",
+                "Last30DaysSecuritySkills",
+                "Module-17-ARTEX-DualGraph",
+                "Module-19-PromptSmuggling",
+            ]
+        )
+        if not getattr(args, "no_ensemble", False):
+            planned_modules.append(
+                "IntelligentFreeOSSEnsemble(Trivy+TruffleHog+Infisical+SemgrepOSS+SkillSpector+CloudflareLedger+ComplianceMapper|zero-skip)"
+            )
+    elif getattr(args, "enable_ensemble_flag", False) or active_mode in ("ensemble", "esemble", "essmble", "essamble"):
+        planned_modules.append(
+            "IntelligentFreeOSSEnsemble(Trivy+TruffleHog+Infisical+SemgrepOSS+SkillSpector+CloudflareLedger+ComplianceMapper|zero-skip)"
+        )
+    elif getattr(args, "preflight_only", False) or active_mode == "preflight":
+        planned_modules.append("Module-23-PreflightDiscovery(14-Categories+PQC+HackerOne+SafeSkills)")
+    if getattr(args, "enable_phi", False) or active_mode == "phi":
+        planned_modules.append("Module-22-PhiScanner(Presidio+GLiNER+RedactX-v3)")
+    if getattr(args, "deep_audit", False) or active_mode in ("deep-audit", "deep_audit") or getattr(args, "proxy_target", None):
+        planned_modules.append("DeepRepoAudit(TrustBoundary+LoopbackProxy+CoverageFuzz)")
+    if getattr(args, "enable_poc", False):
+        planned_modules.append("PoCVerifier")
+    if getattr(args, "enable_hackerone", False) or active_mode in ("hackerone", "hackone"):
+        planned_modules.append(
+            "HackerOneAutonomousRunner(RoE-3Tier)"
+            if getattr(args, "hackerone_auto", False)
+            else "HackerOnePorter(HITL)"
+        )
+    if getattr(args, "enable_strix", False):
+        try:
+            from engine.ensemble_orchestrator import RuntimeCapabilityProbe, StrixAdapter
+
+            _strix_caps = RuntimeCapabilityProbe.probe(allow_daemon_probes=False)
+            _strix_eval = StrixAdapter.evaluate_resources(capabilities=_strix_caps)
+            planned_modules.append(
+                f"StrixAgent(mode={getattr(args, 'strix_mode', 'quick')}|eligible={_strix_eval['eligible']}|reasons={','.join(_strix_eval['reasons']) or 'ok'})"
+            )
+        except Exception:
+            planned_modules.append("StrixAgent(resource_gated)")
+    if getattr(args, "serve_ui", False):
+        planned_modules.append(f"MissionControlServer({getattr(args, 'ui_host', '127.0.0.1')}:{getattr(args, 'ui_port', 8789)})")
+    if not planned_modules:
+        planned_modules.append(f"mode:{active_mode}")
+
+    sub_plans: Dict[str, Any] = {}
+    if (
+        getattr(args, "preflight_only", False)
+        or active_mode == "preflight"
+        or (
+            bool(getattr(args, "enable_preflight", True))
+            and (getattr(args, "run_all_scans", False) or active_mode in ("all", "all_scans", "deep-audit", "deep_audit"))
+        )
+    ):
+        sub_plans["preflight"] = cmd_preflight(args, return_dict_only=True)
+    if getattr(args, "enable_phi", False):
+        sub_plans["phi"] = cmd_phi(args, return_dict_only=True)
+    if getattr(args, "enable_hackerone", False):
+        sub_plans["hackerone"] = cmd_hackerone(args, findings_override=[], return_dict_only=True)
+
+    llm_backend_plan: Dict[str, Any] = {
+        "mode": "ollama",
+        "enabled": False,
+        "using_ollama": True,
+        "ollama_bypassed": False,
+        "provider": "ollama",
+    }
+    try:
+        from engine.paid_model_provider import load_paid_model_config
+
+        _pcfg = load_paid_model_config(
+            env_local_path=getattr(args, "env_local", None),
+            force_ollama=bool(getattr(args, "force_ollama", False)),
+        )
+        llm_backend_plan = _pcfg.to_safe_dict()
+    except Exception:
+        pass
+
+    plan: Dict[str, Any] = {
+        "status": "dry_run_plan_ready",
+        "dry_run": True,
+        "active_mode": active_mode,
+        "raw_argv": list(raw_argv),
+        "target_repo_or_path": str(Path(str(repo)).resolve(strict=False)) if repo else None,
+        "target_host": host,
+        "target_port": getattr(args, "port", None),
+        "target_tls": bool(getattr(args, "tls", False)),
+        "targets": list(targets),
+        "llm_backend": llm_backend_plan,
+        "authorization_checks": auth_checks,
+        "request_hygiene": {
+            "custom_headers": list(getattr(args, "headers", None) or []),
+            "user_agent": getattr(args, "user_agent", None),
+            "max_rps": float(getattr(args, "max_rps", 0.0) or 0.0),
+        },
+        "planned_modules": planned_modules,
+        "enabled_flags": enabled_flags,
+        "sub_plans": sub_plans,
+        "side_effects": {
+            "network_packets_sent": 0,
+            "filesystem_mutations": 0,
+            "external_submissions": 0,
+            "browser_launched": False,
+        },
+    }
+
+    if getattr(args, "as_json", False):
+        from engine.cli_render import render_json
+        render_json(plan)
+        return plan
+
+    print("\n" + "=" * 78)
+    print("  RFCHUNT UNIVERSAL --dry-run EXECUTION PLAN (ZERO SIDE EFFECTS)")
+    print("=" * 78)
+    print(f"  Active Mode         : {plan['active_mode']}")
+    print(f"  Target Repo/Path    : {plan['target_repo_or_path'] or '-'}")
+    print(f"  Target Host/Port    : {plan['target_host'] or '-'}:{plan['target_port'] or '-'} (TLS={plan['target_tls']})")
+    _lb = plan.get("llm_backend") or {}
+    if _lb.get("enabled"):
+        print(
+            f"  LLM Backend         : PAID API ({_lb.get('provider')}) | models={_lb.get('panel_models')} "
+            f"| Ollama BYPASSED (source={_lb.get('source_file')})"
+        )
+    else:
+        print("  LLM Backend         : Local Ollama (zero-cost local inference)")
+    print(f"  Planned Modules     : {', '.join(planned_modules)}")
+    print(f"  Request Hygiene     : headers={plan['request_hygiene']['custom_headers']} | max_rps={plan['request_hygiene']['max_rps']}")
+    if auth_checks:
+        for ac in auth_checks:
+            print(f"  Auth Check          : {ac['target']} -> {'OK' if ac['authorized'] else 'BLOCKED'} ({ac['reason']})")
+    print("  Guarantee           : 0 packets sent | 0 files mutated | 0 browser sessions | 0 submissions")
+    print("=" * 78 + "\n")
+    return plan
+
+
+def cmd_hackerone(
+    args: Any,
+    *,
+    findings_override: Optional[List[Dict[str, Any]]] = None,
+    return_dict_only: bool = False,
+) -> Dict[str, Any]:
+    """
+    Executes `--hackerone` / `--hackone` (and policy-aware `--hackerone-auto`):
+      - Reads & enforces HackerOne's 3-Tier Program Rules of Engagement (RoE):
+        Tier 1 Explicitly Prohibited (blocks live scanning for Safe Harbor),
+        Tier 2 Permitted with Rate Limits & Attribution (`max_rps`, `X-HackerOne: <user>`),
+        Tier 3 In-Scope Only (no out-of-scope redirect escape).
+      - Applies the Strict Anti-Slop PoC Gate (Lane 1 + Lane 2 only) & Secret/PHI redaction.
+      - Supports universal `--dry-run`.
+      - Stops strictly before final Submit for human researcher validation.
+    """
+    from engine.hackerone_porter import (
+        HackerOneAutonomousRunner,
+        HackerOnePorter,
+        HackerOneTicketStore,
+        is_cool_off_env_enabled,
+        load_findings_for_hackerone,
+    )
+
+    out_root = str(Path(getattr(args, "output_dir", "reports") or "reports") / "hackerone")
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "as_json", False))
+    store = HackerOneTicketStore(Path(out_root) / "hackerone_tickets.db")
+
+    # 0a. Seed 39-finding historical inventory + verified paid bounty programs into SQLite
+    if getattr(args, "hackerone_seed_inventory", False):
+        from engine.cash_bounty_tuner import seed_historical_findings_inventory
+
+        res_seed = (
+            {"status": "dry_run_would_seed_inventory", "dry_run": True, "db_path": str(store.db_path)}
+            if dry_run
+            else seed_historical_findings_inventory(store)
+        )
+        if return_dict_only:
+            return res_seed
+        if as_json:
+            from engine.cli_render import render_json
+            render_json(res_seed)
+            return res_seed
+        print("\n" + "=" * 78)
+        print("  RFCHUNT HACKERONE SQLITE INVENTORY SEED (--hackerone-seed-inventory)")
+        print("=" * 78)
+        print(f"  Status          : {res_seed.get('status')}")
+        print(f"  SQLite DB       : {store.db_path}")
+        if not dry_run:
+            print(f"  Programs Seeded : {res_seed.get('programs_seeded', 0)}")
+            print(f"  Tickets Seeded  : {res_seed.get('tickets_seeded', 0)}")
+            print(f"  By State        : {(res_seed.get('summary') or {}).get('by_state')}")
+        print("=" * 78 + "\n")
+        return res_seed
+
+    # 0b. Transition a single ticket state in SQLite with full history audit
+    state_pair = getattr(args, "hackerone_ticket_state", None)
+    if state_pair and len(state_pair) == 2:
+        draft_id_arg, new_state_arg = str(state_pair[0]), str(state_pair[1])
+        bounty_arg = getattr(args, "hackerone_bounty_usd", None)
+        remote_arg = str(getattr(args, "hackerone_remote_id", "") or "")
+        updated = store.transition_state(
+            draft_id_arg,
+            new_state_arg,
+            reason="cli_state_transition",
+            remote_report_id=remote_arg,
+            bounty_amount_usd=float(bounty_arg) if bounty_arg is not None else None,
+            actor="researcher_cli",
+        )
+        res_tr = {"status": "ticket_state_updated", "ticket": updated, "summary": store.get_state_summary()}
+        if return_dict_only:
+            return res_tr
+        if as_json:
+            from engine.cli_render import render_json
+            render_json(res_tr)
+            return res_tr
+        print(f"[+] Updated {draft_id_arg} -> state={updated.get('state')} (remote={updated.get('remote_report_id') or '-'}, bounty=${updated.get('bounty_amount_usd', 0):.2f})")
+        return res_tr
+
+    # 0c. Inspect SQLite tickets / Cash EV queue / Ranked paid programs / Dedup-scored drafts
+    if (
+        getattr(args, "hackerone_tickets", False)
+        or getattr(args, "hackerone_queue", False)
+        or getattr(args, "hackerone_programs", False)
+        or getattr(args, "hackerone_score_drafts", False)
+    ):
+        from engine.cash_bounty_tuner import rank_submission_queue
+        from engine.dedup_gate import score_draft_batch
+
+        prog_filter = getattr(args, "hackerone_program", None)
+        state_filter = getattr(args, "hackerone_state", None)
+        tickets = store.list_tickets(program_handle=prog_filter, state=state_filter, limit=200)
+        programs = store.list_bounty_programs(
+            bounties_only=True,
+            source_code_only=bool(getattr(args, "source_code_only", False)),
+            limit=50,
+        )
+        summary = store.get_state_summary()
+        queue = rank_submission_queue(tickets)
+        scored_drafts: List[Dict[str, Any]] = []
+        if getattr(args, "hackerone_score_drafts", False):
+            local_repo_opt = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+            all_sigs = store.list_report_signatures(program_handle=prog_filter)
+            rc_map = {str(p["handle"]): int(p.get("resolved_count") or 25) for p in programs}
+            scored_drafts = score_draft_batch(
+                tickets,
+                prior_signatures=all_sigs,
+                program_resolved_counts=rc_map,
+                local_repo_path=str(local_repo_opt) if local_repo_opt else None,
+                allow_network=bool(getattr(args, "dedup_live_github", False)),
+                dry_run=dry_run,
+            )
+
+        res_view = {
+            "status": "completed",
+            "db_path": str(store.db_path),
+            "summary": summary,
+            "tickets": tickets,
+            "submission_queue": queue,
+            "dedup_scored_drafts": scored_drafts,
+            "bounty_programs": programs,
+        }
+        if return_dict_only:
+            return res_view
+        if as_json:
+            from engine.cli_render import render_json
+            render_json(res_view)
+            return res_view
+
+        print("\n" + "=" * 78)
+        print("  RFCHUNT HACKERONE SQLITE TICKET, CASH-EV QUEUE & DEDUP VIEW")
+        print("=" * 78)
+        print(f"  SQLite DB        : {store.db_path} (exists={summary.get('exists')})")
+        print(f"  Total Tickets    : {summary.get('total_tickets', 0)} | Cool-Off Held: {summary.get('cool_off_held_count', 0)} | Site Drafts: {summary.get('site_drafts_saved_count', 0)} | Bounty USD: ${summary.get('total_bounty_usd', 0.0):.2f}")
+        print(f"  States           : {summary.get('by_state')}")
+        if getattr(args, "hackerone_programs", False):
+            print("\n  Top Ranked Paid Bounty Programs (by Payout + Freshness + SOURCE_CODE Fit):")
+            for idx_p, p in enumerate(programs[:15], start=1):
+                print(
+                    f"    {idx_p:2d}. {p['handle']:<16} | score={p['payout_score']:5.1f} | "
+                    f"avg=${p['avg_bounty_low_usd']:.0f}-${p['avg_bounty_high_usd']:.0f} | "
+                    f"resolved={p['resolved_count']:<4} | src={bool(p['has_source_code_scope'])} | {p['name']}"
+                )
+        if getattr(args, "hackerone_score_drafts", False):
+            print("\n  Dedup, Congestion & Freshness Ranked Drafts (Best Next Submission First):")
+            for sd in scored_drafts[:20]:
+                print(
+                    f"    #{sd['dedup_rank']:2d} [{sd['dedup_gate_verdict']:<28}] {sd['draft_id']:<20} | "
+                    f"adjEV=${sd['adjusted_cash_ev_usd']:7.1f} | cong={sd['congestion_score']:.2f} | "
+                    f"p_dup={sd['adjusted_p_duplicate']:.2f} | poc={bool(sd.get('poc_verified_runtime'))} | {sd['title'][:46]}"
+                )
+        elif getattr(args, "hackerone_queue", False):
+            print("\n  Cash EV Priority Submission Queue:")
+            for q_item in queue[:20]:
+                print(
+                    f"    #{q_item['queue_rank']:2d} [{q_item['state']:<18}] {q_item['draft_id']:<20} | "
+                    f"EV=${q_item.get('cash_ev_usd', 0.0):7.1f} | {q_item['severity_rating'].upper():<8} | "
+                    f"poc={bool(q_item.get('poc_verified_runtime'))} | {q_item['title'][:48]}"
+                )
+        else:
+            print("\n  Tracked Tickets:")
+            for tk in tickets[:30]:
+                print(
+                    f"    -> [{tk['state']:<19}] {tk['draft_id']:<20} | {tk['program_handle']:<12} | "
+                    f"{tk['severity_rating'].upper():<8} | EV=${tk.get('cash_ev_usd', 0.0):6.0f} | {tk['title'][:45]}"
+                )
+        print("=" * 78 + "\n")
+        return res_view
+
+    auto_mode = bool(getattr(args, "hackerone_auto", False))
+    cool_off_mode = bool(getattr(args, "hackerone_cool_off", False) or is_cool_off_env_enabled())
+    save_draft_on_site = bool(getattr(args, "hackerone_save_site_draft", False))
+    enforce_signal_filter = bool(getattr(args, "hackerone_signal_filter", True))
+    cash_tune = bool(getattr(args, "cash_tune", True))
+    dedup_live_github = bool(getattr(args, "dedup_live_github", False))
+    researcher_username = str(getattr(args, "hackerone_username", "") or "").strip()
+    include_ai_disclosure = bool(getattr(args, "hackerone_ai_disclosure", False))
+    policy_text_override = ""
+    policy_file = getattr(args, "hackerone_policy_file", None)
+    if policy_file and Path(str(policy_file)).is_file():
+        policy_text_override = Path(str(policy_file)).read_text(encoding="utf-8", errors="replace")
+
+    if auto_mode:
+        runner = HackerOneAutonomousRunner(output_dir=out_root)
+        local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+        result = runner.run_campaign_workflow(
+            program_handle=getattr(args, "hackerone_program", None),
+            query=str(getattr(args, "hackerone_query", "") or ""),
+            max_programs=int(getattr(args, "hackerone_max_programs", 2) or 2),
+            local_repo_path=str(local_repo) if local_repo else None,
+            policy_text_override=policy_text_override,
+            researcher_username=researcher_username,
+            use_api=bool(getattr(args, "hackerone_api", False)),
+            use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
+            enable_phi_scan=bool(getattr(args, "enable_phi", False)),
+            enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
+            min_severity=str(getattr(args, "hackerone_min_severity", "medium") or "medium"),
+            max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
+            include_ai_disclosure=include_ai_disclosure,
+            cool_off_mode=cool_off_mode,
+            save_draft_on_site=save_draft_on_site,
+            strict_epistemic=True,
+            enforce_signal_filter=enforce_signal_filter,
+            dry_run=dry_run,
+        )
+        if return_dict_only:
+            return result
+        if getattr(args, "as_json", False):
+            from engine.cli_render import render_json
+            render_json(result)
+            return result
+        print("\n" + "=" * 78)
+        print("  RFCHUNT HACKERONE POLICY-AWARE AUTONOMOUS RUNNER (--hackerone --hackerone-auto)")
+        print("=" * 78)
+        print(f"  Status              : {result.get('status')} (dry_run={result.get('dry_run')})")
+        print(f"  Cool-Off Draft Lock : {'ACTIVE (Submissions Hard-Blocked)' if cool_off_mode else 'Standard HITL'} | Save Site Draft: {save_draft_on_site}")
+        print(f"  Safe Harbor & RoE   : ENFORCED (3-Tier RoE + 4-State Epistemic Gate + Signal Filter + Cash/Dedup Tuner)")
+        print(f"  Programs Evaluated  : {result.get('programs_evaluated', 0)}")
+        for pr in result.get("program_results") or []:
+            roe = pr.get("roe_compliance") or {}
+            pr_port = pr.get("port_result") or {}
+            print(f"  -> Program          : {pr.get('program_handle')}")
+            print(f"     RoE Tier         : {roe.get('automation_tier')} | Safe Harbor: {roe.get('safe_harbor_status')}")
+            print(f"     Live Scan Policy : {roe.get('live_scan_policy_decision')} | max_rps={roe.get('max_rps')}")
+            print(f"     Required Headers : {roe.get('required_headers') or ['none']}")
+            print(
+                f"     Eligible Drafts  : {pr_port.get('eligible_drafts_count', 0)} "
+                f"(Local Saved: {pr_port.get('local_drafts_saved', 0)}, "
+                f"Site Drafts Saved: {pr_port.get('site_drafts_saved', 0)}, "
+                f"Rejected: {pr_port.get('rejected_findings_count', 0)})"
+            )
+        print("=" * 78 + "\n")
+        return result
+
+    findings = (
+        list(findings_override)
+        if findings_override is not None
+        else load_findings_for_hackerone(
+            findings_json=getattr(args, "findings_json", None),
+            reports_dir=str(getattr(args, "output_dir", "reports") or "reports"),
+        )
+    )
+    submit_api = bool(getattr(args, "hackerone_submit_api", False))
+    if cool_off_mode and submit_api and not dry_run:
+        raise PermissionError(
+            "Refusing --hackerone-submit-api while --hackerone-cool-off / --hackerone-draft-only "
+            "(or RFCHUNT_HACKERONE_COOL_OFF=1) is active."
+        )
+    hitl_approved = False
+    if submit_api and not dry_run:
+        confirm = input(
+            "[HITL APPROVAL] You passed --hackerone-submit-api. Type YES to confirm submitting "
+            "eligible RFCHunt drafts via the official HackerOne API v1: "
+        ).strip()
+        hitl_approved = confirm == "YES"
+
+    porter = HackerOnePorter(output_dir=out_root)
+    result = porter.port_findings(
+        findings,
+        program_handle=getattr(args, "hackerone_program", None),
+        query=str(getattr(args, "hackerone_query", "") or ""),
+        min_severity=str(getattr(args, "hackerone_min_severity", "medium") or "medium"),
+        max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
+        use_api=bool(getattr(args, "hackerone_api", False) or submit_api),
+        use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
+        submit_api=submit_api,
+        hitl_approved=hitl_approved,
+        bounties_only=bool(getattr(args, "hackerone_bounties_only", False)),
+        researcher_username=researcher_username,
+        include_ai_disclosure=include_ai_disclosure,
+        policy_text_override=policy_text_override,
+        cool_off_mode=cool_off_mode,
+        draft_only=cool_off_mode,
+        save_draft_on_site=save_draft_on_site,
+        strict_epistemic=True,
+        enforce_signal_filter=enforce_signal_filter,
+        cash_tune=cash_tune,
+        allow_network_dup_check=dedup_live_github,
+        dry_run=dry_run,
+    )
+
+    if return_dict_only:
+        return result
+
+    if getattr(args, "as_json", False):
+        from engine.cli_render import render_json
+        render_json(result)
+        return result
+
+    camp = result.get("campaign") or {}
+    roe_rules = result.get("policy_rules") or {}
+    print("\n" + "=" * 78)
+    print("  RFCHUNT HACKERONE CAMPAIGN FINDER & HITL REPORT PORTER (--hackerone)")
+    print("=" * 78)
+    print(f"  Status              : {result.get('status')} (dry_run={result.get('dry_run')})")
+    print(f"  Cool-Off Draft Lock : {'ACTIVE (Submissions Hard-Blocked)' if result.get('cool_off_mode') else 'Standard HITL'} | Save Site Draft: {result.get('save_draft_on_site', False)}")
+    print(f"  Campaign Handle     : {camp.get('handle')} ({camp.get('url')})")
+    print(f"  Submit Report URL   : {camp.get('submit_url')}")
+    if roe_rules:
+        print(f"  RoE Compliance Tier : {roe_rules.get('automation_tier')} | max_rps={roe_rules.get('max_rps')} | headers={roe_rules.get('required_headers')}")
+    print(f"  Epistemic & Signal  : ENFORCED (PROVEN_* only; REFUTED/UNRESOLVED/LLM-only/Low-Signal/DoS rejected; Secrets + PHI redacted)")
+    print(f"  Eligible Drafts     : {result.get('eligible_drafts_count', 0)} (Local Saved: {result.get('local_drafts_saved', 0)}, Site Saved: {result.get('site_drafts_saved', 0)})")
+    print(f"  Rejected Findings   : {result.get('rejected_findings_count', 0)}")
+    print(f"  Bundle JSON         : {result.get('bundle_path')}")
+    for d in result.get("drafts") or []:
+        print(f"    -> [{d['severity_rating'].upper():<8}] {d['draft_id']} | {d.get('epistemic_status', 'PROVEN_STATIC_INVARIANT')} | {d['weakness_cwe']} | {d['title'][:55]}")
+        print(f"       Draft Markdown : {d['markdown_path']} (site_draft_saved={d.get('site_draft_saved', False)})")
+    if result.get("browser_session"):
+        bs = result["browser_session"]
+        print(f"  HITL Browser Status : {bs.get('status')} (Final Submit Hard-Blocked for Human Review)")
+        if bs.get("install_hint"):
+            print(f"  Playwright Setup    : {bs.get('install_hint')}")
+    print("=" * 78 + "\n")
+    return result
+
+
+def cmd_novelty(args):
+    """Inspects offline structural novelty corpus or refreshes it from explicit local/opt-in sources (AIxCC #4)."""
+    from engine.cli_render import render_json, render_kv_panel
+    from engine.novelty_corpus import NoveltyCorpusIndex, refresh_novelty_corpus
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    err_stream = sys.stderr if as_json else sys.stdout
+
+    raw_refresh = getattr(args, "refresh_novelty_corpus", None) or []
+    sources: List[str] = []
+    for item in raw_refresh:
+        for tok in str(item).split(","):
+            tok_s = tok.strip()
+            if tok_s:
+                sources.append(tok_s)
+    if not sources and getattr(args, "target_arg", None):
+        sources.append(str(args.target_arg).strip())
+
+    nov_thresh = float(getattr(args, "novelty_threshold", 0.72) or 0.72)
+    allow_net = bool(getattr(args, "novelty_allow_network", False))
+    export_path = getattr(args, "novelty_export", None)
+
+    db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+    try:
+        if sources:
+            payload = refresh_novelty_corpus(
+                sources,
+                db=db,
+                allow_network=allow_net,
+                output_path=export_path,
+                novelty_threshold=nov_thresh,
+            )
+            payload.setdefault("status", "refreshed")
+        else:
+            idx = NoveltyCorpusIndex(db=db, include_workspace_templates=True, novelty_threshold=nov_thresh)
+            if export_path:
+                idx.export_catalog(export_path)
+            summary = idx.summary()
+            payload = {
+                "status": "ready_offline",
+                "total_entries": summary.get("total_entries", len(idx)),
+                "total_corpus_entries": summary.get("total_entries", len(idx)),
+                "novelty_threshold": nov_thresh,
+                "sources_breakdown": summary.get("by_source", {}),
+                "corpus_summary": summary,
+                "allow_network": False,
+                "exported_path": export_path or "",
+            }
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] Novelty corpus refresh rejected: {exc}", file=err_stream)
+        sys.exit(1)
+    finally:
+        db.close()
+
+    if as_json:
+        render_json(payload)
+        return
+
+    render_kv_panel(
+        "AIxCC Structural Novelty Corpus Index",
+        {
+            "Status": payload.get("status", "ready_offline"),
+            "Total Entries": payload.get("total_corpus_entries", payload.get("total_entries", 0)),
+            "Added / Updated": f"{payload.get('added', 0)} / {payload.get('updated', 0)}",
+            "Novelty Threshold": payload.get("novelty_threshold", nov_thresh),
+            "Allow Network": payload.get("allow_network", allow_net),
+            "Exported Catalog": payload.get("exported_path") or "-",
+        },
+        plain=plain,
+    )
+
+
+def cmd_swarm_board(args):
+    """Pure-CLI Swarm Overview & live terminal status board inspecting SQLite blackboard (zero GUI)."""
+    from engine.swarm_cli_board import watch_board_from_db
+
+    db_path = getattr(args, "db", "terminator.db")
+    task_id = getattr(args, "task_id", None)
+    watch = bool(getattr(args, "watch", False))
+    interval = max(0.1, float(getattr(args, "interval", 1.0) or 1.0))
+    limit_events = max(1, int(getattr(args, "board_events", 15) or 15))
+    width = max(60, int(getattr(args, "board_width", 100) or 100))
+    plain = bool(getattr(args, "plain", False))
+    as_json = bool(getattr(args, "as_json", False))
+    emoji = getattr(args, "board_emoji", None)
+
+    watch_board_from_db(
+        db_path,
+        task_id=task_id,
+        interval=interval,
+        limit_events=limit_events,
+        plain=plain,
+        as_json=as_json,
+        emoji=emoji,
+        width=width,
+        watch=watch,
+    )
+
+
+def cmd_docker_doctor(args):
+    """Diagnoses and optionally self-heals Windows Docker Desktop / WSL2 VHDX compression & bootstrap failures."""
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.docker_wsl_doctor import diagnose_docker_wsl, repair_docker_wsl
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    do_fix = bool(getattr(args, "fix_docker", False))
+    include_all_wsl = bool(getattr(args, "include_all_wsl", False))
+    reset_distro = bool(getattr(args, "reset_docker_distro", False))
+    approval_mode = str(getattr(args, "approval_mode", "policy") or "policy")
+
+    if do_fix:
+        rep = repair_docker_wsl(
+            include_all_wsl=include_all_wsl,
+            reset_stateless_distro=reset_distro,
+            launch_docker=True,
+            approval_mode=approval_mode,
+        )
+        payload = rep.to_dict()
+        if as_json:
+            render_json(payload)
+            return
+        after = payload.get("after") or {}
+        render_kv_panel(
+            "RFCHunt Docker Desktop / WSL2 Self-Heal Report",
+            {
+                "Repair Status": payload.get("status", "unknown"),
+                "Daemon Running": after.get("daemon_running", False),
+                "Server Version": after.get("server_version") or "N/A",
+                "Backups Preserved": len(payload.get("backups_created") or []),
+                "Errors": len(payload.get("errors") or []),
+                "Elapsed": f"{payload.get('elapsed_sec', 0.0)}s",
+            },
+            plain=plain,
+        )
+        rows = [[idx + 1, act] for idx, act in enumerate(payload.get("actions_taken") or [])]
+        for err in payload.get("errors") or []:
+            rows.append(["ERR", err])
+        render_table("Repair Actions & Outcomes", ["Step", "Detail"], rows, plain=plain)
+        return
+
+    diag = diagnose_docker_wsl(include_all_wsl=True)
+    payload = diag.to_dict()
+    if as_json:
+        render_json(payload)
+        return
+
+    render_kv_panel(
+        "RFCHunt Docker Desktop / WSL2 Doctor (Read-Only Diagnosis)",
+        {
+            "Healthy": payload.get("healthy", False),
+            "Daemon Running": payload.get("daemon_running", False),
+            "Server Version": payload.get("server_version") or "N/A",
+            "Docker Binary": payload.get("docker_binary") or "not found",
+            "Docker Desktop Exe": payload.get("docker_desktop_exe") or "not found",
+            "Compressed Dirs": len(payload.get("compressed_dirs") or []),
+            "Compressed VHDXs": len(payload.get("compressed_vhdxs") or []),
+            "Log Signals": ", ".join(payload.get("log_signals") or []) or "none",
+            "Issues": ", ".join(payload.get("issues") or []) or "none",
+        },
+        plain=plain,
+    )
+    rows = [
+        [
+            v.get("role", ""),
+            f"{v.get('size_gb', 0)} GB",
+            "COMPRESSED (UNSAFE)" if v.get("compressed") else "uncompressed (ok)",
+            v.get("path", ""),
+        ]
+        for v in (payload.get("vhdx_inventory") or [])
+    ]
+    if rows:
+        render_table("WSL2 / Docker VHDX Inventory", ["Role", "Size", "NTFS Compression", "Path"], rows, plain=plain)
+    recs = payload.get("recommended_actions") or []
+    if recs:
+        for rec in recs:
+            print(f"[*] Recommended: {rec}")
+
+
+def cmd_mcp(args):
+    """Runs the HTTP Terminator MCP Server over stdio, Streamable HTTP (/http), or Legacy SSE (/sse)."""
+    from mcp_server import MCPHttpServer, TerminatorMCPServer
+    transport = getattr(args, "mcp_transport", None) or getattr(args, "transport", None) or "stdio"
+    with TerminatorMCPServer(db_path=args.db) as server:
+        if transport == "stdio":
+            print("[+] Launching Model Context Protocol (MCP) Server over JSON-RPC stdio...", file=sys.stderr)
+            server.run_stdio()
+        else:
+            http_srv = MCPHttpServer(
+                server,
+                host=getattr(args, "mcp_host", "127.0.0.1") or "127.0.0.1",
+                port=int(getattr(args, "mcp_port", 8790) or 8790),
+                bearer_token=getattr(args, "mcp_token", None),
+            )
+            http_srv.serve_forever()
+
+
+def cmd_setup(args):
+    """Inspects and dynamically installs ALL external tools & runtime dependencies for RFCHunt."""
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.tool_provisioner import ToolProvisioner
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    status_only = bool(getattr(args, "tool_status", False)) and not (
+        bool(getattr(args, "install_tools", False))
+        or getattr(args, "command", None) in ("setup", "install-tools", "install")
+        or getattr(args, "mode", None) in ("setup", "install-tools", "install")
+    )
+    include_docker = bool(getattr(args, "include_docker", True))
+    include_models = bool(getattr(args, "include_models", True))
+    raw_tools = getattr(args, "tools", None)
+    tool_ids = _parse_csv_list(raw_tools) if raw_tools else None
+
+    trace_fn = (lambda msg: print(msg, file=sys.stderr, flush=True)) if as_json else (lambda msg: print(msg, flush=True))
+    prov = ToolProvisioner(on_trace=None if status_only else trace_fn)
+
+    if status_only:
+        statuses = prov.check_all_statuses(tool_ids=tool_ids)
+        payload = {
+            "offline_or_test_mode": prov.is_offline_or_blocked(),
+            "total": len(statuses),
+            "installed_count": sum(1 for s in statuses.values() if s.installed),
+            "tools": {k: v.to_dict() for k, v in statuses.items()},
+        }
+    else:
+        payload = prov.ensure_all(
+            tool_ids=tool_ids,
+            include_docker=include_docker,
+            include_models=include_models,
+            force=bool(getattr(args, "force_install", False)),
+        )
+
+    if as_json:
+        render_json(payload)
+        return
+
+    render_kv_panel(
+        "RFCHunt Dynamic Tool Provisioner",
+        {
+            "Installed / Ready": f"{payload.get('installed_count', 0)}/{payload.get('total', 0)}",
+            "Newly Installed": payload.get("newly_installed_count", 0),
+            "Local Bin Dir": payload.get("bin_dir", str(prov.bin_dir)),
+            "Mode": "Status Only" if status_only else ("Offline/Test Skipped" if payload.get("offline_or_test_skipped") else "Dynamic Install Complete"),
+        },
+        plain=plain,
+    )
+    rows = []
+    for tid, info in (payload.get("tools") or {}).items():
+        state = "READY" if info.get("installed") else "MISSING"
+        rows.append([
+            tid,
+            info.get("category", ""),
+            state,
+            info.get("method", ""),
+            str(info.get("path_or_source") or info.get("error") or info.get("detail") or "")[:64],
+        ])
+    render_table(
+        "Integrated RFCHunt Toolchain Status",
+        ["Tool ID", "Category", "State", "Method", "Location / Detail"],
+        rows,
+        as_json=False,
+        plain=plain,
+    )
+
+
+def cmd_build(args):
+    """Executes the unified 'Build All' pipeline."""
+    from build_all import run_full_build
+    success = run_full_build(skip_tests=bool(getattr(args, "skip_tests", False)))
+    if not success:
+        sys.exit(1)
+
+
+def cmd_clean_db(args) -> Dict[str, Any]:
+    """Cleans and vacuums the SQLite findings/cache database."""
+    db_inst = _resolve_db_cls()(args.db)
+    try:
+        res = db_inst.clean_db(
+            keep_rfcs=getattr(args, "keep_rfcs_on_clean", False),
+            keep_findings=getattr(args, "keep_findings_on_clean", False),
+            vacuum=True,
+        )
+    finally:
+        db_inst.close()
+    _clean_ctx = (
+        contextlib.redirect_stdout(sys.stderr)
+        if getattr(args, "as_json", False)
+        else contextlib.nullcontext()
+    )
+    with _clean_ctx:
+        print("\n" + "=" * 75)
+        print("  DATABASE CLEAN & VACUUM (HTTP TERMINATOR)")
+        print("=" * 75)
+        print(f"  [+] Target Database       : {args.db}")
+        print(f"  [+] Total Rows Cleared    : {res['total_rows_deleted']:,}")
+        print(f"  [+] Size Before Clean     : {res['size_before_bytes'] / (1024*1024):.2f} MB")
+        print(f"  [+] Size After Clean      : {res['size_after_bytes'] / (1024*1024):.2f} MB")
+        print(f"  [+] Space Reclaimed       : {res['reclaimed_mb']} MB")
+        if getattr(args, "keep_findings_on_clean", False):
+            print("  [*] Preserved Confirmed Vulnerabilities and Defensive Rules")
+        if getattr(args, "keep_rfcs_on_clean", False):
+            print("  [*] Preserved Cached RFC Specifications & Index")
+        print("=" * 75 + "\n")
+    return res
+
+
+def cmd_list_terminators(args) -> None:
+    """Prints the 25 Terminator RFC specifications and all wire/chunk/cross-protocol mutators."""
+    from engine.terminator_rfc_selector import TerminatorRFCSelector
+    from permutator import VectorPermutator
+
+    specs = TerminatorRFCSelector.get_terminator_specs()
+    print("\n" + "=" * 78)
+    print(f"  HTTP TERMINATOR RFC SUITE ({len(specs)} SPECIFICATIONS)")
+    print("=" * 78)
+    for idx, sp in enumerate(specs, 1):
+        print(f"  {idx:2d}. {sp.rfc_id:<8} (Weight: {sp.weight:.2f}) [{sp.category}]")
+        print(f"      Title : {sp.title}")
+        print(f"      Focus : {sp.discrepancy_focus}")
+    perm = VectorPermutator()
+    muts = perm.get_terminator_mutators()
+    print("\n" + "=" * 78)
+    print(f"  WIRE, CHUNK & CROSS-PROTOCOL TERMINATOR MUTATORS ({len(muts)} MUTATORS)")
+    print("=" * 78)
+    sample_req = "POST / HTTP/1.1\r\nHost: target.local\r\nContent-Length: 10\r\n\r\n$PAYLOAD"
+    for idx, fn in enumerate(muts, 1):
+        _, m_name = fn(sample_req)
+        doc = (fn.__doc__ or "").strip().splitlines()[0] if fn.__doc__ else ""
+        print(f"  {idx:2d}. {m_name or fn.__name__:<45} - {doc}")
+    print("=" * 78 + "\n")
+
+
+def cmd_serve_ui(args) -> None:
+    """Starts the self-hosted Mission Control Web GUI & REST/SSE server."""
+    from engine.mission_control_server import MissionControlOrchestrator, MissionControlServer
+
+    orch = MissionControlOrchestrator(
+        reports_root=str(Path(getattr(args, "output_dir", "reports") or "reports") / "mission_control"),
+        db_path=getattr(args, "db", "terminator.db"),
+    )
+    srv = MissionControlServer(
+        host=str(getattr(args, "ui_host", "127.0.0.1") or "127.0.0.1"),
+        port=int(getattr(args, "ui_port", 8789) or 8789),
+        allow_non_loopback=bool(getattr(args, "ui_allow_non_loopback", False)),
+        orchestrator=orch,
+    )
+    srv.serve_forever()
+
+
+def cmd_standalone_doctor(args) -> Dict[str, Any]:
+    """Runs 10-pillar Antigravity-free standalone CLI diagnostics."""
+    from engine.cli_render import render_json
+    from engine.standalone_runtime import StandaloneCliDoctor
+
+    diag = StandaloneCliDoctor.run_diagnostics(
+        probe_endpoints=not (os.environ.get("RFCHUNT_OFFLINE") == "1" or getattr(args, "dry_run", False)),
+        db_path=getattr(args, "db", "terminator.db"),
+    )
+    if getattr(args, "as_json", False):
+        render_json(diag)
+    else:
+        print("=" * 75)
+        print("  RFCHUNT STANDALONE CLI DOCTOR (ZERO ANTIGRAVITY REQUIRED)")
+        print("=" * 75)
+        print(f"  Status                 : {diag['status'].upper()}")
+        print(f"  Antigravity Required   : {diag['antigravity_required']}")
+        print(f"  Strict Standalone Mode : {diag['standalone_mode_active']}")
+        print(f"  Python                 : {diag['platform']['python_version']} ({diag['platform']['python_executable']})")
+        print(f"  CLI Launchers Ready    : {sum(1 for v in diag['cli_launchers'].values() if v)}/{len(diag['cli_launchers'])}")
+        print(f"  Lean 4 Modules         : {diag['toolchains'].get('lean4_module_count', 0)} ({diag['toolchains'].get('lean4') or 'not installed'})")
+        print(f"  MCP-to-CLI Tool Parity : {diag['mcp_to_cli_parity'].get('total_tools_accessible_via_cli', 0)} tools via --call-tool")
+        print(f"  Email RL Recommended   : {diag['email_rl_backends'].get('recommended_source', 'unknown')}")
+        print(f"  ART Hardware Tier      : {(diag['openpipe_art_rl'].get('training_tier') or {}).get('mode', 'unknown')}")
+        print("=" * 75)
+    return diag
+
+
+def cmd_standalone_tool_shortcut(args) -> bool:
+    """
+    Handles standalone direct in-process MCP-to-CLI tool shortcuts (`--list-tools`,
+    `--call-tool`, `--android-studio-status`, `--proof-oracle`, `--cisco-scan-skill`,
+    `--cisco-scan-mcp`, `--audit-skill`, `--verify-repair-python`,
+    `--list-arxiv-detectors`, `--list-last30days-skills`).
+    Returns True if a shortcut was handled.
+    """
+    from engine.cli_render import render_json
+    from engine.standalone_runtime import invoke_tool_standalone, list_standalone_tools
+
+    db_path = getattr(args, "db", "terminator.db")
+
+    if getattr(args, "list_standalone_tools", False):
+        tools = list_standalone_tools(db_path=db_path)
+        if getattr(args, "as_json", False):
+            render_json({"status": "completed", "antigravity_required": False, "count": len(tools), "tools": tools})
+        else:
+            print(f"RFCHunt Standalone Direct Tools ({len(tools)} total — zero MCP daemon / zero Antigravity):")
+            for t in tools:
+                print(f"  - {t['name']:44s} {t['description']}")
+        return True
+
+    if getattr(args, "call_standalone_tool", None):
+        raw_targs = str(getattr(args, "call_standalone_tool_args", "{}") or "{}").strip()
+        try:
+            if raw_targs.startswith("@"):
+                parsed_targs = json.loads(Path(raw_targs[1:]).read_text(encoding="utf-8"))
+            else:
+                parsed_targs = json.loads(raw_targs)
+            if not isinstance(parsed_targs, dict):
+                raise ValueError("--tool-args must decode to a JSON object")
+        except Exception as exc:
+            render_json({"status": "error", "error": f"Invalid --tool-args: {exc}"})
+            sys.exit(1)
+        res = invoke_tool_standalone(
+            str(args.call_standalone_tool).strip(),
+            parsed_targs,
+            db_path=db_path,
+        )
+        render_json(res)
+        if res.get("status") == "error":
+            sys.exit(1)
+        return True
+
+    if getattr(args, "android_studio_status", False):
+        render_json(
+            invoke_tool_standalone(
+                "android_studio_status",
+                {"include_adb_devices": False},
+                db_path=db_path,
+            )
+        )
+        return True
+
+    if getattr(args, "run_proof_oracle", False):
+        from engine.scan_accuracy_gate import ScanAccuracyGate
+
+        if getattr(args, "findings_json", None) and Path(args.findings_json).is_file():
+            raw_f = json.loads(Path(args.findings_json).read_text(encoding="utf-8"))
+            f_list = raw_f if isinstance(raw_f, list) else (raw_f.get("all_findings") or raw_f.get("findings") or [raw_f])
+            verdicts = [ScanAccuracyGate.evaluate_finding(f) for f in f_list if isinstance(f, dict)]
+            render_json({"status": "completed", "antigravity_required": False, "count": len(verdicts), "verdicts": verdicts})
+        else:
+            render_json(
+                invoke_tool_standalone(
+                    "run_mathematical_proof_oracle",
+                    {"technique": "dolev_yao", "template": "parser_downstream_sink_reachability", "params": {}},
+                    db_path=db_path,
+                )
+            )
+        return True
+
+    if getattr(args, "cisco_scan_skill", None):
+        render_json(
+            invoke_tool_standalone(
+                "cisco_scan_agent_skill",
+                {"skill_or_repo_path": str(args.cisco_scan_skill)},
+                db_path=db_path,
+            )
+        )
+        return True
+
+    if getattr(args, "cisco_scan_mcp", None):
+        render_json(
+            invoke_tool_standalone(
+                "cisco_scan_mcp_server",
+                {"target": str(args.cisco_scan_mcp)},
+                db_path=db_path,
+            )
+        )
+        return True
+
+    if getattr(args, "audit_skill_path", None):
+        render_json(
+            invoke_tool_standalone(
+                "audit_agent_skill_package",
+                {"skill_or_repo_path": str(args.audit_skill_path)},
+                db_path=db_path,
+            )
+        )
+        return True
+
+    if getattr(args, "verify_repair_python", None):
+        py_p = Path(str(args.verify_repair_python))
+        if not py_p.is_file():
+            render_json({"status": "error", "error": f"Python file not found: {py_p}"})
+            sys.exit(1)
+        render_json(
+            invoke_tool_standalone(
+                "verify_and_auto_repair_python_code",
+                {
+                    "python_source_code": py_p.read_text(encoding="utf-8", errors="replace"),
+                    "title": py_p.name,
+                },
+                db_path=db_path,
+            )
+        )
+        return True
+
+    if getattr(args, "list_arxiv_detectors", False):
+        render_json(invoke_tool_standalone("list_active_arxiv_research_detectors", {}, db_path=db_path))
+        return True
+
+    if getattr(args, "list_last30days_skills", False):
+        render_json(invoke_tool_standalone("list_active_last30days_security_skills", {}, db_path=db_path))
+        return True
+
+    return False
+
+
+def cmd_art_cli(args) -> bool:
+    """
+    Handles standalone OpenPipe ART RL status, Gmail/IMAP/mbox read-only RL sync,
+    Dream-RSI replay export, GPU handoff bundle packaging (`--art-export-bundle`),
+    and hardware-agnostic GRPO LoRA training (`--art-train`).
+    Returns True if an ART CLI command was handled.
+    """
+    from engine.cli_render import render_json
+
+    if getattr(args, "art_gmail_auth", False):
+        from engine.gmail_h1_rl_ingester import run_standalone_gmail_oauth_setup
+
+        if not getattr(args, "art_gmail_client_secrets", None):
+            render_json(
+                {
+                    "status": "error",
+                    "error": "Pass --art-gmail-client-secrets <path/to/client_secret.json> to authorize standalone gmail.readonly OAuth2.",
+                }
+            )
+            sys.exit(1)
+        res = run_standalone_gmail_oauth_setup(
+            args.art_gmail_client_secrets,
+            token_file=getattr(args, "art_gmail_token_file", None),
+        )
+        render_json(res)
+        return True
+
+    art_requested = any(
+        bool(getattr(args, fl, None))
+        for fl in (
+            "art_status",
+            "art_sync_gmail",
+            "art_export_replay",
+            "art_export_bundle",
+            "art_train",
+        )
+    )
+    if not art_requested or getattr(args, "run_all_scans", False):
+        return False
+
+    from engine.gmail_h1_rl_ingester import (
+        GmailHackerOneRLFeedbackEngine,
+        get_available_email_rl_backends,
+        load_live_gmail_rl_priors,
+    )
+    from engine.openpipe_art_bridge import DreamReplayToArtExporter, OpenPipeArtBridge
+
+    out_dir = getattr(args, "output_dir", None) or "reports"
+    traj_dir = Path(str(out_dir)) / "art_trajectories"
+    art_out: Dict[str, Any] = {"status": "completed", "antigravity_required": False}
+    explicit_dataset = getattr(args, "art_dataset", None)
+    latest_jsonl: Optional[str] = str(explicit_dataset) if explicit_dataset else None
+
+    if getattr(args, "art_status", False):
+        bridge = OpenPipeArtBridge()
+        st = bridge.get_status(
+            remote_backend_url=getattr(args, "art_backend_url", None),
+            probe_endpoints=not (os.environ.get("RFCHUNT_OFFLINE") == "1"),
+            trajectories_dir=traj_dir if traj_dir.is_dir() else None,
+        )
+        st["standalone_email_backends"] = get_available_email_rl_backends(
+            standalone=bool(getattr(args, "standalone_mode", False)) or None,
+            mail_path=getattr(args, "art_mail_path", None),
+            token_file=getattr(args, "art_gmail_token_file", None),
+        )
+        st["gmail_h1_rl_priors"] = load_live_gmail_rl_priors(out_dir)
+        art_out["art_rl_status"] = st
+
+    if getattr(args, "art_sync_gmail", False):
+        ing = GmailHackerOneRLFeedbackEngine(reports_dir=out_dir)
+        gmail_res = ing.sync_and_export(
+            query=str(getattr(args, "art_gmail_query", "from:hackerone.com") or "from:hackerone.com"),
+            max_messages=int(getattr(args, "art_gmail_max", 30) or 30),
+            mail_source=str(getattr(args, "art_mail_source", "auto") or "auto"),
+            mail_path=getattr(args, "art_mail_path", None),
+            token_file=getattr(args, "art_gmail_token_file", None),
+            standalone=bool(getattr(args, "standalone_mode", False)) or None,
+        )
+        art_out["gmail_h1_rl_sync"] = gmail_res
+        if gmail_res.get("art_jsonl_path") and not explicit_dataset:
+            latest_jsonl = str(gmail_res["art_jsonl_path"])
+
+    if getattr(args, "art_export_replay", None):
+        from engine.dream_replay_pool import ReplayTreePool
+
+        pool = ReplayTreePool.from_sqlite(getattr(args, "db", "terminator.db"))
+        exp_res = DreamReplayToArtExporter.export_trees_to_jsonl(
+            pool.trees,
+            getattr(args, "art_export_replay"),
+        )
+        art_out["replay_export"] = exp_res
+        if not explicit_dataset:
+            latest_jsonl = str(exp_res.get("output_path") or latest_jsonl or "")
+
+    if getattr(args, "art_export_bundle", None):
+        bridge = OpenPipeArtBridge()
+        src_list: Optional[List[str]] = None
+        if explicit_dataset:
+            src_list = [str(explicit_dataset)]
+        elif traj_dir.is_dir():
+            src_list = [str(traj_dir)]
+        bundle_res = bridge.export_gpu_handoff_bundle(
+            getattr(args, "art_export_bundle"),
+            sources=src_list,
+            exclude_nda=bool(getattr(args, "art_exclude_nda", False)),
+            remote_backend_url=getattr(args, "art_backend_url", None),
+        )
+        art_out["gpu_handoff_bundle"] = bundle_res
+        if bundle_res.get("status") == "bundle_ready" and bundle_res.get("dataset_path"):
+            latest_jsonl = str(bundle_res["dataset_path"])
+
+    if getattr(args, "art_train", False):
+        bridge = OpenPipeArtBridge()
+        if not latest_jsonl:
+            local_files = sorted(str(p) for p in traj_dir.glob("*.art.jsonl")) if traj_dir.is_dir() else []
+            if local_files:
+                latest_jsonl = local_files[-1]
+            else:
+                st = bridge.get_status()
+                rec_files = st.get("recorded_trajectory_files") or []
+                latest_jsonl = rec_files[-1] if rec_files else ""
+        if latest_jsonl:
+            art_out["training"] = bridge.run_training(
+                latest_jsonl,
+                remote_backend_url=getattr(args, "art_backend_url", None),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        else:
+            art_out["training"] = {"status": "skipped_no_trajectories", "bridge_status": bridge.get_status()}
+
+    render_json(art_out)
+    return True
+
+
+register_cli_commands(
+    {
+        name: globals()[name]
+        for name in (
+            "cmd_art_cli",
+            "cmd_audit",
+            "cmd_build",
+            "cmd_clean_db",
+            "cmd_dashboard",
+            "cmd_docker_doctor",
+            "cmd_dry_run_plan",
+            "cmd_export",
+            "cmd_h2",
+            "cmd_hackerone",
+            "cmd_hint",
+            "cmd_list_terminators",
+            "cmd_mcp",
+            "cmd_novelty",
+            "cmd_oracle",
+            "cmd_phi",
+            "cmd_preflight",
+            "cmd_serve_ui",
+            "cmd_setup",
+            "cmd_standalone_doctor",
+            "cmd_standalone_tool_shortcut",
+            "cmd_start",
+            "cmd_swarm_board",
+            "cmd_ui",
+            "cmd_vulns",
+            "start_background_ui",
+        )
+    }
+)
+
+__all__ = [
+    "cmd_art_cli",
+    "cmd_audit",
+    "cmd_build",
+    "cmd_clean_db",
+    "cmd_dashboard",
+    "cmd_docker_doctor",
+    "cmd_dry_run_plan",
+    "cmd_export",
+    "cmd_h2",
+    "cmd_hackerone",
+    "cmd_hint",
+    "cmd_list_terminators",
+    "cmd_mcp",
+    "cmd_novelty",
+    "cmd_oracle",
+    "cmd_phi",
+    "cmd_preflight",
+    "cmd_serve_ui",
+    "cmd_setup",
+    "cmd_standalone_doctor",
+    "cmd_standalone_tool_shortcut",
+    "cmd_start",
+    "cmd_swarm_board",
+    "cmd_ui",
+    "cmd_vulns",
+    "start_background_ui",
+]

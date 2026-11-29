@@ -563,14 +563,463 @@ def discover_inference_endpoints(*, probe_ports: bool = False) -> Dict[str, Any]
     }
 
 
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED:sha256:[0-9a-fA-F]{8}\]")
+
+
+def _count_unredacted_secrets_in_text(text: str) -> int:
+    """Counts unredacted secret matches while ignoring already-redacted `[REDACTED:sha256:...]` tokens."""
+    if not text:
+        return 0
+    hits = 0
+    for name, rx in _SECRET_PATTERNS:
+        for m in rx.finditer(text):
+            captured = m.group(2) if name in ("bearer_token", "basic_auth", "cookie_header", "api_key_kv") else m.group(0)
+            remainder = _REDACTED_PLACEHOLDER_RE.sub("", captured or "").strip(" \t\r\n;,'\"")
+            if remainder:
+                hits += 1
+    return hits
+
+
+def _count_unredacted_secrets_in_obj(obj: Any) -> int:
+    """Recursively audits a JSON-like trajectory structure for surviving unredacted secrets."""
+    if isinstance(obj, str):
+        return _count_unredacted_secrets_in_text(obj)
+    if isinstance(obj, (list, tuple)):
+        return sum(_count_unredacted_secrets_in_obj(x) for x in obj)
+    if isinstance(obj, dict):
+        total = 0
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if (
+                any(tok in kl for tok in ("secret", "password", "api_key", "private_key", "authorization", "cookie"))
+                and isinstance(v, str)
+                and v.strip()
+            ):
+                rem = _REDACTED_PLACEHOLDER_RE.sub("", v).strip(" \t\r\n;,'\"")
+                if rem:
+                    total += 1
+            else:
+                total += _count_unredacted_secrets_in_obj(v)
+        return total
+    return 0
+
+
+def _record_is_nda_local_only(rec: Any) -> bool:
+    """Returns True if a JSONL group record or any nested trajectory carries `nda_local_only=True`."""
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("nda_local_only") is True:
+        return True
+    meta = rec.get("metadata")
+    if isinstance(meta, dict) and meta.get("nda_local_only") is True:
+        return True
+    for traj in rec.get("trajectories") or []:
+        if isinstance(traj, dict):
+            if traj.get("nda_local_only") is True:
+                return True
+            t_meta = traj.get("metadata")
+            if isinstance(t_meta, dict) and t_meta.get("nda_local_only") is True:
+                return True
+    return False
+
+
+def inspect_art_jsonl(jsonl_path: Union[str, Path]) -> Dict[str, Any]:
+    """
+    Low-memory streaming validator and inspector for OpenPipe ART `.art.jsonl` datasets.
+    Verifies JSONL integrity, GRPO multi-rollout readiness, reward distribution,
+    NDA airlock flags, and zero-secret-leakage guarantees with < 10 MB RAM overhead.
+    """
+    jp = Path(jsonl_path)
+    if not jp.is_file():
+        return {
+            "exists": False,
+            "path": str(jp),
+            "error": f"Trajectory JSONL not found: {jp}",
+            "valid_groups": 0,
+            "total_trajectories": 0,
+            "nda_local_only": False,
+            "raw_secret_hits": 0,
+            "cloud_upload_permitted": False,
+            "grpo_ready": False,
+        }
+
+    hasher = hashlib.sha256()
+    size_bytes = 0
+    with open(jp, "rb") as raw_fh:
+        for chunk in iter(lambda: raw_fh.read(65536), b""):
+            hasher.update(chunk)
+            size_bytes += len(chunk)
+
+    total_lines = 0
+    valid_groups = 0
+    malformed_lines = 0
+    grpo_multi_rollout_groups = 0
+    grpo_nonzero_variance_groups = 0
+    single_rollout_groups = 0
+    total_trajectories = 0
+    quarantined_trajectories = 0
+    pos_cnt = 0
+    neg_cnt = 0
+    zero_cnt = 0
+    reward_sum = 0.0
+    min_reward: Optional[float] = None
+    max_reward: Optional[float] = None
+    nda_local_only = False
+    raw_secret_hits = 0
+
+    with open(jp, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_ln in fh:
+            s_ln = raw_ln.strip()
+            if not s_ln:
+                continue
+            total_lines += 1
+            try:
+                rec = json.loads(s_ln)
+            except Exception:
+                malformed_lines += 1
+                continue
+            if not isinstance(rec, dict):
+                malformed_lines += 1
+                continue
+
+            if _record_is_nda_local_only(rec):
+                nda_local_only = True
+            raw_secret_hits += _count_unredacted_secrets_in_obj(rec)
+
+            raw_trajs = rec.get("trajectories")
+            if not isinstance(raw_trajs, list):
+                malformed_lines += 1
+                continue
+
+            valid_groups += 1
+            kept_rewards: List[float] = []
+            for t in raw_trajs:
+                if not isinstance(t, dict):
+                    continue
+                if float((t.get("metrics") or {}).get("quarantined", 0.0)) >= 0.5:
+                    quarantined_trajectories += 1
+                    continue
+                total_trajectories += 1
+                try:
+                    rw = float(t.get("reward", 0.0))
+                except (TypeError, ValueError):
+                    rw = 0.0
+                kept_rewards.append(rw)
+                reward_sum += rw
+                if min_reward is None or rw < min_reward:
+                    min_reward = rw
+                if max_reward is None or rw > max_reward:
+                    max_reward = rw
+                if rw > 0.0:
+                    pos_cnt += 1
+                elif rw < 0.0:
+                    neg_cnt += 1
+                else:
+                    zero_cnt += 1
+
+            if len(kept_rewards) >= 2:
+                grpo_multi_rollout_groups += 1
+                if min(kept_rewards) < max(kept_rewards):
+                    grpo_nonzero_variance_groups += 1
+            elif len(kept_rewards) == 1:
+                single_rollout_groups += 1
+
+    mean_reward = round(reward_sum / total_trajectories, 4) if total_trajectories > 0 else 0.0
+    cloud_permitted = bool(
+        not nda_local_only
+        and malformed_lines == 0
+        and raw_secret_hits == 0
+        and valid_groups > 0
+        and total_trajectories > 0
+    )
+    return {
+        "exists": True,
+        "path": str(jp),
+        "size_bytes": size_bytes,
+        "sha256": hasher.hexdigest(),
+        "total_lines": total_lines,
+        "valid_groups": valid_groups,
+        "malformed_lines": malformed_lines,
+        "grpo_multi_rollout_groups": grpo_multi_rollout_groups,
+        "grpo_nonzero_variance_groups": grpo_nonzero_variance_groups,
+        "single_rollout_groups": single_rollout_groups,
+        "total_trajectories": total_trajectories,
+        "quarantined_trajectories": quarantined_trajectories,
+        "positive_reward_count": pos_cnt,
+        "negative_reward_count": neg_cnt,
+        "zero_reward_count": zero_cnt,
+        "min_reward": round(min_reward, 4) if min_reward is not None else None,
+        "max_reward": round(max_reward, 4) if max_reward is not None else None,
+        "mean_reward": mean_reward,
+        "nda_local_only": nda_local_only,
+        "raw_secret_hits": raw_secret_hits,
+        "cloud_upload_permitted": cloud_permitted,
+        "grpo_ready": bool(valid_groups > 0 and total_trajectories > 0 and raw_secret_hits == 0 and malformed_lines == 0),
+    }
+
+
+def merge_art_datasets(
+    sources: Sequence[Union[str, Path]],
+    output_path: Union[str, Path],
+    *,
+    exclude_nda: bool = False,
+    deduplicate: bool = True,
+) -> Dict[str, Any]:
+    """
+    Streams and merges one or more `.art.jsonl` files (or directories containing them)
+    into a single deduplicated, secret-scrubbed, quarantine-free OpenPipe ART dataset.
+
+    When `exclude_nda=True`, records marked `nda_local_only=True` are excluded so the
+    resulting bundle can be uploaded safely to a self-hosted remote or serverless ART trainer.
+    """
+    out_p = Path(output_path)
+    out_resolved = out_p.resolve(strict=False)
+    expanded: List[Path] = []
+    seen_files: set[Path] = set()
+    for src in sources:
+        p = Path(src)
+        if p.is_dir():
+            for child in sorted(p.glob("*.art.jsonl")):
+                c_res = child.resolve(strict=False)
+                if c_res != out_resolved and c_res not in seen_files:
+                    seen_files.add(c_res)
+                    expanded.append(child)
+        elif p.is_file():
+            p_res = p.resolve(strict=False)
+            if p_res != out_resolved and p_res not in seen_files:
+                seen_files.add(p_res)
+                expanded.append(p)
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.parent / f".{out_p.name}.{uuid.uuid4().hex[:8]}.tmp"
+
+    seen_keys: set[str] = set()
+    groups_written = 0
+    trajectories_written = 0
+    nda_groups_excluded = 0
+    duplicate_groups_skipped = 0
+    malformed_lines_skipped = 0
+    quarantined_dropped = 0
+    any_nda_included = False
+
+    try:
+        with open(tmp_p, "w", encoding="utf-8") as out_fh:
+            for src_file in expanded:
+                with open(src_file, "r", encoding="utf-8", errors="replace") as in_fh:
+                    for raw_ln in in_fh:
+                        s_ln = raw_ln.strip()
+                        if not s_ln:
+                            continue
+                        try:
+                            rec = json.loads(s_ln)
+                        except Exception:
+                            malformed_lines_skipped += 1
+                            continue
+                        if not isinstance(rec, dict) or not isinstance(rec.get("trajectories"), list):
+                            malformed_lines_skipped += 1
+                            continue
+
+                        is_nda = _record_is_nda_local_only(rec)
+                        if exclude_nda and is_nda:
+                            nda_groups_excluded += 1
+                            continue
+
+                        clean_trajs: List[Dict[str, Any]] = []
+                        for t in rec["trajectories"]:
+                            if not isinstance(t, dict):
+                                continue
+                            if float((t.get("metrics") or {}).get("quarantined", 0.0)) >= 0.5:
+                                quarantined_dropped += 1
+                                continue
+                            clean_trajs.append(scrub_trajectory_secrets(t))
+                        if not clean_trajs:
+                            continue
+
+                        dedup_key = str(rec.get("group_id") or "").strip()
+                        if not dedup_key:
+                            dedup_key = hashlib.sha256(
+                                json.dumps(clean_trajs, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                            ).hexdigest()
+                        if deduplicate and dedup_key in seen_keys:
+                            duplicate_groups_skipped += 1
+                            continue
+                        seen_keys.add(dedup_key)
+
+                        merged_rec: Dict[str, Any] = {
+                            "schema": str(rec.get("schema") or ART_SCHEMA_VERSION),
+                            "group_id": str(rec.get("group_id") or f"grp_{dedup_key[:10]}"),
+                            "scenario_id": str(rec.get("scenario_id") or "merged_scenario"),
+                            "base_model": str(rec.get("base_model") or "Qwen/Qwen2.5-7B-Instruct"),
+                            "created_at_utc": str(rec.get("created_at_utc") or datetime.now(timezone.utc).isoformat()),
+                            "trajectory_count": len(clean_trajs),
+                            "quarantined_count": 0,
+                            "trajectories": clean_trajs,
+                        }
+                        if is_nda:
+                            merged_rec["nda_local_only"] = True
+                            any_nda_included = True
+                        if rec.get("contains_raw_email_text") is False:
+                            merged_rec["contains_raw_email_text"] = False
+
+                        out_fh.write(json.dumps(merged_rec, ensure_ascii=False) + "\n")
+                        groups_written += 1
+                        trajectories_written += len(clean_trajs)
+
+        os.replace(tmp_p, out_p)
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
+
+    summary = inspect_art_jsonl(out_p)
+    return {
+        "status": "merged" if groups_written > 0 else "empty",
+        "schema": ART_SCHEMA_VERSION,
+        "output_path": str(out_p),
+        "source_files": [str(p) for p in expanded],
+        "source_file_count": len(expanded),
+        "groups_written": groups_written,
+        "trajectories_written": trajectories_written,
+        "nda_groups_excluded": nda_groups_excluded,
+        "duplicate_groups_skipped": duplicate_groups_skipped,
+        "malformed_lines_skipped": malformed_lines_skipped,
+        "quarantined_dropped": quarantined_dropped,
+        "nda_local_only": any_nda_included,
+        "dataset_summary": summary,
+    }
+
+
+def build_gpu_handoff_recipes(
+    jsonl_path: Union[str, Path],
+    *,
+    dataset_summary: Optional[Dict[str, Any]] = None,
+    project: str = "rfchunt-verifiable-rl",
+    model_name: str = "rfchunt-grpo-lora",
+    base_model: str = "Qwen/Qwen2.5-7B-Instruct",
+    learning_rate: float = 5e-6,
+    remote_backend_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Builds exact, shell-free argv recipes and hyperparameter presets for handing off a
+    locally collected `export_only` `.art.jsonl` dataset to a 16+ GB VRAM GPU host or
+    a self-hosted OpenPipe ART trainer (enforcing NDA confidentiality airlock rules).
+    """
+    jp = Path(jsonl_path)
+    ds = dataset_summary if isinstance(dataset_summary, dict) else inspect_art_jsonl(jp)
+    is_nda = bool(ds.get("nda_local_only", False))
+    has_secrets = int(ds.get("raw_secret_hits", 0) or 0) > 0
+    remote_permitted = bool(not is_nda and not has_secrets and int(ds.get("malformed_lines", 0) or 0) == 0)
+
+    def _worker_argv(mode_name: str, lora_rank: int, backend_url: Optional[str] = None) -> List[str]:
+        cmd = [
+            "tools/openpipe-art-venv/bin/python",
+            "engine/openpipe_art_worker.py",
+            "--jsonl",
+            str(jp),
+            "--mode",
+            mode_name,
+            "--project",
+            project,
+            "--model-name",
+            model_name,
+            "--base-model",
+            base_model,
+            "--lora-rank",
+            str(lora_rank),
+            "--lr",
+            str(learning_rate),
+        ]
+        if backend_url:
+            cmd.extend(["--backend-url", backend_url])
+        return cmd
+
+    eff_remote = (remote_backend_url or "").strip() or os.environ.get("ART_SERVER_URL", "").strip() or "<https://your-art-trainer.internal>"
+    remote_entry: Dict[str, Any] = {
+        "mode": "remote_serverless_or_server",
+        "min_free_vram_gb": 0,
+        "lora_rank": 16,
+        "quantization": "remote_managed",
+        "permitted": remote_permitted,
+        "blocked_reason": (
+            "nda_local_only_airlock: re-export with --art-exclude-nda before using any remote/cloud ART trainer"
+            if is_nda
+            else ("unredacted_secret_detected" if has_secrets else None)
+        ),
+        "cli_command": (
+            f"python rfc_hunt_swarm.py --art-train --art-dataset \"{jp}\" --art-backend-url \"{eff_remote}\""
+            if remote_permitted
+            else None
+        ),
+        "worker_argv": _worker_argv("remote_serverless_or_server", 16, eff_remote) if remote_permitted else None,
+    }
+
+    return {
+        "provision_command": "python rfc_hunt_swarm.py setup --tools openpipe_art",
+        "dry_run_verify_argv": [
+            "python",
+            "engine/openpipe_art_worker.py",
+            "--jsonl",
+            str(jp),
+            "--mode",
+            "local_gpu_grpo_qlora",
+            "--dry-run",
+        ],
+        "target_tiers": {
+            "local_gpu_grpo_qlora": {
+                "min_free_vram_gb": 16,
+                "min_total_ram_gb": 16,
+                "lora_rank": 8,
+                "quantization": "4bit_qlora",
+                "max_seq_len": 4096,
+                "recommended_model_class": "7B-8B",
+                "permitted": not has_secrets,
+                "cli_command": f"python rfc_hunt_swarm.py --art-train --art-dataset \"{jp}\"",
+                "worker_argv": _worker_argv("local_gpu_grpo_qlora", 8),
+            },
+            "local_gpu_grpo_standard": {
+                "min_free_vram_gb": 24,
+                "min_total_ram_gb": 24,
+                "lora_rank": 16,
+                "quantization": "bf16_or_4bit",
+                "max_seq_len": 6144,
+                "recommended_model_class": "8B-14B",
+                "permitted": not has_secrets,
+                "cli_command": f"python rfc_hunt_swarm.py --art-train --art-dataset \"{jp}\"",
+                "worker_argv": _worker_argv("local_gpu_grpo_standard", 16),
+            },
+            "local_gpu_grpo_high": {
+                "min_free_vram_gb": 48,
+                "min_total_ram_gb": 32,
+                "lora_rank": 32,
+                "quantization": "bf16",
+                "max_seq_len": 8192,
+                "recommended_model_class": "14B-32B",
+                "permitted": not has_secrets,
+                "cli_command": f"python rfc_hunt_swarm.py --art-train --art-dataset \"{jp}\"",
+                "worker_argv": _worker_argv("local_gpu_grpo_high", 32),
+            },
+            "remote_serverless_or_server": remote_entry,
+        },
+    }
+
+
 def _validate_art_backend_url(url: str) -> str:
-    """Prevents SSRF / cloud-metadata abuse on custom `--art-backend-url` arguments."""
+    """Prevents SSRF / cloud-metadata abuse on custom `--art-backend-url` / `ART_SERVER_URL` arguments."""
     raw = str(url or "").strip()
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Invalid ART backend URL (must be http/https with hostname): {raw!r}")
-    host_low = parsed.hostname.lower()
-    if host_low in ("169.254.169.254", "metadata.google.internal", "metadata"):
+    host_low = parsed.hostname.lower().strip("[]")
+    if host_low in (
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata",
+        "metadata.goog",
+        "::ffff:169.254.169.254",
+        "64:ff9b::169.254.169.254",
+    ):
         raise PermissionError(f"Blocked cloud metadata host in ART backend URL: {raw!r}")
     return raw
 
@@ -787,6 +1236,7 @@ class OpenPipeArtBridge:
         resources_override: Optional[Dict[str, Any]] = None,
         remote_backend_url: Optional[str] = None,
         probe_endpoints: bool = False,
+        trajectories_dir: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         from engine.ensemble_orchestrator import evaluate_resource_budget
 
@@ -797,8 +1247,26 @@ class OpenPipeArtBridge:
         budget = evaluate_resource_budget("openpipe_art_trainer", resources=resources_override)
         venv_py = self.find_venv_python()
         endpoints = discover_inference_endpoints(probe_ports=probe_endpoints)
-        traj_dir = self.repo_root / "reports" / "art_trajectories"
+        traj_dir = Path(trajectories_dir) if trajectories_dir else (self.repo_root / "reports" / "art_trajectories")
         jsonl_files = sorted(str(p) for p in traj_dir.glob("*.art.jsonl")) if traj_dir.is_dir() else []
+
+        recent_files = jsonl_files[-20:]
+        total_groups = 0
+        total_trajs = 0
+        grpo_multi_groups = 0
+        nda_files = 0
+        cloud_eligible_files = 0
+        for fp in recent_files:
+            info = inspect_art_jsonl(fp)
+            if not info.get("exists"):
+                continue
+            total_groups += int(info.get("valid_groups", 0))
+            total_trajs += int(info.get("total_trajectories", 0))
+            grpo_multi_groups += int(info.get("grpo_multi_rollout_groups", 0))
+            if info.get("nda_local_only"):
+                nda_files += 1
+            elif info.get("cloud_upload_permitted"):
+                cloud_eligible_files += 1
 
         return {
             "schema": ART_SCHEMA_VERSION,
@@ -809,8 +1277,102 @@ class OpenPipeArtBridge:
             "training_tier": tier,
             "resource_budget": budget,
             "inference_endpoints": endpoints,
-            "recorded_trajectory_files": jsonl_files[-20:],
+            "recorded_trajectory_files": recent_files,
             "recorded_trajectory_count": len(jsonl_files),
+            "dataset_health": {
+                "inspected_file_count": len(recent_files),
+                "total_groups": total_groups,
+                "total_trajectories": total_trajs,
+                "grpo_multi_rollout_groups": grpo_multi_groups,
+                "nda_airlocked_files": nda_files,
+                "cloud_eligible_files": cloud_eligible_files,
+                "handoff_ready": bool(total_groups > 0 and total_trajs > 0),
+            },
+        }
+
+    def export_gpu_handoff_bundle(
+        self,
+        output_dir: Union[str, Path],
+        *,
+        sources: Optional[Sequence[Union[str, Path]]] = None,
+        exclude_nda: bool = False,
+        project: str = "rfchunt-verifiable-rl",
+        model_name: str = "rfchunt-grpo-lora",
+        base_model: str = "Qwen/Qwen2.5-7B-Instruct",
+        learning_rate: float = 5e-6,
+        remote_backend_url: Optional[str] = None,
+        resources_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Prepares a clean, self-contained GPU handoff bundle on CPU-only / 8 GB hosts:
+          1. Merges, deduplicates, quarantine-filters, and secret-scrubs `.art.jsonl` datasets.
+          2. Enforces optional `--art-exclude-nda` partitioning for cloud/self-hosted trainers.
+          3. Writes a machine-readable `<bundle>.gpu_handoff.json` manifest with SHA-256
+             integrity checksum, GRPO readiness metrics, and ready-to-run 16GB/24GB/48GB+
+             and self-hosted trainer commands.
+        """
+        eff_remote = (remote_backend_url or "").strip() or os.environ.get("ART_SERVER_URL", "").strip() or None
+        if eff_remote:
+            _validate_art_backend_url(eff_remote)
+
+        out_root = Path(output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        src_list: List[Union[str, Path]] = (
+            list(sources)
+            if sources
+            else [self.repo_root / "reports" / "art_trajectories"]
+        )
+        suffix = "cloud_safe" if exclude_nda else "local_gpu"
+        dataset_path = out_root / f"rfchunt_art_bundle_{suffix}.art.jsonl"
+        manifest_path = out_root / f"rfchunt_art_bundle_{suffix}.gpu_handoff.json"
+
+        merge_res = merge_art_datasets(src_list, dataset_path, exclude_nda=exclude_nda, deduplicate=True)
+        ds_summary = merge_res["dataset_summary"]
+        host_tier = select_art_training_tier(resources=resources_override, remote_backend_url=eff_remote)
+        recipes = build_gpu_handoff_recipes(
+            dataset_path,
+            dataset_summary=ds_summary,
+            project=project,
+            model_name=model_name,
+            base_model=base_model,
+            learning_rate=learning_rate,
+            remote_backend_url=eff_remote,
+        )
+
+        manifest = {
+            "schema": ART_SCHEMA_VERSION,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "bundle_mode": suffix,
+            "exclude_nda": bool(exclude_nda),
+            "source_host_tier": host_tier,
+            "dataset_path": str(dataset_path),
+            "manifest_path": str(manifest_path),
+            "merge_stats": {
+                "source_file_count": merge_res["source_file_count"],
+                "groups_written": merge_res["groups_written"],
+                "trajectories_written": merge_res["trajectories_written"],
+                "nda_groups_excluded": merge_res["nda_groups_excluded"],
+                "duplicate_groups_skipped": merge_res["duplicate_groups_skipped"],
+                "malformed_lines_skipped": merge_res["malformed_lines_skipped"],
+                "quarantined_dropped": merge_res["quarantined_dropped"],
+            },
+            "dataset_summary": ds_summary,
+            "handoff_recipes": recipes,
+        }
+        tmp_manifest = manifest_path.parent / f".{manifest_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_manifest, manifest_path)
+        finally:
+            if tmp_manifest.exists():
+                try:
+                    tmp_manifest.unlink()
+                except OSError:
+                    pass
+
+        return {
+            "status": "bundle_ready" if merge_res["groups_written"] > 0 else "bundle_empty",
+            **manifest,
         }
 
     def run_training(
@@ -830,47 +1392,61 @@ class OpenPipeArtBridge:
         """
         Executes hardware-agnostic OpenPipe ART GRPO training via isolated `tools/openpipe-art-venv`
         when a local CUDA GPU or remote ART/Serverless backend is available; otherwise returns a
-        clean `export_only` recipe with zero crashes on CPU-only laptops.
+        validated `export_only_ready` summary and GPU handoff recipe with zero crashes on CPU-only laptops.
         """
         is_offline = bool(offline if offline is not None else (os.environ.get("RFCHUNT_OFFLINE") == "1"))
-        if remote_backend_url:
-            _validate_art_backend_url(remote_backend_url)
+        effective_remote_url = (remote_backend_url or "").strip() or os.environ.get("ART_SERVER_URL", "").strip() or None
+        if effective_remote_url:
+            _validate_art_backend_url(effective_remote_url)
 
         jp = Path(jsonl_path)
         if not jp.is_file():
             return {"status": "error", "error": f"Trajectory JSONL not found: {jp}"}
 
+        ds_info = inspect_art_jsonl(jp)
         tier = select_art_training_tier(
             resources=resources_override,
-            remote_backend_url=remote_backend_url,
+            remote_backend_url=effective_remote_url,
         )
-        # Hard NDA / Confidentiality Airlock: NEVER upload `nda_local_only` HackerOne-derived
-        # trajectories to any cloud/remote RL backend (W&B Serverless / remote OpenPipe).
+        # Hard NDA / Confidentiality Airlock (fail-closed): NEVER upload `nda_local_only`,
+        # malformed/unverifiable, or unredacted-secret datasets to any cloud/remote RL backend.
         if tier["mode"] == "remote_serverless_or_server":
-            try:
-                for raw_ln in jp.read_text(encoding="utf-8", errors="replace").splitlines():
-                    s_ln = raw_ln.strip()
-                    if not s_ln:
-                        continue
-                    rec = json.loads(s_ln)
-                    if rec.get("nda_local_only") is True:
-                        raise PermissionError(
-                            "Confidentiality Airlock blocked remote/cloud RL upload: trajectory dataset "
-                            f"'{jp.name}' carries `nda_local_only=True` (HackerOne program confidentiality). "
-                            "Train strictly on a local GPU (`LocalBackend`) or use local Bayesian calibration only."
-                        )
-            except PermissionError:
-                raise
-            except Exception:
-                pass
+            if ds_info.get("nda_local_only"):
+                raise PermissionError(
+                    "Confidentiality Airlock blocked remote/cloud RL upload: trajectory dataset "
+                    f"'{jp.name}' carries `nda_local_only=True` (HackerOne program confidentiality). "
+                    "Train strictly on a local GPU (`LocalBackend`), or export a clean non-NDA bundle "
+                    "with `--art-export-bundle <dir> --art-exclude-nda`."
+                )
+            if int(ds_info.get("malformed_lines", 0) or 0) > 0:
+                raise ValueError(
+                    f"Refused remote/cloud RL upload: trajectory dataset '{jp.name}' contains "
+                    f"{ds_info['malformed_lines']} malformed JSONL line(s); repair or merge locally first."
+                )
+            if int(ds_info.get("raw_secret_hits", 0) or 0) > 0:
+                raise PermissionError(
+                    f"Refused remote/cloud RL upload: trajectory dataset '{jp.name}' contains "
+                    f"{ds_info['raw_secret_hits']} unredacted secret match(es)."
+                )
         venv_py = self.find_venv_python()
 
         if tier["mode"] == "export_only":
+            handoff_recipes = build_gpu_handoff_recipes(
+                jp,
+                dataset_summary=ds_info,
+                project=project,
+                model_name=model_name,
+                base_model=base_model,
+                learning_rate=learning_rate,
+                remote_backend_url=effective_remote_url,
+            )
             return {
                 "status": "export_only_ready",
                 "mode": "export_only",
                 "training_tier": tier,
                 "jsonl_path": str(jp),
+                "dataset_summary": ds_info,
+                "handoff_recipes": handoff_recipes,
                 "message": (
                     "Host has < 16 GB free CUDA VRAM and no remote ART backend configured. "
                     "Verified, secret-scrubbed OpenPipe ART `.art.jsonl` trajectories are ready to train "
@@ -878,43 +1454,8 @@ class OpenPipeArtBridge:
                 ),
             }
 
-        if dry_run or is_offline:
-            return {
-                "status": "dry_run_ready" if dry_run else "skipped_offline",
-                "mode": tier["mode"],
-                "training_tier": tier,
-                "jsonl_path": str(jp),
-                "isolated_venv_installed": bool(venv_py),
-                "planned_argv": [
-                    venv_py or "<tools/openpipe-art-venv/python>",
-                    str(self.worker_script),
-                    "--jsonl",
-                    str(jp),
-                    "--mode",
-                    tier["mode"],
-                    "--project",
-                    project,
-                    "--model-name",
-                    model_name,
-                    "--base-model",
-                    base_model,
-                    "--lora-rank",
-                    str(tier["lora_rank"]),
-                    "--lr",
-                    str(learning_rate),
-                ],
-            }
-
-        if not venv_py:
-            return {
-                "status": "missing_isolated_venv",
-                "mode": tier["mode"],
-                "training_tier": tier,
-                "error": "Isolated OpenPipe ART venv not provisioned. Run `python rfc_hunt_swarm.py setup --tools openpipe_art`.",
-            }
-
-        argv: List[str] = [
-            venv_py,
+        planned_argv: List[str] = [
+            venv_py or "<tools/openpipe-art-venv/python>",
             str(self.worker_script),
             "--jsonl",
             str(jp),
@@ -931,8 +1472,30 @@ class OpenPipeArtBridge:
             "--lr",
             str(learning_rate),
         ]
-        if remote_backend_url:
-            argv.extend(["--backend-url", remote_backend_url])
+        if effective_remote_url and tier["mode"] == "remote_serverless_or_server":
+            planned_argv.extend(["--backend-url", effective_remote_url])
+
+        if dry_run or is_offline:
+            return {
+                "status": "dry_run_ready" if dry_run else "skipped_offline",
+                "mode": tier["mode"],
+                "training_tier": tier,
+                "jsonl_path": str(jp),
+                "isolated_venv_installed": bool(venv_py),
+                "dataset_summary": ds_info,
+                "planned_argv": planned_argv,
+            }
+
+        if not venv_py:
+            return {
+                "status": "missing_isolated_venv",
+                "mode": tier["mode"],
+                "training_tier": tier,
+                "dataset_summary": ds_info,
+                "error": "Isolated OpenPipe ART venv not provisioned. Run `python rfc_hunt_swarm.py setup --tools openpipe_art`.",
+            }
+
+        argv: List[str] = [venv_py, *planned_argv[1:]]
 
         cf = CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.run(
@@ -955,6 +1518,7 @@ class OpenPipeArtBridge:
             "stdout": (proc.stdout or "")[-2000:],
             "stderr": (proc.stderr or "")[-2000:],
             "training_tier": tier,
+            "dataset_summary": ds_info,
         }
 
 
@@ -966,8 +1530,11 @@ __all__ = [
     "DreamReplayToArtExporter",
     "OpenPipeArtBridge",
     "VerifiableRewardBreakdown",
+    "build_gpu_handoff_recipes",
     "compute_verifiable_rl_reward",
     "discover_inference_endpoints",
+    "inspect_art_jsonl",
+    "merge_art_datasets",
     "scrub_text_secrets",
     "scrub_trajectory_secrets",
     "select_art_training_tier",

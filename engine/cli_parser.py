@@ -1,0 +1,1144 @@
+"""
+RFCHunt Unified CLI Argument Parser & Help Printers (`engine/cli_parser.py`)
+============================================================================
+
+Defines `ALL_MODES`, `build_swarm_parser`, `parse_swarm_arguments`, argv normalizers,
+and dedicated subcommand help printers extracted from `rfc_hunt_swarm.py`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import List
+
+from engine.cli_common import (
+    _SingleOrMultiStoreAction,
+    _TrackExplicitStore,
+)
+
+
+def print_harness2_help():
+    """Prints the comprehensive manual for Google Research Harness² integration."""
+    help_text = r"""
+===============================================================================
+HARNESS²: Recursive Agent Harnessing for an Open World (Google Research)
+Integrated Two-Level Recursive Agent Optimization Engine
+===============================================================================
+
+CREDIT & CITATION:
+------------------
+  @article{xu2026harness2,
+    title   = {Harness$^2$: Recursive Agent Harnessing for an Open World},
+    author  = {Xu, Ruiyao and Chen, Yanfei and CuiZhu, Zhongying and Dalvi Mishra, Bhavana
+               and Ming, Yifei and Yu, Han and Han, Rujun and Lee, Chen-Yu and Pfister, Tomas},
+    journal = {arXiv preprint arXiv:2610.14224},
+    year    = {2026},
+    url     = {https://arxiv.org/abs/2610.14224}
+  }
+  Official Repository: https://github.com/google-research/harness2
+  License            : Apache-2.0
+
+ARCHITECTURE IN RFCHUNT:
+------------------------
+  1. Eight Editable Harness Components (c1..c8 SurfaceSpec):
+     - c1: systemprompt.md                   (Core micro-inspiration directive)
+     - c2: guardrails.md                     (Anti-anchoring rules & auto-triggered skills)
+     - c3: LongTermMEMORY.md                 (Cross-RFC empirical protocol memory)
+     - c4: tool_descriptions/tool_guidance.md(3-Step Canary, Ruler & Oracle guidance)
+     - c5: sub_agents/<name>/AGENT.md        (Delegated specialist subagents)
+     - c6: skills/<name>/SKILL.md            (Reusable protocol audit workflows)
+     - c7: scripts/<name>.py                 (Deterministic wire-framing Python helpers)
+     - c8: plugin/<name>.ts                  (In-loop protocol framing enforcement)
+
+  2. Task-Level Recursion (Propose -> Probe -> Compose):
+     - Refines c1..c8 through contrastive behavioral probing without ground-truth labels.
+     - Enforces strict budget accounting: R = 4k rollouts and P = 3k stages.
+     - Supports 'parallel' ('agg' width exploration) and 'sequential' ('seq' depth refinement).
+
+  3. Harnessing-Level Recursion (Per-Domain Experience Library):
+     - Persists adopted c1..c8 trees, INDEX.md, and EXPERIENCE.md (cue, lesson, evidence)
+       under runs/harness2/<run_tag>/<mode>/<domain>/ to guide future unseen RFCs.
+
+EXAMPLES:
+---------
+  1. Run Parallel Harness² Recursion (k=2 -> R=8 rollouts, P=6 stages) on RFC 9112:
+     python -u rfc_hunt_swarm.py harness2 --rfc 9112 --harness2-k 2 --harness2-mode parallel
+
+  2. Run Sequential Harness² Recursion (k=2 depth rounds) on RFC 9113 (H2 Translation):
+     python -u rfc_hunt_swarm.py harness2 --rfc 9113 --harness2-k 2 --harness2-mode sequential
+
+  3. View Historical Harness² Runs, Ledger Verification & Learned Domain Lessons:
+     python -u rfc_hunt_swarm.py harness2 --harness2-report
+
+  4. Run Full Terminator Swarm with Harness² Active:
+     python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --harness2 --harness2-k 1
+===============================================================================
+"""
+    print(help_text)
+
+
+ALL_MODES = [
+    "single", "terminator", "corpus", "all", "all_scans", "pqc", "ruler",
+    "build", "setup", "install-tools", "install", "lab", "mcp", "hunt", "auto", "start",
+    "fetch", "chunk", "generate", "permute", "evaluate",
+    "weaponize", "cascade", "dream", "caldera", "harness2", "hint",
+    "dashboard", "export", "oracle", "differential", "h2", "http2", "audit", "merkle",
+    "ui", "vulns", "findings", "list", "raptor", "mantis", "rea", "clean", "clean-db",
+    "aiscan", "ai", "artex", "artex-loop", "chain", "dual_graph", "dual-graph", "smuggle", "prompt_smuggle",
+    "scanner", "proxy", "retest", "chains", "traces", "coverage", "export-advisory", "archive",
+    "slice", "call-graph", "call_graph", "fuzz", "fuzz-bridge", "fuzz_bridge",
+    "invariants", "sandbox-invariants", "sandbox_invariants", "poe-verify", "poe_verify",
+    "poc", "poc-verify", "poc_verify", "docker-doctor", "docker_doctor", "doctor-docker",
+    "deep-audit", "deep_audit",
+    "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
+    "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
+    "doctor", "standalone-doctor", "standalone_doctor",
+]
+
+
+def build_swarm_parser() -> argparse.ArgumentParser:
+    """Builds the comprehensive argument parser for rfc_hunt_swarm.py."""
+    parser = argparse.ArgumentParser(
+        description=r"""
+===============================================================================
+RFC HUNT SWARM: Unified Autonomous Protocol Research & Compliance Engine
+===============================================================================
+The unified primary CLI entrypoint combining:
+  - 12-Agent LangGraph Protocol Research Swarm (rfc_hunt_swarm.py)
+  - One-Click Local Test Lab Auto-Launcher & Continuous Flaw Hunter (start.py)
+  - Modular Pipeline, Build-All Verification, Dream-RSI & Caldera CLI (main.py)
+  - 4-Parser Differential Matrix, Exploit Exporter & Dashboard Generator
+  - RAPTOR Autonomous Offensive/Defensive Research Framework Integration
+  - Google Research Harness² Recursive Agent Harnessing (c1..c8 Propose-Probe-Compose)
+
+METHODOLOGY ATTRIBUTIONS:
+-------------------------
+1. HTTP Terminator & Protocol Desynchronization Research:
+   - Inspired by James Kettle (Director of Research, PortSwigger)
+   - "Can AI Do Novel Security Research? Meet the HTTP Terminator"
+   - https://portswigger.net/research/can-ai-do-novel-security-research
+
+2. RAPTOR Autonomous Security & Pentesting Framework:
+   - Authored by Gadi Evron, Daniel Cuthbert, and Thomas Dullien (Halvar Flake)
+   - Project: https://github.com/gadievron/raptor
+   - Engine: danielcuthbert/raptor:latest (Docker Container)
+   - Integrates Semgrep, CodeQL, web DAST, and local LLM exploitability triage.
+
+3. Google Research Harness² (Recursive Agent Harnessing for an Open World):
+   - Authored by Ruiyao Xu, Yanfei Chen, Zhongying CuiZhu, Bhavana Dalvi Mishra,
+     Yifei Ming, Han Yu, Rujun Han, Chen-Yu Lee, and Tomas Pfister (Google Research, 2026)
+   - Paper: arXiv:2610.14224 | Repo: https://github.com/google-research/harness2
+   - Two-level recursive agent harnessing across 8 editable components (c1..c8).
+""",
+        epilog=r"""
+===============================================================================
+PRIMARY WORKFLOW EXAMPLES (All run directly via rfc_hunt_swarm.py):
+===============================================================================
+
+1. Scan the 25-RFC Terminator Suite against a Live Host with Debug Telemetry & RAPTOR:
+   python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --debug --ui --raptor
+
+2. Clean and Compact the Database to Reclaim Disk Space:
+   python -u rfc_hunt_swarm.py --clean-db
+   python -u rfc_hunt_swarm.py --clean-db --mode terminator --host 127.0.0.1 --port 3030
+
+3. Google Research Harness² Recursive Agent Harnessing (Parallel & Sequential):
+   python -u rfc_hunt_swarm.py harness2 --rfc 9112 --harness2-k 2 --harness2-mode parallel
+   python -u rfc_hunt_swarm.py harness2 --rfc 9113 --harness2-k 2 --harness2-mode sequential
+   python -u rfc_hunt_swarm.py harness2 --harness2-report
+
+4. Scan James Kettle's Full 138-RFC Research Corpus against a Remote Host:
+   python -u rfc_hunt_swarm.py --mode corpus --host remote-target.com --port 443 --tls --concurrency 8 --debug
+
+5. Discover & Scan ALL Active IETF Protocol Specifications:
+   python -u rfc_hunt_swarm.py --mode all --host remote-target.com --port 443 --tls --concurrency 8 --debug
+
+6. RAPTOR Autonomous Pentesting & Web DAST (Evron, Cuthbert, Dullien / Halvar Flake):
+   python -u rfc_hunt_swarm.py raptor --status
+   python -u rfc_hunt_swarm.py raptor --host vanguardngr.com --port 443 --tls
+   python -u rfc_hunt_swarm.py raptor --repo D:\\harfile\\my_project --raptor-mode agentic
+   python -u rfc_hunt_swarm.py raptor --findings
+
+7. Launch Interactive Mission Control Dashboard Web UI:
+   python -u rfc_hunt_swarm.py ui --ui-port 8088
+
+8. Protocol Ruler Byte-Transformation Measurement (James Kettle Technique):
+   python -u rfc_hunt_swarm.py ruler --host 127.0.0.1 --port 3030 --sequence "\\xc0\\x8a" --name "Overlong-LF"
+
+9. Export Confirmed Vulnerabilities to Nuclei, ModSecurity & Suricata Rules:
+   python -u rfc_hunt_swarm.py export --export-rules-dir ./defense_rules
+
+10. Run Unified 'Build All' Pipeline:
+   python -u rfc_hunt_swarm.py build --skip-tests
+
+===============================================================================
+EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
+===============================================================================
+
+1. EXECUTION MODE & SCOPE FLAGS:
+   --mode MODE              Execution mode: single, terminator, corpus, all, ruler, harness2, build, lab, mcp, hunt, auto, ui
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030
+   --rfc RFC_ID             Specific RFC ID to analyze (default: 9112)
+                            Example: python -u rfc_hunt_swarm.py --mode single --rfc 7230 --host 127.0.0.1 --port 3030
+   --kettle                 Shortcut flag to scan James Kettle's curated 138 HTTP & SMTP corpus
+                            Example: python -u rfc_hunt_swarm.py --kettle --host 127.0.0.1 --port 3030
+   --all-active             Shortcut flag to cycle through all active IETF protocol specifications
+                            Example: python -u rfc_hunt_swarm.py --all-active --host 127.0.0.1 --port 3030
+   --max-rfcs, --count N    Cap the maximum number of RFCs evaluated in this run
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --max-rfcs 5
+   --keywords KW            Comma-separated keywords to filter active RFC specifications
+                            Example: python -u rfc_hunt_swarm.py --mode all --keywords "chunked,trailer,websocket"
+   --discover-recent N      Discover newly published RFCs from the live IETF index
+                            Example: python -u rfc_hunt_swarm.py --mode fetch --discover-recent 5
+   --list-terminators       Print catalog of 25 Terminator RFCs and 36 mutators and exit
+                            Example: python -u rfc_hunt_swarm.py --list-terminators
+
+2. TARGET SPECIFICATION & MULTIPLEXING FLAGS:
+   --host, --target HOST    Target domain or IP address (default: 127.0.0.1)
+                            Example: python -u rfc_hunt_swarm.py --host dlptest.com --port 443 --tls
+   --port PORT              Target TCP port (default: 5006)
+                            Example: python -u rfc_hunt_swarm.py --host 127.0.0.1 --port 3030
+   --tls                    Enable TLS/HTTPS encryption (auto-enabled if port is 443)
+                            Example: python -u rfc_hunt_swarm.py --host dlptest.com --port 443 --tls
+   --authorized             Explicitly authorize testing against remote or public targets
+                            Example: python -u rfc_hunt_swarm.py --host dlptest.com --port 443 --tls --authorized
+   --targets TARGETS        Comma-separated list of multiple target terminators
+                            Example: python -u rfc_hunt_swarm.py --targets "127.0.0.1:8080,https://target.local:8443"
+   --terminators CATS       Filter mutator categories: line,chunk,framing,cross_protocol,crlf_rhi,h2_gateway
+                            Example: python -u rfc_hunt_swarm.py --terminators line,chunk,framing,cross_protocol
+   --no-lab                 Do not auto-spawn local mock TestLabServer when targeting localhost
+                            Example: python -u rfc_hunt_swarm.py --host 127.0.0.1 --port 3030 --no-lab
+
+3. DATABASE MAINTENANCE & STORAGE RECLAIM FLAGS:
+   --clean-db               Truncate transient evaluation, probe, and anomaly tables and run SQLite VACUUM
+                            Example: python -u rfc_hunt_swarm.py --clean-db
+                            Example: python -u rfc_hunt_swarm.py --clean-db --mode terminator --host 127.0.0.1 --port 3030
+   --keep-rfcs              When cleaning the database, retain cached RFC specifications and index
+                            Example: python -u rfc_hunt_swarm.py --clean-db --keep-rfcs
+   --keep-findings          When cleaning the database, retain confirmed vulnerabilities and defensive rules
+                            Example: python -u rfc_hunt_swarm.py --clean-db --keep-findings
+   --db DB_PATH             Specify custom SQLite database path (default: terminator.db)
+                            Example: python -u rfc_hunt_swarm.py --db /data/terminator_prod.db
+   --cache-dir DIR          Local directory to cache RFC texts (default: rfcs)
+                            Example: python -u rfc_hunt_swarm.py --cache-dir /cache/rfcs
+
+4. DASHBOARD, UI & RULE EXPORT FLAGS:
+   --ui                     Launch the interactive research dashboard web UI on an available port
+                            Example: python -u rfc_hunt_swarm.py ui
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --ui
+   --ui-port PORT           Explicit port to bind the interactive UI dashboard server
+                            Example: python -u rfc_hunt_swarm.py ui --ui-port 8088
+   --serve                  Serve the dashboard UI after report generation completes
+                            Example: python -u rfc_hunt_swarm.py dashboard --serve
+   --random-port            Force servers to bind to high random unprivileged ports (10000-65000)
+                            Example: python -u rfc_hunt_swarm.py ui --random-port
+   --dashboard-out PATH     Custom output path for generated HTML report (default: terminator_dashboard.html)
+                            Example: python -u rfc_hunt_swarm.py dashboard --dashboard-out reports/audit.html
+   --export-rules-dir DIR   Output directory for exported Nuclei, ModSecurity, and Suricata rules
+                            Example: python -u rfc_hunt_swarm.py export --export-rules-dir ./defense_rules
+
+5. RAPTOR AUTONOMOUS SECURITY FRAMEWORK FLAGS:
+   --raptor                 Enable RAPTOR autonomous framework during active testing
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --raptor
+   --raptor-status          Verify RAPTOR Docker container and Ollama security models
+                            Example: python -u rfc_hunt_swarm.py raptor --status
+   --raptor-mode MODE       RAPTOR mode: web, scan, agentic, crypto, sca, describe
+                            Example: python -u rfc_hunt_swarm.py raptor --repo D:\harfile\my_project --raptor-mode agentic
+   --repo, --raptor-target  Path to local codebase or project to audit with RAPTOR
+                            Example: python -u rfc_hunt_swarm.py raptor --repo D:\harfile\my_project
+   --raptor-model MODEL     Ollama model for agentic triage (default: fenkohq/foundation-sec-8b:latest)
+                            Example: python -u rfc_hunt_swarm.py raptor --repo D:\harfile\app --raptor-model fenkohq/foundation-sec-8b:latest
+   --raptor-findings        List and summarize recent SARIF vulnerability findings from RAPTOR
+                            Example: python -u rfc_hunt_swarm.py raptor --findings
+   --policy-groups GROUPS   Filter Semgrep policy groups (e.g. 'secrets,owasp,crypto')
+                            Example: python -u rfc_hunt_swarm.py raptor --repo D:\harfile\app --policy-groups secrets,owasp
+   --include-codeql         Enable deep CodeQL compilation during RAPTOR agentic scan
+                            Example: python -u rfc_hunt_swarm.py raptor --repo D:\harfile\app --raptor-mode agentic --include-codeql
+
+6. PROTOCOL RULER & DIFFERENTIAL MATRIX FLAGS:
+   --sequence BYTES         Custom byte sequence to measure in Protocol Ruler mode (e.g. '\xc0\x8a')
+                            Example: python -u rfc_hunt_swarm.py ruler --host 127.0.0.1 --port 3030 --sequence "\\xc0\\x8a"
+   --name NAME              Name for custom sequence in Protocol Ruler mode
+                            Example: python -u rfc_hunt_swarm.py ruler --sequence "\\xc0\\x8a" --name "Overlong-LF"
+   --max-size BYTES         Max header buffer length to test in Protocol Ruler mode (default: 131072)
+                            Example: python -u rfc_hunt_swarm.py ruler --max-size 65536
+   --probe PROBE_STR        Custom raw wire probe string or hex for oracle, h2, and differential modes
+                            Example: python -u rfc_hunt_swarm.py oracle --probe "GET / HTTP/1.1\\r\\n\\r\\n"
+
+7. AI MODELFUSION & EXPLORATION TUNING FLAGS:
+   --model MODEL            Preferred primary base model (default: hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M)
+                            Example: python -u rfc_hunt_swarm.py --model hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M
+   --sec-model MODEL        Secondary security model for ModelFusion panel (default: fenkohq/foundation-sec-8b:latest; GLM arbiter: glm4:9b / abliterated GLM)
+                            Example: python -u rfc_hunt_swarm.py --sec-model fenkohq/foundation-sec-8b:latest
+   --no-fusion              Disable multi-model panel fusion (query primary model only)
+                            Example: python -u rfc_hunt_swarm.py --no-fusion
+   --timeout SECONDS        Ollama inference timeout in seconds (default: 900.0; 0 for unlimited)
+                            Example: python -u rfc_hunt_swarm.py --timeout 300.0
+   --cycles N               Maximum mutation cycles to run per RFC (default: 3)
+                            Example: python -u rfc_hunt_swarm.py --cycles 4
+   --limit, --fragments N   Maximum fragments/probes to process per RFC (default: 5)
+                            Example: python -u rfc_hunt_swarm.py --limit 8
+   --variants N             Permutation variants per probe (default: 3)
+                            Example: python -u rfc_hunt_swarm.py --variants 4
+   --sentences N            Sentences per chunk in chunking mode (default: 2)
+                            Example: python -u rfc_hunt_swarm.py --mode chunk --sentences 3
+   --concurrency N          Maximum concurrent probe execution threads (default: 8)
+                            Example: python -u rfc_hunt_swarm.py --concurrency 16
+   --comb-only, --offline   Offline RFC ingestion & probe synthesis without sending network packets
+                            Example: python -u rfc_hunt_swarm.py --comb-only --max-rfcs 10
+
+8. DREAM-RSI, HARNESS² & CALDERA ADVERSARY EMULATION FLAGS:
+   --harness2               Enable Google Research Harness² recursive agent harnessing (default: True)
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --harness2
+   --no-harness2            Disable Google Research Harness² recursive agent harnessing
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --no-harness2
+   --harness2-k K           Task-level recursion budget k (R=4k rollouts, P=3k stages; default: 1)
+                            Example: python -u rfc_hunt_swarm.py harness2 --rfc 9112 --harness2-k 2
+   --harness2-mode MODE     Harness² recursion mode: 'parallel' ('agg' width) or 'sequential' ('seq' depth)
+                            Example: python -u rfc_hunt_swarm.py harness2 --rfc 9112 --harness2-mode sequential --harness2-k 2
+   --harness2-domain DOM    Protocol domain for Harness² experience library (default: auto)
+                            Example: python -u rfc_hunt_swarm.py harness2 --rfc 9113 --harness2-domain h2_translation
+   --harness2-runs-dir DIR  Output directory for Harness² c1..c8 trees, INDEX.md & EXPERIENCE.md (default: runs/harness2)
+                            Example: python -u rfc_hunt_swarm.py harness2 --harness2-runs-dir ./runs/custom_h2
+   --harness2-report        Display historical Harness² runs, ledger proofs, and learned domain lessons
+                            Example: python -u rfc_hunt_swarm.py harness2 --harness2-report
+   --dream-rsi              Enable Open Dream-RSI: recursive off-policy self-improvement (default: True)
+                            Example: python -u rfc_hunt_swarm.py --dream-rsi
+   --no-dream-rsi           Disable default Open Dream-RSI evolution cycle
+                            Example: python -u rfc_hunt_swarm.py --no-dream-rsi
+   --dream-rollouts N       Number of simulated rollouts per dream generation (default: 300)
+                            Example: python -u rfc_hunt_swarm.py --dream-rollouts 500
+   --generations N          Evolutionary dream generations (default: 3)
+                            Example: python -u rfc_hunt_swarm.py --generations 5
+   --dream-export PATH      Path to export evolved Dream-RSI policies (default: data/dream_policies.json)
+                            Example: python -u rfc_hunt_swarm.py --dream-export data/dream_policies.json
+   --export-caldera DIR     Directory to export Caldera plugin structure (default: caldera_export)
+                            Example: python -u rfc_hunt_swarm.py --export-caldera ./my_caldera
+   --no-caldera             Disable default Caldera export
+                            Example: python -u rfc_hunt_swarm.py --no-caldera
+   --caldera-url URL        Caldera server URL to push confirmed findings live
+                            Example: python -u rfc_hunt_swarm.py --caldera-url http://127.0.0.1:8888
+   --caldera-key KEY        Caldera API authentication key (default: ADMIN123)
+                            Example: python -u rfc_hunt_swarm.py --caldera-url http://127.0.0.1:8888 --caldera-key ADMIN123
+
+9. TELEMETRY, LOGGING & PIPELINE SHORTCUT FLAGS:
+   --debug                  Enable comprehensive debugging mode (prints raw host responses and telemetry)
+                            Example: python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --debug
+   --show-response          Print full raw HTTP/TLS responses received from target host
+                            Example: python -u rfc_hunt_swarm.py --mode single --rfc 9112 --show-response
+   -v, --verbose            Enable verbose execution telemetry and payload/response tracing
+                            Example: python -u rfc_hunt_swarm.py -v
+   --keep-going             Continue hunting after finding first flaw in hunt mode
+                            Example: python -u rfc_hunt_swarm.py --mode hunt --keep-going
+   --build                  Shortcut to run the unified 'Build All' verification pipeline
+                            Example: python -u rfc_hunt_swarm.py --build
+   --skip-tests             Skip running pytest when executing --mode build / --build
+                            Example: python -u rfc_hunt_swarm.py --build --skip-tests
+   --mcp                    Shortcut to launch the Model Context Protocol (MCP) JSON-RPC server over stdio
+                            Example: python -u rfc_hunt_swarm.py --mcp
+
+10. BLACKBOARD RUNTIME HINTS & YAML SWARM DISPATCHER FLAGS:
+   --hint TEXT              Inject a live operator steering HINT onto the SQLite blackboard (standalone or combined with scan)
+                            Example: python -u rfc_hunt_swarm.py hint --hint "Focus on TE+CL ambiguity" --hint-domain http11_framing
+   --hint-domain DOM        Protocol domain scope for injected HINT (default: global)
+   --hint-priority N        Numeric priority score for injected HINT (default: 10.0)
+   --hint-task-id ID        Task ID scope for injected HINT (default: default)
+   --hint-rfc RFC           Optional RFC number associated with the HINT
+   --dispatch, --dispatch-config PATH
+                            Execute a Cairn-style swarm_dispatch.yaml configuration with per-target workspace isolation
+                            Example: python -u rfc_hunt_swarm.py --dispatch swarm_dispatch.yaml
+
+11. UNIFIED --all DEFAULT-ON TOOLCHAIN & OPT-OUT FLAGS:
+   --all                    Runs Google Mantis, aiscan, RAPTOR, ARTEX Dual-Graph, Prompt Smuggling, Module 21 REA
+                            (including rea-agents CLI by default), and live-host httpx/katana/nuclei (non-destructive tags)
+                            by default with dynamic Ollama & tool provisioning.
+   --no-external-scanners   Opt out of httpx, katana, and nuclei during --all
+   --no-httpx-scan          Opt out of ProjectDiscovery httpx discovery during --all
+   --no-katana-scan         Opt out of ProjectDiscovery katana crawling during --all
+   --no-nuclei-scan         Opt out of ProjectDiscovery nuclei template scanning during --all
+   --no-rea-cli             Opt out of locally installed rea-agents CLI during --all (keep embedded Python REA analyzer)
+   --no-include-models      Skip dynamic Ollama AI model pulls during --setup and --all auto-provisioning
+
+12. AIxCC SECURITY ENGINES, REPLAY-TREE DREAM-RSI BENCHMARK & PURE-CLI SWARM BOARD:
+   slice / call-graph       Whole-repo multi-language call-graph & taint slicer + tiered model escalation
+   fuzz-bridge              Isolated --network=none container coverage fuzzing bridge (cargo-fuzz, AFL++/LibAFL, Atheris, Jazzer)
+   sandbox-invariants       Isolated --network=none container security invariant runner persisting Cairn FACTs
+   poe-verify               Containerized non-destructive POE==3 verifier (promotes verified findings, downgrades FPs)
+   oracle --docker-parser-matrix
+                            Real local Docker differential parser matrix (nginx, envoy, haproxy, undici, go, hyper)
+   novelty / --refresh-novelty-corpus PATH
+                            Offline structural novelty corpus & explicit local/opt-in feed refresh
+   --mode dream --dream-benchmark [--dream-live-lab] [--dream-seeds 10] [--dream-budget 40]
+                            4-baseline matched-seed empirical Dream-RSI RL benchmark with exact Student-t 95% CIs
+   swarm-board [--watch --interval 1.0] [--plain] [--json]
+                            Pure-CLI Swarm Overview & live terminal status board (zero GUI, Unicode icons / --plain ASCII)
+
+13. DEEP CODE-REPO AUDIT (--deep-audit), LIVE LOOPBACK PROXY FUZZING (--proxy), --poc & DOCKER DOCTOR:
+   --proxy [SPEC]           Live loopback-only (127.0.0.1/localhost/::1 fail-closed) 3-trial RFC 9112 proxy fuzzer
+                            (5 accepted forms: bare `--proxy` auto-spawns compiled repo proxy on 127.0.0.1:0,
+                            `<port>`, `127.0.0.1:<port>` / `[::1]:<port>`, `http://localhost:<port>`, or safe launch command).
+                            Examples:
+                              python -u rfc_hunt_swarm.py --repo /path/to/repo --proxy --plain
+                              python -u rfc_hunt_swarm.py deep-audit --repo /path/to/repo --proxy 8080 --plain
+                              python -u rfc_hunt_swarm.py --repo /path/to/repo --proxy 127.0.0.1:3128 --docker-parser-matrix
+                              python -u rfc_hunt_swarm.py --repo /path/to/repo --proxy "node server.js" --plain
+                              python -u rfc_hunt_swarm.py --proxy --help   (prints focused --proxy / deep-audit guide)
+   deep-audit / --deep-audit
+                            3-pillar code-repo audit: (1) live 127.0.0.1 proxy fuzzing, (2) line-by-line structural
+                            trust-boundary review (TLS ClientHello version cap, TRACE/TRACK credential echo, Win32
+                            CreateFile reparse-point flags, WFP inbound/listen layers, Linux bwrap pre-seccomp shell,
+                            POSIX ERE bracket escaping, URL host canonicalizer stripping), and (3) root + nested-crate
+                            coverage-guided fuzzing (strictly read-only against target repo).
+                            Examples:
+                              python -u rfc_hunt_swarm.py deep-audit --repo /path/to/repo --proxy --poc --plain
+                              python -u rfc_hunt_swarm.py deep-audit --repo /path/to/repo --trust-boundary-review --plain
+                              python -u rfc_hunt_swarm.py --all --repo /path/to/repo --deep-audit --proxy --poc --plain
+   --trust-boundary-review  Run Pillar 2 line-by-line structural trust-boundary review (--trust-max-files 80 default)
+   --coverage-fuzz          Run Pillar 3 coverage-guided fuzzing across root + nested crates (vendor/*/Cargo.toml)
+   poc / --poc              Strictly non-destructive false-positive triage & proof-of-concept verification generator
+                            Example: python -u rfc_hunt_swarm.py --all --repo . --poc --output-dir reports --plain
+   docker-doctor [--fix] [--include-all-wsl]
+                            Windows Docker Desktop & WSL2 NTFS-compression VHDX diagnostic and self-healing repair
+                            Example: python -u rfc_hunt_swarm.py docker-doctor --fix --include-all-wsl --plain
+===============================================================================
+""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=ALL_MODES,
+        default=None,
+        help="Optional positional mode/subcommand (e.g. build, ruler, lab, mcp, hunt, auto, terminator, start, dashboard, export, oracle, h2, audit, ui, harness2, raptor)",
+    )
+    parser.add_argument(
+        "target_arg",
+        nargs="?",
+        default=None,
+        help="Optional positional target folder path or host (e.g. 'python -u rfc_hunt_swarm.py raptor D:\\any\\folder')",
+    )
+    parser.add_argument("--rfc", type=str, default="9112", help="Specific RFC ID to analyze (e.g. 9112 or MCP)")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=ALL_MODES,
+        default="single",
+        help="Execution mode (default: single)",
+    )
+    parser.add_argument("--list-terminators", action="store_true", help="Print the complete catalog of 25 Terminator RFC specifications and 36 wire/chunk/cross-protocol terminator mutators and exit")
+    parser.add_argument("--host", "--target", dest="host", type=str, default="127.0.0.1", action=_TrackExplicitStore, help="Target host (domain or IP, default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=5006, action=_TrackExplicitStore, help="Target port (default: 5006)")
+    parser.add_argument("--tls", action="store_true", help="Enable TLS/HTTPS for remote host (auto-enabled if port is 443)")
+    parser.add_argument("--targets", type=str, default=None, help="Comma-separated target terminators (e.g. '127.0.0.1:8080,https://target.local:8443')")
+    parser.add_argument("--terminators", type=str, default="all", help="Comma-separated terminator categories: 'line,chunk,framing,cross_protocol,crlf_rhi,h2_gateway' or 'all' (default: all)")
+    parser.add_argument("--dashboard-out", type=str, default="terminator_dashboard.html", help="Output path for generated HTML research dashboard (default: terminator_dashboard.html)")
+    parser.add_argument("--export-rules-dir", type=str, default="defense_rules", help="Output directory for exported Nuclei, ModSecurity, and Suricata rules (default: defense_rules)")
+    parser.add_argument("--probe", type=str, default=None, help="Custom raw wire probe string or hex for oracle, h2, and differential modes")
+    parser.add_argument("--random-port", "--high-port", action="store_true", help="Use a high random available port for the UI and lab servers")
+    parser.add_argument("--ui", action="store_true", help="Launch the interactive research dashboard web UI on a high random available port")
+    parser.add_argument("--ui-port", type=int, default=0, help="Explicit port to bind the interactive UI dashboard server (default: auto-allocated high random port)")
+    parser.add_argument("--serve", action="store_true", help="Serve the dashboard UI on a high random available port after generation")
+    parser.add_argument("--kettle", action="store_true", help="Shortcut to scan James Kettle's curated 138 HTTP & SMTP RFC corpus")
+    parser.add_argument("--all-active", action="store_true", help="Shortcut to scan all active IETF protocol specifications")
+    parser.add_argument("--cycles", type=int, default=3, help="Max mutation cycles to run per RFC")
+    parser.add_argument("--timeout", type=float, default=900.0, help="Ollama LLM inference timeout in seconds (default: 900.0 = 15m; 0 for unlimited)")
+    parser.add_argument("--model", type=str, default="hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M", help="Preferred primary base model (default: refusal-free hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M)")
+    parser.add_argument("--env-local", dest="env_local", type=str, default=None, help="Path to `.env.local` containing paid/enterprise LLM model credentials (when paid models are present in `.env.local`, RFCHunt uses them directly and bypasses Ollama)")
+    parser.add_argument("--force-ollama", dest="force_ollama", action="store_true", default=False, help="Force local Ollama backend even if `.env.local` defines paid model credentials")
+    parser.add_argument("--abliteration", "--obliterated", dest="abliteration", action="store_true", default=True, help="Default ON: Use refusal-free abliterated models (no safety filtering) across ModelFusion panel (Gemma + Cisco Foundation-Sec + GLM)")
+    parser.add_argument("--sec-model", type=str, default=None, help="Secondary security specialist model (default: Cisco fenkohq/foundation-sec-8b:latest / abliterated)")
+    parser.add_argument("--no-fusion", dest="fusion", action="store_false", default=True, help="Disable multi-model panel fusion")
+    parser.add_argument("--db", type=str, default="terminator.db", help="SQLite database path (default: terminator.db)")
+    parser.add_argument("--clean-db", action="store_true", help="Clean the SQLite database (truncate transient evaluations, anomalies, probes, fragments, and VACUUM to reclaim disk space)")
+    parser.add_argument("--keep-rfcs-on-clean", "--keep-rfcs", dest="keep_rfcs_on_clean", action="store_true", help="When cleaning the database, retain the cached RFC specifications and index")
+    parser.add_argument("--keep-findings-on-clean", "--keep-findings", dest="keep_findings_on_clean", action="store_true", help="When cleaning the database, retain confirmed vulnerabilities and defensive rules")
+    parser.add_argument("--cache-dir", type=str, default="rfcs", help="Local directory to cache RFCs (default: rfcs)")
+    parser.add_argument("--max-rfcs", "--count", dest="max_rfcs", type=int, default=None, help="Maximum number of RFCs to cycle through")
+    parser.add_argument("--keywords", type=str, default=None, help="Comma-separated keywords to filter active RFCs (e.g. 'chunked,trailer,websocket')")
+    parser.add_argument("--comb-only", "--offline", dest="comb_only", action="store_true", help="Offline RFC ingestion & probe generation into database without sending packets to any host")
+    parser.add_argument("--no-lab", action="store_true", help="Do not auto-spawn the built-in local TestLabServer when targeting localhost/127.0.0.1")
+    parser.add_argument("--patched", action="store_true", default=False, help="Start TestLabServer with /internal/service auth-boundary patched (returns 403)")
+    parser.add_argument("--demo", action="store_true", default=False, help="Run cascade extrapolation demonstration when no confirmed findings exist")
+    parser.add_argument("--mcp", action="store_true", help="Shortcut to launch the Model Context Protocol (MCP) JSON-RPC server over stdio")
+    parser.add_argument("--build", action="store_true", help="Shortcut to run the unified 'Build All' verification pipeline")
+    parser.add_argument("--skip-tests", action="store_true", help="Skip running pytest when executing --mode build / --build")
+    parser.add_argument("--sequence", type=str, default=None, help="Custom byte sequence to test in Protocol Ruler mode (e.g. '\\xc0\\x8a')")
+    parser.add_argument("--name", type=str, default="Custom Probe", help="Name for custom sequence in Protocol Ruler mode")
+    parser.add_argument("--max-size", type=int, default=131072, help="Max header length to test in Protocol Ruler mode (default: 131072)")
+    parser.add_argument("--sentences", type=int, default=2, help="Sentences per chunk in chunk/auto modes (default: 2)")
+    parser.add_argument("--limit", "--fragments", dest="limit", type=int, default=5, help="Max fragments/probes to process in modular modes (default: 5)")
+    parser.add_argument("--variants", type=int, default=3, help="Permutation variants per probe (default: 3)")
+    parser.add_argument("--discover-recent", type=int, default=0, help="Discover recent RFCs from index in fetch/auto modes")
+    parser.add_argument("--keep-going", action="store_true", help="Continue hunting after finding first flaw in hunt mode")
+    parser.add_argument("--generations", type=int, default=3, help="Evolutionary dream generations (default: 3)")
+    parser.add_argument("--debug", action="store_true", help="Enable comprehensive debugging mode (prints raw host responses, socket telemetry, and sequence pipeline steps)")
+    parser.add_argument("--show-response", action="store_true", help="Print full raw HTTP/TLS responses received from the target host")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose execution telemetry and full payload/response tracing")
+    parser.add_argument(
+        "--authorized",
+        "--allow-all",
+        "--allow-target",
+        "--allow-any",
+        dest="authorized",
+        action="store_true",
+        help="Explicitly authorize active security testing against remote/public target (e.g. target.example.com) or allow any target",
+    )
+    parser.add_argument(
+        "--allow-destructive",
+        dest="allow_destructive",
+        action="store_true",
+        default=False,
+        help="Explicitly permit state-mutating requests (PUT, DELETE, PATCH) and active response theft on authorized targets",
+    )
+    parser.add_argument("--dream-rsi", dest="dream_rsi", action="store_true", default=True, help="Enable Open Dream-RSI: recursive off-policy self-improvement between cycles (enabled by default)")
+    parser.add_argument("--no-dream-rsi", dest="dream_rsi", action="store_false", help="Disable default Open Dream-RSI evolution cycle")
+    parser.add_argument("--dream-rollouts", "--rollouts", dest="dream_rollouts", type=int, default=300, help="Number of simulated rollouts per dream generation (default: 300)")
+    parser.add_argument("--dream-export", "--export", dest="dream_export", type=str, default="data/dream_policies.json", help="Path to export evolved Dream-RSI policies")
+    parser.add_argument("--dream-benchmark", dest="dream_benchmark", action="store_true", default=False, help="Run 4-baseline matched-seed empirical Dream-RSI RL benchmark with 95%% CIs")
+    parser.add_argument("--dream-seeds", dest="dream_seeds", type=int, default=10, help="Number of matched episode seeds for --dream-benchmark (default: 10)")
+    parser.add_argument("--dream-budget", dest="dream_budget", type=int, default=40, help="Step budget per episode for --dream-benchmark (default: 40)")
+    parser.add_argument("--dream-live-lab", "--live-lab", dest="dream_live_lab", action="store_true", default=False, help="Run --dream-benchmark against local loopback 127.0.0.1 TestLabServer (zero external traffic)")
+    parser.add_argument("--dream-stack-profile", dest="dream_stack_profile", type=str, default=None, help="Optional target stack profile for stack-specific Dream-RSI policies (e.g. nginx, envoy, node, rust)")
+    parser.add_argument("--export-caldera", type=str, default="caldera_export", help="Directory to export Caldera plugin structure (default: caldera_export, runs automatically)")
+    parser.add_argument("--no-caldera", action="store_true", help="Disable default Caldera export")
+    parser.add_argument("--caldera-url", "--push", dest="caldera_url", type=str, default=None, help="Optional Caldera server URL to push confirmed findings live")
+    parser.add_argument("--caldera-key", "--api-key", dest="caldera_key", type=str, default="ADMIN123", help="Caldera API authentication key (default: ADMIN123)")
+    parser.add_argument("--concurrency", "--threads", type=int, default=8, help="Maximum concurrent probe execution threads (bounded by semaphore, default: 8)")
+
+    # Google Research Harness² Recursive Agent Harnessing Integration
+    # Credit: Xu et al., Google Research (arXiv:2610.14224, 2026)
+    # https://github.com/google-research/harness2
+    parser.add_argument("--harness2", dest="enable_harness2", action="store_true", default=True, help="Enable Google Research Harness² recursive agent harnessing (c1..c8 Propose-Probe-Compose; enabled by default)")
+    parser.add_argument("--no-harness2", dest="enable_harness2", action="store_false", help="Disable Google Research Harness² recursive agent harnessing")
+    parser.add_argument("--harness2-k", "--k", dest="harness2_k", type=int, default=1, help="Harness² task-level recursion budget k (R=4k rollouts, P=3k improvement stages; default: 1)")
+    parser.add_argument("--harness2-mode", type=str, choices=["parallel", "sequential", "agg", "seq", "both"], default="parallel", help="Harness² recursion mode: 'parallel' ('agg' width exploration), 'sequential' ('seq' depth refinement), or 'both'")
+    parser.add_argument("--harness2-domain", "--domain", dest="harness2_domain", type=str, default="auto", help="Protocol domain for Harness² experience library (e.g. http11_framing, h2_translation, tls13_pqc, auto)")
+    parser.add_argument("--harness2-runs-dir", "--runs-dir", dest="harness2_runs_dir", type=str, default="runs/harness2", help="Output directory for persisted Harness² domain libraries, INDEX.md, and EXPERIENCE.md (default: runs/harness2)")
+    parser.add_argument("--harness2-report", "--report", dest="harness2_report", action="store_true", help="Display historical Harness² recursion runs, R=4k/P=3k ledger verification, and learned domain lessons")
+
+    # RAPTOR Autonomous Offensive/Defensive Research Framework Integration
+    # Credit: Gadi Evron, Daniel Cuthbert, Thomas Dullien (Halvar Flake)
+    # https://github.com/gadievron/raptor
+    parser.add_argument("--raptor", "--enable-raptor", dest="enable_raptor", action="store_true", help="Enable RAPTOR Autonomous Framework (Web application & source code pentesting; credit: Gadi Evron, Daniel Cuthbert, Halvar Flake)")
+    parser.add_argument("--raptor-mode", type=str, choices=["web", "scan", "agentic", "crypto", "sca", "describe", "all", "full"], default=None, help="RAPTOR analysis mode: 'all'/'full' (runs describe + scan + crypto + sca + agentic), 'web' (live host DAST), 'scan' (fast static), 'agentic' (LLM triage), 'crypto' (PQC), 'sca' (dependencies)")
+    parser.add_argument("--raptor-target", dest="raptor_target", type=str, default=None, help="Specific local folder or repository path to audit with RAPTOR (defaults to --folder / --repo)")
+    parser.add_argument("--raptor-model", type=str, default="fenkohq/foundation-sec-8b:latest", help="Ollama LLM for RAPTOR agentic triage (default: fenkohq/foundation-sec-8b:latest)")
+    parser.add_argument("--raptor-status", "--status", dest="raptor_status", action="store_true", help="Check RAPTOR Docker container (danielcuthbert/raptor:latest) and Ollama security model readiness")
+    parser.add_argument("--raptor-setup", "--install-raptor", dest="raptor_setup", action="store_true", help="Automatically clone, configure, and pull the RAPTOR Security Framework (https://github.com/gadievron/raptor & danielcuthbert/raptor:latest)")
+    parser.add_argument("--raptor-findings", "--findings", dest="raptor_findings", action="store_true", help="List and summarize recent SARIF vulnerability findings from RAPTOR scans")
+    parser.add_argument("--policy-groups", type=str, default="", help="Optional policy groups for RAPTOR scan (e.g. 'secrets,owasp,crypto')")
+    parser.add_argument("--include-codeql", action="store_true", help="Include deep CodeQL compilation during RAPTOR agentic scan")
+    # haasonsaas/aiscan Integration (Module 18)
+    parser.add_argument("--aiscan", "--enable-aiscan", dest="enable_aiscan", action="store_true", help="Enable haasonsaas/aiscan AI & model risk scanner (Module 18)")
+    parser.add_argument("--aiscan-target", type=str, default=".", action=_TrackExplicitStore, help="Target directory to audit for AI vulnerabilities, prompt injection sinks, and exposed model credentials (defaults to --folder / --repo / '.')")
+    parser.add_argument("--aiscan-report", action="store_true", help="Print summary of recent AI security audit findings from terminator.db")
+
+    # BaaRai/ARTEX Dual-Graph Attack Chaining (Module 17) & Headless REST/SSE/Proxy Bridge
+    parser.add_argument("--artex", "--dual-graph", dest="enable_artex", action="store_true", help="Enable BaaRai/ARTEX Dual-Graph planner/worker attack chaining engine (Module 17)")
+    parser.add_argument("--artex-rounds", "--rounds", dest="artex_rounds", type=int, default=1, action=_TrackExplicitStore, help="Number of multi-round planning cycles to execute in ARTEX Dual-Graph (default: 1)")
+    parser.add_argument("--artex-url", dest="artex_url", type=str, default=None, help="Headless BaaRai/ARTEX REST+SSE server URL (e.g. http://127.0.0.1:8787)")
+    parser.add_argument("--artex-token", dest="artex_token", type=str, default=None, help="Bearer JWT token for headless ARTEX REST API")
+    parser.add_argument("--artex-proxy", dest="artex_proxy", type=str, default=None, help="ARTEX recording MITM proxy URL (e.g. http://127.0.0.1:8788)")
+    parser.add_argument("--artex-ca-cert", dest="artex_ca_cert", type=str, default=None, help="Optional CA certificate path for ARTEX MITM proxy")
+    parser.add_argument("--artex-noise-profile", dest="artex_noise_profile", choices=["off", "quiet", "balanced", "aggressive"], default=None, help="ARTEX target noise governor profile (off|quiet|balanced|aggressive)")
+    parser.add_argument("--artex-llm-profiles", dest="artex_llm_profiles", type=str, default=None, help="Comma-separated LLM profile IDs for ARTEX worker rotation")
+    parser.add_argument("--artex-llm-rotate", dest="artex_llm_rotate", action="store_true", default=False, help="Enable round-robin multi-LLM worker rotation (A, B, A, B)")
+    parser.add_argument("--artex-wait-sse", dest="artex_wait_sse", action="store_true", default=False, help="Stream headless ARTEX SSE events until terminal completion")
+    parser.add_argument("--artex-budget-turns", dest="artex_budget_turns", type=int, default=0, help="Optional max task turn budget for ARTEX attack chaining (0 = unlimited)")
+    parser.add_argument("--artex-retest", "--retest", dest="artex_retest", action="store_true", default=False, help="Run ARTEX chain retest loop after attack chaining")
+    parser.add_argument("--artex-workers", dest="artex_workers", type=int, default=3, help="Concurrent ARTEX worker pool size (default: 3)")
+    parser.add_argument("--artex-live", dest="artex_live", action="store_true", default=None, help="Force live non-destructive ARTEX worker verification")
+    parser.add_argument("--no-artex-live", dest="no_artex_live", action="store_true", default=False, help="Disable auto-live ARTEX worker verification")
+    parser.add_argument("--embedded-proxy", dest="embedded_proxy", action="store_true", default=False, help="Start embedded pure-CLI recording MITM proxy during scan")
+    parser.add_argument("--embedded-proxy-port", dest="embedded_proxy_port", type=int, default=0, help="Port for embedded MITM proxy (0 = ephemeral)")
+    parser.add_argument("--auth-profile", dest="auth_profile", type=str, default=None, action=_SingleOrMultiStoreAction, help="Path(s) to JSON/YAML multi-role auth profiles (repeatable or comma-separated for 2-account BOLA/IDOR differential replay)")
+    parser.add_argument("--header", "--bounty-header", dest="headers", action="append", default=[], help="Repeatable custom HTTP header ('Name: Value', e.g. 'X-Bug-Bounty: handle') propagated across all raw sockets, HTTP/2 frames, HTTP clients, and external scanners")
+    parser.add_argument("--user-agent", dest="user_agent", type=str, default=None, help="Custom User-Agent header propagated across all raw sockets, HTTP/2 frames, HTTP clients, and external scanners")
+    parser.add_argument("--max-rps", dest="max_rps", type=float, default=0.0, help="Global shared token-bucket requests-per-second rate cap across all raw sockets, HTTP clients, and external scanners (0 = unlimited)")
+    parser.add_argument("--h2-desync", dest="enable_h2_desync", action="store_true", default=True, help="Enable live 3-trial binary HTTP/2 (ALPN h2 / h2c) desync probing (H2.CL, H2.TE, pseudo-header smuggling; default: True)")
+    parser.add_argument("--no-h2-desync", dest="enable_h2_desync", action="store_false", help="Disable live binary HTTP/2 desync probing during --all")
+    parser.add_argument("--import-har", dest="import_har", type=str, default=None, help="Import HAR 1.2 recording into AssetGraph + traffic_evidence")
+    parser.add_argument("--import-openapi", dest="import_openapi", type=str, default=None, help="Import OpenAPI/Swagger spec into AssetGraph")
+    parser.add_argument("--scope-file", dest="scope_file", type=str, default=None, help="Path to YAML/JSON allow/deny scope rules")
+    parser.add_argument("--approval-mode", dest="approval_mode", choices=["policy", "prompt", "deny"], default="policy", help="Approval gate mode (policy|prompt|deny)")
+    parser.add_argument("--approval-rules", dest="approval_rules", type=str, default=None, help="Path to YAML/JSON approval rules file")
+    parser.add_argument("--strict-poe", dest="strict_poe", action="store_true", default=False, help="Require POE==3 verified exploit proof (default on advisory exports unless --include-leads)")
+    parser.add_argument("--include-leads", dest="include_leads", action="store_true", default=False, help="Include POE=1-2 manual review leads in advisory exports and --strict-poe reports")
+    parser.add_argument("--export-advisory", dest="export_advisory", action="store_true", default=False, help="Export GHSA-ready Markdown advisories (defaults to POE==3 verified exploits unless --include-leads)")
+    parser.add_argument("--export-csv", dest="export_csv", action="store_true", default=False, help="Export formula-neutralized CSV of findings & chains")
+    parser.add_argument("--poc", dest="enable_poc", action="store_true", default=False, help="Generate non-destructive PoC verification scripts, false-positive triage, and POC_INDEX.md bundle under <output-dir>/pocs/")
+    parser.add_argument("--poc-dir", dest="poc_dir", type=str, default=None, help="Optional output directory for --poc verification bundle (defaults to <output-dir>/pocs)")
+    parser.add_argument("--poc-include-rejected", dest="poc_include_rejected", action="store_true", default=False, help="Also emit verification scripts for rejected false positives and test fixtures during --poc")
+    parser.add_argument("--poc-max", dest="poc_max", type=int, default=50, help="Maximum number of verification scripts to generate during --poc (default: 50)")
+    parser.add_argument("--poc-container-verify", dest="poc_container_verify", action="store_true", default=False, help="Run isolated Docker ContainerPOEVerifier on surviving HIGH/CRITICAL candidates during --poc")
+    parser.add_argument("--fix", "--fix-docker", dest="fix_docker", action="store_true", default=False, help="Run non-destructive Windows Docker Desktop / WSL2 VHDX compression & bootstrap self-heal (for `docker-doctor`)")
+    parser.add_argument("--include-all-wsl", dest="include_all_wsl", action="store_true", default=False, help="Also decompress non-Docker WSL2 distro VHDX files (e.g. Ubuntu) during `docker-doctor --fix`")
+    parser.add_argument("--reset-docker-distro", dest="reset_docker_distro", action="store_true", default=False, help="Also unregister ONLY the stateless `docker-desktop` WSL runtime distro during `docker-doctor --fix` (preserves docker_data.vhdx)")
+    parser.add_argument("--deep-audit", dest="deep_audit", action="store_true", default=False, help="Enable 3-pillar deep repo audit (live 127.0.0.1 proxy fuzzing + line-by-line trust-boundary review + root & nested-crate coverage-guided fuzzing)")
+    parser.add_argument("--proxy", dest="proxy_target", nargs="?", const="auto", default=None, help="Enable live loopback-only (127.0.0.1) proxy fuzzing; pass bare `--proxy` to auto-spawn repo proxy on 127.0.0.1:0, or pass `<port>` / `127.0.0.1:<port>` / `http://127.0.0.1:<port>` / safe launch command")
+    parser.add_argument("--auto-proxy", dest="auto_proxy", action="store_true", default=True, help="Automatically detect when to switch hunts to `--proxy` (loopback HTTP proxy fuzzing) or `--embedded-proxy` (live recording MITM proxy with NoiseGovernor + traffic_id binding; default: ON)")
+    parser.add_argument("--no-auto-proxy", dest="auto_proxy", action="store_false", help="Disable automatic `--proxy` / `--embedded-proxy` switching during hunts")
+    parser.add_argument("--live-proxy-fuzz", dest="live_proxy_fuzz", action="store_true", default=False, help="Enable live loopback-only (127.0.0.1) proxy RFC 9112 fuzzing + differential parser cross-check")
+    parser.add_argument("--trust-boundary-review", dest="trust_boundary_review", action="store_true", default=False, help="Enable targeted line-by-line trust-boundary security review (proxies, path resolvers, authz/ACL, shell sinks, Rust FFI)")
+    parser.add_argument("--coverage-fuzz", dest="coverage_fuzz", action="store_true", default=False, help="Enable coverage-guided fuzzing across root repo parsers and nested crates (e.g. vendor/*/Cargo.toml)")
+    parser.add_argument("--proxy-host", dest="proxy_host", type=str, default="127.0.0.1", help="Loopback-only proxy host for --live-proxy-fuzz (default: 127.0.0.1)")
+    parser.add_argument("--proxy-port", dest="proxy_port", type=int, default=None, help="Existing loopback 127.0.0.1 proxy port to fuzz with --live-proxy-fuzz")
+    parser.add_argument("--proxy-cmd", dest="proxy_cmd", type=str, default=None, help="Optional safe command to launch target repo proxy on 127.0.0.1:<PORT> during --live-proxy-fuzz (shell=False)")
+    parser.add_argument("--allow-repo-exec", dest="allow_repo_exec", action="store_true", default=False, help="Explicit opt-in required to dynamically import/execute compiled target repository proxy code (dist/*.js) or run --proxy-cmd inside target repo directory")
+    parser.add_argument("--trust-max-files", dest="trust_max_files", type=int, default=80, help="Max top-ranked trust-boundary files to audit line-by-line (default: 80)")
+    parser.add_argument("--enable-external-scanners", dest="enable_external_scanners", action="store_true", default=False, help="Enable external black-box scanners (httpx, katana, nuclei) — included in --all by default for live hosts; opt-in for standalone `scanner` mode")
+    parser.add_argument("--no-external-scanners", dest="no_external_scanners", action="store_true", default=False, help="Disable external black-box scanners (httpx, katana, nuclei) during --all")
+    parser.add_argument("--httpx-scan", dest="httpx_scan", action="store_true", default=None, help="Enable ProjectDiscovery httpx discovery (included in --all by default for live hosts)")
+    parser.add_argument("--no-httpx-scan", dest="httpx_scan", action="store_false", help="Disable ProjectDiscovery httpx discovery during --all")
+    parser.add_argument("--katana-scan", dest="katana_scan", action="store_true", default=None, help="Enable ProjectDiscovery katana crawling (included in --all by default for live hosts)")
+    parser.add_argument("--no-katana-scan", dest="katana_scan", action="store_false", help="Disable ProjectDiscovery katana crawling during --all")
+    parser.add_argument("--nuclei-scan", dest="nuclei_scan", action="store_true", default=None, help="Enable ProjectDiscovery nuclei non-destructive scanning (included in --all by default for live hosts)")
+    parser.add_argument("--no-nuclei-scan", dest="nuclei_scan", action="store_false", help="Disable ProjectDiscovery nuclei scanning during --all")
+    parser.add_argument("--nuclei-tags", dest="nuclei_tags", type=str, default=None, help="Comma-separated non-destructive nuclei tags (e.g. tech,misconfig,exposure,headers)")
+    parser.add_argument("--scanner-isolation", dest="scanner_isolation", choices=["host", "docker"], default="host", help="External scanner execution isolation mode (host|docker)")
+    parser.add_argument("--docker-image", dest="docker_image", type=str, default=None, help="Optional explicit OCI image for docker isolation")
+    parser.add_argument("--docker-network", dest="docker_network", choices=["bridge", "none"], default=None, help="Docker network mode for external scanner isolation (bridge|none)")
+    parser.add_argument("--artex-multiturn", dest="artex_multiturn", action="store_true", default=False, help="Enable bounded multi-turn ArtexWorker adaptive tool loop")
+    parser.add_argument("--artex-intent-turns", dest="artex_intent_turns", type=int, default=0, help="Max turns per ARTEX intent (0 = default/unlimited)")
+    parser.add_argument("--artex-intent-tokens", dest="artex_intent_tokens", type=int, default=0, help="Max tokens per ARTEX intent (0 = unlimited)")
+    parser.add_argument("--json", dest="as_json", action="store_true", default=False, help="Emit machine-readable JSON output")
+    parser.add_argument("--plain", dest="plain", action="store_true", default=False, help="Force plain ASCII output")
+    parser.add_argument("--chain-id", dest="chain_id", type=str, default=None, help="Specific chain ID for retest or export-advisory")
+    parser.add_argument("--min-poe", dest="min_poe", type=int, default=0, help="Minimum POE level filter (0..3) for chains")
+    parser.add_argument("--verified-only", dest="verified_only", action="store_true", default=False, help="Filter chains to verified only")
+    parser.add_argument("--all-chains", dest="all_chains", action="store_true", default=False, help="Retest all persisted chains")
+    parser.add_argument("--live", dest="live", action="store_true", default=False, help="Enable live replay in retest mode")
+    parser.add_argument("--task-id", dest="task_id", type=str, default=None, help="Filter by ARTEX task ID")
+    parser.add_argument("--worker-id", dest="worker_id", type=str, default=None, help="Filter traces by worker ID")
+    parser.add_argument("--query", "-q", dest="query", type=str, default=None, help="Search query for worker traces")
+    parser.add_argument("--out", dest="out", type=str, default="reports", help="Output directory for export-advisory")
+    parser.add_argument("--csv", dest="csv", action="store_true", default=False, help="Export formula-safe CSV in export-advisory")
+    parser.add_argument("--export-archive", dest="export_path", type=str, default=None, help="Output encrypted .rfca archive file path")
+    parser.add_argument("--import", "--import-archive", dest="import_path", type=str, default=None, help="Input encrypted .rfca archive file path")
+    parser.add_argument("--key-file", dest="key_file", type=str, default=None, help="Optional encryption key file path for archive")
+    parser.add_argument("--ca-dir", dest="ca_dir", type=str, default="keys", help="CA directory for proxy mode")
+    parser.add_argument("--noise-profile", dest="noise_profile", choices=["off", "quiet", "balanced", "aggressive"], default=None, help="Noise governor profile for proxy mode")
+    parser.add_argument("--rewrite-rule", dest="rewrite_rule", action="append", default=[], help="Header rewrite rule for proxy mode (name:Header=Value)")
+    parser.add_argument("--duration", dest="duration", type=float, default=None, help="Optional run duration in seconds for proxy mode")
+    parser.add_argument("--mcp-transport", "--transport", dest="mcp_transport", choices=["stdio", "http", "sse", "both"], default="stdio", help="MCP transport for `mcp` mode: stdio, http (/http), sse (/sse), or both")
+    parser.add_argument("--mcp-host", dest="mcp_host", type=str, default="127.0.0.1", help="Bind address for remote HTTP/SSE MCP server (default: 127.0.0.1)")
+    parser.add_argument("--mcp-port", dest="mcp_port", type=int, default=8790, help="Port for remote HTTP/SSE MCP server (default: 8790)")
+    parser.add_argument("--mcp-token", dest="mcp_token", type=str, default=None, help="Optional Bearer token for remote HTTP/SSE MCP clients")
+
+    # Novel Attack Synthesis: Desynchronized Prompt Injection (Module 19)
+    parser.add_argument("--prompt-smuggle", dest="enable_prompt_smuggle", action="store_true", help="Synthesize and verify novel cross-layer Desynchronized Prompt Injection attack chains")
+    parser.add_argument("--export-sarif", type=str, default=None, help="Export aggregated vulnerability findings to specified SARIF file in reports/")
+
+    # Google Mantis Integration (Module 20) & Unified --all Multi-Scanner Orchestrator
+    parser.add_argument("--all", "--run-all", "--all-scans", dest="run_all_scans", action="store_true", help="Execute ALL integrated scanners (Google Mantis, aiscan, ARTEX Dual-Graph, RAPTOR, Prompt Smuggling, Module 21 REA + rea-agents CLI, and httpx/katana/nuclei for live hosts) with mandatory ModelFusion + Abliterated models")
+    parser.add_argument("--repo", "--folder", "--dir", dest="repo", type=str, default=None, action=_TrackExplicitStore, help="Local code folder or repository path to audit across --folder, --ensemble, --all, --mantis, --raptor, --aiscan, --rea, --phi, deep-audit, and slice")
+    parser.add_argument("--path", dest="path", type=str, default=None, help="Specific file or directory path for --all, --ensemble, --mantis, or --raptor audits")
+    parser.add_argument("--mantis", "--enable-mantis", dest="enable_mantis", action="store_true", help="Enable Google Mantis toolkit (Module 20: threat modeling, depth hypotheses, Tier 1/2 repro, CVSS rubric, patching)")
+    parser.add_argument("--mantis-mode", type=str, choices=["full", "fast", "threat-model", "scan", "reproduce", "patch"], default="full", help="Google Mantis execution mode (default: full)")
+    parser.add_argument("--depth", "--mantis-depth", dest="depth", type=int, default=None, help="Google Mantis audit depth 1..100 (default: 100 for --all, 30 for mantis; scales coverage, passes, and rule tiers)")
+    parser.add_argument("--mantis-target", type=str, default=None, help="Target repository or file path for Google Mantis scan")
+    parser.add_argument("--mantis-model", type=str, default="hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M", help="Refusal-free abliterated ModelFusion model for Google Mantis")
+    parser.add_argument("--mantis-report", action="store_true", help="Display stored Google Mantis findings from terminator.db")
+    parser.add_argument("--rea", dest="enable_rea_only", action="store_true", help="Run Module 21 (morluto/rea) JS/Electron/.asar/source-map & same-origin bundle surface analyzer")
+    parser.add_argument("--rea-target", dest="rea_target", type=str, default=None, help="Target JS/Electron/.asar/web bundle path for Module 21 REA")
+    parser.add_argument("--rea-cli", dest="rea_cli", action="store_true", default=None, help="Enable locally installed rea-agents CLI (shell=False; included in --all by default)")
+    parser.add_argument("--no-rea-cli", dest="rea_cli", action="store_false", help="Disable rea-agents CLI invocation during --all (use embedded Python REA analyzer only)")
+    parser.add_argument("--no-rea", dest="no_rea", action="store_true", default=False, help="Disable Module 21 REA during --all")
+    parser.add_argument("--output-dir", type=str, default="reports", help="Output directory for SARIF, JSON, and text audit reports (default: reports)")
+
+    # Dynamic Tool Provisioner (aiscan, RAPTOR, httpx/katana/nuclei, ARTEX, rea-agents, Semgrep, Python deps, Ollama)
+    parser.add_argument("--setup", "--install-tools", "--provision-tools", dest="install_tools", action="store_true", help="Inspect and dynamically install ALL required & integrated RFCHunt tools (aiscan, RAPTOR, httpx, katana, nuclei, artex, rea-agents, semgrep, Python deps, Ollama)")
+    parser.add_argument("--tool-status", "--tools-status", "--check-tools", dest="tool_status", action="store_true", help="Print installation status across the complete integrated toolchain")
+    parser.add_argument("--tools", dest="tools", type=str, default=None, help="Optional comma-separated tool IDs for setup/status (e.g. 'aiscan,raptor,httpx,katana,nuclei,rea_agents')")
+    parser.add_argument("--include-docker", dest="include_docker", action="store_true", default=True, help="Include Docker container images during tool provisioning (default: True)")
+    parser.add_argument("--no-docker-tools", dest="include_docker", action="store_false", help="Skip Docker image pulls during tool provisioning")
+    parser.add_argument("--no-include-models", dest="include_models", action="store_false", default=True, help="Skip pulling Ollama AI models during setup and --all auto-provisioning")
+    parser.add_argument("--force-install", dest="force_install", action="store_true", default=False, help="Force reinstall/re-verify cached tools during setup")
+    parser.add_argument("--no-auto-install", dest="auto_install", action="store_false", default=True, help="Disable automatic runtime installation of missing tools")
+
+    # Cairn Blackboard Runtime Hints & Unified YAML Dispatcher
+    parser.add_argument("--hint", dest="hint", type=str, default=None, help="Inject a live operator steering HINT into the SQLite blackboard")
+    parser.add_argument("--hint-domain", dest="hint_domain", type=str, default="global", help="Protocol domain scope for --hint (default: global)")
+    parser.add_argument("--hint-priority", dest="hint_priority", type=float, default=10.0, help="Numeric priority score for --hint (default: 10.0)")
+    parser.add_argument("--hint-task-id", dest="hint_task_id", type=str, default="default", action=_TrackExplicitStore, help="Task ID scope for --hint (default: default)")
+    parser.add_argument("--hint-rfc", dest="hint_rfc", type=str, default="", help="Optional RFC identifier for --hint")
+    parser.add_argument("--dispatch", "--dispatch-config", dest="dispatch", type=str, default=None, help="Path to unified swarm_dispatch.yaml configuration")
+
+    # AIxCC Upgrade #2: Whole-Repo Call-Graph & Taint Slicer + Tiered Model Escalation + Static Verification-Inversion Auditor
+    parser.add_argument("--verification-inversion", dest="enable_verification_inversion", action="store_true", default=True, help="Enable 6-pass Static Verification-Inversion Auditor (DEV-* loop/panic slicer, Rule-5 trust-closure, Comparator contract diff, Refinement gap, Release/FFI elision, State-machine epoch rollback; default-ON in --all and --deep-audit)")
+    parser.add_argument("--no-verification-inversion", dest="enable_verification_inversion", action="store_false", help="Disable Static Verification-Inversion Auditor during --all")
+    parser.add_argument("--reseach-num", "--research-num", dest="research_num", type=int, default=5, help="Number of research articles (ArXiv-to-Code) to extract and convert per domain (default: 5)")
+    parser.add_argument("--skills-num", "--skill-num", dest="skills_num", type=int, default=None, help="Number of zero-API last-30-days security & pentesting skills to harvest and convert per domain (defaults to --reseach-num / 5)")
+    parser.add_argument("--arxiv-detect", dest="enable_arxiv_detect", action="store_true", default=True, help="Enable 10 ArXiv-to-Code research-backed security detectors (5 AI Security + 5 App Code Security; default-ON in --all and --deep-audit)")
+    parser.add_argument("--no-arxiv-detect", dest="enable_arxiv_detect", action="store_false", help="Disable ArXiv-to-Code research detectors during --all")
+    parser.add_argument("--arxiv-sync", dest="arxiv_sync", action="store_true", default=False, help="Sync and synthesize --reseach-num new research papers with code & GitHub repos from D:\\harfile\\arixiv-to-code")
+    parser.add_argument("--arxiv-query", dest="arxiv_query", type=str, default=None, help="Custom arXiv search query for --arxiv-sync research-to-code synthesis")
+    parser.add_argument("--arxiv-rl", dest="arxiv_rl", action="store_true", default=False, help="Optimize synthesized ArXiv-to-Code detector modules using Dream-RSI RL (arXiv:2609.14858)")
+    parser.add_argument("--arxiv-verify-panel", dest="arxiv_verify_panel", action="store_true", default=False, help="Run ModelFusion Panel-of-Models verification (glm4:9b + qwen2.5:7b -> Judge glm4:9b) on synthesized ArXiv detectors")
+    parser.add_argument("--arxiv-panel-size", dest="arxiv_panel_size", type=int, default=2, help="Number of panelists for --arxiv-verify-panel (default: 2)")
+    parser.add_argument("--arxiv-auto-repair", dest="arxiv_auto_repair", action="store_true", default=True, help="Enable iterative Auto-Repair retry loop (Ruff + mypy --strict + 310-property fuzzing + pytest + Ollama patcher; default-ON)")
+    parser.add_argument("--no-arxiv-auto-repair", dest="arxiv_auto_repair", action="store_false", help="Disable iterative Auto-Repair retry loop during --arxiv-sync")
+    parser.add_argument("--arxiv-max-repairs", dest="arxiv_max_repairs", type=int, default=3, help="Maximum auto-repair retry attempts for generated ArXiv detector modules (default: 3)")
+    parser.add_argument("--last30days-skills", dest="enable_last30days_skills", action="store_true", default=True, help="Enable 10 zero-API last30days-skill security & pentesting detectors (5 AI/Agent Security + 5 App/Web Bug-Bounty; default-ON in --all and --deep-audit)")
+    parser.add_argument("--no-last30days-skills", dest="enable_last30days_skills", action="store_false", help="Disable zero-API last30days-skill security detectors during --all")
+    parser.add_argument("--last30days-sync", dest="last30days_sync", action="store_true", default=False, help="Harvest and synthesize --reseach-num zero-API last-30-days security skills from keyless sources (Reddit, HN, GitHub, arXiv, dev.to)")
+    parser.add_argument("--last30days-topic", dest="last30days_topic", type=str, default=None, help="Custom topic for --last30days-sync zero-API security skill discovery")
+    parser.add_argument("--no-call-graph-slice", dest="no_call_graph_slice", action="store_true", default=False, help="Disable whole-repo call-graph & taint slicing during --all")
+    parser.add_argument("--slice-max-depth", dest="slice_max_depth", type=int, default=8, help="Maximum call-graph traversal depth for taint slicing (default: 8)")
+    parser.add_argument("--slice-max-slices", dest="slice_max_slices", type=int, default=200, help="Maximum taint slices to extract (default: 200)")
+    parser.add_argument("--slice-codeql", dest="slice_codeql", action="store_true", default=False, help="Enable optional CodeQL CLI path extraction in CallGraphSlicer")
+    parser.add_argument("--escalation-fraction", dest="escalation_fraction", type=float, default=0.05, help="Top high-signal fraction for tiered model escalation (default: 0.05)")
+    parser.add_argument("--min-poe-escalation", dest="min_poe_escalation", type=int, default=1, help="Minimum POE level required for tiered model escalation (default: 1)")
+    parser.add_argument("--frontier-api-opt-in", dest="frontier_api_opt_in", action="store_true", default=False, help="Explicitly opt-in to configured frontier API backend for top escalated candidates (default: False, local-only)")
+
+    # AIxCC Upgrade #3: Multi-Language LLM-Guided Coverage Fuzzing Bridge
+    parser.add_argument("--fuzz-bridge", dest="fuzz_bridge", action="store_true", default=False, help="Explicitly enable multi-language isolated container fuzzing bridge in --all")
+    parser.add_argument("--no-fuzz-bridge", dest="no_fuzz_bridge", action="store_true", default=False, help="Disable multi-language coverage fuzzing bridge during --all")
+    parser.add_argument("--fuzz-languages", dest="fuzz_languages", type=str, default=None, help="Comma-separated languages for fuzzing bridge (rust,cpp,c,python,js,ts,java)")
+    parser.add_argument("--fuzz-timeout", dest="fuzz_timeout", type=float, default=60.0, help="Per-target wall timeout in seconds for isolated fuzz container (default: 60.0)")
+    parser.add_argument("--fuzz-max-time", dest="fuzz_max_time", type=int, default=30, help="Max fuzzer run time in seconds inside container (default: 30)")
+    parser.add_argument("--fuzz-cpp-backend", dest="fuzz_cpp_backend", choices=["afl++", "libafl"], default="afl++", help="C/C++ coverage fuzzer backend (default: afl++)")
+    parser.add_argument("--fuzz-dry-run", dest="fuzz_dry_run", action="store_true", default=False, help="Generate harnesses, seed corpora, and dictionaries without executing Docker containers")
+
+    # AIxCC Upgrades #1 & #5a: Docker Differential Parser Matrix, Sandbox Invariants & POE==3 Verifier
+    parser.add_argument("--docker-parser-matrix", dest="docker_parser_matrix", action="store_true", default=False, help="Run real local Docker differential parser matrix (nginx, envoy, haproxy, node_undici, go_net_http, rust_hyper)")
+    parser.add_argument("--no-docker-parser-matrix", dest="no_docker_parser_matrix", action="store_true", default=False, help="Disable Docker differential parser matrix during --all")
+    parser.add_argument("--parsers", dest="parsers", type=str, default=None, help="Comma-separated parser names for Docker parser matrix (e.g. nginx,envoy,haproxy,node_undici,go_net_http,rust_hyper)")
+    parser.add_argument("--fallback-4parsers", dest="fallback_4parsers", action="store_true", default=False, help="Fall back to offline 4-parser matrix if Docker parser matrix is unavailable")
+    parser.add_argument("--sandbox-invariants", dest="sandbox_invariants", action="store_true", default=False, help="Explicitly run isolated --network=none container repo security invariants in --all")
+    parser.add_argument("--no-sandbox-invariants", dest="no_sandbox_invariants", action="store_true", default=False, help="Disable sandboxed repo invariant runner during --all")
+    parser.add_argument("--invariant-runtime", dest="invariant_runtime", type=str, default=None, help="Optional preferred runtime for sandbox invariant runner (python|node)")
+    parser.add_argument("--invariant-image", dest="invariant_image", type=str, default=None, help="Optional explicit OCI image for sandbox invariant runner")
+    parser.add_argument("--poe-verify", dest="poe_verify", action="store_true", default=False, help="Explicitly run containerized non-destructive POE==3 verification on HIGH/CRITICAL findings in --all")
+    parser.add_argument("--no-poe-verify", dest="no_poe_verify", action="store_true", default=False, help="Disable containerized POE==3 verification during --all")
+    parser.add_argument("--drop-unverified-fp", dest="drop_unverified_fp", action="store_true", default=False, help="Drop unverified false positives downgraded by POE==3 verifier from final findings list")
+    parser.add_argument("--findings-json", dest="findings_json", type=str, default=None, help="Optional JSON findings file path for standalone `poe-verify` mode")
+
+    # AIxCC Upgrade #4: Structural Fingerprinting & Offline Known-Technique Novelty Corpus
+    parser.add_argument("--refresh-novelty-corpus", dest="refresh_novelty_corpus", action="append", default=[], help="Explicitly ingest local JSON/YAML/Nuclei catalog paths (or opt-in URLs with --novelty-allow-network) into the novelty corpus")
+    parser.add_argument("--novelty-allow-network", dest="novelty_allow_network", action="store_true", default=False, help="Explicitly allow remote HTTP(S) feeds during --refresh-novelty-corpus (default: False, strictly offline)")
+    parser.add_argument("--novelty-threshold", dest="novelty_threshold", type=float, default=0.72, help="Maximum structural similarity threshold below which 3-trial invariant-violating findings are tagged novel (default: 0.72)")
+    parser.add_argument("--novelty-export", dest="novelty_export", type=str, default=None, help="Optional output JSON path to export the merged novelty corpus catalog")
+
+    # Pure-CLI Swarm Overview & Live Terminal Status Board (Zero GUI)
+    parser.add_argument("--swarm-board", dest="swarm_board", action="store_true", default=False, help="Render live pure-CLI Swarm Overview board with color emojis & pipeline graph during --all and OODA Swarm runs (--plain for ASCII, zero GUI)")
+    parser.add_argument("--no-swarm-board", dest="swarm_board", action="store_false", help="Disable pure-CLI Swarm Overview board rendering")
+    parser.add_argument("--emoji", dest="board_emoji", action="store_true", default=None, help="Explicitly enable color emoji icons on the Swarm Overview board (auto-enabled on UTF-8 terminals)")
+    parser.add_argument("--no-emoji", dest="board_emoji", action="store_false", help="Use geometric Unicode icons instead of color emojis on the Swarm Overview board")
+    parser.add_argument("--watch", dest="watch", action="store_true", default=False, help="Continuously refresh `swarm-board` from SQLite DB until interrupted")
+    parser.add_argument("--interval", dest="interval", type=float, default=1.0, help="Refresh interval in seconds for `swarm-board --watch` (default: 1.0)")
+    parser.add_argument("--board-width", dest="board_width", type=int, default=100, help="Column width for pure-CLI Swarm Overview board (default: 100)")
+    parser.add_argument("--board-events", dest="board_events", type=int, default=15, help="Max recent blackboard events shown in `swarm-board` (default: 15)")
+
+    # Self-Hosted Mission Control Full-Lifecycle GUI Server & Turnkey Network Orchestration
+    parser.add_argument("--serve-ui", dest="serve_ui", action="store_true", default=False, help="Launch self-hosted Mission Control Web GUI & full-lifecycle REST/SSE orchestration server (loopback 127.0.0.1:8789 by default)")
+    parser.add_argument("--ui-host", dest="ui_host", type=str, default="127.0.0.1", help="Bind host for --serve-ui Mission Control server (default: 127.0.0.1)")
+    parser.add_argument("--ui-allow-non-loopback", dest="ui_allow_non_loopback", action="store_true", default=False, help="Explicitly permit binding --serve-ui on a non-loopback interface")
+    parser.add_argument("--network-lifecycle", dest="network_lifecycle", action="store_true", default=False, help="Run turnkey multi-target network lifecycle profile (--all + opt-in httpx/katana/nuclei discovery + Dual-Graph + retest)")
+
+    # Universal Dry-Run Safety Flag (works across ALL flags, modes, and commands)
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true", default=False, help="Universal zero-side-effect dry-run across ALL RFCHunt flags and modes (0 network packets, 0 disk mutations, 0 browser launches, 0 API submissions; prints complete execution & RoE compliance plan)")
+
+    # Module 23: Fresh Pre-Flight Stack, Post-Quantum (PQC), HackerOne-Category, Research & Safe Skill Discovery
+    parser.add_argument("--preflight", dest="enable_preflight", action="store_true", default=True, help="Execute fresh zero-cache pre-flight stack/PQC/HackerOne/research/safe-skill discovery at start of every --all run (default-ON)")
+    parser.add_argument("--no-preflight", dest="enable_preflight", action="store_false", help="Disable Module 23 pre-flight discovery during --all")
+    parser.add_argument("--preflight-only", dest="preflight_only", action="store_true", default=False, help="Run Module 23 fresh pre-flight discovery standalone and print the Pre-Flight Checklist (Markdown or --json)")
+    parser.add_argument("--preflight-live", dest="preflight_live", action="store_true", default=True, help="Run fresh keyless live research & OSV.dev exact-version CVE queries during online pre-flight (default-ON; auto-skipped offline/CI/--dry-run)")
+    parser.add_argument("--no-preflight-live", dest="preflight_live", action="store_false", help="Disable live network lookups during pre-flight discovery (local manifest/PQC/skill scan only)")
+    parser.add_argument("--preflight-pqc", dest="preflight_pqc", action="store_true", default=True, help="Enable Post-Quantum Cryptography (FIPS 203/204/205/XMSS/LMS/Hybrid TLS/HNDL) pre-flight auditor (default-ON)")
+    parser.add_argument("--no-preflight-pqc", dest="preflight_pqc", action="store_false", help="Disable Post-Quantum Cryptography static audit pass during pre-flight")
+    parser.add_argument("--preflight-prompt", dest="preflight_prompt", type=str, default="", help="Optional user prompt or scope notes included in pre-flight domain/protocol/PQC detection")
+    parser.add_argument("--preflight-skills-dirs", dest="preflight_skills_dirs", type=str, default=None, help="Comma-separated extra local skill directories to safety-audit and load during pre-flight")
+    parser.add_argument("--no-home-skills", dest="no_home_skills", action="store_true", default=False, help="Restrict local skill discovery to workspace directories only (skip ~/.claude/skills, ~/.gemini/...)")
+    parser.add_argument("--preflight-timeout", dest="preflight_timeout", type=float, default=15.0, help="Total live research time budget in seconds for pre-flight keyless queries (default: 15.0)")
+
+    # Module 22: HIPAA Safe Harbor PHI/PII Detector & Zero-Knowledge Redaction (--phi)
+    parser.add_argument("--phi", dest="enable_phi", action="store_true", default=False, help="Enable Presidio + GLiNER + RedactX-v3 18 HIPAA Safe Harbor PHI/PII detector & zero-knowledge redactor (standalone or chained into --all)")
+    parser.add_argument("--phi-target", dest="phi_target", type=str, default=None, help="Explicit file or directory path for --phi scanning (defaults to --repo / --path / '.')")
+    parser.add_argument("--phi-redact", dest="phi_redact", action="store_true", default=False, help="Write zero-knowledge scrubbed copies (`<ZK_PII:TYPE:HASH8>`) with quarantine proofs under reports/phi_redacted/")
+    parser.add_argument("--phi-model", dest="phi_model", type=str, default="urchade/gliner_multi_pii-v1", help="GLiNER Span NER model identifier for --phi (default: urchade/gliner_multi_pii-v1)")
+    parser.add_argument("--no-phi-ml", dest="no_phi_ml", action="store_true", default=False, help="Force deterministic offline RedactX-v3 + GLiNER fallback without loading HuggingFace GLiNER or Presidio ML weights")
+
+    # HackerOne Campaign Finder, RoE Policy Engine & Autonomous HITL Computer-Use Report Porter
+    parser.add_argument("--hackerone", "--hackone", dest="enable_hackerone", action="store_true", default=False, help="Discover a HackerOne campaign, parse its 3-tier RoE policy, and port verified/deterministic RFCHunt findings into redacted HackerOne report drafts with HITL review")
+    parser.add_argument("--hackerone-auto", "--hackone-auto", dest="hackerone_auto", action="store_true", default=False, help="Policy-aware autonomous HackerOne workflow: after human login, discovers open campaigns, enforces RoE rules/Safe Harbor, audits in-scope repos (--all + --phi), and pre-fills drafts up to final human Submit")
+    parser.add_argument("--hackerone-username", "--hackone-username", dest="hackerone_username", type=str, default="", help="Researcher HackerOne username for program-mandated attribution headers (e.g. X-HackerOne: <username>)")
+    parser.add_argument("--hackerone-program", "--hackone-program", dest="hackerone_program", type=str, default=None, help="Target HackerOne program handle (e.g. 'anthropic-vdp')")
+    parser.add_argument("--hackerone-query", "--hackone-query", dest="hackerone_query", type=str, default="", help="Search keyword for HackerOne campaign discovery")
+    parser.add_argument("--hackerone-max-programs", dest="hackerone_max_programs", type=int, default=2, help="Max campaigns to inspect per --hackerone-auto run (default: 2)")
+    parser.add_argument("--hackerone-policy-file", dest="hackerone_policy_file", type=str, default=None, help="Optional local policy text file for offline RoE compliance evaluation & dry-run testing")
+    parser.add_argument("--hackerone-ai-disclosure", dest="hackerone_ai_disclosure", action="store_true", default=False, help="Include explicit RFCHunt research-assistance & manual PoC verification disclosure section in drafts")
+    parser.add_argument("--hackerone-browser", "--hackone-browser", dest="hackerone_browser", action="store_true", default=False, help="Launch visible HITL Playwright browser session for HackerOne login (human completes 2FA/CAPTCHA) and report form pre-fill (stops before final Submit)")
+    parser.add_argument("--hackerone-cool-off", "--hackerone-draft-only", "--hackone-cool-off", "--hackone-draft-only", dest="hackerone_cool_off", action="store_true", default=False, help="Enforce HackerOne cool-off / draft-only lock: hard-blocks all API/UI submissions (also activated via RFCHUNT_HACKERONE_COOL_OFF=1) and saves local/on-site drafts only")
+    parser.add_argument("--hackerone-save-site-draft", "--hackone-save-site-draft", dest="hackerone_save_site_draft", action="store_true", default=False, help="Save redacted drafts BOTH locally (reports/hackerone/) AND on hackerone.com via HITL browser 'Save draft' button ONLY (never clicks Submit; respects cool-off & 2FA/CAPTCHA)")
+    parser.add_argument("--no-hackerone-signal-filter", dest="hackerone_signal_filter", action="store_false", default=True, help="Disable standard HackerOne low-signal/non-qualifying vulnerability exclusion filter (enabled by default to protect Signal)")
+    parser.add_argument("--cash-tune", "--hackerone-cash-tune", dest="cash_tune", action="store_true", default=True, help="Enable precision STRIDE trust-boundary filtering, Cash EV scoring, runtime PoE gating, and 3-pillar dedup/congestion scoring (enabled by default)")
+    parser.add_argument("--no-cash-tune", dest="cash_tune", action="store_false", help="Disable Cash EV / STRIDE boundary tuning during HackerOne porting")
+    parser.add_argument("--dedup-live-github", dest="dedup_live_github", action="store_true", default=False, help="Enable live keyless GitHub commits/PRs/issues/advisories upstream duplicate pre-check (read-only; automatically skipped when RFCHUNT_OFFLINE=1 or --dry-run)")
+    parser.add_argument("--fresh-hours", dest="fresh_hours", type=int, default=72, help="Diff-scoped fresh-code window in hours for commit-velocity targeting (default: 72)")
+    parser.add_argument("--hackerone-tickets", dest="hackerone_tickets", action="store_true", default=False, help="Inspect persistent SQLite HackerOne ticket states (reports/hackerone/hackerone_tickets.db)")
+    parser.add_argument("--hackerone-queue", dest="hackerone_queue", action="store_true", default=False, help="Display Cash EV prioritized HackerOne submission queue from SQLite")
+    parser.add_argument("--hackerone-score-drafts", dest="hackerone_score_drafts", action="store_true", default=False, help="Score and rank pending SQLite drafts by 3-pillar dedup gate, surface congestion, freshness, and adjusted Cash EV")
+    parser.add_argument("--hackerone-programs", dest="hackerone_programs", action="store_true", default=False, help="List tracked paid HackerOne bounty programs from SQLite ranked by Cash ROI")
+    parser.add_argument("--source-code-only", dest="source_code_only", action="store_true", default=False, help="Filter --hackerone-programs to programs with open-source SOURCE_CODE in scope")
+    parser.add_argument("--hackerone-state", dest="hackerone_state", type=str, default=None, help="Filter --hackerone-tickets by ticket state (e.g. queued_cooldown, needs_live_poc, held_cool_off, duplicate)")
+    parser.add_argument("--hackerone-ticket-state", dest="hackerone_ticket_state", nargs=2, metavar=("DRAFT_ID", "NEW_STATE"), default=None, help="Transition a ticket's state in SQLite with audit history")
+    parser.add_argument("--hackerone-bounty-usd", dest="hackerone_bounty_usd", type=float, default=None, help="Optional bounty amount in USD when updating a ticket via --hackerone-ticket-state")
+    parser.add_argument("--hackerone-remote-id", dest="hackerone_remote_id", type=str, default="", help="Optional HackerOne report ID (e.g. #4234525) when updating a ticket via --hackerone-ticket-state")
+    parser.add_argument("--hackerone-seed-inventory", dest="hackerone_seed_inventory", action="store_true", default=False, help="Idempotently seed the 39-finding historical RFCHunt inventory + verified paid HackerOne bounty programs into SQLite")
+    parser.add_argument("--hackerone-api", "--hackone-api", dest="hackerone_api", action="store_true", default=False, help="Query HackerOne Hacker API v1 for live campaign/scope/policy discovery using HACKERONE_API_USERNAME and HACKERONE_API_TOKEN")
+    parser.add_argument("--hackerone-submit-api", dest="hackerone_submit_api", action="store_true", default=False, help="Explicit opt-in to submit eligible drafts via HackerOne API v1 after interactive HITL confirmation")
+    parser.add_argument("--hackerone-bounties-only", dest="hackerone_bounties_only", action="store_true", default=False, help="Filter HackerOne API campaign discovery to paid bounty programs only")
+    parser.add_argument("--hackerone-min-severity", dest="hackerone_min_severity", choices=["low", "medium", "high", "critical"], default="medium", help="Minimum severity eligible for HackerOne porting (default: medium)")
+    parser.add_argument("--hackerone-max-reports", dest="hackerone_max_reports", type=int, default=5, help="Maximum eligible drafts to generate per run (default: 5)")
+
+    # Intelligent Native-First Zero-Skip Ensemble (--ensemble) & N-Model Hybrid ModelFusion Flags
+    parser.add_argument("--ensemble", "--esemble", "--essmble", "--essamble", "--run-ensemble", dest="enable_ensemble_flag", action="store_true", default=False, help="Run the native-first zero-skip security ensemble (aiscan.exe, Trivy, TruffleHog --no-verification, Infisical CLI, Semgrep OSS, Perplexity AI Bumblebee, NVIDIA SkillSpector, Cloudflare Coverage Ledger, Comp-AI Compliance Mapper, CodeQL) standalone or with --all (dropped_count==0 guarantee)")
+    parser.add_argument("--no-ensemble", dest="no_ensemble", action="store_true", default=False, help="Disable the multi-tool security ensemble during --all")
+    parser.add_argument("--ensemble-tools", dest="ensemble_tools", type=str, default=None, help="Comma-separated subset of ensemble tools (e.g. aiscan,trivy,trufflehog,infisical,semgrep_oss,bumblebee,skillspector,cloudflare_audit,compliance_mapper,codeql)")
+    parser.add_argument("--no-aiscan", dest="no_aiscan", action="store_true", default=False, help="Disable native Rust aiscan.exe during standalone --ensemble")
+    parser.add_argument("--no-trivy", dest="no_trivy", action="store_true", default=False, help="Disable Aqua Security Trivy during --ensemble / --all")
+    parser.add_argument("--no-trufflehog", dest="no_trufflehog", action="store_true", default=False, help="Disable TruffleHog (--no-verification) during --ensemble / --all")
+    parser.add_argument("--no-infisical", dest="no_infisical", action="store_true", default=False, help="Disable Infisical CLI secret scan during --ensemble / --all")
+    parser.add_argument("--no-semgrep-cli", dest="no_semgrep_cli", action="store_true", default=False, help="Disable standalone Semgrep OSS Lane-2 adapter during --ensemble / --all")
+    parser.add_argument("--no-bumblebee", dest="no_bumblebee", action="store_true", default=False, help="Disable Perplexity AI Bumblebee supply-chain/lockfile/MCP scanner during --ensemble / --all")
+    parser.add_argument("--no-skillspector", dest="no_skillspector", action="store_true", default=False, help="Disable NVIDIA SkillSpector agent-skill auditor during --ensemble / --all")
+    parser.add_argument("--no-cloudflare-audit", dest="no_cloudflare_audit", action="store_true", default=False, help="Disable Cloudflare coverage ledger & schema validation during --ensemble / --all")
+    parser.add_argument("--no-compliance-map", dest="no_compliance_map", action="store_true", default=False, help="Disable SOC2/ISO27001/HIPAA/GDPR compliance evidence mapping during --ensemble / --all")
+    parser.add_argument("--no-codeql", dest="no_codeql", action="store_true", default=False, help="Disable native CodeQL CLI adapter during --ensemble / --all")
+    parser.add_argument("--no-mantis", dest="no_mantis", action="store_true", default=False, help="Disable Module 20 Mantis adapter during standalone --ensemble")
+    parser.add_argument("--no-raptor", dest="no_raptor", action="store_true", default=False, help="Disable Module 15 RAPTOR adapter during standalone --ensemble")
+    parser.add_argument("--no-phi", dest="no_phi", action="store_true", default=False, help="Disable Module 22 PHI adapter during standalone --ensemble")
+    parser.add_argument("--no-artex", dest="no_artex", action="store_true", default=False, help="Disable Module 17 ARTEX adapter during standalone --ensemble")
+    parser.add_argument("--no-formal", dest="no_formal", action="store_true", default=False, help="Disable Z3 SMT + Lean 4 formal verification adapters during --ensemble / --all")
+    parser.add_argument("--no-stride", dest="no_stride", action="store_true", default=False, help="Disable Dynamic STRIDE Threat Model & Attack Trees during --ensemble / --all")
+    parser.add_argument("--formal", "--lean", "--lean4", "--z3", dest="enable_formal_flag", action="store_true", default=False, help="Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder")
+    parser.add_argument("--stride", "--threat-model", dest="enable_stride_flag", action="store_true", default=False, help="Run standalone Dynamic STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees report on --folder")
+    parser.add_argument("--diff-review", dest="enable_diff_review", action="store_true", default=False, help="Opt-in git diff security review (Claude CLI / local Ollama MIT rubric)")
+    parser.add_argument("--codex-review", dest="enable_codex_review", action="store_true", default=False, help="Opt-in OpenAI Codex / OpenAI-compatible security review adapter")
+    parser.add_argument("--pyrit-eval", dest="enable_pyrit_eval", action="store_true", default=False, help="Opt-in defensive loopback/local LLM prompt-safety evaluation hook (MIT PyRIT)")
+    parser.add_argument("--strix", "--enable-strix", dest="enable_strix", action="store_true", default=False, help="Opt-in resource-gated Strix autonomous security agent (usestrix/strix); runs ONLY when host has Docker + >=12GB total RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk (and --authorized for remote targets)")
+    parser.add_argument("--strix-mode", dest="strix_mode", choices=["quick", "standard", "deep"], default="quick", help="Strix scan mode when --strix is enabled and host resources qualify (default: quick)")
+    parser.add_argument("--strix-instruction", dest="strix_instruction", type=str, default=None, help="Optional scope/focus instruction forwarded to Strix CLI")
+    parser.add_argument("--droid-llm-hunter", dest="enable_droid_llm_hunter", action="store_true", default=None, help="Explicitly enable conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter) Android APK/Manifest analysis across --all, --proxy, and --ensemble (default: auto-conditional when Android surface exists)")
+    parser.add_argument("--no-droid-llm-hunter", dest="enable_droid_llm_hunter", action="store_false", help="Disable conditional Droid-LLM-Hunter Android scanning")
+    parser.add_argument("--apk", dest="apk_path", type=str, default=None, help="Path to an Android .apk/.xapk/.apks/.aab package to scan with Droid-LLM-Hunter + Android Studio SDK")
+    parser.add_argument("--android-package", dest="android_package", type=str, default=None, help="Android package name (e.g. com.example.wallet) to pull via authorized Android Studio USB ADB and scan with Droid-LLM-Hunter")
+    parser.add_argument("--android-adb-reverse", dest="android_adb_reverse", action="store_true", default=False, help="Opt-in authorized `adb reverse tcp:<port> tcp:<port>` forwarding into RFCHunt's embedded recording MITM proxy (`--proxy` / `--embedded-proxy`)")
+    parser.add_argument("--art-log-trajectories", dest="art_log_trajectories", action="store_true", default=False, help="Log secret-scrubbed OpenPipe ART v0.5.24 GRPO TrajectoryGroups scored strictly by RFCHunt deterministic oracles into reports/art_trajectories/")
+    parser.add_argument("--art-export-replay", dest="art_export_replay", type=str, default=None, help="Export recorded SQLite/Dream-RSI replay trees to an OpenPipe ART `.art.jsonl` dataset offline")
+    parser.add_argument("--art-status", dest="art_status", action="store_true", default=False, help="Print standalone OpenPipe ART GRPO hardware tier, vLLM/Ollama endpoints, isolated venv status, standalone email RL backends, and live HackerOne Bayesian RL priors")
+    parser.add_argument("--art-sync-gmail", dest="art_sync_gmail", action="store_true", default=False, help="Read-only sync of HackerOne triage emails via standalone IMAP, Google Gmail REST API, local .mbox/.eml archive, or optional gmail CLI to dynamically calibrate RL priors and export local NDA-airlocked ART trajectories")
+    parser.add_argument("--art-mail-source", dest="art_mail_source", choices=["auto", "imap", "gmail_api", "mbox", "eml", "json", "gmail_cli"], default="auto", help="Read-only HackerOne email RL transport (default: auto — prefers local archive / IMAP / Gmail REST API; skips gmail_cli in --standalone mode)")
+    parser.add_argument("--art-mail-path", dest="art_mail_path", type=str, default=None, help="Path to local .mbox archive, .eml file/directory, or .json/.jsonl export for 100%% offline HackerOne RL feedback ingestion")
+    parser.add_argument("--art-gmail-token-file", dest="art_gmail_token_file", type=str, default=None, help="Path to standalone Google OAuth2 gmail.readonly token JSON file (default: .rfchunt/gmail_readonly_token.json)")
+    parser.add_argument("--art-gmail-auth", dest="art_gmail_auth", action="store_true", default=False, help="Run standalone interactive loopback OAuth2 setup for strictly read-only Gmail REST API access (zero Antigravity required)")
+    parser.add_argument("--art-gmail-client-secrets", dest="art_gmail_client_secrets", type=str, default=None, help="Path to Google Cloud Desktop OAuth2 client_secret.json for --art-gmail-auth")
+    parser.add_argument("--art-gmail-query", dest="art_gmail_query", type=str, default="from:hackerone.com", help="Gmail read-only search query for HackerOne triage feedback emails (default: from:hackerone.com)")
+    parser.add_argument("--art-gmail-max", dest="art_gmail_max", type=int, default=30, help="Maximum HackerOne emails to inspect per read-only RL sync (default: 30, cap: 100)")
+    parser.add_argument("--art-train", dest="art_train", action="store_true", default=False, help="Run OpenPipe ART GRPO LoRA training via isolated tools/openpipe-art-venv/ (auto-scales to 16GB/24GB/48GB+ CUDA GPUs or remote ServerlessBackend; export_only on CPU hosts)")
+    parser.add_argument("--art-dataset", dest="art_dataset", type=str, default=None, help="Explicit `.art.jsonl` file or directory for `--art-train` or `--art-export-bundle` (defaults to latest recorded dataset in reports/art_trajectories/)")
+    parser.add_argument("--art-export-bundle", dest="art_export_bundle", type=str, default=None, help="Merge, deduplicate, secret-audit, and package `.art.jsonl` datasets into a self-contained GPU handoff bundle directory (`*.art.jsonl` + `*.gpu_handoff.json`) for 16+ GB VRAM nodes or self-hosted ART trainers")
+    parser.add_argument("--art-exclude-nda", dest="art_exclude_nda", action="store_true", default=False, help="Exclude `nda_local_only` HackerOne-derived trajectories when building `--art-export-bundle` so the resulting dataset can be uploaded safely to a remote/self-hosted ART trainer")
+    parser.add_argument("--art-backend-url", dest="art_backend_url", type=str, default=None, help="Optional remote self-hosted OpenPipe ART GPU trainer server URL")
+
+    # Standalone Antigravity-Free CLI Runtime, Readiness Doctor & 100% Direct Tool Parity
+    parser.add_argument("--standalone", dest="standalone_mode", action="store_true", default=False, help="Force strict Antigravity-free standalone CLI mode (RFCHUNT_STANDALONE=1; skips ~/.gemini/* and IDE plugin lookups)")
+    parser.add_argument("--standalone-doctor", "--doctor", dest="standalone_doctor", action="store_true", default=False, help="Run comprehensive 10-pillar Antigravity-free CLI readiness diagnostics (Python, launchers, native tools, Lean 4, Z3, Ollama/vLLM, standalone IMAP/Gmail/mbox RL, ART, HackerOne, 56/56 tool parity)")
+    parser.add_argument("--list-tools", dest="list_standalone_tools", action="store_true", default=False, help="List all 56 RFCHunt tools callable directly from standalone CLI via --call-tool (zero MCP server or Antigravity required)")
+    parser.add_argument("--call-tool", dest="call_standalone_tool", type=str, default=None, help="Invoke ANY RFCHunt tool directly in-process from CLI without MCP or Antigravity (e.g. --call-tool art_rl_status)")
+    parser.add_argument("--tool-args", dest="call_standalone_tool_args", type=str, default="{}", help="JSON object string or @path/to/args.json passed to --call-tool")
+    parser.add_argument("--android-studio-status", dest="android_studio_status", action="store_true", default=False, help="Probe local Android Studio installation, bundled JBR Java, ADB, JADX, Apktool, and Droid-LLM-Hunter readiness standalone")
+    parser.add_argument("--proof-oracle", dest="run_proof_oracle", action="store_true", default=False, help="Run standalone 6-technique Z3 ProofOracleSuite against --findings-json or --folder")
+    parser.add_argument("--cisco-scan-skill", dest="cisco_scan_skill", type=str, default=None, help="Scan an Agent Skill directory or SKILL.md standalone using Cisco AI Defense Skill Scanner")
+    parser.add_argument("--cisco-scan-mcp", dest="cisco_scan_mcp", type=str, default=None, help="Scan an MCP server source file or static JSON schema standalone using Cisco AI Defense MCP Scanner")
+    parser.add_argument("--audit-skill", dest="audit_skill_path", type=str, default=None, help="Run RFCHunt static Agent Skill security audit standalone on a local SKILL.md or skill directory")
+    parser.add_argument("--verify-repair-python", dest="verify_repair_python", type=str, default=None, help="Verify and deterministically auto-repair a local Python file standalone (AST/py_compile)")
+    parser.add_argument("--list-arxiv-detectors", dest="list_arxiv_detectors", action="store_true", default=False, help="List all active ArXiv security research detectors standalone")
+    parser.add_argument("--list-last30days-skills", dest="list_last30days_skills", action="store_true", default=False, help="List all active Last30Days security skills standalone")
+    parser.add_argument("--panel-models", dest="panel_models", type=str, default=None, help="Comma-separated arbitrary N-model panel for ModelFusion voting (supports ollama/<tag> mixed with cloud providers)")
+    parser.add_argument("--fusion-quorum", dest="fusion_quorum", type=float, default=0.5, help="Quorum threshold (0.34..1.0) for N-model majority consensus in ModelFusion (default: 0.5)")
+    parser.add_argument("--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
+    parser.add_argument("--fallback-timeout", dest="fallback_timeout", type=float, default=None, help="Configurable timeout in seconds for ModelFusion fallback Ollama queries (replaces legacy 30s cap)")
+
+    return parser
+
+
+def print_raptor_help():
+    """Prints the comprehensive, detailed help manual for RAPTOR integration with full attribution."""
+    help_text = """
+===============================================================================
+RAPTOR: Autonomous Offensive/Defensive Research Framework
+Integrated Security Engine & Unified CLI Reference
+===============================================================================
+
+CREDIT & CITATION:
+------------------
+RAPTOR is an autonomous offensive/defensive research framework created by:
+  - Gadi Evron
+  - Daniel Cuthbert (https://orcid.org/0009-0000-6443-0251)
+  - Thomas Dullien ("Halvar Flake")
+
+Official Project Repository : https://github.com/gadievron/raptor
+Docker Registry Engine      : danielcuthbert/raptor:latest
+License                     : MIT
+
+ACADEMIC CITATION:
+  Evron, G., Cuthbert, D., & Dullien, T. (2026).
+  RAPTOR: Autonomous Offensive/Defensive Research Framework (Version 3.1.0).
+  https://github.com/gadievron/raptor
+
+===============================================================================
+OVERVIEW & CAPABILITIES:
+===============================================================================
+RAPTOR provides end-to-end autonomous security testing across both live remote
+hosts (web DAST) and local source-code repositories (SAST, agentic LLM triage,
+and post-quantum cryptographic auditing):
+
+1. LIVE HOST WEB APPLICATION TESTING ('web' mode):
+   - Phased dynamic scanner executing against live URLs (https://<host>:<port>).
+   - Phase 0: Preflight reachability and TLS negotiation.
+   - Phase 2: Robots, sitemap, API specs, and service fingerprinting.
+   - Phase 4: ASVS-mapped passive security header checks.
+   - Phase 6: Autonomous parameter fuzzing, CRLF, and injection verification.
+   - Correlates wire-level RFC desynchronization with application-level flaws.
+
+2. AUTONOMOUS AGENTIC SOURCE-CODE PENTESTING ('agentic' mode):
+   - Static analysis across Semgrep and Coccinelle with optional CodeQL.
+   - Automated LLM exploitability triage powered by local Ollama models:
+     Default Model: 'fenkohq/foundation-sec-8b:latest' (Cisco Foundation-Sec-8B).
+   - 100% private, on-device execution (zero cloud API fees, zero token limits).
+
+3. POST-QUANTUM CRYPTOGRAPHY AUDITING ('crypto' mode):
+   - Audits codebases for quantum-resistant cryptographic readiness (ML-KEM,
+     HPKE, hybrid key exchange, post-quantum signatures).
+
+4. SOFTWARE COMPOSITION ANALYSIS ('sca' mode):
+   - Audits dependencies, lockfiles, and third-party CVE advisories.
+
+5. UNIFIED REPOSITORY INGESTION & DEFENSE EXPORT:
+   - Ingests SARIF reports into terminator.db.
+   - Exports defensive rules (ModSecurity WAF, Nuclei, Suricata IDS).
+
+===============================================================================
+COMMAND-LINE USAGE & EXAMPLES:
+===============================================================================
+
+1. Diagnostics & Readiness Status:
+   python -u rfc_hunt_swarm.py raptor --status
+   (Checks Docker daemon, danielcuthbert/raptor:latest image, and Ollama models)
+
+2. Scan a Live Remote Host (Web Application Dynamic Audit):
+   python -u rfc_hunt_swarm.py raptor --host vanguardngr.com --port 443 --tls
+   python -u rfc_hunt_swarm.py raptor --host dlptest.com --port 443 --tls
+   python -u rfc_hunt_swarm.py --mode raptor --host 127.0.0.1 --port 3030
+
+3. Scan a Local Source-Code Repository (Fast Static Scan):
+   python -u rfc_hunt_swarm.py raptor --repo D:\\harfile\\my_project --raptor-mode scan
+
+4. Full Autonomous Agentic Pentest (Static Scan + Ollama LLM Triage):
+   python -u rfc_hunt_swarm.py raptor --repo D:\\harfile\\my_project --raptor-mode agentic
+   python -u rfc_hunt_swarm.py raptor --repo D:\\harfile\\my_project --raptor-mode agentic --raptor-model fenkohq/foundation-sec-8b:latest
+
+5. Post-Quantum Cryptography & Algorithm Audit:
+   python -u rfc_hunt_swarm.py raptor --repo D:\\harfile\\my_project --raptor-mode crypto
+
+6. Software Composition Analysis (SCA Dependencies & Advisories):
+   python -u rfc_hunt_swarm.py raptor --repo D:\\harfile\\my_project --raptor-mode sca
+
+7. Profile Target Codebase Surface & Language Breakdown:
+   python -u rfc_hunt_swarm.py raptor --describe D:\\harfile\\my_project
+
+8. Review Historical SARIF Vulnerability Findings:
+   python -u rfc_hunt_swarm.py raptor --findings
+   python -u rfc_hunt_swarm.py raptor --findings --limit 25
+
+===============================================================================
+CLI FLAGS FOR RAPTOR:
+===============================================================================
+  --host HOST           Target domain or IP for live web application testing
+  --port PORT           Target port (default: 443 with TLS, 80 with HTTP)
+  --tls                 Enable TLS/HTTPS encryption (auto-enabled if port is 443)
+  --repo, --raptor-target PATH
+                        Path to local repository or source folder to audit
+  --raptor-mode {web,scan,agentic,crypto,sca,describe}
+                        Execution mode (default: 'web' for hosts, 'scan' for repos)
+  --raptor-model MODEL  Ollama LLM for agentic triage (default: fenkohq/foundation-sec-8b:latest)
+  --raptor-status, --status
+                        Verify Docker container and Ollama model status
+  --raptor-findings, --findings
+                        List and summarize recent SARIF vulnerability findings
+  --policy-groups GROUPS
+                        Filter Semgrep policies (e.g. 'secrets,owasp,crypto')
+  --include-codeql      Enable CodeQL compilation during agentic scan
+  --db DB_PATH          SQLite database for unified finding storage (default: terminator.db)
+===============================================================================
+"""
+    print(help_text)
+
+
+def _normalize_harness2_argv(raw_args: List[str]) -> List[str]:
+    """Translates `harness2 --mode <parallel|sequential|agg|seq|both>` to `--harness2-mode` cleanly."""
+    h2_modes = {"parallel", "sequential", "agg", "seq", "both"}
+    pos_tokens = [tok for tok in raw_args if not tok.startswith("-")]
+    if "harness2" not in pos_tokens:
+        return list(raw_args)
+    out: List[str] = []
+    i = 0
+    while i < len(raw_args):
+        tok = raw_args[i]
+        if tok == "--mode" and i + 1 < len(raw_args) and raw_args[i + 1] in h2_modes:
+            out.extend(["--harness2-mode", raw_args[i + 1]])
+            i += 2
+            continue
+        if tok.startswith("--mode=") and tok.split("=", 1)[1] in h2_modes:
+            out.append("--harness2-mode=" + tok.split("=", 1)[1])
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def print_deep_audit_proxy_help():
+    """Prints dedicated CLI manual & copy-paste examples for `--proxy` and `deep-audit`."""
+    help_text = r"""
+===============================================================================
+  RFCHunt: LIVE LOOPBACK PROXY FUZZING (--proxy) & DEEP REPO AUDIT (deep-audit)
+===============================================================================
+
+OVERVIEW:
+  `--proxy` and `deep-audit` bridge static scanning toward real bug discovery on
+  code repositories through three strictly CLI-only, non-destructive pillars:
+    1. Live Loopback Proxy Fuzzing (`--proxy` / `--live-proxy-fuzz`):
+       Fuzzes a local HTTP/HTTPS proxy strictly on loopback (`127.0.0.1` / `localhost`
+       / `::1` — fails closed with PermissionError on any non-loopback host) using
+       3-trial RFC 9112 framing, request-smuggling, and allowlist bypass probes
+       cross-checked through RFCHunt's 4-parser differential matrix (+ optional
+       `--docker-parser-matrix`).
+    2. Line-by-Line Structural Trust-Boundary Review (`--trust-boundary-review`):
+       Audits top-ranked production trust-boundary files (TS/JS, Rust nested crates
+       under `vendor/*/src`, Python, Go, C/C++; excludes tests) for 14+ structural
+       invariant bug classes including TLS ClientHello minor-version cap, TRACE/TRACK
+       credential echo gating, Win32 CreateFile reparse-point omission, WFP missing
+       inbound/listen layers, Linux bwrap pre-seccomp shell startup, POSIX ERE
+       bracket escaping, and URL host canonicalizer stripping.
+    3. Coverage-Guided Fuzzing (`--coverage-fuzz`):
+       Runs LLMFuzzBridge (`cargo-fuzz`, `Jazzer`, `AFL++`, `Atheris`) on the root
+       repo and nested crates (`vendor/*/Cargo.toml`), writing all harnesses strictly
+       under `--output-dir` (zero mutations to the target repository).
+
+===============================================================================
+HOW TO RUN --proxy (ALL 5 SUPPORTED FORMS):
+===============================================================================
+
+  1. Auto-spawn a compiled Node repo proxy on ephemeral 127.0.0.1:0 (bare --proxy):
+     python -u rfc_hunt_swarm.py --repo D:\path\to\repo --proxy --plain
+     python -u rfc_hunt_swarm.py deep-audit --repo D:\path\to\repo --proxy --plain
+
+  2. Fuzz an already-running local proxy by port number (assumes 127.0.0.1):
+     python -u rfc_hunt_swarm.py --repo D:\path\to\repo --proxy 8080 --plain
+
+  3. Fuzz an explicit loopback host:port (IPv4 or IPv6):
+     python -u rfc_hunt_swarm.py --repo D:\path\to\repo --proxy 127.0.0.1:3128 --plain
+     python -u rfc_hunt_swarm.py --repo D:\path\to\repo --proxy [::1]:8080 --plain
+
+  4. Fuzz an explicit loopback HTTP URL:
+     python -u rfc_hunt_swarm.py --repo D:\path\to\repo --proxy http://localhost:8888 --plain
+
+  5. Spawn a custom local proxy command on ephemeral 127.0.0.1:<PORT> (shell=False):
+     python -u rfc_hunt_swarm.py --repo D:\path\to\repo --proxy "node dist/server.js" --plain
+     (RFCHunt injects HOST=127.0.0.1, PORT=<ephemeral>, PROXY_PORT=<ephemeral>
+     and deterministically terminates the process when fuzzing completes.)
+
+===============================================================================
+COMBINED DEEP-AUDIT & --all WORKFLOW EXAMPLES:
+===============================================================================
+
+  # Full 3-pillar deep audit (live proxy + structural trust-boundary + coverage fuzz + PoC triage):
+  python -u rfc_hunt_swarm.py deep-audit --repo D:\path\to\repo --proxy --poc --output-dir reports --plain
+
+  # Targeted line-by-line trust-boundary review only (fast, offline, read-only):
+  python -u rfc_hunt_swarm.py deep-audit --repo D:\path\to\repo --trust-boundary-review --plain
+
+  # Live loopback proxy fuzzing + real Docker multi-parser differential matrix:
+  python -u rfc_hunt_swarm.py deep-audit --repo D:\path\to\repo --proxy 127.0.0.1:8080 --docker-parser-matrix --plain
+
+  # Unified --all multi-scanner + deep-audit + live --proxy + --poc verification:
+  python -u rfc_hunt_swarm.py --all --repo D:\path\to\repo --deep-audit --proxy --poc --plain
+
+  # JSON output for CI / automation pipelines:
+  python -u rfc_hunt_swarm.py deep-audit --repo D:\path\to\repo --proxy --fuzz-dry-run --json
+
+===============================================================================
+RELATED FLAGS:
+===============================================================================
+  --proxy [SPEC]            Auto-spawn (`--proxy`), port (`8080`), `127.0.0.1:8080`,
+                            `http://localhost:8080`, or safe launch command (loopback-only)
+  --live-proxy-fuzz         Enable Pillar 1 explicitly (auto-enabled by `--proxy`)
+  --proxy-host HOST         Loopback host override (default: 127.0.0.1)
+  --proxy-port PORT         Explicit running loopback proxy port
+  --proxy-cmd CMD           Explicit safe command to launch proxy on 127.0.0.1:<PORT>
+  --docker-parser-matrix    Cross-check probes against local Docker parser matrix
+  --trust-boundary-review   Enable Pillar 2 line-by-line structural trust-boundary review
+  --trust-max-files N       Max ranked trust-boundary files to audit (default: 80)
+  --coverage-fuzz           Enable Pillar 3 root + nested-crate coverage fuzzing
+  --fuzz-dry-run            Generate fuzz harnesses/corpora without launching containers
+  --poc                     Run strictly non-destructive false-positive triage & PoC verifier
+  --output-dir DIR          Directory for reports/harnesses (strictly outside target repo)
+  --plain / --json          Plain ASCII table output or machine-readable JSON output
+===============================================================================
+"""
+    print(help_text)
+
+
+def parse_swarm_arguments(argv=None):
+    """Parses arguments using build_swarm_parser."""
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if any(h in raw_args for h in ("--help", "-h", "help")):
+        if "raptor" in raw_args or "--raptor" in raw_args:
+            print_raptor_help()
+            sys.exit(0)
+        if "harness2" in raw_args or "--harness2" in raw_args:
+            print_harness2_help()
+            sys.exit(0)
+        if any(
+            tok in raw_args or any(arg.startswith(tok + "=") for arg in raw_args)
+            for tok in ("deep-audit", "deep_audit", "--deep-audit", "--proxy", "--live-proxy-fuzz", "--trust-boundary-review")
+        ):
+            print_deep_audit_proxy_help()
+            sys.exit(0)
+
+    parser = build_swarm_parser()
+    norm_args = _normalize_harness2_argv(raw_args)
+    args = parser.parse_args(norm_args)
+    if not hasattr(args, "_explicit_cli_dests"):
+        args._explicit_cli_dests = set()
+    if isinstance(args.targets, str):
+        args.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if isinstance(args.terminators, str):
+        if args.terminators.lower() == "all":
+            args.terminators = ["all"]
+        else:
+            args.terminators = [t.strip() for t in args.terminators.split(",") if t.strip()]
+    if not getattr(args, "raptor_target", None):
+        args.raptor_target = getattr(args, "repo", None) or getattr(args, "path", None)
+    if not getattr(args, "repo", None) and getattr(args, "raptor_target", None):
+        args.repo = args.raptor_target
+    args.folder = getattr(args, "repo", None) or getattr(args, "raptor_target", None) or getattr(args, "path", None)
+    if args.folder and "aiscan_target" not in args._explicit_cli_dests:
+        args.aiscan_target = args.folder
+    if getattr(args, "skills_num", None) is None:
+        args.skills_num = int(getattr(args, "research_num", 5) or 5)
+    return args
+
+__all__ = [
+    "ALL_MODES",
+    "_normalize_harness2_argv",
+    "build_swarm_parser",
+    "parse_swarm_arguments",
+    "print_deep_audit_proxy_help",
+    "print_harness2_help",
+    "print_raptor_help",
+]
