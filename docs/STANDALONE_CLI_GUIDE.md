@@ -129,9 +129,13 @@ All three transports enforce:
 ./rfchunt --droid-llm-hunter --apk /path/to/app.apk
 ./rfchunt --android-studio-status
 
-# 5. Export Dream-RSI Replay Pool & Train via OpenPipe ART (auto-scales to GPU or export_only on CPU)
+# 5. Export Dream-RSI Replay Pool, Stage GPU Handoff Bundles & Train via OpenPipe ART
+#    (stays safely in export_only on 8 GB RAM / 0 GB VRAM; hands off cleanly to 16+ GB VRAM / self-hosted ART)
 ./rfchunt --art-export-replay reports/art_trajectories/dream_export.art.jsonl
-./rfchunt --art-train
+./rfchunt --art-export-bundle reports/art_handoff --dry-run
+./rfchunt --art-export-bundle reports/art_handoff --art-exclude-nda
+./rfchunt --art-status --art-dataset reports/art_handoff/rfchunt_art_bundle_local_gpu.art.jsonl
+./rfchunt --art-train --art-dataset reports/art_handoff/rfchunt_art_bundle_local_gpu.art.jsonl
 
 # 6. Standalone HackerOne Triage, Tickets, API & Visible Playwright HITL Browser
 ./rfchunt --hackerone --hackerone-program common_codes --folder /path/to/repo --hackerone-cool-off --dedup-live-github
