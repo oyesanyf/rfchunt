@@ -48,8 +48,21 @@ class DefensiveIntelligencePublisher:
         defensive hardening rules and continuous regression tests.
         Suspends automatic publication if evidence is not confirmed.
         """
+        from engine.epistemic_state import is_strictly_reproducible
+
         if not evidence_verified:
             print(f"[!] [SUSPENDED] Automatic publication suspended for {vuln.vuln_id}: unverified evidence or framing artifact.")
+            return None, None
+        if vuln.impact == ImpactClass.NON_REPRODUCIBLE_TRANSIENT or not is_strictly_reproducible(
+            vuln.verification_attempts,
+            vuln.successful_reproductions,
+            vuln.reproducibility_rate,
+            min_trials=3,
+        ):
+            print(
+                f"[!] [SUSPENDED] Automatic publication suspended for {vuln.vuln_id}: "
+                f"failed strict 100% (>=3/3) reproducibility ({vuln.successful_reproductions}/{vuln.verification_attempts}, {vuln.reproducibility_rate:.1%})."
+            )
             return None, None
 
         # 1. Synthesize Arm 106 Defensive Hardening Rule
@@ -305,13 +318,14 @@ class DefensiveIntelligencePublisher:
                     anomaly_id=a_id or "ANOM-SYNC",
                     impact=impact_enum,
                     minimized_probe=(min_probe or "").encode("latin-1", errors="replace"),
-                    reproducibility_rate=float(r_rate or 1.0),
-                    verification_attempts=int(v_att or 3),
-                    successful_reproductions=int(s_rep or 3),
+                    reproducibility_rate=float(r_rate if r_rate is not None else 0.0),
+                    verification_attempts=int(v_att if v_att is not None else 0),
+                    successful_reproductions=int(s_rep if s_rep is not None else 0),
                     delta_debug_steps=int(dd_steps or 1),
                 )
-                self.publish_finding(vuln, rfc_anchor="RFC9112", evidence_verified=True, auto_export=False)
-                synced += 1
+                r106, r107 = self.publish_finding(vuln, rfc_anchor="RFC9112", evidence_verified=True, auto_export=False)
+                if r106 is not None and r107 is not None:
+                    synced += 1
         except Exception:
             pass
         return synced

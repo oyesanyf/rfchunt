@@ -3462,8 +3462,11 @@ class EnsembleConsensusEngine:
         per_scanner: Dict[str, int] = {}
         per_lane: Dict[str, int] = {}
 
+        from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+
         for idx, raw in enumerate(raw_findings, start=1):
             item = dict(raw) if isinstance(raw, dict) else {"title": str(raw), "description": str(raw)}
+            item = attach_epistemic_metadata(item)
             eid = f"ENS-{idx:05d}"
             scanner = str(item.get("scanner") or "RFCHunt")
             sev = _normalize_severity(item.get("severity"), "MEDIUM")
@@ -3473,9 +3476,12 @@ class EnsembleConsensusEngine:
                 line_no = max(1, int(item.get("line_number") or item.get("line") or 1))
             except (TypeError, ValueError):
                 line_no = 1
+            ep_st = str(item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
             lane = str(item.get("evidence_lane") or "DETERMINISTIC_STATIC").upper()
-            if lane not in ("VERIFIED_EXPLOIT", "DETERMINISTIC_STATIC", "SPECULATIVE_HYPOTHESIS"):
+            if lane == "VERIFIED_EXPLOIT" and ep_st != EpistemicStatus.PROVEN_RUNTIME.value:
                 lane = "DETERMINISTIC_STATIC"
+            if lane not in ("VERIFIED_EXPLOIT", "DETERMINISTIC_STATIC", "SPECULATIVE_HYPOTHESIS"):
+                lane = "SPECULATIVE_HYPOTHESIS" if lane in ("LLM_HEURISTIC",) else "DETERMINISTIC_STATIC"
 
             item["ensemble_finding_id"] = eid
             item["rule_id"] = str(item.get("rule_id") or f"{scanner.upper()}-{idx:03d}")

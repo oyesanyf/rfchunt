@@ -132,11 +132,14 @@ class PoCTriageRecord:
     category: str = "code"
     generated_files: List[str] = field(default_factory=list)
     verification_status: str = "triaged"
+    verification_attempts: Optional[int] = None
+    successful_reproductions: Optional[int] = None
+    reproducibility_rate: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        from engine.epistemic_state import attach_epistemic_metadata
+        from engine.epistemic_state import attach_epistemic_metadata, has_flaky_reproduction
 
-        out = {
+        out: Dict[str, Any] = {
             "finding_id": self.finding_id,
             "rule_id": self.rule_id,
             "title": self.title,
@@ -154,7 +157,20 @@ class PoCTriageRecord:
             "generated_files": list(self.generated_files),
             "verification_status": self.verification_status,
         }
-        is_rt = self.verdict == VERDICT_VERIFIED_REPRODUCIBLE and int(self.poe_level) >= 3 and self.category != "secret"
+        if self.verification_attempts is not None:
+            out["verification_attempts"] = self.verification_attempts
+        if self.successful_reproductions is not None:
+            out["successful_reproductions"] = self.successful_reproductions
+        if self.reproducibility_rate is not None:
+            out["reproducibility_rate"] = self.reproducibility_rate
+
+        is_flaky = has_flaky_reproduction(out)
+        is_rt = (
+            not is_flaky
+            and self.verdict == VERDICT_VERIFIED_REPRODUCIBLE
+            and int(self.poe_level) >= 3
+            and self.category != "secret"
+        )
         is_stat = self.verdict == VERDICT_VERIFIED_REPRODUCIBLE and self.category == "secret"
         is_ref = self.verdict in (VERDICT_FALSE_POSITIVE, VERDICT_TEST_FIXTURE, VERDICT_HARDENING_NOTE)
         attach_epistemic_metadata(
@@ -163,6 +179,9 @@ class PoCTriageRecord:
             static_invariant_verified=is_stat,
             refuted=is_ref,
         )
+        if is_flaky and out.get("verdict") == VERDICT_VERIFIED_REPRODUCIBLE:
+            out["verdict"] = VERDICT_UNVERIFIED_CANDIDATE
+            out["disclosure_worthy"] = False
         return out
 
 
@@ -732,8 +751,20 @@ def _triage_single_finding(
         )
 
     # 7. Default production finding with explicit POE==3 already confirmed
-    existing_poe = int(finding.get("poe_level") or 0)
-    if existing_poe >= 3 and finding.get("verified") is True:
+    from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata, has_flaky_reproduction
+
+    norm_finding = attach_epistemic_metadata(dict(finding))
+    is_flaky_finding = has_flaky_reproduction(finding)
+    v_att = finding.get("verification_attempts")
+    v_succ = finding.get("successful_reproductions")
+    v_rate = finding.get("reproducibility_rate")
+    existing_poe = int(norm_finding.get("poe_level") or 0)
+    if (
+        not is_flaky_finding
+        and existing_poe >= 3
+        and norm_finding.get("epistemic_status") == EpistemicStatus.PROVEN_RUNTIME.value
+        and (norm_finding.get("verified") is True or norm_finding.get("reproduced") is True)
+    ):
         return PoCTriageRecord(
             finding_id=finding_id,
             rule_id=rule_id,
@@ -745,11 +776,14 @@ def _triage_single_finding(
             verdict=VERDICT_VERIFIED_REPRODUCIBLE,
             poe_level=3,
             disclosure_worthy=True,
-            rationale="Confirmed POE==3 security property violation in production source.",
+            rationale="Confirmed deterministic POE==3 security property violation in production source/runtime.",
             remediation="Patch the violated invariant and keep the generated regression test in CI.",
             evidence_snippet=snippet,
             category="code",
             verification_status="verified_poe3",
+            verification_attempts=int(v_att) if v_att is not None else None,
+            successful_reproductions=int(v_succ) if v_succ is not None else None,
+            reproducibility_rate=float(v_rate) if v_rate is not None else None,
         )
 
     return PoCTriageRecord(
@@ -761,13 +795,21 @@ def _triage_single_finding(
         file_path=file_path,
         line=line_num,
         verdict=VERDICT_UNVERIFIED_CANDIDATE,
-        poe_level=max(0, min(existing_poe, 2)),
+        poe_level=1 if is_flaky_finding else max(0, min(existing_poe, 2)),
         disclosure_worthy=False,
-        rationale="Production finding requires isolated invariant verification (`POE==3`) before disclosure.",
-        remediation="Verify reachability with the generated non-destructive regression check and patch if confirmed.",
+        rationale=(
+            f"Finding failed strict deterministic 100% (>=3/3) reproducibility "
+            f"(attempts={v_att}, successes={v_succ}, rate={v_rate}); downgraded to NON_REPRODUCIBLE_TRANSIENT / UNRESOLVED."
+            if is_flaky_finding
+            else "Production finding requires isolated invariant verification (`POE==3`) before disclosure."
+        ),
+        remediation="Verify reachability with deterministic 100% reproduction before disclosure.",
         evidence_snippet=snippet,
         category="code",
-        verification_status="unverified_candidate",
+        verification_status="non_reproducible_transient" if is_flaky_finding else "unverified_candidate",
+        verification_attempts=int(v_att) if v_att is not None else None,
+        successful_reproductions=int(v_succ) if v_succ is not None else None,
+        reproducibility_rate=float(v_rate) if v_rate is not None else None,
     )
 
 
@@ -777,15 +819,24 @@ def _triage_chain_finding(
     concrete_records: Sequence[PoCTriageRecord],
 ) -> PoCTriageRecord:
     """Triages an ARTEX multi-hop chain against the verdicts of concrete root findings."""
+    from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata, has_flaky_reproduction
+
+    norm_chain = attach_epistemic_metadata(dict(finding))
+    is_flaky_chain = has_flaky_reproduction(finding)
     rule_id = str(finding.get("rule_id") or finding.get("id") or f"ARTEX-CHAIN-{idx + 1}").strip()
     finding_id = str(finding.get("finding_id") or finding.get("chain_id") or f"{rule_id}-{idx + 1}").strip()
     title = str(finding.get("title") or finding.get("description") or rule_id).strip()
     orig_sev = str(finding.get("severity") or "CRITICAL").upper()
     file_path = _extract_file_path(finding) or "network-target"
-    poe = int(finding.get("poe_level") or 1)
-    verified = bool(finding.get("verified", False))
+    poe = int(norm_chain.get("poe_level") or 1)
+    verified = bool(norm_chain.get("verified", False) or norm_chain.get("is_verified", False))
 
-    if poe >= 3 and verified:
+    if (
+        not is_flaky_chain
+        and poe >= 3
+        and verified
+        and norm_chain.get("epistemic_status") == EpistemicStatus.PROVEN_RUNTIME.value
+    ):
         return PoCTriageRecord(
             finding_id=finding_id,
             rule_id=rule_id,
@@ -801,6 +852,9 @@ def _triage_chain_finding(
             remediation="Break the verified attack chain at the earliest trust boundary.",
             category="chain",
             verification_status="verified_chain_poe3",
+            verification_attempts=int(finding["verification_attempts"]) if finding.get("verification_attempts") is not None else None,
+            successful_reproductions=int(finding["successful_reproductions"]) if finding.get("successful_reproductions") is not None else None,
+            reproducibility_rate=float(finding["reproducibility_rate"]) if finding.get("reproducibility_rate") is not None else None,
         )
 
     # Check if ANY concrete line-level production finding survived triage

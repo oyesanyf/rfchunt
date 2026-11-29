@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import httpx
 
 from engine.differential_oracle import MultiImplementationDifferentialOracle
+from engine.epistemic_state import attach_epistemic_metadata, is_strictly_reproducible
 from engine.h2_framing import (
     H2Flag,
     H2Frame,
@@ -431,6 +432,7 @@ class LiveH2DesyncProber:
                 )
 
             repro_rate = round(repro_count / float(n_trials), 3)
+            strict_repro = is_strictly_reproducible(n_trials, repro_count, repro_rate)
             leaf = self.merkle_trail.record_finding(
                 entry_id=vec["rule_id"],
                 target_engine=f"{self.host}:{self.port}",
@@ -440,7 +442,7 @@ class LiveH2DesyncProber:
                 verification_attempts=n_trials,
                 successful_reproductions=repro_count,
                 four_parser_differential={"divergence": bool(has_div), "matrix": diff_matrix},
-                status="CONFIRMED_VULNERABILITY" if (repro_rate >= 0.67 and has_div) else "NON_REPRODUCIBLE_TRANSIENT",
+                status="CONFIRMED_VULNERABILITY" if (strict_repro and has_div) else "NON_REPRODUCIBLE_TRANSIENT",
             )
 
             traffic_id = None
@@ -459,7 +461,7 @@ class LiveH2DesyncProber:
                 except Exception:
                     traffic_id = None
 
-            is_poe3 = bool(repro_rate >= 0.67 and n_trials >= 3 and has_div and leaf.status == "CONFIRMED_VULNERABILITY")
+            is_poe3 = bool(strict_repro and has_div and leaf.status == "CONFIRMED_VULNERABILITY")
             entry_summary = {
                 "rule_id": vec["rule_id"],
                 "desync_class": vec["desync_class"],
@@ -481,54 +483,62 @@ class LiveH2DesyncProber:
             vector_results.append(entry_summary)
 
             if is_poe3:
-                finding = {
-                    "rule_id": vec["rule_id"],
-                    "title": vec["title"],
-                    "severity": "CRITICAL",
-                    "cwe": vec["cwe"],
-                    "rfc_num": vec["rfc_num"],
-                    "file_path": f"{self.host}:{self.port}",
-                    "line_number": 1,
-                    "poe_level": 3,
-                    "verification_status": "VERIFIED",
-                    "finding_tier": "VERIFIED_EXPLOIT",
-                    "verified": True,
-                    "verification_attempts": n_trials,
-                    "successful_reproductions": repro_count,
-                    "reproducibility_rate": repro_rate,
-                    "traffic_id": traffic_id,
-                    "evidence_quote": last_quote,
-                    "scanner": "LiveH2DesyncProber",
-                    "description": (
-                        f"3-trial binary HTTP/2 ({negotiated_proto}) probing confirmed `{vec['desync_class']}` "
-                        f"on {self.host}:{self.port} ({repro_count}/{n_trials} trials, 4-parser divergence={has_div})."
-                    ),
-                }
-                verified_findings.append(finding)
-            elif repro_count > 0:
-                lead_findings.append(
+                finding = attach_epistemic_metadata(
                     {
                         "rule_id": vec["rule_id"],
-                        "title": f"Transient HTTP/2 Anomaly Lead: {vec['title']}",
-                        "severity": "MEDIUM",
+                        "title": vec["title"],
+                        "severity": "CRITICAL",
                         "cwe": vec["cwe"],
                         "rfc_num": vec["rfc_num"],
                         "file_path": f"{self.host}:{self.port}",
                         "line_number": 1,
-                        "poe_level": 1,
-                        "verification_status": "LEAD_PASSIVE_CORRELATION",
-                        "finding_tier": "MANUAL_REVIEW_LEAD",
-                        "verified": False,
+                        "poe_level": 3,
+                        "verification_status": "VERIFIED",
+                        "finding_tier": "VERIFIED_EXPLOIT",
+                        "evidence_lane": "VERIFIED_EXPLOIT",
+                        "verified": True,
+                        "reproduced": True,
                         "verification_attempts": n_trials,
                         "successful_reproductions": repro_count,
                         "reproducibility_rate": repro_rate,
-                        "merkle_status": "NON_REPRODUCIBLE_TRANSIENT",
+                        "traffic_id": traffic_id,
+                        "evidence_quote": last_quote,
                         "scanner": "LiveH2DesyncProber",
                         "description": (
-                            f"Transient HTTP/2 response variance ({repro_count}/{n_trials} trials) downgraded "
-                            f"to NON_REPRODUCIBLE_TRANSIENT."
+                            f"Deterministic {n_trials}-trial binary HTTP/2 ({negotiated_proto}) probing confirmed `{vec['desync_class']}` "
+                            f"on {self.host}:{self.port} ({repro_count}/{n_trials} trials, 4-parser divergence={has_div})."
                         ),
                     }
+                )
+                verified_findings.append(finding)
+            elif repro_count > 0:
+                lead_findings.append(
+                    attach_epistemic_metadata(
+                        {
+                            "rule_id": vec["rule_id"],
+                            "title": f"Transient HTTP/2 Anomaly Lead: {vec['title']}",
+                            "severity": "MEDIUM",
+                            "cwe": vec["cwe"],
+                            "rfc_num": vec["rfc_num"],
+                            "file_path": f"{self.host}:{self.port}",
+                            "line_number": 1,
+                            "poe_level": 1,
+                            "verification_status": "NON_REPRODUCIBLE_TRANSIENT",
+                            "finding_tier": "MANUAL_REVIEW_LEAD",
+                            "evidence_lane": "ACTIVE_INDICATOR",
+                            "verified": False,
+                            "reproduced": False,
+                            "verification_attempts": n_trials,
+                            "successful_reproductions": repro_count,
+                            "reproducibility_rate": repro_rate,
+                            "merkle_status": "NON_REPRODUCIBLE_TRANSIENT",
+                            "scanner": "LiveH2DesyncProber",
+                            "description": (
+                                f"Partial HTTP/2 response variance ({repro_count}/{n_trials} trials, {repro_rate:.1%}) "
+                                f"failed strict 100% reproducibility and was downgraded to NON_REPRODUCIBLE_TRANSIENT."
+                            ),
+                        }
+                    )
                 )
 
         return {
@@ -694,56 +704,66 @@ class TwoAccountAuthzDiffer:
                 }
                 endpoint_results.append(ep_summary)
 
-                if repro_rate >= 0.67 and idor_confirmations >= 2:
+                if is_strictly_reproducible(n_trials, idor_confirmations, repro_rate):
                     quote = last_b_body[:160]
                     verified_findings.append(
-                        {
-                            "rule_id": f"AUTHZ-IDOR-{hashlib.sha256(route.encode('utf-8')).hexdigest()[:8].upper()}",
-                            "title": f"Cross-Account BOLA/IDOR Verified on `{route}` (`{role_b.name}` accessed `{role_a.name}` resource)",
-                            "severity": "HIGH",
-                            "cwe": "CWE-639",
-                            "route": route,
-                            "file_path": route,
-                            "line_number": 1,
-                            "poe_level": 3,
-                            "verification_status": "VERIFIED",
-                            "finding_tier": "VERIFIED_EXPLOIT",
-                            "verified": True,
-                            "reproduced": True,
-                            "verification_attempts": n_trials,
-                            "successful_reproductions": idor_confirmations,
-                            "reproducibility_rate": repro_rate,
-                            "traffic_id": last_b_traffic_id,
-                            "evidence_quote": quote,
-                            "scanner": "TwoAccountAuthzDiffer",
-                            "description": (
-                                f"3-trial cross-session authz replay confirmed `{role_b.name}` (`{role_b.role}`) "
-                                f"received `{role_a.name}`'s protected resource on `{route}` ({idor_confirmations}/{n_trials} trials) "
-                                f"while unauthenticated requests were denied."
-                            ),
-                        }
+                        attach_epistemic_metadata(
+                            {
+                                "rule_id": f"AUTHZ-IDOR-{hashlib.sha256(route.encode('utf-8')).hexdigest()[:8].upper()}",
+                                "title": f"Cross-Account BOLA/IDOR Verified on `{route}` (`{role_b.name}` accessed `{role_a.name}` resource)",
+                                "severity": "HIGH",
+                                "cwe": "CWE-639",
+                                "route": route,
+                                "file_path": route,
+                                "line_number": 1,
+                                "poe_level": 3,
+                                "verification_status": "VERIFIED",
+                                "finding_tier": "VERIFIED_EXPLOIT",
+                                "evidence_lane": "VERIFIED_EXPLOIT",
+                                "verified": True,
+                                "reproduced": True,
+                                "verification_attempts": n_trials,
+                                "successful_reproductions": idor_confirmations,
+                                "reproducibility_rate": repro_rate,
+                                "traffic_id": last_b_traffic_id,
+                                "evidence_quote": quote,
+                                "scanner": "TwoAccountAuthzDiffer",
+                                "description": (
+                                    f"Deterministic {n_trials}-trial cross-session authz replay confirmed `{role_b.name}` (`{role_b.role}`) "
+                                    f"received `{role_a.name}`'s protected resource on `{route}` ({idor_confirmations}/{n_trials} trials) "
+                                    f"while unauthenticated requests were denied."
+                                ),
+                            }
+                        )
                     )
-                elif idor_confirmations == 1:
+                elif idor_confirmations > 0:
                     lead_findings.append(
-                        {
-                            "rule_id": f"AUTHZ-LEAD-{hashlib.sha256(route.encode('utf-8')).hexdigest()[:8].upper()}",
-                            "title": f"Transient Cross-Account Authz Anomaly Lead on `{route}`",
-                            "severity": "MEDIUM",
-                            "cwe": "CWE-639",
-                            "route": route,
-                            "file_path": route,
-                            "line_number": 1,
-                            "poe_level": 2,
-                            "verification_status": "LEAD_ACTIVE_INDICATOR",
-                            "finding_tier": "MANUAL_REVIEW_LEAD",
-                            "verified": False,
-                            "reproduced": False,
-                            "verification_attempts": n_trials,
-                            "successful_reproductions": idor_confirmations,
-                            "reproducibility_rate": repro_rate,
-                            "scanner": "TwoAccountAuthzDiffer",
-                            "description": f"Single-trial cross-account 200 OK observed on `{route}`; manual review recommended.",
-                        }
+                        attach_epistemic_metadata(
+                            {
+                                "rule_id": f"AUTHZ-LEAD-{hashlib.sha256(route.encode('utf-8')).hexdigest()[:8].upper()}",
+                                "title": f"Transient Cross-Account Authz Anomaly Lead on `{route}`",
+                                "severity": "MEDIUM",
+                                "cwe": "CWE-639",
+                                "route": route,
+                                "file_path": route,
+                                "line_number": 1,
+                                "poe_level": 1,
+                                "verification_status": "NON_REPRODUCIBLE_TRANSIENT",
+                                "finding_tier": "MANUAL_REVIEW_LEAD",
+                                "evidence_lane": "ACTIVE_INDICATOR",
+                                "verified": False,
+                                "reproduced": False,
+                                "verification_attempts": n_trials,
+                                "successful_reproductions": idor_confirmations,
+                                "reproducibility_rate": repro_rate,
+                                "scanner": "TwoAccountAuthzDiffer",
+                                "description": (
+                                    f"Partial cross-account 200 OK observed on `{route}` "
+                                    f"({idor_confirmations}/{n_trials} trials, {repro_rate:.1%}); "
+                                    f"failed strict 100% reproducibility and downgraded to manual review lead."
+                                ),
+                            }
+                        )
                     )
 
         return {
@@ -879,24 +899,56 @@ class H2SinglePacketRaceProber:
 
         repro_rate = round(race_confirmations / float(n_trials), 3)
         findings: List[Dict[str, Any]] = []
-        if repro_rate >= 0.67 and race_confirmations >= 2:
+        lead_findings: List[Dict[str, Any]] = []
+        if is_strictly_reproducible(n_trials, race_confirmations, repro_rate):
             findings.append(
-                {
-                    "rule_id": "H2-SINGLE-PACKET-RACE-001",
-                    "title": f"HTTP/2 Single-Packet Multi-Stream Race Window Confirmed on `{path}`",
-                    "severity": "HIGH",
-                    "cwe": "CWE-362",
-                    "file_path": f"{self.host}:{self.port}{path}",
-                    "line_number": 1,
-                    "poe_level": 3,
-                    "verification_status": "VERIFIED",
-                    "finding_tier": "VERIFIED_EXPLOIT",
-                    "verified": True,
-                    "reproducibility_rate": repro_rate,
-                    "verification_attempts": n_trials,
-                    "successful_reproductions": race_confirmations,
-                    "scanner": "H2SinglePacketRaceProber",
-                }
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": "H2-SINGLE-PACKET-RACE-001",
+                        "title": f"HTTP/2 Single-Packet Multi-Stream Race Window Confirmed on `{path}`",
+                        "severity": "HIGH",
+                        "cwe": "CWE-362",
+                        "file_path": f"{self.host}:{self.port}{path}",
+                        "line_number": 1,
+                        "poe_level": 3,
+                        "verification_status": "VERIFIED",
+                        "finding_tier": "VERIFIED_EXPLOIT",
+                        "evidence_lane": "VERIFIED_EXPLOIT",
+                        "verified": True,
+                        "reproduced": True,
+                        "reproducibility_rate": repro_rate,
+                        "verification_attempts": n_trials,
+                        "successful_reproductions": race_confirmations,
+                        "scanner": "H2SinglePacketRaceProber",
+                    }
+                )
+            )
+        elif race_confirmations > 0:
+            lead_findings.append(
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": "H2-SINGLE-PACKET-RACE-LEAD-001",
+                        "title": f"Partial HTTP/2 Single-Packet Race Window Lead on `{path}`",
+                        "severity": "MEDIUM",
+                        "cwe": "CWE-362",
+                        "file_path": f"{self.host}:{self.port}{path}",
+                        "line_number": 1,
+                        "poe_level": 1,
+                        "verification_status": "NON_REPRODUCIBLE_TRANSIENT",
+                        "finding_tier": "MANUAL_REVIEW_LEAD",
+                        "evidence_lane": "ACTIVE_INDICATOR",
+                        "verified": False,
+                        "reproduced": False,
+                        "reproducibility_rate": repro_rate,
+                        "verification_attempts": n_trials,
+                        "successful_reproductions": race_confirmations,
+                        "scanner": "H2SinglePacketRaceProber",
+                        "description": (
+                            f"Partial HTTP/2 race window observed ({race_confirmations}/{n_trials} trials, "
+                            f"{repro_rate:.1%}); failed strict 100% reproducibility and downgraded to manual review lead."
+                        ),
+                    }
+                )
             )
         return {
             "status": "completed",
@@ -909,6 +961,7 @@ class H2SinglePacketRaceProber:
             "trials": trial_records,
             "reproducibility_rate": repro_rate,
             "findings": findings,
+            "lead_findings": lead_findings,
         }
 
     def discover_h3_alt_svc_and_coalescing(self, path: str = "/") -> Dict[str, Any]:
@@ -1015,24 +1068,56 @@ class StatefulBusinessLogicProber:
 
         repro_rate = round(bypass_hits / float(n_trials), 3)
         findings: List[Dict[str, Any]] = []
-        if repro_rate >= 0.67 and bypass_hits >= 2:
+        lead_findings: List[Dict[str, Any]] = []
+        if is_strictly_reproducible(n_trials, bypass_hits, repro_rate):
             findings.append(
-                {
-                    "rule_id": "OAUTH-STATE-BYPASS-001",
-                    "title": f"OAuth2/OIDC Missing `state` & Unvalidated `redirect_uri` Confirmed on `{authorize_path}`",
-                    "severity": "HIGH",
-                    "cwe": "CWE-352",
-                    "file_path": authorize_path,
-                    "line_number": 1,
-                    "poe_level": 3,
-                    "verification_status": "VERIFIED",
-                    "finding_tier": "VERIFIED_EXPLOIT",
-                    "verified": True,
-                    "reproducibility_rate": repro_rate,
-                    "verification_attempts": n_trials,
-                    "successful_reproductions": bypass_hits,
-                    "scanner": "StatefulBusinessLogicProber",
-                }
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": "OAUTH-STATE-BYPASS-001",
+                        "title": f"OAuth2/OIDC Missing `state` & Unvalidated `redirect_uri` Confirmed on `{authorize_path}`",
+                        "severity": "HIGH",
+                        "cwe": "CWE-352",
+                        "file_path": authorize_path,
+                        "line_number": 1,
+                        "poe_level": 3,
+                        "verification_status": "VERIFIED",
+                        "finding_tier": "VERIFIED_EXPLOIT",
+                        "evidence_lane": "VERIFIED_EXPLOIT",
+                        "verified": True,
+                        "reproduced": True,
+                        "reproducibility_rate": repro_rate,
+                        "verification_attempts": n_trials,
+                        "successful_reproductions": bypass_hits,
+                        "scanner": "StatefulBusinessLogicProber",
+                    }
+                )
+            )
+        elif bypass_hits > 0:
+            lead_findings.append(
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": "OAUTH-STATE-BYPASS-LEAD-001",
+                        "title": f"Partial OAuth2/OIDC `state` / `redirect_uri` Anomaly Lead on `{authorize_path}`",
+                        "severity": "MEDIUM",
+                        "cwe": "CWE-352",
+                        "file_path": authorize_path,
+                        "line_number": 1,
+                        "poe_level": 1,
+                        "verification_status": "NON_REPRODUCIBLE_TRANSIENT",
+                        "finding_tier": "MANUAL_REVIEW_LEAD",
+                        "evidence_lane": "ACTIVE_INDICATOR",
+                        "verified": False,
+                        "reproduced": False,
+                        "reproducibility_rate": repro_rate,
+                        "verification_attempts": n_trials,
+                        "successful_reproductions": bypass_hits,
+                        "scanner": "StatefulBusinessLogicProber",
+                        "description": (
+                            f"Partial OAuth2 bypass observed ({bypass_hits}/{n_trials} trials, {repro_rate:.1%}); "
+                            f"failed strict 100% reproducibility and downgraded to manual review lead."
+                        ),
+                    }
+                )
             )
         return {
             "status": "completed",
@@ -1040,6 +1125,7 @@ class StatefulBusinessLogicProber:
             "trials": trial_rows,
             "reproducibility_rate": repro_rate,
             "findings": findings,
+            "lead_findings": lead_findings,
         }
 
     def run_graphql_bola_and_batch_audit(
@@ -1125,24 +1211,56 @@ class StatefulBusinessLogicProber:
 
         repro_rate = round(bola_hits / float(n_trials), 3)
         findings: List[Dict[str, Any]] = []
-        if repro_rate >= 0.67 and bola_hits >= 2:
+        lead_findings: List[Dict[str, Any]] = []
+        if is_strictly_reproducible(n_trials, bola_hits, repro_rate):
             findings.append(
-                {
-                    "rule_id": "GRAPHQL-BOLA-2ACCT-001",
-                    "title": f"Two-Account GraphQL Object BOLA/IDOR Verified on `{graphql_path}`",
-                    "severity": "HIGH",
-                    "cwe": "CWE-639",
-                    "file_path": graphql_path,
-                    "line_number": 1,
-                    "poe_level": 3,
-                    "verification_status": "VERIFIED",
-                    "finding_tier": "VERIFIED_EXPLOIT",
-                    "verified": True,
-                    "reproducibility_rate": repro_rate,
-                    "verification_attempts": n_trials,
-                    "successful_reproductions": bola_hits,
-                    "scanner": "StatefulBusinessLogicProber",
-                }
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": "GRAPHQL-BOLA-2ACCT-001",
+                        "title": f"Two-Account GraphQL Object BOLA/IDOR Verified on `{graphql_path}`",
+                        "severity": "HIGH",
+                        "cwe": "CWE-639",
+                        "file_path": graphql_path,
+                        "line_number": 1,
+                        "poe_level": 3,
+                        "verification_status": "VERIFIED",
+                        "finding_tier": "VERIFIED_EXPLOIT",
+                        "evidence_lane": "VERIFIED_EXPLOIT",
+                        "verified": True,
+                        "reproduced": True,
+                        "reproducibility_rate": repro_rate,
+                        "verification_attempts": n_trials,
+                        "successful_reproductions": bola_hits,
+                        "scanner": "StatefulBusinessLogicProber",
+                    }
+                )
+            )
+        elif bola_hits > 0:
+            lead_findings.append(
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": "GRAPHQL-BOLA-2ACCT-LEAD-001",
+                        "title": f"Partial Two-Account GraphQL BOLA/IDOR Lead on `{graphql_path}`",
+                        "severity": "MEDIUM",
+                        "cwe": "CWE-639",
+                        "file_path": graphql_path,
+                        "line_number": 1,
+                        "poe_level": 1,
+                        "verification_status": "NON_REPRODUCIBLE_TRANSIENT",
+                        "finding_tier": "MANUAL_REVIEW_LEAD",
+                        "evidence_lane": "ACTIVE_INDICATOR",
+                        "verified": False,
+                        "reproduced": False,
+                        "reproducibility_rate": repro_rate,
+                        "verification_attempts": n_trials,
+                        "successful_reproductions": bola_hits,
+                        "scanner": "StatefulBusinessLogicProber",
+                        "description": (
+                            f"Partial GraphQL BOLA observed ({bola_hits}/{n_trials} trials, {repro_rate:.1%}); "
+                            f"failed strict 100% reproducibility and downgraded to manual review lead."
+                        ),
+                    }
+                )
             )
         return {
             "status": "completed",
@@ -1152,4 +1270,5 @@ class StatefulBusinessLogicProber:
             "reproducibility_rate": repro_rate,
             "trials": trial_rows,
             "findings": findings,
+            "lead_findings": lead_findings,
         }

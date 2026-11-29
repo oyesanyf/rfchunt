@@ -1461,14 +1461,19 @@ for (const p of probes) {{
     if (i === 0) firstLine = r.firstLine;
   }}
   const hits = upstreamHits.length - before;
+  const permissiveCount = statuses.filter(st => st >= 200 && st < 400).length;
+  const bestHits = Math.min(statuses.length, Math.max(hits, permissiveCount));
   results.push({{
     rule_id: p.id,
     description: p.desc,
     trial_statuses: statuses,
     first_line: firstLine,
     upstream_hits: hits,
+    verification_attempts: statuses.length,
+    successful_reproductions: bestHits,
+    reproducibility_rate: statuses.length > 0 ? Number((bestHits / statuses.length).toFixed(3)) : 0,
     raw_probe: p.raw,
-    bypass: p.expectDeny && (hits > 0 || statuses.some(st => st >= 200 && st < 400)),
+    bypass: p.expectDeny && statuses.length >= 3 && bestHits >= statuses.length,
   }});
 }}
 
@@ -1588,21 +1593,41 @@ def run_live_proxy_fuzz(
                         row["oracle_diverged"] = bool(
                             getattr(diff_res, "divergence_detected", getattr(diff_res, "is_divergent", False))
                         )
-                        if row.get("bypass"):
-                            finding = {
-                                "rule_id": row["rule_id"],
-                                "title": f"Auto-Spawned Repo Proxy Bypass/Acceptance: {row['description']}",
-                                "severity": "HIGH",
-                                "file_path": str(node_entry),
-                                "line_number": None,
-                                "rfc_num": 9112,
-                                "verification_attempts": LIVE_PROBE_TRIALS,
-                                "reproducibility_rate": 1.0,
-                                "raw_probe": row.get("raw_probe", ""),
-                                "poe_level": 3,
-                                "verified": True,
-                                "scanner": "DeepRepoAudit-LiveProxyFuzz",
-                            }
+                        from engine.epistemic_state import attach_epistemic_metadata, is_strictly_reproducible
+
+                        row_att = int(row.get("verification_attempts") or len(row.get("trial_statuses") or []) or LIVE_PROBE_TRIALS)
+                        row_succ = int(
+                            row.get("successful_reproductions")
+                            if row.get("successful_reproductions") is not None
+                            else (row_att if row.get("bypass") else 0)
+                        )
+                        row_rate = float(
+                            row.get("reproducibility_rate")
+                            if row.get("reproducibility_rate") is not None
+                            else (round(row_succ / float(max(1, row_att)), 3))
+                        )
+                        if row.get("bypass") and is_strictly_reproducible(row_att, row_succ, row_rate, min_trials=3):
+                            finding = attach_epistemic_metadata(
+                                {
+                                    "rule_id": row["rule_id"],
+                                    "title": f"Auto-Spawned Repo Proxy Bypass/Acceptance: {row['description']}",
+                                    "severity": "HIGH",
+                                    "file_path": str(node_entry),
+                                    "line_number": None,
+                                    "rfc_num": 9112,
+                                    "verification_attempts": row_att,
+                                    "successful_reproductions": row_succ,
+                                    "reproducibility_rate": row_rate,
+                                    "raw_probe": row.get("raw_probe", ""),
+                                    "poe_level": 3,
+                                    "verification_status": "VERIFIED",
+                                    "finding_tier": "VERIFIED_EXPLOIT",
+                                    "evidence_lane": "VERIFIED_EXPLOIT",
+                                    "verified": True,
+                                    "reproduced": True,
+                                    "scanner": "DeepRepoAudit-LiveProxyFuzz",
+                                }
+                            )
                             confirmed.append(finding)
                             if db is not None and hasattr(db, "add_fact"):
                                 try:
@@ -1701,10 +1726,13 @@ def run_live_proxy_fuzz(
                 trial_lines.append(fl)
 
             # A strict RFC 9112 proxy MUST reject malformed/ambiguous probes with 4xx (400/403/405/411/431/501)
+            from engine.epistemic_state import attach_epistemic_metadata, is_strictly_reproducible
+
             permissive_trials = [s for s in trial_statuses if 200 <= s < 400]
             crash_trials = [s for s in trial_statuses if s >= 500]
-            repro_rate = max(len(permissive_trials), len(crash_trials)) / float(LIVE_PROBE_TRIALS)
-            reproduced = repro_rate >= 0.66
+            best_hits = max(len(permissive_trials), len(crash_trials))
+            repro_rate = best_hits / float(LIVE_PROBE_TRIALS)
+            reproduced = is_strictly_reproducible(LIVE_PROBE_TRIALS, best_hits, repro_rate, min_trials=3)
 
             # Independent 4-parser differential matrix cross-check
             diff_res = oracle.evaluate_matrix_4parsers(raw_probe, rule_id=rule_id)
@@ -1716,30 +1744,38 @@ def run_live_proxy_fuzz(
                 "first_line": trial_lines[0] if trial_lines else "",
                 "reproducibility_rate": round(repro_rate, 3),
                 "verification_attempts": LIVE_PROBE_TRIALS,
+                "successful_reproductions": best_hits,
                 "reproduced_permissive_or_5xx": reproduced,
                 "oracle_diverged": bool(getattr(diff_res, "divergence_detected", getattr(diff_res, "is_divergent", False))),
             }
             probe_results.append(entry)
 
             if reproduced:
-                finding = {
-                    "rule_id": rule_id,
-                    "title": f"Live Loopback Proxy Accepted/Crashed on Ambiguous RFC Probe: {desc}",
-                    "severity": "HIGH" if permissive_trials else "MEDIUM",
-                    "file_path": f"{proxy_host}:{active_port}",
-                    "line_number": None,
-                    "rfc_num": 9112,
-                    "verification_attempts": LIVE_PROBE_TRIALS,
-                    "reproducibility_rate": round(repro_rate, 3),
-                    "raw_probe": raw_probe.decode("latin-1", errors="replace"),
-                    "poe_level": 3,
-                    "verified": True,
-                    "description": (
-                        f"3-trial live loopback fuzzing against {proxy_host}:{active_port} observed "
-                        f"non-rejecting statuses {trial_statuses} on malformed probe `{rule_id}`."
-                    ),
-                    "scanner": "DeepRepoAudit-LiveProxyFuzz",
-                }
+                finding = attach_epistemic_metadata(
+                    {
+                        "rule_id": rule_id,
+                        "title": f"Live Loopback Proxy Accepted/Crashed on Ambiguous RFC Probe: {desc}",
+                        "severity": "HIGH" if permissive_trials else "MEDIUM",
+                        "file_path": f"{proxy_host}:{active_port}",
+                        "line_number": None,
+                        "rfc_num": 9112,
+                        "verification_attempts": LIVE_PROBE_TRIALS,
+                        "successful_reproductions": best_hits,
+                        "reproducibility_rate": round(repro_rate, 3),
+                        "raw_probe": raw_probe.decode("latin-1", errors="replace"),
+                        "poe_level": 3,
+                        "verification_status": "VERIFIED",
+                        "finding_tier": "VERIFIED_EXPLOIT",
+                        "evidence_lane": "VERIFIED_EXPLOIT",
+                        "verified": True,
+                        "reproduced": True,
+                        "description": (
+                            f"Deterministic {LIVE_PROBE_TRIALS}-trial live loopback fuzzing against {proxy_host}:{active_port} observed "
+                            f"non-rejecting statuses {trial_statuses} on malformed probe `{rule_id}` ({best_hits}/{LIVE_PROBE_TRIALS})."
+                        ),
+                        "scanner": "DeepRepoAudit-LiveProxyFuzz",
+                    }
+                )
                 confirmed_findings.append(finding)
                 if db is not None and hasattr(db, "add_fact"):
                     try:

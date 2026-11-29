@@ -1562,9 +1562,16 @@ class ProtocolResearchSwarm:
                 "history": ["triage_debugger: Discarded anomaly as environmental noise / framing artifact."],
             }
 
-        # 3. Minimize & Reproduce (Mod 8)
+        # 3. Minimize & Reproduce (Mod 8) — strict 100% (n/n, n >= 3) gate
+        from engine.epistemic_state import is_strictly_reproducible
+
         vuln = self.debugger.minimize_and_reproduce(anomaly, max_verification_trials=3)
-        if vuln.reproducibility_rate >= 0.66:
+        if is_strictly_reproducible(
+            vuln.verification_attempts,
+            vuln.successful_reproductions,
+            vuln.reproducibility_rate,
+            min_trials=3,
+        ):
             # 4. Evidence Validation Gate
             is_valid_evidence, evidence_reason = self.classifier.validate_evidence(vuln, anomaly, baseline_resp=baseline_resp)
             if not is_valid_evidence:

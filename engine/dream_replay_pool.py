@@ -858,11 +858,22 @@ class ReplayTreePool:
                 # Direct FACT signals
                 if nt == "FACT":
                     if nid.startswith("fact:vuln:") or nid.startswith("fact:active_flaw:") or bool(vid):
-                        is_confirmed_vuln = True
-                        is_anomaly = True
+                        from engine.epistemic_state import is_strictly_reproducible
+
                         repro = float(payload.get("reproducibility_rate") or 0.0)
-                        if repro >= 0.66:
+                        p_att = payload.get("verification_attempts")
+                        p_succ = payload.get("successful_reproductions")
+                        strict_ok = (
+                            is_strictly_reproducible(p_att, p_succ, repro)
+                            if p_att is not None
+                            else (repro >= 1.0 - 1e-9)
+                        )
+                        is_anomaly = True
+                        if strict_ok:
+                            is_confirmed_vuln = True
                             poe_level = max(poe_level, 3)
+                        else:
+                            poe_level = max(poe_level, 2 if repro > 0.0 else 1)
                     elif nid.startswith("fact:anomaly:"):
                         is_anomaly = True
                     elif nid.startswith("fact:noise:") or nid.startswith("fact:discard:"):
@@ -881,11 +892,26 @@ class ReplayTreePool:
                         vuln_row = v_cand
 
                 if vuln_row is not None:
+                    from engine.epistemic_state import is_strictly_reproducible
+
                     repro = float(vuln_row.get("reproducibility_rate") or 0.0)
-                    if repro >= 0.66 or repro == 0.0:
+                    v_att = vuln_row.get("verification_attempts")
+                    v_succ = vuln_row.get("successful_reproductions")
+                    v_imp = str(vuln_row.get("impact") or "").strip().lower().replace("_", "")
+                    strict_row_ok = (
+                        v_imp != "nonreproducibletransient"
+                        and (
+                            is_strictly_reproducible(v_att, v_succ, repro)
+                            if v_att is not None
+                            else (repro >= 1.0 - 1e-9)
+                        )
+                    )
+                    is_anomaly = True
+                    if strict_row_ok:
                         is_confirmed_vuln = True
-                        is_anomaly = True
-                        poe_level = max(poe_level, 3 if repro >= 0.66 else 2)
+                        poe_level = max(poe_level, 3)
+                    else:
+                        poe_level = max(poe_level, 2 if repro > 0.0 else 1)
 
                 # Join implementation_anomalies
                 if aid and aid in anom_by_id:

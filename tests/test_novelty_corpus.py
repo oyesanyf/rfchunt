@@ -591,14 +591,14 @@ def test_genuinely_novel_3_trial_invariant_violating_findings_tagged_novel_with_
     assert tech_ast.technique_id.startswith("TECH-NOVEL-AST-")
     assert tech_ast.max_known_similarity < classifier.novelty_threshold
 
-    # 4. Null-Byte Frame Truncation (2/3 = 0.6667 >= 0.66 confirmation threshold)
+    # 4. Null-Byte Frame Truncation (strict 3/3 = 1.0 deterministic confirmation required)
     v_nul = _make_vuln(
         b"GET / HTTP/1.1\r\nHost: target.example\r\nX-Frame: a\x00b\r\n\r\n",
         vuln_id="VULN-NOVEL-NUL",
         impact=ImpactClass.DESYNCHRONIZATION,
         attempts=3,
-        successes=2,
-        rate=2.0 / 3.0,
+        successes=3,
+        rate=1.0,
     )
     is_novel_nul, tech_nul = classifier.classify_novelty(v_nul)
     assert is_novel_nul is True
@@ -619,12 +619,17 @@ def test_strict_novelty_gate_rejects_unverified_under_3_trials_and_non_violating
     assert classifier.last_novelty_assessment["tag"] == "rejected_unverified"
     assert classifier.last_novelty_assessment["gates"]["three_trial_confirmed"] is False
 
-    # B. Low reproducibility rate (< 0.66) -> NEVER novel
-    v_low_rate = _make_vuln(novel_probe, vuln_id="V-LOWRATE", attempts=3, successes=1, rate=0.33)
-    is_novel, tech = classifier.classify_novelty(v_low_rate, oracle_violated=True)
-    assert is_novel is False
-    assert tech is None
-    assert classifier.last_novelty_assessment["tag"] == "rejected_unverified"
+    # B. Partial / low reproducibility rates (1/3, 2/3=0.667, 3/4=0.75) -> NEVER novel
+    for vid, att, succ, rt in (
+        ("V-LOWRATE", 3, 1, 0.33),
+        ("V-2OF3", 3, 2, round(2.0 / 3.0, 4)),
+        ("V-3OF4", 4, 3, 0.75),
+    ):
+        v_partial = _make_vuln(novel_probe, vuln_id=vid, attempts=att, successes=succ, rate=rt)
+        is_novel, tech = classifier.classify_novelty(v_partial, oracle_violated=True)
+        assert is_novel is False
+        assert tech is None
+        assert classifier.last_novelty_assessment["tag"] == "rejected_unverified"
 
     # C. NonReproducibleTransient -> NEVER novel
     v_transient = _make_vuln(

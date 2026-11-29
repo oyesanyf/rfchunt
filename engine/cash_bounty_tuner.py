@@ -373,12 +373,16 @@ def assess_runtime_poc_readiness(finding: Dict[str, Any], *, current_os: Optiona
             fp,
         ]
     ).lower()
-    ep_status = str(finding.get("epistemic_status") or "").strip().upper()
-    poe_level = int(finding.get("poe_level", 1) or 1)
-    runtime_verified = bool(
-        finding.get("runtime_poe_verified") is True
+    from engine.epistemic_state import attach_epistemic_metadata, has_flaky_reproduction
+
+    is_flaky = has_flaky_reproduction(finding)
+    norm_f = attach_epistemic_metadata(dict(finding)) if is_flaky else finding
+    ep_status = str(norm_f.get("epistemic_status") or "").strip().upper()
+    poe_level = int(norm_f.get("poe_level", 1) or 1)
+    runtime_verified = (not is_flaky) and bool(
+        norm_f.get("runtime_poe_verified") is True
         or (ep_status == EpistemicStatus.PROVEN_RUNTIME.value and poe_level >= 3)
-        or str(finding.get("poe_verification_status") or "").strip().lower() == "verified"
+        or str(norm_f.get("poe_verification_status") or "").strip().lower() == "verified"
     )
     host_os = (current_os or ("windows" if os.name == "nt" else "posix")).lower()
 

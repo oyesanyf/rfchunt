@@ -211,11 +211,24 @@ class CalderaBridge:
             cursor = conn.cursor()
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='reproducible_vulnerabilities'")
             if cursor.fetchone():
+                cols = {
+                    str(r[1]) for r in cursor.execute("PRAGMA table_info(reproducible_vulnerabilities)").fetchall()
+                }
+                where_clauses = [
+                    "reproducibility_rate >= 1.0",
+                    "LOWER(COALESCE(impact, '')) != 'nonreproducibletransient'",
+                ]
+                if "verification_attempts" in cols:
+                    where_clauses.append("(verification_attempts IS NULL OR verification_attempts >= 3)")
+                if "successful_reproductions" in cols and "verification_attempts" in cols:
+                    where_clauses.append(
+                        "(successful_reproductions IS NULL OR verification_attempts IS NULL OR successful_reproductions >= verification_attempts)"
+                    )
                 cursor.execute(
-                    """
+                    f"""
                     SELECT vuln_id, anomaly_id, impact, minimized_probe, reproducibility_rate, provenance_chain
                     FROM reproducible_vulnerabilities
-                    WHERE reproducibility_rate >= 0.5
+                    WHERE {' AND '.join(where_clauses)}
                     """
                 )
                 for r in cursor.fetchall():

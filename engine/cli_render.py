@@ -132,12 +132,31 @@ def render_kv_panel(
     return out
 
 
+def _normalize_chain_epistemic(ch: Dict[str, Any]) -> Dict[str, Any]:
+    from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+
+    norm = attach_epistemic_metadata(dict(ch))
+    ep = str(norm.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+    poe_i = int(norm.get("poe_level") or 0)
+    if ep in (EpistemicStatus.UNRESOLVED.value, EpistemicStatus.REFUTED.value) and poe_i >= 3:
+        norm["poe_level"] = 0 if ep == EpistemicStatus.REFUTED.value else 1
+    return norm
+
+
 def _truthful_chain_status(ch: Dict[str, Any]) -> str:
-    poe_i = int(ch.get("poe_level") or 0)
-    raw_st = str(ch.get("verification_status") or "").strip().upper()
+    from engine.epistemic_state import EpistemicStatus, has_flaky_reproduction
+
+    norm = _normalize_chain_epistemic(ch)
+    ep = str(norm.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+    poe_i = int(norm.get("poe_level") or 0)
+    raw_st = str(norm.get("verification_status") or "").strip().upper()
     if raw_st == "FIXED":
         return "FIXED"
-    if poe_i >= 3:
+    if ep == EpistemicStatus.REFUTED.value:
+        return "REFUTED"
+    if raw_st == "NON_REPRODUCIBLE_TRANSIENT" or has_flaky_reproduction(norm):
+        return "NON_REPRODUCIBLE_TRANSIENT"
+    if poe_i >= 3 and ep == EpistemicStatus.PROVEN_RUNTIME.value:
         return "VERIFIED"
     if poe_i == 2:
         return "LEAD_ACTIVE_INDICATOR"
@@ -155,7 +174,8 @@ def render_chains(
 ) -> str:
     columns = ["Chain ID", "Attack Type", "Hops", "POE", "Status", "Target", "Traffic ID"]
     rows = []
-    for ch in chains:
+    norm_chains = [_normalize_chain_epistemic(c) for c in chains]
+    for ch in norm_chains:
         poe = f"POE={ch.get('poe_level', 0)}"
         status = _truthful_chain_status(ch)
         target = f"{ch.get('target_host', '')}{ch.get('target_endpoint') or ch.get('target_route') or ''}"
@@ -168,7 +188,7 @@ def render_chains(
             target,
             ch.get("traffic_id") or "-",
         ])
-    return render_table(title, columns, rows, as_json=as_json, plain=plain, raw_data=list(chains))
+    return render_table(title, columns, rows, as_json=as_json, plain=plain, raw_data=norm_chains)
 
 
 def render_traces(
@@ -305,11 +325,25 @@ def render_poe_summary(
     Renders POE level breakdown separating Verified Exploits (`POE=3`) from
     Manual Review Leads (`POE=1-2`), asset coverage %, chains, and worker traces.
     """
+    from engine.epistemic_state import EpistemicStatus
+
     poe = dict(poe_breakdown or {})
     cov = dict(coverage or {})
-    all_chains = list(chains or [])
-    verified_chains = [c for c in all_chains if int(c.get("poe_level") or 0) >= 3]
-    lead_chains = [c for c in all_chains if int(c.get("poe_level") or 0) < 3]
+    all_chains = [_normalize_chain_epistemic(c) for c in (chains or [])]
+    verified_chains = [
+        c
+        for c in all_chains
+        if int(c.get("poe_level") or 0) >= 3
+        and str(c.get("epistemic_status") or "").upper() == EpistemicStatus.PROVEN_RUNTIME.value
+    ]
+    lead_chains = [
+        c
+        for c in all_chains
+        if not (
+            int(c.get("poe_level") or 0) >= 3
+            and str(c.get("epistemic_status") or "").upper() == EpistemicStatus.PROVEN_RUNTIME.value
+        )
+    ]
     show_leads = bool(include_leads or not strict_poe)
 
     if as_json:

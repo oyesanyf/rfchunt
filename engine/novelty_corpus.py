@@ -2855,13 +2855,17 @@ class NoveltyCorpusIndex:
                     continue
                 if "verification_attempts" in cols and rd.get("verification_attempts") is not None:
                     try:
-                        if int(rd["verification_attempts"]) < 3:
+                        att_val = int(rd["verification_attempts"])
+                        if att_val < 3:
                             continue
+                        if "successful_reproductions" in cols and rd.get("successful_reproductions") is not None:
+                            if int(rd["successful_reproductions"]) < att_val:
+                                continue
                     except (TypeError, ValueError):
                         pass
                 if "reproducibility_rate" in cols and rd.get("reproducibility_rate") is not None:
                     try:
-                        if float(rd["reproducibility_rate"]) < 0.66:
+                        if float(rd["reproducibility_rate"]) < (1.0 - 1e-9):
                             continue
                     except (TypeError, ValueError):
                         pass

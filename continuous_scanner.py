@@ -483,6 +483,19 @@ class ContinuousFlawHunter:
                             provenance_chain=repro_vuln.provenance_chain,
                         )
 
+                        from engine.epistemic_state import is_strictly_reproducible
+                        from engine.taxonomy import ImpactClass as _ImpactClass
+
+                        strict_repro_ok = (
+                            repro_vuln.impact != _ImpactClass.NON_REPRODUCIBLE_TRANSIENT
+                            and is_strictly_reproducible(
+                                repro_vuln.verification_attempts,
+                                repro_vuln.successful_reproductions,
+                                repro_vuln.reproducibility_rate,
+                                min_trials=3,
+                            )
+                        )
+
                         # Novelty check (Mod 9)
                         is_novel, tech = self.research_engine.classifier.classify_novelty(repro_vuln)
                         if is_novel and tech:
@@ -497,14 +510,23 @@ class ContinuousFlawHunter:
                             )
                             self.on_progress(f"    [4-Tier Taxonomy]: Surfaced Novel Technique: {tech.title}")
 
-                        # Publish to Agent Octopus Arms 106 and 107 (Mod 12)
-                        arm106_rule, arm107_test = self.research_engine.publisher.publish_finding(repro_vuln, rfc_anchor=f"RFC{rfc_num}")
-                        self.on_progress(f"    [Arm 106 Defense Ingestion]: Published {arm106_rule.rule_id} ({arm106_rule.name})")
-                        self.on_progress(f"    [Arm 107 Regression Suite]: Published {arm107_test.test_id} (Expected Status: {arm107_test.expected_status_rejection})")
+                        # Publish to Agent Octopus Arms 106 and 107 (Mod 12) ONLY on strict 100% reproducibility
+                        arm106_rule, arm107_test = self.research_engine.publisher.publish_finding(
+                            repro_vuln,
+                            rfc_anchor=f"RFC{rfc_num}",
+                            evidence_verified=strict_repro_ok,
+                        )
+                        if arm106_rule and arm107_test:
+                            self.on_progress(f"    [Arm 106 Defense Ingestion]: Published {arm106_rule.rule_id} ({arm106_rule.name})")
+                            self.on_progress(f"    [Arm 107 Regression Suite]: Published {arm107_test.test_id} (Expected Status: {arm107_test.expected_status_rejection})")
 
                         # Independent 4-Parser Differential Matrix (Protocol Research Reproducibility Invariant)
                         has_diff, _, diff_matrix = self.research_engine.oracle.evaluate_matrix_4parsers(anom_obj.raw_probe)
-                        status_tag = "CONFIRMED_VULNERABILITY" if is_vuln else ("ANOMALY_VERIFIED" if has_anomaly else "NON_REPRODUCIBLE_TRANSIENT")
+                        status_tag = (
+                            "CONFIRMED_VULNERABILITY"
+                            if (is_vuln and strict_repro_ok)
+                            else ("ANOMALY_VERIFIED" if (has_anomaly and strict_repro_ok) else "NON_REPRODUCIBLE_TRANSIENT")
+                        )
 
                         # Append to Cryptographic Merkle Audit Trail
                         leaf = self.merkle_audit.record_finding(
@@ -520,8 +542,8 @@ class ContinuousFlawHunter:
                         )
                         self.on_progress(f"    [Cryptographic Merkle Audit Trail]: Logged Leaf #{leaf.index} (Root: {self.merkle_audit.get_merkle_root()[:16]}...)")
 
-                        # Export Nuclei, ModSecurity, and Suricata artifacts if vulnerable
-                        if is_vuln:
+                        # Export Nuclei, ModSecurity, and Suricata artifacts ONLY if strictly reproducible
+                        if is_vuln and strict_repro_ok:
                             try:
                                 nuclei_tmpl = ExploitExporter.export_nuclei_template(repro_vuln)
                                 nuclei_path = self.forensics.run_dir / f"nuclei_{repro_vuln.vuln_id.lower()}.yaml"

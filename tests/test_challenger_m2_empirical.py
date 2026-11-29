@@ -257,11 +257,13 @@ def test_3_trial_clamping_low_max_trials():
 
 def test_3_trial_extended_trial_budgets_5_and_10():
     """
-    Tests extended trial budgets:
-    - 5 trials: 2/5 (40% < 60%) -> downgraded.
-    - 5 trials: 3/5 (60% == 60% and 3 >= 3) -> confirmed.
-    - 10 trials: 5/10 (50% < 60%, even though 5 >= 3) -> downgraded.
-    - 10 trials: 6/10 (60% == 60% and 6 >= 3) -> confirmed.
+    Tests extended trial budgets under the strict 100% (n/n, n >= 3) reproducibility law:
+    - 5 trials: 2/5 (40%) -> downgraded.
+    - 4 trials: 3/4 (75%) -> downgraded (partial reproduction fails 100% law).
+    - 5 trials: 3/5 (60%) -> downgraded.
+    - 10 trials: 5/10 (50%) -> downgraded.
+    - 4 trials: 4/4 (100%) -> confirmed.
+    - 5 trials: 5/5 (100%) -> confirmed.
     """
     debugger = DeltaDebugger("127.0.0.1", 8080)
     anomaly = ImplementationAnomaly(
@@ -288,7 +290,23 @@ def test_3_trial_extended_trial_budgets_5_and_10():
     assert vuln_2_5.successful_reproductions == 2
     assert vuln_2_5.impact == ImpactClass.NON_REPRODUCIBLE_TRANSIENT
 
-    # 2. 3/5 -> Confirmed
+    # 2. 3/4 (0.75) -> Downgraded (strict 100% n/n required)
+    seq_3_4 = [True, True, True, False]
+    idx_34 = [0]
+    def eval_3_4(p):
+        curr = idx_34[0]
+        idx_34[0] += 1
+        return seq_3_4[curr] if curr < len(seq_3_4) else False
+
+    vuln_3_4 = debugger.minimize_and_reproduce(
+        anomaly, test_evaluator=eval_3_4, max_verification_trials=4
+    )
+    assert vuln_3_4.verification_attempts == 4
+    assert vuln_3_4.successful_reproductions == 3
+    assert vuln_3_4.reproducibility_rate == 0.75
+    assert vuln_3_4.impact == ImpactClass.NON_REPRODUCIBLE_TRANSIENT
+
+    # 3. 3/5 (0.60) -> Downgraded (strict 100% n/n required)
     seq_3_5 = [True, True, True, False, False]
     idx_3 = [0]
     def eval_3_5(p):
@@ -301,9 +319,9 @@ def test_3_trial_extended_trial_budgets_5_and_10():
     )
     assert vuln_3_5.successful_reproductions == 3
     assert vuln_3_5.reproducibility_rate == 0.60
-    assert vuln_3_5.impact != ImpactClass.NON_REPRODUCIBLE_TRANSIENT
+    assert vuln_3_5.impact == ImpactClass.NON_REPRODUCIBLE_TRANSIENT
 
-    # 3. 5/10 -> Downgraded (50% < 60%)
+    # 4. 5/10 -> Downgraded
     seq_5_10 = [True] * 5 + [False] * 5
     idx_5 = [0]
     def eval_5_10(p):
@@ -317,6 +335,23 @@ def test_3_trial_extended_trial_budgets_5_and_10():
     assert vuln_5_10.successful_reproductions == 5
     assert vuln_5_10.reproducibility_rate == 0.50
     assert vuln_5_10.impact == ImpactClass.NON_REPRODUCIBLE_TRANSIENT
+
+    # 5. 4/4 (100%) and 5/5 (100%) -> Confirmed
+    vuln_4_4 = debugger.minimize_and_reproduce(
+        anomaly, test_evaluator=lambda p: True, max_verification_trials=4
+    )
+    assert vuln_4_4.verification_attempts == 4
+    assert vuln_4_4.successful_reproductions == 4
+    assert vuln_4_4.reproducibility_rate == 1.0
+    assert vuln_4_4.impact != ImpactClass.NON_REPRODUCIBLE_TRANSIENT
+
+    vuln_5_5 = debugger.minimize_and_reproduce(
+        anomaly, test_evaluator=lambda p: True, max_verification_trials=5
+    )
+    assert vuln_5_5.verification_attempts == 5
+    assert vuln_5_5.successful_reproductions == 5
+    assert vuln_5_5.reproducibility_rate == 1.0
+    assert vuln_5_5.impact != ImpactClass.NON_REPRODUCIBLE_TRANSIENT
 
 
 def test_merkle_audit_records_non_reproducible_transient():

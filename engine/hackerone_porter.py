@@ -63,6 +63,7 @@ from engine.epistemic_state import (
     EpistemicStatus,
     _extract_oracles_from_finding,
     attach_epistemic_metadata,
+    has_flaky_reproduction,
 )
 
 HACKERONE_BASE_URL = "https://hackerone.com"
@@ -833,7 +834,7 @@ def filter_eligible_findings(
             rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_speculative_hypothesis_lane3"})
             continue
 
-        # 1. Strict 4-State Epistemic Lattice Gate (blocks REFUTED, UNRESOLVED, LLM-only consensus)
+        # 1. Strict 4-State Epistemic Lattice Gate (blocks REFUTED, UNRESOLVED, flaky <100% repro, LLM-only consensus)
         resolved_epistemic = ""
         if strict_epistemic:
             existing_j = raw.get("status_justification") if isinstance(raw.get("status_justification"), dict) else {}
@@ -853,6 +854,10 @@ def filter_eligible_findings(
                 rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_refuted"})
                 continue
 
+            if has_flaky_reproduction(raw):
+                rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_flaky_reproduction"})
+                continue
+
             if raw_ep == EpistemicStatus.UNRESOLVED.value or ver_status in _UNRESOLVED_VERIFICATION_STATUSES:
                 rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_unresolved"})
                 continue
@@ -864,7 +869,7 @@ def filter_eligible_findings(
                 continue
 
             if raw_ep in (EpistemicStatus.PROVEN_RUNTIME.value, EpistemicStatus.PROVEN_STATIC_INVARIANT.value):
-                # Enforce the Lean 4 hard cap: PROVEN_* MUST have at least one non-LLM independent oracle
+                # Enforce the Lean 4 hard cap + strict 100% reproducibility: PROVEN_* MUST have >=1 non-LLM independent oracle
                 checked = attach_epistemic_metadata(
                     dict(raw),
                     justification={
@@ -884,13 +889,20 @@ def filter_eligible_findings(
                     continue
                 resolved_epistemic = str(checked["epistemic_status"])
             else:
-                # Deterministic legacy finding without explicit epistemic_status tag
-                resolved_epistemic = (
-                    EpistemicStatus.PROVEN_RUNTIME.value
-                    if (lane == "VERIFIED_EXPLOIT" and poe >= 3)
-                    else EpistemicStatus.PROVEN_STATIC_INVARIANT.value
-                )
+                # Deterministic legacy finding without explicit epistemic_status tag:
+                # verify through attach_epistemic_metadata for runtime claims so partial repro cannot spoof PROVEN_RUNTIME
+                checked = attach_epistemic_metadata(dict(raw))
+                if lane == "VERIFIED_EXPLOIT" and poe >= 3:
+                    if checked.get("epistemic_status") != EpistemicStatus.PROVEN_RUNTIME.value:
+                        rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_unresolved"})
+                        continue
+                    resolved_epistemic = EpistemicStatus.PROVEN_RUNTIME.value
+                else:
+                    resolved_epistemic = EpistemicStatus.PROVEN_STATIC_INVARIANT.value
         else:
+            if has_flaky_reproduction(raw):
+                rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_flaky_reproduction"})
+                continue
             resolved_epistemic = str(
                 raw.get("epistemic_status")
                 or (

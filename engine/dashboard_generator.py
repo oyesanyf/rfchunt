@@ -43,19 +43,37 @@ class DashboardGenerator:
         fl_pct = (fl / tot * 100.0) if tot > 0 else 0.0
         an_pct = (an / tot * 100.0) if tot > 0 else 0.0
 
+        from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata, has_flaky_reproduction
+
         flaws_list = flaws or []
         flaw_rows = ""
-        for idx, f in enumerate(flaws_list[:10], start=1):
+        for idx, raw_f in enumerate(flaws_list[:10], start=1):
+            f = attach_epistemic_metadata(dict(raw_f)) if isinstance(raw_f, dict) else {}
             f_rfc = html.escape(str(f.get("rfc_num") or "N/A"))
             f_class = html.escape(str(f.get("desync_class") or "Novel Discrepancy"))
             f_detail = html.escape(str(f.get("details") or "")[:80])
+            f_ep = str(f.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+            f_flaky = has_flaky_reproduction(f)
+            if f_ep == EpistemicStatus.REFUTED.value:
+                f_badge_cls, f_badge_lbl = "badge-pass", "REFUTED"
+            elif f_flaky:
+                f_badge_cls, f_badge_lbl = "badge-warn", "TRANSIENT"
+            elif f_ep == EpistemicStatus.PROVEN_RUNTIME.value or (
+                not f_flaky
+                and f.get("verification_attempts") is None
+                and f.get("reproducibility_rate") is None
+                and str(f.get("verification_status") or "").upper() not in ("UNRESOLVED", "UNVERIFIED", "NON_REPRODUCIBLE_TRANSIENT")
+            ):
+                f_badge_cls, f_badge_lbl = "badge-fail", "VERIFIED"
+            else:
+                f_badge_cls, f_badge_lbl = "badge-warn", "UNRESOLVED"
             flaw_rows += f"""
             <tr>
                 <td>#{idx}</td>
                 <td><span class="badge badge-rfc">RFC{f_rfc}</span></td>
                 <td><strong>{f_class}</strong></td>
                 <td>{f_detail}</td>
-                <td><span class="badge badge-fail">VERIFIED</span></td>
+                <td><span class="badge {f_badge_cls}">{f_badge_lbl}</span></td>
             </tr>
             """
 
@@ -64,13 +82,32 @@ class DashboardGenerator:
 
         chains_list = attack_chains or []
         chain_rows = ""
-        for idx, ch in enumerate(chains_list[:15], start=1):
+        for idx, raw_ch in enumerate(chains_list[:15], start=1):
+            ch = attach_epistemic_metadata(dict(raw_ch)) if isinstance(raw_ch, dict) else {}
+            ch_ep = str(ch.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
             c_type = html.escape(str(ch.get("attack_type") or ch.get("rule_id") or "MULTI_HOP_CHAIN"))
             c_title = html.escape(str(ch.get("title") or ch.get("chain_id") or "Attack Chain")[:95])
             c_hops = int(ch.get("hop_count") or len(ch.get("steps") or ch.get("chain_steps") or []) or 1)
             c_poe = int(ch.get("poe_level") or (1 if ch.get("is_verified") else 0))
-            c_status = html.escape(str(ch.get("verification_status") or ("VERIFIED" if ch.get("is_verified") else "UNVERIFIED")))
-            badge_cls = "badge-fail" if c_status == "VERIFIED" else ("badge-pass" if c_status == "FIXED" else "badge-warn")
+            if ch_ep in (EpistemicStatus.UNRESOLVED.value, EpistemicStatus.REFUTED.value) and c_poe >= 3:
+                c_poe = 0 if ch_ep == EpistemicStatus.REFUTED.value else 1
+            raw_c_status = str(ch.get("verification_status") or "").strip().upper()
+            if raw_c_status == "FIXED":
+                c_status_val = "FIXED"
+            elif ch_ep == EpistemicStatus.REFUTED.value:
+                c_status_val = "REFUTED"
+            elif raw_c_status == "NON_REPRODUCIBLE_TRANSIENT" or has_flaky_reproduction(ch):
+                c_status_val = "NON_REPRODUCIBLE_TRANSIENT"
+            elif c_poe >= 3 and ch_ep == EpistemicStatus.PROVEN_RUNTIME.value:
+                c_status_val = "VERIFIED"
+            elif c_poe == 2:
+                c_status_val = "LEAD_ACTIVE_INDICATOR"
+            elif c_poe == 1:
+                c_status_val = "LEAD_PASSIVE_CORRELATION"
+            else:
+                c_status_val = "UNVERIFIED"
+            c_status = html.escape(c_status_val)
+            badge_cls = "badge-fail" if c_status_val == "VERIFIED" else ("badge-pass" if c_status_val == "FIXED" else "badge-warn")
             chain_rows += f"""
             <tr>
                 <td>#{idx}</td>

@@ -3219,17 +3219,26 @@ def build_sarif_document(
                 line_num = max(1, int(float(str(raw_line).strip())))
         except (ValueError, TypeError, OverflowError):
             line_num = 1
-        sev = str(item.get("severity") or "MEDIUM")
-        raw_poe = item.get("poe_level")
+        from engine.epistemic_state import (
+            EpistemicStatus,
+            attach_epistemic_metadata,
+            enrich_sarif_result_epistemic,
+            has_flaky_reproduction,
+        )
+
+        norm_item = attach_epistemic_metadata(dict(item))
+        ep_status = str(norm_item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+        is_flaky_item = has_flaky_reproduction(norm_item)
+
+        sev = str(norm_item.get("severity") or "MEDIUM")
+        raw_poe = norm_item.get("poe_level")
         if raw_poe is None:
-            repro_tier = str(item.get("reproduction_tier") or "")
-            if repro_tier == "TIER_3_CONTAINER_POE":
+            repro_tier = str(norm_item.get("reproduction_tier") or "")
+            if repro_tier == "TIER_3_CONTAINER_POE" and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
                 poe_val = 3
             elif repro_tier == "TIER_2_SANDBOX_CANARY":
                 poe_val = 2
-            elif item.get("scanner") in ("LiveH2DesyncProber", "TwoAccountAuthzDiffer"):
-                poe_val = 3
-            elif item.get("scanner") in (
+            elif norm_item.get("scanner") in (
                 "ActiveFlawProber",
                 "ProtocolRuler",
                 "DeterministicHarness+AnomalyDetector",
@@ -3244,9 +3253,20 @@ def build_sarif_document(
             except (TypeError, ValueError):
                 poe_val = 1
 
-        if poe_val >= 3:
+        if ep_status == EpistemicStatus.REFUTED.value:
+            poe_val = 0
+        elif ep_status == EpistemicStatus.UNRESOLVED.value and poe_val >= 3:
+            poe_val = 1 if is_flaky_item else 2
+
+        if poe_val >= 3 and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
             ver_status = "VERIFIED"
             tier_label = "VERIFIED_EXPLOIT"
+        elif ep_status == EpistemicStatus.REFUTED.value:
+            ver_status = "REFUTED"
+            tier_label = "REFUTED"
+        elif is_flaky_item:
+            ver_status = "NON_REPRODUCIBLE_TRANSIENT"
+            tier_label = "MANUAL_REVIEW_LEAD"
         elif poe_val == 2:
             ver_status = "LEAD_ACTIVE_INDICATOR"
             tier_label = "MANUAL_REVIEW_LEAD"
@@ -3254,41 +3274,46 @@ def build_sarif_document(
             ver_status = "LEAD_PASSIVE_CORRELATION"
             tier_label = "MANUAL_REVIEW_LEAD"
 
-        scanner_lbl = str(item.get("scanner") or tool_name)
+        scanner_lbl = str(norm_item.get("scanner") or tool_name)
         is_speculative = (
-            str(item.get("evidence_lane") or "").upper() == "SPECULATIVE_HYPOTHESIS"
+            str(norm_item.get("evidence_lane") or "").upper() == "SPECULATIVE_HYPOTHESIS"
             or (
                 poe_val < 3
                 and scanner_lbl in ("Module-17-ARTEX", "Module-17-ARTEX-DualGraph", "Module-19-PromptSmuggler")
             )
         )
-        evidence_lane = (
-            "VERIFIED_EXPLOIT"
-            if poe_val >= 3
-            else ("SPECULATIVE_HYPOTHESIS" if is_speculative else str(item.get("evidence_lane") or "DETERMINISTIC_STATIC"))
-        )
+        if poe_val >= 3 and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
+            evidence_lane = "VERIFIED_EXPLOIT"
+        elif ep_status == EpistemicStatus.REFUTED.value:
+            evidence_lane = "REFUTED"
+        elif is_speculative:
+            evidence_lane = "SPECULATIVE_HYPOTHESIS"
+        else:
+            raw_lane = str(norm_item.get("evidence_lane") or "DETERMINISTIC_STATIC")
+            evidence_lane = "ACTIVE_INDICATOR" if raw_lane.upper() == "VERIFIED_EXPLOIT" else raw_lane
+
         if is_speculative and sev.upper() in ("CRITICAL", "HIGH"):
-            potential_impact = str(item.get("potential_impact") or sev.upper())
+            potential_impact = str(norm_item.get("potential_impact") or sev.upper())
             sev = "MEDIUM" if poe_val == 2 else ("LOW" if poe_val == 1 else "INFO")
         else:
-            potential_impact = str(item.get("potential_impact") or sev.upper())
+            potential_impact = str(norm_item.get("potential_impact") or sev.upper())
 
-        raw_title = str(item.get("title") or rid)
+        raw_title = str(norm_item.get("title") or rid)
         if poe_val < 3 and raw_title.upper().startswith("CONFIRMED:"):
             prefix = "LEAD [ACTIVE_INDICATOR]:" if poe_val == 2 else "LEAD [PASSIVE_CORRELATION]:"
             raw_title = f"{prefix}{raw_title[len('CONFIRMED:'):]}"
 
-        msg = f"[{sev}] {raw_title} ({item.get('cwe', 'CWE')})"
-        if item.get("evidence"):
-            msg += f" | Sink: {item.get('sink', '')}"
+        msg = f"[{sev}] {raw_title} ({norm_item.get('cwe', 'CWE')})"
+        if norm_item.get("evidence"):
+            msg += f" | Sink: {norm_item.get('sink', '')}"
 
-        from engine.epistemic_state import enrich_sarif_result_epistemic
-
-        acc_tier = str(item.get("accuracy_tier") or "").strip().upper()
+        acc_tier = str(norm_item.get("accuracy_tier") or "").strip().upper()
         sarif_lvl = (
             "note"
             if (
                 evidence_lane == "SPECULATIVE_HYPOTHESIS"
+                or ep_status == EpistemicStatus.REFUTED.value
+                or is_flaky_item
                 or acc_tier in ("HARDENING_OR_NON_BOUNDARY", "REFUTED_INACCURATE")
             )
             else _sarif_level(sev)
@@ -3310,30 +3335,33 @@ def build_sarif_document(
                 "severity": sev,
                 "potential_impact": potential_impact,
                 "evidence_lane": evidence_lane,
-                "cvss_score": item.get("cvss_score"),
-                "cvss_vector": item.get("cvss_vector"),
-                "reproduced": bool(item.get("reproduced", False) or poe_val >= 3),
-                "patch_verified": item.get("patch_verified", False),
+                "cvss_score": norm_item.get("cvss_score"),
+                "cvss_vector": norm_item.get("cvss_vector"),
+                "reproduced": bool(
+                    ep_status == EpistemicStatus.PROVEN_RUNTIME.value
+                    and (norm_item.get("reproduced", False) or poe_val >= 3)
+                ),
+                "patch_verified": norm_item.get("patch_verified", False),
                 "scanner": scanner_lbl,
                 "corroborating_scanners": list(
-                    item.get("corroborating_scanners") or [scanner_lbl]
+                    norm_item.get("corroborating_scanners") or [scanner_lbl]
                 ),
-                "is_zero_day": item.get("is_zero_day", False),
+                "is_zero_day": norm_item.get("is_zero_day", False),
                 "poe_level": poe_val,
                 "verification_status": ver_status,
                 "finding_tier": tier_label,
                 **({
                     "accuracy_tier": acc_tier,
-                    "scan_accuracy_gate": item.get("scan_accuracy_gate"),
-                } if item.get("scan_accuracy_gate") else {}),
+                    "scan_accuracy_gate": norm_item.get("scan_accuracy_gate"),
+                } if norm_item.get("scan_accuracy_gate") else {}),
                 **({
-                    "hop_count": item.get("hop_count"),
-                    "source_scanners": item.get("source_scanners"),
-                    "chain_steps": item.get("chain_steps"),
-                } if item.get("chain_steps") or item.get("hop_count") else {}),
+                    "hop_count": norm_item.get("hop_count"),
+                    "source_scanners": norm_item.get("source_scanners"),
+                    "chain_steps": norm_item.get("chain_steps"),
+                } if norm_item.get("chain_steps") or norm_item.get("hop_count") else {}),
             },
         }
-        enrich_sarif_result_epistemic(sarif_entry, item)
+        enrich_sarif_result_epistemic(sarif_entry, norm_item)
         results.append(sarif_entry)
 
     return {
@@ -5732,40 +5760,65 @@ def run_unified_all_scans(
 
     for h2f in (h2_desync_res.get("findings") if isinstance(h2_desync_res, dict) else []) or []:
         if isinstance(h2f, dict):
-            raw_aggregated_findings.append({
-                "rule_id": h2f.get("rule_id", "H2-DESYNC-001"),
-                "title": h2f.get("title", "HTTP/2 Binary Framing Desynchronization"),
-                "severity": str(h2f.get("severity", "CRITICAL")).upper(),
-                "cwe": h2f.get("cwe", "CWE-444"),
-                "file_path": h2f.get("file_path", target_path),
-                "line_number": int(h2f.get("line_number", 1) or 1),
-                "description": h2f.get("description", ""),
-                "remediation": h2f.get("remediation", "Reject ambiguous HTTP/2 Content-Length and Transfer-Encoding frames."),
-                "scanner": "LiveH2DesyncProber",
-                "poe_level": int(h2f.get("poe_level", 3) or 3),
-                "verification_status": h2f.get("verification_status", "VERIFIED"),
-                "finding_tier": h2f.get("finding_tier", "VERIFIED_EXPLOIT"),
-                "reproduced": bool(h2f.get("reproduced", True)),
-            })
+            from engine.epistemic_state import attach_epistemic_metadata
+
+            raw_aggregated_findings.append(
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": h2f.get("rule_id", "H2-DESYNC-001"),
+                        "title": h2f.get("title", "HTTP/2 Binary Framing Desynchronization"),
+                        "severity": str(h2f.get("severity", "CRITICAL")).upper(),
+                        "cwe": h2f.get("cwe", "CWE-444"),
+                        "file_path": h2f.get("file_path", target_path),
+                        "line_number": int(h2f.get("line_number", 1) or 1),
+                        "description": h2f.get("description", ""),
+                        "remediation": h2f.get("remediation", "Reject ambiguous HTTP/2 Content-Length and Transfer-Encoding frames."),
+                        "scanner": "LiveH2DesyncProber",
+                        "poe_level": int(h2f.get("poe_level", 1) or 1),
+                        "verification_status": h2f.get("verification_status", "UNRESOLVED"),
+                        "finding_tier": h2f.get("finding_tier", "MANUAL_REVIEW_LEAD"),
+                        "evidence_lane": h2f.get("evidence_lane", "ACTIVE_INDICATOR"),
+                        "verified": bool(h2f.get("verified", False)),
+                        "reproduced": bool(h2f.get("reproduced", False)),
+                        "verification_attempts": h2f.get("verification_attempts"),
+                        "successful_reproductions": h2f.get("successful_reproductions"),
+                        "reproducibility_rate": h2f.get("reproducibility_rate"),
+                        "traffic_id": h2f.get("traffic_id"),
+                        "evidence_quote": h2f.get("evidence_quote"),
+                    }
+                )
+            )
 
     for bdf in (two_account_authz_res.get("findings") if isinstance(two_account_authz_res, dict) else []) or []:
         if isinstance(bdf, dict):
-            raw_aggregated_findings.append({
-                "rule_id": bdf.get("rule_id", "BOLA-DIFF-001"),
-                "title": bdf.get("title", "Two-Account Authorization Differential Leak"),
-                "severity": str(bdf.get("severity", "HIGH")).upper(),
-                "cwe": bdf.get("cwe", "CWE-639"),
-                "file_path": bdf.get("file_path") or bdf.get("route") or target_path,
-                "line_number": int(bdf.get("line_number", 1) or 1),
-                "description": bdf.get("description", ""),
-                "remediation": bdf.get("remediation", "Enforce object-level and function-level ownership checks."),
-                "scanner": "TwoAccountAuthzDiffer",
-                "poe_level": int(bdf.get("poe_level", 3) or 3),
-                "verification_status": bdf.get("verification_status", "VERIFIED"),
-                "finding_tier": bdf.get("finding_tier", "VERIFIED_EXPLOIT"),
-                "reproduced": bool(bdf.get("reproduced", True)),
-                "traffic_id": bdf.get("traffic_id"),
-            })
+            from engine.epistemic_state import attach_epistemic_metadata
+
+            raw_aggregated_findings.append(
+                attach_epistemic_metadata(
+                    {
+                        "rule_id": bdf.get("rule_id", "BOLA-DIFF-001"),
+                        "title": bdf.get("title", "Two-Account Authorization Differential Leak"),
+                        "severity": str(bdf.get("severity", "HIGH")).upper(),
+                        "cwe": bdf.get("cwe", "CWE-639"),
+                        "file_path": bdf.get("file_path") or bdf.get("route") or target_path,
+                        "line_number": int(bdf.get("line_number", 1) or 1),
+                        "description": bdf.get("description", ""),
+                        "remediation": bdf.get("remediation", "Enforce object-level and function-level ownership checks."),
+                        "scanner": "TwoAccountAuthzDiffer",
+                        "poe_level": int(bdf.get("poe_level", 1) or 1),
+                        "verification_status": bdf.get("verification_status", "UNRESOLVED"),
+                        "finding_tier": bdf.get("finding_tier", "MANUAL_REVIEW_LEAD"),
+                        "evidence_lane": bdf.get("evidence_lane", "ACTIVE_INDICATOR"),
+                        "verified": bool(bdf.get("verified", False)),
+                        "reproduced": bool(bdf.get("reproduced", False)),
+                        "verification_attempts": bdf.get("verification_attempts"),
+                        "successful_reproductions": bdf.get("successful_reproductions"),
+                        "reproducibility_rate": bdf.get("reproducibility_rate"),
+                        "traffic_id": bdf.get("traffic_id"),
+                        "evidence_quote": bdf.get("evidence_quote"),
+                    }
+                )
+            )
 
     for vif in (verification_inversion_res.get("findings") if isinstance(verification_inversion_res, dict) else []) or []:
         if isinstance(vif, dict):
@@ -5964,18 +6017,47 @@ def run_unified_all_scans(
     _cross_engine_index: Dict[Tuple[str, int, str], int] = {}
     _norm_target_root = str(target_path).replace("\\", "/").rstrip("/").lower()
 
+    from engine.epistemic_state import (
+        EpistemicStatus as _EpStatus,
+        attach_epistemic_metadata as _attach_ep,
+        has_flaky_reproduction as _has_flaky,
+    )
+
     for raw_item in raw_aggregated_findings:
         item = dict(raw_item)
+        item_flaky = _has_flaky(item)
+        raw_poe_probe = item.get("poe_level")
+        try:
+            raw_poe_int = int(raw_poe_probe) if raw_poe_probe is not None else 0
+        except (TypeError, ValueError):
+            raw_poe_int = 0
+        claims_verified = (
+            raw_poe_int >= 3
+            or str(item.get("evidence_lane") or "").upper() == "VERIFIED_EXPLOIT"
+            or str(item.get("finding_tier") or "").upper() == "VERIFIED_EXPLOIT"
+            or str(item.get("verification_status") or "").upper() in ("VERIFIED", "VERIFIED_EXPLOIT", "CONFIRMED_VULNERABILITY")
+            or str(item.get("reproduction_tier") or "") in ("TIER_3_CONTAINER_POE", "TIER_3_RUNTIME_REPLAY")
+        )
+        ep_probe = _attach_ep(dict(item))
+        item_ep = str(ep_probe.get("epistemic_status") or _EpStatus.UNRESOLVED.value).upper()
+        should_stamp_ep = (
+            bool(raw_item.get("epistemic_status"))
+            or item_flaky
+            or claims_verified
+            or item_ep in (_EpStatus.REFUTED.value, _EpStatus.PROVEN_RUNTIME.value, _EpStatus.PROVEN_STATIC_INVARIANT.value)
+            or str(item.get("evidence_lane") or "").upper() == "LLM_HEURISTIC"
+            or item.get("llm_only") is True
+        )
+        if should_stamp_ep:
+            item = ep_probe
         scanner_name = str(item.get("scanner") or "RFCHunt")
         raw_poe = item.get("poe_level")
         if raw_poe is None:
             repro_tier = str(item.get("reproduction_tier") or "")
-            if repro_tier == "TIER_3_CONTAINER_POE":
+            if repro_tier == "TIER_3_CONTAINER_POE" and item_ep == _EpStatus.PROVEN_RUNTIME.value:
                 poe_val = 3
             elif repro_tier == "TIER_2_SANDBOX_CANARY":
                 poe_val = 2
-            elif scanner_name in ("LiveH2DesyncProber", "TwoAccountAuthzDiffer"):
-                poe_val = 3
             elif scanner_name in (
                 "ActiveFlawProber",
                 "ProtocolRuler",
@@ -5992,9 +6074,20 @@ def run_unified_all_scans(
             except (TypeError, ValueError):
                 poe_val = 1
 
-        if poe_val >= 3:
+        if item_ep == _EpStatus.REFUTED.value:
+            poe_val = 0
+        elif item_ep == _EpStatus.UNRESOLVED.value and poe_val >= 3:
+            poe_val = 1 if item_flaky else 2
+
+        if poe_val >= 3 and item_ep == _EpStatus.PROVEN_RUNTIME.value:
             ver_status = "VERIFIED"
             tier_label = "VERIFIED_EXPLOIT"
+        elif item_ep == _EpStatus.REFUTED.value:
+            ver_status = "REFUTED"
+            tier_label = "REFUTED"
+        elif item_flaky:
+            ver_status = "NON_REPRODUCIBLE_TRANSIENT"
+            tier_label = "MANUAL_REVIEW_LEAD"
         elif poe_val == 2:
             ver_status = "LEAD_ACTIVE_INDICATOR"
             tier_label = "MANUAL_REVIEW_LEAD"
@@ -6020,8 +6113,12 @@ def run_unified_all_scans(
         )
         item["evidence_lane"] = (
             "VERIFIED_EXPLOIT"
-            if poe_val >= 3
-            else ("SPECULATIVE_HYPOTHESIS" if is_speculative_item else "DETERMINISTIC_STATIC")
+            if (poe_val >= 3 and item_ep == _EpStatus.PROVEN_RUNTIME.value)
+            else (
+                "REFUTED"
+                if item_ep == _EpStatus.REFUTED.value
+                else ("SPECULATIVE_HYPOTHESIS" if is_speculative_item else ("ACTIVE_INDICATOR" if item_flaky else "DETERMINISTIC_STATIC"))
+            )
         )
         if is_speculative_item and str(item.get("severity", "LOW")).upper() in ("CRITICAL", "HIGH"):
             item.setdefault("potential_impact", str(item.get("severity", "CRITICAL")).upper())
@@ -6321,24 +6418,28 @@ def run_unified_all_scans(
     # with concrete `raw_probe` wire evidence — never from speculative poe_level=1 hypotheses.
     try:
         from engine.defensive_publisher import DefensiveIntelligencePublisher
+        from engine.epistemic_state import EpistemicStatus as _DefEp, has_flaky_reproduction as _def_flaky
         from engine.taxonomy import ImpactClass, ReproducibleVulnerability
         verified_wire_exploits = [
             f_item
             for f_item in verified_exploits
-            if isinstance(f_item, dict) and str(f_item.get("raw_probe") or "").strip()
+            if isinstance(f_item, dict)
+            and str(f_item.get("raw_probe") or "").strip()
+            and str(f_item.get("epistemic_status") or "").upper() == _DefEp.PROVEN_RUNTIME.value
+            and not _def_flaky(f_item)
         ]
         if verified_wire_exploits:
             def_pub = DefensiveIntelligencePublisher(output_dir=str(out_dir), db=db)
             for idx_v, f_item in enumerate(verified_wire_exploits[:15], start=1):
                 probe_b = str(f_item["raw_probe"]).encode("latin-1", errors="replace")
-                v_att = max(3, int(f_item.get("verification_attempts") or 3))
-                s_rep = max(3, int(f_item.get("successful_reproductions") or v_att))
+                v_att = int(f_item.get("verification_attempts") or 3)
+                s_rep = int(f_item.get("successful_reproductions") if f_item.get("successful_reproductions") is not None else v_att)
                 v_obj = ReproducibleVulnerability(
                     vuln_id=f"{f_item.get('rule_id', 'VULN')}-{idx_v:04d}",
                     anomaly_id=f"ANOM-{idx_v:04d}",
                     impact=ImpactClass.DESYNCHRONIZATION,
                     minimized_probe=probe_b,
-                    reproducibility_rate=float(f_item.get("reproducibility_rate") or 1.0),
+                    reproducibility_rate=float(f_item.get("reproducibility_rate") if f_item.get("reproducibility_rate") is not None else 1.0),
                     verification_attempts=v_att,
                     successful_reproductions=s_rep,
                     delta_debug_steps=1,

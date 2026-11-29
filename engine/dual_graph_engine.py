@@ -6424,27 +6424,36 @@ class DualGraphAttackEngine:
                 effective_severity = "INFO"
                 evidence_lane = "SPECULATIVE_HYPOTHESIS"
 
-            finding = {
-                "rule_id": rule_id,
-                "title": title_out,
-                "severity": effective_severity,
-                "potential_impact": potential_impact,
-                "evidence_lane": evidence_lane,
-                "cwe": cand.attributes.get("cwe", "CWE-444"),
-                "file_path": cand.attributes.get("target_path", "network-target"),
-                "line_number": 1,
-                "description": cand.attributes.get("description", norm_label),
-                "scanner": "Module-17-ARTEX-DualGraph",
-                "chain_steps": cand.attributes.get("chain_steps", []),
-                "hop_count": hop_count,
-                "poe_level": poe_level,
-                "verification_status": ver_status,
-                "finding_tier": finding_tier,
-                "verified": poe_level >= 3,
-                "source_scanners": cand.attributes.get("source_scanners", []),
-                "evidence_quote": cand.attributes.get("evidence_quote", ""),
-                "traffic_id": cand.attributes.get("traffic_id", ""),
-                "todolist_step_ids": cand.attributes.get("todolist_step_ids", []),
-            }
+            from engine.epistemic_state import attach_epistemic_metadata
+
+            finding = attach_epistemic_metadata(
+                {
+                    "rule_id": rule_id,
+                    "title": title_out,
+                    "severity": effective_severity,
+                    "potential_impact": potential_impact,
+                    "evidence_lane": evidence_lane,
+                    "cwe": cand.attributes.get("cwe", "CWE-444"),
+                    "file_path": cand.attributes.get("target_path", "network-target"),
+                    "line_number": 1,
+                    "description": cand.attributes.get("description", norm_label),
+                    "scanner": "Module-17-ARTEX-DualGraph",
+                    "chain_steps": cand.attributes.get("chain_steps", []),
+                    "hop_count": hop_count,
+                    "poe_level": poe_level,
+                    "verification_status": ver_status,
+                    "finding_tier": finding_tier,
+                    "verified": poe_level >= 3,
+                    "source_scanners": cand.attributes.get("source_scanners", []),
+                    "evidence_quote": cand.attributes.get("evidence_quote", ""),
+                    "traffic_id": cand.attributes.get("traffic_id", ""),
+                    "todolist_step_ids": cand.attributes.get("todolist_step_ids", []),
+                    **({
+                        "verification_attempts": cand.attributes.get("verification_attempts"),
+                        "successful_reproductions": cand.attributes.get("successful_reproductions"),
+                        "reproducibility_rate": cand.attributes.get("reproducibility_rate"),
+                    } if cand.attributes.get("verification_attempts") is not None or cand.attributes.get("reproducibility_rate") is not None else {}),
+                }
+            )
             findings.append(finding)
         return findings

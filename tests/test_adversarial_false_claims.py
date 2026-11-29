@@ -253,74 +253,94 @@ def test_frozen_six_case_rubric_and_strict_3of3_reproducibility_gates(tmp_path: 
         assert isinstance(entry["correlated_oracles"], list)
         assert bool(entry["raw_stdout"])
 
-    # Direct boundary assertion: 2/3 (0.667) with 4-parser divergence MUST fail closed everywhere
-    trail = MerkleAuditTrail()
-    leaf_2of3 = trail.record_finding(
-        entry_id="TEST-2OF3",
-        target_engine="127.0.0.1:8080",
-        raw_probe=b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-        raw_response=b"HTTP/1.1 400 Bad Request\r\n\r\n",
-        reproducibility_rate=round(2 / 3, 4),
-        verification_attempts=3,
-        successful_reproductions=2,
-        four_parser_differential={"Strict_RFC9112": {"status": 400}, "Permissive_Legacy": {"status": 200}},
-        status="CONFIRMED_VULNERABILITY",
-    )
-    assert leaf_2of3.status == "NON_REPRODUCIBLE_TRANSIENT"
+    # Direct boundary assertions: BOTH 2/3 (0.667) AND 3/4 (0.75) with 4-parser divergence MUST fail closed everywhere
+    from engine.epistemic_state import attach_epistemic_metadata
 
-    poc_2of3 = generate_poc_bundle(
-        [
-            {
-                "vuln_id": "TEST-2OF3",
-                "rule_id": "RFC-9112-2OF3",
-                "title": "Flaky 2/3 framing",
-                "severity": "HIGH",
-                "rfc_num": 9112,
-                "verification_attempts": 3,
-                "successful_reproductions": 2,
-                "reproducibility_rate": 0.667,
-                "raw_probe": "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            }
-        ],
-        output_dir=tmp_path / "poc_2of3",
-    )
-    assert poc_2of3.records[0].verdict == VERDICT_UNVERIFIED_CANDIDATE
-    assert poc_2of3.records[0].poe_level == 1
-    assert poc_2of3.records[0].disclosure_worthy is False
+    for case_tag, att, succ, rate in (
+        ("TEST-2OF3", 3, 2, round(2 / 3, 4)),
+        ("TEST-3OF4", 4, 3, 0.75),
+    ):
+        trail = MerkleAuditTrail()
+        leaf_partial = trail.record_finding(
+            entry_id=case_tag,
+            target_engine="127.0.0.1:8080",
+            raw_probe=b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            raw_response=b"HTTP/1.1 400 Bad Request\r\n\r\n",
+            reproducibility_rate=rate,
+            verification_attempts=att,
+            successful_reproductions=succ,
+            four_parser_differential={"Strict_RFC9112": {"status": 400}, "Permissive_Legacy": {"status": 200}},
+            status="CONFIRMED_VULNERABILITY",
+        )
+        assert leaf_partial.status == "NON_REPRODUCIBLE_TRANSIENT"
 
-    # Even if poe_level=3 bridged into epistemic_state, 2/3 stays UNRESOLVED
-    ep_2of3 = derive_epistemic_status(
-        {
+        poc_partial = generate_poc_bundle(
+            [
+                {
+                    "vuln_id": case_tag,
+                    "rule_id": f"RFC-9112-{case_tag}",
+                    "title": f"Flaky {succ}/{att} framing",
+                    "severity": "HIGH",
+                    "rfc_num": 9112,
+                    "verification_attempts": att,
+                    "successful_reproductions": succ,
+                    "reproducibility_rate": rate,
+                    "raw_probe": "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                }
+            ],
+            output_dir=tmp_path / f"poc_{case_tag.lower()}",
+        )
+        assert poc_partial.records[0].verdict == VERDICT_UNVERIFIED_CANDIDATE
+        assert poc_partial.records[0].poe_level == 1
+        assert poc_partial.records[0].disclosure_worthy is False
+
+        # Even if poe_level=3 + VERIFIED_EXPLOIT + independent_oracles bridged into epistemic_state, partial trials stay UNRESOLVED AND clamped
+        bridged = {
             "scanner": "LiveH2DesyncProber",
             "poe_level": 3,
-            "verification_attempts": 3,
-            "successful_reproductions": 2,
-            "reproducibility_rate": 0.667,
+            "finding_tier": "VERIFIED_EXPLOIT",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "verification_status": "VERIFIED",
+            "verified": True,
+            "reproduced": True,
+            "verification_attempts": att,
+            "successful_reproductions": succ,
+            "reproducibility_rate": rate,
             "runtime_poe_verified": True,
             "independent_oracles": ["runtime_3trial_wire"],
-        },
-        runtime_poe_verified=True,
-    )
-    assert ep_2of3["epistemic_status"] == EpistemicStatus.UNRESOLVED.value
-    assert "flaky_reproduction_below_3of3" in ep_2of3["missing_evidence"]
+        }
+        ep_partial = derive_epistemic_status(bridged, runtime_poe_verified=True)
+        assert ep_partial["epistemic_status"] == EpistemicStatus.UNRESOLVED.value
+        assert "flaky_reproduction_below_3of3" in ep_partial["missing_evidence"]
 
-    # Deterministic 3/3 (1.0) promotes cleanly
-    poc_3of3 = generate_poc_bundle(
-        [
-            {
-                "vuln_id": "TEST-3OF3",
-                "rule_id": "RFC-9112-3OF3",
-                "title": "Deterministic 3/3 framing",
-                "severity": "HIGH",
-                "rfc_num": 9112,
-                "verification_attempts": 3,
-                "successful_reproductions": 3,
-                "reproducibility_rate": 1.0,
-                "raw_probe": "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            }
-        ],
-        output_dir=tmp_path / "poc_3of3",
-    )
-    assert poc_3of3.records[0].verdict == VERDICT_VERIFIED_REPRODUCIBLE
-    assert poc_3of3.records[0].poe_level == 3
+        clamped = attach_epistemic_metadata(dict(bridged), runtime_poe_verified=True)
+        assert clamped["epistemic_status"] == EpistemicStatus.UNRESOLVED.value
+        assert clamped["poe_level"] < 3
+        assert clamped["finding_tier"] != "VERIFIED_EXPLOIT"
+        assert clamped["evidence_lane"] != "VERIFIED_EXPLOIT"
+        assert clamped["verification_status"] not in ("VERIFIED", "VERIFIED_EXPLOIT", "CONFIRMED_VULNERABILITY")
+        assert clamped["verified"] is False
+        assert clamped["reproduced"] is False
+        assert clamped["runtime_poe_verified"] is False
+
+    # Deterministic 3/3 and 4/4 (1.0) promote cleanly
+    for att in (3, 4):
+        poc_ok = generate_poc_bundle(
+            [
+                {
+                    "vuln_id": f"TEST-{att}OF{att}",
+                    "rule_id": f"RFC-9112-{att}OF{att}",
+                    "title": f"Deterministic {att}/{att} framing",
+                    "severity": "HIGH",
+                    "rfc_num": 9112,
+                    "verification_attempts": att,
+                    "successful_reproductions": att,
+                    "reproducibility_rate": 1.0,
+                    "raw_probe": "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                }
+            ],
+            output_dir=tmp_path / f"poc_{att}of{att}",
+        )
+        assert poc_ok.records[0].verdict == VERDICT_VERIFIED_REPRODUCIBLE
+        assert poc_ok.records[0].poe_level == 3
 

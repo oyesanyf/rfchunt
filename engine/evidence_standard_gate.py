@@ -169,19 +169,25 @@ class EvidenceStandardGate:
             return EvidenceLevel.LEVEL_4_ON_DEVICE_HARDWARE
 
         # 2. Check for live container / HTTP runtime proof (Level 3)
-        poe_level = int(finding.get("poe_level") or 1)
-        poc_verified_runtime = int(finding.get("poc_verified_runtime") or 0)
-        has_runtime_output = bool(finding.get("poc_output") or finding.get("runtime_trace"))
-        ep_raw = finding.get("epistemic_status")
+        from engine.epistemic_state import attach_epistemic_metadata, has_flaky_reproduction
+
+        is_flaky = has_flaky_reproduction(finding)
+        norm = attach_epistemic_metadata(dict(finding)) if is_flaky else finding
+        poe_level = int(norm.get("poe_level") or 1)
+        poc_verified_runtime = 0 if is_flaky else int(norm.get("poc_verified_runtime") or 0)
+        has_runtime_output = (not is_flaky) and bool(norm.get("poc_output") or norm.get("runtime_trace"))
+        ep_raw = norm.get("epistemic_status")
         ep_status = str(getattr(ep_raw, "value", ep_raw or "")).strip().upper()
-        runtime_verified = bool(
-            finding.get("runtime_poe_verified") is True
+        runtime_verified = (not is_flaky) and bool(
+            norm.get("runtime_poe_verified") is True
             or (ep_status == "PROVEN_RUNTIME" and poe_level >= 3)
-            or str(finding.get("poe_verification_status") or "").strip().lower() == "verified"
+            or str(norm.get("poe_verification_status") or "").strip().lower() == "verified"
             or poc_verified_runtime == 1
         )
 
-        if runtime_verified or (poe_level >= 3 and has_runtime_output) or _LIVE_RUNTIME_TRACE_RX.search(evidence_blob):
+        if runtime_verified or (not is_flaky and poe_level >= 3 and has_runtime_output) or (
+            not is_flaky and _LIVE_RUNTIME_TRACE_RX.search(evidence_blob)
+        ):
             return EvidenceLevel.LEVEL_3_LIVE_RUNTIME_POE
 
         # 3. Check for unit mock or symbolic harness (Level 2)

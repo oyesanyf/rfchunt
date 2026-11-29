@@ -10,6 +10,7 @@ import socket
 import ssl
 import time
 from typing import Callable, List, Optional, Tuple
+from engine.epistemic_state import is_strictly_reproducible
 from engine.http_framing import HTTPFramingReader
 from engine.taxonomy import AnomalyCategory, ImpactClass, ImplementationAnomaly, ReproducibleVulnerability
 
@@ -71,9 +72,11 @@ class DeltaDebugger:
             f"Reproducibility: {successes}/{effective_trials} ({repro_rate * 100:.1f}%)",
         ]
 
-        if successes < 3 or repro_rate < 0.60:
+        if not is_strictly_reproducible(effective_trials, successes, repro_rate, min_trials=3):
             impact = ImpactClass.NON_REPRODUCIBLE_TRANSIENT
-            provenance.append("Downgraded to NonReproducibleTransient: Failed minimum 3-trial stability requirement.")
+            provenance.append(
+                "Downgraded to NonReproducibleTransient: Failed strict 100% (>=3/3) deterministic reproducibility requirement."
+            )
         else:
             # Determine impact classification for confirmed reproducible findings
             impact = ImpactClass.PARSER_CONFUSION

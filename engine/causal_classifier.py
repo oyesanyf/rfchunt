@@ -6,8 +6,9 @@ environmental socket noise filtering, and structural-fingerprint novelty gating
 backed by `CanonicalStructuralFingerprinter` and `NoveltyCorpusIndex`.
 
 Strict 3-condition novelty gate: a finding is tagged `"novel"` ONLY when:
-  1. Passed >= 3 reproduction trials (`verification_attempts >= 3`,
-     `reproducibility_rate >= 0.66`, `successful_reproductions >= 2`, non-transient),
+  1. Passed >= 3 reproduction trials with strict 100% (`n/n`) reproducibility
+     (`verification_attempts >= 3`, `successful_reproductions >= verification_attempts`,
+     `reproducibility_rate >= 1.0`, non-transient),
   2. Violates a real security invariant or differential oracle (never a benign
      request, framing artifact, or environmental noise), AND
   3. Maximum structural similarity against `NoveltyCorpusIndex` falls strictly
@@ -19,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from engine.epistemic_state import is_strictly_reproducible
 from engine.novelty_corpus import (
     DEFAULT_NOVELTY_THRESHOLD,
     CanonicalStructuralFingerprinter,
@@ -44,7 +46,7 @@ class CausalAnomalyClassifier:
 
     DEFAULT_NOVELTY_THRESHOLD: float = DEFAULT_NOVELTY_THRESHOLD
     MIN_NOVELTY_TRIALS: int = 3
-    MIN_NOVELTY_REPRO_RATE: float = 0.66
+    MIN_NOVELTY_REPRO_RATE: float = 1.0
 
     def __init__(
         self,
@@ -170,8 +172,16 @@ class CausalAnomalyClassifier:
         if vuln.impact == ImpactClass.NON_REPRODUCIBLE_TRANSIENT:
             return False, "Finding was classified as NonReproducibleTransient; failed minimum 3-trial stability requirement."
 
-        if vuln.verification_attempts < 3 or vuln.reproducibility_rate < 0.60:
-            return False, f"Low reproducibility rate ({vuln.successful_reproductions}/{vuln.verification_attempts}, {vuln.reproducibility_rate:.1%}); failed minimum 3-trial stability requirement."
+        if not is_strictly_reproducible(
+            vuln.verification_attempts,
+            vuln.successful_reproductions,
+            vuln.reproducibility_rate,
+            min_trials=3,
+        ):
+            return False, (
+                f"Low reproducibility rate ({vuln.successful_reproductions}/{vuln.verification_attempts}, "
+                f"{vuln.reproducibility_rate:.1%}); failed minimum 3-trial stability requirement (requires 100% n/n with n>=3)."
+            )
 
         # Stage 3: Metamorphic validity gate
         if anomaly.category == AnomalyCategory.METAMORPHIC_VIOLATION:
@@ -443,20 +453,24 @@ class CausalAnomalyClassifier:
                 threshold=self.novelty_threshold,
             )
 
-        # Gate 1: >= 3 reproduction trials with >= 0.66 reproducibility and non-transient impact
+        # Gate 1: >= 3 reproduction trials with strict 100% (n/n) reproducibility and non-transient impact
         passed_3_trials = (
             vuln.impact != ImpactClass.NON_REPRODUCIBLE_TRANSIENT
-            and int(vuln.verification_attempts) >= self.MIN_NOVELTY_TRIALS
+            and is_strictly_reproducible(
+                vuln.verification_attempts,
+                vuln.successful_reproductions,
+                vuln.reproducibility_rate,
+                min_trials=self.MIN_NOVELTY_TRIALS,
+            )
             and float(vuln.reproducibility_rate) >= self.MIN_NOVELTY_REPRO_RATE
-            and int(vuln.successful_reproductions) >= 2
         )
         trial_reason = (
-            f"Passed 3-trial confirmation ({vuln.successful_reproductions}/{vuln.verification_attempts}, {vuln.reproducibility_rate:.1%})."
+            f"Passed strict 100% multi-trial confirmation ({vuln.successful_reproductions}/{vuln.verification_attempts}, {vuln.reproducibility_rate:.1%})."
             if passed_3_trials
             else (
                 f"Failed 3-trial confirmation gate (impact={impact_val}, "
                 f"attempts={vuln.verification_attempts}, successes={vuln.successful_reproductions}, "
-                f"rate={vuln.reproducibility_rate:.1%}; requires >=3 attempts and >=66% rate)."
+                f"rate={vuln.reproducibility_rate:.1%}; requires >=3 attempts and 100% n/n reproducibility)."
             )
         )
 
@@ -561,7 +575,7 @@ class CausalAnomalyClassifier:
         """
         Evaluates whether a reproducible vulnerability represents a genuinely novel
         technique by enforcing the 3-condition gate:
-          1. >= 3 reproduction trials (`verification_attempts >= 3`, `reproducibility_rate >= 0.66`),
+          1. >= 3 reproduction trials with strict 100% reproducibility (`verification_attempts >= 3`, `successful_reproductions >= verification_attempts`, `reproducibility_rate >= 1.0`),
           2. Real security invariant or differential oracle violation (not framing artifact / noise),
           3. Maximum structural similarity against `NoveltyCorpusIndex` strictly < `novelty_threshold`.
 

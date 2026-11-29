@@ -148,26 +148,42 @@ class AdvisoryExporter:
         audit trail. Returns the rendered Markdown string (and writes to disk if
         `output_path` is provided).
         """
-        chain_id = str(chain.get("chain_id") or chain.get("finding_id") or chain.get("node_id") or "CHAIN-UNKNOWN")
-        title = str(chain.get("title") or chain.get("label") or chain.get("attack_type") or chain_id)
-        attack_type = str(chain.get("attack_type") or chain.get("rule_id") or "MULTI_STEP_CHAIN")
-        severity = str(chain.get("severity") or ("CRITICAL" if int(chain.get("hop_count") or 1) >= 3 or chain.get("has_ai_sink") else "HIGH")).upper()
-        cwe = str(chain.get("cwe") or ("CWE-287" if "AUTH_BOUNDARY" in attack_type.upper() else "CWE-444"))
-        poe_level = int(chain.get("poe_level") or 0)
+        from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+
+        norm_chain = attach_epistemic_metadata(dict(chain))
+        chain_id = str(norm_chain.get("chain_id") or norm_chain.get("finding_id") or norm_chain.get("node_id") or "CHAIN-UNKNOWN")
+        title = str(norm_chain.get("title") or norm_chain.get("label") or norm_chain.get("attack_type") or chain_id)
+        attack_type = str(norm_chain.get("attack_type") or norm_chain.get("rule_id") or "MULTI_STEP_CHAIN")
+        severity = str(norm_chain.get("severity") or ("CRITICAL" if int(norm_chain.get("hop_count") or 1) >= 3 or norm_chain.get("has_ai_sink") else "HIGH")).upper()
+        cwe = str(norm_chain.get("cwe") or ("CWE-287" if "AUTH_BOUNDARY" in attack_type.upper() else "CWE-444"))
+        ep_status = str(norm_chain.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+        poe_level = int(norm_chain.get("poe_level") or 0)
+        if ep_status in (EpistemicStatus.UNRESOLVED.value, EpistemicStatus.REFUTED.value) and poe_level >= 3:
+            poe_level = 0 if ep_status == EpistemicStatus.REFUTED.value else 1
         poe_labels = {
             0: "NONE",
             1: "PASSIVE_CORRELATION",
             2: "ACTIVE_ANOMALY",
             3: "VERIFIED_EXPLOIT",
         }
-        poe_label = str(chain.get("poe_label") or poe_labels.get(poe_level, "NONE"))
-        raw_ver_st = str(chain.get("verification_status") or "").strip().upper()
-        if poe_level >= 3:
-            ver_status = "FIXED" if raw_ver_st == "FIXED" else "VERIFIED"
+        raw_poe_label = str(norm_chain.get("poe_label") or "").strip().upper()
+        if poe_level < 3 and raw_poe_label == "VERIFIED_EXPLOIT":
+            poe_label = poe_labels.get(poe_level, "NONE")
+        else:
+            poe_label = raw_poe_label or poe_labels.get(poe_level, "NONE")
+        raw_ver_st = str(norm_chain.get("verification_status") or "").strip().upper()
+        if raw_ver_st == "FIXED":
+            ver_status = "FIXED"
+        elif ep_status == EpistemicStatus.REFUTED.value:
+            ver_status = "REFUTED"
+        elif raw_ver_st == "NON_REPRODUCIBLE_TRANSIENT":
+            ver_status = "NON_REPRODUCIBLE_TRANSIENT"
+        elif poe_level >= 3 and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
+            ver_status = "VERIFIED"
         elif poe_level == 2:
-            ver_status = "FIXED" if raw_ver_st == "FIXED" else "LEAD_ACTIVE_INDICATOR"
+            ver_status = "LEAD_ACTIVE_INDICATOR"
         elif poe_level == 1:
-            ver_status = "FIXED" if raw_ver_st == "FIXED" else "LEAD_PASSIVE_CORRELATION"
+            ver_status = "LEAD_PASSIVE_CORRELATION"
         else:
             ver_status = "UNVERIFIED"
         if poe_level < 3 and title.upper().startswith("CONFIRMED:"):
@@ -213,6 +229,7 @@ class AdvisoryExporter:
             f"| **Target Surface** | `{target_host}` (`{target_route}`) |",
             f"| **Hop Count** | `{hop_count}` |",
             f"| **Proof-of-Exploit (POE)** | `POE={poe_level} ({poe_label})` — `{ver_status}` |",
+            f"| **Epistemic Status** | `{ep_status}` |",
             f"| **Correlated Scanners** | `{', '.join(str(s) for s in source_scanners) if source_scanners else 'RFCHunt-ARTEX'}` |",
             f"| **Evidence Traffic ID** | `{traffic_id or 'N/A'}` |",
             f"| **Generated (UTC)** | `{generated_at}` |",
@@ -363,7 +380,20 @@ class AdvisoryExporter:
         ]
         writer.writerow(headers)
 
-        for item in findings or []:
+        from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+
+        for raw_item in findings or []:
+            item = attach_epistemic_metadata(dict(raw_item)) if isinstance(raw_item, dict) else {}
+            item_ep = str(item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+            item_poe = item.get("poe_level") if item.get("poe_level") is not None else ""
+            if item_poe != "":
+                try:
+                    item_poe_i = int(item_poe)
+                    if item_ep in (EpistemicStatus.UNRESOLVED.value, EpistemicStatus.REFUTED.value) and item_poe_i >= 3:
+                        item_poe_i = 0 if item_ep == EpistemicStatus.REFUTED.value else 1
+                    item_poe = item_poe_i
+                except (TypeError, ValueError):
+                    pass
             row = [
                 "FINDING",
                 item.get("finding_id") or item.get("id") or "",
@@ -372,7 +402,7 @@ class AdvisoryExporter:
                 item.get("cwe") or "",
                 item.get("title") or "",
                 f"{item.get('file_path') or item.get('file') or ''}:{item.get('line_number') or item.get('line') or ''}",
-                item.get("poe_level") if item.get("poe_level") is not None else "",
+                item_poe,
                 item.get("verification_status") or item.get("status") or "",
                 item.get("hop_count") or 1,
                 item.get("traffic_id") or "",
@@ -381,15 +411,25 @@ class AdvisoryExporter:
             ]
             writer.writerow([neutralize_csv_cell(c) for c in row])
 
-        for ch in chains or []:
+        for raw_ch in chains or []:
+            ch = attach_epistemic_metadata(dict(raw_ch)) if isinstance(raw_ch, dict) else {}
+            ch_ep = str(ch.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
             ch_poe = int(ch.get("poe_level") if ch.get("poe_level") is not None else 0)
+            if ch_ep in (EpistemicStatus.UNRESOLVED.value, EpistemicStatus.REFUTED.value) and ch_poe >= 3:
+                ch_poe = 0 if ch_ep == EpistemicStatus.REFUTED.value else 1
             ch_raw_st = str(ch.get("verification_status") or "").strip().upper()
-            if ch_poe >= 3:
-                ch_st = "FIXED" if ch_raw_st == "FIXED" else "VERIFIED"
+            if ch_raw_st == "FIXED":
+                ch_st = "FIXED"
+            elif ch_ep == EpistemicStatus.REFUTED.value:
+                ch_st = "REFUTED"
+            elif ch_raw_st == "NON_REPRODUCIBLE_TRANSIENT":
+                ch_st = "NON_REPRODUCIBLE_TRANSIENT"
+            elif ch_poe >= 3 and ch_ep == EpistemicStatus.PROVEN_RUNTIME.value:
+                ch_st = "VERIFIED"
             elif ch_poe == 2:
-                ch_st = "FIXED" if ch_raw_st == "FIXED" else "LEAD_ACTIVE_INDICATOR"
+                ch_st = "LEAD_ACTIVE_INDICATOR"
             elif ch_poe == 1:
-                ch_st = "FIXED" if ch_raw_st == "FIXED" else "LEAD_PASSIVE_CORRELATION"
+                ch_st = "LEAD_PASSIVE_CORRELATION"
             else:
                 ch_st = "UNVERIFIED"
             row = [
