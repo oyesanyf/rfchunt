@@ -1459,16 +1459,20 @@ class TerminatorMCPServer:
             {
                 "name": "art_sync_gmail_hackerone_rl",
                 "description": (
-                    "[Dynamic Gmail -> HackerOne RL Feedback Sync] Strictly READ-ONLY ingestion of HackerOne "
-                    "triage emails (`from:hackerone.com`) via the connected `gmail` plugin CLI to compute "
-                    "ground-truth RL rewards, update Bayesian calibration priors + Dream-RSI weights, and export "
-                    "redacted OpenPipe ART GRPO `.art.jsonl` TrajectoryGroups."
+                    "[Dynamic HackerOne Email -> RL Feedback Sync] Strictly READ-ONLY ingestion of HackerOne "
+                    "triage emails (`from:hackerone.com`) via standalone IMAP, Google Gmail REST API, local "
+                    "`.mbox`/`.eml` archive, or optional `gmail` CLI to compute ground-truth RL rewards, "
+                    "update Bayesian calibration priors + Dream-RSI weights, and export strictly local "
+                    "NDA-airlocked OpenPipe ART GRPO `.art.jsonl` TrajectoryGroups."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "default": "from:hackerone.com"},
                         "max_messages": {"type": "integer", "default": 30},
+                        "mail_source": {"type": "string", "default": "auto", "enum": ["auto", "imap", "gmail_api", "mbox", "eml", "json", "gmail_cli"]},
+                        "mail_path": {"type": "string", "description": "Optional local .mbox/.eml/.json path for offline sync"},
+                        "standalone": {"type": "boolean", "default": False},
                         "offline": {"type": "boolean", "default": False},
                     },
                 },
@@ -3239,13 +3243,18 @@ class TerminatorMCPServer:
 
         elif name == "art_rl_status":
             self._reject_shell_execution(args)
-            from engine.gmail_h1_rl_ingester import find_gmail_cli_executable, load_live_gmail_rl_priors
+            from engine.gmail_h1_rl_ingester import (
+                find_gmail_cli_executable,
+                get_available_email_rl_backends,
+                load_live_gmail_rl_priors,
+            )
             from engine.openpipe_art_bridge import OpenPipeArtBridge
 
             remote_url = self._parse_strict_str(args, "remote_backend_url", None, allow_empty=True) or None
             probe_ep = bool(self._parse_strict_bool(args, "probe_endpoints", False))
             st = OpenPipeArtBridge().get_status(remote_backend_url=remote_url, probe_endpoints=probe_ep)
             st["gmail_cli_ready"] = bool(find_gmail_cli_executable())
+            st["standalone_email_backends"] = get_available_email_rl_backends()
             st["gmail_h1_rl_priors"] = load_live_gmail_rl_priors()
             return st
 
@@ -3269,10 +3278,16 @@ class TerminatorMCPServer:
 
             q = self._parse_strict_str(args, "query", "from:hackerone.com", allow_empty=False) or "from:hackerone.com"
             max_m = int(self._parse_strict_int(args, "max_messages", 30, min_val=1, max_val=100) or 30)
+            mail_src = self._parse_strict_str(args, "mail_source", "auto", allow_empty=False) or "auto"
+            mail_p = self._parse_strict_str(args, "mail_path", None, allow_empty=True) or None
+            standalone_flag = bool(self._parse_strict_bool(args, "standalone", False))
             offline_flag = bool(self._parse_strict_bool(args, "offline", False))
             return GmailHackerOneRLFeedbackEngine().sync_and_export(
                 query=q,
                 max_messages=max_m,
+                mail_source=mail_src,
+                mail_path=mail_p,
+                standalone=standalone_flag or None,
                 offline=offline_flag,
             )
 
@@ -3601,7 +3616,7 @@ class MCPHttpServer:
             self._httpd = None
 
 
-if __name__ == "__main__":
+def main(argv: Optional[List[str]] = None) -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="HTTP Terminator MCP Server (stdio / Streamable HTTP / Legacy SSE)")
@@ -3610,7 +3625,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1", help="Bind address for HTTP/SSE MCP server (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8790, help="Port for HTTP/SSE MCP server (default: 8790)")
     parser.add_argument("--token", default=None, help="Optional Bearer token for HTTP/SSE authentication")
-    cli_args = parser.parse_args()
+    cli_args = parser.parse_args(argv)
 
     with TerminatorMCPServer(db_path=cli_args.db) as server:
         if cli_args.transport == "stdio":
@@ -3618,3 +3633,7 @@ if __name__ == "__main__":
         else:
             http_srv = MCPHttpServer(server, host=cli_args.host, port=cli_args.port, bearer_token=cli_args.token)
             http_srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

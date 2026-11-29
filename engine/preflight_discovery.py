@@ -1528,21 +1528,30 @@ class LocalSkillDiscoveryAndSafetyGate:
                     search_roots.append((cand, "workspace"))
 
         if include_home_skills:
+            from engine.standalone_runtime import is_standalone_mode
+
+            standalone_active = is_standalone_mode()
             home = Path.home()
-            for rel in (
-                ".claude/skills",
-                ".codex/skills",
-                ".cursor/skills",
-                ".gemini/antigravity/builtin/skills",
-            ):
+            home_rel_dirs: Tuple[str, ...] = (
+                (".claude/skills", ".codex/skills", ".cursor/skills")
+                if standalone_active
+                else (
+                    ".claude/skills",
+                    ".codex/skills",
+                    ".cursor/skills",
+                    ".gemini/antigravity/builtin/skills",
+                )
+            )
+            for rel in home_rel_dirs:
                 cand = home / rel
                 if cand.exists() and cand.is_dir():
                     search_roots.append((cand, "home"))
-            plugins_dir = home / ".gemini" / "config" / "plugins"
-            if plugins_dir.exists() and plugins_dir.is_dir():
-                for skill_dir in plugins_dir.glob("*/skills"):
-                    if skill_dir.is_dir():
-                        search_roots.append((skill_dir, "home"))
+            if not standalone_active:
+                plugins_dir = home / ".gemini" / "config" / "plugins"
+                if plugins_dir.exists() and plugins_dir.is_dir():
+                    for skill_dir in plugins_dir.glob("*/skills"):
+                        if skill_dir.is_dir():
+                            search_roots.append((skill_dir, "home"))
 
         # Deduplicate root directories
         seen_roots: Set[str] = set()

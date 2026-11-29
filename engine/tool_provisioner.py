@@ -889,9 +889,11 @@ class ToolProvisioner:
             )
 
         if tool_id == "semgrep":
+            from engine.standalone_runtime import resolve_python_script_executable
+
             has_pkg = importlib.util.find_spec("semgrep") is not None
-            bin_found = self.find_binary("semgrep")
-            bin_path = str(bin_found) if bin_found else shutil.which("semgrep")
+            bin_found = self.find_binary("semgrep") or resolve_python_script_executable("semgrep", repo_root=self.repo_root)
+            bin_path = str(bin_found) if bin_found else None
             installed = bool(has_pkg or bin_path)
             ver = None
             if has_pkg:
@@ -2585,11 +2587,10 @@ class ToolProvisioner:
         bridge = OpenPipeArtBridge(repo_root=self.repo_root)
         venv_dir = bridge.venv_dir
         try:
-            uv_bin = shutil.which("uv")
-            if not uv_bin:
-                py_scripts = Path(sys.executable).parent / "Scripts" / ("uv.exe" if os.name == "nt" else "uv")
-                if py_scripts.is_file():
-                    uv_bin = str(py_scripts)
+            from engine.standalone_runtime import resolve_python_script_executable
+
+            uv_found = resolve_python_script_executable("uv", repo_root=self.repo_root)
+            uv_bin = str(uv_found) if uv_found else ""
             if not uv_bin:
                 raise FileNotFoundError("`uv` executable not found; install `uv` to create isolated openpipe-art venv.")
 

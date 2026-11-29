@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# RFCHunt zero-PATH standalone CLI launcher for Linux / macOS / WSL.
+# Runs 100% independently without Antigravity, MCP clients, or IDE plugins.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY_BIN=""
+
+if [[ -n "${RFCHUNT_PYTHON:-}" && -x "${RFCHUNT_PYTHON}" ]]; then
+    PY_BIN="${RFCHUNT_PYTHON}"
+elif [[ -x "${SCRIPT_DIR}/.venv/bin/python" ]]; then
+    PY_BIN="${SCRIPT_DIR}/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PY_BIN="$(command -v python3)"
+elif command -v python >/dev/null 2>&1; then
+    PY_BIN="$(command -v python)"
+fi
+
+if [[ -z "${PY_BIN}" ]]; then
+    echo "[!] RFCHunt standalone launcher could not locate python3. Set RFCHUNT_PYTHON or install Python 3.11+." >&2
+    exit 1
+fi
+
+export RFCHUNT_STANDALONE="${RFCHUNT_STANDALONE:-1}"
+exec "${PY_BIN}" -u "${SCRIPT_DIR}/rfc_hunt_swarm.py" "$@"

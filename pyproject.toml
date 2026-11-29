@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rfchunt"
+version = "2.5.0"
+description = "RFCHunt — Standalone Security Auditing, Formal Verification (Z3/Lean 4), Differential Protocol Oracle, and OpenPipe ART RL CLI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "z3-solver>=4.12.0",
+    "semgrep>=1.100.0",
+    "mcp==1.29.0",
+    "opentelemetry-api==1.37.0",
+    "loguru>=0.7.0",
+    "pytest>=8.0.0",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45.0"]
+cisco = ["cisco-ai-mcp-scanner", "cisco-ai-skill-scanner"]
+
+[project.scripts]
+rfchunt = "rfc_hunt_swarm:main"
+rfchunt-mcp = "mcp_server:main"
+
+[tool.setuptools]
+py-modules = [
+    "rfc_hunt_swarm",
+    "mcp_server",
+    "fusion_engine",
+    "ollama_manager",
+    "database",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["engine*"]

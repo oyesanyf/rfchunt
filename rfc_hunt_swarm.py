@@ -7498,6 +7498,7 @@ ALL_MODES = [
     "deep-audit", "deep_audit",
     "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
     "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
+    "doctor", "standalone-doctor", "standalone_doctor",
 ]
 
 
@@ -8232,11 +8233,32 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--android-adb-reverse", dest="android_adb_reverse", action="store_true", default=False, help="Opt-in authorized `adb reverse tcp:<port> tcp:<port>` forwarding into RFCHunt's embedded recording MITM proxy (`--proxy` / `--embedded-proxy`)")
     parser.add_argument("--art-log-trajectories", dest="art_log_trajectories", action="store_true", default=False, help="Log secret-scrubbed OpenPipe ART v0.5.24 GRPO TrajectoryGroups scored strictly by RFCHunt deterministic oracles into reports/art_trajectories/")
     parser.add_argument("--art-export-replay", dest="art_export_replay", type=str, default=None, help="Export recorded SQLite/Dream-RSI replay trees to an OpenPipe ART `.art.jsonl` dataset offline")
-    parser.add_argument("--art-sync-gmail", dest="art_sync_gmail", action="store_true", default=False, help="Read-only sync of HackerOne triage emails via connected `gmail` plugin CLI to dynamically update Bayesian RL priors and export OpenPipe ART GRPO trajectories")
+    parser.add_argument("--art-status", dest="art_status", action="store_true", default=False, help="Print standalone OpenPipe ART GRPO hardware tier, vLLM/Ollama endpoints, isolated venv status, standalone email RL backends, and live HackerOne Bayesian RL priors")
+    parser.add_argument("--art-sync-gmail", dest="art_sync_gmail", action="store_true", default=False, help="Read-only sync of HackerOne triage emails via standalone IMAP, Google Gmail REST API, local .mbox/.eml archive, or optional gmail CLI to dynamically calibrate RL priors and export local NDA-airlocked ART trajectories")
+    parser.add_argument("--art-mail-source", dest="art_mail_source", choices=["auto", "imap", "gmail_api", "mbox", "eml", "json", "gmail_cli"], default="auto", help="Read-only HackerOne email RL transport (default: auto — prefers local archive / IMAP / Gmail REST API; skips gmail_cli in --standalone mode)")
+    parser.add_argument("--art-mail-path", dest="art_mail_path", type=str, default=None, help="Path to local .mbox archive, .eml file/directory, or .json/.jsonl export for 100%% offline HackerOne RL feedback ingestion")
+    parser.add_argument("--art-gmail-token-file", dest="art_gmail_token_file", type=str, default=None, help="Path to standalone Google OAuth2 gmail.readonly token JSON file (default: .rfchunt/gmail_readonly_token.json)")
+    parser.add_argument("--art-gmail-auth", dest="art_gmail_auth", action="store_true", default=False, help="Run standalone interactive loopback OAuth2 setup for strictly read-only Gmail REST API access (zero Antigravity required)")
+    parser.add_argument("--art-gmail-client-secrets", dest="art_gmail_client_secrets", type=str, default=None, help="Path to Google Cloud Desktop OAuth2 client_secret.json for --art-gmail-auth")
     parser.add_argument("--art-gmail-query", dest="art_gmail_query", type=str, default="from:hackerone.com", help="Gmail read-only search query for HackerOne triage feedback emails (default: from:hackerone.com)")
-    parser.add_argument("--art-gmail-max", dest="art_gmail_max", type=int, default=30, help="Maximum HackerOne emails to inspect per read-only Gmail RL sync (default: 30, cap: 100)")
+    parser.add_argument("--art-gmail-max", dest="art_gmail_max", type=int, default=30, help="Maximum HackerOne emails to inspect per read-only RL sync (default: 30, cap: 100)")
     parser.add_argument("--art-train", dest="art_train", action="store_true", default=False, help="Run OpenPipe ART GRPO LoRA training via isolated tools/openpipe-art-venv/ (auto-scales to 16GB/24GB/48GB+ CUDA GPUs or remote ServerlessBackend; export_only on CPU hosts)")
     parser.add_argument("--art-backend-url", dest="art_backend_url", type=str, default=None, help="Optional remote self-hosted OpenPipe ART GPU trainer server URL")
+
+    # Standalone Antigravity-Free CLI Runtime, Readiness Doctor & 100% Direct Tool Parity
+    parser.add_argument("--standalone", dest="standalone_mode", action="store_true", default=False, help="Force strict Antigravity-free standalone CLI mode (RFCHUNT_STANDALONE=1; skips ~/.gemini/* and IDE plugin lookups)")
+    parser.add_argument("--standalone-doctor", "--doctor", dest="standalone_doctor", action="store_true", default=False, help="Run comprehensive 10-pillar Antigravity-free CLI readiness diagnostics (Python, launchers, native tools, Lean 4, Z3, Ollama/vLLM, standalone IMAP/Gmail/mbox RL, ART, HackerOne, 56/56 tool parity)")
+    parser.add_argument("--list-tools", dest="list_standalone_tools", action="store_true", default=False, help="List all 56 RFCHunt tools callable directly from standalone CLI via --call-tool (zero MCP server or Antigravity required)")
+    parser.add_argument("--call-tool", dest="call_standalone_tool", type=str, default=None, help="Invoke ANY RFCHunt tool directly in-process from CLI without MCP or Antigravity (e.g. --call-tool art_rl_status)")
+    parser.add_argument("--tool-args", dest="call_standalone_tool_args", type=str, default="{}", help="JSON object string or @path/to/args.json passed to --call-tool")
+    parser.add_argument("--android-studio-status", dest="android_studio_status", action="store_true", default=False, help="Probe local Android Studio installation, bundled JBR Java, ADB, JADX, Apktool, and Droid-LLM-Hunter readiness standalone")
+    parser.add_argument("--proof-oracle", dest="run_proof_oracle", action="store_true", default=False, help="Run standalone 6-technique Z3 ProofOracleSuite against --findings-json or --folder")
+    parser.add_argument("--cisco-scan-skill", dest="cisco_scan_skill", type=str, default=None, help="Scan an Agent Skill directory or SKILL.md standalone using Cisco AI Defense Skill Scanner")
+    parser.add_argument("--cisco-scan-mcp", dest="cisco_scan_mcp", type=str, default=None, help="Scan an MCP server source file or static JSON schema standalone using Cisco AI Defense MCP Scanner")
+    parser.add_argument("--audit-skill", dest="audit_skill_path", type=str, default=None, help="Run RFCHunt static Agent Skill security audit standalone on a local SKILL.md or skill directory")
+    parser.add_argument("--verify-repair-python", dest="verify_repair_python", type=str, default=None, help="Verify and deterministically auto-repair a local Python file standalone (AST/py_compile)")
+    parser.add_argument("--list-arxiv-detectors", dest="list_arxiv_detectors", action="store_true", default=False, help="List all active ArXiv security research detectors standalone")
+    parser.add_argument("--list-last30days-skills", dest="list_last30days_skills", action="store_true", default=False, help="List all active Last30Days security skills standalone")
     parser.add_argument("--panel-models", dest="panel_models", type=str, default=None, help="Comma-separated arbitrary N-model panel for ModelFusion voting (supports ollama/<tag> mixed with cloud providers)")
     parser.add_argument("--fusion-quorum", dest="fusion_quorum", type=float, default=0.5, help="Quorum threshold (0.34..1.0) for N-model majority consensus in ModelFusion (default: 0.5)")
     parser.add_argument("--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
@@ -8518,8 +8540,17 @@ def parse_swarm_arguments(argv=None):
 def main_swarm(argv=None, caller_profile: str = "swarm"):
     """Primary unified CLI execution entrypoint for rfc_hunt_swarm (and thin compatibility callers)."""
     args = parse_swarm_arguments(argv)
+    if getattr(args, "standalone_mode", False):
+        os.environ["RFCHUNT_STANDALONE"] = "1"
+        args.no_home_skills = True
     if getattr(args, "env_local", None):
         os.environ["RFCHUNT_ENV_LOCAL"] = str(args.env_local)
+    try:
+        from engine.standalone_runtime import load_env_file_defaults
+
+        load_env_file_defaults(getattr(args, "env_local", None) or os.environ.get("RFCHUNT_ENV_LOCAL") or None)
+    except Exception:
+        pass
     if getattr(args, "force_ollama", False):
         os.environ["RFCHUNT_FORCE_OLLAMA"] = "1"
     try:
@@ -8753,24 +8784,244 @@ def main_swarm(argv=None, caller_profile: str = "swarm"):
         srv.serve_forever()
         return
 
-    # Standalone OpenPipe ART RL Sync / Replay Export / Training (--art-sync-gmail / --art-export-replay / --art-train without --all)
+    # Standalone Antigravity-Free Readiness Doctor, Direct Tool Parity & Standalone Utility Commands
+    if getattr(args, "standalone_doctor", False) or active_mode in ("doctor", "standalone-doctor", "standalone_doctor"):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import StandaloneCliDoctor
+
+        diag = StandaloneCliDoctor.run_diagnostics(
+            probe_endpoints=not (os.environ.get("RFCHUNT_OFFLINE") == "1" or getattr(args, "dry_run", False)),
+            db_path=getattr(args, "db", "terminator.db"),
+        )
+        if getattr(args, "as_json", False):
+            render_json(diag)
+        else:
+            print("=" * 75)
+            print("  RFCHUNT STANDALONE CLI DOCTOR (ZERO ANTIGRAVITY REQUIRED)")
+            print("=" * 75)
+            print(f"  Status                 : {diag['status'].upper()}")
+            print(f"  Antigravity Required   : {diag['antigravity_required']}")
+            print(f"  Strict Standalone Mode : {diag['standalone_mode_active']}")
+            print(f"  Python                 : {diag['platform']['python_version']} ({diag['platform']['python_executable']})")
+            print(f"  CLI Launchers Ready    : {sum(1 for v in diag['cli_launchers'].values() if v)}/{len(diag['cli_launchers'])}")
+            print(f"  Lean 4 Modules         : {diag['toolchains'].get('lean4_module_count', 0)} ({diag['toolchains'].get('lean4') or 'not installed'})")
+            print(f"  MCP-to-CLI Tool Parity : {diag['mcp_to_cli_parity'].get('total_tools_accessible_via_cli', 0)} tools via --call-tool")
+            print(f"  Email RL Recommended   : {diag['email_rl_backends'].get('recommended_source', 'unknown')}")
+            print(f"  ART Hardware Tier      : {(diag['openpipe_art_rl'].get('training_tier') or {}).get('mode', 'unknown')}")
+            print("=" * 75)
+        return
+
+    if getattr(args, "list_standalone_tools", False):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import list_standalone_tools
+
+        tools = list_standalone_tools(db_path=getattr(args, "db", "terminator.db"))
+        if getattr(args, "as_json", False):
+            render_json({"status": "completed", "antigravity_required": False, "count": len(tools), "tools": tools})
+        else:
+            print(f"RFCHunt Standalone Direct Tools ({len(tools)} total — zero MCP daemon / zero Antigravity):")
+            for t in tools:
+                print(f"  - {t['name']:44s} {t['description']}")
+        return
+
+    if getattr(args, "call_standalone_tool", None):
+        import json as _json
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        raw_targs = str(getattr(args, "call_standalone_tool_args", "{}") or "{}").strip()
+        try:
+            if raw_targs.startswith("@"):
+                parsed_targs = _json.loads(Path(raw_targs[1:]).read_text(encoding="utf-8"))
+            else:
+                parsed_targs = _json.loads(raw_targs)
+            if not isinstance(parsed_targs, dict):
+                raise ValueError("--tool-args must decode to a JSON object")
+        except Exception as exc:
+            render_json({"status": "error", "error": f"Invalid --tool-args: {exc}"})
+            sys.exit(1)
+        res = invoke_tool_standalone(
+            str(args.call_standalone_tool).strip(),
+            parsed_targs,
+            db_path=getattr(args, "db", "terminator.db"),
+        )
+        render_json(res)
+        if res.get("status") == "error":
+            sys.exit(1)
+        return
+
+    if getattr(args, "android_studio_status", False):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        render_json(
+            invoke_tool_standalone(
+                "android_studio_status",
+                {"include_adb_devices": False},
+                db_path=getattr(args, "db", "terminator.db"),
+            )
+        )
+        return
+
+    if getattr(args, "run_proof_oracle", False):
+        import json as _json
+        from engine.cli_render import render_json
+        from engine.scan_accuracy_gate import ScanAccuracyGate
+
+        if getattr(args, "findings_json", None) and Path(args.findings_json).is_file():
+            raw_f = _json.loads(Path(args.findings_json).read_text(encoding="utf-8"))
+            f_list = raw_f if isinstance(raw_f, list) else (raw_f.get("all_findings") or raw_f.get("findings") or [raw_f])
+            verdicts = [ScanAccuracyGate.evaluate_finding(f) for f in f_list if isinstance(f, dict)]
+            render_json({"status": "completed", "antigravity_required": False, "count": len(verdicts), "verdicts": verdicts})
+        else:
+            from engine.standalone_runtime import invoke_tool_standalone
+
+            render_json(
+                invoke_tool_standalone(
+                    "run_mathematical_proof_oracle",
+                    {"technique": "dolev_yao", "template": "parser_downstream_sink_reachability", "params": {}},
+                    db_path=getattr(args, "db", "terminator.db"),
+                )
+            )
+        return
+
+    if getattr(args, "cisco_scan_skill", None):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        render_json(
+            invoke_tool_standalone(
+                "cisco_scan_agent_skill",
+                {"skill_or_repo_path": str(args.cisco_scan_skill)},
+                db_path=getattr(args, "db", "terminator.db"),
+            )
+        )
+        return
+
+    if getattr(args, "cisco_scan_mcp", None):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        render_json(
+            invoke_tool_standalone(
+                "cisco_scan_mcp_server",
+                {"target": str(args.cisco_scan_mcp)},
+                db_path=getattr(args, "db", "terminator.db"),
+            )
+        )
+        return
+
+    if getattr(args, "audit_skill_path", None):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        render_json(
+            invoke_tool_standalone(
+                "audit_agent_skill_package",
+                {"skill_or_repo_path": str(args.audit_skill_path)},
+                db_path=getattr(args, "db", "terminator.db"),
+            )
+        )
+        return
+
+    if getattr(args, "verify_repair_python", None):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        py_p = Path(str(args.verify_repair_python))
+        if not py_p.is_file():
+            render_json({"status": "error", "error": f"Python file not found: {py_p}"})
+            sys.exit(1)
+        render_json(
+            invoke_tool_standalone(
+                "verify_and_auto_repair_python_code",
+                {
+                    "python_source_code": py_p.read_text(encoding="utf-8", errors="replace"),
+                    "title": py_p.name,
+                },
+                db_path=getattr(args, "db", "terminator.db"),
+            )
+        )
+        return
+
+    if getattr(args, "list_arxiv_detectors", False):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        render_json(invoke_tool_standalone("list_active_arxiv_research_detectors", {}, db_path=getattr(args, "db", "terminator.db")))
+        return
+
+    if getattr(args, "list_last30days_skills", False):
+        from engine.cli_render import render_json
+        from engine.standalone_runtime import invoke_tool_standalone
+
+        render_json(invoke_tool_standalone("list_active_last30days_security_skills", {}, db_path=getattr(args, "db", "terminator.db")))
+        return
+
+    if getattr(args, "art_gmail_auth", False):
+        from engine.cli_render import render_json
+        from engine.gmail_h1_rl_ingester import run_standalone_gmail_oauth_setup
+
+        if not getattr(args, "art_gmail_client_secrets", None):
+            render_json(
+                {
+                    "status": "error",
+                    "error": "Pass --art-gmail-client-secrets <path/to/client_secret.json> to authorize standalone gmail.readonly OAuth2.",
+                }
+            )
+            sys.exit(1)
+        res = run_standalone_gmail_oauth_setup(
+            args.art_gmail_client_secrets,
+            token_file=getattr(args, "art_gmail_token_file", None),
+        )
+        render_json(res)
+        return
+
+    # Standalone OpenPipe ART RL Status / Email Feedback Sync / Replay Export / Training
     if (
-        (getattr(args, "art_sync_gmail", False) or getattr(args, "art_export_replay", None) or getattr(args, "art_train", False))
+        (
+            getattr(args, "art_status", False)
+            or getattr(args, "art_sync_gmail", False)
+            or getattr(args, "art_export_replay", None)
+            or getattr(args, "art_train", False)
+        )
         and not getattr(args, "run_all_scans", False)
     ):
         from engine.cli_render import render_json
-        from engine.gmail_h1_rl_ingester import GmailHackerOneRLFeedbackEngine
+        from engine.gmail_h1_rl_ingester import (
+            GmailHackerOneRLFeedbackEngine,
+            get_available_email_rl_backends,
+            load_live_gmail_rl_priors,
+        )
         from engine.openpipe_art_bridge import DreamReplayToArtExporter, OpenPipeArtBridge
 
         out_dir = getattr(args, "output_dir", None) or "reports"
-        art_out: Dict[str, Any] = {"status": "completed"}
+        art_out: Dict[str, Any] = {"status": "completed", "antigravity_required": False}
         latest_jsonl: Optional[str] = None
+
+        if getattr(args, "art_status", False):
+            bridge = OpenPipeArtBridge()
+            st = bridge.get_status(
+                remote_backend_url=getattr(args, "art_backend_url", None),
+                probe_endpoints=not (os.environ.get("RFCHUNT_OFFLINE") == "1"),
+            )
+            st["standalone_email_backends"] = get_available_email_rl_backends(
+                standalone=bool(getattr(args, "standalone_mode", False)) or None,
+                mail_path=getattr(args, "art_mail_path", None),
+                token_file=getattr(args, "art_gmail_token_file", None),
+            )
+            st["gmail_h1_rl_priors"] = load_live_gmail_rl_priors(out_dir)
+            art_out["art_rl_status"] = st
 
         if getattr(args, "art_sync_gmail", False):
             ing = GmailHackerOneRLFeedbackEngine(reports_dir=out_dir)
             gmail_res = ing.sync_and_export(
                 query=str(getattr(args, "art_gmail_query", "from:hackerone.com") or "from:hackerone.com"),
                 max_messages=int(getattr(args, "art_gmail_max", 30) or 30),
+                mail_source=str(getattr(args, "art_mail_source", "auto") or "auto"),
+                mail_path=getattr(args, "art_mail_path", None),
+                token_file=getattr(args, "art_gmail_token_file", None),
+                standalone=bool(getattr(args, "standalone_mode", False)) or None,
             )
             art_out["gmail_h1_rl_sync"] = gmail_res
             if gmail_res.get("art_jsonl_path"):
@@ -9782,6 +10033,8 @@ def main_swarm(argv=None, caller_profile: str = "swarm"):
         finally:
             bg_ui_server.stop()
 
+
+main = main_swarm
 
 if __name__ == "__main__":
     main_swarm()

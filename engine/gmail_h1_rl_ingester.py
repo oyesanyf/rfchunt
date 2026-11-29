@@ -30,16 +30,29 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import email
+from email import policy as email_policy
+import email.utils
 import hashlib
 import html
+import http.server
+import imaplib
 import json
+import mailbox
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import ssl
 import subprocess
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 
 from engine.openpipe_art_bridge import (
     ART_SCHEMA_VERSION,
@@ -47,6 +60,7 @@ from engine.openpipe_art_bridge import (
     ArtTrajectoryRecord,
     scrub_text_secrets,
 )
+from engine.standalone_runtime import is_standalone_mode, load_env_file_defaults
 
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -462,6 +476,566 @@ def fetch_hackerone_emails_via_gmail_cli(
     return [], None
 
 
+GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+DEFAULT_STANDALONE_GMAIL_TOKEN_PATH = REPO_ROOT / ".rfchunt" / "gmail_readonly_token.json"
+
+
+def _encode_b64url(text: str) -> str:
+    return base64.urlsafe_b64encode(str(text or "").encode("utf-8", errors="replace")).decode("ascii").rstrip("=")
+
+
+def _mime_message_to_gmail_dict(msg: email.message.Message, fallback_id: str) -> Dict[str, Any]:
+    """
+    Converts a standard RFC 5322 `email.message.Message` (from IMAP, `.mbox`, or `.eml`)
+    into the exact normalized dict shape expected by `parse_gmail_h1_message()`.
+    """
+    hdrs: List[Dict[str, str]] = []
+    for hname in ("From", "To", "Subject", "Date", "Message-ID", "In-Reply-To"):
+        val = msg.get(hname)
+        if val is not None:
+            hdrs.append({"name": hname, "value": str(val).strip()})
+
+    raw_mid = str(msg.get("Message-ID") or "").strip()
+    msg_id = (
+        hashlib.sha256(raw_mid.encode("utf-8", errors="replace")).hexdigest()[:24]
+        if raw_mid
+        else str(fallback_id)
+    )
+    raw_ref = str(msg.get("In-Reply-To") or raw_mid or fallback_id).strip()
+    thread_id = hashlib.sha256(raw_ref.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    internal_ms = 0
+    date_val = str(msg.get("Date") or "").strip()
+    if date_val:
+        try:
+            dt = email.utils.parsedate_to_datetime(date_val)
+            if dt is not None:
+                internal_ms = int(dt.timestamp() * 1000)
+        except Exception:
+            internal_ms = 0
+
+    parts: List[Dict[str, Any]] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            disp = str(part.get_content_disposition() or "").lower()
+            if disp == "attachment":
+                continue
+            ctype = str(part.get_content_type() or "text/plain").lower()
+            if ctype not in ("text/plain", "text/html"):
+                continue
+            payload_bytes = part.get_payload(decode=True)
+            if not isinstance(payload_bytes, (bytes, bytearray)):
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            decoded = payload_bytes.decode(charset, errors="replace")
+            parts.append({"mimeType": ctype, "body": {"data": _encode_b64url(decoded)}})
+    else:
+        ctype = str(msg.get_content_type() or "text/plain").lower()
+        payload_bytes = msg.get_payload(decode=True)
+        if isinstance(payload_bytes, (bytes, bytearray)):
+            charset = msg.get_content_charset() or "utf-8"
+            decoded = payload_bytes.decode(charset, errors="replace")
+        else:
+            decoded = str(msg.get_payload() or "")
+        parts.append({"mimeType": ctype, "body": {"data": _encode_b64url(decoded)}})
+
+    snippet = ""
+    if parts:
+        snippet = _decode_b64url(parts[0]["body"]["data"])[:200]
+
+    return {
+        "id": msg_id,
+        "threadId": thread_id,
+        "internalDate": str(internal_ms),
+        "snippet": snippet,
+        "payload": {
+            "headers": hdrs,
+            "parts": parts,
+        },
+    }
+
+
+def fetch_hackerone_emails_via_imap(
+    *,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+    mailbox_name: Optional[str] = None,
+    sender_filter: str = "hackerone.com",
+    max_messages: int = 30,
+    timeout_sec: float = 30.0,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Strictly READ-ONLY standalone IMAP4_SSL fetcher (zero Antigravity / zero extra deps).
+    Uses IMAP `select(mailbox, readonly=True)` (`EXAMINE`) and `BODY.PEEK[]` so messages
+    are NEVER marked as read, modified, moved, or deleted.
+
+    Works with Gmail App Passwords (`imap.gmail.com:993`), Fastmail, Proton Bridge,
+    Outlook/Office365, or any RFC 3501 IMAP4_SSL server.
+    """
+    load_env_file_defaults()
+    imap_host = (host or os.environ.get("RFCHUNT_IMAP_HOST") or "imap.gmail.com").strip()
+    imap_port = int(port or os.environ.get("RFCHUNT_IMAP_PORT") or 993)
+    imap_user = (username or os.environ.get("RFCHUNT_IMAP_USER") or "").strip()
+    imap_pass = (password or os.environ.get("RFCHUNT_IMAP_PASSWORD") or "").strip()
+    imap_box = (mailbox_name or os.environ.get("RFCHUNT_IMAP_MAILBOX") or "INBOX").strip()
+
+    if not imap_user or not imap_pass:
+        return [], (
+            "Standalone IMAP credentials missing. Set RFCHUNT_IMAP_USER and RFCHUNT_IMAP_PASSWORD "
+            "(e.g. a Gmail App Password in .env.local or shell env)."
+        )
+
+    safe_max = max(1, min(100, int(max_messages or 30)))
+    safe_sender = re.sub(r'["\\\r\n]', "", str(sender_filter or "hackerone.com")).strip() or "hackerone.com"
+    if "hackerone" not in safe_sender.lower():
+        safe_sender = "hackerone.com"
+
+    conn: Optional[imaplib.IMAP4_SSL] = None
+    try:
+        ctx = ssl.create_default_context()
+        conn = imaplib.IMAP4_SSL(imap_host, imap_port, ssl_context=ctx, timeout=timeout_sec)
+        conn.login(imap_user, imap_pass)
+        # Protocol-enforced read-only EXAMINE mode — server rejects any write/delete/flag change
+        status_sel, _ = conn.select(imap_box, readonly=True)
+        if status_sel != "OK":
+            return [], f"IMAP read-only select({imap_box!r}) failed: {status_sel}"
+
+        status_s, data = conn.search(None, "FROM", f'"{safe_sender}"')
+        if status_s != "OK" or not data:
+            return [], None
+
+        uid_list = [tok for tok in (data[0] or b"").split() if tok]
+        selected_ids = list(reversed(uid_list[-safe_max:]))
+        messages: List[Dict[str, Any]] = []
+        for raw_id in selected_ids:
+            # BODY.PEEK[] explicitly avoids setting \Seen flag
+            st_f, msg_data = conn.fetch(raw_id, "(BODY.PEEK[])")
+            if st_f != "OK" or not msg_data:
+                continue
+            raw_bytes: Optional[bytes] = None
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    raw_bytes = bytes(part[1])
+                    break
+            if not raw_bytes:
+                continue
+            parsed_msg = email.message_from_bytes(raw_bytes, policy=email_policy.default)
+            messages.append(_mime_message_to_gmail_dict(parsed_msg, f"imap_{raw_id.decode('ascii', 'ignore')}"))
+        return messages, None
+    except Exception as exc:
+        return [], f"Standalone IMAP read-only sync failed ({imap_host}:{imap_port}): {exc}"
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+
+def _load_gmail_api_token_bundle(token_file: Optional[Union[str, Path]] = None) -> Dict[str, str]:
+    load_env_file_defaults()
+    bundle: Dict[str, str] = {}
+    tf = Path(token_file) if token_file else Path(
+        os.environ.get("RFCHUNT_GMAIL_TOKEN_FILE") or str(DEFAULT_STANDALONE_GMAIL_TOKEN_PATH)
+    )
+    if tf.is_file():
+        try:
+            raw = json.loads(tf.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in ("access_token", "refresh_token", "client_id", "client_secret", "token_uri"):
+                    if raw.get(k):
+                        bundle[k] = str(raw[k]).strip()
+        except Exception:
+            pass
+    for env_k, key in (
+        ("RFCHUNT_GMAIL_ACCESS_TOKEN", "access_token"),
+        ("RFCHUNT_GMAIL_REFRESH_TOKEN", "refresh_token"),
+        ("RFCHUNT_GMAIL_CLIENT_ID", "client_id"),
+        ("RFCHUNT_GMAIL_CLIENT_SECRET", "client_secret"),
+    ):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            bundle[key] = val
+    bundle.setdefault("token_uri", "https://oauth2.googleapis.com/token")
+    bundle["_token_file"] = str(tf)
+    return bundle
+
+
+def _refresh_gmail_api_access_token(bundle: Dict[str, str], *, timeout_sec: float = 20.0) -> Tuple[str, Optional[str]]:
+    token_uri = bundle.get("token_uri") or "https://oauth2.googleapis.com/token"
+    parsed = urllib.parse.urlparse(token_uri)
+    if parsed.scheme != "https" or parsed.hostname not in ("oauth2.googleapis.com", "accounts.google.com"):
+        return "", f"Blocked non-Google OAuth token URI: {token_uri!r}"
+
+    form = urllib.parse.urlencode(
+        {
+            "client_id": bundle["client_id"],
+            "client_secret": bundle["client_secret"],
+            "refresh_token": bundle["refresh_token"],
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        token_uri,
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tok = str(data.get("access_token") or "").strip()
+        if not tok:
+            return "", "Google OAuth token refresh response did not contain access_token."
+        return tok, None
+    except Exception as exc:
+        return "", f"Google OAuth2 token refresh failed: {exc}"
+
+
+def fetch_hackerone_emails_via_gmail_api(
+    *,
+    query: str = "from:hackerone.com",
+    max_messages: int = 30,
+    token_file: Optional[Union[str, Path]] = None,
+    timeout_sec: float = 30.0,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Strictly READ-ONLY standalone Google Gmail REST API v1 client (pure Python stdlib
+    `urllib.request` — zero Antigravity, zero external pip packages).
+    Performs ONLY `GET /gmail/v1/users/me/messages` and `GET /gmail/v1/users/me/messages/{id}`
+    under `https://www.googleapis.com/auth/gmail.readonly`.
+    """
+    bundle = _load_gmail_api_token_bundle(token_file=token_file)
+    access_token = bundle.get("access_token", "")
+    has_refresh = bool(bundle.get("refresh_token") and bundle.get("client_id") and bundle.get("client_secret"))
+    if not access_token and has_refresh:
+        access_token, ref_err = _refresh_gmail_api_access_token(bundle, timeout_sec=timeout_sec)
+        if ref_err:
+            return [], ref_err
+    if not access_token:
+        return [], (
+            "Standalone Gmail REST API credentials missing. Set RFCHUNT_GMAIL_ACCESS_TOKEN, "
+            "or RFCHUNT_GMAIL_CLIENT_ID/SECRET/REFRESH_TOKEN, or run `rfchunt --art-gmail-auth`."
+        )
+
+    safe_max = max(1, min(100, int(max_messages or 30)))
+    safe_query = str(query or "from:hackerone.com").strip()
+    if "hackerone" not in safe_query.lower():
+        safe_query = f"from:hackerone.com ({safe_query})"
+
+    def _api_get(path_and_query: str, tok: str) -> Dict[str, Any]:
+        url = f"https://gmail.googleapis.com/gmail/v1/users/me/{path_and_query}"
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    try:
+        list_qs = urllib.parse.urlencode({"q": safe_query, "maxResults": str(safe_max)})
+        try:
+            listing = _api_get(f"messages?{list_qs}", access_token)
+        except urllib.error.HTTPError as he:
+            if he.code == 401 and has_refresh:
+                access_token, ref_err = _refresh_gmail_api_access_token(bundle, timeout_sec=timeout_sec)
+                if ref_err:
+                    return [], ref_err
+                listing = _api_get(f"messages?{list_qs}", access_token)
+            else:
+                raise
+
+        msg_stubs = listing.get("messages") or []
+        out: List[Dict[str, Any]] = []
+        for stub in msg_stubs[:safe_max]:
+            mid = str((stub or {}).get("id") or "").strip()
+            if not mid or not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", mid):
+                continue
+            detail = _api_get(f"messages/{urllib.parse.quote(mid, safe='')}?format=full", access_token)
+            if isinstance(detail, dict):
+                out.append(detail)
+        return out, None
+    except Exception as exc:
+        return [], f"Standalone Gmail REST API read-only fetch failed: {exc}"
+
+
+def run_standalone_gmail_oauth_setup(
+    client_secrets_path: Union[str, Path],
+    *,
+    token_file: Optional[Union[str, Path]] = None,
+    timeout_sec: float = 180.0,
+    open_browser: bool = True,
+) -> Dict[str, Any]:
+    """
+    Standalone CLI interactive OAuth2 loopback authorization helper (zero Antigravity).
+    Requests ONLY `https://www.googleapis.com/auth/gmail.readonly` and saves the local
+    refreshable token JSON to `.rfchunt/gmail_readonly_token.json` (or `--art-gmail-token-file`).
+    """
+    cs_path = Path(client_secrets_path)
+    if not cs_path.is_file():
+        return {"status": "error", "error": f"OAuth client secrets JSON not found: {cs_path}"}
+    try:
+        raw = json.loads(cs_path.read_text(encoding="utf-8"))
+        cfg = raw.get("installed") or raw.get("web") or raw
+        client_id = str(cfg.get("client_id") or "").strip()
+        client_secret = str(cfg.get("client_secret") or "").strip()
+        auth_uri = str(cfg.get("auth_uri") or "https://accounts.google.com/o/oauth2/v2/auth").strip()
+        token_uri = str(cfg.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+        if not client_id or not client_secret:
+            return {"status": "error", "error": "client_secrets JSON must contain client_id and client_secret."}
+    except Exception as exc:
+        return {"status": "error", "error": f"Failed parsing client secrets JSON: {exc}"}
+
+    state_token = secrets.token_urlsafe(24)
+    result_box: Dict[str, str] = {}
+    done_ev = threading.Event()
+
+    class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if (qs.get("state") or [""])[0] != state_token:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"State mismatch. Please retry rfchunt --art-gmail-auth.")
+                return
+            if qs.get("error"):
+                result_box["error"] = str(qs["error"][0])
+            elif qs.get("code"):
+                result_box["code"] = str(qs["code"][0])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"RFCHunt standalone Gmail read-only authorization received. You may close this tab.")
+            done_ev.set()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    auth_qs = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": GMAIL_READONLY_SCOPE,
+            "access_type": "offline",
+            "prompt": "consent",
+            "state": state_token,
+        }
+    )
+    auth_url = f"{auth_uri}?{auth_qs}"
+    try:
+        if open_browser:
+            webbrowser.open(auth_url)
+        else:
+            print(f"[*] Open this URL in your browser to authorize gmail.readonly:\n    {auth_url}")
+        if not done_ev.wait(timeout=timeout_sec):
+            return {"status": "timeout", "auth_url": auth_url, "error": "Timed out waiting for OAuth callback."}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if result_box.get("error") or not result_box.get("code"):
+        return {"status": "error", "error": result_box.get("error") or "Missing OAuth authorization code."}
+
+    form = urllib.parse.urlencode(
+        {
+            "code": result_box["code"],
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        token_uri,
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            tok_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return {"status": "error", "error": f"Token exchange failed: {exc}"}
+
+    out_path = Path(token_file) if token_file else DEFAULT_STANDALONE_GMAIL_TOKEN_PATH
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    saved_obj = {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "token_uri": token_uri,
+        "scope": GMAIL_READONLY_SCOPE,
+        "access_token": str(tok_data.get("access_token") or ""),
+        "refresh_token": str(tok_data.get("refresh_token") or ""),
+    }
+    out_path.write_text(json.dumps(saved_obj, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass
+    return {
+        "status": "completed",
+        "scope": GMAIL_READONLY_SCOPE,
+        "token_file": str(out_path),
+        "has_refresh_token": bool(saved_obj["refresh_token"]),
+        "antigravity_required": False,
+    }
+
+
+def fetch_hackerone_emails_from_local_path(
+    mail_path: Union[str, Path],
+    *,
+    max_messages: int = 100,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    100% OFFLINE standalone HackerOne email loader supporting:
+      - `.mbox` archive files (Google Takeout, Thunderbird, Apple Mail)
+      - Single `.eml` file or directory containing `.eml` files
+      - Local `.json` / `.jsonl` message exports
+    Requires ZERO Antigravity, ZERO network access, and ZERO credentials.
+    """
+    p = Path(mail_path)
+    if not p.exists():
+        return [], f"Local mail archive/path does not exist: {p}"
+
+    safe_max = max(1, min(500, int(max_messages or 100)))
+    messages: List[Dict[str, Any]] = []
+
+    try:
+        if p.is_file():
+            suf = p.suffix.lower()
+            if suf == ".mbox":
+                mbox = mailbox.mbox(str(p))
+                try:
+                    for idx, raw_msg in enumerate(mbox):
+                        if len(messages) >= safe_max:
+                            break
+                        parsed_msg = email.message_from_bytes(bytes(raw_msg), policy=email_policy.default)
+                        messages.append(_mime_message_to_gmail_dict(parsed_msg, f"mbox_{idx}"))
+                finally:
+                    mbox.close()
+                return messages, None
+            if suf == ".eml":
+                parsed_msg = email.message_from_bytes(p.read_bytes(), policy=email_policy.default)
+                return [_mime_message_to_gmail_dict(parsed_msg, f"eml_{p.stem}")], None
+            if suf in (".json", ".jsonl"):
+                raw_txt = p.read_text(encoding="utf-8", errors="replace").strip()
+                if not raw_txt:
+                    return [], None
+                if suf == ".jsonl":
+                    for line in raw_txt.splitlines():
+                        if line.strip() and len(messages) < safe_max:
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                messages.append(obj)
+                    return messages, None
+                parsed = json.loads(raw_txt)
+                if isinstance(parsed, list):
+                    return [m for m in parsed[:safe_max] if isinstance(m, dict)], None
+                if isinstance(parsed, dict):
+                    if isinstance(parsed.get("messages"), list):
+                        return [m for m in parsed["messages"][:safe_max] if isinstance(m, dict)], None
+                    return [parsed], None
+                return [], None
+            return [], f"Unsupported local mail file extension: {p.suffix} (use .mbox, .eml, .json, or .jsonl)"
+
+        if p.is_dir():
+            files = sorted(
+                [f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in (".eml", ".mbox", ".json", ".jsonl")]
+            )
+            for f in files:
+                if len(messages) >= safe_max:
+                    break
+                sub_msgs, err = fetch_hackerone_emails_from_local_path(f, max_messages=safe_max - len(messages))
+                if not err and sub_msgs:
+                    messages.extend(sub_msgs)
+            return messages[:safe_max], None
+    except Exception as exc:
+        return [], f"Failed loading local mail archive {p}: {exc}"
+
+    return [], f"Unable to read mail path: {p}"
+
+
+def get_available_email_rl_backends(
+    *,
+    standalone: Optional[bool] = None,
+    mail_path: Optional[Union[str, Path]] = None,
+    token_file: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Reports all available read-only HackerOne email RL transports (zero Antigravity required)."""
+    load_env_file_defaults()
+    strict_standalone = is_standalone_mode(standalone)
+
+    imap_ready = bool(os.environ.get("RFCHUNT_IMAP_USER") and os.environ.get("RFCHUNT_IMAP_PASSWORD"))
+    bundle = _load_gmail_api_token_bundle(token_file=token_file)
+    gmail_api_ready = bool(
+        bundle.get("access_token")
+        or (bundle.get("refresh_token") and bundle.get("client_id") and bundle.get("client_secret"))
+    )
+    local_path_ready = bool(mail_path and Path(mail_path).exists())
+    gmail_cli_bin = "" if strict_standalone else find_gmail_cli_executable()
+    gmail_cli_ready = bool(gmail_cli_bin)
+
+    recommended = (
+        "local_archive"
+        if local_path_ready
+        else (
+            "imap"
+            if imap_ready
+            else (
+                "gmail_api"
+                if gmail_api_ready
+                else ("gmail_cli" if gmail_cli_ready else "local_archive_or_imap_setup_needed")
+            )
+        )
+    )
+    return {
+        "antigravity_required": False,
+        "standalone_mode": strict_standalone,
+        "recommended_source": recommended,
+        "backends": {
+            "imap": {
+                "ready": imap_ready,
+                "readonly_enforced": "IMAP EXAMINE (select readonly=True) + BODY.PEEK[]",
+                "host": os.environ.get("RFCHUNT_IMAP_HOST", "imap.gmail.com"),
+                "port": int(os.environ.get("RFCHUNT_IMAP_PORT", "993")),
+                "env_vars": ["RFCHUNT_IMAP_USER", "RFCHUNT_IMAP_PASSWORD", "RFCHUNT_IMAP_HOST"],
+            },
+            "gmail_api": {
+                "ready": gmail_api_ready,
+                "readonly_enforced": GMAIL_READONLY_SCOPE,
+                "token_file": bundle.get("_token_file", str(DEFAULT_STANDALONE_GMAIL_TOKEN_PATH)),
+                "setup_command": "rfchunt --art-gmail-auth --art-gmail-client-secrets <client_secret.json>",
+            },
+            "local_mbox_eml": {
+                "ready": True,
+                "path_provided": local_path_ready,
+                "offline_capable": True,
+                "supported_formats": [".mbox", ".eml", ".json", ".jsonl"],
+                "usage": "rfchunt --art-sync-gmail --art-mail-path <archive.mbox|dir>",
+            },
+            "gmail_cli_plugin": {
+                "ready": gmail_cli_ready,
+                "disabled_by_standalone_mode": strict_standalone,
+                "optional_only": True,
+            },
+        },
+    }
+
+
 class GmailHackerOneRLFeedbackEngine:
     """
     Dynamically ingests real HackerOne triage emails from Gmail into:
@@ -588,18 +1162,50 @@ class GmailHackerOneRLFeedbackEngine:
         offline: Optional[bool] = None,
         write_artifacts: bool = True,
         ticket_store_db_path: Optional[Union[str, Path]] = None,
+        mail_source: str = "auto",
+        mail_path: Optional[Union[str, Path]] = None,
+        token_file: Optional[Union[str, Path]] = None,
+        standalone: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
-        Ingests HackerOne emails (from live Gmail CLI or injected `messages_override` for
-        deterministic tests), updates Bayesian RL calibration state, and writes OpenPipe ART
+        Ingests HackerOne emails from ANY standalone read-only source (`imap`, `gmail_api`,
+        local `.mbox`/`.eml`/`.json` archive, optional `gmail_cli` plugin, or injected
+        `messages_override`), updates Bayesian RL calibration state, backfills local SQLite
+        `HackerOneTicketStore`, and writes strictly local NDA-airlocked OpenPipe ART
         `TrajectoryGroup` JSONL datasets.
         """
         is_offline = bool(offline if offline is not None else (os.environ.get("RFCHUNT_OFFLINE") == "1"))
+        strict_standalone = is_standalone_mode(standalone)
+        chosen_source = str(mail_source or "auto").strip().lower()
 
         if messages_override is not None:
             raw_msgs = list(messages_override)
             fetch_err = None
             source_mode = "injected_messages"
+        elif mail_path is not None or chosen_source in ("mbox", "eml", "json", "local"):
+            # Local .mbox/.eml/.json ingestion works 100% offline with zero network/credentials
+            if not mail_path:
+                return {
+                    "status": "error",
+                    "source_mode": "local_archive",
+                    "error": "mail_path is required when mail_source is mbox/eml/json/local.",
+                    "events_parsed": 0,
+                    "new_events_ingested": 0,
+                    "groups_exported": 0,
+                    "trajectories_exported": 0,
+                }
+            raw_msgs, fetch_err = fetch_hackerone_emails_from_local_path(mail_path, max_messages=max_messages)
+            source_mode = "local_archive_readonly"
+            if fetch_err and not raw_msgs:
+                return {
+                    "status": "error",
+                    "source_mode": source_mode,
+                    "error": fetch_err,
+                    "events_parsed": 0,
+                    "new_events_ingested": 0,
+                    "groups_exported": 0,
+                    "trajectories_exported": 0,
+                }
         elif is_offline:
             return {
                 "status": "skipped_offline",
@@ -611,11 +1217,64 @@ class GmailHackerOneRLFeedbackEngine:
                 "calibration_state": self._load_state(),
             }
         else:
-            raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(
-                query=query,
-                max_messages=max_messages,
-            )
-            source_mode = "gmail_cli_readonly"
+            load_env_file_defaults()
+            if chosen_source == "imap":
+                raw_msgs, fetch_err = fetch_hackerone_emails_via_imap(max_messages=max_messages)
+                source_mode = "imap_readonly"
+            elif chosen_source == "gmail_api":
+                raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_api(
+                    query=query,
+                    max_messages=max_messages,
+                    token_file=token_file,
+                )
+                source_mode = "gmail_rest_api_readonly"
+            elif chosen_source == "gmail_cli":
+                if strict_standalone:
+                    return {
+                        "status": "error",
+                        "source_mode": "gmail_cli_blocked_standalone",
+                        "error": (
+                            "gmail_cli plugin transport is disabled in --standalone / RFCHUNT_STANDALONE=1 mode. "
+                            "Use --art-mail-source imap, --art-mail-source gmail_api, or --art-mail-path <archive.mbox>."
+                        ),
+                        "events_parsed": 0,
+                        "new_events_ingested": 0,
+                        "groups_exported": 0,
+                        "trajectories_exported": 0,
+                    }
+                raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages)
+                source_mode = "gmail_cli_readonly"
+            else:
+                # Auto mode: prefer standalone transports (IMAP -> Gmail REST API -> optional gmail_cli)
+                avail = get_available_email_rl_backends(
+                    standalone=strict_standalone,
+                    mail_path=mail_path,
+                    token_file=token_file,
+                )
+                backends = avail.get("backends") or {}
+                if (backends.get("imap") or {}).get("ready"):
+                    raw_msgs, fetch_err = fetch_hackerone_emails_via_imap(max_messages=max_messages)
+                    source_mode = "imap_readonly"
+                elif (backends.get("gmail_api") or {}).get("ready"):
+                    raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_api(
+                        query=query,
+                        max_messages=max_messages,
+                        token_file=token_file,
+                    )
+                    source_mode = "gmail_rest_api_readonly"
+                elif not strict_standalone and (backends.get("gmail_cli_plugin") or {}).get("ready"):
+                    raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages)
+                    source_mode = "gmail_cli_readonly"
+                else:
+                    raw_msgs = []
+                    fetch_err = (
+                        "No standalone HackerOne email RL transport configured. Choose any Antigravity-free option: "
+                        "(1) Set RFCHUNT_IMAP_USER + RFCHUNT_IMAP_PASSWORD (Gmail App Password) in .env.local; "
+                        "(2) Run `rfchunt --art-gmail-auth --art-gmail-client-secrets <client_secret.json>` for Gmail REST API; "
+                        "or (3) Pass `--art-mail-path <export.mbox|eml_dir>` for 100% offline ingestion."
+                    )
+                    source_mode = "standalone_unconfigured"
+
             if fetch_err and not raw_msgs:
                 return {
                     "status": "error",
@@ -820,12 +1479,19 @@ def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict
 
 
 __all__ = [
+    "DEFAULT_STANDALONE_GMAIL_TOKEN_PATH",
+    "GMAIL_READONLY_SCOPE",
     "GmailHackerOneRLFeedbackEngine",
     "HackerOneEmailFeedbackEvent",
     "OUTCOME_REWARDS",
     "classify_h1_email_outcome",
+    "fetch_hackerone_emails_from_local_path",
+    "fetch_hackerone_emails_via_gmail_api",
     "fetch_hackerone_emails_via_gmail_cli",
+    "fetch_hackerone_emails_via_imap",
     "find_gmail_cli_executable",
+    "get_available_email_rl_backends",
     "load_live_gmail_rl_priors",
     "parse_gmail_h1_message",
+    "run_standalone_gmail_oauth_setup",
 ]

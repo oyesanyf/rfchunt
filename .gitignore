@@ -40,6 +40,8 @@ engine/security_skills_catalog/
 .env.*.local
 .env.local.*
 !.env.local.example
+!.env.standalone.example
+.rfchunt/
 .venv/
 env/
 venv/
