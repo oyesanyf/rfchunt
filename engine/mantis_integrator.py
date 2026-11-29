@@ -3284,7 +3284,15 @@ def build_sarif_document(
 
         from engine.epistemic_state import enrich_sarif_result_epistemic
 
-        sarif_lvl = "note" if evidence_lane == "SPECULATIVE_HYPOTHESIS" else _sarif_level(sev)
+        acc_tier = str(item.get("accuracy_tier") or "").strip().upper()
+        sarif_lvl = (
+            "note"
+            if (
+                evidence_lane == "SPECULATIVE_HYPOTHESIS"
+                or acc_tier in ("HARDENING_OR_NON_BOUNDARY", "REFUTED_INACCURATE")
+            )
+            else _sarif_level(sev)
+        )
 
         sarif_entry = {
             "ruleId": rid,
@@ -3314,6 +3322,10 @@ def build_sarif_document(
                 "poe_level": poe_val,
                 "verification_status": ver_status,
                 "finding_tier": tier_label,
+                **({
+                    "accuracy_tier": acc_tier,
+                    "scan_accuracy_gate": item.get("scan_accuracy_gate"),
+                } if item.get("scan_accuracy_gate") else {}),
                 **({
                     "hop_count": item.get("hop_count"),
                     "source_scanners": item.get("source_scanners"),

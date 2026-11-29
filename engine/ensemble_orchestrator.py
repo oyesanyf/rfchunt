@@ -3858,6 +3858,20 @@ class EnsembleOrchestrator:
             )
         except Exception:
             pass
+
+        scan_accuracy_summary: Dict[str, Any] = {}
+        try:
+            from engine.scan_accuracy_gate import ScanAccuracyGate
+
+            acc_res = ScanAccuracyGate.apply_to_findings(
+                preserved,
+                target_root=target_root if os.path.isdir(str(target_root)) else None,
+            )
+            preserved = acc_res["findings"]
+            scan_accuracy_summary = acc_res["summary"]
+        except Exception as exc:
+            logger.debug("ScanAccuracyGate lossless pass warning: %s", exc)
+
         epistemic_summary = {
             "PROVEN_RUNTIME": sum(1 for d in preserved if d.get("epistemic_status") == "PROVEN_RUNTIME"),
             "PROVEN_STATIC_INVARIANT": sum(1 for d in preserved if d.get("epistemic_status") == "PROVEN_STATIC_INVARIANT"),
@@ -3900,6 +3914,7 @@ class EnsembleOrchestrator:
             "zero_findings_dropped": True,
             "accounting_proof": consensus["accounting_proof"],
             "epistemic_summary": epistemic_summary,
+            "scan_accuracy_summary": scan_accuracy_summary,
             "native_binary_summary": ensemble_run.get("native_binary_summary") or {},
             "runtime_capabilities": ensemble_run.get("runtime_capabilities") or {},
             "planner": ensemble_run.get("planner") or {},
@@ -3965,6 +3980,8 @@ class EnsembleOrchestrator:
         return {
             "zero_findings_dropped": True,
             "accounting_proof": consensus["accounting_proof"],
+            "epistemic_summary": epistemic_summary,
+            "scan_accuracy_summary": scan_accuracy_summary,
             "consensus_clusters": consensus["consensus_clusters"],
             "all_findings": preserved,
             "coverage_ledger": coverage_ledger,
