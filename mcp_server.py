@@ -629,6 +629,9 @@ class TerminatorMCPServer:
                         "enable_diff_review": {"type": "boolean", "default": False},
                         "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
                         "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
+                        "enable_droid_llm_hunter": {"type": "boolean", "description": "Optional override for conditional Droid-LLM-Hunter Android APK/Manifest scanning (omitted = auto-conditional on Android targets)"},
+                        "apk_path": {"type": "string", "description": "Optional explicit path to an Android .apk/.xapk/.apks/.aab file"},
+                        "android_package": {"type": "string", "description": "Optional Android package name to pull from an authorized USB ADB device"},
                         "authorized": {"type": "boolean", "default": False},
                         "enable_compliance_map": {"type": "boolean", "default": True},
                         "output_dir": {"type": "string", "default": "reports"},
@@ -1386,6 +1389,44 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "android_studio_status",
+                "description": (
+                    "[Android Studio SDK & Resource Gate Status] Auto-discovers Android Studio, "
+                    "bundled Java 21 JBR, Android SDK (`adb`, `apkanalyzer`, `apksigner`, `sdkmanager`, `emulator`), "
+                    "portable `jadx`/`apktool`/`droid-llm-hunter`, attached USB ADB devices, and dynamic 8 GB RAM "
+                    "resource budgets for `droid_llm_hunter` and `android_emulator` (zero Registry/PATH mutations)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "include_adb_devices": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "run_droid_llm_hunter_scan",
+                "description": (
+                    "[Conditional Droid-LLM-Hunter Android Scanner] Conditionally scans an Android APK, "
+                    "Android source repo (`AndroidManifest.xml` / `network_security_config.xml`), or authorized "
+                    "USB ADB package using `roomkangali/droid-llm-hunter` + Android Studio bundled JBR Java 21 "
+                    "with 8 GB RAM worker clamping and strict Lean 4 epistemic hard caps (LLM-only verdicts "
+                    "stay `UNRESOLVED` / `poe_level <= 2`). Cleanly skips non-Android targets unless `force=True`."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local Android repository/folder path (alias for target_path)"},
+                        "target_path": {"type": "string", "description": "Local Android repository or APK path"},
+                        "apk_path": {"type": "string", "description": "Explicit .apk/.xapk/.apks/.aab file path"},
+                        "android_package": {"type": "string", "description": "Android package name to pull via authorized ADB"},
+                        "force": {"type": "boolean", "default": False},
+                        "authorized": {"type": "boolean", "default": False},
+                        "offline": {"type": "boolean", "default": True},
+                        "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -1913,6 +1954,9 @@ class TerminatorMCPServer:
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
             enable_strix = bool(self._parse_strict_bool(args, "enable_strix", False))
             strix_mode = self._parse_strict_str(args, "strix_mode", "quick") or "quick"
+            enable_dlh = self._parse_strict_bool(args, "enable_droid_llm_hunter", None)
+            apk_path = self._parse_strict_str(args, "apk_path", None, allow_empty=True) or None
+            android_package = self._parse_strict_str(args, "android_package", None, allow_empty=True) or None
             authorized = bool(self._parse_strict_bool(args, "authorized", False))
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
             with _suppress_stdout_to_stderr():
@@ -1923,6 +1967,9 @@ class TerminatorMCPServer:
                     enable_diff_review=enable_diff_review,
                     enable_strix=enable_strix,
                     strix_mode=strix_mode,
+                    enable_droid_llm_hunter=enable_dlh,
+                    apk_path=apk_path,
+                    android_package=android_package,
                     authorized=authorized,
                     enable_compliance_map=enable_compliance_map,
                     auto_install=False,
@@ -3086,6 +3133,63 @@ class TerminatorMCPServer:
                 dry_run=dry_run,
             )
             return {k: v for k, v in res.items() if k != "checklist_markdown"}
+
+        elif name == "android_studio_status":
+            self._reject_shell_execution(args)
+            from engine.android_studio_bridge import discover_android_studio_toolchain, list_adb_devices
+            from engine.ensemble_orchestrator import evaluate_resource_budget
+
+            include_adb = bool(self._parse_strict_bool(args, "include_adb_devices", True))
+            tc = discover_android_studio_toolchain()
+            devices = list_adb_devices(tc) if (include_adb and tc.has_adb) else []
+            return {
+                "toolchain": tc.to_dict(),
+                "adb_devices": devices,
+                "resource_budgets": {
+                    "droid_llm_hunter": evaluate_resource_budget("droid_llm_hunter"),
+                    "android_emulator": evaluate_resource_budget("android_emulator"),
+                },
+            }
+
+        elif name == "run_droid_llm_hunter_scan":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.droid_llm_hunter_bridge import DroidLLMHunterBridge
+
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            target_path = self._parse_strict_str(args, "target_path", folder_arg, allow_empty=True) or None
+            apk_path = self._parse_strict_str(args, "apk_path", None, allow_empty=True) or None
+            android_package = self._parse_strict_str(args, "android_package", None, allow_empty=True) or None
+            force = bool(self._parse_strict_bool(args, "force", False))
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            offline = bool(self._parse_strict_bool(args, "offline", True))
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
+            if dry_run:
+                from engine.android_studio_bridge import detect_android_target_surface, discover_android_studio_toolchain
+
+                surf = detect_android_target_surface(
+                    target_path,
+                    explicit_apk=apk_path,
+                    android_package=android_package,
+                )
+                return {
+                    "tool_id": "droid_llm_hunter",
+                    "status": "dry_run_ready" if (surf["has_android_surface"] or force) else "skipped_no_android_surface",
+                    "conditional_triggered": bool(surf["has_android_surface"] or force),
+                    "android_surface": surf,
+                    "toolchain": discover_android_studio_toolchain().to_dict(),
+                    "findings": [],
+                    "total_findings": 0,
+                }
+            return DroidLLMHunterBridge().run_conditional_scan(
+                target_path,
+                apk_path=apk_path,
+                android_package=android_package,
+                force=force,
+                authorized=authorized,
+                offline=offline,
+                auto_install=False,
+            )
 
         raise ValueError(f"Unknown tool: {name}")
 

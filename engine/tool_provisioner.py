@@ -344,6 +344,38 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         required_for_core=False,
         default_in_setup=False,
     ),
+    ToolSpec(
+        "android_studio_sdk",
+        "Android Studio & Android SDK Toolchain (ADB + Bundled JBR Java 21)",
+        "binary",
+        "Auto-discovers installed Android Studio (bundled JBR Java 21) and Android SDK (adb, apkanalyzer, apksigner, sdkmanager), or provisions portable platform-tools into tools/android/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "jadx",
+        "JADX Android DEX-to-Java Decompiler",
+        "binary",
+        "Portable skylot/jadx v1.5.3 decompiler under tools/jadx/ used by Droid-LLM-Hunter",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "apktool",
+        "Apktool Android Resource & Smali Disassembler",
+        "binary",
+        "Portable Apktool v2.12.1 under tools/apktool/ used by Droid-LLM-Hunter",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "droid_llm_hunter",
+        "Droid-LLM-Hunter Android APK Security Scanner",
+        "repo",
+        "Conditional hybrid SAST + LLM Android APK analyzer (roomkangali/droid-llm-hunter) under tools/droid-llm-hunter/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
 )
 
 ALL_TOOL_IDS: Tuple[str, ...] = tuple(spec.tool_id for spec in TOOL_CATALOG)
@@ -1228,6 +1260,82 @@ class ToolProvisioner:
                 path_or_source=str(rfcs_dir),
                 method="local_cache" if ready else "partial",
                 detail=f"{cached}/{total} Terminator RFCs cached",
+            )
+
+        if tool_id == "android_studio_sdk":
+            from engine.android_studio_bridge import discover_android_studio_toolchain
+
+            tc = discover_android_studio_toolchain(repo_root=self.repo_root)
+            installed = bool(tc.has_adb or tc.has_android_studio)
+            bits = []
+            if tc.android_studio_dir:
+                bits.append(f"studio={tc.android_studio_dir}")
+            if tc.java_exe:
+                bits.append("jbr_java=ok")
+            if tc.adb_exe:
+                bits.append(f"adb={tc.adb_exe}")
+            if tc.apkanalyzer_exe:
+                bits.append("apkanalyzer=ok")
+            if tc.emulator_exe:
+                bits.append("emulator=ok (resource-gated on <12GB RAM)")
+            return ToolStatus(
+                tool_id="android_studio_sdk",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=tc.adb_exe or tc.sdk_root or tc.android_studio_dir or None,
+                method="android_studio_sdk" if tc.has_android_studio else ("portable_platform_tools" if tc.has_adb else "missing"),
+                detail=", ".join(bits) if bits else "Android Studio / SDK not detected yet (install from developer.android.com/studio or run --setup --tools android_studio_sdk)",
+            )
+
+        if tool_id == "jadx":
+            from engine.android_studio_bridge import discover_android_studio_toolchain
+
+            tc = discover_android_studio_toolchain(repo_root=self.repo_root)
+            return ToolStatus(
+                tool_id="jadx",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=bool(tc.jadx_exe),
+                path_or_source=tc.jadx_exe or None,
+                method="portable_tools" if tc.jadx_exe else "missing",
+                detail="JADX ready" if tc.jadx_exe else "Not provisioned under tools/jadx/",
+            )
+
+        if tool_id == "apktool":
+            from engine.android_studio_bridge import discover_android_studio_toolchain
+
+            tc = discover_android_studio_toolchain(repo_root=self.repo_root)
+            ok = bool(tc.apktool_exe or tc.apktool_jar)
+            return ToolStatus(
+                tool_id="apktool",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=ok,
+                path_or_source=tc.apktool_exe or tc.apktool_jar or None,
+                method="portable_tools" if ok else "missing",
+                detail="Apktool ready" if ok else "Not provisioned under tools/apktool/",
+            )
+
+        if tool_id == "droid_llm_hunter":
+            from engine.android_studio_bridge import discover_android_studio_toolchain
+
+            tc = discover_android_studio_toolchain(repo_root=self.repo_root)
+            has_loguru = importlib.util.find_spec("loguru") is not None
+            ok = bool(tc.dlh_script)
+            return ToolStatus(
+                tool_id="droid_llm_hunter",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=ok,
+                path_or_source=tc.dlh_script or None,
+                method="repo_clone" if ok else "missing",
+                detail=(
+                    f"dlh.py ready (loguru={'ok' if has_loguru else 'missing'}, java={'ok' if tc.has_java else 'missing'}, "
+                    f"jadx={'ok' if tc.jadx_exe else 'missing'}, apktool={'ok' if (tc.apktool_exe or tc.apktool_jar) else 'missing'})"
+                    if ok
+                    else "Not cloned under tools/droid-llm-hunter/"
+                ),
             )
 
         return ToolStatus(tool_id=tool_id, display_name=spec.display_name, category=spec.category, installed=False)
@@ -2245,6 +2353,164 @@ class ToolProvisioner:
             installed_now=int(res.get("fetched", 0) or 0) > 0,
         )
 
+    def _safe_extract_zip_bytes(self, zip_bytes: bytes, dest_dir: Path) -> None:
+        """Extracts zip bytes into `dest_dir` with strict zip-slip path containment."""
+        dest_resolved = dest_dir.resolve()
+        dest_resolved.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            for info in zf.infolist():
+                member_name = info.filename
+                if not member_name or member_name.startswith(("/", "\\")) or ".." in Path(member_name).parts:
+                    raise ValueError(f"Unsafe zip member rejected (zip-slip guard): {member_name!r}")
+                target = (dest_resolved / member_name).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise ValueError(f"Zip member escapes destination directory: {member_name!r}")
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+
+    def _install_android_studio_sdk(self) -> ToolStatus:
+        """
+        Auto-discovers installed Android Studio + SDK, and if `adb` is missing downloads
+        official Google Android Platform-Tools into repo-local `tools/android/` (zero Registry/PATH mutation).
+        """
+        from engine.android_studio_bridge import discover_android_studio_toolchain
+
+        tc = discover_android_studio_toolchain(repo_root=self.repo_root)
+        if tc.has_adb:
+            return self.check_tool_status("android_studio_sdk", allow_probes=False)
+        sys_name = platform.system().lower()
+        if sys_name == "windows":
+            pt_url = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+        elif sys_name == "darwin":
+            pt_url = "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
+        else:
+            pt_url = "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+        try:
+            self._trace(f"[*] Provisioning portable Android platform-tools (adb) from {pt_url}...")
+            raw = self._http_download_bytes(pt_url, timeout=180.0)
+            target_root = self.tools_dir / "android"
+            self._safe_extract_zip_bytes(raw, target_root)
+            st = self.check_tool_status("android_studio_sdk", allow_probes=False)
+            st.installed_now = st.installed
+            return st
+        except Exception as exc:
+            return ToolStatus(
+                tool_id="android_studio_sdk",
+                display_name="Android Studio & Android SDK Toolchain (ADB + Bundled JBR Java 21)",
+                category="binary",
+                installed=False,
+                method="failed",
+                error=str(exc),
+            )
+
+    def _install_jadx(self) -> ToolStatus:
+        """Downloads portable JADX v1.5.3 zip into repo-local `tools/jadx/`."""
+        jadx_ver = "1.5.3"
+        jadx_url = f"https://github.com/skylot/jadx/releases/download/v{jadx_ver}/jadx-{jadx_ver}.zip"
+        try:
+            self._trace(f"[*] Provisioning portable JADX v{jadx_ver} into tools/jadx/...")
+            raw = self._http_download_bytes(jadx_url, timeout=180.0)
+            jadx_dir = self.tools_dir / "jadx"
+            self._safe_extract_zip_bytes(raw, jadx_dir)
+            st = self.check_tool_status("jadx", allow_probes=False)
+            st.installed_now = st.installed
+            return st
+        except Exception as exc:
+            return ToolStatus(
+                tool_id="jadx",
+                display_name="JADX Android DEX-to-Java Decompiler",
+                category="binary",
+                installed=False,
+                method="failed",
+                error=str(exc),
+            )
+
+    def _install_apktool(self) -> ToolStatus:
+        """Downloads portable Apktool v2.12.1 jar + local wrapper into repo-local `tools/apktool/`."""
+        apktool_ver = "2.12.1"
+        urls = (
+            f"https://github.com/iBotPeaches/Apktool/releases/download/v{apktool_ver}/apktool_{apktool_ver}.jar",
+            f"https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_{apktool_ver}.jar",
+        )
+        last_err = ""
+        apktool_dir = self.tools_dir / "apktool"
+        apktool_dir.mkdir(parents=True, exist_ok=True)
+        jar_path = apktool_dir / "apktool.jar"
+        for url in urls:
+            try:
+                self._trace(f"[*] Provisioning portable Apktool v{apktool_ver} from {url}...")
+                raw = self._http_download_bytes(url, timeout=180.0)
+                if len(raw) < 1024 or not raw.startswith(b"PK"):
+                    raise ValueError("Downloaded Apktool artifact is not a valid JAR archive.")
+                jar_path.write_bytes(raw)
+                bat_path = apktool_dir / "apktool.bat"
+                bat_path.write_text(
+                    '@echo off\r\nif defined JAVA_HOME (\r\n  "%JAVA_HOME%\\bin\\java.exe" -Xmx1024m -jar "%~dp0apktool.jar" %*\r\n) else (\r\n  java -Xmx1024m -jar "%~dp0apktool.jar" %*\r\n)\r\n',
+                    encoding="utf-8",
+                )
+                sh_path = apktool_dir / "apktool"
+                sh_path.write_text(
+                    '#!/bin/sh\nJAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"\nexec "$JAVA_BIN" -Xmx1024m -jar "$(dirname "$0")/apktool.jar" "$@"\n',
+                    encoding="utf-8",
+                )
+                try:
+                    sh_path.chmod(sh_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                except OSError:
+                    pass
+                st = self.check_tool_status("apktool", allow_probes=False)
+                st.installed_now = st.installed
+                return st
+            except Exception as exc:
+                last_err = str(exc)
+        return ToolStatus(
+            tool_id="apktool",
+            display_name="Apktool Android Resource & Smali Disassembler",
+            category="binary",
+            installed=False,
+            method="failed",
+            error=last_err or "Apktool download failed",
+        )
+
+    def _install_droid_llm_hunter(self) -> ToolStatus:
+        """
+        Shallow-clones `roomkangali/droid-llm-hunter` into repo-local `tools/droid-llm-hunter/`
+        and installs only missing lightweight runtime dependency (`loguru`) without disturbing
+        RFCHunt's pinned `mcp==1.29.0` / `opentelemetry-api==1.37.0` packages.
+        """
+        dlh_dir = self.tools_dir / "droid-llm-hunter"
+        dlh_script = dlh_dir / "dlh.py"
+        try:
+            if not dlh_script.is_file():
+                git_bin = shutil.which("git")
+                if not git_bin:
+                    raise FileNotFoundError("git executable not found to clone roomkangali/droid-llm-hunter.")
+                self._trace("[*] Cloning roomkangali/droid-llm-hunter into tools/droid-llm-hunter/...")
+                self.tools_dir.mkdir(parents=True, exist_ok=True)
+                proc = _run_quiet_subprocess(
+                    [git_bin, "clone", "--depth", "1", "--no-tags", "https://github.com/roomkangali/droid-llm-hunter.git", str(dlh_dir)],
+                    timeout=180,
+                )
+                if proc.returncode != 0 or not dlh_script.is_file():
+                    raise RuntimeError(f"git clone failed: {(proc.stderr or proc.stdout).strip()[:240]}")
+            if importlib.util.find_spec("loguru") is None:
+                self._install_python_packages([("loguru", "loguru>=0.7.2")], "loguru", "loguru (Droid-LLM-Hunter logger)")
+            st = self.check_tool_status("droid_llm_hunter", allow_probes=False)
+            st.installed_now = st.installed
+            return st
+        except Exception as exc:
+            return ToolStatus(
+                tool_id="droid_llm_hunter",
+                display_name="Droid-LLM-Hunter Android APK Security Scanner",
+                category="repo",
+                installed=False,
+                method="failed",
+                error=str(exc),
+            )
+
     # ------------------------------------------------------------------
     # Public Provisioning Entrypoints
     # ------------------------------------------------------------------
@@ -2347,6 +2613,14 @@ class ToolProvisioner:
             res = self._install_docker_scanners()
         elif tool_id == "strix":
             res = self._install_strix()
+        elif tool_id == "android_studio_sdk":
+            res = self._install_android_studio_sdk()
+        elif tool_id == "jadx":
+            res = self._install_jadx()
+        elif tool_id == "apktool":
+            res = self._install_apktool()
+        elif tool_id == "droid_llm_hunter":
+            res = self._install_droid_llm_hunter()
         else:
             res = current
 

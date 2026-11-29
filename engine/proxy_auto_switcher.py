@@ -83,6 +83,13 @@ _WAF_HEADER_KEYS = frozenset({
     "x-cdn",
 })
 
+_ANDROID_PROXY_FINDING_RX = re.compile(
+    r"(?:DLH-NSC-|DLH-MANIFEST-CLEARTEXT|network_security_config|cleartext|"
+    r"trusts_user_ca|webview|ssl[-_ ]?pin|tls|oauth|deep[- ]?link|custom[- ]?uri|"
+    r"CWE-319|CWE-295)",
+    re.IGNORECASE,
+)
+
 _NON_PROXY_KERNEL_EXTS = frozenset({".c", ".h", ".ko", ".te", ".dts", ".dtsi"})
 
 
@@ -109,12 +116,14 @@ class ProxySwitchDecision:
     auto_activated: bool
     activate_loopback_proxy_fuzz: bool = False
     activate_embedded_mitm_proxy: bool = False
+    activate_android_adb_reverse: bool = False
     resolved_proxy_target: Optional[str] = None
     recommended_cli_flags: List[str] = field(default_factory=list)
     trigger_signals: List[str] = field(default_factory=list)
     suppressed_reasons: List[str] = field(default_factory=list)
     discovered_proxy_files: List[str] = field(default_factory=list)
     compiled_proxy_entrypoint: str = ""
+    android_surface: Dict[str, Any] = field(default_factory=dict)
     evidence_upgrade_rationale: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -202,6 +211,10 @@ class ProxySwitchAdvisor:
         offline: bool = False,
         auto_proxy_enabled: bool = True,
         observed_http_signals: Optional[Dict[str, Any]] = None,
+        explicit_apk: Optional[Union[str, Path]] = None,
+        android_package: Optional[str] = None,
+        android_adb_reverse: bool = False,
+        droid_llm_hunter_result: Optional[Dict[str, Any]] = None,
     ) -> ProxySwitchDecision:
         triggers: List[str] = []
         suppressed: List[str] = []
@@ -283,6 +296,7 @@ class ProxySwitchAdvisor:
 
         # ------------------------------------------------------------------
         # Track 2: Embedded Recording MITM Proxy (`--embedded-proxy`)
+        #          + Android Mobile Proxy Track (`--android-adb-reverse`)
         # ------------------------------------------------------------------
         mitm_signals: List[str] = []
         has_host = bool(target_host and str(target_host).strip())
@@ -290,8 +304,58 @@ class ProxySwitchAdvisor:
         target_permitted = bool(authorized or is_loopback_host)
         obs = dict(observed_http_signals or {})
 
+        android_surface: Dict[str, Any] = {}
+        try:
+            from engine.android_studio_bridge import detect_android_target_surface
+
+            android_surface = detect_android_target_surface(
+                repo_path,
+                explicit_apk=explicit_apk,
+                android_package=android_package,
+            )
+        except Exception:
+            android_surface = {"has_android_surface": False}
+
+        dlh_hints = dict((droid_llm_hunter_result or {}).get("proxy_hints") or {})
+        dlh_network_findings = 0
+        for f in list(findings or ()) + list((droid_llm_hunter_result or {}).get("findings") or ()):
+            if not isinstance(f, dict):
+                continue
+            blob = " ".join([
+                str(f.get("rule_id") or ""),
+                str(f.get("title") or ""),
+                str(f.get("cwe") or ""),
+                str(f.get("description") or ""),
+            ])
+            if _ANDROID_PROXY_FINDING_RX.search(blob):
+                dlh_network_findings += 1
+
+        has_android_surface = bool(android_surface.get("has_android_surface")) and not repo_info["is_kernel_only_repo"]
+        has_android_api_signals = bool(
+            has_android_surface
+            and (
+                bool(android_surface.get("api_base_urls"))
+                or bool(android_surface.get("network_security_configs"))
+                or bool(android_surface.get("custom_uri_schemes"))
+                or bool(dlh_hints.get("api_base_urls"))
+                or bool(dlh_hints.get("cleartext_permitted"))
+                or bool(dlh_hints.get("trusts_user_ca"))
+                or bool(dlh_hints.get("custom_uri_schemes"))
+                or bool(android_package)
+                or bool(android_adb_reverse)
+                or dlh_network_findings > 0
+                or has_host
+            )
+        )
+
         if explicit_embedded_proxy:
             mitm_signals.append("explicit_embedded_proxy")
+        if has_android_api_signals:
+            mitm_signals.append("android_mobile_app_api_surface")
+            if android_adb_reverse:
+                mitm_signals.append("android_adb_reverse_requested")
+            if dlh_network_findings > 0:
+                mitm_signals.append(f"android_network_or_tls_leads({dlh_network_findings})")
         if has_host:
             if auth_profiles:
                 mitm_signals.append("multi_account_auth_profiles_need_traffic_receipts")
@@ -315,6 +379,7 @@ class ProxySwitchAdvisor:
 
         wants_mitm = False
         activate_mitm = False
+        activate_adb_reverse = False
         if mitm_signals:
             if automated_scanning_prohibited:
                 suppressed.append("blocked_by_roe_automated_scanning_prohibited")
@@ -327,10 +392,19 @@ class ProxySwitchAdvisor:
                     suppressed.append("remote_target_requires_authorized_flag")
                 elif offline and has_host and not is_loopback_host:
                     suppressed.append("offline_mode_blocks_remote_mitm")
-                elif not dry_run and not is_deny and (eff_auto_enabled or explicit_embedded_proxy):
+                elif has_android_api_signals and not has_host and not explicit_embedded_proxy and not android_adb_reverse:
+                    suppressed.append("android_device_or_host_required_for_live_mitm")
+                elif android_adb_reverse and not authorized:
+                    suppressed.append("android_adb_reverse_requires_authorized_flag")
+                elif not dry_run and not is_deny and (eff_auto_enabled or explicit_embedded_proxy or android_adb_reverse):
                     activate_mitm = True
+                    if android_adb_reverse and authorized:
+                        activate_adb_reverse = True
                 rec_flags.append("--embedded-proxy")
-                if has_host and not target_permitted:
+                if has_android_api_signals:
+                    rec_flags.append("--android-adb-reverse")
+                    rec_flags.append("--droid-llm-hunter")
+                if (has_host and not target_permitted) or (android_adb_reverse and not authorized):
                     rec_flags.append("--authorized")
 
         # ------------------------------------------------------------------
@@ -350,7 +424,7 @@ class ProxySwitchAdvisor:
 
         if proxy_mode == "both":
             rationale = (
-                "Target combines local HTTP proxy/framing code with an authorized live web/API surface: "
+                "Target combines local HTTP proxy/framing code with an authorized live web/API or Android mobile surface: "
                 "use `--proxy` for 3-trial loopback RFC 9112 fuzzing AND `--embedded-proxy` to record "
                 "rate-limited HTTP traffic receipts (`traffic_id`) required for Level 3 `PROVEN_RUNTIME` (`POE=3`)."
             )
@@ -358,6 +432,12 @@ class ProxySwitchAdvisor:
             rationale = (
                 "Repository exposes HTTP proxy/request-framing trust boundaries: switching to `--proxy` "
                 "upgrades static Level 1 framing leads to deterministic 3-trial loopback `PROVEN_RUNTIME` (`POE=3`)."
+            )
+        elif proxy_mode == "embedded_mitm_proxy" and has_android_api_signals and not has_host:
+            rationale = (
+                "Android mobile surface exposes HTTP APIs, network_security_config, or OAuth URI schemes: "
+                "pair `--droid-llm-hunter` with `--embedded-proxy --android-adb-reverse --authorized` to route "
+                "authorized USB ADB device traffic into `LocalRecordingMITMProxy` for `PROVEN_RUNTIME` (`POE=3`) receipts."
             )
         elif proxy_mode == "embedded_mitm_proxy":
             rationale = (
@@ -378,12 +458,14 @@ class ProxySwitchAdvisor:
             auto_activated=auto_activated,
             activate_loopback_proxy_fuzz=activate_loopback,
             activate_embedded_mitm_proxy=activate_mitm,
+            activate_android_adb_reverse=activate_adb_reverse,
             resolved_proxy_target=resolved_proxy_target,
             recommended_cli_flags=dedup_flags,
             trigger_signals=list(dict.fromkeys(triggers)),
             suppressed_reasons=list(dict.fromkeys(suppressed)),
             discovered_proxy_files=list(repo_info["proxy_files"]),
             compiled_proxy_entrypoint=str(repo_info["compiled_entrypoint"]),
+            android_surface=android_surface if has_android_surface else {},
             evidence_upgrade_rationale=rationale,
         )
 

@@ -152,6 +152,22 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "docker_required": False,
         "description": "ProVerif symbolic Dolev-Yao protocol verifier (falls back to in-process Z3 Dolev-Yao oracle)",
     },
+    "droid_llm_hunter": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 0.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 1.5,
+        "docker_required": False,
+        "description": "Conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter) Android APK/Manifest analyzer (clamps workers=1 on <=8GB RAM)",
+    },
+    "android_emulator": {
+        "min_total_ram_gb": 11.5,
+        "min_free_ram_gb": 4.0,
+        "min_cpu_cores": 4,
+        "min_free_disk_gb": 10.0,
+        "docker_required": False,
+        "description": "Android Studio AVD Emulator (dynamically gated on <=8GB laptops; use physical USB ADB device instead)",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
@@ -623,6 +639,7 @@ class RuntimeCapabilityProbe:
             "local_diff_review": "claude_cli_or_local_ollama" if binaries["claude"] else "local_ollama",
             "docker_engines": "available" if docker_daemon else "skipped_no_docker",
             "pyrit_eval": "native_python_opt_in" if pyrit_installed else "opt_in_not_installed",
+            "droid_llm_hunter": "conditional_android_hybrid_or_static",
             "strix": (
                 "docker_native_ready"
                 if (strix_eligible and strix_installed)
@@ -715,6 +732,9 @@ class IntelligentEnsemblePlanner:
         enable_codex_review: bool = False,
         enable_codeql: bool = True,
         enable_strix: bool = False,
+        enable_droid_llm_hunter: Optional[bool] = None,
+        apk_path: Optional[str] = None,
+        android_package: Optional[str] = None,
     ) -> Dict[str, Any]:
         root = Path(target_path).resolve()
         files = _walk_target_files(root) if root.exists() else []
@@ -875,12 +895,47 @@ class IntelligentEnsemblePlanner:
             ),
         ]
 
+        from engine.android_studio_bridge import detect_android_target_surface
+
+        android_surface = detect_android_target_surface(
+            root,
+            explicit_apk=apk_path,
+            android_package=android_package,
+        )
+        dlh_budget = capabilities.resource_budgets.get("droid_llm_hunter") or evaluate_resource_budget("droid_llm_hunter")
+        dlh_default_on = bool(
+            (enable_droid_llm_hunter is True or (enable_droid_llm_hunter is None and android_surface["has_android_surface"]))
+            and bool(dlh_budget.get("eligible", True))
+        )
+        tool_specs.append(
+            (
+                "droid_llm_hunter",
+                dlh_default_on,
+                (
+                    f"Conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter): "
+                    f"android_surface={android_surface['has_android_surface']} "
+                    f"(signals={android_surface['android_signals']}), "
+                    f"resource_eligible={dlh_budget.get('eligible', True)}."
+                ),
+            )
+        )
+
         for tid, default_on, rationale in tool_specs:
             enabled, reason = _should_enable(tid, default_on=default_on)
             strix_requested = bool(enable_strix or (allow_subset is not None and "strix" in allow_subset))
             if tid == "strix" and strix_requested and not capabilities.strix_resource_eligible:
                 enabled = False
                 reason = "gated_insufficient_resources:" + ",".join(capabilities.strix_resource_reasons or ["docker_or_ram"])
+            if tid == "droid_llm_hunter":
+                if enable_droid_llm_hunter is False:
+                    enabled = False
+                    reason = "disabled_by_flag"
+                elif not android_surface["has_android_surface"] and enable_droid_llm_hunter is not True and not (allow_subset and "droid_llm_hunter" in allow_subset):
+                    enabled = False
+                    reason = "conditional_no_android_surface"
+                elif enabled and not dlh_budget.get("eligible", True):
+                    enabled = False
+                    reason = "gated_insufficient_resources:" + ",".join(dlh_budget.get("reasons") or ["ram_or_disk"])
             scheduled.append({
                 "tool_id": tid,
                 "enabled": enabled,
@@ -898,6 +953,7 @@ class IntelligentEnsemblePlanner:
             "iac_files_count": len(iac_files),
             "skill_files_count": len(skill_files),
             "has_git": has_git,
+            "android_surface": android_surface,
             "scheduled_scanners": scheduled,
             "conditional_resource_gated": dict(CONDITIONAL_RESOURCE_GATED_TOOLS),
             "excluded_paid_or_heavy": dict(EXCLUDED_PAID_OR_HEAVY_TOOLS),
@@ -3411,6 +3467,7 @@ class ScannerRegistry:
         RegisteredScanner("codex_security", "OpenAI Codex Security Reviewer (Opt-In CLI)", "Apache-2.0", "ai_code_review", False),
         RegisteredScanner("pyrit_eval", "Microsoft PyRIT Defensive Eval (Loopback Opt-In)", "MIT", "llm_safety_eval", False),
         RegisteredScanner("strix", "Strix Autonomous Security Agent (Docker + Resource-Gated Opt-In)", "Apache-2.0", "autonomous_agent_dast", False),
+        RegisteredScanner("droid_llm_hunter", "Conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter Android APK/Manifest)", "MIT", "android_mobile_sast", False),
     )
 
     def __init__(self) -> None:
@@ -3592,6 +3649,46 @@ class EnsembleConsensusEngine:
         }
 
 
+class DroidLLMHunterAdapter:
+    """Conditional native adapter for `roomkangali/droid-llm-hunter` + Android Studio SDK."""
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        apk_path: Optional[str] = None,
+        android_package: Optional[str] = None,
+        force: bool = False,
+        authorized: bool = False,
+        offline: bool = True,
+        auto_install: bool = False,
+    ) -> Dict[str, Any]:
+        from engine.droid_llm_hunter_bridge import DroidLLMHunterBridge
+
+        res = DroidLLMHunterBridge().run_conditional_scan(
+            target_path,
+            apk_path=apk_path,
+            android_package=android_package,
+            force=force,
+            authorized=authorized,
+            offline=offline,
+            auto_install=auto_install,
+        )
+        return {
+            "tool_id": "droid_llm_hunter",
+            "status": res.get("status", "completed"),
+            "mode": res.get("filter_mode", "conditional_android"),
+            "conditional_triggered": bool(res.get("conditional_triggered", False)),
+            "android_surface": res.get("android_surface") or {},
+            "proxy_hints": res.get("proxy_hints") or {},
+            "toolchain": res.get("toolchain") or {},
+            "total_findings": int(res.get("total_findings") or 0),
+            "findings": list(res.get("findings") or []),
+            "elapsed_sec": float(res.get("elapsed_sec") or 0.0),
+        }
+
+
 # ==============================================================================
 # 6. Top-Level Ensemble Orchestrator
 # ==============================================================================
@@ -3631,6 +3728,9 @@ class EnsembleOrchestrator:
         enable_strix: bool = False,
         strix_mode: str = "quick",
         strix_instruction: Optional[str] = None,
+        enable_droid_llm_hunter: Optional[bool] = None,
+        apk_path: Optional[str] = None,
+        android_package: Optional[str] = None,
         authorized: bool = False,
         hybrid_panel: bool = False,
         auto_install: bool = True,
@@ -3654,6 +3754,13 @@ class EnsembleOrchestrator:
                 if docker_budget["eligible"] and enable_strix:
                     prov.ensure_docker_if_resources_available(auto_install=True, auto_start=True)
                     prov_ids.append("strix")
+                from engine.android_studio_bridge import detect_android_target_surface as _det_android
+
+                if enable_droid_llm_hunter is not False and (
+                    enable_droid_llm_hunter is True
+                    or _det_android(target_path, explicit_apk=apk_path, android_package=android_package)["has_android_surface"]
+                ):
+                    prov_ids.extend(["android_studio_sdk", "jadx", "apktool", "droid_llm_hunter"])
                 provision_summary = prov.ensure_all(
                     tool_ids=prov_ids,
                     include_docker=bool(docker_budget["eligible"]),
@@ -3673,6 +3780,9 @@ class EnsembleOrchestrator:
             enable_codex_review=enable_codex_review,
             enable_codeql=enable_codeql,
             enable_strix=enable_strix,
+            enable_droid_llm_hunter=enable_droid_llm_hunter,
+            apk_path=apk_path,
+            android_package=android_package,
         )
 
         enabled_ids = {s["tool_id"] for s in plan["scheduled_scanners"] if s["enabled"]}
@@ -3738,6 +3848,16 @@ class EnsembleOrchestrator:
                 authorized=authorized,
                 reports_dir=self.reports_dir,
                 use_native_binary=allow_native,
+            )
+        if "droid_llm_hunter" in enabled_ids:
+            tasks["droid_llm_hunter"] = lambda: DroidLLMHunterAdapter.run(
+                target_path,
+                apk_path=apk_path,
+                android_package=android_package,
+                force=bool(enable_droid_llm_hunter is True),
+                authorized=authorized,
+                offline=is_offline,
+                auto_install=bool(auto_install and not is_offline),
             )
 
         for s_entry in plan["scheduled_scanners"]:
@@ -4008,6 +4128,9 @@ class EnsembleOrchestrator:
         enable_strix: bool = False,
         strix_mode: str = "quick",
         strix_instruction: Optional[str] = None,
+        enable_droid_llm_hunter: Optional[bool] = None,
+        apk_path: Optional[str] = None,
+        android_package: Optional[str] = None,
         authorized: bool = False,
         enable_cloudflare_audit: bool = True,
         enable_compliance_map: bool = True,
@@ -4028,6 +4151,9 @@ class EnsembleOrchestrator:
             enable_strix=enable_strix,
             strix_mode=strix_mode,
             strix_instruction=strix_instruction,
+            enable_droid_llm_hunter=enable_droid_llm_hunter,
+            apk_path=apk_path,
+            android_package=android_package,
             authorized=authorized,
             hybrid_panel=hybrid_panel,
             auto_install=auto_install,
@@ -4056,6 +4182,7 @@ __all__ = [
     "CodeQLNativeAdapter",
     "CodexSecurityAdapter",
     "ComplianceControlMapper",
+    "DroidLLMHunterAdapter",
     "EXCLUDED_PAID_OR_HEAVY_TOOLS",
     "EnsembleConsensusEngine",
     "EnsembleOrchestrator",

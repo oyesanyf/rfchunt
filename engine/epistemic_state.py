@@ -72,6 +72,7 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "aiscan_native",
     "raptor_native",
     "codeql_native",
+    "dlh_sast_android",
     "deterministic_static",
 })
 

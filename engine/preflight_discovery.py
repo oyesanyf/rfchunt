@@ -2199,6 +2199,24 @@ class PreflightDiscoveryEngine:
 
         from engine.proxy_auto_switcher import evaluate_proxy_switch
 
+        android_toolchain_info: Dict[str, Any] = {}
+        android_surface_info: Dict[str, Any] = {"has_android_surface": False}
+        dlh_budget_info: Dict[str, Any] = {}
+        try:
+            from engine.android_studio_bridge import (
+                detect_android_target_surface,
+                discover_android_studio_toolchain,
+            )
+            from engine.ensemble_orchestrator import evaluate_resource_budget
+
+            android_toolchain_info = discover_android_studio_toolchain().to_dict()
+            android_surface_info = detect_android_target_surface(
+                target_path if (target_path and os.path.exists(str(target_path))) else None
+            )
+            dlh_budget_info = evaluate_resource_budget("droid_llm_hunter")
+        except Exception:
+            pass
+
         proxy_decision = evaluate_proxy_switch(
             repo_path=target_path if (target_path and os.path.isdir(str(target_path))) else None,
             target_host=target_host,
@@ -2207,6 +2225,19 @@ class PreflightDiscoveryEngine:
             offline=not should_run_live,
         ).to_dict()
         scanner_plan["proxy_switch"] = proxy_decision
+        scanner_plan["android_toolchain"] = android_toolchain_info
+        scanner_plan["droid_llm_hunter_conditional"] = {
+            "has_android_surface": bool(android_surface_info.get("has_android_surface")),
+            "android_signals": list(android_surface_info.get("android_signals") or []),
+            "apk_count": len(android_surface_info.get("apk_paths") or []),
+            "resource_eligible": bool(dlh_budget_info.get("eligible", True)),
+            "will_activate": bool(
+                android_surface_info.get("has_android_surface") and dlh_budget_info.get("eligible", True)
+            ),
+            "java_ready": bool(android_toolchain_info.get("has_java")),
+            "adb_ready": bool(android_toolchain_info.get("has_adb")),
+            "studio_installed": bool(android_toolchain_info.get("has_android_studio")),
+        }
 
         checklist: Dict[str, Any] = {
             "status": "dry_run_preflight_ready" if dry_run else "completed",
@@ -2497,6 +2528,7 @@ class PreflightDiscoveryEngine:
 
         plan = checklist.get("recommended_scanner_plan") or {}
         ps = checklist.get("proxy_switch_decision") or plan.get("proxy_switch") or {}
+        dlh_c = plan.get("droid_llm_hunter_conditional") or {}
         lines.extend([
             "",
             "## 7. Adaptive `--all` Scanner Steering Plan",
@@ -2506,6 +2538,7 @@ class PreflightDiscoveryEngine:
             f"- **PQC Audit Enabled:** `{plan.get('enable_pqc_audit', False)}`",
             f"- **Recommended Nuclei Tags:** `{', '.join(plan.get('recommended_nuclei_tags') or []) or 'none'}`",
             f"- **Auto `--proxy` Switch Mode:** `{ps.get('proxy_mode', 'none')}` (switch=`{ps.get('should_switch_to_proxy', False)}`, flags=`{' '.join(ps.get('recommended_cli_flags') or []) or 'none'}`)",
+            f"- **Android Studio / Conditional `Droid-LLM-Hunter`:** `android_surface={dlh_c.get('has_android_surface', False)}`, `will_activate={dlh_c.get('will_activate', False)}`, `studio={dlh_c.get('studio_installed', False)}`, `java={dlh_c.get('java_ready', False)}`, `adb={dlh_c.get('adb_ready', False)}`",
             "",
         ])
         return "\n".join(lines)

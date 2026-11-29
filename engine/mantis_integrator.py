@@ -3923,6 +3923,10 @@ def run_unified_all_scans(
     fusion_quorum: float = 0.5,
     hybrid_panel: Optional[bool] = None,
     fallback_timeout: Optional[float] = None,
+    enable_droid_llm_hunter: Optional[bool] = None,
+    apk_path: Optional[str] = None,
+    android_package: Optional[str] = None,
+    android_adb_reverse: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute ALL integrated RFCHunt security scanners against `--repo`, `--path`, or remote `--host` in one pass,
@@ -4378,6 +4382,51 @@ def run_unified_all_scans(
         "total_findings": 0,
         "findings": [],
     }
+    droid_llm_hunter_res: Dict[str, Any] = {
+        "tool_id": "droid_llm_hunter",
+        "status": "disabled" if enable_droid_llm_hunter is False else "skipped_no_android_surface",
+        "conditional_triggered": False,
+        "android_surface": {},
+        "proxy_hints": {},
+        "total_findings": 0,
+        "findings": [],
+    }
+
+    def _run_droid_llm_hunter_task(scan_root: Optional[str]) -> Dict[str, Any]:
+        if enable_droid_llm_hunter is False:
+            return {
+                "tool_id": "droid_llm_hunter",
+                "status": "disabled",
+                "conditional_triggered": False,
+                "android_surface": {},
+                "proxy_hints": {},
+                "total_findings": 0,
+                "findings": [],
+            }
+        try:
+            from engine.droid_llm_hunter_bridge import DroidLLMHunterBridge
+
+            bridge = DroidLLMHunterBridge()
+            return bridge.run_conditional_scan(
+                scan_root,
+                apk_path=apk_path,
+                android_package=android_package,
+                force=bool(enable_droid_llm_hunter is True),
+                authorized=bool(authorized),
+                offline=bool(offline_or_ci or strict_offline),
+                auto_install=bool(should_provision and not offline_or_ci and not in_test_env),
+            )
+        except Exception as exc:
+            return {
+                "tool_id": "droid_llm_hunter",
+                "status": "error",
+                "conditional_triggered": False,
+                "android_surface": {},
+                "proxy_hints": {},
+                "total_findings": 0,
+                "findings": [],
+                "error": str(exc),
+            }
 
     def _run_ensemble_local_task(scan_root: str) -> Dict[str, Any]:
         if not enable_ensemble:
@@ -4389,7 +4438,7 @@ def run_unified_all_scans(
             # Avoid duplicating engines already run by --all's dedicated lanes unless explicitly requested
             eff_disabled = set(ensemble_disabled_tools or ())
             req_low = {str(t).strip().lower() for t in (ensemble_tools or ())}
-            for dup_tid in ("mantis", "aiscan", "raptor", "rea", "artex", "phi"):
+            for dup_tid in ("mantis", "aiscan", "raptor", "rea", "artex", "phi", "droid_llm_hunter"):
                 if not req_low or dup_tid not in req_low:
                     eff_disabled.add(dup_tid)
             return orch.run_free_scanners(
@@ -4398,6 +4447,10 @@ def run_unified_all_scans(
                 disabled_tools=eff_disabled,
                 enable_diff_review=bool(enable_diff_review),
                 enable_pyrit_eval=bool(enable_pyrit_eval),
+                enable_droid_llm_hunter=enable_droid_llm_hunter,
+                apk_path=apk_path,
+                android_package=android_package,
+                authorized=bool(authorized),
                 auto_install=False,
                 offline=offline_or_ci,
                 use_native_binaries=not (offline_or_ci or _approval_deny or in_test_env),
@@ -4836,7 +4889,7 @@ def run_unified_all_scans(
             }
 
     remote_probe_corpus: List[Dict[str, Any]] = _build_remote_probes() if has_remote else []
-    fut_mantis = fut_aiscan = fut_raptor_local = fut_rea = fut_verif_inv = fut_arxiv_detect = fut_last30days = fut_phi = fut_ensemble = None
+    fut_mantis = fut_aiscan = fut_raptor_local = fut_rea = fut_verif_inv = fut_arxiv_detect = fut_last30days = fut_phi = fut_ensemble = fut_dlh = None
     fut_raptor_remote = fut_prober = fut_ruler = fut_harness = fut_oracle = fut_h2_desync = None
     rea_local_root = str(rea_target) if rea_target else (local_target_path if has_local else None)
     with ThreadPoolExecutor(max_workers=10) as pool:
@@ -4854,6 +4907,8 @@ def run_unified_all_scans(
                 fut_phi = pool.submit(_run_phi_local_task, local_target_path)
             if enable_ensemble:
                 fut_ensemble = pool.submit(_run_ensemble_local_task, local_target_path)
+        if enable_droid_llm_hunter is not False and (has_local or apk_path or android_package or enable_droid_llm_hunter is True):
+            fut_dlh = pool.submit(_run_droid_llm_hunter_task, local_target_path if has_local else None)
         if enable_rea and rea_local_root:
             fut_rea = pool.submit(_run_rea_local_task, rea_local_root)
         if has_remote and clean_host:
@@ -4882,6 +4937,8 @@ def run_unified_all_scans(
             phi_res = fut_phi.result()
         if fut_ensemble is not None:
             ensemble_run_res = fut_ensemble.result()
+        if fut_dlh is not None:
+            droid_llm_hunter_res = fut_dlh.result()
         if fut_rea is not None:
             rea_res = fut_rea.result()
         if fut_raptor_remote is not None:
@@ -5015,6 +5072,8 @@ def run_unified_all_scans(
 
         embedded_mitm = None
         auto_switched_mitm = False
+        adb_reverse_info: Dict[str, Any] = {}
+        adb_reverse_port: Optional[int] = None
         from engine.proxy_auto_switcher import evaluate_proxy_switch
 
         proxy_switch_decision = evaluate_proxy_switch(
@@ -5031,6 +5090,10 @@ def run_unified_all_scans(
             offline=strict_offline,
             auto_proxy_enabled=bool(auto_proxy),
             observed_http_signals={"har_or_openapi_present": bool(import_har or import_openapi)},
+            explicit_apk=apk_path,
+            android_package=android_package,
+            android_adb_reverse=bool(android_adb_reverse),
+            droid_llm_hunter_result=droid_llm_hunter_res,
         )
         effective_embedded_proxy = bool(embedded_proxy or proxy_switch_decision.activate_embedded_mitm_proxy)
         if effective_embedded_proxy and not embedded_proxy:
@@ -5055,6 +5118,18 @@ def run_unified_all_scans(
                     enabled=True,
                 )
                 traffic_session.proxy_config = proxy_cfg
+                if (android_adb_reverse or proxy_switch_decision.activate_android_adb_reverse) and authorized:
+                    try:
+                        from engine.android_studio_bridge import setup_adb_reverse_proxy
+
+                        adb_reverse_info = setup_adb_reverse_proxy(
+                            int(embedded_mitm.port),
+                            authorized=True,
+                        )
+                        if adb_reverse_info.get("ok"):
+                            adb_reverse_port = int(embedded_mitm.port)
+                    except Exception as adb_exc:
+                        adb_reverse_info = {"ok": False, "error": str(adb_exc)}
 
             resolved_llm_profiles = (
                 list(artex_llm_profiles)
@@ -5562,8 +5637,17 @@ def run_unified_all_scans(
                     for k, v in surface_imports.items()
                 }
             artex_res["remote_artex"] = remote_artex_summary
+            if adb_reverse_info:
+                artex_res["android_adb_reverse"] = adb_reverse_info
             artex_res["engine"] = "ARTEX Dual-Graph & Durable Attack Chaining"
         finally:
+            if adb_reverse_port is not None:
+                try:
+                    from engine.android_studio_bridge import remove_adb_reverse_proxy
+
+                    remove_adb_reverse_proxy(adb_reverse_port)
+                except Exception:
+                    pass
             if embedded_mitm is not None:
                 try:
                     embedded_mitm.stop()
@@ -5988,6 +6072,23 @@ def run_unified_all_scans(
                 "poe_level": int(ef.get("poe_level", 2) or 2),
             })
 
+    for dlhf in (droid_llm_hunter_res.get("findings") if isinstance(droid_llm_hunter_res, dict) else []) or []:
+        if isinstance(dlhf, dict):
+            raw_aggregated_findings.append({
+                **dlhf,
+                "rule_id": dlhf.get("rule_id", "DLH-ANDROID-001"),
+                "title": dlhf.get("title", "Droid-LLM-Hunter Android Finding"),
+                "severity": str(dlhf.get("severity", "MEDIUM")).upper(),
+                "cwe": dlhf.get("cwe", "CWE-200"),
+                "file_path": dlhf.get("file_path") or apk_path or target_path,
+                "line_number": int(dlhf.get("line_number", 1) or 1),
+                "description": dlhf.get("description", ""),
+                "remediation": dlhf.get("remediation", ""),
+                "scanner": dlhf.get("scanner", "DroidLLMHunter"),
+                "evidence_lane": dlhf.get("evidence_lane", "LLM_HEURISTIC"),
+                "poe_level": min(2, int(dlhf.get("poe_level", 1) or 1)),
+            })
+
     # Lossless Zero-Skip Intelligent Ensemble Consensus across EVERY raw finding (dropped_count == 0)
     ensemble_finalized: Dict[str, Any] = {
         "zero_findings_dropped": True,
@@ -6020,6 +6121,11 @@ def run_unified_all_scans(
                 "rea": {"status": str(rea_res.get("status", "completed")), "mode": str(rea_res.get("mode", "python_static")), "total_findings": int(rea_res.get("total_findings", 0) or 0)},
                 "preflight": {"status": str(preflight_res.get("status", "completed")), "mode": "native_python", "total_findings": int(preflight_res.get("total_findings", 0) or 0)},
                 "external_nuclei": {"status": str(ext_nuclei_res.get("status", "disabled")), "mode": str(ext_nuclei_res.get("execution_mode", "host")), "total_findings": int(ext_nuclei_res.get("total_findings", 0) or 0)},
+                "droid_llm_hunter": {
+                    "status": str(droid_llm_hunter_res.get("status", "skipped_no_android_surface")),
+                    "mode": str(droid_llm_hunter_res.get("filter_mode", "conditional_android")),
+                    "total_findings": int(droid_llm_hunter_res.get("total_findings", 0) or 0),
+                },
             }
             ensemble_finalized = _ens_orch.finalize_lossless_artifacts(
                 all_raw_findings=raw_aggregated_findings,
@@ -6133,13 +6239,21 @@ def run_unified_all_scans(
                 and scanner_name in ("Module-17-ARTEX", "Module-17-ARTEX-DualGraph", "Module-19-PromptSmuggler")
             )
         )
+        is_llm_heuristic_item = (
+            str(item.get("evidence_lane") or "").upper() == "LLM_HEURISTIC"
+            or item.get("llm_only") is True
+        )
         item["evidence_lane"] = (
             "VERIFIED_EXPLOIT"
             if (poe_val >= 3 and item_ep == _EpStatus.PROVEN_RUNTIME.value)
             else (
                 "REFUTED"
                 if item_ep == _EpStatus.REFUTED.value
-                else ("SPECULATIVE_HYPOTHESIS" if is_speculative_item else ("ACTIVE_INDICATOR" if item_flaky else "DETERMINISTIC_STATIC"))
+                else (
+                    "LLM_HEURISTIC"
+                    if is_llm_heuristic_item
+                    else ("SPECULATIVE_HYPOTHESIS" if is_speculative_item else ("ACTIVE_INDICATOR" if item_flaky else "DETERMINISTIC_STATIC"))
+                )
             )
         )
         if is_speculative_item and str(item.get("severity", "LOW")).upper() in ("CRITICAL", "HIGH"):
@@ -6555,6 +6669,9 @@ def run_unified_all_scans(
             "arxiv_research_detectors": arxiv_research_res,
             "last30days_security_skills": last30days_skills_res,
             "phi_scanner": phi_res,
+            "droid_llm_hunter": {
+                k: v for k, v in droid_llm_hunter_res.items() if k != "findings"
+            },
             "free_oss_ensemble": {
                 "enabled": bool(enable_ensemble),
                 "total_findings": int(ensemble_run_res.get("total_findings", 0) or 0),

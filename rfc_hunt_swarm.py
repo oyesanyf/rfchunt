@@ -4858,6 +4858,36 @@ def cmd_deep_audit(args):
 
     allow_repo_exec_flag = bool(getattr(args, "allow_repo_exec", False))
     auto_proxy_enabled = bool(getattr(args, "auto_proxy", True))
+    enable_dlh_arg = getattr(args, "enable_droid_llm_hunter", None)
+    apk_path_arg = getattr(args, "apk_path", None)
+    android_pkg_arg = getattr(args, "android_package", None)
+    android_adb_rev_arg = bool(getattr(args, "android_adb_reverse", False))
+
+    dlh_proxy_res: Dict[str, Any] = {
+        "tool_id": "droid_llm_hunter",
+        "status": "disabled" if enable_dlh_arg is False else "skipped_no_android_surface",
+        "conditional_triggered": False,
+        "findings": [],
+        "total_findings": 0,
+        "proxy_hints": {},
+    }
+    if enable_dlh_arg is not False:
+        try:
+            from engine.droid_llm_hunter_bridge import DroidLLMHunterBridge
+
+            dlh_proxy_res = DroidLLMHunterBridge().run_conditional_scan(
+                repo_path,
+                apk_path=apk_path_arg,
+                android_package=android_pkg_arg,
+                force=bool(enable_dlh_arg is True),
+                authorized=bool(getattr(args, "authorized", False)),
+                offline=os.environ.get("RFCHUNT_OFFLINE") == "1",
+                auto_install=False,
+            )
+        except Exception as dlh_exc:
+            dlh_proxy_res["status"] = "error"
+            dlh_proxy_res["error"] = str(dlh_exc)
+
     from engine.proxy_auto_switcher import evaluate_proxy_switch
 
     da_proxy_decision = evaluate_proxy_switch(
@@ -4866,8 +4896,13 @@ def cmd_deep_audit(args):
         explicit_proxy_port=getattr(args, "proxy_port", None),
         explicit_proxy_cmd=getattr(args, "proxy_cmd", None),
         allow_repo_exec=allow_repo_exec_flag,
+        authorized=bool(getattr(args, "authorized", False)),
         approval_mode=approval_mode,
         auto_proxy_enabled=auto_proxy_enabled,
+        explicit_apk=apk_path_arg,
+        android_package=android_pkg_arg,
+        android_adb_reverse=android_adb_rev_arg,
+        droid_llm_hunter_result=dlh_proxy_res,
     )
     any_pillar = any(
         bool(getattr(args, flag, False))
@@ -4914,6 +4949,9 @@ def cmd_deep_audit(args):
         )
         payload = report.to_dict()
         payload["proxy_switch_decision"] = da_proxy_decision.to_dict()
+        payload["droid_llm_hunter"] = {k: v for k, v in dlh_proxy_res.items() if k != "findings"}
+        if dlh_proxy_res.get("findings"):
+            payload.setdefault("findings", []).extend(dlh_proxy_res["findings"])
 
         if getattr(args, "enable_poc", False):
             from engine.poc_generator import generate_poc_bundle
@@ -5144,6 +5182,8 @@ def _collect_ensemble_disabled_tools(args: Any) -> List[str]:
     for attr, tid in flag_map:
         if getattr(args, attr, False) and tid not in disabled:
             disabled.append(tid)
+    if getattr(args, "enable_droid_llm_hunter", None) is False and "droid_llm_hunter" not in disabled:
+        disabled.append("droid_llm_hunter")
     return disabled
 
 
@@ -5270,6 +5310,9 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         enable_strix=bool(getattr(args, "enable_strix", False)),
         strix_mode=str(getattr(args, "strix_mode", "quick") or "quick"),
         strix_instruction=getattr(args, "strix_instruction", None),
+        enable_droid_llm_hunter=getattr(args, "enable_droid_llm_hunter", None),
+        apk_path=getattr(args, "apk_path", None),
+        android_package=getattr(args, "android_package", None),
         authorized=bool(getattr(args, "authorized", False)),
         enable_cloudflare_audit=not bool(getattr(args, "no_cloudflare_audit", False)),
         enable_compliance_map=not bool(getattr(args, "no_compliance_map", False)),
@@ -5547,6 +5590,10 @@ def cmd_all(args):
             "fusion_quorum": float(getattr(args, "fusion_quorum", 0.5) or 0.5),
             "hybrid_panel": True if getattr(args, "hybrid_panel", False) else None,
             "fallback_timeout": getattr(args, "fallback_timeout", None),
+            "enable_droid_llm_hunter": getattr(args, "enable_droid_llm_hunter", None),
+            "apk_path": getattr(args, "apk_path", None),
+            "android_package": getattr(args, "android_package", None),
+            "android_adb_reverse": bool(getattr(args, "android_adb_reverse", False)),
         }
         try:
             _unified_sig = inspect.signature(run_unified_all_scans)
@@ -5620,6 +5667,10 @@ def cmd_all(args):
             approval_mode=approval_mode_val,
             offline=os.environ.get("RFCHUNT_OFFLINE") == "1",
             auto_proxy_enabled=bool(getattr(args, "auto_proxy", True)),
+            explicit_apk=getattr(args, "apk_path", None),
+            android_package=getattr(args, "android_package", None),
+            android_adb_reverse=bool(getattr(args, "android_adb_reverse", False)),
+            droid_llm_hunter_result=(res.get("engines") or {}).get("droid_llm_hunter"),
         )
         res["proxy_switch_decision"] = all_proxy_decision.to_dict()
 
@@ -8157,6 +8208,11 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--strix", "--enable-strix", dest="enable_strix", action="store_true", default=False, help="Opt-in resource-gated Strix autonomous security agent (usestrix/strix); runs ONLY when host has Docker + >=12GB total RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk (and --authorized for remote targets)")
     parser.add_argument("--strix-mode", dest="strix_mode", choices=["quick", "standard", "deep"], default="quick", help="Strix scan mode when --strix is enabled and host resources qualify (default: quick)")
     parser.add_argument("--strix-instruction", dest="strix_instruction", type=str, default=None, help="Optional scope/focus instruction forwarded to Strix CLI")
+    parser.add_argument("--droid-llm-hunter", dest="enable_droid_llm_hunter", action="store_true", default=None, help="Explicitly enable conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter) Android APK/Manifest analysis across --all, --proxy, and --ensemble (default: auto-conditional when Android surface exists)")
+    parser.add_argument("--no-droid-llm-hunter", dest="enable_droid_llm_hunter", action="store_false", help="Disable conditional Droid-LLM-Hunter Android scanning")
+    parser.add_argument("--apk", dest="apk_path", type=str, default=None, help="Path to an Android .apk/.xapk/.apks/.aab package to scan with Droid-LLM-Hunter + Android Studio SDK")
+    parser.add_argument("--android-package", dest="android_package", type=str, default=None, help="Android package name (e.g. com.example.wallet) to pull via authorized Android Studio USB ADB and scan with Droid-LLM-Hunter")
+    parser.add_argument("--android-adb-reverse", dest="android_adb_reverse", action="store_true", default=False, help="Opt-in authorized `adb reverse tcp:<port> tcp:<port>` forwarding into RFCHunt's embedded recording MITM proxy (`--proxy` / `--embedded-proxy`)")
     parser.add_argument("--panel-models", dest="panel_models", type=str, default=None, help="Comma-separated arbitrary N-model panel for ModelFusion voting (supports ollama/<tag> mixed with cloud providers)")
     parser.add_argument("--fusion-quorum", dest="fusion_quorum", type=float, default=0.5, help="Quorum threshold (0.34..1.0) for N-model majority consensus in ModelFusion (default: 0.5)")
     parser.add_argument("--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
