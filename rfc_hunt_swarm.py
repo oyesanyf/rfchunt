@@ -5320,6 +5320,24 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         auto_install=auto_install,
     )
 
+    if getattr(args, "art_log_trajectories", False):
+        try:
+            from engine.openpipe_art_bridge import ArtTrajectoryStore
+
+            art_store = ArtTrajectoryStore(output_dir=Path(str(out_dir)) / "art_trajectories")
+            art_items = res.get("all_findings") or res.get("findings") or []
+            for idx_f, f_item in enumerate(art_items[:200]):
+                if isinstance(f_item, dict):
+                    art_store.record_candidate_rollout(
+                        scenario_id=f"ensemble_scan:{f_item.get('rule_id', f'F{idx_f}')}",
+                        system_prompt="RFCHunt standalone ensemble verification agent (verifiable deterministic rewards only).",
+                        user_prompt=f"Verify candidate finding: {f_item.get('title', '')} @ {f_item.get('file_path', '')}:{f_item.get('line_number', 1)}",
+                        candidates_with_outcomes=[(str(f_item.get("description") or f_item.get("title") or ""), f_item)],
+                    )
+            res["openpipe_art"] = art_store.summary()
+        except Exception as art_exc:
+            res["openpipe_art"] = {"status": "error", "error": str(art_exc)}
+
     if as_json:
         render_json(res)
         return res
@@ -5327,21 +5345,30 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
     proof = res.get("accounting_proof") or {}
     caps = res.get("runtime_capabilities") or {}
     nat = res.get("native_binary_summary") or {}
+    art_summary = res.get("openpipe_art") or {}
+    kv_items = {
+        "Target Folder": res.get("target_path", str(repo)),
+        "Native Binaries Executed": f"{nat.get('native_executed_count', 0)} native / {nat.get('python_fallback_count', 0)} fallback ({', '.join(nat.get('native_tools') or []) or 'none'})",
+        "Total Findings (Zero Dropped)": f"{proof.get('preserved_findings_count', 0)} / {proof.get('input_findings_count', 0)} (dropped={proof.get('dropped_count', 0)})",
+        "Consensus Clusters": f"{proof.get('cluster_count', 0)} (corroborated >=2 scanners: {proof.get('corroborated_clusters_count', 0)})",
+        "Host Free RAM / Workers": f"{caps.get('free_ram_gb', '?')} GB / max_workers={caps.get('max_scanner_workers', '?')}",
+        "Lossless Ledger JSON": (res.get("report_files") or {}).get("ensemble_all_findings_json", "-"),
+        "Lossless SARIF": (res.get("report_files") or {}).get("ensemble_sarif", "-"),
+        "Coverage Ledger": (res.get("report_files") or {}).get("coverage_ledger_json", "-"),
+        "Compliance Evidence": (res.get("report_files") or {}).get("compliance_evidence_json", "-"),
+        "Bumblebee Inventory NDJSON": (res.get("report_files") or {}).get("bumblebee_inventory_ndjson", "-"),
+        "Elapsed": f"{res.get('elapsed_sec', 0)}s",
+    }
+    if art_summary:
+        kv_items["OpenPipe ART Trajectories"] = (
+            f"groups={art_summary.get('groups_written', 0)} "
+            f"trajectories={art_summary.get('trajectories_written', 0)} "
+            f"quarantined={art_summary.get('quarantined_total', 0)} "
+            f"({art_summary.get('jsonl_path', art_summary.get('error', '-'))})"
+        )
     render_kv_panel(
         "RFCHunt Native-First Intelligent Ensemble (--ensemble | Zero-Skip)",
-        {
-            "Target Folder": res.get("target_path", str(repo)),
-            "Native Binaries Executed": f"{nat.get('native_executed_count', 0)} native / {nat.get('python_fallback_count', 0)} fallback ({', '.join(nat.get('native_tools') or []) or 'none'})",
-            "Total Findings (Zero Dropped)": f"{proof.get('preserved_findings_count', 0)} / {proof.get('input_findings_count', 0)} (dropped={proof.get('dropped_count', 0)})",
-            "Consensus Clusters": f"{proof.get('cluster_count', 0)} (corroborated >=2 scanners: {proof.get('corroborated_clusters_count', 0)})",
-            "Host Free RAM / Workers": f"{caps.get('free_ram_gb', '?')} GB / max_workers={caps.get('max_scanner_workers', '?')}",
-            "Lossless Ledger JSON": (res.get("report_files") or {}).get("ensemble_all_findings_json", "-"),
-            "Lossless SARIF": (res.get("report_files") or {}).get("ensemble_sarif", "-"),
-            "Coverage Ledger": (res.get("report_files") or {}).get("coverage_ledger_json", "-"),
-            "Compliance Evidence": (res.get("report_files") or {}).get("compliance_evidence_json", "-"),
-            "Bumblebee Inventory NDJSON": (res.get("report_files") or {}).get("bumblebee_inventory_ndjson", "-"),
-            "Elapsed": f"{res.get('elapsed_sec', 0)}s",
-        },
+        kv_items,
         plain=plain,
     )
     rows = []
