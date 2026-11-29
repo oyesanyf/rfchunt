@@ -168,6 +168,15 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "docker_required": False,
         "description": "Android Studio AVD Emulator (dynamically gated on <=8GB laptops; use physical USB ADB device instead)",
     },
+    "openpipe_art_trainer": {
+        "min_total_ram_gb": 16.0,
+        "min_free_ram_gb": 8.0,
+        "min_cpu_cores": 4,
+        "min_free_disk_gb": 25.0,
+        "min_free_vram_gb": 16.0,
+        "docker_required": False,
+        "description": "OpenPipe ART local GRPO/vLLM LoRA trainer (auto-scales 16GB QLoRA -> 24GB LoRA -> 48GB+ multi-rollout; falls back to export_only or remote ServerlessBackend on CPU-only hosts)",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
@@ -206,6 +215,7 @@ def evaluate_resource_budget(
     free_ram = float(res.get("free_ram_gb", 0.0))
     cpu_count = int(res.get("cpu_count", 1))
     free_disk = float(res.get("free_disk_gb", 0.0))
+    free_vram_gb = float(res.get("free_vram_gb", float(res.get("free_vram_mb", 0.0)) / 1024.0))
     docker_ok = bool(docker_daemon) if docker_daemon is not None else bool(res.get("docker_daemon", False))
 
     reasons: List[str] = []
@@ -217,6 +227,9 @@ def evaluate_resource_budget(
         reasons.append(f"insufficient_cpu_cores ({cpu_count} < {prof['min_cpu_cores']})")
     if free_disk < float(prof["min_free_disk_gb"]):
         reasons.append(f"insufficient_free_disk ({free_disk:.1f}GB < {prof['min_free_disk_gb']:.1f}GB)")
+    min_vram = float(prof.get("min_free_vram_gb", 0.0) or 0.0)
+    if min_vram > 0.0 and free_vram_gb < min_vram:
+        reasons.append(f"insufficient_free_vram ({free_vram_gb:.1f}GB < {min_vram:.1f}GB)")
     if bool(prof["docker_required"]) and not docker_ok:
         reasons.append("docker_daemon_unavailable")
 
@@ -227,6 +240,7 @@ def evaluate_resource_budget(
         "resources": {
             "total_ram_gb": round(total_ram, 2),
             "free_ram_gb": round(free_ram, 2),
+            "free_vram_gb": round(free_vram_gb, 2),
             "cpu_count": cpu_count,
             "free_disk_gb": round(free_disk, 2),
             "docker_daemon": docker_ok,
@@ -234,6 +248,7 @@ def evaluate_resource_budget(
         "thresholds": {
             "min_total_ram_gb": float(prof["min_total_ram_gb"]),
             "min_free_ram_gb": float(prof["min_free_ram_gb"]),
+            "min_free_vram_gb": min_vram,
             "min_cpu_cores": int(prof["min_cpu_cores"]),
             "min_free_disk_gb": float(prof["min_free_disk_gb"]),
             "docker_required": bool(prof["docker_required"]),

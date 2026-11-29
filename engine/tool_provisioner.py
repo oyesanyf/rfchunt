@@ -376,6 +376,14 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         required_for_core=False,
         default_in_setup=False,
     ),
+    ToolSpec(
+        "openpipe_art",
+        "OpenPipe ART GRPO Agent Reinforcement Trainer",
+        "python",
+        "Isolated uv Python 3.12 venv under tools/openpipe-art-venv/ for OpenPipe ART GRPO training (preserves global mcp==1.29.0)",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
 )
 
 ALL_TOOL_IDS: Tuple[str, ...] = tuple(spec.tool_id for spec in TOOL_CATALOG)
@@ -1335,6 +1343,27 @@ class ToolProvisioner:
                     f"jadx={'ok' if tc.jadx_exe else 'missing'}, apktool={'ok' if (tc.apktool_exe or tc.apktool_jar) else 'missing'})"
                     if ok
                     else "Not cloned under tools/droid-llm-hunter/"
+                ),
+            )
+
+        if tool_id == "openpipe_art":
+            from engine.openpipe_art_bridge import OpenPipeArtBridge
+
+            bridge = OpenPipeArtBridge(repo_root=self.repo_root)
+            venv_py = bridge.find_venv_python()
+            st_info = bridge.get_status(probe_endpoints=False)
+            tier_mode = str((st_info.get("training_tier") or {}).get("mode", "export_only"))
+            return ToolStatus(
+                tool_id="openpipe_art",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=bool(venv_py),
+                path_or_source=venv_py or str(bridge.worker_script),
+                method="isolated_uv_venv" if venv_py else "bridge_export_only",
+                detail=(
+                    f"Isolated openpipe-art venv ready (tier={tier_mode})"
+                    if venv_py
+                    else f"Pure-Python trajectory exporter ready (tier={tier_mode}); run `--setup --tools openpipe_art` for isolated uv venv"
                 ),
             )
 
@@ -2543,6 +2572,58 @@ class ToolProvisioner:
                 error=str(exc),
             )
 
+    def _install_openpipe_art(self) -> ToolStatus:
+        """
+        Provisions `openpipe-art` strictly inside an isolated repo-local `uv` Python 3.12 venv
+        (`tools/openpipe-art-venv/`) so global Python 3.14 and pinned `mcp==1.29.0` /
+        `opentelemetry-api==1.37.0` (`semgrep`) are never mutated. Automatically installs
+        `openpipe-art[backend]` on Linux CUDA GPU hosts (>=16GB VRAM) and lightweight client
+        `openpipe-art` elsewhere.
+        """
+        from engine.openpipe_art_bridge import OpenPipeArtBridge, select_art_training_tier
+
+        bridge = OpenPipeArtBridge(repo_root=self.repo_root)
+        venv_dir = bridge.venv_dir
+        try:
+            uv_bin = shutil.which("uv")
+            if not uv_bin:
+                py_scripts = Path(sys.executable).parent / "Scripts" / ("uv.exe" if os.name == "nt" else "uv")
+                if py_scripts.is_file():
+                    uv_bin = str(py_scripts)
+            if not uv_bin:
+                raise FileNotFoundError("`uv` executable not found; install `uv` to create isolated openpipe-art venv.")
+
+            self.tools_dir.mkdir(parents=True, exist_ok=True)
+            if not bridge.find_venv_python():
+                self._trace("[*] Creating isolated Python 3.12 uv venv at tools/openpipe-art-venv/...")
+                p_venv = _run_quiet_subprocess([uv_bin, "venv", "--python", "3.12", str(venv_dir)], timeout=180)
+                if p_venv.returncode != 0:
+                    raise RuntimeError(f"uv venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
+
+            venv_py = bridge.find_venv_python()
+            if not venv_py:
+                raise RuntimeError("Isolated openpipe-art venv created but python binary not found.")
+
+            tier = select_art_training_tier()
+            pkg_spec = "openpipe-art[backend]" if (tier.get("local_gpu_capable") and sys.platform.startswith("linux")) else "openpipe-art"
+            self._trace(f"[*] Installing `{pkg_spec}` inside isolated tools/openpipe-art-venv/...")
+            p_ins = _run_quiet_subprocess([uv_bin, "pip", "install", "--python", venv_py, pkg_spec], timeout=600)
+            if p_ins.returncode != 0:
+                raise RuntimeError(f"uv pip install {pkg_spec} failed: {(p_ins.stderr or p_ins.stdout).strip()[:240]}")
+
+            st = self.check_tool_status("openpipe_art", allow_probes=False)
+            st.installed_now = st.installed
+            return st
+        except Exception as exc:
+            return ToolStatus(
+                tool_id="openpipe_art",
+                display_name="OpenPipe ART GRPO Agent Reinforcement Trainer",
+                category="python",
+                installed=False,
+                method="failed",
+                error=str(exc),
+            )
+
     # ------------------------------------------------------------------
     # Public Provisioning Entrypoints
     # ------------------------------------------------------------------
@@ -2653,6 +2734,8 @@ class ToolProvisioner:
             res = self._install_apktool()
         elif tool_id == "droid_llm_hunter":
             res = self._install_droid_llm_hunter()
+        elif tool_id == "openpipe_art":
+            res = self._install_openpipe_art()
         else:
             res = current
 

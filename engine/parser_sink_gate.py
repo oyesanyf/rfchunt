@@ -97,6 +97,15 @@ _DOWNSTREAM_MITIGATED_RX = re.compile(
     r"(?:"
     r"\b(?:Net::HTTP|Net::SMTP|http\.client|net/http)\s+(?:already\s+)?(?:rejects?|strips?|blocks?|sanitizes?|validates?)\s+(?:raw\s+)?(?:CR/?LF|CRLF|control|newline|header)\b"
     r"|\bdownstream\s+(?:sink|client|layer|socket)\s+(?:already\s+)?(?:rejects?|strips?|blocks?|sanitizes?|neutralizes?)\b"
+    r"|\b(?:real\s+)?(?:proxies|proxy|nginx|haproxy|envoy)\s+(?:already\s+)?(?:rejects?|strips?|blocks?|drops?)\s+(?:the\s+)?(?:malformed|invalid|bad)\s+(?:response|bytes|header|chunk|framing)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CLIENT_HTTP_RESPONSE_FRAMING_RX = re.compile(
+    r"(?:"
+    r"\b(?:Net::HTTP|net-http|http\.client|urllib3|faraday|httparty)\b.*\b(?:response\s+framing|malformed\s+response|response\s+parser|chunked\s+response|status\s+line)\b"
+    r"|\bclient[- ]side\s+HTTP\s+response\s+(?:framing|parsing|desync)\b"
     r")",
     re.IGNORECASE,
 )
@@ -212,11 +221,17 @@ class ParserSpecVsSinkGate:
             )
 
         # 2. Identify whether this is a standalone parser / RFC / ABNF compliance finding
+        #    OR a client-side HTTP response framing quirk (precedent: Ruby #4246037 net-http)
         has_parser_spec_signal = bool(_PARSER_SPEC_SIGNAL_RX.search(full_blob))
         has_parser_lib_context = bool(_STANDALONE_PARSER_LIB_RX.search(full_blob))
+        is_client_http_resp_quirk = bool(
+            _CLIENT_HTTP_RESPONSE_FRAMING_RX.search(full_blob)
+            or finding.get("proxy_rejects_malformed_response") is True
+        )
         is_standalone_parser = bool(
             explicit_parser_flag is True
             or (has_parser_spec_signal and has_parser_lib_context)
+            or is_client_http_resp_quirk
         )
 
         if not is_standalone_parser:
@@ -237,12 +252,35 @@ class ParserSpecVsSinkGate:
         parser_family = cls._detect_parser_family(full_blob)
         sink_type = cls._detect_sink_type(finding, full_blob)
 
-        # 3. Check downstream sink sanitization / mitigation first
+        # 3. Check downstream sink sanitization / upstream proxy rejection (precedent: Ruby #4246037)
         explicit_sanitizes = finding.get("downstream_sink_sanitizes_ctl")
+        proxy_rejects = bool(finding.get("proxy_rejects_malformed_response") is True)
+        proxy_forwards_verified = bool(finding.get("proxy_forwards_malformed_response") is True)
         downstream_sanitizes = bool(
             explicit_sanitizes is True
+            or proxy_rejects
             or (explicit_sanitizes is not False and _DOWNSTREAM_MITIGATED_RX.search(full_blob))
         )
+        if is_client_http_resp_quirk and not proxy_forwards_verified and not downstream_sanitizes:
+            # Client-side HTTP response framing quirk without verified proxy forwarding
+            # via RFCHunt's differential proxy matrix (nginx/HAProxy/Envoy) -> hardening only.
+            return ParserSinkVerdict(
+                verdict=VERDICT_SPEC_NO_SINK,
+                is_bounty_eligible=False,
+                is_standalone_parser_spec_finding=True,
+                grants_capability_beyond_api_design=True,
+                has_verified_downstream_sink=False,
+                downstream_sink_sanitizes_ctl=False,
+                detected_parser_family=parser_family,
+                detected_sink_type="http_client_response_parser",
+                recommended_route="GITHUB_HARDENING_PR",
+                target_ticket_state="hardening_pr_only",
+                rationale=(
+                    "Client-side HTTP response framing quirk without verified upstream proxy forwarding "
+                    "(nginx/HAProxy/Envoy via RFCHunt differential proxy matrix; precedent: Ruby #4246037). "
+                    "Verify a real proxy forwards the malformed bytes or route to public GitHub PR."
+                ),
+            )
 
         # 4. Check concrete verified downstream sink (distinct from isolated parser REPL output!)
         explicit_sink_verified = bool(finding.get("downstream_sink_verified") is True)

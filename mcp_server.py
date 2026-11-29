@@ -1427,6 +1427,52 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "art_rl_status",
+                "description": (
+                    "[OpenPipe ART RL & Gmail Calibration Status] Returns OpenPipe ART v0.5.24 bridge status, "
+                    "hardware-agnostic training tier (8GB CPU export_only -> 16GB QLoRA -> 24GB LoRA -> 48GB+ vLLM), "
+                    "isolated uv venv status, dual vLLM/Ollama endpoint discovery, and live Gmail HackerOne RL priors."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "remote_backend_url": {"type": "string", "description": "Optional remote self-hosted ART server URL"},
+                        "probe_endpoints": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+            {
+                "name": "export_art_trajectories",
+                "description": (
+                    "[Export OpenPipe ART GRPO Trajectories] Converts recorded RFCHunt SQLite/Dream-RSI replay "
+                    "trees into secret-scrubbed OpenPipe ART v0.5.24 `.art.jsonl` TrajectoryGroups scored strictly "
+                    "by RFCHunt's deterministic oracles (offline-safe, zero LLM-as-a-judge)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output_path": {"type": "string", "default": "reports/art_trajectories/dream_replay_export.art.jsonl"},
+                    },
+                },
+            },
+            {
+                "name": "art_sync_gmail_hackerone_rl",
+                "description": (
+                    "[Dynamic Gmail -> HackerOne RL Feedback Sync] Strictly READ-ONLY ingestion of HackerOne "
+                    "triage emails (`from:hackerone.com`) via the connected `gmail` plugin CLI to compute "
+                    "ground-truth RL rewards, update Bayesian calibration priors + Dream-RSI weights, and export "
+                    "redacted OpenPipe ART GRPO `.art.jsonl` TrajectoryGroups."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "default": "from:hackerone.com"},
+                        "max_messages": {"type": "integer", "default": 30},
+                        "offline": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -3189,6 +3235,45 @@ class TerminatorMCPServer:
                 authorized=authorized,
                 offline=offline,
                 auto_install=False,
+            )
+
+        elif name == "art_rl_status":
+            self._reject_shell_execution(args)
+            from engine.gmail_h1_rl_ingester import find_gmail_cli_executable, load_live_gmail_rl_priors
+            from engine.openpipe_art_bridge import OpenPipeArtBridge
+
+            remote_url = self._parse_strict_str(args, "remote_backend_url", None, allow_empty=True) or None
+            probe_ep = bool(self._parse_strict_bool(args, "probe_endpoints", False))
+            st = OpenPipeArtBridge().get_status(remote_backend_url=remote_url, probe_endpoints=probe_ep)
+            st["gmail_cli_ready"] = bool(find_gmail_cli_executable())
+            st["gmail_h1_rl_priors"] = load_live_gmail_rl_priors()
+            return st
+
+        elif name == "export_art_trajectories":
+            self._reject_shell_execution(args)
+            from engine.dream_replay_pool import ReplayTreePool
+            from engine.openpipe_art_bridge import DreamReplayToArtExporter
+
+            out_path = self._parse_strict_str(
+                args,
+                "output_path",
+                "reports/art_trajectories/dream_replay_export.art.jsonl",
+                allow_empty=False,
+            ) or "reports/art_trajectories/dream_replay_export.art.jsonl"
+            pool = ReplayTreePool.from_sqlite(self.db_path)
+            return DreamReplayToArtExporter.export_trees_to_jsonl(pool.trees, out_path)
+
+        elif name == "art_sync_gmail_hackerone_rl":
+            self._reject_shell_execution(args)
+            from engine.gmail_h1_rl_ingester import GmailHackerOneRLFeedbackEngine
+
+            q = self._parse_strict_str(args, "query", "from:hackerone.com", allow_empty=False) or "from:hackerone.com"
+            max_m = int(self._parse_strict_int(args, "max_messages", 30, min_val=1, max_val=100) or 30)
+            offline_flag = bool(self._parse_strict_bool(args, "offline", False))
+            return GmailHackerOneRLFeedbackEngine().sync_and_export(
+                query=q,
+                max_messages=max_m,
+                offline=offline_flag,
             )
 
         raise ValueError(f"Unknown tool: {name}")

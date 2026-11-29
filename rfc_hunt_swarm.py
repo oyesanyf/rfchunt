@@ -5674,6 +5674,23 @@ def cmd_all(args):
         )
         res["proxy_switch_decision"] = all_proxy_decision.to_dict()
 
+        if getattr(args, "art_log_trajectories", False):
+            try:
+                from engine.openpipe_art_bridge import ArtTrajectoryStore
+
+                art_store = ArtTrajectoryStore(output_dir=Path(str(reports_dir)) / "art_trajectories")
+                for idx_f, f_item in enumerate((res.get("findings") or [])[:200]):
+                    if isinstance(f_item, dict):
+                        art_store.record_candidate_rollout(
+                            scenario_id=f"all_scan:{f_item.get('rule_id', f'F{idx_f}')}",
+                            system_prompt="RFCHunt unified security verification agent (verifiable deterministic rewards only).",
+                            user_prompt=f"Verify candidate finding: {f_item.get('title', '')} @ {f_item.get('file_path', '')}:{f_item.get('line_number', 1)}",
+                            candidates_with_outcomes=[(str(f_item.get("description") or f_item.get("title") or ""), f_item)],
+                        )
+                res["openpipe_art"] = art_store.summary()
+            except Exception as art_exc:
+                res["openpipe_art"] = {"status": "error", "error": str(art_exc)}
+
         explicit_deep_flags = any(
             bool(getattr(args, flag, False))
             for flag in ("deep_audit", "live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz", "proxy_target")
@@ -8213,6 +8230,13 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--apk", dest="apk_path", type=str, default=None, help="Path to an Android .apk/.xapk/.apks/.aab package to scan with Droid-LLM-Hunter + Android Studio SDK")
     parser.add_argument("--android-package", dest="android_package", type=str, default=None, help="Android package name (e.g. com.example.wallet) to pull via authorized Android Studio USB ADB and scan with Droid-LLM-Hunter")
     parser.add_argument("--android-adb-reverse", dest="android_adb_reverse", action="store_true", default=False, help="Opt-in authorized `adb reverse tcp:<port> tcp:<port>` forwarding into RFCHunt's embedded recording MITM proxy (`--proxy` / `--embedded-proxy`)")
+    parser.add_argument("--art-log-trajectories", dest="art_log_trajectories", action="store_true", default=False, help="Log secret-scrubbed OpenPipe ART v0.5.24 GRPO TrajectoryGroups scored strictly by RFCHunt deterministic oracles into reports/art_trajectories/")
+    parser.add_argument("--art-export-replay", dest="art_export_replay", type=str, default=None, help="Export recorded SQLite/Dream-RSI replay trees to an OpenPipe ART `.art.jsonl` dataset offline")
+    parser.add_argument("--art-sync-gmail", dest="art_sync_gmail", action="store_true", default=False, help="Read-only sync of HackerOne triage emails via connected `gmail` plugin CLI to dynamically update Bayesian RL priors and export OpenPipe ART GRPO trajectories")
+    parser.add_argument("--art-gmail-query", dest="art_gmail_query", type=str, default="from:hackerone.com", help="Gmail read-only search query for HackerOne triage feedback emails (default: from:hackerone.com)")
+    parser.add_argument("--art-gmail-max", dest="art_gmail_max", type=int, default=30, help="Maximum HackerOne emails to inspect per read-only Gmail RL sync (default: 30, cap: 100)")
+    parser.add_argument("--art-train", dest="art_train", action="store_true", default=False, help="Run OpenPipe ART GRPO LoRA training via isolated tools/openpipe-art-venv/ (auto-scales to 16GB/24GB/48GB+ CUDA GPUs or remote ServerlessBackend; export_only on CPU hosts)")
+    parser.add_argument("--art-backend-url", dest="art_backend_url", type=str, default=None, help="Optional remote self-hosted OpenPipe ART GPU trainer server URL")
     parser.add_argument("--panel-models", dest="panel_models", type=str, default=None, help="Comma-separated arbitrary N-model panel for ModelFusion voting (supports ollama/<tag> mixed with cloud providers)")
     parser.add_argument("--fusion-quorum", dest="fusion_quorum", type=float, default=0.5, help="Quorum threshold (0.34..1.0) for N-model majority consensus in ModelFusion (default: 0.5)")
     parser.add_argument("--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
@@ -8727,6 +8751,58 @@ def main_swarm(argv=None, caller_profile: str = "swarm"):
             orchestrator=orch,
         )
         srv.serve_forever()
+        return
+
+    # Standalone OpenPipe ART RL Sync / Replay Export / Training (--art-sync-gmail / --art-export-replay / --art-train without --all)
+    if (
+        (getattr(args, "art_sync_gmail", False) or getattr(args, "art_export_replay", None) or getattr(args, "art_train", False))
+        and not getattr(args, "run_all_scans", False)
+    ):
+        from engine.cli_render import render_json
+        from engine.gmail_h1_rl_ingester import GmailHackerOneRLFeedbackEngine
+        from engine.openpipe_art_bridge import DreamReplayToArtExporter, OpenPipeArtBridge
+
+        out_dir = getattr(args, "output_dir", None) or "reports"
+        art_out: Dict[str, Any] = {"status": "completed"}
+        latest_jsonl: Optional[str] = None
+
+        if getattr(args, "art_sync_gmail", False):
+            ing = GmailHackerOneRLFeedbackEngine(reports_dir=out_dir)
+            gmail_res = ing.sync_and_export(
+                query=str(getattr(args, "art_gmail_query", "from:hackerone.com") or "from:hackerone.com"),
+                max_messages=int(getattr(args, "art_gmail_max", 30) or 30),
+            )
+            art_out["gmail_h1_rl_sync"] = gmail_res
+            if gmail_res.get("art_jsonl_path"):
+                latest_jsonl = str(gmail_res["art_jsonl_path"])
+
+        if getattr(args, "art_export_replay", None):
+            from engine.dream_replay_pool import ReplayTreePool
+
+            pool = ReplayTreePool.from_sqlite(getattr(args, "db", "terminator.db"))
+            exp_res = DreamReplayToArtExporter.export_trees_to_jsonl(
+                pool.trees,
+                getattr(args, "art_export_replay"),
+            )
+            art_out["replay_export"] = exp_res
+            latest_jsonl = str(exp_res.get("output_path") or latest_jsonl or "")
+
+        if getattr(args, "art_train", False):
+            bridge = OpenPipeArtBridge()
+            if not latest_jsonl:
+                st = bridge.get_status()
+                rec_files = st.get("recorded_trajectory_files") or []
+                latest_jsonl = rec_files[-1] if rec_files else ""
+            if latest_jsonl:
+                art_out["training"] = bridge.run_training(
+                    latest_jsonl,
+                    remote_backend_url=getattr(args, "art_backend_url", None),
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
+            else:
+                art_out["training"] = {"status": "skipped_no_trajectories", "bridge_status": bridge.get_status()}
+
+        render_json(art_out)
         return
 
     # Turnkey Network Lifecycle Profile (--network-lifecycle) promotes --all with external discovery & retest

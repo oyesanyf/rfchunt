@@ -198,7 +198,9 @@ class FusionArbiter:
         voting_quorum: float = 0.5,
         fallback_timeout: Optional[float] = None,
         hybrid_mode: Optional[bool] = None,
+        art_trajectory_store: Optional[Any] = None,
     ):
+        self.art_trajectory_store = art_trajectory_store
         self.endpoint = endpoint or os.environ.get("OLLAMA_ENDPOINT", self.DEFAULT_OLLAMA_ENDPOINT)
         self.db = db
         timeout_env = os.environ.get("OLLAMA_TIMEOUT", "120.0")
@@ -2179,4 +2181,16 @@ Output strict JSON matching:
             static_invariant_verified=stat_verified,
         )
         attach_epistemic_metadata(item, justification=just)
+        art_store = getattr(self, "art_trajectory_store", None)
+        if art_store is not None:
+            try:
+                art_store.record_candidate_rollout(
+                    scenario_id=str(item.get("rule_id") or item.get("cwe") or "epistemic_arbitration"),
+                    system_prompt="RFCHunt ModelFusion epistemic security verifier (verifiable deterministic rewards only).",
+                    user_prompt=f"Evaluate finding: {item.get('title', '')} @ {item.get('file_path', '')}:{item.get('line_number', 1)}",
+                    candidates_with_outcomes=[(str(item.get("description") or item.get("title") or ""), item)],
+                    base_model=str(getattr(self, "preferred_model", "") or "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M"),
+                )
+            except Exception:
+                pass
         return item
