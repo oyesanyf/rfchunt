@@ -574,3 +574,287 @@ def test_cli_art_export_bundle_exclude_nda_and_dry_run_end_to_end(
     assert dry_payload["training"]["mode"] == "local_gpu_grpo_qlora"
     assert "--lora-rank" in dry_payload["training"]["planned_argv"]
     assert "8" in dry_payload["training"]["planned_argv"]
+
+
+def test_secret_scrubbing_json_embedded_and_idempotency(tmp_path: Path) -> None:
+    from engine.openpipe_art_bridge import (
+        _count_unredacted_secrets_in_text,
+        scrub_text_secrets,
+        scrub_trajectory_secrets,
+    )
+
+    json_blob = '{"api_key": "my_super_secret_prod_key_98765", "password": "SuperSecretPassword123!", "access_token": "tok_abcdefgh123456"}'
+    assert _count_unredacted_secrets_in_text(json_blob) >= 3
+    scrubbed_once = scrub_text_secrets(json_blob, use_phi_guard=False)
+    assert "my_super_secret_prod_key_98765" not in scrubbed_once
+    assert "SuperSecretPassword123!" not in scrubbed_once
+    assert "tok_abcdefgh123456" not in scrubbed_once
+    assert _count_unredacted_secrets_in_text(scrubbed_once) == 0
+    # Strict idempotency across repeated redaction passes
+    assert scrub_text_secrets(scrubbed_once, use_phi_guard=False) == scrubbed_once
+
+    bearer_once = scrub_text_secrets("Authorization: Bearer super_secret_token_999999", use_phi_guard=False)
+    assert scrub_text_secrets(bearer_once, use_phi_guard=False) == bearer_once
+
+    dict_once = scrub_trajectory_secrets({"api_key": "sk-1234567890abcdefghijklmnop", "access_token": "raw_tok_987654321"})
+    assert scrub_trajectory_secrets(dict_once) == dict_once
+
+    # Repeated merge of an already-scrubbed file preserves identical SHA-256
+    files = _write_clean_and_nda_datasets(tmp_path / "idem_src")
+    m1 = tmp_path / "m1.art.jsonl"
+    m2 = tmp_path / "m2.art.jsonl"
+    r1 = merge_art_datasets(files["public"], m1, exclude_nda=False)  # also tests single-Path sources
+    r2 = merge_art_datasets([m1], m2, exclude_nda=False)
+    assert r1["dataset_summary"]["sha256"] == r2["dataset_summary"]["sha256"]
+
+
+def test_ssrf_metadata_validator_blocks_ipv6_nat64_decimal_hex_octal_ecs_alibaba() -> None:
+    from engine.openpipe_art_bridge import _validate_art_backend_url
+
+    blocked_urls = [
+        "http://169.254.169.254/latest/meta-data",
+        "http://169.254.170.2/v2/credentials",
+        "http://[::ffff:a9fe:a9fe]/latest/meta-data",
+        "http://[0:0:0:0:0:ffff:169.254.169.254]/",
+        "http://[64:ff9b::a9fe:a9fe]/",
+        "http://[fd00:ec2::254]/latest/meta-data",
+        "http://metadata.google.internal./computeMetadata/v1/",
+        "http://2852039166/latest/meta-data",
+        "http://0xa9fea9fe/latest/meta-data",
+        "http://0251.0376.0251.0376/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+        "http://0.0.0.0:8000/",
+        "http://[::]:8000/",
+        "http://[fe80::1]/",
+    ]
+    for url in blocked_urls:
+        with pytest.raises(PermissionError):
+            _validate_art_backend_url(url)
+        with pytest.raises(PermissionError):
+            openpipe_art_worker._validate_backend_url(url)
+
+    # Legitimate self-hosted local/LAN/HTTPS ART trainers remain permitted
+    for ok_url in (
+        "http://127.0.0.1:8000",
+        "http://10.0.0.25:8080",
+        "https://art-trainer.internal.test:8443",
+    ):
+        assert _validate_art_backend_url(ok_url) == ok_url
+        assert openpipe_art_worker._validate_backend_url(ok_url) == ok_url
+
+
+def test_adversarial_art_jsonl_non_numeric_quarantine_nan_and_empty_handoff_recipes(tmp_path: Path) -> None:
+    adv_file = tmp_path / "adversarial.art.jsonl"
+    rec = {
+        "schema": ART_SCHEMA_VERSION,
+        "group_id": "grp_adv",
+        "trajectories": [
+            {"messages_and_choices": [], "reward": 2.0, "metrics": {"quarantined": "true"}},
+            {"messages_and_choices": [], "reward": -10.0, "quarantined": True, "metrics": {}},
+            {"messages_and_choices": [], "reward": "NaN", "metrics": ["not-a-dict"]},
+            {"messages_and_choices": [{"role": "user", "content": "clean"}], "reward": 3.0, "metrics": {"quarantined": "0"}},
+        ],
+    }
+    adv_file.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+    # Zero crashes on string quarantine, non-dict metrics, top-level quarantine, and NaN reward
+    info = inspect_art_jsonl(adv_file)
+    assert info["valid_groups"] == 1
+    assert info["quarantined_trajectories"] == 2
+    assert info["non_finite_rewards"] == 1
+    assert info["total_trajectories"] == 1
+    assert info["mean_reward"] == 3.0
+    assert info["grpo_ready"] is False  # non-finite reward blocks readiness until cleaned
+
+    # Merging cleans quarantined & NaN rollouts into a valid, GRPO-ready file
+    cleaned = tmp_path / "cleaned.art.jsonl"
+    m_res = merge_art_datasets([adv_file], cleaned)
+    assert m_res["quarantined_dropped"] == 2
+    assert m_res["trajectories_written"] == 1
+    assert m_res["dataset_summary"]["grpo_ready"] is True
+    assert m_res["dataset_summary"]["non_finite_rewards"] == 0
+
+    # Empty & malformed datasets MUST block ALL tiers with explicit blocked_reason
+    empty_file = tmp_path / "empty.art.jsonl"
+    empty_file.write_text("", encoding="utf-8")
+    r_empty = build_gpu_handoff_recipes(empty_file)
+    for tier_name, tier_obj in r_empty["target_tiers"].items():
+        assert tier_obj["permitted"] is False, f"{tier_name} must be blocked on empty dataset"
+        assert tier_obj["blocked_reason"] == "empty_dataset"
+
+    mal_file = tmp_path / "mal.art.jsonl"
+    mal_file.write_text("{broken\n", encoding="utf-8")
+    r_mal = build_gpu_handoff_recipes(mal_file)
+    for tier_name, tier_obj in r_mal["target_tiers"].items():
+        assert tier_obj["permitted"] is False, f"{tier_name} must be blocked on malformed dataset"
+        assert tier_obj["blocked_reason"] == "malformed_jsonl"
+
+    # Clean dataset provides both Linux and Windows worker_argv templates
+    r_ok = build_gpu_handoff_recipes(cleaned)
+    qlora = r_ok["target_tiers"]["local_gpu_grpo_qlora"]
+    assert qlora["permitted"] is True
+    assert qlora["worker_argv"][0].endswith("bin/python")
+    assert qlora["worker_argv_windows"][0].endswith("Scripts/python.exe")
+
+
+def test_worker_remote_secret_block_missing_creds_dry_run_and_internal_lora_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    files = _write_clean_and_nda_datasets(tmp_path / "wds")
+
+    # 1. Remote dry-run without --backend-url / ART_SERVER_URL / WANDB_API_KEY fails early (exit 1)
+    with mock.patch.dict("os.environ", {"ART_SERVER_URL": "", "WANDB_API_KEY": ""}, clear=False):
+        rc_nocred = openpipe_art_worker.main(
+            ["--jsonl", str(files["public"]), "--mode", "remote_serverless_or_server", "--dry-run"]
+        )
+    assert rc_nocred == 1
+    out_nocred = json.loads(capsys.readouterr().out)
+    assert out_nocred["status"] == "error"
+    assert "WANDB_API_KEY" in out_nocred["error"]
+
+    # 2. Unredacted secret in JSON-embedded tool call is blocked directly inside worker
+    sec_file = tmp_path / "worker_sec.art.jsonl"
+    sec_file.write_text(
+        json.dumps(
+            {
+                "schema": ART_SCHEMA_VERSION,
+                "group_id": "g_wsec",
+                "trajectories": [
+                    {
+                        "messages_and_choices": [{"role": "assistant", "content": '{"api_key": "raw_leaked_key_999999"}'}],
+                        "reward": 1.0,
+                        "metrics": {"quarantined": "false"},
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_sec = openpipe_art_worker.main(
+        [
+            "--jsonl",
+            str(sec_file),
+            "--mode",
+            "remote_serverless_or_server",
+            "--backend-url",
+            "https://art.example.test",
+            "--dry-run",
+        ]
+    )
+    assert rc_sec == 1
+    out_sec = json.loads(capsys.readouterr().out)
+    assert out_sec["status"] == "error"
+    assert "unredacted secret" in out_sec["error"].lower()
+
+    # 3. Real local GPU config helper wires --lora-rank and 4-bit QLoRA into art.dev.InternalModelConfig
+    captured_cfg: Dict[str, Any] = {}
+
+    class _FakeInitArgs:
+        def __init__(self, **kw: Any) -> None:
+            captured_cfg["init_args"] = kw
+
+    class _FakePeftArgs:
+        def __init__(self, **kw: Any) -> None:
+            captured_cfg["peft_args"] = kw
+
+    class _FakeEngineArgs:
+        def __init__(self, **kw: Any) -> None:
+            captured_cfg["engine_args"] = kw
+
+    class _FakeInternalModelConfig:
+        def __init__(self, **kw: Any) -> None:
+            captured_cfg["internal"] = kw
+
+    fake_art = mock.MagicMock()
+    fake_art.dev.InitArgs = _FakeInitArgs
+    fake_art.dev.PeftArgs = _FakePeftArgs
+    fake_art.dev.EngineArgs = _FakeEngineArgs
+    fake_art.dev.InternalModelConfig = _FakeInternalModelConfig
+
+    tier_cfg = openpipe_art_worker._resolve_tier_hyperparams("local_gpu_grpo_qlora", 8)
+    built = openpipe_art_worker._build_internal_model_config(fake_art, tier_cfg)
+    assert built is not None
+    assert captured_cfg["init_args"] == {"max_seq_length": 4096, "load_in_4bit": True}
+    assert captured_cfg["peft_args"] == {"r": 8, "lora_alpha": 8}
+    assert captured_cfg["engine_args"]["gpu_memory_utilization"] == 0.75
+
+
+def test_cli_art_dataset_dir_dry_run_zero_writes_clean_error_and_monkeypatch_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import rfc_hunt_swarm
+
+    src_dir = tmp_path / "trajs_dir"
+    files = _write_clean_and_nda_datasets(src_dir)
+
+    with mock.patch.dict("os.environ", {"ART_SERVER_URL": "", "WANDB_API_KEY": ""}, clear=False), mock.patch(
+        "ollama_manager.get_runtime_system_resources",
+        return_value=LAPTOP_8GB,
+    ):
+        # 1. --art-train --art-dataset <DIR> resolves latest .art.jsonl cleanly (never fails with "not found: <dir>")
+        rfc_hunt_swarm.main_swarm(["--art-train", "--art-dataset", str(src_dir)])
+        dir_train = json.loads(capsys.readouterr().out)
+        assert dir_train["status"] == "completed"
+        assert dir_train["training"]["status"] == "export_only_ready"
+
+        # 2. --art-status --art-dataset <FILE> inspects the explicit dataset
+        rfc_hunt_swarm.main_swarm(["--art-status", "--art-dataset", str(files["public"])])
+        st_payload = json.loads(capsys.readouterr().out)
+        assert st_payload["dataset_inspection"]["valid_groups"] == 1
+        assert st_payload["dataset_inspection"]["cloud_upload_permitted"] is True
+
+        # 3. --art-export-bundle <DIR> --dry-run creates ZERO directories/files and prints dry_run_preview
+        dry_bundle_dir = tmp_path / "never_created_bundle"
+        rfc_hunt_swarm.main_swarm(
+            ["--art-export-bundle", str(dry_bundle_dir), "--art-dataset", str(src_dir), "--dry-run"]
+        )
+        dry_b = json.loads(capsys.readouterr().out)
+        assert dry_b["dry_run"] is True
+        assert dry_b["gpu_handoff_bundle"]["status"] == "dry_run_preview"
+        assert dry_b["gpu_handoff_bundle"]["side_effects"]["filesystem_mutations"] == 0
+        assert not dry_bundle_dir.exists()
+
+        # 4. --art-export-bundle on empty dir + --art-train exits 0 with skipped_no_trajectories
+        empty_src = tmp_path / "empty_src"
+        empty_src.mkdir()
+        rfc_hunt_swarm.main_swarm(
+            [
+                "--art-export-bundle",
+                str(tmp_path / "empty_bundle"),
+                "--art-dataset",
+                str(empty_src),
+                "--art-train",
+            ]
+        )
+        empty_out = json.loads(capsys.readouterr().out)
+        assert empty_out["gpu_handoff_bundle"]["status"] == "bundle_empty"
+        assert empty_out["training"]["status"] == "skipped_no_trajectories"
+
+        # 5. SSRF metadata URL via CLI emits clean JSON error + SystemExit(1)
+        with pytest.raises(SystemExit) as exc_info:
+            rfc_hunt_swarm.main_swarm(
+                [
+                    "--art-train",
+                    "--art-dataset",
+                    str(files["public"]),
+                    "--art-backend-url",
+                    "http://[::ffff:a9fe:a9fe]/latest/meta-data",
+                ]
+            )
+        assert exc_info.value.code == 1
+        err_out = json.loads(capsys.readouterr().out)
+        assert err_out["status"] == "error"
+        assert err_out["training"]["error_type"] == "PermissionError"
+
+    # 6. Monkeypatching rfc_hunt_swarm.cmd_art_cli and cmd_standalone_doctor is honored by cli_dispatcher
+    hook_hits: List[str] = []
+    monkeypatch.setattr(rfc_hunt_swarm, "cmd_art_cli", lambda a: hook_hits.append("art_cli") or True)
+    monkeypatch.setattr(rfc_hunt_swarm, "cmd_standalone_doctor", lambda a: hook_hits.append("doctor"))
+    rfc_hunt_swarm.main_swarm(["--art-status"])
+    rfc_hunt_swarm.main_swarm(["--art-train", "--dry-run"])
+    rfc_hunt_swarm.main_swarm(["--standalone-doctor", "--dry-run"])
+    assert hook_hits == ["art_cli", "art_cli", "doctor"]

@@ -25,11 +25,35 @@ def register_cli_commands(mapping: Dict[str, Any]) -> None:
     _CLI_COMMAND_REGISTRY.update(mapping)
 
 
-def _resolve_swarm_attr(name: str, default: Any = None) -> Any:
-    """Resolves `name` from `rfc_hunt_swarm` when loaded so test monkeypatches apply cleanly."""
+def _iter_swarm_modules():
+    """Yields loaded `rfc_hunt_swarm` module (and `__main__` when executed directly as a script)."""
     swarm_mod = sys.modules.get("rfc_hunt_swarm")
-    if swarm_mod is not None and hasattr(swarm_mod, name):
-        return getattr(swarm_mod, name)
+    if swarm_mod is not None:
+        yield swarm_mod
+    main_entry = sys.modules.get("__main__")
+    if main_entry is not None and main_entry is not swarm_mod and "_ORIGINAL_SWARM_DATABASE" in main_entry.__dict__:
+        yield main_entry
+
+
+def _iter_main_shim_modules():
+    """Yields loaded `main.py` shim module (whether imported as `main` or run as `__main__`)."""
+    main_mod = sys.modules.get("main")
+    if main_mod is not None and main_mod.__dict__.get("_IS_SWARM_SHIM", False):
+        yield main_mod
+    main_entry = sys.modules.get("__main__")
+    if (
+        main_entry is not None
+        and main_entry is not main_mod
+        and main_entry.__dict__.get("_IS_SWARM_SHIM", False)
+    ):
+        yield main_entry
+
+
+def _resolve_swarm_attr(name: str, default: Any = None) -> Any:
+    """Resolves `name` from `rfc_hunt_swarm` (or `__main__` when run directly) so test monkeypatches apply cleanly."""
+    for swarm_mod in _iter_swarm_modules():
+        if hasattr(swarm_mod, name):
+            return getattr(swarm_mod, name)
     if name in _CLI_COMMAND_REGISTRY:
         return _CLI_COMMAND_REGISTRY[name]
     return default
@@ -37,14 +61,12 @@ def _resolve_swarm_attr(name: str, default: Any = None) -> Any:
 
 def _resolve_db_cls():
     """Resolves Database class, honoring monkeypatches on main shim, rfc_hunt_swarm, or database."""
-    main_mod = sys.modules.get("main")
-    if main_mod is not None and main_mod.__dict__.get("_IS_SWARM_SHIM", False):
+    for main_mod in _iter_main_shim_modules():
         orig_main_db = main_mod.__dict__.get("_ORIGINAL_DATABASE")
         cur_main_db = getattr(main_mod, "Database", None)
         if cur_main_db is not None and orig_main_db is not None and cur_main_db is not orig_main_db:
             return cur_main_db
-    swarm_mod = sys.modules.get("rfc_hunt_swarm")
-    if swarm_mod is not None:
+    for swarm_mod in _iter_swarm_modules():
         cur_swarm_db = getattr(swarm_mod, "Database", None)
         orig_swarm_db = swarm_mod.__dict__.get("_ORIGINAL_SWARM_DATABASE")
         if cur_swarm_db is not None and orig_swarm_db is not None and cur_swarm_db is not orig_swarm_db:
@@ -56,14 +78,12 @@ def _resolve_db_cls():
 def _dispatch_cmd(name: str, args: Any, check_main_shim: bool = True) -> Any:
     """Invokes CLI command handler `name`, honoring monkeypatches on `main` shim and `rfc_hunt_swarm`."""
     if check_main_shim:
-        main_mod = sys.modules.get("main")
-        if main_mod is not None and main_mod.__dict__.get("_IS_SWARM_SHIM", False):
+        for main_mod in _iter_main_shim_modules():
             orig_bind = main_mod.__dict__.get("_ORIGINAL_SWARM_BINDS", {}).get(name)
             cur_bind = getattr(main_mod, name, None)
             if cur_bind is not None and orig_bind is not None and cur_bind is not orig_bind:
                 return cur_bind(args)
-    swarm_mod = sys.modules.get("rfc_hunt_swarm")
-    if swarm_mod is not None:
+    for swarm_mod in _iter_swarm_modules():
         cur_swarm = getattr(swarm_mod, name, None)
         if callable(cur_swarm):
             return cur_swarm(args)

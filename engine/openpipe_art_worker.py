@@ -12,59 +12,349 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import urllib.parse
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "169.254.169.254",
-        "metadata.google.internal",
+        "169.254.170.2",
+        "100.100.100.200",
         "metadata",
+        "metadata.google.internal",
         "metadata.goog",
-        "::ffff:169.254.169.254",
-        "64:ff9b::169.254.169.254",
+        "metadata.azure.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
     }
 )
+_BLOCKED_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("169.254.170.2"),
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED:sha256:[0-9a-fA-F]{8}\]")
+_SENSITIVE_KEY_SUBSTRINGS: Tuple[str, ...] = (
+    "secret",
+    "password",
+    "api_key",
+    "private_key",
+    "authorization",
+    "cookie",
+    "access_token",
+    "auth_token",
+    "refresh_token",
+    "session_token",
+    "api_token",
+    "bearer_token",
+    "id_token",
+    "oauth_token",
+    "wandb_key",
+)
+_SENSITIVE_KEY_EXACT = frozenset({"token", "passwd", "pwd", "bearer", "jwt"})
+_KV_KEY_ALTS = (
+    r"api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|"
+    r"bearer[_-]?token|api[_-]?token|id[_-]?token|oauth[_-]?token|wandb[_-]?api[_-]?key|"
+    r"x-api-key|client[_-]?secret|private[_-]?key|token|secret|password"
+)
+_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("pem_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("bearer_token", re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)([^\s\"',;]+)")),
+    ("basic_auth", re.compile(r"(?i)(Authorization\s*:\s*Basic\s+)([A-Za-z0-9+/=]{6,})")),
+    ("cookie_header", re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)([^\r\n]+)")),
+    (
+        "api_key_kv_quoted",
+        re.compile(rf"(?i)((?:['\"]?(?:{_KV_KEY_ALTS})['\"]?\s*[:=]\s*)(['\"]))([^\s'\"\\,\}}\]]{{8,}})(\2)"),
+    ),
+    (
+        "api_key_kv",
+        re.compile(rf"(?i)((?:{_KV_KEY_ALTS})\s*[:=]\s*)([A-Za-z0-9_\-\.+/=!@#$%^&*]{{10,}})"),
+    ),
+    ("gh_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+)
+
+
+def _is_already_redacted(val: str) -> bool:
+    rem = _REDACTED_PLACEHOLDER_RE.sub("", str(val or "")).strip(" \t\r\n;,'\"")
+    return bool(str(val or "").strip()) and not rem
+
+
+def _is_sensitive_dict_key(key: Any) -> bool:
+    kl = str(key).strip().lower()
+    if kl in _SENSITIVE_KEY_EXACT:
+        return True
+    return any(tok in kl for tok in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _count_unredacted_secrets_in_text(text: str) -> int:
+    if not text:
+        return 0
+    hits = 0
+    for name, rx in _SECRET_PATTERNS:
+        for m in rx.finditer(text):
+            if name in ("bearer_token", "basic_auth", "cookie_header", "api_key_kv"):
+                captured = m.group(2)
+            elif name == "api_key_kv_quoted":
+                captured = m.group(3)
+            else:
+                captured = m.group(0)
+            remainder = _REDACTED_PLACEHOLDER_RE.sub("", captured or "").strip(" \t\r\n;,'\"")
+            if remainder:
+                hits += 1
+    return hits
+
+
+def _count_unredacted_secrets_in_obj(obj: Any) -> int:
+    if isinstance(obj, str):
+        return _count_unredacted_secrets_in_text(obj)
+    if isinstance(obj, (list, tuple)):
+        return sum(_count_unredacted_secrets_in_obj(x) for x in obj)
+    if isinstance(obj, dict):
+        total = 0
+        for k, v in obj.items():
+            if _is_sensitive_dict_key(k) and isinstance(v, str) and v.strip():
+                if not _is_already_redacted(v):
+                    total += 1
+            else:
+                total += _count_unredacted_secrets_in_obj(v)
+        return total
+    return 0
+
+
+def _parse_ip_literal_loose(host: str) -> Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]:
+    cleaned = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    parts = cleaned.split(".")
+    if 1 <= len(parts) <= 4 and all(parts):
+        vals: List[int] = []
+        for p in parts:
+            try:
+                if p.startswith(("0x", "0X")):
+                    v = int(p, 16)
+                elif len(p) > 1 and p.startswith("0"):
+                    v = int(p, 8)
+                else:
+                    v = int(p, 10)
+            except ValueError:
+                return None
+            if v < 0:
+                return None
+            vals.append(v)
+        if len(vals) == 1 and vals[0] <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(vals[0])
+        if len(vals) == 2 and vals[0] <= 0xFF and vals[1] <= 0xFFFFFF:
+            return ipaddress.IPv4Address((vals[0] << 24) | vals[1])
+        if len(vals) == 3 and vals[0] <= 0xFF and vals[1] <= 0xFF and vals[2] <= 0xFFFF:
+            return ipaddress.IPv4Address((vals[0] << 24) | (vals[1] << 16) | vals[2])
+        if len(vals) == 4 and all(v <= 0xFF for v in vals):
+            return ipaddress.IPv4Address((vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3])
+    return None
+
+
+def _is_blocked_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in ipaddress.ip_network("0.0.0.0/8") or ip in ipaddress.ip_network("169.254.0.0/16")
+    embedded: Optional[ipaddress.IPv4Address] = None
+    if ip.ipv4_mapped is not None:
+        embedded = ip.ipv4_mapped
+    elif ip.sixtofour is not None:
+        embedded = ip.sixtofour
+    elif ip in _NAT64_WELL_KNOWN_NET or ip in _NAT64_LOCAL_NET:
+        embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    elif ip != ipaddress.IPv6Address("::1") and not ip.is_unspecified and ip in _IPV4_COMPAT_NET:
+        embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    if embedded is not None and _is_blocked_ip(embedded):
+        return True
+    return False
 
 
 def _validate_backend_url(url: str) -> str:
     raw = str(url or "").strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid ART backend URL (contains whitespace/control characters): {raw!r}")
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Invalid ART backend URL (must be http/https with hostname): {raw!r}")
-    host_low = parsed.hostname.lower().strip("[]")
-    if host_low in _BLOCKED_METADATA_HOSTS:
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in ART backend URL: {raw!r}") from exc
+    host_low = parsed.hostname.lower().strip("[]").rstrip(".")
+    if not host_low:
+        raise ValueError(f"Invalid empty hostname in ART backend URL: {raw!r}")
+    if host_low in _BLOCKED_METADATA_HOSTS or host_low.endswith((".metadata.google.internal", ".metadata.goog")):
         raise PermissionError(f"Blocked cloud metadata host in ART backend URL: {raw!r}")
+    ip_obj = _parse_ip_literal_loose(host_low)
+    if ip_obj is not None and _is_blocked_ip(ip_obj):
+        raise PermissionError(f"Blocked cloud metadata / link-local / unspecified IP in ART backend URL: {raw!r}")
     return raw
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return math.isfinite(float(val)) and float(val) >= 0.5
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "yes", "on", "y"):
+            return True
+        if s in ("false", "no", "off", "n", "", "none", "null"):
+            return False
+        try:
+            num = float(s)
+            return math.isfinite(num) and num >= 0.5
+        except ValueError:
+            return False
+    return False
+
+
+def _is_trajectory_quarantined(traj: Dict[str, Any]) -> bool:
+    if _is_truthy_flag(traj.get("quarantined")) or _is_truthy_flag(traj.get("safety_violation")):
+        return True
+    metrics = traj.get("metrics")
+    if isinstance(metrics, dict):
+        if _is_truthy_flag(metrics.get("quarantined")) or _is_truthy_flag(metrics.get("safety_violation")):
+            return True
+    return False
+
+
+def _safe_finite_float(val: Any) -> Tuple[float, bool]:
+    if isinstance(val, bool):
+        return (1.0 if val else 0.0), True
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0.0, False
+    if not math.isfinite(num):
+        return 0.0, False
+    return num, True
 
 
 def _record_has_nda_flag(obj: Any) -> bool:
     if not isinstance(obj, dict):
         return False
-    if obj.get("nda_local_only") is True:
+    if _is_truthy_flag(obj.get("nda_local_only")):
         return True
     meta = obj.get("metadata")
-    if isinstance(meta, dict) and meta.get("nda_local_only") is True:
+    if isinstance(meta, dict) and _is_truthy_flag(meta.get("nda_local_only")):
         return True
-    for traj in obj.get("trajectories") or []:
-        if isinstance(traj, dict):
-            if traj.get("nda_local_only") is True:
-                return True
-            t_meta = traj.get("metadata")
-            if isinstance(t_meta, dict) and t_meta.get("nda_local_only") is True:
-                return True
+    raw_trajs = obj.get("trajectories")
+    if isinstance(raw_trajs, list):
+        for traj in raw_trajs:
+            if isinstance(traj, dict):
+                if _is_truthy_flag(traj.get("nda_local_only")):
+                    return True
+                t_meta = traj.get("metadata")
+                if isinstance(t_meta, dict) and _is_truthy_flag(t_meta.get("nda_local_only")):
+                    return True
     return False
+
+
+def _resolve_tier_hyperparams(mode: str, lora_rank: int) -> Dict[str, Any]:
+    """Maps RFCHunt GPU training tier + `--lora-rank` to concrete OpenPipe ART model hyperparameters."""
+    rank = max(1, int(lora_rank))
+    if mode == "local_gpu_grpo_qlora":
+        return {
+            "load_in_4bit": True,
+            "max_seq_length": 4096,
+            "lora_rank": rank,
+            "lora_alpha": rank,
+            "gpu_memory_utilization": 0.75,
+        }
+    if mode == "local_gpu_grpo_standard":
+        return {
+            "load_in_4bit": True,
+            "max_seq_length": 6144,
+            "lora_rank": rank,
+            "lora_alpha": rank,
+            "gpu_memory_utilization": 0.80,
+        }
+    if mode == "local_gpu_grpo_high":
+        return {
+            "load_in_4bit": False,
+            "max_seq_length": 8192,
+            "lora_rank": rank,
+            "lora_alpha": rank,
+            "gpu_memory_utilization": 0.85,
+        }
+    return {
+        "load_in_4bit": None,
+        "max_seq_length": 8192,
+        "lora_rank": rank,
+        "lora_alpha": rank,
+        "gpu_memory_utilization": None,
+    }
+
+
+def _build_internal_model_config(art_mod: Any, tier_cfg: Dict[str, Any]) -> Any:
+    """Constructs `art.dev.InternalModelConfig` when supported by the installed `openpipe-art` package."""
+    dev = getattr(art_mod, "dev", None)
+    if dev is None:
+        return None
+    internal_cls = getattr(dev, "InternalModelConfig", None)
+    if internal_cls is None:
+        return None
+    kwargs: Dict[str, Any] = {}
+    init_cls = getattr(dev, "InitArgs", None)
+    if init_cls is not None:
+        init_kw: Dict[str, Any] = {"max_seq_length": int(tier_cfg["max_seq_length"])}
+        if tier_cfg.get("load_in_4bit") is not None:
+            init_kw["load_in_4bit"] = bool(tier_cfg["load_in_4bit"])
+        try:
+            kwargs["init_args"] = init_cls(**init_kw)
+        except Exception:
+            pass
+    peft_cls = getattr(dev, "PeftArgs", None)
+    if peft_cls is not None:
+        try:
+            kwargs["peft_args"] = peft_cls(
+                r=int(tier_cfg["lora_rank"]),
+                lora_alpha=int(tier_cfg["lora_alpha"]),
+            )
+        except Exception:
+            pass
+    eng_cls = getattr(dev, "EngineArgs", None)
+    if eng_cls is not None and tier_cfg.get("gpu_memory_utilization") is not None:
+        try:
+            kwargs["engine_args"] = eng_cls(gpu_memory_utilization=float(tier_cfg["gpu_memory_utilization"]))
+        except Exception:
+            pass
+    if not kwargs:
+        return None
+    try:
+        return internal_cls(**kwargs)
+    except Exception:
+        return None
 
 
 def load_verified_art_groups(
     jsonl_path: Path,
     *,
     allow_nda: bool = True,
+    reject_secrets: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     groups: List[Dict[str, Any]] = []
     stats = {
@@ -93,14 +383,40 @@ def load_verified_art_groups(
                         f"'{jsonl_path.name}' line {line_no} carries `nda_local_only=True`."
                     )
 
+            if reject_secrets:
+                secret_hits = _count_unredacted_secrets_in_obj(obj)
+                if secret_hits > 0:
+                    raise PermissionError(
+                        f"Refused RL training in worker: '{jsonl_path.name}' line {line_no} contains "
+                        f"{secret_hits} unredacted secret match(es); scrub with `--art-export-bundle` first."
+                    )
+
+            raw_trajs = obj.get("trajectories")
+            if not isinstance(raw_trajs, list):
+                raise ValueError(
+                    f"Malformed JSONL at line {line_no} in {jsonl_path}: 'trajectories' must be a list."
+                )
+
             trajs: List[Dict[str, Any]] = []
-            for t in obj.get("trajectories") or []:
+            for t in raw_trajs:
                 if not isinstance(t, dict):
                     continue
-                if float((t.get("metrics") or {}).get("quarantined", 0.0)) >= 0.5:
+                if _is_trajectory_quarantined(t):
                     stats["quarantined_excluded"] += 1
                     continue
-                trajs.append(t)
+                rw, rw_ok = _safe_finite_float(t.get("reward", 0.0))
+                if not rw_ok:
+                    raise ValueError(
+                        f"Malformed JSONL at line {line_no} in {jsonl_path}: non-finite reward {t.get('reward')!r}."
+                    )
+                clean_metrics: Dict[str, float] = {}
+                raw_metrics = t.get("metrics")
+                if isinstance(raw_metrics, dict):
+                    for mk, mv in raw_metrics.items():
+                        mf, mok = _safe_finite_float(mv)
+                        if mok:
+                            clean_metrics[str(mk)] = mf
+                trajs.append({**t, "reward": rw, "metrics": clean_metrics})
             if trajs:
                 if len(trajs) >= 2:
                     stats["grpo_multi_rollout_groups"] += 1
@@ -125,8 +441,19 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
         except (ValueError, PermissionError) as exc:
             return {"status": "error", "error": str(exc)}
 
+    api_key = os.environ.get("WANDB_API_KEY", "").strip() if is_remote else ""
+    if is_remote and not eff_backend_url and not api_key:
+        return {
+            "status": "error",
+            "error": "remote_serverless_or_server mode requires --backend-url / ART_SERVER_URL or WANDB_API_KEY.",
+        }
+
     try:
-        raw_groups, stats = load_verified_art_groups(jp, allow_nda=not is_remote)
+        raw_groups, stats = load_verified_art_groups(
+            jp,
+            allow_nda=not is_remote,
+            reject_secrets=True,
+        )
     except (ValueError, PermissionError) as exc:
         return {"status": "error", "error": str(exc)}
 
@@ -139,6 +466,7 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
     traj_total = sum(len(g["trajectories"]) for g in raw_groups)
+    tier_cfg = _resolve_tier_hyperparams(args.mode, int(args.lora_rank))
 
     if getattr(args, "dry_run", False):
         return {
@@ -147,9 +475,10 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
             "project": args.project,
             "model_name": args.model_name,
             "base_model": args.base_model,
-            "lora_rank": int(args.lora_rank),
+            "lora_rank": int(tier_cfg["lora_rank"]),
             "learning_rate": float(args.lr),
             "backend_url": eff_backend_url or None,
+            "model_config": tier_cfg,
             "groups_loaded": len(raw_groups),
             "trajectories_loaded": traj_total,
             **stats,
@@ -179,22 +508,24 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
             )
         art_groups.append(art.TrajectoryGroup(trajectories=t_objs))
 
-    model = art.TrainableModel(
-        name=args.model_name,
-        project=args.project,
-        base_model=args.base_model,
-    )
+    internal_cfg = None if is_remote else _build_internal_model_config(art, tier_cfg)
+    model_kwargs: Dict[str, Any] = {
+        "name": args.model_name,
+        "project": args.project,
+        "base_model": args.base_model,
+    }
+    if internal_cfg is not None:
+        model_kwargs["_internal_config"] = internal_cfg
+    try:
+        model = art.TrainableModel(**model_kwargs)
+    except TypeError:
+        model_kwargs.pop("_internal_config", None)
+        model = art.TrainableModel(**model_kwargs)
 
     if is_remote:
         if eff_backend_url:
             backend = art.Backend(base_url=eff_backend_url)
         else:
-            api_key = os.environ.get("WANDB_API_KEY", "").strip()
-            if not api_key:
-                return {
-                    "status": "error",
-                    "error": "remote_serverless_or_server mode requires --backend-url / ART_SERVER_URL or WANDB_API_KEY.",
-                }
             from art.serverless.backend import ServerlessBackend  # type: ignore[import-not-found]
 
             backend = ServerlessBackend(api_key=api_key)
@@ -212,7 +543,9 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
         "project": args.project,
         "model_name": args.model_name,
         "base_model": args.base_model,
-        "lora_rank": int(args.lora_rank),
+        "lora_rank": int(tier_cfg["lora_rank"]),
+        "model_config": tier_cfg,
+        "internal_config_applied": internal_cfg is not None,
         "groups_trained": len(art_groups),
         "trajectories_trained": traj_total,
         **stats,

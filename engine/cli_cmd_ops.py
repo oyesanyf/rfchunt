@@ -33,9 +33,12 @@ from engine.cli_common import (
 def cmd_dashboard(args):
     """Generates the interactive PortSwigger-style HTML research dashboard."""
     from engine.dashboard_generator import DashboardGenerator
-    from database import Database
-    db = Database(args.db)
-    findings = db.get_confirmed_findings()
+    db = _resolve_db_cls()(args.db)
+    try:
+        findings = db.get_confirmed_findings()
+    finally:
+        if hasattr(db, "close"):
+            db.close()
     flaws = [dict(f) for f in findings]
     stats = {
         "total_evaluated": max(len(flaws) + 5, 20),
@@ -127,9 +130,12 @@ def cmd_export(args):
     """Exports confirmed vulnerabilities to Nuclei templates, ModSecurity SecRules, and Suricata IDS rules."""
     import os
     from engine.exploit_exporter import ExploitExporter
-    from database import Database
-    db = Database(args.db)
-    findings = db.get_confirmed_findings()
+    db = _resolve_db_cls()(args.db)
+    try:
+        findings = db.get_confirmed_findings()
+    finally:
+        if hasattr(db, "close"):
+            db.close()
     out_dir = getattr(args, "export_rules_dir", None) or "defense_rules"
     os.makedirs(out_dir, exist_ok=True)
 
@@ -305,9 +311,8 @@ def cmd_audit(args):
     """Computes and cryptographically verifies RFC 6962 Merkle tree root and leaf inclusion proofs."""
     from engine.differential_oracle import MultiImplementationDifferentialOracle
     from engine.merkle_audit import MerkleAuditTrail
-    from database import Database
 
-    db = Database(args.db)
+    db = _resolve_db_cls()(args.db)
     try:
         findings = db.get_confirmed_findings()
         oracle = MultiImplementationDifferentialOracle()
@@ -683,11 +688,11 @@ def cmd_dry_run_plan(
             and (getattr(args, "run_all_scans", False) or active_mode in ("all", "all_scans", "deep-audit", "deep_audit"))
         )
     ):
-        sub_plans["preflight"] = cmd_preflight(args, return_dict_only=True)
+        sub_plans["preflight"] = _resolve_swarm_attr("cmd_preflight", cmd_preflight)(args, return_dict_only=True)
     if getattr(args, "enable_phi", False):
-        sub_plans["phi"] = cmd_phi(args, return_dict_only=True)
+        sub_plans["phi"] = _resolve_swarm_attr("cmd_phi", cmd_phi)(args, return_dict_only=True)
     if getattr(args, "enable_hackerone", False):
-        sub_plans["hackerone"] = cmd_hackerone(args, findings_override=[], return_dict_only=True)
+        sub_plans["hackerone"] = _resolve_swarm_attr("cmd_hackerone", cmd_hackerone)(args, findings_override=[], return_dict_only=True)
 
     llm_backend_plan: Dict[str, Any] = {
         "mode": "ollama",
@@ -1596,11 +1601,23 @@ def cmd_art_cli(args) -> bool:
     Handles standalone OpenPipe ART RL status, Gmail/IMAP/mbox read-only RL sync,
     Dream-RSI replay export, GPU handoff bundle packaging (`--art-export-bundle`),
     and hardware-agnostic GRPO LoRA training (`--art-train`).
+    Honors `--dry-run` with strictly zero filesystem/network mutations.
     Returns True if an ART CLI command was handled.
     """
     from engine.cli_render import render_json
 
+    is_dry_run = bool(getattr(args, "dry_run", False))
+
     if getattr(args, "art_gmail_auth", False):
+        if is_dry_run:
+            render_json(
+                {
+                    "status": "dry_run_ready",
+                    "action": "art_gmail_auth",
+                    "side_effects": {"network_packets_sent": 0, "filesystem_mutations": 0, "browser_launched": False},
+                }
+            )
+            return True
         from engine.gmail_h1_rl_ingester import run_standalone_gmail_oauth_setup
 
         if not getattr(args, "art_gmail_client_secrets", None):
@@ -1636,20 +1653,41 @@ def cmd_art_cli(args) -> bool:
         get_available_email_rl_backends,
         load_live_gmail_rl_priors,
     )
-    from engine.openpipe_art_bridge import DreamReplayToArtExporter, OpenPipeArtBridge
+    from engine.openpipe_art_bridge import (
+        DreamReplayToArtExporter,
+        OpenPipeArtBridge,
+        _validate_art_backend_url,
+        inspect_art_jsonl,
+    )
 
     out_dir = getattr(args, "output_dir", None) or "reports"
     traj_dir = Path(str(out_dir)) / "art_trajectories"
     art_out: Dict[str, Any] = {"status": "completed", "antigravity_required": False}
+    if is_dry_run:
+        art_out["dry_run"] = True
     explicit_dataset = getattr(args, "art_dataset", None)
-    latest_jsonl: Optional[str] = str(explicit_dataset) if explicit_dataset else None
+    explicit_path = Path(str(explicit_dataset)) if explicit_dataset else None
+    latest_jsonl: Optional[str] = None
+    if explicit_path is not None:
+        if explicit_path.is_dir():
+            dir_files = sorted(str(p) for p in explicit_path.glob("*.art.jsonl"))
+            latest_jsonl = dir_files[-1] if dir_files else None
+        else:
+            latest_jsonl = str(explicit_path)
+
+    has_error = False
 
     if getattr(args, "art_status", False):
         bridge = OpenPipeArtBridge()
+        status_traj_dir: Optional[Path] = None
+        if explicit_path is not None and explicit_path.is_dir():
+            status_traj_dir = explicit_path
+        elif traj_dir.is_dir():
+            status_traj_dir = traj_dir
         st = bridge.get_status(
             remote_backend_url=getattr(args, "art_backend_url", None),
-            probe_endpoints=not (os.environ.get("RFCHUNT_OFFLINE") == "1"),
-            trajectories_dir=traj_dir if traj_dir.is_dir() else None,
+            probe_endpoints=not (os.environ.get("RFCHUNT_OFFLINE") == "1" or is_dry_run),
+            trajectories_dir=status_traj_dir,
         )
         st["standalone_email_backends"] = get_available_email_rl_backends(
             standalone=bool(getattr(args, "standalone_mode", False)) or None,
@@ -1658,33 +1696,51 @@ def cmd_art_cli(args) -> bool:
         )
         st["gmail_h1_rl_priors"] = load_live_gmail_rl_priors(out_dir)
         art_out["art_rl_status"] = st
+        if explicit_path is not None and explicit_path.is_file():
+            art_out["dataset_inspection"] = inspect_art_jsonl(explicit_path)
 
     if getattr(args, "art_sync_gmail", False):
-        ing = GmailHackerOneRLFeedbackEngine(reports_dir=out_dir)
-        gmail_res = ing.sync_and_export(
-            query=str(getattr(args, "art_gmail_query", "from:hackerone.com") or "from:hackerone.com"),
-            max_messages=int(getattr(args, "art_gmail_max", 30) or 30),
-            mail_source=str(getattr(args, "art_mail_source", "auto") or "auto"),
-            mail_path=getattr(args, "art_mail_path", None),
-            token_file=getattr(args, "art_gmail_token_file", None),
-            standalone=bool(getattr(args, "standalone_mode", False)) or None,
-        )
-        art_out["gmail_h1_rl_sync"] = gmail_res
-        if gmail_res.get("art_jsonl_path") and not explicit_dataset:
-            latest_jsonl = str(gmail_res["art_jsonl_path"])
+        if is_dry_run:
+            art_out["gmail_h1_rl_sync"] = {
+                "status": "dry_run_skipped",
+                "mail_source": str(getattr(args, "art_mail_source", "auto") or "auto"),
+                "mail_path": getattr(args, "art_mail_path", None),
+                "side_effects": {"network_packets_sent": 0, "filesystem_mutations": 0},
+            }
+        else:
+            ing = GmailHackerOneRLFeedbackEngine(reports_dir=out_dir)
+            gmail_res = ing.sync_and_export(
+                query=str(getattr(args, "art_gmail_query", "from:hackerone.com") or "from:hackerone.com"),
+                max_messages=int(getattr(args, "art_gmail_max", 30) or 30),
+                mail_source=str(getattr(args, "art_mail_source", "auto") or "auto"),
+                mail_path=getattr(args, "art_mail_path", None),
+                token_file=getattr(args, "art_gmail_token_file", None),
+                standalone=bool(getattr(args, "standalone_mode", False)) or None,
+            )
+            art_out["gmail_h1_rl_sync"] = gmail_res
+            if gmail_res.get("art_jsonl_path") and not explicit_dataset:
+                latest_jsonl = str(gmail_res["art_jsonl_path"])
 
     if getattr(args, "art_export_replay", None):
-        from engine.dream_replay_pool import ReplayTreePool
+        if is_dry_run:
+            art_out["replay_export"] = {
+                "status": "dry_run_skipped",
+                "planned_output_path": str(getattr(args, "art_export_replay")),
+                "side_effects": {"filesystem_mutations": 0},
+            }
+        else:
+            from engine.dream_replay_pool import ReplayTreePool
 
-        pool = ReplayTreePool.from_sqlite(getattr(args, "db", "terminator.db"))
-        exp_res = DreamReplayToArtExporter.export_trees_to_jsonl(
-            pool.trees,
-            getattr(args, "art_export_replay"),
-        )
-        art_out["replay_export"] = exp_res
-        if not explicit_dataset:
-            latest_jsonl = str(exp_res.get("output_path") or latest_jsonl or "")
+            pool = ReplayTreePool.from_sqlite(getattr(args, "db", "terminator.db"))
+            exp_res = DreamReplayToArtExporter.export_trees_to_jsonl(
+                pool.trees,
+                getattr(args, "art_export_replay"),
+            )
+            art_out["replay_export"] = exp_res
+            if not explicit_dataset:
+                latest_jsonl = str(exp_res.get("output_path") or latest_jsonl or "")
 
+    bundle_was_empty = False
     if getattr(args, "art_export_bundle", None):
         bridge = OpenPipeArtBridge()
         src_list: Optional[List[str]] = None
@@ -1692,36 +1748,111 @@ def cmd_art_cli(args) -> bool:
             src_list = [str(explicit_dataset)]
         elif traj_dir.is_dir():
             src_list = [str(traj_dir)]
-        bundle_res = bridge.export_gpu_handoff_bundle(
-            getattr(args, "art_export_bundle"),
-            sources=src_list,
-            exclude_nda=bool(getattr(args, "art_exclude_nda", False)),
-            remote_backend_url=getattr(args, "art_backend_url", None),
-        )
-        art_out["gpu_handoff_bundle"] = bundle_res
-        if bundle_res.get("status") == "bundle_ready" and bundle_res.get("dataset_path"):
-            latest_jsonl = str(bundle_res["dataset_path"])
-
-    if getattr(args, "art_train", False):
-        bridge = OpenPipeArtBridge()
-        if not latest_jsonl:
-            local_files = sorted(str(p) for p in traj_dir.glob("*.art.jsonl")) if traj_dir.is_dir() else []
-            if local_files:
-                latest_jsonl = local_files[-1]
-            else:
-                st = bridge.get_status()
-                rec_files = st.get("recorded_trajectory_files") or []
-                latest_jsonl = rec_files[-1] if rec_files else ""
-        if latest_jsonl:
-            art_out["training"] = bridge.run_training(
-                latest_jsonl,
-                remote_backend_url=getattr(args, "art_backend_url", None),
-                dry_run=bool(getattr(args, "dry_run", False)),
-            )
+        if is_dry_run:
+            try:
+                eff_remote = (getattr(args, "art_backend_url", None) or "").strip() or os.environ.get("ART_SERVER_URL", "").strip() or None
+                if eff_remote:
+                    _validate_art_backend_url(eff_remote)
+                preview_files: List[str] = []
+                for s in (src_list or [str(bridge.repo_root / "reports" / "art_trajectories")]):
+                    sp = Path(s)
+                    if sp.is_dir():
+                        preview_files.extend(str(c) for c in sorted(sp.glob("*.art.jsonl")))
+                    elif sp.is_file():
+                        preview_files.append(str(sp))
+                inspected = [inspect_art_jsonl(fp) for fp in preview_files]
+                exclude_nda_flag = bool(getattr(args, "art_exclude_nda", False))
+                suffix = "cloud_safe" if exclude_nda_flag else "local_gpu"
+                out_root = Path(str(getattr(args, "art_export_bundle")))
+                art_out["gpu_handoff_bundle"] = {
+                    "status": "dry_run_preview",
+                    "bundle_mode": suffix,
+                    "exclude_nda": exclude_nda_flag,
+                    "planned_dataset_path": str(out_root / f"rfchunt_art_bundle_{suffix}.art.jsonl"),
+                    "planned_manifest_path": str(out_root / f"rfchunt_art_bundle_{suffix}.gpu_handoff.json"),
+                    "source_file_count": len(preview_files),
+                    "source_files": preview_files,
+                    "total_groups_inspected": sum(int(i.get("valid_groups", 0)) for i in inspected),
+                    "nda_files_detected": sum(1 for i in inspected if i.get("nda_local_only")),
+                    "side_effects": {"filesystem_mutations": 0, "network_packets_sent": 0},
+                }
+            except (PermissionError, ValueError) as exc:
+                art_out["status"] = "error"
+                art_out["gpu_handoff_bundle"] = {
+                    "status": "error",
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                }
+                has_error = True
         else:
-            art_out["training"] = {"status": "skipped_no_trajectories", "bridge_status": bridge.get_status()}
+            try:
+                bundle_res = bridge.export_gpu_handoff_bundle(
+                    getattr(args, "art_export_bundle"),
+                    sources=src_list,
+                    exclude_nda=bool(getattr(args, "art_exclude_nda", False)),
+                    remote_backend_url=getattr(args, "art_backend_url", None),
+                )
+                art_out["gpu_handoff_bundle"] = bundle_res
+                if bundle_res.get("status") == "bundle_ready" and bundle_res.get("dataset_path"):
+                    latest_jsonl = str(bundle_res["dataset_path"])
+                elif bundle_res.get("status") == "bundle_empty":
+                    bundle_was_empty = True
+                    latest_jsonl = None
+            except (PermissionError, ValueError) as exc:
+                art_out["status"] = "error"
+                art_out["gpu_handoff_bundle"] = {
+                    "status": "error",
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                }
+                has_error = True
+
+    if getattr(args, "art_train", False) and not has_error:
+        bridge = OpenPipeArtBridge()
+        if bundle_was_empty:
+            art_out["training"] = {
+                "status": "skipped_no_trajectories",
+                "reason": "exported_bundle_empty",
+                "bridge_status": bridge.get_status(),
+            }
+        else:
+            if not latest_jsonl and explicit_path is None:
+                local_files = sorted(str(p) for p in traj_dir.glob("*.art.jsonl")) if traj_dir.is_dir() else []
+                if local_files:
+                    latest_jsonl = local_files[-1]
+                else:
+                    st = bridge.get_status()
+                    rec_files = st.get("recorded_trajectory_files") or []
+                    latest_jsonl = rec_files[-1] if rec_files else ""
+            if latest_jsonl:
+                try:
+                    train_res = bridge.run_training(
+                        latest_jsonl,
+                        remote_backend_url=getattr(args, "art_backend_url", None),
+                        dry_run=is_dry_run,
+                    )
+                    art_out["training"] = train_res
+                    if train_res.get("status") == "error":
+                        art_out["status"] = "error"
+                        has_error = True
+                except (PermissionError, ValueError) as exc:
+                    art_out["status"] = "error"
+                    art_out["training"] = {
+                        "status": "error",
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                    }
+                    has_error = True
+            else:
+                art_out["training"] = {
+                    "status": "skipped_no_trajectories",
+                    "reason": "no_art_jsonl_found",
+                    "bridge_status": bridge.get_status(),
+                }
 
     render_json(art_out)
+    if has_error:
+        sys.exit(1)
     return True
 
 

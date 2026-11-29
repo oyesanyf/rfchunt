@@ -162,16 +162,28 @@ def _dispatch_dry_run(
         _resolve_swarm_attr("cmd_phi", cmd_phi)(args)
         return
 
-    # Side-effect-free OpenPipe ART `--art-train --dry-run` / `--art-status --dry-run`
-    _art_readonly_dry = (
-        (getattr(args, "art_train", False) or getattr(args, "art_status", False))
-        and not getattr(args, "art_sync_gmail", False)
-        and not getattr(args, "art_export_replay", None)
-        and not getattr(args, "art_export_bundle", None)
-        and not getattr(args, "run_all_scans", False)
-    )
-    if _art_readonly_dry:
-        cmd_art_cli(args)
+    # Side-effect-free standalone doctor `--standalone-doctor --dry-run`
+    if (
+        getattr(args, "standalone_doctor", False)
+        or active_mode in ("doctor", "standalone-doctor", "standalone_doctor")
+    ) and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_standalone_doctor", cmd_standalone_doctor)(args)
+        return
+
+    # Side-effect-free OpenPipe ART `--art-* --dry-run` (zero network / zero disk mutations inside cmd_art_cli)
+    _art_any_dry = any(
+        bool(getattr(args, fl, None))
+        for fl in (
+            "art_status",
+            "art_sync_gmail",
+            "art_export_replay",
+            "art_export_bundle",
+            "art_train",
+            "art_gmail_auth",
+        )
+    ) and not getattr(args, "run_all_scans", False)
+    if _art_any_dry:
+        _resolve_swarm_attr("cmd_art_cli", cmd_art_cli)(args)
         return
 
     _has_host_for_dry = "host" in explicit_dests or any(
@@ -227,7 +239,7 @@ def _dispatch_standalone_shortcuts(
         _resolve_swarm_attr("cmd_setup", cmd_setup)(args)
 
     if getattr(args, "clean_db", False) or active_mode == "clean_db":
-        cmd_clean_db(args)
+        _resolve_swarm_attr("cmd_clean_db", cmd_clean_db)(args)
         standalone_clean = (active_mode == "clean_db" and not getattr(args, "run_all_scans", False)) or (
             not explicit_mode_given and not any(
                 getattr(args, flag, False) for flag in (
@@ -243,7 +255,7 @@ def _dispatch_standalone_shortcuts(
             return True, None, False
 
     if args.list_terminators:
-        cmd_list_terminators(args)
+        _resolve_swarm_attr("cmd_list_terminators", cmd_list_terminators)(args)
         return True, None, False
 
     # Normalize default args.host (strip scheme, trailing paths, and inline :port without corrupting IPv6)
@@ -266,17 +278,17 @@ def _dispatch_standalone_shortcuts(
     )
 
     if getattr(args, "serve_ui", False):
-        cmd_serve_ui(args)
+        _resolve_swarm_attr("cmd_serve_ui", cmd_serve_ui)(args)
         return True, raw_host_scheme, inline_port_extracted
 
     if getattr(args, "standalone_doctor", False) or active_mode in ("doctor", "standalone-doctor", "standalone_doctor"):
-        cmd_standalone_doctor(args)
+        _resolve_swarm_attr("cmd_standalone_doctor", cmd_standalone_doctor)(args)
         return True, raw_host_scheme, inline_port_extracted
 
-    if cmd_standalone_tool_shortcut(args):
+    if _resolve_swarm_attr("cmd_standalone_tool_shortcut", cmd_standalone_tool_shortcut)(args):
         return True, raw_host_scheme, inline_port_extracted
 
-    if cmd_art_cli(args):
+    if _resolve_swarm_attr("cmd_art_cli", cmd_art_cli)(args):
         return True, raw_host_scheme, inline_port_extracted
 
     return False, raw_host_scheme, inline_port_extracted

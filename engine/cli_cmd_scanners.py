@@ -958,7 +958,11 @@ def _run_all_aixcc_extensions(
     if getattr(args, "enable_hackerone", False):
         try:
             h1_findings = list(res.get("verified_exploits") or []) + list(res.get("deterministic_static_findings") or [])
-            engines["hackerone_porter"] = cmd_hackerone(args, findings_override=h1_findings, return_dict_only=True)
+            engines["hackerone_porter"] = _resolve_swarm_attr("cmd_hackerone", cmd_hackerone)(
+                args,
+                findings_override=h1_findings,
+                return_dict_only=True,
+            )
         except (PermissionError, ValueError):
             raise
         except Exception as exc:
