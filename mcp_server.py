@@ -1320,6 +1320,36 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_mathematical_proof_oracle",
+                "description": (
+                    "[Multi-Technique Z3 Mathematical Proof Oracle] Executes in-process Z3 5.4.1 proof oracles "
+                    "(SMT string/encoder witness, bounded temporal state-machine BMC, 2-copy relational non-interference, "
+                    "differential parser equivalence, BitVec memory/bounds safety, and Dolev-Yao protocol attacker) "
+                    "to refute unreachable/same-trust-level leads (UNSAT -> REFUTED) or synthesize concrete witnesses "
+                    "for Level 3/4 runtime PoE verification."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "technique": {
+                            "type": "string",
+                            "enum": [
+                                "smt_string",
+                                "bmc_temporal",
+                                "non_interference",
+                                "diff_equivalence",
+                                "bitvec_bounds",
+                                "dolev_yao",
+                            ],
+                        },
+                        "template": {"type": "string"},
+                        "params": {"type": "object", "default": {}},
+                        "timeout_ms": {"type": "integer", "default": 3000},
+                    },
+                    "required": ["technique", "template"],
+                },
+            },
+            {
                 "name": "list_active_last30days_security_skills",
                 "description": (
                     "[Zero-API Last30Days Skills Catalog] Lists all active zero-API security & pentesting "
@@ -2997,6 +3027,25 @@ class TerminatorMCPServer:
                 policy=policy,
                 use_behavioral=use_behavioral,
             )
+
+        elif name == "run_mathematical_proof_oracle":
+            self._reject_shell_execution(args)
+            from engine.proof_oracle_suite import ProofOracleSuite
+
+            technique = self._parse_strict_str(args, "technique", "", allow_empty=False)
+            template = self._parse_strict_str(args, "template", "", allow_empty=False)
+            params = args.get("params") if isinstance(args.get("params"), dict) else {}
+            timeout_ms = min(5000, max(200, int(args.get("timeout_ms", 3000) or 3000)))
+            res = ProofOracleSuite.run_oracle(
+                technique=technique,
+                template=template,
+                params=params,
+                timeout_ms=timeout_ms,
+            )
+            return {
+                "status": "completed",
+                "result": res.to_dict(),
+            }
 
         elif name == "list_active_last30days_security_skills":
             self._reject_shell_execution(args)

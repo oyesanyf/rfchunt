@@ -352,6 +352,7 @@ class CashEvEvaluation:
     recommended_route: str  # SUBMIT_NEXT_SLOT | QUEUE_COOL_OFF | RUN_LIVE_POC_FIRST | GITHUB_HARDENING_PR | HOLD_DO_NOT_SUBMIT
     target_ticket_state: str
     evidence_standard: Dict[str, Any] = field(default_factory=dict)
+    proof_oracle: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -620,9 +621,13 @@ def score_finding_cash_ev(
             arch_mult = mult
             break
 
-    # 5. Epistemic + STRIDE + PoE P(Valid)
+    # 5. Epistemic + STRIDE + PoE + ProofOracle P(Valid)
     ep = str(finding.get("epistemic_status") or "").strip().upper()
-    if stride_v.verdict in ("DOCUMENTED_AS_DESIGNED", "BOUNDARY_NOT_CROSSED"):
+    po_dict = finding.get("proof_oracle") if isinstance(finding.get("proof_oracle"), dict) else {}
+    po_status = str(finding.get("proof_oracle_status") or po_dict.get("status") or "").strip().upper()
+    if po_status in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER"):
+        p_valid = 0.0
+    elif stride_v.verdict in ("DOCUMENTED_AS_DESIGNED", "BOUNDARY_NOT_CROSSED"):
         p_valid = 0.02
     elif stride_v.verdict == "HARDENING_CANDIDATE_NOT_BOUNTY":
         p_valid = 0.08
@@ -651,12 +656,18 @@ def score_finding_cash_ev(
     slot_cost = max(0.0, float(cooldown_slot_cost_usd)) if offers_bounties else 0.0
     cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
-    # 7. Exact Routing & SQLite Ticket State Decision (Enforcing Program Evidence Standard Gate)
+    # 7. Exact Routing & SQLite Ticket State Decision (Enforcing ProofOracle & Program Evidence Standard Gate)
     from engine.evidence_standard_gate import EvidenceStandardGate
 
     ev_v = EvidenceStandardGate.evaluate(finding, pm)
 
-    if stride_v.verdict == "DOCUMENTED_AS_DESIGNED":
+    if po_status == "NON_INTERFERING":
+        route = "GITHUB_HARDENING_PR"
+        t_state = "informative_prevented"
+    elif po_status in ("UNSAT_REFUTED", "DY_BLOCKED_BY_LAYER"):
+        route = "HOLD_DO_NOT_SUBMIT"
+        t_state = "do_not_submit"
+    elif stride_v.verdict == "DOCUMENTED_AS_DESIGNED":
         route = "GITHUB_HARDENING_PR" if stride_v.recommended_channel == "github_hardening_pr" else "HOLD_DO_NOT_SUBMIT"
         t_state = "informative_prevented"
     elif stride_v.verdict == "BOUNDARY_NOT_CROSSED":
@@ -701,6 +712,7 @@ def score_finding_cash_ev(
         recommended_route=route,
         target_ticket_state=t_state,
         evidence_standard=ev_v.to_dict(),
+        proof_oracle=dict(po_dict),
     )
 
 

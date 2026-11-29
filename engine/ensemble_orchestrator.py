@@ -128,6 +128,30 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "docker_required": True,
         "description": "6-parser Docker differential HTTP framing matrix",
     },
+    "kani": {
+        "min_total_ram_gb": 11.5,
+        "min_free_ram_gb": 4.0,
+        "min_cpu_cores": 4,
+        "min_free_disk_gb": 8.0,
+        "docker_required": True,
+        "description": "Kani Rust Bounded Model Checker (for Rust/WASI/consensus harnesses; falls back to in-process Z3 BitVec/BMC)",
+    },
+    "cbmc": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 2.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 4.0,
+        "docker_required": False,
+        "description": "CBMC C Bounded Model Checker (for C/kernel struct bounds; falls back to in-process Z3 BitVec)",
+    },
+    "proverif": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 2.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 3.0,
+        "docker_required": False,
+        "description": "ProVerif symbolic Dolev-Yao protocol verifier (falls back to in-process Z3 Dolev-Yao oracle)",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {

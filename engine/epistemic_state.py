@@ -53,6 +53,12 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "claim_precondition_ast",
     "call_graph_taint",
     "z3_smt",
+    "z3_string_witness",
+    "z3_bmc_temporal",
+    "z3_non_interference",
+    "z3_diff_equivalence",
+    "z3_bitvec_bounds",
+    "z3_dolev_yao",
     "lean4_kernel",
     "runtime_poe_container",
     "runtime_3trial_wire",
@@ -293,6 +299,11 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
     scanner_l = scanner.lower()
     if finding.get("z3_witness") or finding.get("z3_status") in ("sat", "unsat") or "z3" in scanner_l:
         indep.append("z3_smt")
+    po_dict = finding.get("proof_oracle")
+    if isinstance(po_dict, dict):
+        po_oid = str(po_dict.get("independent_oracle_id") or "").strip()
+        if po_oid and not is_correlated_oracle_name(po_oid):
+            indep.append(po_oid)
     if finding.get("lean4_verified") or "lean4" in scanner_l:
         indep.append("lean4_kernel")
     if str(finding.get("poe_verification_status") or "").lower() == "verified" or (
@@ -385,8 +396,11 @@ def derive_epistemic_status(
     poe_status_str = str(finding.get("poe_verification_status") or finding.get("status") or "").strip().lower()
     ver_status_str = str(finding.get("verification_status") or finding.get("verdict") or "").strip().upper()
     z3_status = str(finding.get("z3_status") or "").strip().lower()
+    po_meta = finding.get("proof_oracle") if isinstance(finding.get("proof_oracle"), dict) else {}
+    po_status = str(finding.get("proof_oracle_status") or po_meta.get("status") or "").strip().upper()
+    po_refuted = po_status in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER")
 
-    is_refuted = bool(refuted) or claim_refuted or bool(finding.get("false_positive") is True) or (
+    is_refuted = bool(refuted) or claim_refuted or po_refuted or bool(finding.get("false_positive") is True) or (
         z3_status == "unsat"
     ) or (
         poe_status_str in ("downgraded_false_positive", "refuted")
@@ -407,7 +421,13 @@ def derive_epistemic_status(
     )
 
     if is_refuted and not failed:
-        if z3_status == "unsat":
+        if po_status == "NON_INTERFERING":
+            failed.append("proof_oracle_non_interfering_same_trust_level")
+        elif po_status == "DY_BLOCKED_BY_LAYER":
+            failed.append("proof_oracle_dolev_yao_blocked_by_outer_layer")
+        elif po_status == "UNSAT_REFUTED":
+            failed.append("proof_oracle_unsat_unreachable")
+        elif z3_status == "unsat":
             failed.append("z3_smt_unsat_no_exploit_path")
         elif poe_status_str == "downgraded_false_positive":
             failed.append("runtime_poe_container_not_reproduced")
@@ -462,6 +482,7 @@ def derive_epistemic_status(
     has_concrete_witness = bool(
         static_invariant_verified
         or claim_static_witness
+        or (po_status == "SAT_WITNESS" and bool(po_meta.get("witness") or finding.get("z3_witness")))
         or (z3_status == "sat" and bool(finding.get("z3_witness") or finding.get("counterexample_witness")))
     )
     if static_invariant_verified and not indep:
