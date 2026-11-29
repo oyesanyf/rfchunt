@@ -64,3 +64,24 @@ def test_deprecation_and_archival_notice_rejection(tmp_path: Path) -> None:
     assert v.actively_maintained is False
     assert v.verdict == "ASSET_DEPRECATED_OR_ARCHIVED"
     assert "deprecated" in v.matched_deprecation_notice.lower() or "no longer" in v.matched_deprecation_notice.lower()
+
+
+def test_out_of_scope_dos_filtration() -> None:
+    dos_finding = {
+        "title": "Unhandled NilClass exception causes daemon crash",
+        "weakness_cwe": "CWE-400",
+        "description": "Sending an empty header causes an uncaught exception and terminates process.",
+    }
+    verdict = AssetScopeGate.evaluate_finding_scope_and_dos(dos_finding)
+    assert verdict["is_eligible"] is False
+    assert verdict["verdict"] == "OUT_OF_SCOPE_DOS"
+    assert verdict["recommended_action"] == "github_hardening_pr"
+
+    rce_finding = {
+        "title": "Remote Code Execution via deserialization in header",
+        "weakness_cwe": "CWE-94",
+        "description": "Attacker payload triggers eval resulting in remote code execution.",
+    }
+    verdict_rce = AssetScopeGate.evaluate_finding_scope_and_dos(rce_finding)
+    assert verdict_rce["is_eligible"] is True
+    assert verdict_rce["verdict"] == "QUALIFIED_SCOPE"

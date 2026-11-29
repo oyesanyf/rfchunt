@@ -823,6 +823,34 @@ class DynamicStrideThreatEngine:
                 pkg_na_warning = tagged_disc
                 break
 
+        # 1d. Developer Configuration / CLI Arguments / Operator Misconfiguration Check
+        _DEV_CONFIG_RX = re.compile(
+            r"(?:"
+            r"\b(?:attacker|user)\s+must\s+(?:control|provide|set|pass|supply)\s+(?:developer\s+config|cli\s+arguments?|command[- ]line\s+flags?|env(?:ironment)?\s+vars?)\b"
+            r"|\brequires?\s+(?:developer|admin|operator)\s+(?:misconfiguration|to\s+set|to\s+configure|to\s+pass)\b"
+            r"|\bwhen\s+(?:the\s+)?developer\s+(?:explicitly\s+)?(?:configures|sets|passes|uses)\s+untrusted\b"
+            r"|\brelying\s+on\s+trusted\s+(?:caller|developer|client)\s+configuration\b"
+            r")",
+            re.IGNORECASE,
+        )
+        dev_m = _DEV_CONFIG_RX.search(blob)
+        if dev_m and not bool(finding.get("overrides_trusted_env_disclaimer")):
+            dev_text = dev_m.group(0)
+            return StrideBoundaryVerdict(
+                verdict="DOCUMENTED_AS_DESIGNED",
+                stride_category=stride_cat,
+                target_boundary=matched_boundary,
+                crosses_trust_boundary=False,
+                matched_non_goal=dev_text,
+                na_risk_disclaimer=f"Relies on attacker controlling developer configuration: '{dev_text}'",
+                rationale=(
+                    "Finding relies on developer configuration, CLI arguments, or operator misconfiguration "
+                    "rather than crossing an external untrusted network boundary; high HackerOne N/A / Informative risk. "
+                    "Route to public hardening PR or defense-in-depth documentation."
+                ),
+                recommended_channel="github_hardening_pr",
+            )
+
         # 2. Local CLI Self-Execution Check (attacker == victim; e.g., Shopify #24 ucp-cli)
         has_remote_vector = bool(
             re.search(

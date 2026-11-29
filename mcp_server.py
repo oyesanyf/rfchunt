@@ -1288,6 +1288,38 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "cisco_scan_mcp_server",
+                "description": (
+                    "[Cisco AI Defense MCP Scanner] Audits Model Context Protocol (MCP) servers, tool schemas, "
+                    "and source code for tool poisoning, prompt injection, readiness flaws, and docstring mismatches."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"description": "Path to MCP tools JSON file, raw schema object/array, or stdio command string"},
+                        "mode": {"type": "string", "enum": ["static", "behavioral", "stdio"], "default": "static"},
+                        "source_path": {"type": "string", "description": "Optional source code directory for behavioral analysis"},
+                    },
+                    "required": ["target"],
+                },
+            },
+            {
+                "name": "cisco_scan_agent_skill",
+                "description": (
+                    "[Cisco AI Defense Skill Scanner] Audits Agent Skill packages (SKILL.md, plugins, manifests, code) "
+                    "for malicious behaviors, hidden instructions, data exfiltration, and backdoors using Cisco AI Security Taxonomy v2.0."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "skill_or_repo_path": {"type": "string", "default": "."},
+                        "policy": {"type": "string", "enum": ["default", "strict", "permissive"], "default": "default"},
+                        "use_behavioral": {"type": "boolean", "default": False},
+                    },
+                    "required": ["skill_or_repo_path"],
+                },
+            },
+            {
                 "name": "list_active_last30days_security_skills",
                 "description": (
                     "[Zero-API Last30Days Skills Catalog] Lists all active zero-API security & pentesting "
@@ -2939,6 +2971,32 @@ class TerminatorMCPServer:
             ) or "."
             engine = Last30DaysSecuritySkillsEngine()
             return engine.audit_agent_skill_package(skill_path)
+
+        elif name == "cisco_scan_mcp_server":
+            self._reject_shell_execution(args)
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+
+            target = args.get("target")
+            mode = self._parse_strict_str(args, "mode", "static", allow_empty=True) or "static"
+            source_path = args.get("source_path")
+            bridge = CiscoDefenseBridge()
+            return bridge.scan_mcp_server(target=target, mode=mode, source_path=source_path)
+
+        elif name == "cisco_scan_agent_skill":
+            self._reject_shell_execution(args)
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+
+            skill_path = self._parse_strict_str(
+                args, "skill_or_repo_path", ".", allow_empty=False
+            ) or "."
+            policy = self._parse_strict_str(args, "policy", "default", allow_empty=True) or "default"
+            use_behavioral = bool(args.get("use_behavioral", False))
+            bridge = CiscoDefenseBridge()
+            return bridge.scan_agent_skill(
+                skill_or_repo_path=skill_path,
+                policy=policy,
+                use_behavioral=use_behavioral,
+            )
 
         elif name == "list_active_last30days_security_skills":
             self._reject_shell_execution(args)

@@ -195,6 +195,18 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         "Static code pattern analyzer used across RAPTOR and source audits",
     ),
     ToolSpec(
+        "cisco_mcp_scanner",
+        "Cisco AI Defense MCP Scanner",
+        "python",
+        "Scans Model Context Protocol servers for tool poisoning, behavioral mismatches, and readiness",
+    ),
+    ToolSpec(
+        "cisco_skill_scanner",
+        "Cisco AI Defense Skill Scanner",
+        "python",
+        "Audits Agent Skills for prompt injection, hidden instructions, and data exfiltration",
+    ),
+    ToolSpec(
         "aiscan",
         "haasonsaas/aiscan Rust Scanner",
         "binary",
@@ -868,6 +880,34 @@ class ToolProvisioner:
                 path_or_source=str(bin_path) if bin_path else None,
                 method="binary" if bin_path else "missing",
                 detail=f"Found binary at {bin_path}" if bin_path else f"{tool_id} binary not found",
+            )
+
+        if tool_id == "cisco_mcp_scanner":
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+            bridge = CiscoDefenseBridge()
+            installed = bridge.is_mcp_scanner_available()
+            return ToolStatus(
+                tool_id="cisco_mcp_scanner",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(bridge.mcp_scanner_bin) if bridge.mcp_scanner_bin else None,
+                method="binary" if installed else "missing",
+                detail="Cisco AI Defense MCP Scanner CLI ready" if installed else "cisco-ai-mcp-scanner not installed",
+            )
+
+        if tool_id == "cisco_skill_scanner":
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+            bridge = CiscoDefenseBridge()
+            installed = bridge.is_skill_scanner_available()
+            return ToolStatus(
+                tool_id="cisco_skill_scanner",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(bridge.skill_scanner_bin) if bridge.skill_scanner_bin else None,
+                method="binary" if installed else "missing",
+                detail="Cisco AI Defense Skill Scanner CLI ready" if installed else "cisco-ai-skill-scanner not installed",
             )
 
         if tool_id == "skillspector":

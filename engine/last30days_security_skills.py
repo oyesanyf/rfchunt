@@ -1119,6 +1119,32 @@ class Last30DaysSecuritySkillsEngine:
             for f in scan_res["findings"]
             if f["severity"] in ("CRITICAL", "HIGH")
         ]
+
+        # Cisco AI Defense skill scanner integration
+        cisco_findings = []
+        cisco_metadata = {}
+        try:
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+            cisco_bridge = CiscoDefenseBridge()
+            if cisco_bridge.is_skill_scanner_available():
+                c_res = cisco_bridge.scan_agent_skill(target, policy="default")
+                if c_res.get("status") == "completed":
+                    cisco_findings = c_res.get("findings", [])
+                    cisco_metadata = c_res.get("scan_metadata", {})
+                    for cf in cisco_findings:
+                        if cf.get("severity") in ("CRITICAL", "HIGH"):
+                            crit_findings.append({
+                                "rule_id": cf.get("rule_id", "CISCO_SKILL_VIOLATION"),
+                                "severity": cf.get("severity", "HIGH"),
+                                "title": cf.get("title", "Cisco Skill Scanner Finding"),
+                                "file": cf.get("file_path", str(target)),
+                                "description": cf.get("description", ""),
+                                "remediation": cf.get("remediation", ""),
+                                "source": "cisco-ai-defense/skill-scanner",
+                            })
+        except Exception:
+            pass
+
         verdict = "CLEAN" if not crit_findings else "BLOCKED_CRITICAL"
         return {
             "status": "completed",
@@ -1127,6 +1153,8 @@ class Last30DaysSecuritySkillsEngine:
             "zero_api_key_required": True,
             "critical_or_high_findings_count": len(crit_findings),
             "findings": scan_res["findings"],
+            "cisco_skill_findings": cisco_findings,
+            "cisco_scan_metadata": cisco_metadata,
         }
 
     # ==========================================================================

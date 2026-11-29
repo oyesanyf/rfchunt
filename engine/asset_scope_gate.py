@@ -163,6 +163,47 @@ class AssetScopeGate:
             rationale="; ".join(rationale_bits),
         )
 
+    @classmethod
+    def evaluate_finding_scope_and_dos(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Gate 3: Enforces scope boundaries and drops unamplified Denial of Service issues.
+        Returns dict with is_eligible, verdict, rationale, and recommended_action.
+        """
+        title = str(finding.get("title") or "")
+        cwe = str(finding.get("weakness_cwe") or finding.get("cwe") or "").upper()
+        blob = f"{title} {finding.get('description', '')}".lower()
+
+        # Check for unamplified DoS
+        is_dos_cwe = any(c in cwe for c in ("CWE-400", "CWE-770", "CWE-248", "CWE-476", "CWE-754"))
+        is_dos_text = bool(re.search(r"\b(denial of service|dos|crash|panic|abort|unhandled exception|infinite loop)\b", blob))
+        has_rce_or_leak = bool(re.search(r"\b(remote code execution|rce|arbitrary write|memory disclosure|leak|uninitialized)\b", blob))
+
+        if (is_dos_cwe or is_dos_text) and not has_rce_or_leak:
+            amp = float(finding.get("amplification_factor", 1.0) or 1.0)
+            mem_gb = float(finding.get("memory_exhaustion_gb", 0.0) or 0.0)
+            if amp < 10.0 and mem_gb < 4.0:
+                return {
+                    "is_eligible": False,
+                    "verdict": "OUT_OF_SCOPE_DOS",
+                    "rationale": (
+                        f"Finding is a localized crash/DoS without verified >=10x resource amplification "
+                        f"or >=4 GiB memory exhaustion. Most bug bounty programs explicitly exclude DoS. "
+                        f"Route to public GitHub PR or defense-in-depth fix."
+                    ),
+                    "recommended_action": "github_hardening_pr",
+                }
+
+        return {
+            "is_eligible": True,
+            "verdict": "QUALIFIED_SCOPE",
+            "rationale": "Finding satisfies program vulnerability class scope.",
+            "recommended_action": "proceed",
+        }
+
 
 __all__ = [
     "AssetScopeGate",
