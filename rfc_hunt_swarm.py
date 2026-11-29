@@ -4857,6 +4857,18 @@ def cmd_deep_audit(args):
         proxy_target_arg = "auto"
 
     allow_repo_exec_flag = bool(getattr(args, "allow_repo_exec", False))
+    auto_proxy_enabled = bool(getattr(args, "auto_proxy", True))
+    from engine.proxy_auto_switcher import evaluate_proxy_switch
+
+    da_proxy_decision = evaluate_proxy_switch(
+        repo_path=repo_path,
+        explicit_proxy_target=proxy_target_arg,
+        explicit_proxy_port=getattr(args, "proxy_port", None),
+        explicit_proxy_cmd=getattr(args, "proxy_cmd", None),
+        allow_repo_exec=allow_repo_exec_flag,
+        approval_mode=approval_mode,
+        auto_proxy_enabled=auto_proxy_enabled,
+    )
     any_pillar = any(
         bool(getattr(args, flag, False))
         for flag in ("live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz")
@@ -4865,12 +4877,14 @@ def cmd_deep_audit(args):
         en_live = True
         en_tb = True
         en_cov = True
-        if allow_repo_exec_flag and not proxy_target_arg and not getattr(args, "proxy_port", None) and not getattr(args, "proxy_cmd", None):
-            proxy_target_arg = "auto"
+        if da_proxy_decision.activate_loopback_proxy_fuzz and not proxy_target_arg and not getattr(args, "proxy_port", None) and not getattr(args, "proxy_cmd", None):
+            proxy_target_arg = da_proxy_decision.resolved_proxy_target or "auto"
     else:
-        en_live = bool(getattr(args, "live_proxy_fuzz", False)) or bool(proxy_target_arg)
+        en_live = bool(getattr(args, "live_proxy_fuzz", False)) or bool(proxy_target_arg) or bool(da_proxy_decision.activate_loopback_proxy_fuzz)
         en_tb = bool(getattr(args, "trust_boundary_review", False))
         en_cov = bool(getattr(args, "coverage_fuzz", False))
+        if da_proxy_decision.activate_loopback_proxy_fuzz and not proxy_target_arg and not getattr(args, "proxy_port", None) and not getattr(args, "proxy_cmd", None):
+            proxy_target_arg = da_proxy_decision.resolved_proxy_target or "auto"
 
     fuzz_langs_raw = getattr(args, "fuzz_languages", None)
     fuzz_langs = [x.strip() for x in str(fuzz_langs_raw).split(",") if x.strip()] if fuzz_langs_raw else None
@@ -4899,6 +4913,7 @@ def cmd_deep_audit(args):
             task_id=task_id,
         )
         payload = report.to_dict()
+        payload["proxy_switch_decision"] = da_proxy_decision.to_dict()
 
         if getattr(args, "enable_poc", False):
             from engine.poc_generator import generate_poc_bundle
@@ -5490,6 +5505,7 @@ def cmd_all(args):
             "custom_headers": getattr(args, "headers", None) or None,
             "user_agent": getattr(args, "user_agent", None),
             "max_rps": float(getattr(args, "max_rps", 0.0) or 0.0),
+            "auto_proxy": bool(getattr(args, "auto_proxy", True)),
             "enable_h2_desync": bool(getattr(args, "enable_h2_desync", True)),
             "enable_verification_inversion": bool(getattr(args, "enable_verification_inversion", True)),
             "research_num": _res_n,
@@ -5583,11 +5599,36 @@ def cmd_all(args):
                     _shutil.copyfile(str(src_sarif), str(dst_sarif))
                 res.setdefault("report_files", {})["exported_sarif"] = str(dst_sarif)
 
-        if any(
+        from engine.proxy_auto_switcher import evaluate_proxy_switch
+
+        deep_repo_cand = repo or path or res.get("target_path")
+        all_proxy_decision = evaluate_proxy_switch(
+            repo_path=deep_repo_cand if (deep_repo_cand and os.path.isdir(str(deep_repo_cand))) else None,
+            target_host=host,
+            findings=res.get("findings") or [],
+            explicit_proxy_target=getattr(args, "proxy_target", None),
+            explicit_proxy_port=getattr(args, "proxy_port", None),
+            explicit_proxy_cmd=getattr(args, "proxy_cmd", None),
+            explicit_embedded_proxy=bool(getattr(args, "embedded_proxy", False)),
+            explicit_artex_proxy=getattr(args, "artex_proxy", None),
+            allow_repo_exec=bool(getattr(args, "allow_repo_exec", False)),
+            authorized=authorized,
+            auth_profiles=getattr(args, "auth_profile", None),
+            custom_headers=getattr(args, "headers", None) or None,
+            user_agent=getattr(args, "user_agent", None),
+            max_rps=float(getattr(args, "max_rps", 0.0) or 0.0),
+            approval_mode=approval_mode_val,
+            offline=os.environ.get("RFCHUNT_OFFLINE") == "1",
+            auto_proxy_enabled=bool(getattr(args, "auto_proxy", True)),
+        )
+        res["proxy_switch_decision"] = all_proxy_decision.to_dict()
+
+        explicit_deep_flags = any(
             bool(getattr(args, flag, False))
             for flag in ("deep_audit", "live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz", "proxy_target")
-        ):
-            deep_repo = repo or path or res.get("target_path")
+        )
+        if explicit_deep_flags or all_proxy_decision.activate_loopback_proxy_fuzz:
+            deep_repo = deep_repo_cand
             if deep_repo and os.path.isdir(str(deep_repo)):
                 try:
                     from engine.deep_repo_audit import run_deep_repo_audit
@@ -5596,12 +5637,27 @@ def cmd_all(args):
                         bool(getattr(args, fl, False))
                         for fl in ("live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz")
                     ) or bool(p_target)
-                    en_live = True if (getattr(args, "deep_audit", False) or not any_p) else (bool(getattr(args, "live_proxy_fuzz", False)) or bool(p_target))
-                    en_tb = True if (getattr(args, "deep_audit", False) or not any_p) else bool(getattr(args, "trust_boundary_review", False))
-                    en_cov = True if (getattr(args, "deep_audit", False) or not any_p) else bool(getattr(args, "coverage_fuzz", False))
+                    en_live = (
+                        True
+                        if (getattr(args, "deep_audit", False) or not any_p or all_proxy_decision.activate_loopback_proxy_fuzz)
+                        else (bool(getattr(args, "live_proxy_fuzz", False)) or bool(p_target))
+                    )
+                    en_tb = True if (getattr(args, "deep_audit", False) or (explicit_deep_flags and not any_p)) else bool(getattr(args, "trust_boundary_review", False))
+                    en_cov = True if (getattr(args, "deep_audit", False) or (explicit_deep_flags and not any_p)) else bool(getattr(args, "coverage_fuzz", False))
                     allow_repo_exec_flag = bool(getattr(args, "allow_repo_exec", False))
-                    if getattr(args, "deep_audit", False) and allow_repo_exec_flag and not p_target and not getattr(args, "proxy_port", None) and not getattr(args, "proxy_cmd", None):
-                        p_target = "auto"
+                    if (
+                        (getattr(args, "deep_audit", False) or all_proxy_decision.activate_loopback_proxy_fuzz)
+                        and allow_repo_exec_flag
+                        and not p_target
+                        and not getattr(args, "proxy_port", None)
+                        and not getattr(args, "proxy_cmd", None)
+                    ):
+                        p_target = all_proxy_decision.resolved_proxy_target or "auto"
+                    if not as_json and all_proxy_decision.activate_loopback_proxy_fuzz and not explicit_deep_flags:
+                        print(
+                            f"[*] [AUTO-PROXY] Switching hunt to `--proxy {p_target or 'auto'}` "
+                            f"(triggers={', '.join(all_proxy_decision.trigger_signals)})."
+                        )
                     fl_raw = getattr(args, "fuzz_languages", None)
                     fl_list = [x.strip() for x in str(fl_raw).split(",") if x.strip()] if fl_raw else None
                     deep_rep = run_deep_repo_audit(
@@ -5636,6 +5692,12 @@ def cmd_all(args):
                     raise
                 except Exception as da_exc:
                     res.setdefault("engines", {})["deep_audit"] = {"status": "error", "error": str(da_exc)}
+        elif not as_json and all_proxy_decision.should_switch_to_proxy and not all_proxy_decision.auto_activated:
+            flags_str = " ".join(all_proxy_decision.recommended_cli_flags)
+            print(
+                f"[*] [AUTO-PROXY ADVISORY] Mode={all_proxy_decision.proxy_mode} | "
+                f"Recommended: `{flags_str}` | {all_proxy_decision.evidence_upgrade_rationale}"
+            )
 
         if getattr(args, "enable_poc", False):
             try:
@@ -7851,6 +7913,8 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--reset-docker-distro", dest="reset_docker_distro", action="store_true", default=False, help="Also unregister ONLY the stateless `docker-desktop` WSL runtime distro during `docker-doctor --fix` (preserves docker_data.vhdx)")
     parser.add_argument("--deep-audit", dest="deep_audit", action="store_true", default=False, help="Enable 3-pillar deep repo audit (live 127.0.0.1 proxy fuzzing + line-by-line trust-boundary review + root & nested-crate coverage-guided fuzzing)")
     parser.add_argument("--proxy", dest="proxy_target", nargs="?", const="auto", default=None, help="Enable live loopback-only (127.0.0.1) proxy fuzzing; pass bare `--proxy` to auto-spawn repo proxy on 127.0.0.1:0, or pass `<port>` / `127.0.0.1:<port>` / `http://127.0.0.1:<port>` / safe launch command")
+    parser.add_argument("--auto-proxy", dest="auto_proxy", action="store_true", default=True, help="Automatically detect when to switch hunts to `--proxy` (loopback HTTP proxy fuzzing) or `--embedded-proxy` (live recording MITM proxy with NoiseGovernor + traffic_id binding; default: ON)")
+    parser.add_argument("--no-auto-proxy", dest="auto_proxy", action="store_false", help="Disable automatic `--proxy` / `--embedded-proxy` switching during hunts")
     parser.add_argument("--live-proxy-fuzz", dest="live_proxy_fuzz", action="store_true", default=False, help="Enable live loopback-only (127.0.0.1) proxy RFC 9112 fuzzing + differential parser cross-check")
     parser.add_argument("--trust-boundary-review", dest="trust_boundary_review", action="store_true", default=False, help="Enable targeted line-by-line trust-boundary security review (proxies, path resolvers, authz/ACL, shell sinks, Rust FFI)")
     parser.add_argument("--coverage-fuzz", dest="coverage_fuzz", action="store_true", default=False, help="Enable coverage-guided fuzzing across root repo parsers and nested crates (e.g. vendor/*/Cargo.toml)")

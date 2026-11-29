@@ -2197,6 +2197,17 @@ class PreflightDiscoveryEngine:
         combined_findings.extend(skills_res.get("findings") or [])
         combined_findings.extend(live_res.get("findings") or [])
 
+        from engine.proxy_auto_switcher import evaluate_proxy_switch
+
+        proxy_decision = evaluate_proxy_switch(
+            repo_path=target_path if (target_path and os.path.isdir(str(target_path))) else None,
+            target_host=target_host,
+            policy_text=policy_text or prompt,
+            dry_run=dry_run,
+            offline=not should_run_live,
+        ).to_dict()
+        scanner_plan["proxy_switch"] = proxy_decision
+
         checklist: Dict[str, Any] = {
             "status": "dry_run_preflight_ready" if dry_run else "completed",
             "run_id": run_id,
@@ -2221,6 +2232,7 @@ class PreflightDiscoveryEngine:
             "live_research": live_res,
             "skills": skills_res,
             "recommended_scanner_plan": scanner_plan,
+            "proxy_switch_decision": proxy_decision,
             "total_findings": len(combined_findings),
             "findings": combined_findings,
         }
@@ -2484,6 +2496,7 @@ class PreflightDiscoveryEngine:
             lines.append(f"  - `[BLOCKED_UNSAFE]` **{b['name']}** — {'; '.join(b.get('safety_reasons') or [])}")
 
         plan = checklist.get("recommended_scanner_plan") or {}
+        ps = checklist.get("proxy_switch_decision") or plan.get("proxy_switch") or {}
         lines.extend([
             "",
             "## 7. Adaptive `--all` Scanner Steering Plan",
@@ -2492,6 +2505,7 @@ class PreflightDiscoveryEngine:
             f"- **Tailored Last30Days Topic:** `{plan.get('tailored_last30days_topic', '')}`",
             f"- **PQC Audit Enabled:** `{plan.get('enable_pqc_audit', False)}`",
             f"- **Recommended Nuclei Tags:** `{', '.join(plan.get('recommended_nuclei_tags') or []) or 'none'}`",
+            f"- **Auto `--proxy` Switch Mode:** `{ps.get('proxy_mode', 'none')}` (switch=`{ps.get('should_switch_to_proxy', False)}`, flags=`{' '.join(ps.get('recommended_cli_flags') or []) or 'none'}`)",
             "",
         ])
         return "\n".join(lines)

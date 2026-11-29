@@ -3140,6 +3140,21 @@ class HackerOneAutonomousRunner:
                 wait_for_human_fn=wait_for_human_fn,
             )
 
+            from engine.proxy_auto_switcher import evaluate_proxy_switch
+
+            h1_proxy_decision = evaluate_proxy_switch(
+                repo_path=local_repo_path if (local_repo_path and Path(local_repo_path).exists()) else None,
+                target_host=(rules.in_scope_hosts[0] if rules.in_scope_hosts else None),
+                findings=audit_findings,
+                custom_headers=list(rules.required_headers),
+                user_agent=rules.required_user_agent,
+                max_rps=rules.max_rps,
+                policy_text=camp.policy_text,
+                automated_scanning_prohibited=rules.automated_scanning_prohibited,
+                authorized=bool(not rules.automated_scanning_prohibited and not rules.missing_attribution_username and rules.in_scope_hosts),
+                dry_run=dry_run,
+            ).to_dict()
+
             program_results.append(
                 {
                     "program_handle": camp.handle,
@@ -3159,6 +3174,7 @@ class HackerOneAutonomousRunner:
                         "safe_harbor_status": rules.safe_harbor_status,
                         "live_scan_policy_decision": live_scan_policy_decision,
                     },
+                    "proxy_switch_decision": h1_proxy_decision,
                     "audit_actions": audit_actions,
                     "port_result": port_res,
                 }

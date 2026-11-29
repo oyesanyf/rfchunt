@@ -3854,6 +3854,7 @@ def run_unified_all_scans(
     artex_live: Optional[bool] = None,
     embedded_proxy: bool = False,
     embedded_proxy_port: int = 0,
+    auto_proxy: bool = True,
     auth_profile: Optional[str] = None,
     import_har: Optional[str] = None,
     import_openapi: Optional[str] = None,
@@ -5013,8 +5014,29 @@ def run_unified_all_scans(
             loaded_auth_profiles = resolve_auth_profiles_from_cli(auth_profile) if auth_profile else {}
 
         embedded_mitm = None
+        auto_switched_mitm = False
+        from engine.proxy_auto_switcher import evaluate_proxy_switch
+
+        proxy_switch_decision = evaluate_proxy_switch(
+            repo_path=repo or path,
+            target_host=clean_host if has_remote else None,
+            explicit_embedded_proxy=bool(embedded_proxy),
+            explicit_artex_proxy=artex_proxy,
+            authorized=bool(authorized),
+            auth_profiles=loaded_auth_profiles or auth_profile,
+            custom_headers=custom_headers,
+            user_agent=user_agent,
+            max_rps=float(max_rps or 0.0),
+            approval_mode=approval_mode,
+            offline=strict_offline,
+            auto_proxy_enabled=bool(auto_proxy),
+            observed_http_signals={"har_or_openapi_present": bool(import_har or import_openapi)},
+        )
+        effective_embedded_proxy = bool(embedded_proxy or proxy_switch_decision.activate_embedded_mitm_proxy)
+        if effective_embedded_proxy and not embedded_proxy:
+            auto_switched_mitm = True
         try:
-            if embedded_proxy:
+            if effective_embedded_proxy:
                 from engine.local_mitm_proxy import LocalRecordingMITMProxy
                 embedded_mitm = LocalRecordingMITMProxy(
                     host="127.0.0.1",
@@ -6492,6 +6514,7 @@ def run_unified_all_scans(
             "user_agent": hygiene_cfg.user_agent,
             "max_rps": effective_max_rps,
         },
+        "proxy_switch_decision": proxy_switch_decision.to_dict() if "proxy_switch_decision" in locals() else {},
         "severity_counts": sev_breakdown,
         "speculative_severity_counts": speculative_sev_breakdown,
         "executive_summary": fusion_summary,
