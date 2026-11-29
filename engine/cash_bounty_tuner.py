@@ -353,6 +353,7 @@ class CashEvEvaluation:
     target_ticket_state: str
     evidence_standard: Dict[str, Any] = field(default_factory=dict)
     proof_oracle: Dict[str, Any] = field(default_factory=dict)
+    parser_sink: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -660,17 +661,40 @@ def score_finding_cash_ev(
     slot_cost = max(0.0, float(cooldown_slot_cost_usd)) if offers_bounties else 0.0
     cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
-    # 7. Exact Routing & SQLite Ticket State Decision (Enforcing ProofOracle & Program Evidence Standard Gate)
+    # 7. Exact Routing & SQLite Ticket State Decision (Enforcing ProofOracle, Parser-vs-Sink & Evidence Standard Gates)
     from engine.evidence_standard_gate import EvidenceStandardGate
+    from engine.parser_sink_gate import (
+        ParserSpecVsSinkGate,
+        VERDICT_DOWNSTREAM_MITIGATED,
+        VERDICT_NO_CAPABILITY_DELTA,
+        VERDICT_SPEC_NO_SINK,
+    )
 
+    ps_v = ParserSpecVsSinkGate.evaluate(finding, pm)
     ev_v = EvidenceStandardGate.evaluate(finding, pm)
+
+    if ps_v.verdict == VERDICT_DOWNSTREAM_MITIGATED:
+        p_valid = 0.0
+        cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
+    elif ps_v.verdict == VERDICT_NO_CAPABILITY_DELTA:
+        p_valid = min(p_valid, 0.02)
+        cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
+    elif ps_v.verdict == VERDICT_SPEC_NO_SINK:
+        p_valid = min(p_valid, 0.05)
+        cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
     if po_status == "NON_INTERFERING":
         route = "GITHUB_HARDENING_PR"
         t_state = "informative_prevented"
-    elif po_status in ("UNSAT_REFUTED", "DY_BLOCKED_BY_LAYER"):
+    elif po_status in ("UNSAT_REFUTED", "DY_BLOCKED_BY_LAYER") or ps_v.verdict == VERDICT_DOWNSTREAM_MITIGATED:
         route = "HOLD_DO_NOT_SUBMIT"
         t_state = "do_not_submit"
+    elif ps_v.verdict == VERDICT_NO_CAPABILITY_DELTA:
+        route = "GITHUB_HARDENING_PR"
+        t_state = "informative_prevented"
+    elif ps_v.verdict == VERDICT_SPEC_NO_SINK:
+        route = "GITHUB_HARDENING_PR"
+        t_state = "hardening_pr_only"
     elif stride_v.verdict == "DOCUMENTED_AS_DESIGNED":
         route = "GITHUB_HARDENING_PR" if stride_v.recommended_channel == "github_hardening_pr" else "HOLD_DO_NOT_SUBMIT"
         t_state = "informative_prevented"
@@ -717,6 +741,7 @@ def score_finding_cash_ev(
         target_ticket_state=t_state,
         evidence_standard=ev_v.to_dict(),
         proof_oracle=dict(po_dict),
+        parser_sink=ps_v.to_dict(),
     )
 
 

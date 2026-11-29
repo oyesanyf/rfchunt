@@ -1423,6 +1423,106 @@ class ProofOracleSuite:
                     ),
                 )
 
+        if template == "parser_downstream_sink_reachability":
+            # Models RFC/ABNF parser-lenience findings in standard/parsing libraries vs.
+            # concrete unescaped downstream protocol sinks & API capability delta
+            # (precedent: HackerOne Ruby #4246031 `URI.parse` / `URI::MailTo#to_mailtext`).
+            parser_preserves_ctl = bool(p.get("parser_preserves_ctl", True))
+            has_downstream_sink = bool(p.get("has_downstream_sink", False))
+            downstream_sink_sanitizes_ctl = bool(p.get("downstream_sink_sanitizes_ctl", False))
+            grants_capability_beyond_api_design = bool(p.get("grants_capability_beyond_api_design", True))
+            sink_crosses_trust_boundary = bool(p.get("sink_crosses_trust_boundary", True))
+
+            z_preserves = z3.Bool("parser_preserves_ctl")
+            z_has_sink = z3.Bool("has_downstream_sink")
+            z_sanitizes = z3.Bool("downstream_sink_sanitizes_ctl")
+            z_cap_delta = z3.Bool("grants_capability_beyond_api_design")
+            z_crosses = z3.Bool("sink_crosses_trust_boundary")
+            z_exploitable = z3.Bool("exploitable_downstream_sink_violation")
+
+            solver.add(z_preserves == z3.BoolVal(parser_preserves_ctl))
+            solver.add(z_has_sink == z3.BoolVal(has_downstream_sink))
+            solver.add(z_sanitizes == z3.BoolVal(downstream_sink_sanitizes_ctl))
+            solver.add(z_cap_delta == z3.BoolVal(grants_capability_beyond_api_design))
+            solver.add(z_crosses == z3.BoolVal(sink_crosses_trust_boundary))
+            solver.add(
+                z_exploitable == z3.And(
+                    z_preserves,
+                    z_has_sink,
+                    z3.Not(z_sanitizes),
+                    z_cap_delta,
+                    z_crosses,
+                )
+            )
+            solver.add(z_exploitable)
+
+            res = solver.check()
+            elapsed = round((time.monotonic() - t0) * 1000, 2)
+            if res == z3.sat:
+                m = solver.model()
+                w = {
+                    "parser_preserves_ctl": z3.is_true(m.eval(z_preserves, model_completion=True)),
+                    "has_downstream_sink": z3.is_true(m.eval(z_has_sink, model_completion=True)),
+                    "downstream_sink_sanitizes_ctl": z3.is_true(m.eval(z_sanitizes, model_completion=True)),
+                    "grants_capability_beyond_api_design": z3.is_true(m.eval(z_cap_delta, model_completion=True)),
+                    "sink_crosses_trust_boundary": z3.is_true(m.eval(z_crosses, model_completion=True)),
+                }
+                return ProofOracleResult(
+                    oracle_kind="dolev_yao",
+                    template=template,
+                    status=STATUS_SAT_WITNESS,
+                    epistemic_effect="CAP_STATIC_INVARIANT",
+                    witness=w,
+                    trace=[
+                        "1. Parser retains raw control characters AND reaches an unescaped downstream sink across a trust boundary with strict capability delta (SAT).",
+                        "2. Live 3/3 runtime sink exploitation proof (e.g., HTTP split / SMTP command execution) is still required for PROVEN_RUNTIME / bounty eligibility.",
+                    ],
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale="Parser-to-downstream-sink reachability and capability delta are satisfiable (SAT_WITNESS).",
+                )
+            if res == z3.unsat:
+                if not grants_capability_beyond_api_design:
+                    return ProofOracleResult(
+                        oracle_kind="non_interference",
+                        template=template,
+                        status=STATUS_NON_INTERFERING,
+                        epistemic_effect="FORCE_REFUTED",
+                        trace=[
+                            "1. Target API already exposes the claimed capability by design (`grants_capability_beyond_api_design=False`, e.g., `URI::MailTo#to_mailtext` `&name=value`).",
+                            "2. Strict capability delta over documented API design is UNSAT -> zero new attacker capability (`NON_INTERFERING`).",
+                        ],
+                        solver_version=z3_ver,
+                        elapsed_ms=elapsed,
+                        rationale=(
+                            "Z3 proved zero capability delta beyond documented API design (UNSAT / NON_INTERFERING; "
+                            "precedent: Ruby #4246031 `to_mailtext`). Route to public GitHub hardening issue/PR."
+                        ),
+                    )
+                reason_bits = []
+                if downstream_sink_sanitizes_ctl:
+                    reason_bits.append("downstream sink rejects/strips control characters (`downstream_sink_sanitizes_ctl=True`)")
+                if not has_downstream_sink:
+                    reason_bits.append("no concrete unescaped downstream sink traced (`has_downstream_sink=False`)")
+                if not sink_crosses_trust_boundary:
+                    reason_bits.append("sink does not cross a trust boundary")
+                return ProofOracleResult(
+                    oracle_kind="dolev_yao",
+                    template=template,
+                    status=STATUS_DY_BLOCKED_BY_LAYER,
+                    epistemic_effect="FORCE_REFUTED",
+                    trace=[
+                        f"1. Downstream exploitation blocked: {'; '.join(reason_bits) or 'parser preserves no control chars'}.",
+                        "2. Exploitable downstream sink reachability is UNSAT -> outer layer blocks attack (`DY_BLOCKED_BY_LAYER`).",
+                    ],
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale=(
+                        f"Z3 proved downstream sink exploitation is blocked ({'; '.join(reason_bits) or 'mitigated'}; "
+                        "UNSAT / DY_BLOCKED_BY_LAYER)."
+                    ),
+                )
+
         # Protocol configuration parameters
         tls_enabled = bool(p.get("tls_enabled", True))
         tls_hostname_verified = bool(p.get("tls_hostname_verified", True))

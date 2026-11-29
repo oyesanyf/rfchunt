@@ -3355,6 +3355,9 @@ def build_sarif_document(
                     "scan_accuracy_gate": norm_item.get("scan_accuracy_gate"),
                 } if norm_item.get("scan_accuracy_gate") else {}),
                 **({
+                    "parser_sink_verdict": norm_item.get("parser_sink_verdict"),
+                } if norm_item.get("parser_sink_verdict") else {}),
+                **({
                     "hop_count": norm_item.get("hop_count"),
                     "source_scanners": norm_item.get("source_scanners"),
                     "chain_steps": norm_item.get("chain_steps"),

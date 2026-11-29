@@ -896,6 +896,46 @@ class DynamicStrideThreatEngine:
                 recommended_channel="github_hardening_pr",
             )
 
+        # 4. Standalone RFC/ABNF Parser-Lenience vs. Exploitable Downstream Sink Gate (Ruby #4246031)
+        from engine.parser_sink_gate import (
+            ParserSpecVsSinkGate,
+            VERDICT_DOWNSTREAM_MITIGATED,
+            VERDICT_NO_CAPABILITY_DELTA,
+            VERDICT_SPEC_NO_SINK,
+        )
+
+        ps_v = ParserSpecVsSinkGate.evaluate(finding)
+        if ps_v.verdict == VERDICT_NO_CAPABILITY_DELTA:
+            return StrideBoundaryVerdict(
+                verdict="DOCUMENTED_AS_DESIGNED",
+                stride_category=stride_cat,
+                target_boundary=matched_boundary,
+                crosses_trust_boundary=False,
+                matched_non_goal=f"{ps_v.detected_parser_family}:zero_capability_delta",
+                na_risk_disclaimer=ps_v.rationale,
+                rationale=ps_v.rationale,
+                recommended_channel="github_hardening_pr",
+            )
+        if ps_v.verdict == VERDICT_SPEC_NO_SINK:
+            return StrideBoundaryVerdict(
+                verdict="HARDENING_CANDIDATE_NOT_BOUNTY",
+                stride_category=stride_cat,
+                target_boundary=matched_boundary,
+                crosses_trust_boundary=False,
+                na_risk_disclaimer=pkg_na_warning or ps_v.rationale,
+                rationale=ps_v.rationale,
+                recommended_channel="github_hardening_pr",
+            )
+        if ps_v.verdict == VERDICT_DOWNSTREAM_MITIGATED:
+            return StrideBoundaryVerdict(
+                verdict="BOUNDARY_NOT_CROSSED",
+                stride_category=stride_cat,
+                target_boundary=matched_boundary,
+                crosses_trust_boundary=False,
+                rationale=ps_v.rationale,
+                recommended_channel="do_not_submit",
+            )
+
         base_rationale = f"Crosses {matched_boundary} ({stride_cat} / {cwe or 'security invariant'})."
         if pkg_na_warning:
             base_rationale += (

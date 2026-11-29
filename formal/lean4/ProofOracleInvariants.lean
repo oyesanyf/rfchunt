@@ -21,6 +21,9 @@
     6. sat_witness_without_runtime_never_proven_runtime
     7. sat_witness_without_runtime_caps_at_static_invariant
     8. sat_witness_alone_never_bypasses_evidence_standard
+    9. parser_deviation_without_sink_never_bounty_eligible
+   10. zero_capability_delta_never_bounty_eligible
+   11. mitigated_downstream_sink_never_bounty_eligible
 -/
 
 namespace RFCHunt.ProofOracle
@@ -162,5 +165,65 @@ theorem sat_witness_alone_never_bypasses_evidence_standard
     (hstd : x.evidenceStandardMet = false) :
     routeWithOracle x = BountyRoute.runLivePocFirst := by
   simp [routeWithOracle, hv, hstd]
+
+/--
+  Gate 5 specification record for standalone RFC/ABNF parser-lenience findings
+  (`engine/parser_sink_gate.py`, precedent: HackerOne Ruby #4246031).
+-/
+structure ParserSpecGateInput where
+  isStandaloneParserFinding      : Bool
+  grantsCapabilityBeyondApi      : Bool
+  hasUnescapedDownstreamSink     : Bool
+  downstreamSinkSanitizesCtl     : Bool
+  runtimeSinkPoeVerified         : Bool
+  deriving DecidableEq, Repr
+
+/--
+  Canonical routing function for Gate 5 (`ParserSpecVsSinkGate`):
+  - If downstream sink sanitizes CTL -> `holdDoNotSubmit` (outer layer blocks exploitation).
+  - If zero capability delta over documented API design -> `githubHardeningPr`.
+  - If no concrete unescaped downstream sink traced -> `githubHardeningPr`.
+  - Only an unescaped downstream sink + capability delta + live runtime sink PoE qualifies.
+-/
+def routeParserSpecFinding (p : ParserSpecGateInput) : BountyRoute :=
+  if !p.isStandaloneParserFinding then
+    if p.runtimeSinkPoeVerified then BountyRoute.bountyEligible else BountyRoute.runLivePocFirst
+  else if p.downstreamSinkSanitizesCtl then
+    BountyRoute.holdDoNotSubmit
+  else if !p.grantsCapabilityBeyondApi then
+    BountyRoute.githubHardeningPr
+  else if !p.hasUnescapedDownstreamSink then
+    BountyRoute.githubHardeningPr
+  else if p.runtimeSinkPoeVerified then
+    BountyRoute.bountyEligible
+  else
+    BountyRoute.runLivePocFirst
+
+/-- Theorem 9: Standalone RFC/ABNF parser deviation without an unescaped downstream sink NEVER reaches bountyEligible. -/
+theorem parser_deviation_without_sink_never_bounty_eligible
+    (p : ParserSpecGateInput)
+    (hsp : p.isStandaloneParserFinding = true)
+    (hnosink : p.hasUnescapedDownstreamSink = false) :
+    routeParserSpecFinding p ≠ BountyRoute.bountyEligible := by
+  unfold routeParserSpecFinding
+  cases p.downstreamSinkSanitizesCtl <;> cases p.grantsCapabilityBeyondApi <;>
+    simp [hsp, hnosink]
+
+/-- Theorem 10: A standalone parser/serializer finding with zero capability delta over API design NEVER reaches bountyEligible. -/
+theorem zero_capability_delta_never_bounty_eligible
+    (p : ParserSpecGateInput)
+    (hsp : p.isStandaloneParserFinding = true)
+    (hnocap : p.grantsCapabilityBeyondApi = false) :
+    routeParserSpecFinding p ≠ BountyRoute.bountyEligible := by
+  unfold routeParserSpecFinding
+  cases p.downstreamSinkSanitizesCtl <;> simp [hsp, hnocap]
+
+/-- Theorem 11: When the downstream sink already sanitizes control characters, routing strictly holds (never bountyEligible). -/
+theorem mitigated_downstream_sink_never_bounty_eligible
+    (p : ParserSpecGateInput)
+    (hsp : p.isStandaloneParserFinding = true)
+    (hsan : p.downstreamSinkSanitizesCtl = true) :
+    routeParserSpecFinding p = BountyRoute.holdDoNotSubmit := by
+  simp [routeParserSpecFinding, hsp, hsan]
 
 end RFCHunt.ProofOracle

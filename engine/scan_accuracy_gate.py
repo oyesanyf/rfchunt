@@ -45,6 +45,14 @@ from typing import Any, Dict, List, Optional, Sequence
 from engine.asset_scope_gate import AssetScopeGate, AssetScopeVerdict
 from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
 from engine.evidence_standard_gate import EvidenceStandardGate, EvidenceStandardVerdict
+from engine.parser_sink_gate import (
+    ParserSinkVerdict,
+    ParserSpecVsSinkGate,
+    VERDICT_DOWNSTREAM_MITIGATED,
+    VERDICT_NO_CAPABILITY_DELTA,
+    VERDICT_NOT_APPLICABLE,
+    VERDICT_SPEC_NO_SINK,
+)
 from engine.proof_oracle_suite import (
     ProofOracleSuite,
     REFUTING_ORACLE_STATUSES,
@@ -67,6 +75,7 @@ class ScanAccuracyResult:
     asset_actively_maintained: bool
     dos_filtered: bool
     proof_oracle_status: str
+    parser_sink_verdict: str = VERDICT_NOT_APPLICABLE
     accuracy_flags: List[str] = field(default_factory=list)
     recommended_action: str = "verify_runtime"
     rationale: str = ""
@@ -180,6 +189,36 @@ class ScanAccuracyGate:
         elif po_status == "SAT_WITNESS":
             flags.append("proof_oracle:sat_witness_present")
 
+        # ------------------------------------------------------------------
+        # Gate 5: RFC/ABNF Parser-Lenience vs. Exploitable Downstream Sink
+        #         (Precedent: HackerOne Ruby #4246031 URI.parse / MailTo)
+        # ------------------------------------------------------------------
+        ps_v: ParserSinkVerdict = ParserSpecVsSinkGate.evaluate(item, program_meta)
+        parser_hardening_blocked = False
+        if ps_v.verdict != VERDICT_NOT_APPLICABLE:
+            flags.append(f"parser_sink:{ps_v.verdict.lower()}")
+            if ps_v.verdict == VERDICT_DOWNSTREAM_MITIGATED:
+                if not po_status:
+                    dy_ps = ProofOracleSuite.verify_dolev_yao_protocol(
+                        "parser_downstream_sink_reachability",
+                        params={
+                            "parser_preserves_ctl": True,
+                            "has_downstream_sink": True,
+                            "downstream_sink_sanitizes_ctl": True,
+                            "grants_capability_beyond_api_design": ps_v.grants_capability_beyond_api_design,
+                            "sink_crosses_trust_boundary": True,
+                        },
+                    )
+                    item = dy_ps.apply_to_finding(item)
+                    po_dict = item.get("proof_oracle") or {}
+                    po_status = dy_ps.status
+                    if po_status in REFUTING_ORACLE_STATUSES:
+                        flags.append(f"proof_oracle:{po_status.lower()}")
+                rationale_bits.append(ps_v.rationale)
+            elif ps_v.verdict in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA):
+                parser_hardening_blocked = True
+                rationale_bits.append(ps_v.rationale)
+
         # Refresh epistemic metadata cleanly (preserves monotonic REFUTED & hard LLM cap)
         item = attach_epistemic_metadata(item)
         ep_status = str(item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
@@ -190,7 +229,7 @@ class ScanAccuracyGate:
         if ep_status == EpistemicStatus.REFUTED.value or po_status in REFUTING_ORACLE_STATUSES:
             tier = TIER_REFUTED_INACCURATE
             rec_action = "github_hardening_pr" if po_status == STATUS_NON_INTERFERING else "refuted_do_not_escalate"
-        elif not crosses_boundary or not actively_maintained or dos_filtered:
+        elif not crosses_boundary or not actively_maintained or dos_filtered or parser_hardening_blocked:
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "github_hardening_pr"
         elif ev_v.is_eligible and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
@@ -210,6 +249,7 @@ class ScanAccuracyGate:
             asset_actively_maintained=actively_maintained,
             dos_filtered=dos_filtered,
             proof_oracle_status=po_status or "NOT_RUN",
+            parser_sink_verdict=ps_v.verdict,
             accuracy_flags=flags,
             recommended_action=rec_action,
             rationale="; ".join(b for b in rationale_bits if b)[:500],
@@ -219,6 +259,7 @@ class ScanAccuracyGate:
         item["accuracy_tier"] = tier
         item["stride_boundary_verdict"] = stride_v.verdict
         item["evidence_standard_verdict"] = ev_v.to_dict()
+        item["parser_sink_verdict"] = ps_v.to_dict()
         return item
 
     @classmethod
@@ -262,6 +303,7 @@ class ScanAccuracyGate:
             TIER_REFUTED_INACCURATE: 0,
         }
 
+        parser_spec_hardening_cnt = 0
         for f in findings:
             enriched = cls.evaluate_finding(
                 f,
@@ -273,6 +315,9 @@ class ScanAccuracyGate:
             evaluated.append(enriched)
             t = str(enriched.get("accuracy_tier") or TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF)
             tier_counts[t] = tier_counts.get(t, 0) + 1
+            ps_code = str((enriched.get("parser_sink_verdict") or {}).get("verdict") or "")
+            if ps_code in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA):
+                parser_spec_hardening_cnt += 1
 
         total = len(evaluated)
         actionable_cnt = tier_counts[TIER_HIGH_ACCURACY_VERIFIED] + tier_counts[TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF]
@@ -286,6 +331,7 @@ class ScanAccuracyGate:
                 "tier_counts": tier_counts,
                 "actionable_count": actionable_cnt,
                 "non_boundary_or_refuted_count": noise_filtered_cnt,
+                "parser_spec_hardening_count": parser_spec_hardening_cnt,
                 "asset_scope_verdict": asset_verdict.to_dict() if asset_verdict else None,
             },
         }

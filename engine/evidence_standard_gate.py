@@ -127,7 +127,7 @@ class EvidenceStandardGate:
         if any(k in blob for k in ("wasm", "wasi", "resourcelimiter", "wasmtime", "guest-to-host")):
             return TargetCategory.WASM_SANDBOX_RUNTIME
 
-        if any(k in blob for k in ("gem", "drb", "webrick", "rdoc", "rack", "rails", "pypi", "npm")):
+        if any(k in blob for k in ("gem", "drb", "webrick", "rdoc", "rack", "rails", "pypi", "npm", "lib/uri", "ruby/uri", "uri.parse", "uri::mailto", "mailto.rb", "urlparse", "net/url", "stdlib", "rfc3986", "rfc6068")):
             return TargetCategory.LANGUAGE_LIBRARY_GEM
 
         return TargetCategory.CLOUD_WEB_API
@@ -206,6 +206,23 @@ class EvidenceStandardGate:
         target_cat = cls.detect_target_category(finding, program_profile)
         req_level = cls.get_required_evidence_level(target_cat, program_profile)
         found_level = cls.detect_finding_evidence_level(finding)
+
+        # Gate 5 parity: isolated parser-output reproduction (e.g. URI.parse REPL stdout)
+        # NEVER qualifies as Level 3 downstream-sink exploitation for standalone parser quirks.
+        from engine.parser_sink_gate import ParserSpecVsSinkGate
+
+        ps_v = ParserSpecVsSinkGate.evaluate(finding, program_profile)
+        if not ps_v.is_bounty_eligible:
+            return EvidenceStandardVerdict(
+                is_eligible=False,
+                verdict="EVIDENCE_STANDARD_UNMET",
+                finding_evidence_level=min(found_level, EvidenceLevel.LEVEL_2_MOCK_HARNESS),
+                required_evidence_level=req_level,
+                target_category=target_cat,
+                rationale=ps_v.rationale,
+                recommended_route=ps_v.recommended_route,
+                target_ticket_state=ps_v.target_ticket_state,
+            )
 
         if found_level >= req_level:
             return EvidenceStandardVerdict(

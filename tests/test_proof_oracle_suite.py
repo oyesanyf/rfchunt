@@ -255,7 +255,7 @@ def test_dynamic_resource_profiles_mcp_tool_and_lean4_spec():
     assert lean_path.is_file()
     txt = lean_path.read_text(encoding="utf-8")
     assert not re.search(r"\b(sorry|admit)\b", re.sub(r"/-.*?-/", "", txt, flags=re.S))
-    assert len(re.findall(r"^\s*theorem\s+", txt, flags=re.M)) == 8
+    assert len(re.findall(r"^\s*theorem\s+", txt, flags=re.M)) >= 11
 
 
 def test_staged_vercel_z3_to_node_v24_pipeline():
