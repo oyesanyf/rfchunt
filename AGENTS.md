@@ -33,5 +33,4 @@
 ## 5. Git & Commit Conventions
 - Repo-local author is configured in `.git/config` (`femi oyesanya <oyesanyf@gmail.com>`).
 - Run relevant syntax/unit checks before every commit.
-- **Always Commit Verified Changes**: Commit every completed, tested code change to `main` before finishing a task (never leave completed work uncommitted in the working tree).
-- Solo-developer direct pushes to `main` are allowed when explicitly requested by the user; if zero GitHub branch-protection bypass notices are desired, open a short feature branch + PR instead.
+- **Always Auto-Commit & Auto-Push Verified Changes**: Automatically commit every completed, verified code change to `main` and `git push origin main` without asking the user first (never leave completed work uncommitted or unpushed). If zero GitHub branch-protection bypass notices are explicitly requested for a task, open a short feature branch + PR instead.
