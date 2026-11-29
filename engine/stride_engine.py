@@ -361,6 +361,10 @@ _TRUSTED_ENV_DISCLAIMER_RX = re.compile(
     r"|\bno\s+built[- ]?in\s+authentication\b"
     r"|\b(?:must|should)\s+(?:place|put|run|deploy)\s+(?:it|this)\s+behind\s+(?:your\s+own\s+)?(?:(?:authentication|auth)\s+layer|vpn|reverse\s+proxy\s+with\s+auth)\b"
     r"|\bnot\s+(?:intended|designed)\s+for\s+untrusted\s+(?:clients?|networks?|users?|inputs?)\b"
+    r"|\b(?:isn't|is\s+not|not)\s+(?:intended|designed)\s+(?:for|to\s+receive\s+traffic\s+from)\s+untrusted\b"
+    r"|\bnot\s+intended\s+to\s+receive\s+traffic\s+from\s+untrusted\s+sources\b"
+    r"|\breports\s+against\s+[^.\n]+\s+are\s+not\s+treated\s+as\s+vulnerabilities\b"
+    r"|\bchanging\s+(?:the\s+)?default\s+behavior\s+would\s+be\s+a\s+feature\s+request\b"
     r")",
     re.IGNORECASE,
 )

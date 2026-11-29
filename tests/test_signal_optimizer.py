@@ -181,3 +181,36 @@ def test_signal_recovery_ranking_and_protection_gate() -> None:
 
     heur_impact = next(r for r in ranked if r.draft_id == "HEURISTIC-01")
     assert heur_impact.signal_protection_passed is False
+
+
+def test_submission_freeze_and_triage_recovery_simulation() -> None:
+    # 1. Account with 4 N/A closures: 0 trials, Signal undetermined -> Freeze MUST be True
+    damaged_account = AccountSignalState(
+        current_signal=None,
+        is_determining=True,
+        trial_reports_remaining=0,
+        closed_reports_last_365_days=4,
+        net_points_last_365_days=-20.0,  # 4 * (-5.0)
+        pending_triaged_count=7,  # e.g. 5 Rails + 2 Shopify
+    )
+    is_frozen, reason = SignalOptimizer.check_submission_freeze(damaged_account)
+    assert is_frozen is True
+    assert "SUBMISSION_FREEZE_ACTIVE" in reason
+
+    # 2. Simulate 1 report triaged on Rails or Shopify (+7.0 points)
+    recovered = SignalOptimizer.simulate_triage_recovery(damaged_account, triage_count=1)
+    assert recovered.trial_reports_remaining == 3
+    assert recovered.in_90_day_pause is False
+    assert recovered.closed_reports_last_365_days == 5
+    assert recovered.net_points_last_365_days == -13.0  # -20 + 7
+    # Trials are now restored to 3
+    is_frozen_after, _ = SignalOptimizer.check_submission_freeze(recovered)
+    assert is_frozen_after is False
+
+    # 3. Simulate 2 additional reports triaged (total 3 triaged)
+    fully_recovered = SignalOptimizer.simulate_triage_recovery(recovered, triage_count=2)
+    assert fully_recovered.trial_reports_remaining == 3
+    assert fully_recovered.closed_reports_last_365_days == 7
+    assert fully_recovered.net_points_last_365_days == 1.0  # -13 + 14 = +1.0
+    assert fully_recovered.current_signal > 0.0
+

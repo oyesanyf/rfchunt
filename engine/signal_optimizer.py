@@ -81,6 +81,14 @@ class AccountSignalState:
             return True
         return False
 
+    @property
+    def is_submission_frozen(self) -> bool:
+        """
+        True when speculative submissions MUST be frozen to protect Signal score
+        (e.g. after consecutive N/A closures while awaiting triage of active reports).
+        """
+        return self.trial_reports_remaining <= 0 and (self.current_signal is None or self.current_signal < 1.0)
+
 
 @dataclass
 class ProgramSignalSpec:
@@ -222,6 +230,52 @@ class SignalOptimizer:
                 f"Program requires Signal {req_sig:.2f} but user has no trial reports remaining. "
                 "Auto-advancing to next eligible program in the queue to protect quota."
             ),
+        )
+
+    @classmethod
+    def check_submission_freeze(cls, account: AccountSignalState) -> Tuple[bool, str]:
+        """
+        Determines whether high-volume or speculative submissions should be frozen.
+        Under platform rules, if an account has 0 trials left and Signal < 1.0,
+        speculative submissions risk a 90-day lockout. Freezing submissions protects
+        the account until active high-confidence reports (e.g. Rails / Shopify) triage.
+        """
+        if account.is_submission_frozen:
+            return (
+                True,
+                "SUBMISSION_FREEZE_ACTIVE: Account has 0 trial reports and uncalculated/sub-1.0 Signal. "
+                "Freeze all speculative submissions until active reports (Ruby on Rails / Shopify) convert to Triaged or Resolved.",
+            )
+        return (False, "SUBMISSION_ALLOWED")
+
+    @classmethod
+    def simulate_triage_recovery(
+        cls,
+        account: AccountSignalState,
+        triage_count: int = 1,
+    ) -> AccountSignalState:
+        """
+        Simulates the recovery of an account once one or more active reports triage.
+        Per HackerOne rules, a single Triaged or Resolved report:
+          - Immediately restores trial reports to 3/3.
+          - Lifts any 90-day trial pause.
+          - Adds +7.0 points per triaged report to the rolling 365-day average.
+        """
+        pts_add = float(triage_count) * H1_REPUTATION_WEIGHTS["triaged"]
+        new_pts = account.net_points_last_365_days + pts_add
+        new_closed = account.closed_reports_last_365_days + triage_count
+        new_sig = round(new_pts / max(1, new_closed), 2)
+        new_pending = max(0, account.pending_triaged_count - triage_count)
+
+        return AccountSignalState(
+            current_signal=new_sig,
+            is_determining=new_closed < 3,
+            trial_reports_remaining=3,
+            trial_reports_max=3,
+            in_90_day_pause=False,
+            closed_reports_last_365_days=new_closed,
+            net_points_last_365_days=new_pts,
+            pending_triaged_count=new_pending,
         )
 
     @classmethod

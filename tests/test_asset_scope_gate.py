@@ -1,0 +1,66 @@
+"""
+Unit tests for RFCHunt Pillar 1: Asset Scope & Active Maintenance Gate
+(`engine/asset_scope_gate.py`).
+
+Verifies:
+1. Exact scope verification against program declared assets.
+2. Deprecation and archival notice detection (e.g. WEBrick #4244460 pattern).
+3. Active maintenance qualification for fresh repositories.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from engine.asset_scope_gate import AssetScopeGate, AssetScopeVerdict
+
+
+def test_asset_scope_matching_against_program_declared_repos(tmp_path: Path) -> None:
+    repo = tmp_path / "valid_gem"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Valid Gem\nActively maintained component.\n", encoding="utf-8")
+
+    prog_meta = {
+        "handle": "test_program",
+        "in_scope_repos_json": json.dumps([
+            "https://github.com/org/valid_gem",
+            "https://github.com/org/another_gem",
+        ]),
+    }
+
+    # 1. Matching in-scope repo
+    v_ok = AssetScopeGate.evaluate_asset(repo, prog_meta, github_repo="org/valid_gem")
+    assert v_ok.in_scope is True
+    assert v_ok.actively_maintained is True
+    assert v_ok.verdict == "ASSET_QUALIFIED"
+
+    # 2. Out-of-scope repo
+    v_out = AssetScopeGate.evaluate_asset(repo, prog_meta, github_repo="org/unrelated_tool")
+    assert v_out.in_scope is False
+    assert v_out.verdict == "ASSET_OUT_OF_SCOPE"
+
+
+def test_deprecation_and_archival_notice_rejection(tmp_path: Path) -> None:
+    # Simulates WEBrick pattern: "WEBrick is no longer part of Ruby since Ruby 3.0"
+    webrick = tmp_path / "webrick"
+    webrick.mkdir()
+    (webrick / "README.md").write_text(
+        "# WEBrick\n\n"
+        "> **Notice:** This repository is deprecated and no longer part of Ruby since Ruby 3.0.\n"
+        "It is not intended to receive traffic from untrusted sources.\n",
+        encoding="utf-8",
+    )
+
+    prog_meta = {
+        "handle": "ruby",
+        "in_scope_repos_json": json.dumps(["https://github.com/ruby/webrick"]),
+    }
+
+    v = AssetScopeGate.evaluate_asset(webrick, prog_meta, github_repo="ruby/webrick")
+    assert v.in_scope is True
+    assert v.actively_maintained is False
+    assert v.verdict == "ASSET_DEPRECATED_OR_ARCHIVED"
+    assert "deprecated" in v.matched_deprecation_notice.lower() or "no longer" in v.matched_deprecation_notice.lower()

@@ -646,7 +646,10 @@ def score_finding_cash_ev(
     elif dedup_gate.gate_verdict in ("HOLD_CROSS_REPORT_DUPLICATE", "HOLD_LIKELY_PATCHED_UPSTREAM"):
         route = "HOLD_DO_NOT_SUBMIT"
         t_state = "duplicate_risk_hold"
-    elif not poc_assess.poc_verified_runtime and poc_assess.poc_gate_status in ("NEEDS_LIVE_POC", "OS_MISMATCH_UNVERIFIED"):
+    elif not poc_assess.poc_verified_runtime:
+        # Mandatory Runtime PoE Execution Barrier:
+        # Static code traces alone cannot be submitted; must execute a live runtime PoC
+        # with captured stdout/stderr (poe_level=3) to prevent unverified Informative/N/A closures.
         route = "RUN_LIVE_POC_FIRST"
         t_state = "needs_live_poc"
     elif cash_ev <= 0.0 and offers_bounties:
@@ -769,8 +772,11 @@ _HISTORICAL_39_INVENTORY: Tuple[Dict[str, Any], ...] = (
     {"id": "INV-37", "program": "arc-bbp", "program_name": "Circle Arc", "offers_bounties": True, "asset": "Arc/RPC(sync-5)", "remote_id": "", "title": "Arc RPC & State-Sync Boundary Defect #5", "severity": "medium", "cwe": "CWE-841", "state": "draft_local", "runtime": "rust_cargo", "poc_ok": False, "ev": 780.0, "stride": "Denial of Service", "verdict": "CASH_GRADE_BOUNDARY_VIOLATION"},
     {"id": "INV-38", "program": "arc-bbp", "program_name": "Circle Arc", "offers_bounties": True, "asset": "Arc/RPC(sync-6)", "remote_id": "", "title": "Arc RPC & State-Sync Boundary Defect #6", "severity": "medium", "cwe": "CWE-841", "state": "draft_local", "runtime": "rust_cargo", "poc_ok": False, "ev": 780.0, "stride": "Denial of Service", "verdict": "CASH_GRADE_BOUNDARY_VIOLATION"},
     {"id": "INV-39", "program": "arc-bbp", "program_name": "Circle Arc", "offers_bounties": True, "asset": "Arc/RPC(sync-7)", "remote_id": "", "title": "Arc RPC & State-Sync Boundary Defect #7", "severity": "medium", "cwe": "CWE-200", "state": "draft_local", "runtime": "rust_cargo", "poc_ok": False, "ev": 750.0, "stride": "Information Disclosure", "verdict": "CASH_GRADE_BOUNDARY_VIOLATION"},
-    # 5. Ruby — HackerOne (1 Historical N/A Lesson: trusted-client README.md#security disclaimer)
+    # 5. Ruby Core & Gems — HackerOne (4 Verified Historical N/A Closures)
     {"id": "INV-40", "program": "ruby", "program_name": "Ruby", "offers_bounties": True, "asset": "ruby/drb", "remote_id": "#4243711", "title": "DRb::DRbSSLSocket Omits TLS Hostname Verification (post_connection_check / hostname) Even When VERIFY_PEER Is Configured", "severity": "medium", "cwe": "CWE-297", "state": "not_applicable", "runtime": "ruby", "poc_ok": True, "ev": 0.0, "stride": "Spoofing", "verdict": "DOCUMENTED_AS_DESIGNED", "notes": "Closed N/A by ktou: dRuby is for trusted client (https://github.com/ruby/drb/blob/master/README.md#security); open public GitHub issue instead."},
+    {"id": "INV-41", "program": "ruby", "program_name": "Ruby", "offers_bounties": True, "asset": "ruby/rdoc", "remote_id": "#4243726", "title": "RDoc::Store#marshal_load MarshalFilter (CVE-2024-27281 Mitigation) Bypassed via Pre-Filter _load / marshal_load Execution", "severity": "high", "cwe": "CWE-502", "state": "not_applicable", "runtime": "ruby", "poc_ok": True, "ev": 0.0, "stride": "Elevation of Privilege", "verdict": "DOCUMENTED_AS_DESIGNED", "notes": "Closed N/A by ktou: RDoc isn't designed for untrusted input. https://github.com/ruby/rdoc/pull/1868 mentioned it explicitly."},
+    {"id": "INV-42", "program": "ruby", "program_name": "Ruby", "offers_bounties": True, "asset": "ruby/webrick", "remote_id": "#4244460", "title": "ruby/webrick (WEBrick::HTTPProxyServer): RFC 9110 §7.6.1 Hop-by-Hop Header Stripping Bypass & Upstream CONNECT Injection", "severity": "medium", "cwe": "CWE-444", "state": "not_applicable", "runtime": "ruby", "poc_ok": True, "ev": 0.0, "stride": "Tampering", "verdict": "DOCUMENTED_AS_DESIGNED", "notes": "Closed N/A by mame: WEBrick is no longer part of Ruby since Ruby 3.0, and README states it is not intended for untrusted traffic."},
+    {"id": "INV-43", "program": "ruby", "program_name": "Ruby", "offers_bounties": True, "asset": "ruby/open-uri", "remote_id": "#4243902", "title": "ruby/open-uri: String-Keyed Authorization, Cookie, and Proxy-Authorization Headers Leak Across Cross-Origin 30x Redirects", "severity": "medium", "cwe": "CWE-200", "state": "not_applicable", "runtime": "ruby", "poc_ok": True, "ev": 0.0, "stride": "Information Disclosure", "verdict": "DOCUMENTED_AS_DESIGNED", "notes": "Closed N/A by mame: Documentation describes request_specific_fields and redirect: false; changing default is a feature request."},
 )
 
 

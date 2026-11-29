@@ -218,15 +218,15 @@ def test_sqlite_ticket_store_lifecycle_dry_run_and_39_finding_inventory_seeder(t
     assert tk_full is not None and len(tk_full["history"]) == 3
     assert porter.ticket_store.get_state_summary()["total_bounty_usd"] == 2500.0
 
-    # 3. Historical inventory seeder is idempotent and accurately tracks all 40 empirical rows + paid programs
+    # 3. Historical inventory seeder is idempotent and accurately tracks all 43 empirical rows + paid programs
     inv_store = HackerOneTicketStore(tmp_path / "inventory.db")
     seed1 = seed_historical_findings_inventory(inv_store)
     seed2 = seed_historical_findings_inventory(inv_store)
-    assert seed1["tickets_seeded"] == 40
-    assert seed2["summary"]["total_tickets"] == 40
+    assert seed1["tickets_seeded"] == 43
+    assert seed2["summary"]["total_tickets"] == 43
     assert seed2["summary"]["tracked_bounty_programs"] >= 12
     assert seed2["summary"]["by_state"]["duplicate"] == 4  # 3 Anthropic + Circle Arc #4234132
-    assert seed2["summary"]["by_state"]["not_applicable"] == 1  # Ruby #4243711 drb
+    assert seed2["summary"]["by_state"]["not_applicable"] == 4  # 4 Ruby Core & Gems N/A closures
     assert seed2["summary"]["by_state"]["submitted"] == 1  # Shopify #4234525
     assert seed2["summary"]["by_state"]["queued_cooldown"] == 1  # Shopify #4236500
     assert seed2["summary"]["by_state"]["needs_live_poc"] == 5  # Shopify #19-#23
