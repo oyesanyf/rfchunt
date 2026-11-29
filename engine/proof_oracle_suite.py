@@ -1347,6 +1347,82 @@ class ProofOracleSuite:
         solver = z3.Solver()
         solver.set("timeout", max(200, int(timeout_ms)))
 
+        if template == "android_selinux_netlink_reachability":
+            # Models Android AOSP SEPolicy (`app_neverallows.te`) outer-layer enforcement on
+            # Generic Netlink (`NETLINK_GENERIC` / `genl_register_family`) kernel drivers
+            # (precedent: OPPO #4243961 `oplus_dns_hook.c` and #4243946 `frk_netlink.c`).
+            selinux_enforcing = bool(p.get("selinux_enforcing", True))
+            uses_netlink_generic = bool(p.get("uses_netlink_generic", True))
+            driver_requires_cap_net_admin = bool(p.get("driver_requires_cap_net_admin", False))
+            has_verified_binder_bridge = bool(p.get("has_verified_binder_bridge", False))
+            attacker_is_untrusted_app = bool(p.get("attacker_is_untrusted_app", True))
+
+            aosp_neverallow_blocks = z3.Bool("aosp_neverallow_blocks_genl_socket")
+            direct_socket_reachable = z3.Bool("untrusted_app_direct_genl_reachable")
+            bridge_reachable = z3.Bool("untrusted_app_binder_bridge_reachable")
+            kernel_handler_reachable = z3.Bool("unprivileged_kernel_handler_reachable")
+
+            # AOSP CTS `app_neverallows.te` forbids `all_untrusted_apps` from `netlink_generic_socket`
+            solver.add(
+                aosp_neverallow_blocks == z3.BoolVal(
+                    selinux_enforcing and uses_netlink_generic and attacker_is_untrusted_app
+                )
+            )
+            solver.add(
+                direct_socket_reachable == z3.And(
+                    z3.Not(aosp_neverallow_blocks),
+                    z3.BoolVal(not driver_requires_cap_net_admin),
+                )
+            )
+            solver.add(bridge_reachable == z3.BoolVal(has_verified_binder_bridge))
+            solver.add(kernel_handler_reachable == z3.Or(direct_socket_reachable, bridge_reachable))
+            solver.add(kernel_handler_reachable)
+
+            res = solver.check()
+            elapsed = round((time.monotonic() - t0) * 1000, 2)
+            if res == z3.sat:
+                m = solver.model()
+                w = {
+                    "aosp_neverallow_blocks_genl_socket": z3.is_true(m.eval(aosp_neverallow_blocks, model_completion=True)),
+                    "untrusted_app_direct_genl_reachable": z3.is_true(m.eval(direct_socket_reachable, model_completion=True)),
+                    "untrusted_app_binder_bridge_reachable": z3.is_true(m.eval(bridge_reachable, model_completion=True)),
+                }
+                trace = [
+                    "1. Target kernel handler is reachable from untrusted_app via "
+                    + ("verified Binder bridge" if w["untrusted_app_binder_bridge_reachable"] else "direct socket (SELinux permissive or non-genl)")
+                    + ".",
+                    "2. Level 4 physical on-device reproduction (`dmesg`/KASAN/SELinux proof) is still required for OEM bounty submission.",
+                ]
+                return ProofOracleResult(
+                    oracle_kind="dolev_yao",
+                    template=template,
+                    status=STATUS_SAT_WITNESS,
+                    epistemic_effect="CAP_STATIC_INVARIANT",
+                    witness=w,
+                    trace=trace,
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale="Android SELinux reachability oracle confirmed an unblocked path to the kernel Netlink handler (SAT).",
+                )
+            if res == z3.unsat:
+                return ProofOracleResult(
+                    oracle_kind="dolev_yao",
+                    template=template,
+                    status=STATUS_DY_BLOCKED_BY_LAYER,
+                    epistemic_effect="FORCE_REFUTED",
+                    trace=[
+                        "1. AOSP CTS `system/sepolicy/private/app_neverallows.te` enforces `neverallow all_untrusted_apps netlink_generic_socket`.",
+                        "2. No verified unprivileged Binder bridge exists (`has_verified_binder_bridge=False`).",
+                        "3. Unprivileged reachability is UNSAT -> outer SELinux layer blocks attack (`DY_BLOCKED_BY_LAYER`).",
+                    ],
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale=(
+                        "Android SELinux `app_neverallows.te` blocks `untrusted_app` from creating `netlink_generic_socket` "
+                        "(UNSAT / DY_BLOCKED_BY_LAYER; precedent: OPPO #4243961 & #4243946). Requires verified Binder bridge or physical hardware proof."
+                    ),
+                )
+
         # Protocol configuration parameters
         tls_enabled = bool(p.get("tls_enabled", True))
         tls_hostname_verified = bool(p.get("tls_hostname_verified", True))

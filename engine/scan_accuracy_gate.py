@@ -139,7 +139,8 @@ class ScanAccuracyGate:
 
         # ------------------------------------------------------------------
         # Gate 4: Mathematical Proof Oracle (Honor attached OR auto-check
-        #         2-copy non-interference on developer-config/CLI claims)
+        #         2-copy non-interference on developer-config/CLI claims AND
+        #         Android SELinux `app_neverallows.te` on NETLINK_GENERIC drivers)
         # ------------------------------------------------------------------
         po_dict = item.get("proof_oracle") if isinstance(item.get("proof_oracle"), dict) else {}
         po_status = str(item.get("proof_oracle_status") or po_dict.get("status") or "").strip().upper()
@@ -148,6 +149,30 @@ class ScanAccuracyGate:
             item = ni.apply_to_finding(item)
             po_dict = item.get("proof_oracle") or {}
             po_status = ni.status
+
+        if not po_status and ev_v.target_category == "kernel_oem_hardware":
+            nl_blob = " ".join([
+                str(item.get("title") or ""),
+                str(item.get("description") or ""),
+                str(item.get("file_path") or ""),
+            ]).lower()
+            is_android_genl = any(
+                tok in nl_blob for tok in ("netlink", "genl_", "oplus_frk_nl", "dns_hook", "genetlink")
+            )
+            if is_android_genl and not bool(item.get("selinux_unprivileged_verified")) and not bool(item.get("has_verified_binder_bridge")):
+                dy_nl = ProofOracleSuite.verify_dolev_yao_protocol(
+                    "android_selinux_netlink_reachability",
+                    params={
+                        "selinux_enforcing": True,
+                        "uses_netlink_generic": True,
+                        "driver_requires_cap_net_admin": False,
+                        "has_verified_binder_bridge": False,
+                        "attacker_is_untrusted_app": True,
+                    },
+                )
+                item = dy_nl.apply_to_finding(item)
+                po_dict = item.get("proof_oracle") or {}
+                po_status = dy_nl.status
 
         if po_status in REFUTING_ORACLE_STATUSES:
             flags.append(f"proof_oracle:{po_status.lower()}")
