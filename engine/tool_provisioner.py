@@ -2477,25 +2477,57 @@ class ToolProvisioner:
 
     def _install_droid_llm_hunter(self) -> ToolStatus:
         """
-        Shallow-clones `roomkangali/droid-llm-hunter` into repo-local `tools/droid-llm-hunter/`
-        and installs only missing lightweight runtime dependency (`loguru`) without disturbing
-        RFCHunt's pinned `mcp==1.29.0` / `opentelemetry-api==1.37.0` packages.
+        Provisions `roomkangali/droid-llm-hunter` into repo-local `tools/droid-llm-hunter/`
+        from its official GitHub archive (skipping the sample `output/` directory whose upstream
+        trailing-space folder name breaks Windows NTFS checkouts) and installs only missing
+        lightweight runtime dependency (`loguru`) without disturbing RFCHunt's pinned
+        `mcp==1.29.0` / `opentelemetry-api==1.37.0` packages.
         """
         dlh_dir = self.tools_dir / "droid-llm-hunter"
         dlh_script = dlh_dir / "dlh.py"
         try:
             if not dlh_script.is_file():
-                git_bin = shutil.which("git")
-                if not git_bin:
-                    raise FileNotFoundError("git executable not found to clone roomkangali/droid-llm-hunter.")
-                self._trace("[*] Cloning roomkangali/droid-llm-hunter into tools/droid-llm-hunter/...")
-                self.tools_dir.mkdir(parents=True, exist_ok=True)
-                proc = _run_quiet_subprocess(
-                    [git_bin, "clone", "--depth", "1", "--no-tags", "https://github.com/roomkangali/droid-llm-hunter.git", str(dlh_dir)],
-                    timeout=180,
-                )
-                if proc.returncode != 0 or not dlh_script.is_file():
-                    raise RuntimeError(f"git clone failed: {(proc.stderr or proc.stdout).strip()[:240]}")
+                if dlh_dir.exists():
+                    def _on_rm_err(func: Any, fpath: str, _exc: Any) -> None:
+                        try:
+                            os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD)
+                            func(fpath)
+                        except OSError:
+                            pass
+
+                    shutil.rmtree(dlh_dir, onerror=_on_rm_err)
+                zip_url = "https://github.com/roomkangali/droid-llm-hunter/archive/refs/heads/main.zip"
+                self._trace(f"[*] Provisioning roomkangali/droid-llm-hunter from {zip_url}...")
+                raw = self._http_download_bytes(zip_url, timeout=180.0)
+                dlh_dir.mkdir(parents=True, exist_ok=True)
+                dest_resolved = dlh_dir.resolve()
+                with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                    for info in zf.infolist():
+                        norm = info.filename.replace("\\", "/")
+                        if not norm or norm.endswith("/"):
+                            continue
+                        parts = [p for p in norm.split("/") if p]
+                        # Strip top-level archive prefix (e.g. `droid-llm-hunter-main/`)
+                        rel_parts = parts[1:] if len(parts) > 1 else parts
+                        if not rel_parts:
+                            continue
+                        # Skip upstream sample `output/` (contains trailing-space dirs invalid on Windows NTFS)
+                        if rel_parts[0].lower() == "output":
+                            continue
+                        # Skip any Windows-illegal trailing space/dot path segment defensively
+                        if any(seg.endswith((" ", ".")) or seg in (".", "..") for seg in rel_parts):
+                            continue
+                        rel_joined = "/".join(rel_parts)
+                        if not _validate_archive_member_name(rel_joined):
+                            raise ValueError(f"Unsafe archive member rejected: {info.filename!r}")
+                        out_file = (dest_resolved / rel_joined).resolve()
+                        if not out_file.is_relative_to(dest_resolved):
+                            raise ValueError(f"Archive member escapes target dir: {info.filename!r}")
+                        out_file.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r") as src, open(out_file, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                if not dlh_script.is_file():
+                    raise RuntimeError("Extracted droid-llm-hunter archive did not contain dlh.py.")
             if importlib.util.find_spec("loguru") is None:
                 self._install_python_packages([("loguru", "loguru>=0.7.2")], "loguru", "loguru (Droid-LLM-Hunter logger)")
             st = self.check_tool_status("droid_llm_hunter", allow_probes=False)

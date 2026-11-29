@@ -611,28 +611,81 @@ class DroidLLMHunterBridge:
             cfg_yaml = tmp_p / "rfchunt_dlh_settings.yaml"
             jadx_p = toolchain.jadx_exe or "jadx"
             apktool_p = toolchain.apktool_exe or "apktool"
-            cfg_yaml.write_text(
-                (
-                    "analysis:\n"
-                    "  decompiler_mode: hybrid\n"
-                    f"  filter_mode: {filter_mode}\n"
-                    "  generate_attack_surface_map: true\n"
-                    "  generate_exploit: false\n"
-                    f"  scan_libraries: {'true' if scan_libraries else 'false'}\n"
-                    f"  max_workers: {int(max_workers)}\n"
-                    f"  summary_workers: {int(max_workers)}\n"
-                    "  use_cache: false\n"
-                    "apktool:\n"
-                    f"  path: {json.dumps(apktool_p)}\n"
-                    "jadx:\n"
-                    f"  path: {json.dumps(jadx_p)}\n"
-                    "llm:\n"
-                    f"  provider: {json.dumps(provider)}\n"
-                    f"  model: {json.dumps(model)}\n"
-                    f"  ollama_url: {json.dumps(ollama_url)}\n"
-                ),
-                encoding="utf-8",
+
+            # Load default rules block from upstream `config/settings.yaml` when present so
+            # Droid-LLM-Hunter's Pydantic `Settings` validator accepts our ephemeral `--profile`.
+            base_rules_yaml = (
+                "rules:\n"
+                "  biometric_bypass: true\n"
+                "  deeplink_hijack: true\n"
+                "  deeplink_logic_bypass: true\n"
+                "  exported_components: true\n"
+                "  fragment_injection: true\n"
+                "  graphql_injection: true\n"
+                "  hardcoded_secrets: true\n"
+                "  hardcoded_secrets_xml: true\n"
+                "  insecure_deserialization: true\n"
+                "  insecure_file_permissions: true\n"
+                "  insecure_random_number_generation: true\n"
+                "  insecure_storage: true\n"
+                "  insecure_webview: true\n"
+                "  intent_redirection: true\n"
+                "  intent_spoofing: true\n"
+                "  jetpack_compose_security: true\n"
+                "  path_traversal: true\n"
+                "  pending_intent_hijacking: true\n"
+                "  sql_injection: true\n"
+                "  strandhogg: true\n"
+                "  universal_logic_flaw: true\n"
+                "  unsafe_reflection: true\n"
+                "  webview_deeplink: true\n"
+                "  webview_file_access: true\n"
+                "  webview_xss: true\n"
+                "  zip_slip: true\n"
             )
+            dlh_root = Path(toolchain.dlh_dir) if toolchain.dlh_dir else Path(toolchain.dlh_script).parent
+            upstream_settings = dlh_root / "config" / "settings.yaml"
+            if upstream_settings.is_file():
+                try:
+                    import yaml as _yaml
+
+                    up_data = _yaml.safe_load(upstream_settings.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(up_data, dict) and isinstance(up_data.get("rules"), dict):
+                        base_rules_yaml = _yaml.safe_dump({"rules": up_data["rules"]}, sort_keys=True)
+                except Exception:
+                    pass
+
+            cfg_text = (
+                "analysis:\n"
+                "  decompiler_mode: hybrid\n"
+                f"  filter_mode: {filter_mode}\n"
+                "  generate_attack_surface_map: true\n"
+                "  generate_exploit: false\n"
+                f"  scan_libraries: {'true' if scan_libraries else 'false'}\n"
+                f"  max_workers: {int(max_workers)}\n"
+                f"  summary_workers: {int(max_workers)}\n"
+                "  use_cache: false\n"
+                "apktool:\n"
+                f"  path: {json.dumps(apktool_p)}\n"
+                "jadx:\n"
+                f"  path: {json.dumps(jadx_p)}\n"
+                "llm:\n"
+                f"  provider: {json.dumps(provider)}\n"
+                f"  model: {json.dumps(model)}\n"
+                f"  ollama_url: {json.dumps(ollama_url)}\n"
+                f"{base_rules_yaml}"
+            )
+            cfg_yaml.write_text(cfg_text, encoding="utf-8")
+
+            profile_name = f"rfchunt_ephemeral_{os.getpid()}_{int(time.time() * 1000) % 1000000}"
+            ephemeral_profile_path: Optional[Path] = None
+            try:
+                profiles_dir = dlh_root / "config" / "profiles"
+                profiles_dir.mkdir(parents=True, exist_ok=True)
+                ephemeral_profile_path = profiles_dir / f"{profile_name}.yaml"
+                ephemeral_profile_path.write_text(cfg_text, encoding="utf-8")
+            except OSError:
+                ephemeral_profile_path = None
 
             argv: List[str] = [
                 sys.executable,
@@ -640,6 +693,8 @@ class DroidLLMHunterBridge:
                 "--output",
                 str(out_json),
             ]
+            if ephemeral_profile_path is not None:
+                argv.extend(["--profile", profile_name])
             if rules:
                 argv.extend(["--rules", str(rules)])
             argv.extend(["scan", str(apk_file)])
@@ -670,6 +725,12 @@ class DroidLLMHunterBridge:
                 return {"apk": apk_file, "status": "timeout", "returncode": -1}, []
             except Exception as exc:
                 return {"apk": apk_file, "status": "error", "error": str(exc)}, []
+            finally:
+                if ephemeral_profile_path is not None:
+                    try:
+                        ephemeral_profile_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             parsed: List[Dict[str, Any]] = []
             if out_json.is_file():
