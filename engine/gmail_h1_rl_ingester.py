@@ -548,7 +548,6 @@ def fetch_hackerone_emails_via_gmail_cli(
         return [], "Timed out querying Gmail plugin CLI."
     except Exception as exc:
         return [], f"Failed invoking Gmail plugin CLI: {exc}"
-        return [], f"Failed invoking Gmail plugin CLI: {exc}"
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[:300]
@@ -1191,6 +1190,9 @@ class GmailHackerOneRLFeedbackEngine:
             "upstream_github_dup_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("public_upstream_github_issue_duplicate", 0))), 3),
             "static_kernel_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("hardware_evidence_missing", 0))), 3),
             "deprecated_asset_weight": round(max(0.35, 1.0 - 0.30 * int(ft.get("deprecated_or_out_of_scope", 0))), 3),
+            "bundled_gem_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("bundled_gem_out_of_scope", 0))), 3),
+            "oss_non_prod_weight": round(max(0.25, 1.0 - 0.35 * int(ft.get("open_source_repo_not_prod_infra", 0))), 3),
+            "spec_hardening_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("spec_hardening_not_vulnerability", 0))), 3),
             "trusted_client_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("trusted_client_or_as_designed", 0))), 3),
             "duplicate_surface_weight": round(max(0.35, 1.0 - 0.15 * int(ft.get("duplicate_congestion", 0))), 3),
             "verified_runtime_boost": round(min(1.75, 1.0 + 0.15 * pos_n), 3),

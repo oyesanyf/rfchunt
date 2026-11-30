@@ -131,20 +131,37 @@ class ScanAccuracyGate:
             )
 
         # ------------------------------------------------------------------
-        # Gate 3: Asset Maintenance / Deprecation & Unamplified DoS Check
+        # Gate 3: Asset Maintenance / Deprecation, Bundled Gems & DoS Check
         # ------------------------------------------------------------------
         actively_maintained = True
+        asset_in_scope = True
         if asset_verdict is not None:
             actively_maintained = bool(asset_verdict.actively_maintained)
-            if not actively_maintained:
+            asset_in_scope = bool(asset_verdict.in_scope)
+            if not asset_in_scope or not actively_maintained:
                 flags.append(f"asset:{asset_verdict.verdict.lower()}")
                 rationale_bits.append(asset_verdict.rationale)
 
-        dos_eval = AssetScopeGate.evaluate_finding_scope_and_dos(item, program_meta)
-        dos_filtered = not bool(dos_eval.get("is_eligible", True))
-        if dos_filtered:
+        scope_eval = AssetScopeGate.evaluate_finding_scope_and_dos(
+            item,
+            program_meta,
+            policy_text=policy_text,
+        )
+        scope_verdict_code = str(scope_eval.get("verdict") or "QUALIFIED_SCOPE")
+        dos_filtered = not bool(scope_eval.get("is_eligible", True))
+        bundled_gem_blocked = scope_verdict_code == "OUT_OF_SCOPE_BUNDLED_GEM"
+        oss_dev_blocked = scope_verdict_code == "OUT_OF_SCOPE_OSS_DEV_FRAMEWORK"
+        if bundled_gem_blocked:
+            matched_gem = str(scope_eval.get("matched_gem") or "unknown")
+            flags.append(f"scope:bundled_gem_out_of_scope:{matched_gem}")
+            item["upstream_advisory_url"] = str(scope_eval.get("upstream_advisory_url") or "")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif oss_dev_blocked:
+            flags.append("scope:oss_dev_framework_not_prod_infra")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif dos_filtered:
             flags.append("scope:unamplified_dos")
-            rationale_bits.append(str(dos_eval.get("rationale") or ""))
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
 
         # ------------------------------------------------------------------
         # Gate 4: Mathematical Proof Oracle (Honor attached OR auto-check
@@ -229,7 +246,10 @@ class ScanAccuracyGate:
         if ep_status == EpistemicStatus.REFUTED.value or po_status in REFUTING_ORACLE_STATUSES:
             tier = TIER_REFUTED_INACCURATE
             rec_action = "github_hardening_pr" if po_status == STATUS_NON_INTERFERING else "refuted_do_not_escalate"
-        elif not crosses_boundary or not actively_maintained or dos_filtered or parser_hardening_blocked:
+        elif bundled_gem_blocked or (asset_verdict is not None and asset_verdict.verdict == "ASSET_BUNDLED_GEM_OUT_OF_SCOPE"):
+            tier = TIER_HARDENING_OR_NON_BOUNDARY
+            rec_action = "upstream_github_security_advisory"
+        elif not crosses_boundary or not actively_maintained or not asset_in_scope or dos_filtered or parser_hardening_blocked:
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "github_hardening_pr"
         elif ev_v.is_eligible and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:

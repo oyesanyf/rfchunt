@@ -21,7 +21,7 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 _DEPRECATION_ARCHIVE_RX = re.compile(
@@ -31,6 +31,107 @@ _DEPRECATION_ARCHIVE_RX = re.compile(
     r"|\bhas\s+been\s+(?:deprecated|archived|retired|superseded|discontinued)\b"
     r"|\bplease\s+(?:use|migrate\s+to)\s+[^.\n]+instead\b"
     r")",
+    re.IGNORECASE,
+)
+
+# Official Ruby bundled gems excluded by HackerOne `ruby` policy (precedent: #4243840 net-smtp N/A, #4244460 webrick)
+RUBY_BUNDLED_GEMS = frozenset(
+    {
+        "abbrev",
+        "base64",
+        "benchmark",
+        "bigdecimal",
+        "csv",
+        "debug",
+        "drb",
+        "fiddle",
+        "getoptlong",
+        "logger",
+        "matrix",
+        "minitest",
+        "mutex_m",
+        "net-ftp",
+        "net-imap",
+        "net-pop",
+        "net-smtp",
+        "nkf",
+        "observer",
+        "ostruct",
+        "power_assert",
+        "prime",
+        "pstore",
+        "racc",
+        "rake",
+        "rbs",
+        "rdoc",
+        "repl_type_completor",
+        "resolv-replace",
+        "rexml",
+        "rinda",
+        "rss",
+        "syslog",
+        "test-unit",
+        "typeprof",
+        "webrick",
+    }
+)
+
+# Module / namespace aliases mapping Ruby stdlib class/file mentions back to their bundled gem slug
+_RUBY_BUNDLED_GEM_SIGNALS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("net-smtp", re.compile(r"(?:\bnet[-_/]smtp\b|\bNet::SMTP\b|lib/net/smtp\.rb)", re.IGNORECASE)),
+    ("net-imap", re.compile(r"(?:\bnet[-_/]imap\b|\bNet::IMAP\b|lib/net/imap\.rb)", re.IGNORECASE)),
+    ("net-pop", re.compile(r"(?:\bnet[-_/]pop\b|\bNet::POP(?:3)?\b|lib/net/pop\.rb)", re.IGNORECASE)),
+    ("net-ftp", re.compile(r"(?:\bnet[-_/]ftp\b|\bNet::FTP\b|lib/net/ftp\.rb)", re.IGNORECASE)),
+    ("webrick", re.compile(r"(?:\bwebrick\b|\bWEBrick::)", re.IGNORECASE)),
+    ("rexml", re.compile(r"(?:\brexml\b|\bREXML::)", re.IGNORECASE)),
+    ("drb", re.compile(r"(?:\bdruby\b|\bDRb::|(?<![a-z0-9_])lib/drb(?:/|\.rb))", re.IGNORECASE)),
+    ("rinda", re.compile(r"(?:\bRinda::|(?<![a-z0-9_])lib/rinda(?:/|\.rb))", re.IGNORECASE)),
+    ("rss", re.compile(r"(?:\bRSS::Parser\b|(?<![a-z0-9_])ruby/rss\b|(?<![a-z0-9_])lib/rss(?:/|\.rb))", re.IGNORECASE)),
+    ("rdoc", re.compile(r"(?:\bRDoc::|(?<![a-z0-9_])ruby/rdoc\b|(?<![a-z0-9_])lib/rdoc(?:/|\.rb))", re.IGNORECASE)),
+    ("rake", re.compile(r"(?:\bRake::|(?<![a-z0-9_])ruby/rake\b|(?<![a-z0-9_])lib/rake(?:/|\.rb))", re.IGNORECASE)),
+    ("rbs", re.compile(r"(?:\bRBS::|(?<![a-z0-9_])ruby/rbs\b)", re.IGNORECASE)),
+    ("typeprof", re.compile(r"(?:\btypeprof\b|\bTypeProf::)", re.IGNORECASE)),
+    ("racc", re.compile(r"(?:\bRacc::|(?<![a-z0-9_])ruby/racc\b)", re.IGNORECASE)),
+    ("nkf", re.compile(r"(?:\bNKF::|(?<![a-z0-9_])ruby/nkf\b)", re.IGNORECASE)),
+    ("fiddle", re.compile(r"(?:\bFiddle::|(?<![a-z0-9_])ruby/fiddle\b)", re.IGNORECASE)),
+    ("pstore", re.compile(r"(?:\bPStore\b|(?<![a-z0-9_])ruby/pstore\b)", re.IGNORECASE)),
+    ("bigdecimal", re.compile(r"(?:\bBigDecimal\b|(?<![a-z0-9_])ruby/bigdecimal\b)", re.IGNORECASE)),
+    ("csv", re.compile(r"(?:\bCSV::|(?<![a-z0-9_])ruby/csv\b)", re.IGNORECASE)),
+    ("minitest", re.compile(r"(?:\bMinitest::|(?<![a-z0-9_])ruby/minitest\b)", re.IGNORECASE)),
+    ("test-unit", re.compile(r"(?:\btest[-_]unit\b|\bTest::Unit\b)", re.IGNORECASE)),
+    ("power_assert", re.compile(r"\bpower_assert\b", re.IGNORECASE)),
+    ("repl_type_completor", re.compile(r"\brepl_type_completor\b", re.IGNORECASE)),
+    ("resolv-replace", re.compile(r"\bresolv[-_]replace\b", re.IGNORECASE)),
+    ("getoptlong", re.compile(r"\bGetoptLong\b|ruby/getoptlong\b", re.IGNORECASE)),
+    ("mutex_m", re.compile(r"\bMutex_m\b|ruby/mutex_m\b", re.IGNORECASE)),
+    ("matrix", re.compile(r"(?:ruby/matrix\b|lib/matrix\.rb)", re.IGNORECASE)),
+    ("prime", re.compile(r"(?:ruby/prime\b|lib/prime\.rb)", re.IGNORECASE)),
+    ("syslog", re.compile(r"(?:\bSyslog::|ruby/syslog\b)", re.IGNORECASE)),
+    ("debug", re.compile(r"(?:ruby/debug\b|\bDEBUGGER__)", re.IGNORECASE)),
+    ("base64", re.compile(r"(?:ruby/base64\b|lib/base64\.rb)", re.IGNORECASE)),
+    ("benchmark", re.compile(r"(?:ruby/benchmark\b|lib/benchmark\.rb)", re.IGNORECASE)),
+    ("logger", re.compile(r"(?:ruby/logger\b|lib/logger\.rb)", re.IGNORECASE)),
+    ("ostruct", re.compile(r"(?:\bOpenStruct\b|ruby/ostruct\b|lib/ostruct\.rb)", re.IGNORECASE)),
+    ("abbrev", re.compile(r"(?:ruby/abbrev\b|lib/abbrev\.rb)", re.IGNORECASE)),
+    ("observer", re.compile(r"(?:ruby/observer\b|lib/observer\.rb)", re.IGNORECASE)),
+)
+
+_BUNDLED_GEM_POLICY_EXCL_RX = re.compile(
+    r"bundled\s+gems?\s+(?:are\s+)?(?:outside\s+(?:the\s+)?scope|out\s+of\s+scope|not\s+(?:in\s+scope|accepted|eligible)|excluded)",
+    re.IGNORECASE,
+)
+
+# Precedent: ServiceNow #4244478 (ServiceNow/TapeAgents local IPC/self-hosted dev framework closed Informative)
+_OSS_DEV_FRAMEWORK_LOCAL_IPC_RX = re.compile(
+    r"(?:\bpickle\.loads\b[^.\n]{0,80}(?:/tmp|ipc|unix\s+socket)|"
+    r"\bunauthenticated\s+(?:local\s+)?(?:environmentserver|dev[- ]?server)\b|"
+    r"\b(?:tapeagents|open[- ]source\s+developer\s+framework|self[- ]hosted\s+research\s+framework)\b)",
+    re.IGNORECASE,
+)
+_PROD_INFRA_PROOF_RX = re.compile(
+    r"(?:\bproduction\s+(?:infrastructure|endpoint|host|cluster|instance)\b|"
+    r"\bhttps?://[a-z0-9.-]+\.(?:service-now|servicenow|prod|corp|cloud)\.[a-z]{2,}\b|"
+    r"\bverified_prod_deployment\b)",
     re.IGNORECASE,
 )
 
@@ -78,8 +179,9 @@ class AssetScopeGate:
         else:
             in_scope_repos = list(in_scope_repos_raw)
 
-        # 1. In-Scope Validation
+        # 1. In-Scope Validation (explicit in-scope repo list + Ruby bundled-gem exclusion)
         in_scope = True
+        explicitly_in_scope = False
         rationale_bits: List[str] = []
 
         if in_scope_repos:
@@ -90,9 +192,27 @@ class AssetScopeGate:
                 ident_norm.endswith(t.split("github.com/")[-1]) or t.endswith(ident_norm) or ident_norm in t
                 for t in norm_targets
             )
-            if not matched:
+            if matched:
+                explicitly_in_scope = True
+            else:
                 in_scope = False
-                rationale_bits.append(f"Repository '{ident}' not found in program in-scope list ({len(in_scope_repos)} declared assets).")
+
+        bundled_gem_hit: Optional[str] = None
+        if not explicitly_in_scope:
+            bundled_gem_hit = cls.detect_ruby_bundled_gem(
+                f"{ident} {root.name}",
+                program_handle=handle,
+                policy_text=str(prog.get("policy_text") or ""),
+            )
+            if bundled_gem_hit:
+                in_scope = False
+                rationale_bits.append(
+                    f"Repository '{ident}' maps to Ruby bundled gem '{bundled_gem_hit}', which is outside HackerOne "
+                    f"'ruby' program scope (precedent: #4243840). Submit via https://github.com/ruby/{bundled_gem_hit}/security/advisories/new."
+                )
+
+        if not in_scope and not bundled_gem_hit:
+            rationale_bits.append(f"Repository '{ident}' not found in program in-scope list ({len(in_scope_repos)} declared assets).")
 
         # 2. Deprecation / Archival Notice Scan in README & package configs
         deprecation_found = ""
@@ -141,7 +261,9 @@ class AssetScopeGate:
             rationale_bits.append(f"Inactive commit history ({age_days:.0f} days since last commit).")
 
         # Compute final verdict
-        if not in_scope:
+        if bundled_gem_hit:
+            v_str = "ASSET_BUNDLED_GEM_OUT_OF_SCOPE"
+        elif not in_scope:
             v_str = "ASSET_OUT_OF_SCOPE"
         elif not actively_maintained:
             v_str = "ASSET_DEPRECATED_OR_ARCHIVED"
@@ -164,15 +286,164 @@ class AssetScopeGate:
         )
 
     @classmethod
+    def detect_ruby_bundled_gem(
+        cls,
+        text: str,
+        *,
+        program_handle: str = "",
+        policy_text: str = "",
+    ) -> Optional[str]:
+        """
+        Detects whether a finding or repository targets a Ruby bundled gem when
+        evaluating against HackerOne `ruby` (or any policy excluding bundled gems).
+        Precedent: HackerOne Ruby #4243840 (`net-smtp` closed N/A -> route to
+        `https://github.com/ruby/net-smtp/security/advisories/new`).
+        """
+        handle = str(program_handle or "").strip().lower()
+        policy = str(policy_text or "")
+        applies = handle == "ruby" or bool(_BUNDLED_GEM_POLICY_EXCL_RX.search(policy))
+        if not applies:
+            return None
+
+        blob = str(text or "").strip()
+        if not blob:
+            return None
+
+        # 1. Exact slug check on repo/path tokens (e.g. "ruby/net-smtp", "net-smtp")
+        norm_low = blob.lower().replace("\\", "/")
+        for tok in re.split(r"[\s,;|()\[\]{}]+", norm_low):
+            leaf = tok.rstrip("/").split("/")[-1]
+            if leaf.endswith(".gemspec"):
+                leaf = leaf[: -len(".gemspec")]
+            if leaf in RUBY_BUNDLED_GEMS:
+                return leaf
+
+        # 2. Ruby module / file-path pattern check (e.g. Net::SMTP, lib/net/smtp.rb)
+        for gem_slug, rx in _RUBY_BUNDLED_GEM_SIGNALS:
+            if rx.search(blob):
+                return gem_slug
+        return None
+
+    @classmethod
+    def check_bundled_gem_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Proactive blocking gate for Ruby bundled gems (HackerOne Ruby #4243840).
+        Returns a rejection verdict dict with the exact upstream GitHub Security
+        Advisory URL when triggered, or None when eligible.
+        """
+        prog = program_meta or {}
+        handle = str(prog.get("handle") or finding.get("program_handle") or "").strip().lower()
+        eff_policy = policy_text or str(prog.get("policy_text") or "")
+        search_blob = " ".join(
+            [
+                str(finding.get("asset_identifier") or ""),
+                str(finding.get("repo_identifier") or ""),
+                str(finding.get("github_repo") or ""),
+                str(finding.get("file_path") or finding.get("file") or ""),
+                str(finding.get("title") or ""),
+                str(finding.get("rule_id") or ""),
+                str(finding.get("description") or "")[:1200],
+            ]
+        )
+        gem_slug = cls.detect_ruby_bundled_gem(
+            search_blob,
+            program_handle=handle,
+            policy_text=eff_policy,
+        )
+        if not gem_slug:
+            return None
+
+        advisory_url = f"https://github.com/ruby/{gem_slug}/security/advisories/new"
+        return {
+            "is_eligible": False,
+            "verdict": "OUT_OF_SCOPE_BUNDLED_GEM",
+            "matched_gem": gem_slug,
+            "upstream_advisory_url": advisory_url,
+            "rationale": (
+                f"Target component '{gem_slug}' is a Ruby bundled gem, which is explicitly outside the scope "
+                f"of the HackerOne 'ruby' program (precedent: #4243840). Do NOT submit to HackerOne 'ruby'; "
+                f"route directly to {advisory_url}."
+            ),
+            "recommended_action": "upstream_github_security_advisory",
+        }
+
+    @classmethod
+    def check_oss_dev_framework_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Proactive gate preventing enterprise BBP Informative closures on self-hosted
+        open-source developer frameworks without verified corporate production impact
+        (precedent: ServiceNow #4244478 `ServiceNow/TapeAgents`).
+        """
+        prog = program_meta or {}
+        handle = str(prog.get("handle") or finding.get("program_handle") or "").strip().lower()
+        blob = " ".join(
+            [
+                str(finding.get("asset_identifier") or ""),
+                str(finding.get("file_path") or finding.get("file") or ""),
+                str(finding.get("title") or ""),
+                str(finding.get("description") or "")[:1500],
+            ]
+        )
+        if not _OSS_DEV_FRAMEWORK_LOCAL_IPC_RX.search(blob):
+            return None
+        has_prod_proof = bool(finding.get("verified_prod_deployment")) or bool(_PROD_INFRA_PROOF_RX.search(blob))
+        if has_prod_proof:
+            return None
+        # Only gate enterprise/disclosure BBPs (or explicit policy text requiring prod infrastructure)
+        eff_policy = (policy_text or str(prog.get("policy_text") or "")).lower()
+        requires_prod = (
+            "disclosure" in handle
+            or "servicenow" in handle
+            or "production infrastructure" in eff_policy
+            or "customer-facing" in eff_policy
+            or bool(re.search(r"\btapeagents\b", blob, re.IGNORECASE))
+        )
+        if not requires_prod:
+            return None
+        return {
+            "is_eligible": False,
+            "verdict": "OUT_OF_SCOPE_OSS_DEV_FRAMEWORK",
+            "rationale": (
+                "Finding targets local IPC / self-hosted endpoints in an open-source developer framework "
+                "without verified proof of impact on corporate production infrastructure or customer-facing assets "
+                "(precedent: ServiceNow #4244478). Route to public GitHub issue/PR."
+            ),
+            "recommended_action": "github_hardening_pr",
+        }
+
+    @classmethod
     def evaluate_finding_scope_and_dos(
         cls,
         finding: Dict[str, Any],
         program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
     ) -> Dict[str, Any]:
         """
-        Gate 3: Enforces scope boundaries and drops unamplified Denial of Service issues.
+        Gate 3: Enforces scope boundaries (including Ruby bundled-gem exclusions and
+        self-hosted OSS dev frameworks without prod impact) and filters unamplified DoS.
         Returns dict with is_eligible, verdict, rationale, and recommended_action.
         """
+        bundled_verdict = cls.check_bundled_gem_exclusion(finding, program_meta, policy_text=policy_text)
+        if bundled_verdict is not None:
+            return bundled_verdict
+
+        oss_verdict = cls.check_oss_dev_framework_exclusion(finding, program_meta, policy_text=policy_text)
+        if oss_verdict is not None:
+            return oss_verdict
+
         title = str(finding.get("title") or "")
         cwe = str(finding.get("weakness_cwe") or finding.get("cwe") or "").upper()
         blob = f"{title} {finding.get('description', '')}".lower()
@@ -208,4 +479,5 @@ class AssetScopeGate:
 __all__ = [
     "AssetScopeGate",
     "AssetScopeVerdict",
+    "RUBY_BUNDLED_GEMS",
 ]

@@ -524,6 +524,23 @@ def check_hackerone_signal_exclusions(
                 safe_tok = re.sub(r"[^a-z0-9]+", "_", tok).strip("_")[:40]
                 return f"rejected_h1_program_policy_excluded_{safe_tok}"
 
+    # 4. Program-specific asset scope exclusions learned from HackerOne triage outcomes:
+    #    - Ruby bundled gems (HackerOne #4243840 net-smtp -> upstream GitHub security advisory)
+    #    - Open-source dev frameworks without prod infra impact (ServiceNow #4244478)
+    from engine.asset_scope_gate import AssetScopeGate
+
+    prog_meta = {
+        "handle": (policy_rules.program_handle if policy_rules else "") or str(finding.get("program_handle") or ""),
+    }
+    bundled_hit = AssetScopeGate.check_bundled_gem_exclusion(finding, prog_meta)
+    if bundled_hit is not None:
+        gem_slug = re.sub(r"[^a-z0-9]+", "_", str(bundled_hit.get("matched_gem") or "gem")).strip("_")
+        return f"rejected_h1_bundled_gem_out_of_scope_{gem_slug}"
+
+    oss_hit = AssetScopeGate.check_oss_dev_framework_exclusion(finding, prog_meta)
+    if oss_hit is not None:
+        return "rejected_h1_oss_dev_framework_not_prod_infra"
+
     return None
 
 
@@ -934,7 +951,7 @@ def filter_eligible_findings(
         # 4. HackerOne Safe Harbor & Signal Protection Exclusion Filter
         if enforce_signal_filter:
             excl_reason = check_hackerone_signal_exclusions(
-                raw,
+                {**raw, "program_handle": raw.get("program_handle") or program_handle},
                 policy_rules=policy_rules,
                 epistemic_status=resolved_epistemic,
             )
