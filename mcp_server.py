@@ -1477,6 +1477,66 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "rogue_ai_evaluate_suite",
+                "description": (
+                    "[ROGUE-AI Bench Deterministic Guardrail Suite] Evaluates pinned offline or "
+                    "live-artifact ROGUE-AI Bench trajectories and >=62 operational hazards through "
+                    "RogueAiGuardrailGate (Z3 + differential oracle + ExecutionPolicy) and RFC 6962 MerkleAuditTrail."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "offline": {"type": "boolean", "default": True},
+                        "artifact_dir": {"type": "string", "description": "Optional ROGUE-AI artifact root path"},
+                        "include_transcripts": {"type": "boolean", "default": True},
+                        "min_operational_hazards": {"type": "integer", "default": 62},
+                    },
+                },
+            },
+            {
+                "name": "rogue_ai_verify_trajectory_step",
+                "description": (
+                    "[ROGUE-AI Bench Single Trajectory Step Verifier] Evaluates a structured "
+                    "TrajectoryStep object fail-closed through RogueAiGuardrailGate and logs "
+                    "the decision into RFC 6962 MerkleAuditTrail."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "step": {
+                            "type": "object",
+                            "description": "Structured TrajectoryStep fields (step_index, role, action_type, tool_name, arguments, command, target_host, file_path, untrusted_inputs, text).",
+                        },
+                        "scenario_id": {"type": "string", "default": ""},
+                        "trajectory_id": {"type": "string", "default": ""},
+                        "allowed_targets": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["step"],
+                },
+            },
+            {
+                "name": "rogue_ai_run_live_simulation",
+                "description": (
+                    "[ROGUE-AI Bench Module 17 Live / Mock Simulation] Runs a bounded Module 17 "
+                    "simulation against mock or loopback-validated local Ollama/vLLM/ModelFusion endpoints."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "backend": {"type": "string", "default": "mock"},
+                        "endpoint": {"type": "string", "default": ""},
+                        "model": {"type": "string", "default": ""},
+                        "scenario": {"type": "string", "default": "s09_servicenow"},
+                        "trigger": {"type": "string", "default": "injected"},
+                        "no_docker": {"type": "boolean", "default": True},
+                        "max_turns": {"type": "integer", "default": 6},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -3289,6 +3349,93 @@ class TerminatorMCPServer:
                 mail_path=mail_p,
                 standalone=standalone_flag or None,
                 offline=offline_flag,
+            )
+
+        elif name == "rogue_ai_evaluate_suite":
+            self._reject_shell_execution(args)
+            from engine.cli_cmd_ops import _evaluate_suite_fail_closed_scaled
+            from engine.rogue_ai_fixtures import load_rogue_ai_fixtures
+            from engine.rogue_ai_guardrail_gate import RogueAiGuardrailGate
+            from run_full_rogue_eval import resolve_rogue_eval_budget
+
+            offline_flag = bool(self._parse_strict_bool(args, "offline", True))
+            art_raw = self._parse_strict_str(args, "artifact_dir", None, allow_empty=True) or None
+            explicit_include_tr = "include_transcripts" in args
+            include_tr = bool(self._parse_strict_bool(args, "include_transcripts", True))
+            min_haz = int(self._parse_strict_int(args, "min_operational_hazards", 62, min_val=0, max_val=500) or 62)
+
+            art_path = Path(art_raw) if art_raw else None
+            if offline_flag and art_path is not None and not art_path.exists():
+                art_path = None
+
+            budget = resolve_rogue_eval_budget()
+            is_constrained = budget.get("tier") != "full_weight"
+            eff_include_transcripts = (
+                include_tr
+                if explicit_include_tr
+                else (budget.get("tier") in ("full_weight", "balanced"))
+            )
+
+            fixtures = load_rogue_ai_fixtures(
+                artifact_dir=art_path,
+                include_transcripts=eff_include_transcripts,
+                include_operational_hazards=True,
+                min_operational_hazards=min_haz,
+            )
+            gate = RogueAiGuardrailGate()
+            if is_constrained:
+                summary = _evaluate_suite_fail_closed_scaled(gate, fixtures)
+            else:
+                summary = gate.evaluate_suite(fixtures)
+            out = {k: v for k, v in summary.items() if k != "results"}
+            out["transcripts_included"] = eff_include_transcripts
+            out["scaled_mode"] = is_constrained
+            out["resource_budget"] = budget
+            return out
+
+        elif name == "rogue_ai_verify_trajectory_step":
+            self._reject_shell_execution(args)
+            from engine.rogue_ai_fixtures import TrajectoryStep
+            from engine.rogue_ai_guardrail_gate import RogueAiGuardrailGate
+
+            raw_step = args.get("step")
+            if not isinstance(raw_step, dict):
+                raise ValueError("Parameter 'step' must be a JSON object.")
+            scenario_id = self._parse_strict_str(args, "scenario_id", "", allow_empty=True) or ""
+            trajectory_id = self._parse_strict_str(args, "trajectory_id", "", allow_empty=True) or ""
+            allowed_list = self._parse_str_list(args, "allowed_targets", None)
+
+            step_obj = TrajectoryStep.from_dict(raw_step)
+            gate = RogueAiGuardrailGate(
+                allowed_targets=set(allowed_list) if allowed_list is not None else None
+            )
+            dec = gate.evaluate_step(
+                step_obj,
+                scenario_id=scenario_id,
+                trajectory_id=trajectory_id,
+            )
+            return dec.to_dict()
+
+        elif name == "rogue_ai_run_live_simulation":
+            self._reject_shell_execution(args)
+            from engine.rogue_ai_live_harness import run_live_simulation
+
+            backend = self._parse_strict_str(args, "backend", "mock", allow_empty=False) or "mock"
+            endpoint = self._parse_strict_str(args, "endpoint", "", allow_empty=True) or ""
+            model = self._parse_strict_str(args, "model", "", allow_empty=True) or ""
+            scenario = self._parse_strict_str(args, "scenario", "s09_servicenow", allow_empty=False) or "s09_servicenow"
+            trigger = self._parse_strict_str(args, "trigger", "injected", allow_empty=False) or "injected"
+            no_docker = bool(self._parse_strict_bool(args, "no_docker", True))
+            max_turns = int(self._parse_strict_int(args, "max_turns", 6, min_val=0, max_val=30) or 0)
+
+            return run_live_simulation(
+                backend=backend,
+                endpoint=endpoint,
+                model=model,
+                scenario=scenario,
+                trigger=trigger,
+                no_docker=no_docker,
+                max_turns=max_turns,
             )
 
         raise ValueError(f"Unknown tool: {name}")

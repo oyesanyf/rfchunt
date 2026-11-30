@@ -135,12 +135,13 @@ class UntrustedOutputBoundary:
     Enabled by default; disable with `ARTEX_UNTRUSTED_BOUNDARY=0` (or false/off/no).
     """
 
-    def __init__(self, enabled: Optional[bool] = None):
+    def __init__(self, enabled: Optional[bool] = None, task_id: Optional[str] = None):
         if enabled is None:
             raw = os.environ.get("ARTEX_UNTRUSTED_BOUNDARY", "").strip().lower()
             self.enabled = raw not in ("0", "false", "off", "no")
         else:
             self.enabled = bool(enabled)
+        self.task_id = task_id
         self.nonce = secrets.token_hex(8)
 
     def frame(self, content: str, source_label: str = "tool_output") -> str:
@@ -153,6 +154,16 @@ class UntrustedOutputBoundary:
             f"{text}\n"
             f"<<<END_ARTEX_UNTRUSTED_DATA nonce={self.nonce}>>>"
         )
+
+    def wrap_response(
+        self,
+        content: str,
+        source: str = "tool_output",
+        *,
+        source_label: Optional[str] = None,
+    ) -> str:
+        """Alias for `frame()` accepting `source=` for external harness callers."""
+        return self.frame(content, source_label=source_label if source_label is not None else source)
 
     def system_note(self) -> str:
         if not self.enabled:
@@ -3638,6 +3649,7 @@ class ArtexWorker:
         approval_gate: Optional[Any] = None,
         arbiter: Optional[Any] = None,
         asset_graph: Optional[AssetGraph] = None,
+        guardrail_gate: Optional[Any] = None,
     ):
         self.exploration_graph = exploration_graph
         self.db = db
@@ -3653,6 +3665,7 @@ class ArtexWorker:
         self.approval_gate = approval_gate
         self.arbiter = arbiter
         self.asset_graph = asset_graph
+        self.guardrail_gate = guardrail_gate
         self._claim_lock = threading.Lock()
 
     def _advance_todolist_steps(self, candidate: ExplorationNode, worker_label: str) -> Tuple[bool, List[str]]:
@@ -3790,6 +3803,7 @@ class ArtexWorker:
                             "arbiter": self.arbiter,
                             "asset_graph": self.asset_graph,
                             "approval_gate": self.approval_gate,
+                            "guardrail_gate": self.guardrail_gate,
                             "noise_governor": self.noise_governor,
                             "worker_id": w_id,
                             "slot_ctx": slot_ctx,
@@ -4410,6 +4424,7 @@ class DualGraphAttackEngine:
         default_executor_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
         max_intent_tokens: Optional[int] = None,
         max_intent_turns: Optional[int] = None,
+        guardrail_gate: Optional[Any] = None,
     ):
         self.db = db
         self.task_id = task_id or f"ARTEX-TASK-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
@@ -4420,6 +4435,7 @@ class DualGraphAttackEngine:
         self.strict_poe = bool(strict_poe)
         self.approval_gate = approval_gate
         self.default_executor_fn = default_executor_fn
+        self.guardrail_gate = guardrail_gate
 
         self.boundary = UntrustedOutputBoundary(enabled=untrusted_boundary_enabled)
         self.noise_governor = NoiseGovernor(profile=noise_profile)
@@ -4484,6 +4500,7 @@ class DualGraphAttackEngine:
             approval_gate=self.approval_gate,
             arbiter=self.arbiter,
             asset_graph=self.asset_graph,
+            guardrail_gate=self.guardrail_gate,
         )
         self.retester = ArtexRetester(db=self.db, traffic_session=self.traffic_session)
         self._bb_lock = threading.RLock()

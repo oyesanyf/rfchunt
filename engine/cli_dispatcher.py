@@ -40,8 +40,6 @@ from engine.cli_cmd_ops import (
     cmd_standalone_tool_shortcut,
     start_background_ui,
 )
-import engine.cli_cmd_pipeline as _cli_cmd_pipeline  # noqa: F401 - ensures command registry population
-import engine.cli_cmd_scanners as _cli_cmd_scanners  # noqa: F401 - ensures command registry population
 from engine.cli_common import (
     _configure_cli_hygiene,
     _dispatch_cmd,
@@ -61,6 +59,41 @@ from engine.cli_parser import (
 )
 
 
+_OPS_CMDS = frozenset({
+    "cmd_art_cli", "cmd_audit", "cmd_build", "cmd_clean_db", "cmd_dashboard",
+    "cmd_docker_doctor", "cmd_dry_run_plan", "cmd_export", "cmd_h2", "cmd_hackerone",
+    "cmd_hint", "cmd_list_terminators", "cmd_mcp", "cmd_novelty", "cmd_oracle",
+    "cmd_phi", "cmd_preflight", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
+    "cmd_rogue_ai_replay", "cmd_serve_ui", "cmd_setup", "cmd_standalone_doctor",
+    "cmd_standalone_tool_shortcut", "cmd_start", "cmd_swarm_board", "cmd_ui",
+    "cmd_vulns",
+})
+_SCANNER_CMDS = frozenset({
+    "cmd_aiscan", "cmd_all", "cmd_artex", "cmd_artex_loop", "cmd_call_graph_slice",
+    "cmd_deep_audit", "cmd_ensemble", "cmd_formal", "cmd_fuzz_bridge", "cmd_mantis",
+    "cmd_poc", "cmd_poe_verify", "cmd_prompt_smuggle", "cmd_raptor",
+    "cmd_sandbox_invariants", "cmd_stride",
+})
+_PIPELINE_CMDS = frozenset({
+    "cmd_archive", "cmd_auto", "cmd_caldera", "cmd_cascade", "cmd_chains", "cmd_chunk",
+    "cmd_coverage", "cmd_dream", "cmd_evaluate", "cmd_export_advisory", "cmd_fetch",
+    "cmd_generate", "cmd_harness2", "cmd_hunt", "cmd_lab", "cmd_permute", "cmd_proxy",
+    "cmd_rea", "cmd_retest", "cmd_ruler", "cmd_scanner", "cmd_traces", "cmd_weaponize",
+})
+
+
+def _dispatch_lazy_cmd(name: str, args: Any, check_main_shim: bool = True) -> Any:
+    """Loads `cli_cmd_scanners` / `cli_cmd_pipeline` only when a command in those modules is dispatched."""
+    if name in _SCANNER_CMDS:
+        import engine.cli_cmd_scanners  # noqa: F401
+    elif name in _PIPELINE_CMDS:
+        import engine.cli_cmd_pipeline  # noqa: F401
+    elif name not in _OPS_CMDS:
+        import engine.cli_cmd_scanners  # noqa: F401
+        import engine.cli_cmd_pipeline  # noqa: F401
+    return _dispatch_cmd(name, args, check_main_shim=check_main_shim)
+
+
 _MODE_ALIASES = {
     "differential": "oracle",
     "http2": "h2",
@@ -74,6 +107,9 @@ _MODE_ALIASES = {
     "esemble": "ensemble",
     "essmble": "ensemble",
     "essamble": "ensemble",
+    "rogue_ai_eval": "rogue-ai-eval",
+    "rogue_ai_replay": "rogue-ai-replay",
+    "rogue_ai_live_sim": "rogue-ai-live-sim",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -232,7 +268,7 @@ def _dispatch_standalone_shortcuts(
     Returns `(handled, raw_host_scheme, inline_port_extracted)`.
     """
     if active_mode == "setup":
-        _dispatch_cmd("cmd_setup", args)
+        _dispatch_lazy_cmd("cmd_setup", args)
         return True, None, False
 
     if getattr(args, "install_tools", False):
@@ -334,15 +370,15 @@ def _dispatch_mode_commands(
         return True, False, False
 
     if (getattr(args, "enable_formal_flag", False) or active_mode in ("formal", "lean", "lean4", "z3")) and not getattr(args, "run_all_scans", False):
-        _dispatch_cmd("cmd_formal", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_formal", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
 
     if (getattr(args, "enable_stride_flag", False) or active_mode in ("stride", "threat-model")) and not getattr(args, "run_all_scans", False):
-        _dispatch_cmd("cmd_stride", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_stride", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
 
     if (getattr(args, "enable_ensemble_flag", False) or active_mode == "ensemble") and not getattr(args, "run_all_scans", False):
-        _dispatch_cmd("cmd_ensemble", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_ensemble", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
 
     # Standalone CLI-only blackboard hint injection (zero GUI / HTTP server calls)
@@ -402,11 +438,11 @@ def _dispatch_mode_commands(
         return True, False, False
 
     if active_mode == "build":
-        _dispatch_cmd("cmd_build", args)
+        _dispatch_lazy_cmd("cmd_build", args)
         return True, False, False
 
     if active_mode == "mcp":
-        _dispatch_cmd("cmd_mcp", args)
+        _dispatch_lazy_cmd("cmd_mcp", args)
         return True, False, False
 
     has_port_flag = "port" in explicit_dests or any(a == "--port" or a.startswith("--port=") for a in raw_argv)
@@ -437,9 +473,12 @@ def _dispatch_mode_commands(
         "swarm-board": "cmd_swarm_board",
         "swarm_board": "cmd_swarm_board",
         "board": "cmd_swarm_board",
+        "rogue-ai-eval": "cmd_rogue_ai_eval",
+        "rogue-ai-replay": "cmd_rogue_ai_replay",
+        "rogue-ai-live-sim": "cmd_rogue_ai_live_sim",
     }
     if active_mode in _direct_mode_table:
-        _dispatch_cmd(_direct_mode_table[active_mode], args)
+        _dispatch_lazy_cmd(_direct_mode_table[active_mode], args)
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("poc", "poc-verify", "poc_verify") or (
@@ -447,7 +486,7 @@ def _dispatch_mode_commands(
         and not getattr(args, "run_all_scans", False)
         and not explicit_mode_given
     ):
-        _dispatch_cmd("cmd_poc", args)
+        _dispatch_lazy_cmd("cmd_poc", args)
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("deep-audit", "deep_audit") or (
@@ -455,7 +494,7 @@ def _dispatch_mode_commands(
         and not getattr(args, "run_all_scans", False)
         and not explicit_mode_given
     ):
-        _dispatch_cmd("cmd_deep_audit", args)
+        _dispatch_lazy_cmd("cmd_deep_audit", args)
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("novelty", "novelty-refresh", "novelty_refresh") or (
@@ -463,7 +502,7 @@ def _dispatch_mode_commands(
         and not getattr(args, "run_all_scans", False)
         and not explicit_mode_given
     ):
-        _dispatch_cmd("cmd_novelty", args)
+        _dispatch_lazy_cmd("cmd_novelty", args)
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("scanner", "artex-loop", "proxy", "retest", "chains", "traces", "coverage", "export-advisory", "archive", "rea"):
@@ -474,7 +513,7 @@ def _dispatch_mode_commands(
                 args.port = None
             if not getattr(args, "path", None) and not getattr(args, "repo", None) and getattr(args, "target_arg", None):
                 args.path = args.target_arg
-            _dispatch_cmd("cmd_rea", args)
+            _dispatch_lazy_cmd("cmd_rea", args)
         elif active_mode == "scanner":
             if not has_port_flag and not inline_port_extracted:
                 if raw_host_scheme == "http":
@@ -483,27 +522,27 @@ def _dispatch_mode_commands(
                         args.tls = False
                 else:
                     args.port = 443
-            _dispatch_cmd("cmd_scanner", args)
+            _dispatch_lazy_cmd("cmd_scanner", args)
         elif active_mode == "artex-loop":
             if not has_port_flag and not inline_port_extracted:
                 args.port = 8080
             if not has_rounds_flag:
                 args.artex_rounds = 1
-            _dispatch_cmd("cmd_artex_loop", args)
+            _dispatch_lazy_cmd("cmd_artex_loop", args)
         elif active_mode == "proxy":
             if not has_port_flag:
                 args.port = 8788
-            _dispatch_cmd("cmd_proxy", args)
+            _dispatch_lazy_cmd("cmd_proxy", args)
         elif active_mode == "chains":
             if not has_limit_flag:
                 args.limit = 50
-            _dispatch_cmd("cmd_chains", args)
+            _dispatch_lazy_cmd("cmd_chains", args)
         elif active_mode == "traces":
             if not has_limit_flag:
                 args.limit = 100
-            _dispatch_cmd("cmd_traces", args)
+            _dispatch_lazy_cmd("cmd_traces", args)
         elif active_mode == "coverage":
-            _dispatch_cmd("cmd_coverage", args)
+            _dispatch_lazy_cmd("cmd_coverage", args)
         elif active_mode == "retest":
             if not has_host_flag:
                 args.host = None
@@ -511,17 +550,17 @@ def _dispatch_mode_commands(
                 args.port = None
             if not has_limit_flag:
                 args.limit = 50
-            _dispatch_cmd("cmd_retest", args)
+            _dispatch_lazy_cmd("cmd_retest", args)
         elif active_mode == "export-advisory":
             if not has_limit_flag:
                 args.limit = 50
-            _dispatch_cmd("cmd_export_advisory", args)
+            _dispatch_lazy_cmd("cmd_export_advisory", args)
         elif active_mode == "archive":
             if not getattr(args, "export_path", None) and any(
                 a == "--export" or a.startswith("--export=") for a in raw_argv
             ):
                 args.export_path = getattr(args, "dream_export", None)
-            _dispatch_cmd("cmd_archive", args)
+            _dispatch_lazy_cmd("cmd_archive", args)
         return True, has_port_flag, has_host_flag
 
     _simple_ops_table = {
@@ -537,7 +576,7 @@ def _dispatch_mode_commands(
         "list": "cmd_vulns",
     }
     if active_mode in _simple_ops_table:
-        _dispatch_cmd(_simple_ops_table[active_mode], args)
+        _dispatch_lazy_cmd(_simple_ops_table[active_mode], args)
         return True, has_port_flag, has_host_flag
 
     if getattr(args, "hint", None) is not None and not (
@@ -559,7 +598,7 @@ def _dispatch_mode_commands(
             args.port = 443
         if not has_host_flag and not has_port_flag and getattr(args, "port", 5006) in (443, 5006):
             args.port = None
-        _dispatch_cmd("cmd_all", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_all", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     # Standalone `--folder <local_code>` (or `--repo` / `--dir`) without explicit mode/host/shortcut:
@@ -582,15 +621,15 @@ def _dispatch_mode_commands(
         args.host = None
         if not has_port_flag and getattr(args, "port", 5006) in (443, 5006):
             args.port = None
-        _dispatch_cmd("cmd_all", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_all", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if active_mode == "mantis" or getattr(args, "enable_mantis", False) or getattr(args, "mantis_report", False):
-        _dispatch_cmd("cmd_mantis", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_mantis", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("aiscan", "ai") or getattr(args, "enable_aiscan", False) and not explicit_mode_given:
-        _dispatch_cmd("cmd_aiscan", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_aiscan", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("artex", "chain", "dual_graph", "dual-graph") or getattr(args, "enable_artex", False) and not explicit_mode_given:
@@ -598,26 +637,26 @@ def _dispatch_mode_commands(
             args.port = 8080
         if caller_profile == "main" and not has_rounds_flag:
             args.artex_rounds = 2
-        _dispatch_cmd("cmd_artex", args, check_main_shim=True)
+        _dispatch_lazy_cmd("cmd_artex", args, check_main_shim=True)
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("prompt_smuggle", "smuggle") or getattr(args, "enable_prompt_smuggle", False) and not explicit_mode_given:
-        _dispatch_cmd("cmd_prompt_smuggle", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_prompt_smuggle", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if active_mode == "raptor" or getattr(args, "raptor_status", False) or getattr(args, "raptor_findings", False) or getattr(args, "raptor_setup", False):
-        _dispatch_cmd("cmd_raptor", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_raptor", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if active_mode == "harness2" or getattr(args, "harness2_report", False):
         if caller_profile == "main" and not has_port_flag and not inline_port_extracted:
             args.port = 8080
-        _dispatch_cmd("cmd_harness2", args, check_main_shim=(caller_profile == "main"))
+        _dispatch_lazy_cmd("cmd_harness2", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if getattr(args, "dream_benchmark", False) and not explicit_mode_given:
         _sync_modular_args(args, "dream", raw_argv)
-        _dispatch_cmd("cmd_dream", args)
+        _dispatch_lazy_cmd("cmd_dream", args)
         return True, has_port_flag, has_host_flag
 
     return False, has_port_flag, has_host_flag
@@ -1312,20 +1351,20 @@ def main_swarm(argv: Optional[Sequence[str]] = None, caller_profile: str = "swar
     if active_mode == "lab":
         if caller_profile == "main" and not has_port_flag and not inline_port_extracted:
             args.port = 8080
-        _dispatch_cmd("cmd_lab", args)
+        _dispatch_lazy_cmd("cmd_lab", args)
         return
 
     if active_mode == "ruler":
         if caller_profile == "main" and not has_port_flag and not inline_port_extracted:
             args.port = 443 if getattr(args, "tls", False) else 8080
-        _dispatch_cmd("cmd_ruler", args)
+        _dispatch_lazy_cmd("cmd_ruler", args)
         return
 
     if caller_profile == "main" and active_mode == "hunt":
         if not has_port_flag and not inline_port_extracted:
             args.port = 8080
         _sync_modular_args(args, active_mode, raw_argv)
-        _dispatch_cmd("cmd_hunt", args)
+        _dispatch_lazy_cmd("cmd_hunt", args)
         return
 
     # Execute modular pipeline subcommands natively
@@ -1345,7 +1384,7 @@ def main_swarm(argv: Optional[Sequence[str]] = None, caller_profile: str = "swar
             "caldera": "cmd_caldera",
             "auto": "cmd_auto",
         }
-        _dispatch_cmd(dispatch_map[active_mode], args)
+        _dispatch_lazy_cmd(dispatch_map[active_mode], args)
         return
 
     _run_swarm_target_loop(

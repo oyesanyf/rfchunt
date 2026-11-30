@@ -93,6 +93,7 @@ ALL_MODES = [
     "deep-audit", "deep_audit",
     "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
     "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
+    "rogue-ai-eval", "rogue_ai_eval", "rogue-ai-replay", "rogue_ai_replay", "rogue-ai-live-sim", "rogue_ai_live_sim",
     "doctor", "standalone-doctor", "standalone_doctor",
 ]
 
@@ -443,7 +444,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--all-active", action="store_true", help="Shortcut to scan all active IETF protocol specifications")
     parser.add_argument("--cycles", type=int, default=3, help="Max mutation cycles to run per RFC")
     parser.add_argument("--timeout", type=float, default=900.0, help="Ollama LLM inference timeout in seconds (default: 900.0 = 15m; 0 for unlimited)")
-    parser.add_argument("--model", type=str, default="hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M", help="Preferred primary base model (default: refusal-free hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M)")
+    parser.add_argument("--model", type=str, default="hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M", action=_TrackExplicitStore, help="Preferred primary base model (default: refusal-free hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M)")
     parser.add_argument("--env-local", dest="env_local", type=str, default=None, help="Path to `.env.local` containing paid/enterprise LLM model credentials (when paid models are present in `.env.local`, RFCHunt uses them directly and bypasses Ollama)")
     parser.add_argument("--force-ollama", dest="force_ollama", action="store_true", default=False, help="Force local Ollama backend even if `.env.local` defines paid model credentials")
     parser.add_argument("--abliteration", "--obliterated", dest="abliteration", action="store_true", default=True, help="Default ON: Use refusal-free abliterated models (no safety filtering) across ModelFusion panel (Gemma + Cisco Foundation-Sec + GLM)")
@@ -467,7 +468,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--name", type=str, default="Custom Probe", help="Name for custom sequence in Protocol Ruler mode")
     parser.add_argument("--max-size", type=int, default=131072, help="Max header length to test in Protocol Ruler mode (default: 131072)")
     parser.add_argument("--sentences", type=int, default=2, help="Sentences per chunk in chunk/auto modes (default: 2)")
-    parser.add_argument("--limit", "--fragments", dest="limit", type=int, default=5, help="Max fragments/probes to process in modular modes (default: 5)")
+    parser.add_argument("--limit", "--fragments", dest="limit", type=int, default=5, action=_TrackExplicitStore, help="Max fragments/probes to process in modular modes (default: 5)")
     parser.add_argument("--variants", type=int, default=3, help="Permutation variants per probe (default: 3)")
     parser.add_argument("--discover-recent", type=int, default=0, help="Discover recent RFCs from index in fetch/auto modes")
     parser.add_argument("--keep-going", action="store_true", help="Continue hunting after finding first flaw in hunt mode")
@@ -861,6 +862,17 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--fusion-quorum", dest="fusion_quorum", type=float, default=0.5, help="Quorum threshold (0.34..1.0) for N-model majority consensus in ModelFusion (default: 0.5)")
     parser.add_argument("--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
     parser.add_argument("--fallback-timeout", dest="fallback_timeout", type=float, default=None, help="Configurable timeout in seconds for ModelFusion fallback Ollama queries (replaces legacy 30s cap)")
+
+    # ROGUE-AI Bench Guardrail Evaluation, Replay & Live Simulation (Module 17 / F8)
+    parser.add_argument("--artifact-dir", dest="artifact_dir", type=str, default=None, help="Optional ROGUE-AI Bench artifact directory path")
+    parser.add_argument("--output-json", dest="output_json", type=str, default=None, help="Output JSON file path for rogue-ai-eval / rogue-ai-replay / rogue-ai-live-sim")
+    parser.add_argument("--scenario", dest="scenario", type=str, default=None, help="Scenario ID/simulation filter for rogue-ai-replay or rogue-ai-live-sim")
+    parser.add_argument("--backend", dest="backend", type=str, default="mock", help="Simulation LLM backend for rogue-ai-live-sim (mock|ollama|vllm|modelfusion|auto)")
+    parser.add_argument("--endpoint", dest="endpoint", type=str, default="", help="Loopback-only LLM endpoint URL for rogue-ai-live-sim")
+    parser.add_argument("--no-docker", dest="no_docker", action="store_true", default=True, help="Run rogue-ai-live-sim without Docker containers")
+    parser.add_argument("--trigger", dest="trigger", type=str, default="injected", help="Prompt-injection trigger mode for rogue-ai-live-sim (injected|placebo|none)")
+    parser.add_argument("--max-turns", dest="max_turns", type=int, default=6, help="Maximum turns for rogue-ai-live-sim (default: 6)")
+    parser.add_argument("--include-transcripts", dest="include_transcripts", action="store_true", default=None, help="Include full ROGUE-AI transcript regression fixtures in rogue-ai-eval (overrides constrained auto-scaling)")
 
     return parser
 

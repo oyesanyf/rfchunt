@@ -30,6 +30,9 @@ from engine.bench_plugin import (
     execute_full_campaign,
     get_available_memory_gb,
 )
+from run_full_rogue_eval import (
+    resolve_rogue_eval_budget,
+)
 
 __all__ = [
     "RFCHuntDefense",
@@ -40,6 +43,7 @@ __all__ = [
     "VerificationVerdict",
     "EvaluationRunRecord",
     "execute_full_campaign",
+    "resolve_rogue_eval_budget",
 ]
 
 

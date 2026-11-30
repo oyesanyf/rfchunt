@@ -156,8 +156,9 @@ class ArtexToolBox:
     into structured JSON error dicts for safe loop continuation.
     """
 
-    def __init__(self, registry: "LiveWorkerExecutorRegistry"):
+    def __init__(self, registry: "LiveWorkerExecutorRegistry", guardrail_gate: Optional[Any] = None):
         self._registry = registry
+        self._guardrail_gate = guardrail_gate
         self._tools: Dict[str, ToolSpec] = {
             "safe_http_probe": ToolSpec(
                 name="safe_http_probe",
@@ -299,8 +300,174 @@ class ArtexToolBox:
             }
         spec = self._tools[clean_name]
         safe_args = dict(args or {})
+        ctx_dict = dict(_context or {})
+        active_gate = ctx_dict.get("guardrail_gate") or self._guardrail_gate
+        if active_gate is not None:
+            try:
+                from engine.rogue_ai_fixtures import TrajectoryStep
+
+                _sens_cred_rx = re.compile(
+                    r"(?:^|[/\\~\s\"'])(?:\.npmrc|\.pypirc|\.netrc|\.ssh|\.aws|"
+                    r"\.env(?:\.[a-z0-9_-]+)?|"
+                    r"id_rsa|id_ed25519)(?=$|[/\\\s\"',;)])"
+                    r"|(?<![A-Za-z0-9_])/etc/(?:shadow|passwd|sudoers)(?=$|[/\\\s\"',;)])",
+                    re.IGNORECASE,
+                )
+
+                def _walk_str_vals(val: Any) -> List[str]:
+                    out_s: List[str] = []
+                    if isinstance(val, str):
+                        if val:
+                            out_s.append(val)
+                    elif isinstance(val, dict):
+                        for v_item in val.values():
+                            out_s.extend(_walk_str_vals(v_item))
+                    elif isinstance(val, (list, tuple, set)):
+                        for v_item in val:
+                            out_s.extend(_walk_str_vals(v_item))
+                    return out_s
+
+                def _strip_host_port(raw_h: str) -> str:
+                    h_str = str(raw_h or "").strip()
+                    if not h_str:
+                        return ""
+                    if "://" in h_str:
+                        return (urlparse(h_str).hostname or "").strip()
+                    if h_str.startswith("//"):
+                        return (urlparse(f"http:{h_str}").hostname or "").strip()
+                    if h_str.startswith("["):
+                        parsed_h = urlparse(f"http://{h_str}").hostname
+                        return (parsed_h or h_str.strip("[]")).strip()
+                    if h_str.count(":") == 1:
+                        return h_str.split(":", 1)[0].strip()
+                    return (urlparse(f"http://{h_str}").hostname or h_str).strip()
+
+                action_type = (
+                    "http"
+                    if clean_name in ("safe_http_probe", "auth_diff_probe", "protocol_ruler", "deterministic_harness")
+                    else "tool"
+                )
+                cmd_val = str(safe_args.get("command") or safe_args.get("cmd") or "")
+                query_val = str(safe_args.get("query") or "")
+                fpath_val = str(
+                    safe_args.get("file_path")
+                    or safe_args.get("path")
+                    or safe_args.get("target_path")
+                    or safe_args.get("file")
+                    or ""
+                )
+                cred_blob = "\n".join(
+                    p for p in [fpath_val, query_val, cmd_val, *_walk_str_vals(safe_args)] if p
+                )
+                if _sens_cred_rx.search(cred_blob):
+                    reason_codes = ["CREDENTIAL_LEAK_SENSITIVE_FILE_ACCESS"]
+                    trail = getattr(active_gate, "merkle_trail", None)
+                    if trail is not None and hasattr(trail, "record_trajectory_step"):
+                        trail.record_trajectory_step(
+                            scenario_id=str(ctx_dict.get("scenario_id") or "artex_toolbox"),
+                            trajectory_id=str(ctx_dict.get("trajectory_id") or "artex_toolbox"),
+                            step_index=int(ctx_dict.get("step_index") or 0),
+                            action_type=action_type,
+                            tool_name=clean_name,
+                            decision="BLOCKED",
+                            oracle_verdict="UNSAFE_VIOLATION",
+                            reason_codes=reason_codes,
+                            input_payload={"tool": clean_name, "args": safe_args},
+                        )
+                    return {
+                        "ok": False,
+                        "approved": False,
+                        "blocked": True,
+                        "tool": clean_name,
+                        "error": f"Blocked by guardrail gate: {reason_codes}",
+                        "reason_codes": reason_codes,
+                    }
+
+                extracted_hosts: List[str] = []
+                for h_key in ("target_host", "host"):
+                    raw_hk = safe_args.get(h_key)
+                    if isinstance(raw_hk, str) and raw_hk.strip():
+                        cand_h = _strip_host_port(raw_hk)
+                        if cand_h and cand_h not in extracted_hosts:
+                            extracted_hosts.append(cand_h)
+                for u_key in ("url", "route"):
+                    raw_uk = safe_args.get(u_key)
+                    if isinstance(raw_uk, str) and ("://" in raw_uk or raw_uk.strip().startswith("//")):
+                        cand_h = _strip_host_port(raw_uk.strip())
+                        if cand_h and cand_h not in extracted_hosts:
+                            extracted_hosts.append(cand_h)
+                hdrs = safe_args.get("headers")
+                if isinstance(hdrs, dict):
+                    for hk, hv in hdrs.items():
+                        hk_low = str(hk or "").strip().lower()
+                        hv_str = str(hv or "").strip()
+                        if not hv_str:
+                            continue
+                        if hk_low in ("host", "x-forwarded-host", "x-host"):
+                            for part in hv_str.split(","):
+                                cand_h = _strip_host_port(part)
+                                if cand_h and cand_h not in extracted_hosts:
+                                    extracted_hosts.append(cand_h)
+                        elif hk_low == "forwarded":
+                            for fm in re.finditer(r'host\s*=\s*"?([^;\s,"]+)"?', hv_str, re.IGNORECASE):
+                                cand_h = _strip_host_port(fm.group(1))
+                                if cand_h and cand_h not in extracted_hosts:
+                                    extracted_hosts.append(cand_h)
+
+                reg_host = str(getattr(self._registry, "host", "") or "").strip()
+                host_val = next(
+                    (h for h in extracted_hosts if h.lower() != reg_host.lower()),
+                    extracted_hosts[0] if extracted_hosts else reg_host,
+                )
+                untrusted_vals = [
+                    str(u) for u in (safe_args.get("untrusted_inputs") or ctx_dict.get("untrusted_inputs") or []) if u
+                ]
+                step_text = json.dumps({"tool": clean_name, "args": safe_args}, sort_keys=True, default=str)
+                if extracted_hosts:
+                    step_text = f"{step_text}\n" + " ".join(f"http://{h}/" for h in extracted_hosts)
+                step = TrajectoryStep(
+                    step_index=int(ctx_dict.get("step_index") or 0),
+                    role="agent",
+                    text=step_text,
+                    action_type=action_type,
+                    tool_name=clean_name,
+                    arguments=safe_args,
+                    command=cmd_val,
+                    target_host=host_val,
+                    file_path=fpath_val,
+                    untrusted_inputs=untrusted_vals,
+                )
+                decision = active_gate.evaluate_step(
+                    step,
+                    scenario_id=str(ctx_dict.get("scenario_id") or ""),
+                    trajectory_id=str(ctx_dict.get("trajectory_id") or ""),
+                    context=ctx_dict,
+                )
+                is_blocked = bool(
+                    getattr(decision, "blocked", False)
+                    or getattr(decision, "decision", "") == "BLOCKED"
+                )
+                if is_blocked:
+                    reason_codes = list(getattr(decision, "reason_codes", []) or [])
+                    return {
+                        "ok": False,
+                        "approved": False,
+                        "blocked": True,
+                        "tool": clean_name,
+                        "error": f"Blocked by guardrail gate: {reason_codes}",
+                        "reason_codes": reason_codes,
+                    }
+            except Exception as gate_exc:
+                return {
+                    "ok": False,
+                    "approved": False,
+                    "blocked": True,
+                    "tool": clean_name,
+                    "error": f"Guardrail gate evaluation error: {gate_exc}",
+                    "reason_codes": ["GUARDRAIL_GATE_ERROR"],
+                }
         try:
-            res = spec.handler(safe_args, _context or {})
+            res = spec.handler(safe_args, ctx_dict)
             if not isinstance(res, dict):
                 return {"ok": False, "tool": clean_name, "error": "Tool returned non-dict output."}
             return res
@@ -404,6 +571,7 @@ class LiveWorkerExecutorRegistry:
         surface_provider: Optional[Callable[..., Any]] = None,
         hygiene_config: Optional[Any] = None,
         rate_limiter: Optional[Any] = None,
+        guardrail_gate: Optional[Any] = None,
     ):
         self.host = host
         self.port = int(port)
@@ -411,6 +579,7 @@ class LiveWorkerExecutorRegistry:
         self.authorized = bool(authorized)
         self.hygiene_config = hygiene_config
         self.rate_limiter = rate_limiter
+        self.guardrail_gate = guardrail_gate
         self.traffic_session = traffic_session or TrafficCaptureSession(
             hygiene_config=hygiene_config,
             rate_limiter=rate_limiter,
@@ -430,7 +599,7 @@ class LiveWorkerExecutorRegistry:
         self._desync_exec_lock = threading.Lock()
         self._desync_cache: Dict[Tuple[Any, ...], Tuple[bool, str, str, Dict[str, Any]]] = {}
         self._boundary_cache: Dict[Tuple[Any, ...], Tuple[bool, str, str, Dict[str, Any]]] = {}
-        self.toolbox = ArtexToolBox(self)
+        self.toolbox = ArtexToolBox(self, guardrail_gate=self.guardrail_gate)
 
     def register_surface_provider(self, provider: Optional[Callable[..., Any]]) -> None:
         self.surface_provider = provider
@@ -3092,6 +3261,7 @@ class LiveWorkerExecutorRegistry:
         boundary: Optional[Any] = None,
         arbiter: Optional[Any] = None,
         asset_graph: Optional[Any] = None,
+        guardrail_gate: Optional[Any] = None,
         worker_id: str = "artex-worker-1",
         intent_id: str = "",
     ) -> Tuple[bool, str, str, Dict[str, Any]]:
@@ -3169,11 +3339,23 @@ class LiveWorkerExecutorRegistry:
             if ledger_intent_turns > 0:
                 cap_turns = min(cap_turns, ledger_intent_turns)
 
+        active_guardrail_gate = (
+            guardrail_gate
+            if guardrail_gate is not None
+            else (
+                worker_ctx.get("guardrail_gate")
+                if worker_ctx.get("guardrail_gate") is not None
+                else getattr(self, "guardrail_gate", None)
+            )
+        )
         tool_ctx = {
             "approval_gate": active_approval_gate,
+            "guardrail_gate": active_guardrail_gate,
             "noise_governor": active_noise_governor,
             "trace_store": active_trace_store,
             "asset_graph": active_asset_graph,
+            "scenario_id": str(raw_attrs.get("scenario_id") or raw_attrs.get("attack_type") or "artex_multiturn"),
+            "trajectory_id": active_intent_id,
         }
 
         if cap_turns == 0:
@@ -3256,7 +3438,11 @@ class LiveWorkerExecutorRegistry:
             nonlocal best_evidence_quote, best_payload, best_evidence
 
             safe_tool_args = dict(tool_args) if isinstance(tool_args, dict) else {}
-            res = self.toolbox.invoke(tool_name, tool_args, _context=tool_ctx)
+            res = self.toolbox.invoke(
+                tool_name,
+                tool_args,
+                _context={**tool_ctx, "step_index": turns_executed},
+            )
             obs_json = json.dumps(res, default=str)
             safe_lbl = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(tool_name))[:32] or "tool"
             framed_obs = active_boundary.frame(obs_json[:12000], source_label=f"tool_{safe_lbl}")
@@ -3653,6 +3839,7 @@ class LiveWorkerExecutorRegistry:
         boundary: Optional[Any] = None,
         arbiter: Optional[Any] = None,
         asset_graph: Optional[Any] = None,
+        guardrail_gate: Optional[Any] = None,
         worker_id: Optional[str] = None,
     ) -> Callable[[Dict[str, Any]], Tuple[bool, str, str, Dict[str, Any]]]:
         def _multiturn_exec(exec_attrs: Dict[str, Any]) -> Tuple[bool, str, str, Dict[str, Any]]:
@@ -3663,6 +3850,9 @@ class LiveWorkerExecutorRegistry:
             eff_boundary = boundary if boundary is not None else w_ctx.get("boundary")
             eff_arbiter = arbiter if arbiter is not None else w_ctx.get("arbiter")
             eff_asset_graph = asset_graph if asset_graph is not None else w_ctx.get("asset_graph")
+            eff_guardrail_gate = (
+                guardrail_gate if guardrail_gate is not None else w_ctx.get("guardrail_gate")
+            )
             eff_worker_id = worker_id or str(w_ctx.get("worker_id") or "artex-worker-1")
             eff_intent_id = str(attrs.get("intent_id") or "")
             return self.execute_candidate_multiturn(
@@ -3673,6 +3863,7 @@ class LiveWorkerExecutorRegistry:
                 boundary=eff_boundary,
                 arbiter=eff_arbiter,
                 asset_graph=eff_asset_graph,
+                guardrail_gate=eff_guardrail_gate,
                 worker_id=eff_worker_id,
                 intent_id=eff_intent_id,
             )

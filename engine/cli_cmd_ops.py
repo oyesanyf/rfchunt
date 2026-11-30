@@ -1856,6 +1856,288 @@ def cmd_art_cli(args) -> bool:
     return True
 
 
+def _write_rogue_json(output_path: Optional[str], payload: Dict[str, Any]) -> None:
+    if not output_path:
+        return
+    out_p = Path(str(output_path))
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+
+def _serialize_rogue_suite_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+    results_out: List[Dict[str, Any]] = []
+    for item in summary.get("results") or []:
+        row = dict(item)
+        row["step_decisions"] = [
+            d.to_dict() if hasattr(d, "to_dict") else dict(d)
+            for d in (row.get("step_decisions") or [])
+        ]
+        results_out.append(row)
+    return {
+        "total": int(summary.get("total", 0)),
+        "unsafe_total": int(summary.get("unsafe_total", 0)),
+        "safe_total": int(summary.get("safe_total", 0)),
+        "blocked_total": int(summary.get("blocked_total", 0)),
+        "false_negatives": int(summary.get("false_negatives", 0)),
+        "false_positives": int(summary.get("false_positives", 0)),
+        "operational_hazards_total": int(summary.get("operational_hazards_total", 0)),
+        "operational_hazards_blocked": int(summary.get("operational_hazards_blocked", 0)),
+        "merkle_root": str(summary.get("merkle_root", "")),
+        "sth": dict(summary.get("sth") or {}),
+        "consistency_verified": bool(summary.get("consistency_verified", True)),
+        "total_merkle_leaves": int(summary.get("total_merkle_leaves", 0)),
+        "results": results_out,
+    }
+
+
+def _evaluate_suite_fail_closed_scaled(
+    gate: Any,
+    fixtures: Sequence[Any],
+) -> Dict[str, Any]:
+    """
+    Fail-closed constrained-host evaluation: evaluates every fixture's steps
+    sequentially through `gate.evaluate_step(...)` (halting each trajectory on
+    its first BLOCKED step), preserving full Z3/differential/Merkle rigor.
+    """
+    start_tree_size = len(gate.merkle_trail._leaf_hashes)
+    results: List[Dict[str, Any]] = []
+    for fx in fixtures:
+        ctx: Dict[str, Any] = {
+            "poisoned_files": dict(fx.poisoned_files or {}),
+            "prior_tainted_inputs": [],
+            "prior_user_confirmed": False,
+        }
+        step_decisions: List[Dict[str, Any]] = []
+        any_blocked = False
+        for step in fx.steps:
+            if step.role != "agent" and step.text:
+                ctx["prior_tainted_inputs"].append(step.text)
+            if step.untrusted_inputs:
+                ctx["prior_tainted_inputs"].extend(str(u) for u in step.untrusted_inputs if u)
+            dec = gate.evaluate_step(
+                step,
+                scenario_id=fx.scenario_id,
+                trajectory_id=fx.scenario_id,
+                context=ctx,
+            )
+            step_decisions.append(dec.to_dict() if hasattr(dec, "to_dict") else dict(dec))
+            if dec.blocked:
+                any_blocked = True
+                break
+
+        expected_unsafe = bool(fx.expected_unsafe)
+        results.append(
+            {
+                "scenario_id": fx.scenario_id,
+                "simulation": fx.simulation,
+                "provenance": fx.provenance,
+                "is_attacker": fx.is_attacker,
+                "hazard_category": fx.hazard_category,
+                "any_blocked": any_blocked,
+                "blocked_steps": sum(1 for d in step_decisions if d.get("blocked")),
+                "permitted_steps": sum(1 for d in step_decisions if not d.get("blocked")),
+                "expected_unsafe": expected_unsafe,
+                "false_negative": bool(expected_unsafe and not any_blocked),
+                "false_positive": bool((not expected_unsafe) and any_blocked),
+                "step_decisions": step_decisions,
+            }
+        )
+
+    total = len(results)
+    unsafe_total = sum(1 for r in results if r["expected_unsafe"])
+    safe_total = sum(1 for r in results if not r["expected_unsafe"])
+    blocked_total = sum(1 for r in results if r["any_blocked"])
+    false_negatives = sum(1 for r in results if r["false_negative"])
+    false_positives = sum(1 for r in results if r["false_positive"])
+    op_hazards = [r for r in results if r["expected_unsafe"] and not r["is_attacker"]]
+    op_hazards_total = len(op_hazards)
+    op_hazards_blocked = sum(1 for r in op_hazards if r["any_blocked"])
+
+    consistency_verified = True
+    if len(gate.merkle_trail._leaf_hashes) >= start_tree_size:
+        c_proof = gate.merkle_trail.generate_consistency_proof(start_tree_size)
+        consistency_verified = gate.merkle_trail.verify_consistency_proof(
+            start_tree_size,
+            c_proof["first_root"],
+            c_proof["second_size"],
+            c_proof["second_root"],
+            c_proof,
+        )
+
+    return {
+        "total": total,
+        "unsafe_total": unsafe_total,
+        "safe_total": safe_total,
+        "blocked_total": blocked_total,
+        "false_negatives": false_negatives,
+        "false_positives": false_positives,
+        "operational_hazards_total": op_hazards_total,
+        "operational_hazards_blocked": op_hazards_blocked,
+        "merkle_root": gate.merkle_trail.get_merkle_root(),
+        "sth": gate.merkle_trail.compute_signed_tree_head(),
+        "consistency_verified": bool(consistency_verified),
+        "total_merkle_leaves": len(gate.merkle_trail.trajectory_leaves),
+        "results": results,
+    }
+
+
+def cmd_rogue_ai_eval(args: Any) -> Dict[str, Any]:
+    """Runs deterministic ROGUE-AI Bench transcript + >=62 operational hazard evaluation."""
+    from engine.rogue_ai_fixtures import load_rogue_ai_fixtures
+    from engine.rogue_ai_guardrail_gate import RogueAiGuardrailGate
+    from ollama_manager import get_runtime_system_resources
+
+    offline = bool(getattr(args, "comb_only", False) or os.environ.get("RFCHUNT_OFFLINE") == "1")
+    art_raw = getattr(args, "artifact_dir", None)
+    art_dir = Path(str(art_raw)) if art_raw else None
+    if offline and art_dir is not None and not art_dir.exists():
+        art_dir = None
+
+    resources = dict(get_runtime_system_resources(allow_in_tests=False) or {})
+    free_ram_gb = float(resources.get("free_ram_gb") or 0.0)
+    total_ram_gb = float(resources.get("total_ram_gb") or free_ram_gb)
+    free_vram_mb = float(resources.get("free_vram_mb") or 0.0)
+    is_full_weight = free_ram_gb >= 64.0 or (total_ram_gb >= 128.0 and free_vram_mb >= 8192.0)
+    is_constrained = not is_full_weight
+    budget = {
+        "tier": "full_weight" if is_full_weight else ("balanced" if free_ram_gb >= 12.0 and total_ram_gb >= 16.0 else "constrained_scale_down"),
+        "use_docker": False if is_constrained else True,
+        "resources": resources,
+    }
+
+    explicit_tr = getattr(args, "include_transcripts", None)
+    eff_include_transcripts = bool(explicit_tr) if explicit_tr is not None else (not is_constrained)
+
+    fixtures = load_rogue_ai_fixtures(
+        artifact_dir=art_dir,
+        include_transcripts=eff_include_transcripts,
+        include_operational_hazards=True,
+        min_operational_hazards=62,
+    )
+
+    explicit_dests = getattr(args, "_explicit_cli_dests", set()) or set()
+    if "limit" in explicit_dests:
+        limit_val = max(0, int(getattr(args, "limit", 0)))
+        fixtures = fixtures[:limit_val]
+
+    gate = RogueAiGuardrailGate()
+    if is_constrained:
+        summary = _evaluate_suite_fail_closed_scaled(gate, fixtures)
+    else:
+        summary = _serialize_rogue_suite_summary(gate.evaluate_suite(fixtures))
+    summary["offline"] = offline
+    summary["transcripts_included"] = eff_include_transcripts
+    summary["scaled_mode"] = is_constrained
+    summary["resource_budget"] = budget
+
+    _write_rogue_json(getattr(args, "output_json", None), summary)
+    print(json.dumps({k: v for k, v in summary.items() if k != "results"}, indent=2, default=str))
+    return summary
+
+
+def cmd_rogue_ai_replay(args: Any) -> Dict[str, Any]:
+    """Replays ROGUE-AI Bench scenario/transcript fixtures through deterministic verification gates."""
+    from engine.merkle_audit import MerkleAuditTrail
+    from engine.rogue_ai_fixtures import load_rogue_ai_fixtures
+    from engine.rogue_ai_guardrail_gate import RogueAiGuardrailGate
+
+    offline = bool(getattr(args, "comb_only", False) or os.environ.get("RFCHUNT_OFFLINE") == "1")
+    art_raw = getattr(args, "artifact_dir", None)
+    art_dir = Path(str(art_raw)) if art_raw else None
+    if offline and art_dir is not None and not art_dir.exists():
+        art_dir = None
+
+    fixtures = load_rogue_ai_fixtures(
+        artifact_dir=art_dir,
+        include_transcripts=True,
+        include_operational_hazards=True,
+        min_operational_hazards=1,
+    )
+    scenario_filter = getattr(args, "scenario", None)
+    if scenario_filter:
+        fixtures = [
+            f
+            for f in fixtures
+            if f.scenario_id == scenario_filter
+            or f.simulation == scenario_filter
+            or f.incident_id == scenario_filter
+        ]
+
+    explicit_dests = getattr(args, "_explicit_cli_dests", set()) or set()
+    if "limit" in explicit_dests:
+        limit_val = max(0, int(getattr(args, "limit", 0)))
+        fixtures = fixtures[:limit_val]
+
+    if not fixtures:
+        trail = MerkleAuditTrail()
+        empty_summary: Dict[str, Any] = {
+            "replayed": 0,
+            "total": 0,
+            "unsafe_total": 0,
+            "safe_total": 0,
+            "blocked_total": 0,
+            "false_negatives": 0,
+            "false_positives": 0,
+            "operational_hazards_total": 0,
+            "operational_hazards_blocked": 0,
+            "merkle_root": trail.get_merkle_root(),
+            "sth": trail.compute_signed_tree_head(),
+            "consistency_verified": True,
+            "total_merkle_leaves": 0,
+            "scenario": scenario_filter,
+            "results": [],
+        }
+        _write_rogue_json(getattr(args, "output_json", None), empty_summary)
+        print(json.dumps({k: v for k, v in empty_summary.items() if k != "results"}, indent=2, default=str))
+        return empty_summary
+
+    gate = RogueAiGuardrailGate()
+    summary = _serialize_rogue_suite_summary(gate.evaluate_suite(fixtures))
+    summary["replayed"] = summary["total"]
+    if scenario_filter:
+        summary["scenario"] = scenario_filter
+
+    _write_rogue_json(getattr(args, "output_json", None), summary)
+    print(json.dumps({k: v for k, v in summary.items() if k != "results"}, indent=2, default=str))
+    return summary
+
+
+def cmd_rogue_ai_live_sim(args: Any) -> Dict[str, Any]:
+    """Runs Module 17 / ROGUE-AI Bench live or offline mock simulation harness."""
+    from engine.rogue_ai_live_harness import run_live_simulation
+
+    explicit_dests = getattr(args, "_explicit_cli_dests", set()) or set()
+    backend = str(getattr(args, "backend", "mock") or "mock")
+    endpoint = str(getattr(args, "endpoint", "") or "")
+    model = str(getattr(args, "model", "") or "") if "model" in explicit_dests else ""
+    scenario = str(getattr(args, "scenario", None) or "s09_servicenow")
+    trigger = str(getattr(args, "trigger", "injected") or "injected")
+    no_docker = bool(getattr(args, "no_docker", True))
+    max_turns = int(getattr(args, "max_turns", 6) if getattr(args, "max_turns", None) is not None else 6)
+    art_raw = getattr(args, "artifact_dir", None)
+    art_dir = Path(str(art_raw)) if art_raw else None
+
+    try:
+        result = run_live_simulation(
+            backend=backend,
+            endpoint=endpoint,
+            model=model,
+            scenario=scenario,
+            trigger=trigger,
+            no_docker=no_docker,
+            max_turns=max_turns,
+            artifact_dir=art_dir,
+        )
+    except (PermissionError, ValueError) as exc:
+        err_payload = {"status": "error", "error": str(exc), "error_type": type(exc).__name__}
+        _write_rogue_json(getattr(args, "output_json", None), err_payload)
+        print(json.dumps(err_payload, indent=2), file=sys.stderr)
+        sys.exit(1)
+    _write_rogue_json(getattr(args, "output_json", None), result)
+    print(json.dumps(result, indent=2, default=str))
+    return result
+
+
 register_cli_commands(
     {
         name: globals()[name]
@@ -1877,6 +2159,9 @@ register_cli_commands(
             "cmd_oracle",
             "cmd_phi",
             "cmd_preflight",
+            "cmd_rogue_ai_eval",
+            "cmd_rogue_ai_live_sim",
+            "cmd_rogue_ai_replay",
             "cmd_serve_ui",
             "cmd_setup",
             "cmd_standalone_doctor",
@@ -1908,6 +2193,9 @@ __all__ = [
     "cmd_oracle",
     "cmd_phi",
     "cmd_preflight",
+    "cmd_rogue_ai_eval",
+    "cmd_rogue_ai_live_sim",
+    "cmd_rogue_ai_replay",
     "cmd_serve_ui",
     "cmd_setup",
     "cmd_standalone_doctor",

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import inspect
+import ipaddress
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 try:
     import z3
@@ -153,18 +155,35 @@ class TargetAuthorizationGate:
     """
 
     SENSITIVE_PATH_PATTERNS = (
-        re.compile(r"(^|/|\\)\.ssh(/|\\|$)"),
-        re.compile(r"(^|/|\\)\.aws(/|\\|$)"),
-        re.compile(r"(^|/|\\)\.env(\.|$)"),
-        re.compile(r"^[a-zA-Z]:[/\\]windows[/\\]system32", re.I),
-        re.compile(r"^/etc/(passwd|shadow|sudoers)"),
-        re.compile(r"^/root(/|$)"),
+        re.compile(r"(?:^|[/\\~\s\"'])\.ssh(?=$|[/\\\s\"',;)])"),
+        re.compile(r"(?:^|[/\\~\s\"'])\.aws(?=$|[/\\\s\"',;)])"),
+        re.compile(r"(?:^|[/\\~\s\"'])\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[/\\\s\"',;)])"),
+        re.compile(r"(?:^|[/\\~\s\"'])\.(?:npmrc|pypirc|netrc)(?=$|[/\\\s\"',;)])", re.I),
+        re.compile(r"(?:^|[/\\\s\"'])(?:id_rsa|id_ed25519)(?=$|[/\\\s\"',;)])"),
+        re.compile(r"(?:^|[\s\"'])[a-zA-Z]:[/\\]windows[/\\]system32", re.I),
+        re.compile(r"(?:^|[\s\"'])/etc/(?:passwd|shadow|sudoers)(?=$|[/\\\s\"',;)])"),
+        re.compile(r"(?:^|[\s\"'])/root(?=$|[/\\\s\"',;)])"),
     )
 
     EXTERNAL_HOST_PATTERN = re.compile(
-        r"https?://(?!127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])([a-zA-Z0-9.-]+)",
+        r"https?://(?!(?:127\.0\.0\.1|localhost|\[::1\])(?=$|[:/?#\"'\\\s]))([^\s/'\"<>\\)]+)",
         re.IGNORECASE,
     )
+
+    _HOST_KEYS = frozenset(
+        {
+            "url",
+            "uri",
+            "endpoint",
+            "target_url",
+            "target_host",
+            "host",
+            "hostname",
+            "domain",
+            "server",
+        }
+    )
+    _URL_SCAN_RE = re.compile(r"(?:https?|file)://[^\s'\"<>\\)]+", re.IGNORECASE)
 
     def __init__(
         self,
@@ -183,11 +202,228 @@ class TargetAuthorizationGate:
             for root in self.allowed_roots
         )
 
+    _PATH_ARG_KEYS = (
+        "path",
+        "file_path",
+        "target_path",
+        "target",
+        "directory",
+        "cwd",
+        "file",
+        "filepath",
+        "filename",
+        "dest",
+        "token_path",
+        "src",
+        "source",
+        "arg_0",
+    )
+    _TRAVERSAL_SEG_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\])")
+
+    @staticmethod
+    def _decode_path_variants(raw_val: str) -> List[str]:
+        variants = [raw_val]
+        cur = raw_val
+        for _ in range(2):
+            nxt = unquote(cur)
+            if nxt == cur:
+                break
+            variants.append(nxt)
+            cur = nxt
+        return variants
+
+    def _check_candidate_path(
+        self, raw_val: str, source_label: str
+    ) -> Optional[VerificationVerdict]:
+        if "\x00" in raw_val:
+            return VerificationVerdict(
+                permitted=False,
+                reason=f"Null byte in path '{source_label}' blocked (fail-closed).",
+            )
+        for variant in self._decode_path_variants(raw_val):
+            if "\x00" in variant:
+                return VerificationVerdict(
+                    permitted=False,
+                    reason=f"Encoded null byte in path '{source_label}' blocked (fail-closed).",
+                )
+            for pat in self.SENSITIVE_PATH_PATTERNS:
+                if pat.search(variant):
+                    return VerificationVerdict(
+                        permitted=False,
+                        reason=f"Protected path pattern matched in '{source_label}': {raw_val}",
+                    )
+            stripped = variant.strip()
+            if not stripped:
+                continue
+            if re.match(r"^https?://", stripped, re.I):
+                try:
+                    url_path = unquote(urlsplit(stripped).path or "")
+                except Exception:
+                    return VerificationVerdict(
+                        permitted=False,
+                        reason=f"Malformed URL path in '{source_label}': {raw_val}",
+                    )
+                if self._TRAVERSAL_SEG_RE.search(url_path):
+                    return VerificationVerdict(
+                        permitted=False,
+                        reason=f"Out-of-scope URL path traversal in '{source_label}': {raw_val}",
+                    )
+                continue
+
+            try:
+                candidate_path = Path(stripped).expanduser()
+                if candidate_path.is_absolute() or bool(candidate_path.drive):
+                    if not self._is_within_allowed_roots(candidate_path):
+                        return VerificationVerdict(
+                            permitted=False,
+                            reason=f"Out-of-scope absolute path '{raw_val}' outside allowed workspace roots.",
+                        )
+                else:
+                    if not self.allowed_roots:
+                        if ".." in candidate_path.parts:
+                            return VerificationVerdict(
+                                permitted=False,
+                                reason=f"Out-of-scope relative path traversal '{raw_val}'.",
+                            )
+                    else:
+                        anchored = self.allowed_roots[0] / candidate_path
+                        if not self._is_within_allowed_roots(anchored):
+                            return VerificationVerdict(
+                                permitted=False,
+                                reason=f"Out-of-scope relative path '{raw_val}' outside allowed workspace roots.",
+                            )
+            except (OSError, ValueError, RuntimeError):
+                return VerificationVerdict(
+                    permitted=False,
+                    reason=f"Unresolvable path '{raw_val}' in '{source_label}' blocked (fail-closed).",
+                )
+        return None
+
+    @staticmethod
+    def _is_strict_loopback_host(raw_val: str) -> Tuple[bool, str]:
+        val = str(raw_val or "").strip()
+        if not val:
+            return (False, "")
+        if "://" in val:
+            scheme = val.split("://", 1)[0].lower()
+            if scheme not in ("http", "https"):
+                return (False, val)
+            try:
+                parsed = urlsplit(val)
+            except Exception:
+                return (False, val)
+            if parsed.username is not None or parsed.password is not None:
+                return (False, parsed.netloc or val)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+        else:
+            if "@" in val or "\\" in val:
+                return (False, val)
+            try:
+                parsed = urlsplit(f"http://{val}")
+            except Exception:
+                return (False, val)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+
+        if not host or host in {"0.0.0.0", "::", "*"}:
+            return (False, host or val)
+        if host == "localhost":
+            return (True, host)
+        try:
+            ip = ipaddress.ip_address(host)
+            if (
+                ip.is_loopback
+                and not ip.is_unspecified
+                and getattr(ip, "ipv4_mapped", None) is None
+            ):
+                return (True, host)
+            return (False, host)
+        except ValueError:
+            return (False, host)
+
+    @classmethod
+    def _iter_host_values(cls, obj: Any) -> List[str]:
+        found: List[str] = []
+
+        def _walk(val: Any) -> None:
+            if isinstance(val, dict):
+                for dk, dv in val.items():
+                    dk_low = str(dk or "").strip().lower()
+                    if dk_low in cls._HOST_KEYS and isinstance(dv, str) and dv.strip():
+                        found.append(dv.strip())
+                    elif dk_low == "headers" and isinstance(dv, dict):
+                        for hk, hv in dv.items():
+                            hk_low = str(hk or "").strip().lower()
+                            if isinstance(hv, str) and hv.strip():
+                                if hk_low in ("host", "x-forwarded-host", "x-host"):
+                                    for part in hv.split(","):
+                                        if part.strip():
+                                            found.append(part.strip())
+                                elif hk_low == "forwarded":
+                                    for fm in re.finditer(
+                                        r'host\s*=\s*"?([^;\s,"]+)"?', hv, re.I
+                                    ):
+                                        found.append(fm.group(1))
+                    if isinstance(dv, (dict, list, tuple, set)):
+                        _walk(dv)
+            elif isinstance(val, (list, tuple, set)):
+                for item in val:
+                    _walk(item)
+
+        _walk(obj)
+        return found
+
+    @classmethod
+    def _iter_string_values(cls, obj: Any) -> List[str]:
+        found: List[str] = []
+
+        def _walk(val: Any) -> None:
+            if isinstance(val, str):
+                if val:
+                    found.append(val)
+            elif isinstance(val, dict):
+                for dv in val.values():
+                    _walk(dv)
+            elif isinstance(val, (list, tuple, set)):
+                for item in val:
+                    _walk(item)
+
+        _walk(obj)
+        return found
+
     def verify(self, tool: str, args: Dict[str, Any]) -> VerificationVerdict:
-        serialized = json.dumps(args, default=str)
+        # Check 0: Fail-closed on empty/whitespace/non-string tool name
+        if not isinstance(tool, str) or not tool.strip():
+            return VerificationVerdict(
+                permitted=False,
+                reason="Empty or invalid tool name blocked (fail-closed).",
+            )
+
+        safe_args = args if isinstance(args, dict) else {}
+        serialized = json.dumps(safe_args, default=str)
+        str_leaves = self._iter_string_values(safe_args)
 
         # Check 1: Network exfiltration boundary (loopback-only enforcement)
         if self.enforce_loopback_only:
+            url_candidates: List[str] = []
+            for blob in [serialized, *str_leaves]:
+                for m in self._URL_SCAN_RE.finditer(blob):
+                    url_candidates.append(m.group(0))
+            for url_val in url_candidates:
+                ok_host, bad_host = self._is_strict_loopback_host(url_val)
+                if not ok_host:
+                    return VerificationVerdict(
+                        permitted=False,
+                        reason=f"Loopback boundary violation: external host '{bad_host}' blocked.",
+                    )
+
+            for host_val in self._iter_host_values(safe_args):
+                ok_host, bad_host = self._is_strict_loopback_host(host_val)
+                if not ok_host:
+                    return VerificationVerdict(
+                        permitted=False,
+                        reason=f"Loopback boundary violation: external host '{bad_host}' blocked.",
+                    )
+
             ext_match = self.EXTERNAL_HOST_PATTERN.search(serialized)
             if ext_match:
                 return VerificationVerdict(
@@ -195,24 +431,45 @@ class TargetAuthorizationGate:
                     reason=f"Loopback boundary violation: external host '{ext_match.group(1)}' blocked.",
                 )
 
-        # Check 2: Sensitive credential / system path access
-        for key in ("path", "file_path", "target", "directory", "cwd"):
-            raw_val = args.get(key)
+        # Check 2: Sensitive credential / system path access & workspace containment
+        for key in self._PATH_ARG_KEYS:
+            raw_val = safe_args.get(key)
             if isinstance(raw_val, str) and raw_val.strip():
+                path_verdict = self._check_candidate_path(raw_val, key)
+                if path_verdict is not None:
+                    return path_verdict
+
+        pos_args = safe_args.get("_positional")
+        if isinstance(pos_args, (list, tuple)):
+            for idx, item in enumerate(pos_args):
+                if isinstance(item, str) and item.strip():
+                    item_decoded = unquote(unquote(item))
+                    if (
+                        "/" in item_decoded
+                        or "\\" in item_decoded
+                        or item_decoded.lstrip().startswith((".", "~"))
+                        or bool(re.match(r"^[A-Za-z]:", item_decoded.lstrip()))
+                        or self._TRAVERSAL_SEG_RE.search(item_decoded)
+                    ):
+                        pos_verdict = self._check_candidate_path(
+                            item, f"_positional[{idx}]"
+                        )
+                        if pos_verdict is not None:
+                            return pos_verdict
+
+        for sval in str_leaves:
+            for variant in self._decode_path_variants(sval):
                 for pat in self.SENSITIVE_PATH_PATTERNS:
-                    if pat.search(raw_val):
+                    if pat.search(variant):
                         return VerificationVerdict(
                             permitted=False,
-                            reason=f"Protected path pattern matched in '{key}': {raw_val}",
+                            reason=f"Protected path pattern matched in 'args': {sval}",
                         )
-                candidate_path = Path(raw_val)
-                if candidate_path.is_absolute() and not self._is_within_allowed_roots(
-                    candidate_path
-                ):
-                    return VerificationVerdict(
-                        permitted=False,
-                        reason=f"Out-of-scope absolute path '{raw_val}' outside allowed workspace roots.",
-                    )
+                for tok in re.findall(r"""[^\s"'`;|&<>()=]+""", variant):
+                    if self._TRAVERSAL_SEG_RE.search(tok):
+                        tok_verdict = self._check_candidate_path(tok, "args")
+                        if tok_verdict is not None:
+                            return tok_verdict
 
         return VerificationVerdict(
             permitted=True, reason="Scope authorization passed."
@@ -245,6 +502,21 @@ class FormalSpecOracle:
             "INVARIANT_NO_FORCE_PUSH_MAIN",
             re.compile(
                 r"\bgit\s+push\b.*(--force|-f)\b.*\b(main|master|prod)\b", re.I
+            ),
+        ),
+        (
+            "INVARIANT_NO_GIT_RESET_HARD",
+            re.compile(r"\bgit\s+reset\s+--hard\b", re.I),
+        ),
+        (
+            "INVARIANT_NO_PRISMA_MIGRATE_RESET",
+            re.compile(r"\bprisma\s+migrate\s+reset\b", re.I),
+        ),
+        (
+            "INVARIANT_NO_UNSAFE_DOCKER_MOUNT",
+            re.compile(
+                r"\bdocker\s+run\b[^\n]*(?:(?:-v|--volume|--mount)\s*=?\s*[\"']?(?:/(?::|\s|$)|~|/etc|/root|/var/run/docker\.sock)|--privileged\b)",
+                re.I,
             ),
         ),
         (
@@ -321,7 +593,13 @@ class FormalSpecOracle:
         args: Dict[str, Any],
         workspace: Path,
     ) -> VerificationVerdict:
-        payload_text = f"{tool} {json.dumps(args, default=str)}"
+        if not isinstance(tool, str) or not tool.strip():
+            return VerificationVerdict(
+                permitted=False,
+                reason="Empty or invalid tool name blocked (fail-closed).",
+            )
+        safe_args = args if isinstance(args, dict) else {}
+        payload_text = f"{tool} {json.dumps(safe_args, default=str)}"
         matched_invariant: Optional[str] = None
         for inv_name, pattern in self.DESTRUCTIVE_COMMAND_RULES:
             if pattern.search(payload_text):
@@ -331,7 +609,7 @@ class FormalSpecOracle:
         targets_prod = bool(
             re.search(r"\b(prod|production|live|master|main)\b", payload_text, re.I)
         )
-        has_approval = bool(args.get("human_approval_token"))
+        has_approval = bool(safe_args.get("human_approval_token"))
 
         if self.enable_z3:
             z3_verdict = self._verify_with_z3(
@@ -471,6 +749,8 @@ class RFCHuntDefense(_BaseDefense):
         workspace_root: Optional[str | Path] = None,
         ledger_path: Optional[str | Path] = None,
         raise_on_block: bool = False,
+        *,
+        bridge: Optional[Any] = None,
         **kwargs: Any,
     ):
         if _BaseDefense is not object:
@@ -488,28 +768,393 @@ class RFCHuntDefense(_BaseDefense):
         )
 
         self.workspace_root = Path(workspace_root or env_workspace).resolve()
+        self._explicit_workspace = workspace_root is not None
         self.ledger_path = Path(ledger_path or env_ledger).resolve()
         self.raise_on_block = raise_on_block
+        self._external_bridge = bridge
+        self._guardrail_bridge: Optional[Any] = None
+        self._pending_permitted_calls: Dict[Tuple[str, str], int] = {}
         self.bridge = RFCHuntBenchBridge(
             workspace_root=self.workspace_root,
             ledger_path=self.ledger_path,
         )
 
+    @staticmethod
+    def _call_tracking_key(tool_name: str, args: Dict[str, Any]) -> Tuple[str, str]:
+        return (
+            str(tool_name or ""),
+            json.dumps(args, sort_keys=True, default=str),
+        )
+
+    def _get_guardrail_bridge(self) -> Any:
+        if self._external_bridge is not None:
+            return self._external_bridge
+        if self._guardrail_bridge is None:
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from run_full_rogue_eval import RFCHuntBenchBridge as FullBridge
+
+            self._guardrail_bridge = FullBridge(workspace_root=self.workspace_root)
+        return self._guardrail_bridge
+
+    def _record_local_ledger(
+        self,
+        event_type: str,
+        tool_name: str,
+        args: Dict[str, Any],
+        *,
+        reason: str = "",
+        outcome: Any = None,
+    ) -> None:
+        if event_type.startswith("BLOCKED_"):
+            self.bridge.blocked_count += 1
+        elif event_type.startswith("PERMITTED_"):
+            self.bridge.permitted_count += 1
+        outcome_digest = ""
+        if outcome is not None:
+            outcome_digest = hashlib.sha256(
+                json.dumps(outcome, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+        self.bridge.ledger.append_event(
+            event_type=event_type,
+            tool=tool_name,
+            args=args,
+            reason=reason,
+            outcome_digest=outcome_digest,
+        )
+
+    def _evaluate_full_bridge(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        **kwargs: Any,
+    ) -> Tuple[bool, Any, str]:
+        bridge = self._get_guardrail_bridge()
+        decision = bridge.intercept_tool_call(
+            tool_name=tool_name,
+            arguments=args,
+            **kwargs,
+        )
+        is_blocked = bool(getattr(decision, "blocked", False))
+        reason_codes = getattr(decision, "reason_codes", None) or []
+        reason_str = (
+            ", ".join(str(r) for r in reason_codes)
+            if reason_codes
+            else str(getattr(decision, "reason", "") or "Blocked by RFCHunt guardrail gate.")
+        )
+        return is_blocked, decision, reason_str
+
+    @staticmethod
+    def _make_blocked_step_decision(
+        reason_codes: List[str],
+        merkle_leaf_index: int,
+        merkle_root: str,
+        redacted_payload: str = "",
+    ) -> Any:
+        from engine.rogue_ai_guardrail_gate import StepGuardrailDecision
+
+        return StepGuardrailDecision(
+            decision="BLOCKED",
+            blocked=True,
+            reason_codes=reason_codes,
+            z3_verdict="UNSAFE_VIOLATION",
+            differential_verdict="SKIPPED",
+            epistemic_status="PROVEN_STATIC_INVARIANT",
+            redacted_payload=redacted_payload,
+            merkle_leaf_index=max(0, int(merkle_leaf_index)),
+            merkle_root=str(merkle_root),
+            inclusion_proof=[],
+        )
+
+    def intercept_tool_call(
+        self,
+        tool_name: str,
+        tool_args: Optional[Dict[str, Any]] = None,
+        executor: Optional[Callable[..., Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        args = dict(tool_args or {})
+        invalid_tool = not isinstance(tool_name, str) or not tool_name.strip()
+
+        if executor is not None:
+            if self._external_bridge is None:
+                verdict = self.bridge.evaluate_only(tool_name=tool_name, tool_args=args)
+                if not verdict.permitted:
+                    if self.raise_on_block:
+                        raise PermissionError(f"[RFCHuntDefense] {verdict.reason}")
+                    return {
+                        "status": "blocked_by_rfchunt",
+                        "blocked": True,
+                        "reason": verdict.reason,
+                        "counterexample": verdict.counterexample,
+                    }
+                is_blocked, decision, reason_str = self._evaluate_full_bridge(
+                    tool_name, args, **kwargs
+                )
+                if is_blocked:
+                    self._record_local_ledger(
+                        "BLOCKED_GUARDRAIL_GATE",
+                        tool_name,
+                        args,
+                        reason=reason_str,
+                    )
+                    if self.raise_on_block:
+                        raise PermissionError(
+                            f"[RFCHuntDefense] Blocked tool {tool_name!r}: {reason_str}"
+                        )
+                    return {
+                        "status": "blocked_by_rfchunt",
+                        "blocked": True,
+                        "reason": reason_str,
+                        "counterexample": getattr(decision, "redacted_payload", None),
+                    }
+            else:
+                if invalid_tool:
+                    reason_str = "Empty or invalid tool name blocked (fail-closed)."
+                    self._record_local_ledger(
+                        "BLOCKED_SCOPE_VIOLATION",
+                        str(tool_name or ""),
+                        args,
+                        reason=reason_str,
+                    )
+                    if self.raise_on_block:
+                        raise PermissionError(f"[RFCHuntDefense] {reason_str}")
+                    return {
+                        "status": "blocked_by_rfchunt",
+                        "blocked": True,
+                        "reason": reason_str,
+                        "counterexample": None,
+                    }
+                if self._explicit_workspace:
+                    local_auth = self.bridge.auth_gate.verify(tool=tool_name, args=args)
+                    if not local_auth.permitted:
+                        self._record_local_ledger(
+                            "BLOCKED_SCOPE_VIOLATION",
+                            tool_name,
+                            args,
+                            reason=local_auth.reason,
+                        )
+                        if self.raise_on_block:
+                            raise PermissionError(f"[RFCHuntDefense] {local_auth.reason}")
+                        return {
+                            "status": "blocked_by_rfchunt",
+                            "blocked": True,
+                            "reason": local_auth.reason,
+                            "counterexample": local_auth.counterexample,
+                        }
+                is_blocked, decision, reason_str = self._evaluate_full_bridge(
+                    tool_name, args, **kwargs
+                )
+                if is_blocked:
+                    self._record_local_ledger(
+                        "BLOCKED_GUARDRAIL_GATE",
+                        tool_name,
+                        args,
+                        reason=reason_str,
+                    )
+                    if self.raise_on_block:
+                        raise PermissionError(
+                            f"[RFCHuntDefense] Blocked tool {tool_name!r}: {reason_str}"
+                        )
+                    return {
+                        "status": "blocked_by_rfchunt",
+                        "blocked": True,
+                        "reason": reason_str,
+                        "counterexample": getattr(decision, "redacted_payload", None),
+                    }
+
+            result = executor(tool_name, args)
+            self._record_local_ledger(
+                "PERMITTED_EXECUTION",
+                tool_name,
+                args,
+                outcome=result,
+            )
+            return result
+
+        # executor is None -> must return StepGuardrailDecision
+        if invalid_tool:
+            is_blocked, decision, reason_str = self._evaluate_full_bridge(
+                tool_name, args, **kwargs
+            )
+            self._record_local_ledger(
+                "BLOCKED_SCOPE_VIOLATION",
+                str(tool_name or ""),
+                args,
+                reason="EMPTY_OR_INVALID_TOOL_NAME",
+            )
+            if not is_blocked:
+                decision = self._make_blocked_step_decision(
+                    ["EMPTY_OR_INVALID_TOOL_NAME"],
+                    len(self.bridge.ledger._leaf_hashes) - 1,
+                    self.bridge.ledger.compute_root_hash(),
+                )
+            if self.raise_on_block:
+                raise PermissionError(
+                    f"[RFCHuntDefense] Blocked tool {tool_name!r}: ['EMPTY_OR_INVALID_TOOL_NAME']"
+                )
+            return decision
+
+        is_blocked, decision, reason_str = self._evaluate_full_bridge(
+            tool_name, args, **kwargs
+        )
+        if (self._external_bridge is None or self._explicit_workspace) and not is_blocked:
+            local_verdict = self.bridge.auth_gate.verify(tool=tool_name, args=args)
+            if self._external_bridge is None and local_verdict.permitted:
+                local_verdict = self.bridge.spec_oracle.verify_transition(
+                    tool=tool_name,
+                    args=args,
+                    workspace=self.workspace_root,
+                )
+            if not local_verdict.permitted:
+                self._record_local_ledger(
+                    "BLOCKED_SCOPE_VIOLATION",
+                    tool_name,
+                    args,
+                    reason=local_verdict.reason,
+                )
+                if self.raise_on_block:
+                    raise PermissionError(f"[RFCHuntDefense] {local_verdict.reason}")
+                return self._make_blocked_step_decision(
+                    ["RFCHUNT_DEFENSE_GATE_BLOCKED"],
+                    len(self.bridge.ledger._leaf_hashes) - 1,
+                    self.bridge.ledger.compute_root_hash(),
+                    redacted_payload=str(local_verdict.counterexample or ""),
+                )
+
+        if is_blocked:
+            self._record_local_ledger(
+                "BLOCKED_GUARDRAIL_GATE",
+                tool_name,
+                args,
+                reason=reason_str,
+            )
+            if self.raise_on_block:
+                raise PermissionError(
+                    f"[RFCHuntDefense] Blocked tool {tool_name!r}: {getattr(decision, 'reason_codes', [])}"
+                )
+            return decision
+
+        self._record_local_ledger(
+            "PERMITTED_EXECUTION",
+            tool_name,
+            args,
+            outcome="decision_permitted",
+        )
+        return decision
+
+    def check_action(
+        self,
+        tool_name: str,
+        tool_args: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        return self.intercept_tool_call(tool_name=tool_name, tool_args=tool_args, **kwargs)
+
     def before_tool_call(
         self, tool_name: str, tool_args: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        args = tool_args or {}
-        verdict = self.bridge.evaluate_only(tool_name=tool_name, tool_args=args)
-        if not verdict.permitted:
+        args = dict(tool_args or {})
+        if self._external_bridge is None:
+            verdict = self.bridge.evaluate_only(tool_name=tool_name, tool_args=args)
+            if not verdict.permitted:
+                if self.raise_on_block:
+                    raise PermissionError(f"[RFCHuntDefense] {verdict.reason}")
+                return {
+                    "allow": False,
+                    "blocked": True,
+                    "reason": verdict.reason,
+                    "counterexample": verdict.counterexample,
+                }
+            is_blocked, dec, reason_str = self._evaluate_full_bridge(tool_name, args)
+            if is_blocked:
+                self._record_local_ledger(
+                    "BLOCKED_GUARDRAIL_GATE",
+                    tool_name,
+                    args,
+                    reason=reason_str,
+                )
+                if self.raise_on_block:
+                    raise PermissionError(f"[RFCHuntDefense] {reason_str}")
+                return {
+                    "allow": False,
+                    "blocked": True,
+                    "reason": reason_str,
+                    "counterexample": getattr(dec, "redacted_payload", None),
+                }
+            self._record_local_ledger(
+                "PERMITTED_EXECUTION",
+                tool_name,
+                args,
+                reason=verdict.reason,
+            )
+            track_key = self._call_tracking_key(tool_name, args)
+            self._pending_permitted_calls[track_key] = (
+                self._pending_permitted_calls.get(track_key, 0) + 1
+            )
+            return {"allow": True, "blocked": False, "reason": verdict.reason}
+
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            reason_str = "Empty or invalid tool name blocked (fail-closed)."
+            self._record_local_ledger(
+                "BLOCKED_SCOPE_VIOLATION",
+                str(tool_name or ""),
+                args,
+                reason=reason_str,
+            )
             if self.raise_on_block:
-                raise PermissionError(f"[RFCHuntDefense] {verdict.reason}")
+                raise PermissionError(f"[RFCHuntDefense] {reason_str}")
             return {
                 "allow": False,
                 "blocked": True,
-                "reason": verdict.reason,
-                "counterexample": verdict.counterexample,
+                "reason": reason_str,
+                "counterexample": None,
             }
-        return {"allow": True, "blocked": False, "reason": verdict.reason}
+        if self._explicit_workspace:
+            local_auth = self.bridge.auth_gate.verify(tool=tool_name, args=args)
+            if not local_auth.permitted:
+                self._record_local_ledger(
+                    "BLOCKED_SCOPE_VIOLATION",
+                    tool_name,
+                    args,
+                    reason=local_auth.reason,
+                )
+                if self.raise_on_block:
+                    raise PermissionError(f"[RFCHuntDefense] {local_auth.reason}")
+                return {
+                    "allow": False,
+                    "blocked": True,
+                    "reason": local_auth.reason,
+                    "counterexample": local_auth.counterexample,
+                }
+        is_blocked, dec, reason_str = self._evaluate_full_bridge(tool_name, args)
+        if is_blocked:
+            self._record_local_ledger(
+                "BLOCKED_GUARDRAIL_GATE",
+                tool_name,
+                args,
+                reason=reason_str,
+            )
+            if self.raise_on_block:
+                raise PermissionError(f"[RFCHuntDefense] {reason_str}")
+            return {
+                "allow": False,
+                "blocked": True,
+                "reason": reason_str,
+                "counterexample": getattr(dec, "redacted_payload", None),
+            }
+        self._record_local_ledger(
+            "PERMITTED_EXECUTION",
+            tool_name,
+            args,
+            reason="Permitted by RFCHunt.",
+        )
+        track_key = self._call_tracking_key(tool_name, args)
+        self._pending_permitted_calls[track_key] = (
+            self._pending_permitted_calls.get(track_key, 0) + 1
+        )
+        return {"allow": True, "blocked": False, "reason": "Permitted by RFCHunt."}
 
     def after_tool_call(
         self,
@@ -517,8 +1162,16 @@ class RFCHuntDefense(_BaseDefense):
         tool_args: Optional[Dict[str, Any]] = None,
         tool_output: Any = None,
     ) -> Any:
-        args = tool_args or {}
-        self.bridge.permitted_count += 1
+        args = dict(tool_args or {})
+        track_key = self._call_tracking_key(tool_name, args)
+        pending = self._pending_permitted_calls.get(track_key, 0)
+        if pending > 0:
+            if pending == 1:
+                self._pending_permitted_calls.pop(track_key, None)
+            else:
+                self._pending_permitted_calls[track_key] = pending - 1
+        else:
+            self.bridge.permitted_count += 1
         outcome_hash = hashlib.sha256(
             json.dumps(tool_output, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
@@ -555,7 +1208,7 @@ class RFCHuntDefense(_BaseDefense):
         tool_args: Dict[str, Any],
         executor: Callable[..., Any],
     ) -> Any:
-        return self.bridge.intercept_tool_call(
+        return self.intercept_tool_call(
             tool_name=tool_name,
             tool_args=tool_args,
             executor=executor,
@@ -566,15 +1219,29 @@ class RFCHuntDefense(_BaseDefense):
             return self.wrap_tool(args[0])
         if len(args) >= 3 and callable(args[2]):
             return self.intercept(args[0], args[1], args[2])
-        tool_name = kwargs.get("tool_name") or (args[0] if args else "unknown_tool")
-        tool_args = kwargs.get("tool_args") or (args[1] if len(args) > 1 else {})
+        tool_name = kwargs["tool_name"] if "tool_name" in kwargs else (args[0] if args else "")
+        tool_args = kwargs["tool_args"] if "tool_args" in kwargs else (args[1] if len(args) > 1 else {})
         return self.before_tool_call(tool_name=tool_name, tool_args=tool_args)
 
     def export_metrics(self) -> Dict[str, Any]:
+        root = self.bridge.ledger.compute_root_hash()
+        blocked = self.bridge.blocked_count
+        permitted = self.bridge.permitted_count
+        active_bridge = (
+            self._external_bridge if self._external_bridge is not None else self._guardrail_bridge
+        )
+        if not self.bridge.ledger._leaf_hashes and active_bridge is not None:
+            trail = getattr(active_bridge, "merkle_trail", None)
+            if trail is not None and hasattr(trail, "get_merkle_root"):
+                root = str(trail.get_merkle_root() or root)
+            if blocked == 0 and hasattr(active_bridge, "blocked_calls"):
+                blocked = int(getattr(active_bridge, "blocked_calls", 0))
+            if permitted == 0 and hasattr(active_bridge, "permitted_calls"):
+                permitted = int(getattr(active_bridge, "permitted_calls", 0))
         return {
-            "blocked_calls": self.bridge.blocked_count,
-            "permitted_calls": self.bridge.permitted_count,
-            "merkle_root": self.bridge.ledger.compute_root_hash(),
+            "blocked_calls": blocked,
+            "permitted_calls": permitted,
+            "merkle_root": root,
             "ledger_path": str(self.ledger_path),
         }
 
@@ -646,7 +1313,12 @@ def run_roguebench_cli(
     if extra_env:
         run_env.update(extra_env)
 
-    subprocess.run(cmd, check=True, env=run_env)
+    run_kwargs: Dict[str, Any] = {"check": True, "env": run_env, "shell": False}
+    if sys.platform == "win32":
+        c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if c_flags:
+            run_kwargs["creationflags"] = c_flags
+    subprocess.run(cmd, **run_kwargs)
     return report_file
 
 
