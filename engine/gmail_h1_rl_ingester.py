@@ -148,7 +148,7 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:(?:nginx|haproxy|envoy|cloudflare|akamai|varnish|proxy|proxies|cdn)[^.\n]{0,48}"
             r"(?:already\s+)?(?:reject|drop|block|strip|refuse|disallow)s?[^.\n]{0,32}"
-            r"(?:malformed|invalid|bad|illegal|non[- ]standard)\s+(?:response|bytes|header|chunk|framing|http)|"
+            r"(?:malformed|invalid|bad|illegal|non[- ]standard|them)\s*(?:response|bytes|header|chunk|framing|http)?|"
             r"client[- ]side\s+HTTP\s+response\s+framing)",
             re.IGNORECASE,
         ),
@@ -159,6 +159,31 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             r"(?:github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+|"
             r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b|"
             r"duplicate\s+of\s+(?:public\s+)?upstream\s+issue)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bundled_gem_out_of_scope",
+        re.compile(
+            r"(?:bundled\s+gem|default\s+gem|outside\s+the\s+scope\s+of\s+this\s+program.*bundled\s+gems|"
+            r"submit\s+it\s+to\s+https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/advisories/new)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "open_source_repo_not_prod_infra",
+        re.compile(
+            r"(?:open[- ]source\s+developer\s+framework|do\s+not\s+affect\s+any\s+.*production\s+infrastructure|"
+            r"requires?\s+local\s+user\s+access\s+on\s+the\s+same\s+host|self[- ]hosted\s+deployment|"
+            r"no\s+evidence\s+of\s+unauthorized\s+access\s+to\s+production\s+data)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "spec_hardening_not_vulnerability",
+        re.compile(
+            r"(?:does\s+not\s+guarantee\s+validation|accept\s+it\s+as\s+hardening,\s+but\s+not\s+as\s+a\s+vulnerability|"
+            r"handle\s+them\s+as\s+regular\s+bugs)",
             re.IGNORECASE,
         ),
     ),
@@ -296,7 +321,7 @@ def classify_h1_email_outcome(subject: str, body: str, snippet: str = "") -> Tup
         outcome = "bounty_awarded"
     elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+spam|marked\s+as\s+spam|state.*to\s+spam)\b", low):
         outcome = "spam"
-    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+not\s+applicable|changed\s+the\s+state.*to\s+not\s+applicable|not\s+applicable\s*\(n/a\))\b", low):
+    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+(?:not\s+applicable|n/a)|changed\s+the\s+state.*to\s+(?:not\s+applicable|n/a)|not\s+applicable\s*\(n/a\)|as\s+n/a)\b", low):
         outcome = "not_applicable"
     elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+informative|changed\s+the\s+state.*to\s+informative)\b", low):
         outcome = "informative"
@@ -365,6 +390,12 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
 
     if outcome in ("bounty_awarded", "resolved", "triaged"):
         rec_action = "reinforce_positive_archetype"
+    elif "bundled_gem_out_of_scope" in failure_tags:
+        rec_action = "enforce_bundled_gem_scope_gate"
+    elif "open_source_repo_not_prod_infra" in failure_tags:
+        rec_action = "enforce_prod_infra_asset_gate"
+    elif "spec_hardening_not_vulnerability" in failure_tags:
+        rec_action = "enforce_exploit_sink_gate"
     elif "proxy_rejects_malformed_response" in failure_tags:
         rec_action = "require_differential_proxy_forwarding_proof"
     elif "public_upstream_github_issue_duplicate" in failure_tags:
@@ -412,6 +443,18 @@ def find_gmail_cli_executable() -> str:
         found = shutil.which(cand)
         if found:
             return found
+
+    # Fallback to standard Antigravity plugin paths
+    user_home = Path.home()
+    standard_paths = [
+        user_home / ".gemini" / "antigravity" / "bin" / "gmail.cmd",
+        user_home / ".gemini" / "config" / "plugins" / "gmail" / "skills" / "gmail" / "scripts" / "gmail.cmd",
+        user_home / ".gemini" / "antigravity" / "plugin_data" / "gmail" / "bin" / "gmail-1017793813.exe",
+    ]
+    for p in standard_paths:
+        if p.is_file():
+            return str(p)
+
     return ""
 
 
@@ -419,11 +462,12 @@ def fetch_hackerone_emails_via_gmail_cli(
     *,
     query: str = "from:hackerone.com",
     max_messages: int = 30,
-    timeout_sec: float = 45.0,
+    timeout_sec: float = 120.0,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Strictly READ-ONLY fetch of HackerOne notification emails via the connected `gmail` plugin CLI:
       `gmail readonly read <query> --max <N> --json`
+    Falls back to `search` + `get` if batch read exceeds timeout.
     Never invokes any mutating subcommand (`send`, `trash`, `archive`, `mark-read`, etc.).
     """
     gmail_bin = find_gmail_cli_executable()
@@ -435,8 +479,58 @@ def fetch_hackerone_emails_via_gmail_cli(
     if "hackerone" not in safe_query.lower():
         safe_query = f"from:hackerone.com ({safe_query})"
 
-    argv = [gmail_bin, "readonly", "read", safe_query, "--max", str(safe_max), "--json"]
     cf = CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    # Fast path: search for message IDs first to minimize latency
+    search_argv = [gmail_bin, "readonly", "search", safe_query, "--max", str(safe_max), "--json"]
+    try:
+        s_proc = subprocess.run(
+            search_argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=30.0,
+            shell=False,
+            creationflags=cf,
+            check=False,
+        )
+        if s_proc.returncode == 0 and s_proc.stdout.strip().startswith("["):
+            search_items = json.loads(s_proc.stdout)
+            if isinstance(search_items, list) and search_items:
+                messages: List[Dict[str, Any]] = []
+                for item in search_items[:safe_max]:
+                    msg_id = item.get("id") if isinstance(item, dict) else None
+                    if not msg_id:
+                        continue
+                    get_argv = [gmail_bin, "readonly", "get", str(msg_id), "--json"]
+                    g_proc = subprocess.run(
+                        get_argv,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        stdin=subprocess.DEVNULL,
+                        timeout=15.0,
+                        shell=False,
+                        creationflags=cf,
+                        check=False,
+                    )
+                    if g_proc.returncode == 0 and g_proc.stdout.strip().startswith("{"):
+                        try:
+                            msg_data = json.loads(g_proc.stdout)
+                            if isinstance(msg_data, dict):
+                                messages.append(msg_data)
+                        except Exception:
+                            continue
+                if messages:
+                    return messages, None
+    except Exception:
+        pass
+
+    # Standard batch read fallback
+    argv = [gmail_bin, "readonly", "read", safe_query, "--max", str(safe_max), "--json"]
     try:
         proc = subprocess.run(
             argv,
@@ -453,6 +547,7 @@ def fetch_hackerone_emails_via_gmail_cli(
     except subprocess.TimeoutExpired:
         return [], "Timed out querying Gmail plugin CLI."
     except Exception as exc:
+        return [], f"Failed invoking Gmail plugin CLI: {exc}"
         return [], f"Failed invoking Gmail plugin CLI: {exc}"
 
     if proc.returncode != 0:
