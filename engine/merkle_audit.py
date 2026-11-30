@@ -8,6 +8,7 @@ multi-trial reproducibility results, and 4-parser differential matrix classifica
 import hashlib
 import hmac
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -253,30 +254,48 @@ class MerkleAuditTrail:
     def get_transient_leaves(self) -> List[AuditLeaf]:
         return [l for l in self.leaves if l.status == "NON_REPRODUCIBLE_TRANSIENT"]
 
+    @staticmethod
+    def _build_root_and_proof(
+        leaf_hashes: Sequence[str],
+        leaf_index: Optional[int] = None,
+    ) -> Tuple[str, List[Tuple[str, str]]]:
+        """
+        Computes the RFC 6962 SHA-256 Merkle root (and optional inclusion proof for
+        `leaf_index`) in a single bottom-up pass using raw 32-byte digests.
+        """
+        if not leaf_hashes:
+            return hashlib.sha256(b"").hexdigest(), []
+
+        current_level: List[bytes] = [bytes.fromhex(h) for h in leaf_hashes]
+        proof: List[Tuple[str, str]] = []
+        idx = leaf_index
+
+        while len(current_level) > 1:
+            next_level: List[bytes] = []
+            level_len = len(current_level)
+            for i in range(0, level_len, 2):
+                left = current_level[i]
+                right = current_level[i + 1] if i + 1 < level_len else left
+                if idx is not None and (i == idx or i + 1 == idx):
+                    if idx % 2 == 0:
+                        proof.append((right.hex(), "right"))
+                    else:
+                        proof.append((left.hex(), "left"))
+                # RFC 6962 Section 2.1: 0x01 prefix for interior node hashes
+                next_level.append(hashlib.sha256(b"\x01" + left + right).digest())
+            if idx is not None:
+                idx //= 2
+            current_level = next_level
+
+        return current_level[0].hex(), proof
+
     def get_merkle_root(self) -> str:
         """
         Computes the cryptographic SHA-256 Merkle Root of all current audit trail leaves.
         Uses RFC 6962 interior node hashing (0x01 prefix).
         """
-        if not self._leaf_hashes:
-            return hashlib.sha256(b"").hexdigest()
-
-        current_level = list(self._leaf_hashes)
-        while len(current_level) > 1:
-            next_level = []
-            for i in range(0, len(current_level), 2):
-                left = current_level[i]
-                if i + 1 < len(current_level):
-                    right = current_level[i + 1]
-                else:
-                    # Duplicate lone leaf to balance tree
-                    right = left
-                # RFC 6962 Section 2.1: 0x01 prefix for interior node hashes
-                node_data = b"\x01" + bytes.fromhex(left) + bytes.fromhex(right)
-                next_level.append(hashlib.sha256(node_data).hexdigest())
-            current_level = next_level
-
-        return current_level[0]
+        root, _ = self._build_root_and_proof(self._leaf_hashes)
+        return root
 
     def generate_proof(self, leaf_index: int) -> List[Tuple[str, str]]:
         """
@@ -286,28 +305,7 @@ class MerkleAuditTrail:
         if leaf_index < 0 or leaf_index >= len(self._leaf_hashes):
             raise IndexError("Leaf index out of bounds")
 
-        proof: List[Tuple[str, str]] = []
-        current_level = list(self._leaf_hashes)
-        idx = leaf_index
-
-        while len(current_level) > 1:
-            next_level = []
-            for i in range(0, len(current_level), 2):
-                left = current_level[i]
-                right = current_level[i + 1] if i + 1 < len(current_level) else left
-
-                if i == idx or i + 1 == idx:
-                    if idx % 2 == 0:
-                        proof.append((right, "right"))
-                    else:
-                        proof.append((left, "left"))
-
-                node_data = b"\x01" + bytes.fromhex(left) + bytes.fromhex(right)
-                next_level.append(hashlib.sha256(node_data).hexdigest())
-
-            idx //= 2
-            current_level = next_level
-
+        _, proof = self._build_root_and_proof(self._leaf_hashes, leaf_index=leaf_index)
         return proof
 
     @staticmethod
@@ -333,20 +331,30 @@ class MerkleAuditTrail:
             return False
         return MerkleAuditTrail._safe_digest_eq(current, expected_root)
 
+    @classmethod
+    def _compute_root_for_hashes(cls, leaf_hashes: Sequence[str]) -> str:
+        root, _ = cls._build_root_and_proof(leaf_hashes)
+        return root
+
     @staticmethod
-    def _compute_root_for_hashes(leaf_hashes: Sequence[str]) -> str:
-        if not leaf_hashes:
-            return hashlib.sha256(b"").hexdigest()
-        current_level = list(leaf_hashes)
-        while len(current_level) > 1:
-            next_level = []
-            for i in range(0, len(current_level), 2):
-                left = current_level[i]
-                right = current_level[i + 1] if i + 1 < len(current_level) else left
-                node_data = b"\x01" + bytes.fromhex(left) + bytes.fromhex(right)
-                next_level.append(hashlib.sha256(node_data).hexdigest())
-            current_level = next_level
-        return current_level[0]
+    def _compute_signed_tree_head_from_root(
+        root: str,
+        tree_size: int,
+        signing_key: bytes = b"rfchunt-rfc6962-sth-v1",
+        *,
+        timestamp_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        ts_ms = int(timestamp_ms if timestamp_ms is not None else int(time.time() * 1000))
+        canonical = f"rfc6962_sth_v1|{tree_size}|{ts_ms}|{root}".encode("utf-8")
+        sig = hmac.new(signing_key, canonical, hashlib.sha256).hexdigest()
+        return {
+            "version": "v1",
+            "tree_size": tree_size,
+            "timestamp_ms": ts_ms,
+            "sha256_root_hash": root,
+            "signature_alg": "HMAC-SHA256",
+            "sth_signature": sig,
+        }
 
     def compute_signed_tree_head(
         self,
@@ -360,17 +368,12 @@ class MerkleAuditTrail:
         """
         root = self.get_merkle_root()
         tree_size = len(self._leaf_hashes)
-        ts_ms = int(timestamp_ms if timestamp_ms is not None else int(time.time() * 1000))
-        canonical = f"rfc6962_sth_v1|{tree_size}|{ts_ms}|{root}".encode("utf-8")
-        sig = hmac.new(signing_key, canonical, hashlib.sha256).hexdigest()
-        return {
-            "version": "v1",
-            "tree_size": tree_size,
-            "timestamp_ms": ts_ms,
-            "sha256_root_hash": root,
-            "signature_alg": "HMAC-SHA256",
-            "sth_signature": sig,
-        }
+        return self._compute_signed_tree_head_from_root(
+            root,
+            tree_size,
+            signing_key=signing_key,
+            timestamp_ms=timestamp_ms,
+        )
 
     @staticmethod
     def verify_signed_tree_head(
@@ -397,27 +400,34 @@ class MerkleAuditTrail:
         expected_sig = hmac.new(signing_key, canonical, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected_sig.encode("ascii"), provided_bytes)
 
-    def generate_consistency_proof(self, first_size: int) -> Dict[str, Any]:
+    def generate_consistency_proof(
+        self,
+        first_size: int,
+        *,
+        second_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Generates an append-only consistency proof showing that the first `first_size`
         leaves of this tree hash to `first_root` and are an unmodified prefix of the
         current tree of size `second_size`.
         """
         second_size = len(self._leaf_hashes)
-        if first_size < 0 or first_size > second_size:
+        if isinstance(first_size, bool) or not isinstance(first_size, int) or first_size < 0 or first_size > second_size:
             raise ValueError(f"Invalid first_size {first_size} for tree of size {second_size}")
         prefix_hashes = list(self._leaf_hashes[:first_size])
         suffix_hashes = list(self._leaf_hashes[first_size:])
         first_root = self._compute_root_for_hashes(prefix_hashes)
-        second_root = self.get_merkle_root()
+        resolved_second_root = second_root if second_root is not None else self.get_merkle_root()
         return {
             "first_size": first_size,
             "second_size": second_size,
             "first_root": first_root,
-            "second_root": second_root,
+            "second_root": resolved_second_root,
             "prefix_leaf_hashes": prefix_hashes,
             "append_leaf_hashes": suffix_hashes,
         }
+
+    _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
     @classmethod
     def verify_consistency_proof(
@@ -429,14 +439,35 @@ class MerkleAuditTrail:
         proof: Dict[str, Any],
     ) -> bool:
         """Verifies that `first_root` (size `first_size`) is a strict prefix of `second_root` (size `second_size`)."""
-        if not isinstance(proof, dict) or first_size < 0 or first_size > second_size:
+        if (
+            isinstance(first_size, bool)
+            or isinstance(second_size, bool)
+            or not isinstance(first_size, int)
+            or not isinstance(second_size, int)
+            or not isinstance(proof, dict)
+            or first_size < 0
+            or first_size > second_size
+        ):
             return False
-        prefix_hashes = list(proof.get("prefix_leaf_hashes") or [])
-        suffix_hashes = list(proof.get("append_leaf_hashes") or [])
+        raw_prefix = proof.get("prefix_leaf_hashes")
+        raw_suffix = proof.get("append_leaf_hashes")
+        if raw_prefix is None:
+            raw_prefix = []
+        if raw_suffix is None:
+            raw_suffix = []
+        if not isinstance(raw_prefix, (list, tuple)) or not isinstance(raw_suffix, (list, tuple)):
+            return False
+        prefix_hashes = list(raw_prefix)
+        suffix_hashes = list(raw_suffix)
         if len(prefix_hashes) != first_size or (len(prefix_hashes) + len(suffix_hashes)) != second_size:
             return False
-        computed_first = cls._compute_root_for_hashes(prefix_hashes)
-        computed_second = cls._compute_root_for_hashes(prefix_hashes + suffix_hashes)
+        if any(not isinstance(h, str) or not cls._SHA256_HEX_RE.fullmatch(h) for h in prefix_hashes + suffix_hashes):
+            return False
+        try:
+            computed_first = cls._compute_root_for_hashes(prefix_hashes)
+            computed_second = cls._compute_root_for_hashes(prefix_hashes + suffix_hashes)
+        except (TypeError, ValueError):
+            return False
         return cls._safe_digest_eq(computed_first, first_root) and cls._safe_digest_eq(
             computed_second, second_root
         )
@@ -510,10 +541,9 @@ class MerkleAuditTrail:
         self._trajectory_tree_indices.append(tree_index)
         self._leaf_hashes.append(leaf_hash)
 
-        merkle_root = self.get_merkle_root()
-        inclusion_proof = self.generate_proof(tree_index)
-        sth = self.compute_signed_tree_head()
+        merkle_root, inclusion_proof = self._build_root_and_proof(self._leaf_hashes, leaf_index=tree_index)
         tree_size = len(self._leaf_hashes)
+        sth = self._compute_signed_tree_head_from_root(merkle_root, tree_size)
         self._checkpoints.append(
             {
                 "tree_size": tree_size,
@@ -556,9 +586,8 @@ class MerkleAuditTrail:
         stored_hash = self._leaf_hashes[tree_idx]
         hash_matches_tree = self._safe_digest_eq(recomputed_leaf_hash, stored_hash)
 
-        current_root = self.get_merkle_root()
+        current_root, inclusion_proof = self._build_root_and_proof(self._leaf_hashes, leaf_index=tree_idx)
         current_size = len(self._leaf_hashes)
-        inclusion_proof = self.generate_proof(tree_idx)
         inclusion_verified = bool(
             hash_matches_tree
             and self.verify_proof(recomputed_leaf_hash, inclusion_proof, current_root)
@@ -585,7 +614,7 @@ class MerkleAuditTrail:
             else:
                 first_size = 0
 
-        consistency_proof = self.generate_consistency_proof(first_size)
+        consistency_proof = self.generate_consistency_proof(first_size, second_root=current_root)
         consistency_verified = self.verify_consistency_proof(
             first_size,
             consistency_proof["first_root"],
@@ -916,7 +945,7 @@ class MerkleProofLedger(MerkleAuditTrail):
     ) -> bool:
         """Verifies append-only consistency from `first_size` to current tree size."""
         current_size = len(self._leaf_hashes)
-        if first_size < 0 or first_size > current_size:
+        if isinstance(first_size, bool) or not isinstance(first_size, int) or first_size < 0 or first_size > current_size:
             return False
         proof = self.generate_consistency_proof(first_size)
         expected_first = str(first_root) if first_root is not None else str(proof["first_root"])
