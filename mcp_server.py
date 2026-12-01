@@ -612,6 +612,7 @@ class TerminatorMCPServer:
                         "ensemble_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of free ensemble tools"},
                         "enable_diff_review": {"type": "boolean", "default": False, "description": "Opt-in free local-Ollama git diff security review"},
                         "enable_compliance_map": {"type": "boolean", "default": True, "description": "Export SOC2/ISO27001/HIPAA/GDPR compliance evidence JSON"},
+                        "enable_pqc_cbom": {"type": "boolean", "default": True, "description": "Run Module 24 Quantum-Ready CBOM (CycloneDX 1.6) & Hybrid PQC Scanner (Python AST + Semgrep Crypto AST + X.509 + IBM CBOMkit/PQShield + Live TLS 1.3 ML-KEM probe)"},
                         "panel_models": {"type": "array", "items": {"type": "string"}, "description": "Optional N-model panel for ModelFusion voting"},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default, zero HackerOne bounty gates) or 'hackerone' (enforces all 5 HackerOne gates + HIGH/CRITICAL floor + pre-hunt email RL ingestion)"},
                         "program_meta": {"type": "object", "description": "Optional HackerOne program metadata (used when scan_profile='hackerone')"},
@@ -671,6 +672,25 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_pqc_cbom_scan",
+                "description": "[Module 24: Quantum-Ready CBOM & Hybrid PQC Scanner] Generates a CycloneDX 1.6 Cryptography Bill of Materials (cbom.cdx.json), runs Python AST + custom Semgrep cryptographic AST rules + X.509 certificate horizon checks + native IBM Quantum Safe/CBOMkit & PQShield wrappers + live RFC 8446 / FIPS 203 TLS 1.3 ML-KEM hybrid key-exchange wire probing, and correlates static-vs.-live PQC drift.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local code folder or repository path to inspect (alias for repo)"},
+                        "repo": {"type": "string", "description": "Repository directory path to inspect"},
+                        "path": {"type": "string", "description": "Specific file or folder path to inspect"},
+                        "host": {"type": "string", "description": "Optional live TLS host to probe for NIST FIPS 203 hybrid key exchange (X25519MLKEM768) & X.509 cert horizon"},
+                        "port": {"type": "integer", "default": 443, "description": "Target TLS port (default: 443)"},
+                        "authorized": {"type": "boolean", "default": False, "description": "Explicit authorization flag for live non-loopback TLS hosts (SSRF/metadata blocks always enforced)"},
+                        "enable_semgrep_crypto": {"type": "boolean", "default": True, "description": "Run custom multi-language Semgrep cryptographic AST rules"},
+                        "enable_live_tls": {"type": "boolean", "default": True, "description": "Probe live TLS handshake key-exchange when host is provided"},
+                        "enable_external_cbom": {"type": "boolean", "default": True, "description": "Auto-discover native IBM Quantum Safe/CBOMkit & PQShield CLIs if installed"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                    },
+                },
+            },
+            {
                 "name": "mantis_scan_all",
                 "description": "[Alias for run_all_scans] Runs all RFCHunt + Google Mantis scanners against repo/path and/or remote host with mandatory ModelFusion + Abliterated models.",
                 "inputSchema": {
@@ -717,6 +737,7 @@ class TerminatorMCPServer:
                         "ensemble_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of free ensemble tools"},
                         "enable_diff_review": {"type": "boolean", "default": False, "description": "Opt-in free local-Ollama git diff security review"},
                         "enable_compliance_map": {"type": "boolean", "default": True, "description": "Export SOC2/ISO27001/HIPAA/GDPR compliance evidence JSON"},
+                        "enable_pqc_cbom": {"type": "boolean", "default": True, "description": "Run Module 24 Quantum-Ready CBOM (CycloneDX 1.6) & Hybrid PQC Scanner (Python AST + Semgrep Crypto AST + X.509 + IBM CBOMkit/PQShield + Live TLS 1.3 ML-KEM probe)"},
                         "panel_models": {"type": "array", "items": {"type": "string"}, "description": "Optional N-model panel for ModelFusion voting"},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default) or 'hackerone'"},
                         "program_meta": {"type": "object", "description": "Optional HackerOne program metadata"},
@@ -1946,6 +1967,7 @@ class TerminatorMCPServer:
             ensemble_tools = self._parse_str_list(args, "ensemble_tools", None)
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
+            enable_pqc_cbom = bool(self._parse_strict_bool(args, "enable_pqc_cbom", True))
             panel_models = self._parse_str_list(args, "panel_models", None)
             from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
 
@@ -2063,6 +2085,7 @@ class TerminatorMCPServer:
                     ensemble_tools=ensemble_tools,
                     enable_diff_review=enable_diff_review,
                     enable_compliance_map=enable_compliance_map,
+                    enable_pqc_cbom=enable_pqc_cbom,
                     panel_models=panel_models,
                     scan_profile=eff_scan_profile,
                     program_meta=raw_program_meta,
@@ -2161,6 +2184,53 @@ class TerminatorMCPServer:
             reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             with _suppress_stdout_to_stderr():
                 return DynamicStrideThreatEngine.analyze_repository(resolved, reports_dir=_Path(reports_dir))
+
+        elif name == "run_pqc_cbom_scan":
+            self._reject_shell_execution(args)
+            from engine.pqc_cbom_scanner import run_pqc_cbom_scan
+
+            folder_arg = self._parse_strict_str(args, "folder", None)
+            repo = self._parse_strict_str(args, "repo", None) or folder_arg
+            path = self._parse_strict_str(args, "path", None)
+            remote_host = self._parse_strict_str(args, "host", None)
+            remote_port = int(self._parse_strict_int(args, "port", 443, min_val=1, max_val=65535) or 443)
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            enable_semgrep_crypto = bool(self._parse_strict_bool(args, "enable_semgrep_crypto", True))
+            enable_live_tls = bool(self._parse_strict_bool(args, "enable_live_tls", True))
+            enable_external_cbom = bool(self._parse_strict_bool(args, "enable_external_cbom", True))
+            reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+
+            if remote_host is not None:
+                self._authorize_mcp_target(
+                    remote_host,
+                    port=remote_port,
+                    use_tls=True,
+                    authorized=authorized,
+                )
+            else:
+                TargetAuthorizationGate.check_rate_limit()
+
+            resolved_local: Optional[str] = None
+            if repo or path or not remote_host:
+                raw_target = str(repo or path or ".")
+                if "\x00" in raw_target:
+                    raise ValueError("Invalid target path containing NUL byte.")
+                resolved = os.path.abspath(raw_target)
+                if not os.path.exists(resolved):
+                    return {"error": f"Target path does not exist: {resolved}"}
+                resolved_local = resolved
+
+            with _suppress_stdout_to_stderr():
+                return run_pqc_cbom_scan(
+                    target_path=resolved_local,
+                    host=remote_host,
+                    port=remote_port,
+                    authorized=authorized,
+                    reports_dir=reports_dir,
+                    enable_semgrep_crypto=enable_semgrep_crypto,
+                    enable_live_tls=enable_live_tls,
+                    enable_external_cbom=enable_external_cbom,
+                )
 
         elif name == "artex_run_attack_chain":
             self._reject_shell_execution(args)

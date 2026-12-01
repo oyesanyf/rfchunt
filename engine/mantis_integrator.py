@@ -3959,6 +3959,10 @@ def run_unified_all_scans(
     apk_path: Optional[str] = None,
     android_package: Optional[str] = None,
     android_adb_reverse: bool = False,
+    enable_pqc_cbom: bool = True,
+    pqc_cbom_semgrep: bool = True,
+    pqc_cbom_live_tls: bool = True,
+    pqc_cbom_external: bool = True,
     scan_profile: str = "general",
     program_meta: Optional[Dict[str, Any]] = None,
     policy_text: str = "",
@@ -4445,6 +4449,55 @@ def run_unified_all_scans(
         "total_findings": 0,
         "findings": [],
     }
+    pqc_cbom_res: Dict[str, Any] = {
+        "tool_id": "pqc_cbom",
+        "status": "disabled" if not enable_pqc_cbom else "pending",
+        "mode": "hybrid_static_ast_semgrep_cbom_live_tls",
+        "scorecard": {},
+        "cbom_summary": {},
+        "engines": {},
+        "live_tls_probes": [],
+        "report_files": {},
+        "total_findings": 0,
+        "findings": [],
+    }
+
+    def _run_pqc_cbom_task(scan_root: Optional[str]) -> Dict[str, Any]:
+        if not enable_pqc_cbom:
+            return dict(pqc_cbom_res)
+        try:
+            from engine.pqc_cbom_scanner import QuantumReadyCBOMScanner
+
+            tls_hosts: List[Tuple[str, int]] = []
+            if has_remote and pqc_cbom_live_tls:
+                for rh, rp, r_tls in resolved_targets:
+                    if r_tls or int(rp or 0) in (443, 8443, 9443) or use_tls is not False:
+                        tls_hosts.append((str(rh), int(rp or 443)))
+            return QuantumReadyCBOMScanner.run(
+                target_path=scan_root if has_local else None,
+                hosts=tls_hosts or None,
+                authorized=bool(authorized),
+                reports_dir=str(out_dir),
+                enable_semgrep_crypto=bool(pqc_cbom_semgrep),
+                enable_live_tls=bool(pqc_cbom_live_tls and bool(tls_hosts)),
+                enable_external_cbom=bool(pqc_cbom_external),
+                use_native_binaries=not (offline_or_ci or _approval_deny or in_test_env),
+                offline=bool(offline_or_ci or strict_offline),
+            )
+        except Exception as exc:
+            return {
+                "tool_id": "pqc_cbom",
+                "status": "error",
+                "mode": "hybrid_static_ast_semgrep_cbom_live_tls",
+                "error": str(exc),
+                "scorecard": {},
+                "cbom_summary": {},
+                "engines": {},
+                "live_tls_probes": [],
+                "report_files": {},
+                "total_findings": 0,
+                "findings": [],
+            }
 
     def _run_droid_llm_hunter_task(scan_root: Optional[str]) -> Dict[str, Any]:
         if enable_droid_llm_hunter is False:
@@ -4492,7 +4545,7 @@ def run_unified_all_scans(
             # Avoid duplicating engines already run by --all's dedicated lanes unless explicitly requested
             eff_disabled = set(ensemble_disabled_tools or ())
             req_low = {str(t).strip().lower() for t in (ensemble_tools or ())}
-            for dup_tid in ("mantis", "aiscan", "raptor", "rea", "artex", "phi", "droid_llm_hunter"):
+            for dup_tid in ("mantis", "aiscan", "raptor", "rea", "artex", "phi", "droid_llm_hunter", "pqc_cbom"):
                 if not req_low or dup_tid not in req_low:
                     eff_disabled.add(dup_tid)
             return orch.run_free_scanners(
@@ -4945,7 +4998,7 @@ def run_unified_all_scans(
             }
 
     remote_probe_corpus: List[Dict[str, Any]] = _build_remote_probes() if has_remote else []
-    fut_mantis = fut_aiscan = fut_raptor_local = fut_rea = fut_verif_inv = fut_arxiv_detect = fut_last30days = fut_phi = fut_ensemble = fut_dlh = None
+    fut_mantis = fut_aiscan = fut_raptor_local = fut_rea = fut_verif_inv = fut_arxiv_detect = fut_last30days = fut_phi = fut_ensemble = fut_dlh = fut_pqc_cbom = None
     fut_raptor_remote = fut_prober = fut_ruler = fut_harness = fut_oracle = fut_h2_desync = None
     rea_local_root = str(rea_target) if rea_target else (local_target_path if has_local else None)
     def _run_mantis_task(scan_root: str) -> Dict[str, Any]:
@@ -4980,6 +5033,8 @@ def run_unified_all_scans(
                 fut_ensemble = pool.submit(_run_ensemble_local_task, local_target_path)
         if enable_droid_llm_hunter is not False and (has_local or apk_path or android_package or enable_droid_llm_hunter is True):
             fut_dlh = pool.submit(_run_droid_llm_hunter_task, local_target_path if has_local else None)
+        if enable_pqc_cbom and (has_local or has_remote):
+            fut_pqc_cbom = pool.submit(_run_pqc_cbom_task, local_target_path if has_local else None)
         if enable_rea and rea_local_root:
             fut_rea = pool.submit(_run_rea_local_task, rea_local_root)
         if has_remote and clean_host:
@@ -5010,6 +5065,8 @@ def run_unified_all_scans(
             ensemble_run_res = fut_ensemble.result()
         if fut_dlh is not None:
             droid_llm_hunter_res = fut_dlh.result()
+        if fut_pqc_cbom is not None:
+            pqc_cbom_res = fut_pqc_cbom.result()
         if fut_rea is not None:
             rea_res = fut_rea.result()
         if fut_raptor_remote is not None:
@@ -5589,6 +5646,7 @@ def run_unified_all_scans(
                     ("ArxivSecurityBridge", "ARXIV-FIND", arxiv_research_res.get("findings") or []),
                     ("Last30DaysSecuritySkills", "SKILL30D-FIND", last30days_skills_res.get("findings") or []),
                     ("PreflightDiscovery", "PREFLIGHT-FIND", preflight_res.get("findings") or []),
+                    ("Module-24-QuantumReadyCBOM", "PQC-CBOM-FIND", pqc_cbom_res.get("findings") or []),
                     ("FreeOSSEnsemble", "ENSEMBLE-FIND", ensemble_run_res.get("findings") or []),
                     ("Module-21-REA", "REA-FIND", rea_res.get("findings") or []),
                     ("ActiveFlawProber", "PROBER-FIND", prober_res.get("findings") or []),
@@ -6162,6 +6220,23 @@ def run_unified_all_scans(
                 "poe_level": min(2, int(dlhf.get("poe_level", 1) or 1)),
             })
 
+    for qf in (pqc_cbom_res.get("findings") if isinstance(pqc_cbom_res, dict) else []) or []:
+        if isinstance(qf, dict):
+            raw_aggregated_findings.append({
+                **qf,
+                "rule_id": qf.get("rule_id", "PQC-CBOM-001"),
+                "title": qf.get("title", "Quantum-Ready CBOM / PQC Finding"),
+                "severity": str(qf.get("severity", "MEDIUM")).upper(),
+                "cwe": qf.get("cwe", "CWE-327"),
+                "file_path": qf.get("file_path") or target_path,
+                "line_number": int(qf.get("line_number", 1) or 1),
+                "description": qf.get("description", ""),
+                "remediation": qf.get("remediation", "Migrate to NIST FIPS 203/204/205 (ML-KEM / ML-DSA / SLH-DSA) and AES-256-GCM."),
+                "scanner": qf.get("scanner", "Module-24-QuantumReadyCBOM"),
+                "evidence_lane": qf.get("evidence_lane", "DETERMINISTIC_STATIC"),
+                "poe_level": int(qf.get("poe_level", 2) or 2),
+            })
+
     # Lossless Zero-Skip Intelligent Ensemble Consensus across EVERY raw finding (dropped_count == 0)
     ensemble_finalized: Dict[str, Any] = {
         "zero_findings_dropped": True,
@@ -6198,6 +6273,12 @@ def run_unified_all_scans(
                     "status": str(droid_llm_hunter_res.get("status", "skipped_no_android_surface")),
                     "mode": str(droid_llm_hunter_res.get("filter_mode", "conditional_android")),
                     "total_findings": int(droid_llm_hunter_res.get("total_findings", 0) or 0),
+                },
+                "pqc_cbom": {
+                    "status": str(pqc_cbom_res.get("status", "disabled")),
+                    "mode": str(pqc_cbom_res.get("mode", "hybrid_static_ast_semgrep_cbom_live_tls")),
+                    "total_findings": int(pqc_cbom_res.get("total_findings", 0) or 0),
+                    "report_files": pqc_cbom_res.get("report_files") or {},
                 },
             }
             ensemble_finalized = _ens_orch.finalize_lossless_artifacts(
@@ -6783,6 +6864,9 @@ def run_unified_all_scans(
             "droid_llm_hunter": {
                 k: v for k, v in droid_llm_hunter_res.items() if k != "findings"
             },
+            "pqc_cbom": {
+                k: v for k, v in pqc_cbom_res.items() if k != "findings"
+            },
             "free_oss_ensemble": {
                 "enabled": bool(enable_ensemble),
                 "total_findings": int(ensemble_run_res.get("total_findings", 0) or 0),
@@ -6827,6 +6911,15 @@ def run_unified_all_scans(
             "artifacts": preflight_res.get("artifacts") or {},
             "total_findings": int(preflight_res.get("total_findings", 0) or 0),
         },
+        "cbom": {
+            "status": pqc_cbom_res.get("status", "disabled"),
+            "scorecard": pqc_cbom_res.get("scorecard") or {},
+            "cbom_summary": pqc_cbom_res.get("cbom_summary") or {},
+            "engines": pqc_cbom_res.get("engines") or {},
+            "live_tls_probes": pqc_cbom_res.get("live_tls_probes") or [],
+            "report_files": pqc_cbom_res.get("report_files") or {},
+            "total_findings": int(pqc_cbom_res.get("total_findings", 0) or 0),
+        },
         "findings": aggregated_findings,
         "chains": artex_res.get("chains") or [],
         "chains_synthesized": artex_res.get("chains_synthesized", len(artex_res.get("chains") or [])),
@@ -6853,6 +6946,7 @@ def run_unified_all_scans(
             "rea_sarif": (rea_res.get("report_files") or {}).get("sarif", "") if isinstance(rea_res.get("report_files"), dict) else "",
             "preflight_checklist_json": (preflight_res.get("artifacts") or {}).get("json", "") if isinstance(preflight_res.get("artifacts"), dict) else "",
             "preflight_checklist_md": (preflight_res.get("artifacts") or {}).get("markdown", "") if isinstance(preflight_res.get("artifacts"), dict) else "",
+            **(pqc_cbom_res.get("report_files") or {}),
             **(ensemble_finalized.get("report_files") or {}),
             **extra_report_files,
         },
@@ -6880,6 +6974,7 @@ def run_unified_all_scans(
         f"Mantis Findings: {mantis_res.get('total_findings', 0)} (Reproduced: {mantis_res.get('reproduced_count', 0)}, Patched Verified: {mantis_res.get('patched_verified_count', 0)})",
         f"aiscan AI Findings: {aiscan_res.get('total_findings', 0)}",
         f"RAPTOR SAST/PQC/SCA/Web Findings: {len(raptor_res.get('findings') or [])}",
+        f"Module 24 Quantum-Ready CBOM & Hybrid PQC: {pqc_cbom_res.get('total_findings', 0)} findings | Readiness: {(pqc_cbom_res.get('scorecard') or {}).get('quantum_readiness_score', '-')}/100 ({(pqc_cbom_res.get('scorecard') or {}).get('readiness_tier', pqc_cbom_res.get('status', 'disabled'))}) | CBOM Components: {(pqc_cbom_res.get('cbom_summary') or {}).get('total_components', 0)}",
         f"Module 21 REA Surface/Bundle Findings: {rea_res.get('total_findings', 0)} (Routes: {rea_res.get('total_endpoints', 0)}, AI Sinks: {rea_res.get('total_ai_sinks', 0)}, IPC: {rea_res.get('total_ipc_channels', 0)})",
         f"ARTEX Attack Chains: {artex_res.get('chains_synthesized', 0)} synthesized (Verified: {artex_res.get('exploits_verified', 0)}, Max Hops: {artex_res.get('max_hop_count', 0)}, Goal Proven: {artex_res.get('goal_proven', False)}, Traces: {artex_res.get('worker_traces_count', 0)})",
         f"Prompt Smuggling Probes Synthesized: {smuggle_res.get('probes_generated', 0)}",

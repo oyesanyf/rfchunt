@@ -93,6 +93,7 @@ ALL_MODES = [
     "deep-audit", "deep_audit",
     "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
     "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
+    "pqc-cbom", "pqc_cbom", "cbom", "quantum", "quantum-scan",
     "rogue-ai-eval", "rogue_ai_eval", "rogue-ai-replay", "rogue_ai_replay", "rogue-ai-live-sim", "rogue_ai_live_sim",
     "doctor", "standalone-doctor", "standalone_doctor",
 ]
@@ -821,6 +822,10 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--no-artex", dest="no_artex", action="store_true", default=False, help="Disable Module 17 ARTEX adapter during standalone --ensemble")
     parser.add_argument("--no-formal", dest="no_formal", action="store_true", default=False, help="Disable Z3 SMT + Lean 4 formal verification adapters during --ensemble / --all")
     parser.add_argument("--no-stride", dest="no_stride", action="store_true", default=False, help="Disable Dynamic STRIDE Threat Model & Attack Trees during --ensemble / --all")
+    parser.add_argument("--pqc-cbom", "--cbom", "--quantum-scan", dest="enable_pqc_cbom_flag", action="store_true", default=False, help="Run standalone Module 24 Quantum-Ready CBOM (CycloneDX 1.6) & Hybrid PQC Scanner (Python AST + Semgrep Crypto AST + X.509 + IBM CBOMkit/PQShield + Live TLS 1.3 ML-KEM wire prober) on --folder and/or authorized --host")
+    parser.add_argument("--no-pqc-cbom", dest="no_pqc_cbom", action="store_true", default=False, help="Disable Module 24 Quantum-Ready CBOM & Hybrid PQC scanner during --all / --ensemble")
+    parser.add_argument("--no-semgrep-crypto", dest="no_semgrep_crypto", action="store_true", default=False, help="Skip native Semgrep custom cryptographic AST ruleset during Module 24 CBOM/PQC scanning")
+    parser.add_argument("--no-pqc-live-tls", dest="no_pqc_live_tls", action="store_true", default=False, help="Skip live TLS 1.3 PQC hybrid key-exchange wire probing during Module 24 CBOM/PQC scanning")
     parser.add_argument("--formal", "--lean", "--lean4", "--z3", dest="enable_formal_flag", action="store_true", default=False, help="Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder")
     parser.add_argument("--stride", "--threat-model", dest="enable_stride_flag", action="store_true", default=False, help="Run standalone Dynamic STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees report on --folder")
     parser.add_argument("--diff-review", dest="enable_diff_review", action="store_true", default=False, help="Opt-in git diff security review (Claude CLI / local Ollama MIT rubric)")

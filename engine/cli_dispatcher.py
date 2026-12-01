@@ -110,6 +110,10 @@ _MODE_ALIASES = {
     "rogue_ai_eval": "rogue-ai-eval",
     "rogue_ai_replay": "rogue-ai-replay",
     "rogue_ai_live_sim": "rogue-ai-live-sim",
+    "pqc_cbom": "pqc-cbom",
+    "cbom": "pqc-cbom",
+    "quantum": "pqc-cbom",
+    "quantum-scan": "pqc-cbom",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -133,7 +137,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "hackerone_tickets", "hackerone_queue", "hackerone_programs", "hackerone_score_drafts",
     "hackerone_ticket_state", "hackerone_seed_inventory",
     "serve_ui", "network_lifecycle", "dry_run", "enable_ensemble_flag", "enable_formal_flag",
-    "enable_stride_flag", "folder", "repo",
+    "enable_stride_flag", "enable_pqc_cbom_flag", "folder", "repo",
     "standalone_doctor", "list_standalone_tools", "call_standalone_tool", "android_studio_status",
     "run_proof_oracle", "cisco_scan_skill", "cisco_scan_mcp", "audit_skill_path",
     "verify_repair_python", "list_arxiv_detectors", "list_last30days_skills",
@@ -241,7 +245,7 @@ def _dispatch_dry_run(
                 "enable_artex", "enable_prompt_smuggle", "enable_raptor",
                 "raptor_status", "raptor_findings", "raptor_setup",
                 "harness2_report", "dream_benchmark", "enable_rea_only",
-                "enable_ensemble_flag", "enable_formal_flag", "enable_stride_flag",
+                "enable_ensemble_flag", "enable_formal_flag", "enable_stride_flag", "enable_pqc_cbom_flag",
             )
         )
     ):
@@ -375,6 +379,10 @@ def _dispatch_mode_commands(
 
     if (getattr(args, "enable_stride_flag", False) or active_mode in ("stride", "threat-model")) and not getattr(args, "run_all_scans", False):
         _dispatch_lazy_cmd("cmd_stride", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_pqc_cbom_flag", False) or active_mode == "pqc-cbom") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_pqc_cbom", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
 
     if (getattr(args, "enable_ensemble_flag", False) or active_mode == "ensemble") and not getattr(args, "run_all_scans", False):

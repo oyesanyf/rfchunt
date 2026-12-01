@@ -177,6 +177,14 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "docker_required": False,
         "description": "OpenPipe ART local GRPO/vLLM LoRA trainer (auto-scales 16GB QLoRA -> 24GB LoRA -> 48GB+ multi-rollout; falls back to export_only or remote ServerlessBackend on CPU-only hosts)",
     },
+    "cbomkit_docker": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 2.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 4.0,
+        "docker_required": True,
+        "description": "IBM Quantum Safe / CBOMkit-theia Docker CBOM scanner (falls back to native Python/Semgrep CycloneDX 1.6 CBOM engine on non-Docker/low-RAM hosts)",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
@@ -831,6 +839,11 @@ class IntelligentEnsemblePlanner:
                 "raptor",
                 True,
                 f"Files={len(files)}; Module 15 RAPTOR native Python/Semgrep/Docker SAST, PQC & SCA.",
+            ),
+            (
+                "pqc_cbom",
+                True,
+                f"Files={len(files)}; Module 24 Quantum-Ready CBOM (CycloneDX 1.6) + Semgrep Crypto AST + X.509 + IBM CBOMkit/PQShield + Live TLS PQC KEM scanner.",
             ),
             (
                 "rea",
@@ -3472,6 +3485,7 @@ class ScannerRegistry:
         RegisteredScanner("skillspector", "NVIDIA SkillSpector", "Apache-2.0", "ai_skill_security", True),
         RegisteredScanner("mantis", "Module 20 Google Mantis AST/Taint & CVSS", "Apache-2.0", "sast_threat_model", True),
         RegisteredScanner("raptor", "Module 15 RAPTOR SAST/PQC/SCA", "MIT", "sast_pqc_sca", True),
+        RegisteredScanner("pqc_cbom", "Module 24 Quantum-Ready CBOM (CycloneDX 1.6) & Hybrid PQC Scanner", "Apache-2.0", "pqc_cbom_crypto", True),
         RegisteredScanner("rea", "Module 21 REA JS/TS/Electron Surface Analyzer", "MIT", "frontend_surface", True),
         RegisteredScanner("phi", "Module 22 HIPAA Safe Harbor PHI/PII ZK Redactor", "Apache-2.0", "phi_privacy", True),
         RegisteredScanner("artex", "Module 17 BaaRai/ARTEX Dual-Graph Attack Chainer", "Apache-2.0", "attack_chaining", True),
@@ -3668,6 +3682,34 @@ class EnsembleConsensusEngine:
         }
 
 
+class PqcCbomNativeAdapter:
+    """First-class Module 24 adapter running CycloneDX 1.6 CBOM + Semgrep Crypto AST + X.509 + External CBOM + Live TLS PQC."""
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        reports_dir: Path,
+        host: Optional[str] = None,
+        port: int = 443,
+        authorized: bool = False,
+        offline: bool = False,
+        use_native_binary: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        from engine.pqc_cbom_scanner import QuantumReadyCBOMScanner
+
+        return QuantumReadyCBOMScanner.run(
+            target_path,
+            host=host,
+            port=port,
+            authorized=authorized,
+            reports_dir=str(reports_dir),
+            use_native_binaries=use_native_binary,
+            offline=offline,
+        )
+
+
 class DroidLLMHunterAdapter:
     """Conditional native adapter for `roomkangali/droid-llm-hunter` + Android Studio SDK."""
 
@@ -3835,6 +3877,14 @@ class EnsembleOrchestrator:
             tasks["mantis"] = lambda: MantisNativeAdapter.run(target_path, reports_dir=self.reports_dir)
         if "raptor" in enabled_ids:
             tasks["raptor"] = lambda: RaptorNativeAdapter.run(target_path, use_native_binary=allow_native)
+        if "pqc_cbom" in enabled_ids:
+            tasks["pqc_cbom"] = lambda: PqcCbomNativeAdapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+                authorized=authorized,
+                offline=is_offline,
+                use_native_binary=allow_native,
+            )
         if "rea" in enabled_ids:
             tasks["rea"] = lambda: ReaNativeAdapter.run(target_path, reports_dir=self.reports_dir, use_native_binary=allow_native)
         if "phi" in enabled_ids:
@@ -4066,6 +4116,10 @@ class EnsembleOrchestrator:
         if isinstance(stride_st, dict) and isinstance(stride_st.get("report_files"), dict):
             for sk, sv in stride_st["report_files"].items():
                 report_files[f"stride_{sk}"] = str(sv)
+        pqc_cbom_st = merged_statuses.get("pqc_cbom")
+        if isinstance(pqc_cbom_st, dict) and isinstance(pqc_cbom_st.get("report_files"), dict):
+            for pk, pv in pqc_cbom_st["report_files"].items():
+                report_files[pk] = str(pv)
         if "formal_z3" in merged_statuses or "formal_lean4" in merged_statuses:
             try:
                 fv_path = self.reports_dir / "formal_verification_report.json"
@@ -4273,6 +4327,7 @@ __all__ = [
     "LocalDiffSecurityReviewer",
     "MantisNativeAdapter",
     "PhiNativeAdapter",
+    "PqcCbomNativeAdapter",
     "ProjectDiscoveryHostNativeAdapter",
     "PyritDefensiveEvalAdapter",
     "RESOURCE_BUDGET_PROFILES",

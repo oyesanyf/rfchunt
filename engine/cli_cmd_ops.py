@@ -641,6 +641,10 @@ def cmd_dry_run_plan(
                 "Module-19-PromptSmuggling",
             ]
         )
+        if not getattr(args, "no_pqc_cbom", False):
+            planned_modules.append(
+                "Module-24-QuantumReadyCBOM(CycloneDX1.6+SemgrepCryptoAST+X509+CBOMkit+PQShield+LiveTLS-MLKEM)"
+            )
         if not getattr(args, "no_ensemble", False):
             planned_modules.append(
                 "IntelligentFreeOSSEnsemble(Trivy+TruffleHog+Infisical+SemgrepOSS+SkillSpector+CloudflareLedger+ComplianceMapper|zero-skip)"
@@ -651,6 +655,10 @@ def cmd_dry_run_plan(
         )
     elif getattr(args, "preflight_only", False) or active_mode == "preflight":
         planned_modules.append("Module-23-PreflightDiscovery(14-Categories+PQC+HackerOne+SafeSkills)")
+    elif getattr(args, "enable_pqc_cbom_flag", False) or active_mode in ("pqc-cbom", "pqc_cbom", "cbom", "quantum", "quantum-scan"):
+        planned_modules.append(
+            "Module-24-QuantumReadyCBOM(CycloneDX1.6+SemgrepCryptoAST+X509+CBOMkit+PQShield+LiveTLS-MLKEM)"
+        )
     if getattr(args, "enable_phi", False) or active_mode == "phi":
         planned_modules.append("Module-22-PhiScanner(Presidio+GLiNER+RedactX-v3)")
     if getattr(args, "deep_audit", False) or active_mode in ("deep-audit", "deep_audit") or getattr(args, "proxy_target", None):

@@ -1624,6 +1624,70 @@ def cmd_stride(args: Any) -> Dict[str, Any]:
     return res
 
 
+def cmd_pqc_cbom(args: Any) -> Dict[str, Any]:
+    """Runs standalone Module 24 Quantum-Ready CBOM (CycloneDX 1.6) & Hybrid PQC Scanner on `--folder` and/or authorized `--host`."""
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.pqc_cbom_scanner import run_pqc_cbom_scan
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None) or getattr(args, "target_arg", None)
+    host = getattr(args, "host", None) or getattr(args, "target", None)
+    if not repo and not host:
+        repo = "."
+    raw_port = getattr(args, "port", None)
+    explicit_dests = getattr(args, "_explicit_cli_dests", set())
+    port = int(raw_port) if ("port" in explicit_dests and raw_port is not None) else 443
+    out_dir = getattr(args, "output_dir", None) or "reports"
+
+    res = run_pqc_cbom_scan(
+        target_path=str(repo) if repo else None,
+        host=str(host) if host else None,
+        port=port,
+        authorized=bool(getattr(args, "authorized", False)),
+        reports_dir=str(out_dir),
+        enable_semgrep_crypto=not bool(getattr(args, "no_semgrep_crypto", False)),
+        enable_live_tls=not bool(getattr(args, "no_pqc_live_tls", False)),
+    )
+    if as_json:
+        render_json(res)
+        return res
+
+    sc = res.get("scorecard") or {}
+    cbom_s = res.get("cbom_summary") or {}
+    rfiles = res.get("report_files") or {}
+    render_kv_panel(
+        "RFCHunt Module 24: Quantum-Ready CBOM & Hybrid PQC Scanner",
+        {
+            "Target": res.get("target_label", str(repo or host)),
+            "Quantum Readiness Score": f"{sc.get('quantum_readiness_score', 0)}/100 ({sc.get('readiness_tier', 'UNKNOWN')})",
+            "HNDL Risk / CNSA 2.0": f"{sc.get('hndl_risk_level', '-')} / {sc.get('cnsa_2_0_compliance', '-')}",
+            "NIST IR 8547 Status": str(sc.get("nist_ir_8547_status", "-")),
+            "CycloneDX 1.6 CBOM Assets": f"{cbom_s.get('total_components', 0)} components (Shor-vuln: {sc.get('shor_vulnerable_assets', 0)}, NIST PQC: {sc.get('nist_pqc_finalized_assets', 0)})",
+            "Live TLS Probes": f"{sc.get('live_tls_endpoints_probed', 0)} probed (PQC hybrid supported: {sc.get('live_tls_pqc_hybrid_supported', False)})",
+            "Total Findings (Zero Dropped)": str(res.get("total_findings", 0)),
+            "CycloneDX 1.6 CBOM": rfiles.get("cbom_cdx_json", "-"),
+            "Markdown Report": rfiles.get("pqc_cbom_md", "-"),
+            "SARIF Report": rfiles.get("pqc_cbom_sarif", "-"),
+            "Elapsed": f"{res.get('elapsed_sec', 0)}s",
+        },
+        plain=plain,
+    )
+    rows = [
+        [
+            str(f.get("severity", "INFO")),
+            str(f.get("rule_id", ""))[:32],
+            str(f.get("algorithm", "-"))[:22],
+            f"L{f.get('nist_quantum_security_level', 0)}",
+            f"{Path(str(f.get('file_path', ''))).name}:{f.get('line_number', 1)}",
+        ]
+        for f in (res.get("findings") or [])[:25]
+    ]
+    if rows:
+        render_table("Quantum-Ready CBOM & PQC Findings", ["Severity", "Rule ID", "Algorithm", "Q-Lvl", "Location"], rows, as_json=False, plain=plain)
+    return res
+
+
 def _resolve_cli_scan_profile(args: Any) -> Tuple[str, Optional[Dict[str, Any]], str]:
     """
     Resolves `(scan_profile, program_meta, policy_text)` from CLI arguments.
@@ -2033,6 +2097,9 @@ def cmd_all(args):
             "apk_path": getattr(args, "apk_path", None),
             "android_package": getattr(args, "android_package", None),
             "android_adb_reverse": bool(getattr(args, "android_adb_reverse", False)),
+            "enable_pqc_cbom": not bool(getattr(args, "no_pqc_cbom", False)),
+            "pqc_cbom_semgrep": not bool(getattr(args, "no_semgrep_crypto", False)),
+            "pqc_cbom_live_tls": not bool(getattr(args, "no_pqc_live_tls", False)),
             "scan_profile": _all_scan_profile,
             "program_meta": _all_program_meta,
             "policy_text": _all_policy_text,
@@ -2388,6 +2455,8 @@ def cmd_all(args):
         if res["report_files"].get("poc_index_md"):
             print(f"    PoC Triage Index    : {res['report_files'].get('poc_index_md')}")
         print(f"    Combined JSON       : {res['report_files'].get('combined_json')}")
+        if res["report_files"].get("cbom_cdx_json"):
+            print(f"    CycloneDX 1.6 CBOM  : {res['report_files'].get('cbom_cdx_json')}")
         if res["report_files"].get("combined_csv"):
             print(f"    Combined CSV        : {res['report_files'].get('combined_csv')}")
         if res["report_files"].get("advisories"):
@@ -2429,7 +2498,7 @@ def cmd_all(args):
 
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride']

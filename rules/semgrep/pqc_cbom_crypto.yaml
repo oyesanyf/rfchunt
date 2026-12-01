@@ -1,0 +1,356 @@
+rules:
+  # ============================================================================
+  # RFCHunt Module 24: Dedicated Quantum-Ready CBOM & PQC Cryptographic AST Rules
+  # Covers Python, JavaScript/TypeScript, Go, Rust, Java, and C/C++.
+  # Metadata fields feed directly into CycloneDX 1.6 CBOM generation.
+  # ============================================================================
+
+  # ----------------------------------------------------------------------------
+  # 1. Quantum-Vulnerable Asymmetric Key Generation (Shor's Algorithm — Level 0)
+  # ----------------------------------------------------------------------------
+  - id: rfchunt-pqc-py-rsa-keygen
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable RSA key generation detected (Shor's algorithm; NIST IR 8547
+      deprecates classical RSA after 2030 and disallows after 2035). Plan hybrid PQC
+      migration to NIST FIPS 203 (ML-KEM) / FIPS 204 (ML-DSA).
+    pattern-either:
+      - pattern: rsa.generate_private_key(...)
+      - pattern: RSA.generate(...)
+      - pattern: cryptography.hazmat.primitives.asymmetric.rsa.generate_private_key(...)
+      - pattern: Crypto.PublicKey.RSA.generate(...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: RSA
+      primitive: pke
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547 / FIPS 203 / FIPS 204"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-py-ecc-keygen
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable classical Elliptic Curve key generation (ECDSA/ECDH/Ed25519/X25519)
+      detected. Classical ECC is vulnerable to Shor's algorithm (HNDL risk for key exchange);
+      migrate key exchange to hybrid X25519MLKEM768 (FIPS 203) and long-lived signatures to ML-DSA (FIPS 204).
+    pattern-either:
+      - pattern: ec.generate_private_key(...)
+      - pattern: Ed25519PrivateKey.generate()
+      - pattern: Ed448PrivateKey.generate()
+      - pattern: X25519PrivateKey.generate()
+      - pattern: X448PrivateKey.generate()
+      - pattern: ecdsa.SigningKey.generate(...)
+      - pattern: ECC.generate(...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: ECC
+      primitive: key-agree
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547 / FIPS 203 / FIPS 204"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-py-dh-dsa-keygen
+    languages: [python]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable finite-field Diffie-Hellman / DSA key generation detected
+      (Shor's algorithm; NIST IR 8547 deprecation). Migrate to NIST FIPS 203 (ML-KEM)
+      or FIPS 204 (ML-DSA).
+    pattern-either:
+      - pattern: dh.generate_parameters(...)
+      - pattern: dsa.generate_private_key(...)
+      - pattern: DSA.generate(...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: DH-DSA
+      primitive: key-agree
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-js-classical-keygen
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable classical asymmetric key generation in JavaScript/TypeScript
+      (RSA/EC/Ed25519/X25519/DSA/DH). Evaluate HNDL exposure and adopt hybrid ML-KEM / ML-DSA.
+    pattern-either:
+      - pattern: $CRYPTO.generateKeyPair("rsa", ...)
+      - pattern: $CRYPTO.generateKeyPair("rsa-pss", ...)
+      - pattern: $CRYPTO.generateKeyPair("ec", ...)
+      - pattern: $CRYPTO.generateKeyPair("ed25519", ...)
+      - pattern: $CRYPTO.generateKeyPair("x25519", ...)
+      - pattern: $CRYPTO.generateKeyPair("dsa", ...)
+      - pattern: $CRYPTO.generateKeyPair("dh", ...)
+      - pattern: $CRYPTO.generateKeyPairSync("rsa", ...)
+      - pattern: $CRYPTO.generateKeyPairSync("ec", ...)
+      - pattern: $CRYPTO.generateKeyPairSync("ed25519", ...)
+      - pattern: $CRYPTO.generateKeyPairSync("x25519", ...)
+      - pattern: $CRYPTO.generateKeyPairSync("dsa", ...)
+      - pattern: '$CRYPTO.subtle.generateKey({name: "RSA-OAEP", ...}, ...)'
+      - pattern: '$CRYPTO.subtle.generateKey({name: "RSASSA-PKCS1-v1_5", ...}, ...)'
+      - pattern: '$CRYPTO.subtle.generateKey({name: "RSA-PSS", ...}, ...)'
+      - pattern: '$CRYPTO.subtle.generateKey({name: "ECDSA", ...}, ...)'
+      - pattern: '$CRYPTO.subtle.generateKey({name: "ECDH", ...}, ...)'
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: Classical-Asymmetric-JS
+      primitive: pke
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547 / FIPS 203 / FIPS 204"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-go-classical-keygen
+    languages: [go]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable classical asymmetric key generation in Go (crypto/rsa, crypto/ecdsa,
+      crypto/ed25519, crypto/ecdh). Consider hybrid ML-KEM (crypto/mlkem or cloudflare/circl).
+    pattern-either:
+      - pattern: rsa.GenerateKey(...)
+      - pattern: ecdsa.GenerateKey(...)
+      - pattern: ed25519.GenerateKey(...)
+      - pattern: ecdh.X25519().GenerateKey(...)
+      - pattern: ecdh.P256().GenerateKey(...)
+      - pattern: ecdh.P384().GenerateKey(...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: Classical-Asymmetric-Go
+      primitive: pke
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547 / FIPS 203 / FIPS 204"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-java-classical-keygen
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable Java KeyPairGenerator classical algorithm (RSA/EC/DSA/DH/Ed25519/X25519).
+      Plan migration to ML-KEM / ML-DSA (JEP 496/497 or BouncyCastle FIPS 203/204).
+    pattern-either:
+      - pattern: KeyPairGenerator.getInstance("RSA", ...)
+      - pattern: KeyPairGenerator.getInstance("RSA")
+      - pattern: KeyPairGenerator.getInstance("EC", ...)
+      - pattern: KeyPairGenerator.getInstance("EC")
+      - pattern: KeyPairGenerator.getInstance("DSA", ...)
+      - pattern: KeyPairGenerator.getInstance("DSA")
+      - pattern: KeyPairGenerator.getInstance("DH", ...)
+      - pattern: KeyPairGenerator.getInstance("DH")
+      - pattern: KeyPairGenerator.getInstance("Ed25519")
+      - pattern: KeyPairGenerator.getInstance("X25519")
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: Classical-Asymmetric-Java
+      primitive: pke
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547 / FIPS 203 / FIPS 204"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-c-classical-keygen
+    languages: [c, cpp]
+    severity: WARNING
+    message: >-
+      Quantum-vulnerable OpenSSL classical key generation in C/C++ (RSA/EC/DH).
+      Upgrade to OpenSSL 3.5+ EVP_PKEY ML-KEM / ML-DSA or liboqs hybrid providers.
+    pattern-either:
+      - pattern: RSA_generate_key_ex(...)
+      - pattern: RSA_generate_key(...)
+      - pattern: EC_KEY_new_by_curve_name(...)
+      - pattern: DH_generate_parameters_ex(...)
+      - pattern: EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, ...)
+      - pattern: EVP_PKEY_CTX_new_id(EVP_PKEY_EC, ...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: Classical-Asymmetric-C
+      primitive: pke
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "NIST IR 8547 / FIPS 203 / FIPS 204"
+      cnsa2_status: non_compliant
+
+  # ----------------------------------------------------------------------------
+  # 2. Broken Classical & Grover-Halved Symmetric / Hash Primitives
+  # ----------------------------------------------------------------------------
+  - id: rfchunt-pqc-weak-symmetric-cipher
+    languages: [python, javascript, typescript, java, go]
+    severity: ERROR
+    message: >-
+      Broken or weak symmetric cipher / ECB mode detected (DES/3DES/RC4/Blowfish/ECB).
+      Replace immediately with AES-256-GCM (NIST Quantum Security Level 5 / CNSA 2.0)
+      or ChaCha20-Poly1305.
+    pattern-either:
+      - pattern: algorithms.TripleDES(...)
+      - pattern: algorithms.ARC4(...)
+      - pattern: algorithms.Blowfish(...)
+      - pattern: modes.ECB()
+      - pattern: DES.new(...)
+      - pattern: DES3.new(...)
+      - pattern: ARC4.new(...)
+      - pattern: $CRYPTO.createCipheriv("des-ecb", ...)
+      - pattern: $CRYPTO.createCipheriv("des-ede3-cbc", ...)
+      - pattern: $CRYPTO.createCipheriv("rc4", ...)
+      - pattern: $CRYPTO.createCipheriv("aes-128-ecb", ...)
+      - pattern: $CRYPTO.createCipheriv("aes-256-ecb", ...)
+      - pattern: Cipher.getInstance("DES/...")
+      - pattern: Cipher.getInstance("DESede/...")
+      - pattern: Cipher.getInstance("RC4")
+      - pattern: Cipher.getInstance("AES/ECB/...")
+      - pattern: des.NewCipher(...)
+      - pattern: des.NewTripleDESCipher(...)
+      - pattern: rc4.NewCipher(...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: Weak-Symmetric-Cipher
+      primitive: block-cipher
+      quantum_security_level: 0
+      shor_vulnerable: false
+      grover_halved: true
+      nist_standard: "NIST SP 800-131A / CNSA 2.0"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-weak-hash-md5-sha1
+    languages: [python, javascript, typescript, java, go]
+    severity: ERROR
+    message: >-
+      Cryptographically broken hash function (MD5/SHA-1) detected. Replace with
+      SHA-384 or SHA-512 (CNSA 2.0 / NIST Quantum Level 5) or SHA-256/SHA3-256.
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+      - pattern: hashes.MD5()
+      - pattern: hashes.SHA1()
+      - pattern: $CRYPTO.createHash("md5")
+      - pattern: $CRYPTO.createHash("sha1")
+      - pattern: MessageDigest.getInstance("MD5")
+      - pattern: MessageDigest.getInstance("SHA-1")
+      - pattern: md5.New()
+      - pattern: sha1.New()
+      - pattern: md5.Sum(...)
+      - pattern: sha1.Sum(...)
+    metadata:
+      cwe: "CWE-328: Use of Weak Hash"
+      cbom_asset_type: algorithm
+      algorithm: MD5-SHA1
+      primitive: hash
+      quantum_security_level: 0
+      shor_vulnerable: false
+      grover_halved: true
+      nist_standard: "NIST SP 800-131A / CNSA 2.0"
+      cnsa2_status: non_compliant
+
+  - id: rfchunt-pqc-grover-aes128
+    languages: [javascript, typescript]
+    severity: INFO
+    message: >-
+      AES-128 provides ~64-bit post-quantum security under Grover's algorithm (NIST Level 1)
+      and does not meet CNSA 2.0 AES-256 requirements. Upgrade symmetric keys to AES-256-GCM
+      for long-lived secrets.
+    pattern-either:
+      - pattern: $CRYPTO.createCipheriv("aes-128-gcm", ...)
+      - pattern: $CRYPTO.createCipheriv("aes-128-cbc", ...)
+      - pattern: $CRYPTO.createCipheriv("aes-128-ctr", ...)
+    metadata:
+      cwe: "CWE-326: Inadequate Encryption Strength"
+      cbom_asset_type: algorithm
+      algorithm: AES-128
+      primitive: ae
+      quantum_security_level: 1
+      shor_vulnerable: false
+      grover_halved: true
+      nist_standard: "CNSA 2.0 (recommends AES-256)"
+      cnsa2_status: transition_only
+
+  # ----------------------------------------------------------------------------
+  # 3. Deprecated TLS Protocol Versions & Classical-Only TLS Configuration
+  # ----------------------------------------------------------------------------
+  - id: rfchunt-pqc-deprecated-tls-protocol
+    languages: [python, javascript, typescript, go, java]
+    severity: ERROR
+    message: >-
+      Deprecated TLS protocol version (SSLv2/SSLv3/TLS 1.0/TLS 1.1) detected;
+      incapable of TLS 1.3 hybrid post-quantum key exchange (X25519MLKEM768).
+      Enforce TLS 1.3 minimum with hybrid PQC groups.
+    pattern-either:
+      - pattern: ssl.PROTOCOL_TLSv1
+      - pattern: ssl.PROTOCOL_TLSv1_1
+      - pattern: ssl.TLSVersion.TLSv1
+      - pattern: ssl.TLSVersion.TLSv1_1
+      - pattern: tls.VersionTLS10
+      - pattern: tls.VersionTLS11
+      - pattern: SSLContext.getInstance("TLSv1")
+      - pattern: SSLContext.getInstance("TLSv1.1")
+      - pattern: SSLContext.getInstance("SSLv3")
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: protocol
+      algorithm: TLS-Legacy
+      primitive: protocol
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "RFC 8996 / RFC 8446"
+      cnsa2_status: non_compliant
+
+  # ----------------------------------------------------------------------------
+  # 4. Pre-Finalization Draft PQC & PQC Implementation Defects
+  # ----------------------------------------------------------------------------
+  - id: rfchunt-pqc-draft-kyber-dilithium-upgrade
+    languages: [python, javascript, typescript, go, java]
+    severity: WARNING
+    message: >-
+      Pre-finalization NIST PQC draft algorithm name detected (Kyber/Dilithium/X25519Kyber768Draft00).
+      Upgrade to finalized NIST FIPS 203 (ML-KEM / X25519MLKEM768) and FIPS 204 (ML-DSA)
+      parameters and domain separation to ensure wire interoperability and standard compliance.
+    pattern-either:
+      - pattern: oqs.KeyEncapsulation("Kyber512", ...)
+      - pattern: oqs.KeyEncapsulation("Kyber768", ...)
+      - pattern: oqs.KeyEncapsulation("Kyber1024", ...)
+      - pattern: oqs.Signature("Dilithium2", ...)
+      - pattern: oqs.Signature("Dilithium3", ...)
+      - pattern: oqs.Signature("Dilithium5", ...)
+    metadata:
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      cbom_asset_type: algorithm
+      algorithm: Draft-Kyber-Dilithium
+      primitive: kem
+      quantum_security_level: 3
+      shor_vulnerable: false
+      nist_standard: "FIPS 203 / FIPS 204 (upgrade from Round 3 draft)"
+      cnsa2_status: transition_only
+
+  - id: rfchunt-pqc-hybrid-classical-downgrade-flag
+    languages: [python, javascript, typescript]
+    severity: ERROR
+    message: >-
+      Hybrid PQC configuration explicitly enables classical-only downgrade/fallback,
+      exposing sessions to active MitM Harvest-Now-Decrypt-Later (HNDL) downgrade attacks.
+    pattern-either:
+      - pattern: allow_classical_fallback = True
+      - pattern: fallback_to_classical = True
+      - pattern: pqc_optional = True
+      - pattern: ignore_pq_failure = True
+      - pattern: hybrid_downgrade_allowed = True
+    metadata:
+      cwe: "CWE-757: Selection of Less-Secure Algorithm During Negotiation"
+      cbom_asset_type: protocol
+      algorithm: Hybrid-PQC-Downgrade
+      primitive: kem
+      quantum_security_level: 0
+      shor_vulnerable: true
+      nist_standard: "draft-ietf-tls-hybrid-design"
+      cnsa2_status: non_compliant
