@@ -1227,7 +1227,7 @@ class GmailHackerOneRLFeedbackEngine:
             tickets = store.list_tickets(limit=500)
             by_remote: Dict[str, Dict[str, Any]] = {}
             for t in tickets:
-                rid = str(t.get("remote_id") or "").lstrip("#").strip()
+                rid = str(t.get("remote_report_id") or t.get("remote_id") or "").lstrip("#").strip()
                 if rid:
                     by_remote[rid] = t
             for ev in events:
@@ -1242,8 +1242,8 @@ class GmailHackerOneRLFeedbackEngine:
                 store.transition_state(
                     str(t_row["draft_id"]),
                     target_state,
-                    note=f"Synced from Gmail H1 outcome={ev.outcome_state} tags={','.join(ev.failure_tags)}",
-                    remote_id=f"#{ev.report_id}",
+                    reason=f"Synced from Gmail H1 outcome={ev.outcome_state} tags={','.join(ev.failure_tags)}",
+                    remote_report_id=f"#{ev.report_id}",
                 )
                 updated += 1
         except Exception:
@@ -1575,6 +1575,99 @@ def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict
         return {"available": False, "dream_rsi_weight_adjustments": {}}
 
 
+def run_pre_hunt_h1_email_rl_sync(
+    *,
+    reports_dir: Union[str, Path] = "reports",
+    dry_run: bool = False,
+    max_messages: int = 30,
+    mail_source: str = "auto",
+    mail_path: Optional[Union[str, Path]] = None,
+    token_file: Optional[Union[str, Path]] = None,
+    standalone: Optional[bool] = None,
+    offline: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Mandatory read-only pre-hunt HackerOne email rule & RL ingestion hook.
+
+    - Invoked BEFORE scanning/hunting in all HackerOne hunt entrypoints (and NEVER
+      in regular `general` scans).
+    - When `dry_run=True`, performs zero network calls and zero disk writes.
+    - Degrades gracefully when `RFCHUNT_OFFLINE=1`, credentials are absent, or
+      any transport error occurs so hunting never crashes.
+    """
+    rep_dir = Path(reports_dir) if reports_dir else Path("reports")
+    state_path = rep_dir / "rl_calibration" / "gmail_h1_rl_state.json"
+    if dry_run:
+        priors = load_live_gmail_rl_priors(rep_dir)
+        return {
+            "status": "dry_run_skipped",
+            "source_mode": "dry_run",
+            "read_only": True,
+            "events_parsed": 0,
+            "new_events_ingested": 0,
+            "tickets_backfilled": 0,
+            "calibration_state_path": str(state_path),
+            "priors": priors,
+            "dream_rsi_weight_adjustments": dict(priors.get("dream_rsi_weight_adjustments") or {}),
+            "side_effects": {"network_packets_sent": 0, "filesystem_mutations": 0},
+        }
+
+    try:
+        engine = GmailHackerOneRLFeedbackEngine(reports_dir=rep_dir)
+        sync_res = engine.sync_and_export(
+            max_messages=max_messages,
+            mail_source=mail_source,
+            mail_path=mail_path,
+            token_file=token_file,
+            standalone=standalone,
+            offline=offline,
+            write_artifacts=True,
+        )
+        priors = load_live_gmail_rl_priors(rep_dir)
+        cal_state = sync_res.get("calibration_state") if isinstance(sync_res.get("calibration_state"), dict) else {}
+        weights = dict(
+            sync_res.get("dream_rsi_weight_adjustments")
+            or cal_state.get("dream_rsi_weight_adjustments")
+            or priors.get("dream_rsi_weight_adjustments")
+            or {}
+        )
+        if not priors.get("available") and weights:
+            priors = {
+                "available": True,
+                "updated_at_utc": str(cal_state.get("updated_at_utc") or ""),
+                "total_events_ingested": int(cal_state.get("total_events_ingested", 0) or 0),
+                "outcome_counts": cal_state.get("outcome_counts") or {},
+                "failure_tag_counts": cal_state.get("failure_tag_counts") or {},
+                "dream_rsi_weight_adjustments": weights,
+            }
+        return {
+            "status": str(sync_res.get("status") or "completed"),
+            "source_mode": str(sync_res.get("source_mode") or mail_source),
+            "read_only": True,
+            "events_parsed": int(sync_res.get("events_parsed", 0) or 0),
+            "new_events_ingested": int(sync_res.get("new_events_ingested", 0) or 0),
+            "tickets_backfilled": int(sync_res.get("tickets_backfilled", 0) or 0),
+            "calibration_state_path": str(sync_res.get("calibration_state_path") or engine.state_path),
+            "priors": priors,
+            "dream_rsi_weight_adjustments": weights,
+            "error": sync_res.get("error"),
+        }
+    except Exception as exc:
+        priors = load_live_gmail_rl_priors(rep_dir)
+        return {
+            "status": "error_non_fatal",
+            "source_mode": str(mail_source or "auto"),
+            "read_only": True,
+            "events_parsed": 0,
+            "new_events_ingested": 0,
+            "tickets_backfilled": 0,
+            "calibration_state_path": str(state_path),
+            "priors": priors,
+            "dream_rsi_weight_adjustments": dict(priors.get("dream_rsi_weight_adjustments") or {}),
+            "error": str(exc),
+        }
+
+
 __all__ = [
     "DEFAULT_STANDALONE_GMAIL_TOKEN_PATH",
     "GMAIL_READONLY_SCOPE",
@@ -1590,5 +1683,6 @@ __all__ = [
     "get_available_email_rl_backends",
     "load_live_gmail_rl_priors",
     "parse_gmail_h1_message",
+    "run_pre_hunt_h1_email_rl_sync",
     "run_standalone_gmail_oauth_setup",
 ]

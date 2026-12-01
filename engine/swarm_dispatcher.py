@@ -1659,8 +1659,14 @@ def execute_dispatch(
             target_modes = set(target.modes) if target.modes_explicit else {backend}
             resolved_backend = _resolve_target_backend(backend, target)
             if resolved_backend == "all":
+                from engine.cli_cmd_scanners import _resolve_cli_scan_profile
                 from engine.mantis_integrator import DEFAULT_ABLITERATED_MODEL, run_unified_all_scans
 
+                swarm_scan_profile, swarm_program_meta, swarm_policy_text = (
+                    _resolve_cli_scan_profile(extra_args)
+                    if extra_args is not None
+                    else ("general", None, "")
+                )
                 db_all = Database(str(ws.db_path))
                 try:
                     preferred_model = (
@@ -1703,6 +1709,9 @@ def execute_dispatch(
                         docker_network=config.runtime.docker_network,
                         enable_rea=not bool(getattr(extra_args, "no_rea", False)),
                         auto_install_tools=bool(getattr(extra_args, "auto_install", True)),
+                        scan_profile=swarm_scan_profile,
+                        program_meta=swarm_program_meta,
+                        policy_text=swarm_policy_text,
                     )
                     _persist_dispatch_all_facts(db_all, task_id=target_task_id, target=target, res=res)
                 finally:

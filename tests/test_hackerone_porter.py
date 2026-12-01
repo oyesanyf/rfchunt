@@ -220,7 +220,7 @@ def test_mission_control_hackerone_preview_endpoint(tmp_path: Path) -> None:
             "deterministic_static_findings": [
                 {
                     "rule_id": "INV-ALG-MISSING-SHELL-STARTUP-DENY",
-                    "severity": "MEDIUM",
+                    "severity": "HIGH",
                     "evidence_lane": "DETERMINISTIC_STATIC",
                     "scanner": "VerificationInversionHunter",
                     "cwe": "CWE-732",
@@ -272,13 +272,14 @@ def test_mission_control_hackerone_preview_endpoint(tmp_path: Path) -> None:
 
         h1_req = urllib.request.Request(
             f"{base}/api/hackerone/preview",
-            data=json.dumps({"program_handle": "anthropic-vdp", "min_severity": "medium"}).encode("utf-8"),
+            data=json.dumps({"program_handle": "anthropic-vdp"}).encode("utf-8"),
             headers=tok_hdr,
             method="POST",
         )
         with urllib.request.urlopen(h1_req, timeout=5.0) as h1_resp:
             assert h1_resp.status == 200
             body = json.loads(h1_resp.read().decode("utf-8"))
+            assert body["min_severity_enforced"] == "high"
             assert body["eligible_drafts_count"] == 1
             assert body["rejected_findings_count"] == 1
             assert body["drafts"][0]["source_rule_id"] == "INV-ALG-MISSING-SHELL-STARTUP-DENY"
@@ -381,14 +382,15 @@ def test_hackerone_autonomous_runner_enforces_roe_redacts_phi_and_supports_dry_r
         policy_text_override="Cap automated traffic at 2 requests per second with X-HackerOne: <username>. Disclose use of AI tools.",
         researcher_username="alice_h1",
         enable_phi_scan=True,
-        min_severity="medium",
         dry_run=False,
     )
     assert live_res["status"] == "autonomous_workflow_completed"
+    assert live_res["min_severity_enforced"] == "high"
     pr = live_res["program_results"][0]
     assert pr["roe_compliance"]["max_rps"] == 2.0
     assert "X-HackerOne: alice_h1" in pr["roe_compliance"]["required_headers"]
     port_r = pr["port_result"]
+    assert port_r["min_severity_enforced"] == "high"
     assert port_r["eligible_drafts_count"] >= 1
     first_draft = port_r["drafts"][0]
     assert first_draft["ai_disclosure_included"] is True
@@ -559,7 +561,7 @@ def test_hackerone_signal_and_safe_harbor_exclusion_filter() -> None:
         {
             "rule_id": "HDR-01",
             "title": "Missing Content-Security-Policy security header",
-            "severity": "MEDIUM",
+            "severity": "HIGH",
             "evidence_lane": "DETERMINISTIC_STATIC",
             "scanner": "Semgrep",
             "file_path": "src/http/middleware.py",
@@ -593,7 +595,7 @@ def test_hackerone_signal_and_safe_harbor_exclusion_filter() -> None:
         {
             "rule_id": "GQL-01",
             "title": "GraphQL introspection enabled on public endpoint",
-            "severity": "MEDIUM",
+            "severity": "HIGH",
             "evidence_lane": "DETERMINISTIC_STATIC",
             "scanner": "Semgrep",
             "file_path": "src/api/schema.py",
@@ -839,4 +841,111 @@ def test_site_draft_mocked_playwright_saves_both_locally_and_on_site_never_submi
     assert res2["browser_session"]["filled_drafts"][0]["site_draft_status"] == (
         "blocked_by_site_cool_off_banner_local_draft_preserved"
     )
+
+
+def test_hackerone_high_critical_floor_blocks_medium_low_info(tmp_path: Path) -> None:
+    """
+    Strictly verifies the HackerOne HIGH/CRITICAL severity floor:
+    INFO, LOW, and MEDIUM findings MUST be blocked from HackerOne filtering, porting,
+    and API submission (even when callers request `min_severity='low'` or `'medium'`).
+    """
+    findings = [
+        {
+            "rule_id": "SEV-INFO-01",
+            "title": "Informational config note",
+            "severity": "INFO",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+            "independent_oracles": ["claim_precondition_ast"],
+            "cwe": "CWE-200",
+            "file_path": "src/config.py",
+            "line_number": 10,
+            "evidence": "debug flag logged",
+        },
+        {
+            "rule_id": "SEV-LOW-01",
+            "title": "Low severity timing variance",
+            "severity": "LOW",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+            "independent_oracles": ["claim_precondition_ast"],
+            "cwe": "CWE-208",
+            "file_path": "src/auth/compare.py",
+            "line_number": 22,
+            "evidence": "non-constant string equality",
+        },
+        {
+            "rule_id": "SEV-MED-01",
+            "title": "Medium severity SSRF candidate",
+            "severity": "MEDIUM",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "independent_oracles": ["runtime_poe_container"],
+            "cwe": "CWE-918",
+            "file_path": "src/net/fetch.py",
+            "line_number": 30,
+            "poe_level": 3,
+            "runtime_poe_verified": True,
+            "evidence": "HTTP 200 SSRF verified",
+        },
+        {
+            "rule_id": "SEV-HIGH-01",
+            "title": "High severity cross-tenant auth bypass",
+            "severity": "HIGH",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "independent_oracles": ["runtime_poe_container"],
+            "cwe": "CWE-287",
+            "file_path": "src/auth/jwt.py",
+            "line_number": 45,
+            "poe_level": 3,
+            "runtime_poe_verified": True,
+            "evidence": "Cross-tenant admin access verified",
+        },
+        {
+            "rule_id": "SEV-CRIT-01",
+            "title": "Critical remote code execution",
+            "severity": "CRITICAL",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "independent_oracles": ["runtime_poe_container"],
+            "cwe": "CWE-78",
+            "file_path": "src/exec/run.py",
+            "line_number": 80,
+            "poe_level": 3,
+            "runtime_poe_verified": True,
+            "evidence": "RCE marker observed in container",
+        },
+    ]
+
+    # Even if caller explicitly passes min_severity="low", floor clamps to "high"
+    eligible, rejected = filter_eligible_findings(findings, program_handle="example-bounty", min_severity="low")
+    assert {f["rule_id"] for f in eligible} == {"SEV-HIGH-01", "SEV-CRIT-01"}
+    rej_map = {r["rule_id"]: r["reason"] for r in rejected}
+    assert rej_map["SEV-INFO-01"] == "below_min_severity(info<high)"
+    assert rej_map["SEV-LOW-01"] == "below_min_severity(low<high)"
+    assert rej_map["SEV-MED-01"] == "below_min_severity(medium<high)"
+
+    # HackerOnePorter.port_findings enforces min_severity_enforced == "high"
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_floor"))
+    port_res = porter.port_findings(findings, program_handle="example-bounty", min_severity="medium", dry_run=True)
+    assert port_res["min_severity_enforced"] == "high"
+    assert port_res["eligible_drafts_count"] == 2
+    assert {d["source_rule_id"] for d in port_res["drafts"]} == {"SEV-HIGH-01", "SEV-CRIT-01"}
+
+    # HackerOneApiClient.submit_report_api rejects < HIGH drafts in both dry_run and live mode
+    camp = HackerOneCampaign(
+        handle="example-bounty",
+        name="Example Bounty",
+        url="https://hackerone.com/example-bounty",
+        submit_url="https://hackerone.com/example-bounty/reports/new",
+    )
+    med_draft = build_hackerone_report_draft(findings[2], camp)
+    client = HackerOneApiClient(username="researcher", api_token="tok_example_123")
+    dry_blk = client.submit_report_api(med_draft, hitl_approved=True, dry_run=True)
+    assert dry_blk["submitted"] is False
+    assert dry_blk["status"] == "blocked_below_hackerone_high_critical_floor"
+    with pytest.raises(PermissionError, match="HIGH or CRITICAL"):
+        client.submit_report_api(med_draft, hitl_approved=True, dry_run=False)
+
 

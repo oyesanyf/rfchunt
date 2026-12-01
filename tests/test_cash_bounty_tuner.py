@@ -337,7 +337,7 @@ def test_trusted_client_and_package_security_disclaimers_prevent_na_reports(tmp_
         {
             "rule_id": "TB-TS-UNENCODED-AUTH-URL-PATH",
             "title": "Unencoded deploymentId path traversal in authenticated fetchRunKey API request",
-            "severity": "MEDIUM",
+            "severity": "HIGH",
             "cwe": "CWE-22",
             "file_path": "packages/world-vercel/src/encryption.ts",
             "poe_level": 2,
@@ -348,3 +348,33 @@ def test_trusted_client_and_package_security_disclaimers_prevent_na_reports(tmp_
     assert ev_sibling.stride_verdict["verdict"] == "CASH_GRADE_BOUNDARY_VIOLATION"
     assert ev_sibling.stride_verdict["na_risk_disclaimer"] == ""
     assert ev_sibling.p_valid == 0.55
+
+
+def test_hackerone_cash_bounty_tuner_enforces_high_critical_severity_floor() -> None:
+    for sev in ("INFO", "LOW", "MEDIUM"):
+        ev = score_finding_cash_ev(
+            {
+                "rule_id": f"FLOOR-{sev}",
+                "title": f"Cross-tenant auth bypass ({sev})",
+                "severity": sev,
+                "cwe": "CWE-287",
+                "file_path": "src/auth/jwt_verify.py",
+                "poe_level": 3,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "runtime_poe_verified": True,
+            },
+            program_meta={"handle": "common_codes", "offers_bounties": True, "avg_bounty_low_usd": 2000, "avg_bounty_high_usd": 3000},
+            cool_off_active=False,
+        )
+        assert ev.p_valid == 0.0
+        assert ev.recommended_route == "GITHUB_HARDENING_PR"
+        assert ev.target_ticket_state == "hardening_pr_only"
+
+    # rank_submission_queue filters out medium/low/info even if marked ready_to_submit
+    ranked = rank_submission_queue([
+        {"draft_id": "D-MED", "state": "ready_to_submit", "severity_rating": "medium", "poc_verified_runtime": 1, "cash_ev_usd": 5000.0},
+        {"draft_id": "D-LOW", "state": "held_cool_off", "severity_rating": "low", "poc_verified_runtime": 1, "cash_ev_usd": 4000.0},
+        {"draft_id": "D-HIGH", "state": "ready_to_submit", "severity_rating": "high", "poc_verified_runtime": 1, "cash_ev_usd": 1200.0},
+        {"draft_id": "D-CRIT", "state": "held_cool_off", "severity_rating": "critical", "poc_verified_runtime": 1, "cash_ev_usd": 2500.0},
+    ])
+    assert [t["draft_id"] for t in ranked] == ["D-HIGH", "D-CRIT"]

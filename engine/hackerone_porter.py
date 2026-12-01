@@ -806,7 +806,7 @@ def compute_finding_fingerprint(finding: Dict[str, Any], program_handle: str) ->
 def filter_eligible_findings(
     findings: Sequence[Dict[str, Any]],
     *,
-    min_severity: str = "medium",
+    min_severity: str = "high",
     max_reports: int = 5,
     submitted_fingerprints: Optional[Sequence[str]] = None,
     program_handle: str = "",
@@ -823,12 +823,14 @@ def filter_eligible_findings(
       - Rejects HackerOne Safe Harbor exclusions (DoS/DDoS/ReDoS, social engineering) and
         standard non-qualifying low-signal categories (missing headers, self-XSS, SPF/DMARC,
         test/fixture paths, and program-specific excluded classes).
-      - Rejects findings below `min_severity`.
+      - Enforces the HackerOne HIGH/CRITICAL-only severity floor (rejects INFO/LOW/MEDIUM).
       - Rejects findings lacking concrete file/line/endpoint location OR concrete evidence/PoC.
       - Rejects already-submitted fingerprints in the local deduplication ledger.
     Returns `(eligible_findings, rejected_with_reasons)`.
     """
-    min_rank = _SEVERITY_RANK.get(str(min_severity or "medium").strip().lower(), 2)
+    requested_rank = _SEVERITY_RANK.get(str(min_severity or "high").strip().lower(), _SEVERITY_RANK["high"])
+    min_rank = max(_SEVERITY_RANK["high"], requested_rank)
+    effective_min_sev = "critical" if min_rank >= _SEVERITY_RANK["critical"] else "high"
     seen_fps = set(submitted_fingerprints or ())
     eligible: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
@@ -929,10 +931,10 @@ def filter_eligible_findings(
                 )
             ).upper()
 
-        # 2. Minimum severity check
+        # 2. Minimum severity check (strict HackerOne HIGH/CRITICAL-only floor)
         sev_low = str(raw.get("severity") or "low").strip().lower()
         if _SEVERITY_RANK.get(sev_low, 0) < min_rank:
-            rejected.append({"rule_id": raw.get("rule_id"), "reason": f"below_min_severity({sev_low}<{min_severity})"})
+            rejected.append({"rule_id": raw.get("rule_id"), "reason": f"below_min_severity({sev_low}<{effective_min_sev})"})
             continue
 
         # 3. Concrete location + concrete PoC/evidence requirement
@@ -1271,6 +1273,7 @@ class HackerOneApiClient:
         `hitl_approved=True`, epistemic status is PROVEN_*, and scope is not out_of_scope.
         """
         eff_cool_off = bool(cool_off_mode or draft_only or draft.draft_only_cool_off or is_cool_off_env_enabled())
+        sev_norm = str(draft.severity_rating or "").strip().lower()
         if dry_run:
             if eff_cool_off:
                 return {
@@ -1280,6 +1283,16 @@ class HackerOneApiClient:
                     "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/reports",
                     "draft_id": draft.draft_id,
                     "program_handle": draft.program_handle,
+                }
+            if sev_norm not in ("high", "critical"):
+                return {
+                    "dry_run": True,
+                    "status": "blocked_below_hackerone_high_critical_floor",
+                    "submitted": False,
+                    "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/reports",
+                    "draft_id": draft.draft_id,
+                    "program_handle": draft.program_handle,
+                    "severity_rating": draft.severity_rating,
                 }
             return {
                 "dry_run": True,
@@ -1292,6 +1305,11 @@ class HackerOneApiClient:
             raise PermissionError(
                 "Refusing HackerOne API submission while cool-off / draft-only mode is active. "
                 "Drafts are preserved locally (and may be saved via browser Save Draft only)."
+            )
+        if sev_norm not in ("high", "critical"):
+            raise PermissionError(
+                f"Refusing HackerOne API submission for severity_rating={draft.severity_rating!r}; "
+                "only HIGH or CRITICAL findings are eligible for HackerOne."
             )
         if not hitl_approved:
             raise PermissionError("Refusing HackerOne API submission without explicit human-in-the-loop approval.")
@@ -2551,7 +2569,7 @@ class HackerOnePorter:
         *,
         program_handle: Optional[str] = None,
         query: str = "",
-        min_severity: str = "medium",
+        min_severity: str = "high",
         max_reports: int = 5,
         use_api: bool = False,
         use_browser: bool = False,
@@ -2571,10 +2589,14 @@ class HackerOnePorter:
         allow_network_dup_check: bool = False,
         dry_run: bool = False,
         wait_for_human_fn: Optional[Callable[[str], str]] = None,
+        rl_priors: Optional[Dict[str, Any]] = None,
+        _skip_pre_hunt_rl_sync: bool = False,
     ) -> Dict[str, Any]:
         """
         Full `--hackerone` porting pipeline with:
+          - Mandatory Read-Only Pre-Hunt Email Rule & RL Ingestion,
           - Strict 4-State Epistemic Gate (blocks REFUTED, UNRESOLVED, LLM-only consensus),
+          - Strict HIGH / CRITICAL-only HackerOne Severity Floor,
           - Precision STRIDE Trust-Boundary & Non-Goal Verification + Cash EV Scorer,
           - HackerOne Safe Harbor & Signal Protection Exclusion Filter,
           - Cool-Off / Draft-Only Mode Lock (hard-blocks API submission & Submit button),
@@ -2588,6 +2610,16 @@ class HackerOnePorter:
                 "Refusing HackerOne API submission while cool-off / draft-only mode is active. "
                 "Use local drafts and/or --hackerone-save-site-draft instead."
             )
+
+        effective_min_sev = "critical" if str(min_severity or "high").strip().lower() == "critical" else "high"
+        from engine.gmail_h1_rl_ingester import load_live_gmail_rl_priors, run_pre_hunt_h1_email_rl_sync
+
+        reports_root = self.output_dir.parent if self.output_dir.name.lower() == "hackerone" else self.output_dir
+        if not _skip_pre_hunt_rl_sync:
+            pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=reports_root, dry_run=dry_run)
+        else:
+            pre_hunt_rl = {"status": "already_synced_by_caller", "read_only": True}
+        eff_rl_priors = rl_priors if rl_priors is not None else (pre_hunt_rl.get("priors") or load_live_gmail_rl_priors(reports_root))
 
         campaign, matches = self.resolve_campaign(
             program_handle=program_handle,
@@ -2610,7 +2642,7 @@ class HackerOnePorter:
         submitted_fps.update(self.ticket_store.get_tracked_fingerprints())
         eligible, rejected = filter_eligible_findings(
             findings,
-            min_severity=min_severity,
+            min_severity=effective_min_sev,
             max_reports=max_reports,
             submitted_fingerprints=sorted(submitted_fps),
             program_handle=campaign.handle,
@@ -2647,6 +2679,7 @@ class HackerOnePorter:
                     allow_network_dup_check=allow_network_dup_check,
                     prior_signatures=filtered_sigs,
                     dry_run=dry_run,
+                    rl_priors=eff_rl_priors,
                 )
                 ev_dict = ev_res.to_dict()
                 verdict = str((ev_dict.get("stride_verdict") or {}).get("verdict") or "")
@@ -2846,6 +2879,9 @@ class HackerOnePorter:
             "anti_slop_gate_enforced": True,
             "epistemic_gate_enforced": bool(strict_epistemic),
             "signal_filter_enforced": bool(enforce_signal_filter),
+            "min_severity_enforced": effective_min_sev,
+            "pre_hunt_email_rl": pre_hunt_rl,
+            "gmail_h1_rl_priors": eff_rl_priors,
             "final_submit_requires_hitl": True,
             "campaign": campaign.to_dict(),
             "policy_rules": campaign.policy_rules,
@@ -2929,7 +2965,7 @@ class HackerOneAutonomousRunner:
         use_browser: bool = False,
         enable_phi_scan: bool = True,
         enable_ensemble: bool = True,
-        min_severity: str = "medium",
+        min_severity: str = "high",
         max_reports: int = 5,
         include_ai_disclosure: bool = False,
         cool_off_mode: bool = False,
@@ -2942,6 +2978,12 @@ class HackerOneAutonomousRunner:
         """Executes the full policy-aware autonomous HackerOne workflow (or safe `--dry-run` plan)."""
         eff_cool_off = bool(cool_off_mode or is_cool_off_env_enabled())
         eff_user = (researcher_username or self.porter.api_client.username or "").strip()
+        effective_min_sev = "critical" if str(min_severity or "high").strip().lower() == "critical" else "high"
+        from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+        reports_root = self.output_dir.parent if self.output_dir.name.lower() == "hackerone" else self.output_dir
+        pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=reports_root, dry_run=dry_run)
+        eff_rl_priors = pre_hunt_rl.get("priors")
         campaigns: List[HackerOneCampaign] = []
         discovery_meta: Dict[str, Any] = {"source": "direct_or_override"}
 
@@ -3043,6 +3085,13 @@ class HackerOneAutonomousRunner:
                     from engine.mantis_integrator import run_unified_all_scans
 
                     scan_out_dir = self.output_dir / f"auto_audit_{camp.handle}"
+                    h1_program_meta = {
+                        "handle": camp.handle,
+                        "name": camp.name,
+                        "offers_bounties": camp.offers_bounties,
+                        "policy_text": camp.policy_text,
+                        "in_scope_repos": list(rules.in_scope_repos),
+                    }
                     scan_res = run_unified_all_scans(
                         repo=str(Path(local_repo_path).resolve()),
                         depth=30,
@@ -3055,6 +3104,10 @@ class HackerOneAutonomousRunner:
                         custom_headers=list(rules.required_headers),
                         user_agent=rules.required_user_agent,
                         max_rps=rules.max_rps,
+                        scan_profile="hackerone",
+                        program_meta=h1_program_meta,
+                        policy_text=camp.policy_text,
+                        _skip_pre_hunt_rl_sync=True,
                     )
                     primary = list(scan_res.get("verified_exploits") or []) + list(
                         scan_res.get("deterministic_static_findings") or []
@@ -3085,6 +3138,13 @@ class HackerOneAutonomousRunner:
                             from engine.mantis_integrator import run_unified_all_scans
 
                             scan_out_dir = self.output_dir / f"auto_audit_{camp.handle}"
+                            h1_program_meta = {
+                                "handle": camp.handle,
+                                "name": camp.name,
+                                "offers_bounties": camp.offers_bounties,
+                                "policy_text": camp.policy_text,
+                                "in_scope_repos": list(rules.in_scope_repos),
+                            }
                             scan_res = run_unified_all_scans(
                                 repo=str(cloned),
                                 depth=30,
@@ -3097,6 +3157,10 @@ class HackerOneAutonomousRunner:
                                 custom_headers=list(rules.required_headers),
                                 user_agent=rules.required_user_agent,
                                 max_rps=rules.max_rps,
+                                scan_profile="hackerone",
+                                program_meta=h1_program_meta,
+                                policy_text=camp.policy_text,
+                                _skip_pre_hunt_rl_sync=True,
                             )
                             primary = list(scan_res.get("verified_exploits") or []) + list(
                                 scan_res.get("deterministic_static_findings") or []
@@ -3130,6 +3194,7 @@ class HackerOneAutonomousRunner:
                         findings=audit_findings,
                         policy_text=camp.policy_text,
                         reports_dir=self.output_dir / f"stride_{camp.handle}",
+                        scan_profile="hackerone",
                     )
                 except Exception:
                     stride_model_res = None
@@ -3138,7 +3203,7 @@ class HackerOneAutonomousRunner:
                 audit_findings,
                 program_handle=camp.handle,
                 query=query,
-                min_severity=min_severity,
+                min_severity=effective_min_sev,
                 max_reports=max_reports,
                 use_api=False,
                 use_browser=(use_browser or save_draft_on_site) and (bool(audit_findings) or dry_run),
@@ -3155,6 +3220,8 @@ class HackerOneAutonomousRunner:
                 stride_model=stride_model_res,
                 dry_run=dry_run,
                 wait_for_human_fn=wait_for_human_fn,
+                rl_priors=eff_rl_priors,
+                _skip_pre_hunt_rl_sync=True,
             )
 
             from engine.proxy_auto_switcher import evaluate_proxy_switch
@@ -3206,6 +3273,9 @@ class HackerOneAutonomousRunner:
             "safe_harbor_roe_enforced": True,
             "epistemic_gate_enforced": bool(strict_epistemic),
             "signal_filter_enforced": bool(enforce_signal_filter),
+            "min_severity_enforced": effective_min_sev,
+            "pre_hunt_email_rl": pre_hunt_rl,
+            "gmail_h1_rl_priors": eff_rl_priors,
             "final_submit_requires_hitl": True,
             "discovery": discovery_meta,
             "programs_evaluated": len(program_results),

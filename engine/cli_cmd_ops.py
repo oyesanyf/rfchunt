@@ -966,7 +966,7 @@ def cmd_hackerone(
             use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
             enable_phi_scan=bool(getattr(args, "enable_phi", False)),
             enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
-            min_severity=str(getattr(args, "hackerone_min_severity", "medium") or "medium"),
+            min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
             max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
             include_ai_disclosure=include_ai_disclosure,
             cool_off_mode=cool_off_mode,
@@ -1031,7 +1031,7 @@ def cmd_hackerone(
         findings,
         program_handle=getattr(args, "hackerone_program", None),
         query=str(getattr(args, "hackerone_query", "") or ""),
-        min_severity=str(getattr(args, "hackerone_min_severity", "medium") or "medium"),
+        min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
         max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
         use_api=bool(getattr(args, "hackerone_api", False) or submit_api),
         use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
@@ -1521,21 +1521,42 @@ def cmd_standalone_tool_shortcut(args) -> bool:
         return True
 
     if getattr(args, "run_proof_oracle", False):
+        from engine.cli_cmd_scanners import _resolve_cli_scan_profile
         from engine.scan_accuracy_gate import ScanAccuracyGate
 
+        eff_profile, eff_pm, eff_pol = _resolve_cli_scan_profile(args)
         if getattr(args, "findings_json", None) and Path(args.findings_json).is_file():
             raw_f = json.loads(Path(args.findings_json).read_text(encoding="utf-8"))
             f_list = raw_f if isinstance(raw_f, list) else (raw_f.get("all_findings") or raw_f.get("findings") or [raw_f])
-            verdicts = [ScanAccuracyGate.evaluate_finding(f) for f in f_list if isinstance(f, dict)]
-            render_json({"status": "completed", "antigravity_required": False, "count": len(verdicts), "verdicts": verdicts})
-        else:
-            render_json(
-                invoke_tool_standalone(
-                    "run_mathematical_proof_oracle",
-                    {"technique": "dolev_yao", "template": "parser_downstream_sink_reachability", "params": {}},
-                    db_path=db_path,
-                )
+            acc_out = ScanAccuracyGate.apply_to_findings(
+                [f for f in f_list if isinstance(f, dict)],
+                program_meta=eff_pm,
+                policy_text=eff_pol,
+                scan_profile=eff_profile,
             )
+            acc_summary = acc_out.get("summary") or {}
+            verdicts = acc_out.get("findings") or []
+            render_json(
+                {
+                    "status": "completed",
+                    "antigravity_required": False,
+                    "scan_profile": acc_summary.get("scan_profile", eff_profile),
+                    "hackerone_gates_applied": bool(acc_summary.get("hackerone_gates_applied", False)),
+                    "summary": acc_summary,
+                    "count": len(verdicts),
+                    "verdicts": verdicts,
+                }
+            )
+        else:
+            oracle_res = invoke_tool_standalone(
+                "run_mathematical_proof_oracle",
+                {"technique": "dolev_yao", "template": "parser_downstream_sink_reachability", "params": {}},
+                db_path=db_path,
+            )
+            if isinstance(oracle_res, dict):
+                oracle_res.setdefault("scan_profile", eff_profile)
+                oracle_res.setdefault("hackerone_gates_applied", eff_profile == "hackerone")
+            render_json(oracle_res)
         return True
 
     if getattr(args, "cisco_scan_skill", None):

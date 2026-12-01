@@ -3074,6 +3074,8 @@ class StrideThreatModelAdapter:
         *,
         prior_findings: Sequence[Dict[str, Any]] = (),
         reports_dir: Optional[Path] = None,
+        scan_profile: str = "general",
+        policy_text: str = "",
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         from engine.stride_engine import DynamicStrideThreatEngine
@@ -3081,7 +3083,9 @@ class StrideThreatModelAdapter:
         doc = DynamicStrideThreatEngine.analyze_repository(
             target_path,
             findings=prior_findings,
+            policy_text=policy_text,
             reports_dir=reports_dir,
+            scan_profile=scan_profile,
         )
         return {
             "tool_id": "stride_threat_model",
@@ -3751,6 +3755,8 @@ class EnsembleOrchestrator:
         auto_install: bool = True,
         offline: Optional[bool] = None,
         use_native_binaries: Optional[bool] = None,
+        scan_profile: str = "general",
+        policy_text: str = "",
     ) -> Dict[str, Any]:
         """Executes all enabled native & local defensive tools in bounded parallel."""
         t0 = time.monotonic()
@@ -3940,6 +3946,8 @@ class EnsembleOrchestrator:
                 target_path,
                 prior_findings=all_findings,
                 reports_dir=self.reports_dir,
+                scan_profile=scan_profile,
+                policy_text=policy_text,
             )
             scanner_results["stride_threat_model"] = stride_res
 
@@ -3979,6 +3987,9 @@ class EnsembleOrchestrator:
         extra_scanner_statuses: Optional[Dict[str, Dict[str, Any]]] = None,
         enable_cloudflare_audit: bool = True,
         enable_compliance_map: bool = True,
+        scan_profile: str = "general",
+        program_meta: Optional[Dict[str, Any]] = None,
+        policy_text: str = "",
     ) -> Dict[str, Any]:
         """
         Runs lossless consensus across ALL raw findings (zero dropped), writes:
@@ -3986,7 +3997,25 @@ class EnsembleOrchestrator:
           - reports/ensemble_report.sarif
           - reports/coverage_ledger.json
           - reports/compliance_evidence.json
+
+        By default (`scan_profile="general"`), HackerOne bug-bounty policy gates
+        are NOT applied. Pass `scan_profile="hackerone"` ONLY for explicit
+        HackerOne / bug-bounty workflows.
         """
+        from engine.scan_accuracy_gate import (
+            SCAN_PROFILE_GENERAL,
+            SCAN_PROFILE_HACKERONE,
+            ScanAccuracyGate,
+            resolve_scan_profile,
+        )
+
+        effective_scan_profile = resolve_scan_profile(
+            scan_profile,
+            program_meta=program_meta,
+            policy_text=policy_text,
+        )
+        hackerone_gates_applied = effective_scan_profile == SCAN_PROFILE_HACKERONE
+
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         consensus = EnsembleConsensusEngine.correlate_lossless(all_raw_findings, target_root=target_root)
         preserved = consensus["all_findings"]
@@ -4000,13 +4029,17 @@ class EnsembleOrchestrator:
         except Exception:
             pass
 
-        scan_accuracy_summary: Dict[str, Any] = {}
+        scan_accuracy_summary: Dict[str, Any] = {
+            "scan_profile": effective_scan_profile,
+            "hackerone_gates_applied": hackerone_gates_applied,
+        }
         try:
-            from engine.scan_accuracy_gate import ScanAccuracyGate
-
             acc_res = ScanAccuracyGate.apply_to_findings(
                 preserved,
                 target_root=target_root if os.path.isdir(str(target_root)) else None,
+                program_meta=program_meta,
+                policy_text=policy_text,
+                scan_profile=effective_scan_profile,
             )
             preserved = acc_res["findings"]
             scan_accuracy_summary = acc_res["summary"]
@@ -4052,6 +4085,8 @@ class EnsembleOrchestrator:
         ens_json_payload = {
             "target_root": target_root,
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "scan_profile": effective_scan_profile,
+            "hackerone_gates_applied": hackerone_gates_applied,
             "zero_findings_dropped": True,
             "accounting_proof": consensus["accounting_proof"],
             "epistemic_summary": epistemic_summary,
@@ -4119,6 +4154,8 @@ class EnsembleOrchestrator:
                 report_files["compliance_evidence_json"] = str(compliance_evidence["artifact_path"])
 
         return {
+            "scan_profile": effective_scan_profile,
+            "hackerone_gates_applied": hackerone_gates_applied,
             "zero_findings_dropped": True,
             "accounting_proof": consensus["accounting_proof"],
             "epistemic_summary": epistemic_summary,
@@ -4153,8 +4190,29 @@ class EnsembleOrchestrator:
         auto_install: bool = True,
         offline: Optional[bool] = None,
         use_native_binaries: Optional[bool] = None,
+        scan_profile: str = "general",
+        program_meta: Optional[Dict[str, Any]] = None,
+        policy_text: str = "",
+        _skip_pre_hunt_rl_sync: bool = False,
     ) -> Dict[str, Any]:
         """Runs the complete standalone `--ensemble` workflow wrapping all native binaries with zero findings dropped."""
+        from engine.scan_accuracy_gate import SCAN_PROFILE_HACKERONE, resolve_scan_profile
+
+        effective_scan_profile = resolve_scan_profile(
+            scan_profile,
+            program_meta=program_meta,
+            policy_text=policy_text,
+        )
+        pre_hunt_email_rl: Optional[Dict[str, Any]] = None
+        if effective_scan_profile == SCAN_PROFILE_HACKERONE and not _skip_pre_hunt_rl_sync:
+            from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+            pre_hunt_email_rl = run_pre_hunt_h1_email_rl_sync(
+                reports_dir=self.reports_dir,
+                dry_run=False,
+                offline=offline,
+            )
+
         run_res = self.run_free_scanners(
             target_path,
             requested_tools=requested_tools,
@@ -4174,6 +4232,8 @@ class EnsembleOrchestrator:
             auto_install=auto_install,
             offline=offline,
             use_native_binaries=use_native_binaries,
+            scan_profile=effective_scan_profile,
+            policy_text=policy_text,
         )
         finalized = self.finalize_lossless_artifacts(
             all_raw_findings=run_res.get("findings") or [],
@@ -4181,11 +4241,17 @@ class EnsembleOrchestrator:
             ensemble_run=run_res,
             enable_cloudflare_audit=enable_cloudflare_audit,
             enable_compliance_map=enable_compliance_map,
+            scan_profile=effective_scan_profile,
+            program_meta=program_meta,
+            policy_text=policy_text,
         )
-        return {
+        out = {
             **run_res,
             **finalized,
         }
+        if pre_hunt_email_rl is not None:
+            out["pre_hunt_email_rl"] = pre_hunt_email_rl
+        return out
 
 
 __all__ = [

@@ -791,10 +791,17 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--hackerone-api", "--hackone-api", dest="hackerone_api", action="store_true", default=False, help="Query HackerOne Hacker API v1 for live campaign/scope/policy discovery using HACKERONE_API_USERNAME and HACKERONE_API_TOKEN")
     parser.add_argument("--hackerone-submit-api", dest="hackerone_submit_api", action="store_true", default=False, help="Explicit opt-in to submit eligible drafts via HackerOne API v1 after interactive HITL confirmation")
     parser.add_argument("--hackerone-bounties-only", dest="hackerone_bounties_only", action="store_true", default=False, help="Filter HackerOne API campaign discovery to paid bounty programs only")
-    parser.add_argument("--hackerone-min-severity", dest="hackerone_min_severity", choices=["low", "medium", "high", "critical"], default="medium", help="Minimum severity eligible for HackerOne porting (default: medium)")
+    parser.add_argument("--hackerone-min-severity", dest="hackerone_min_severity", choices=["low", "medium", "high", "critical"], default="high", help="Minimum severity eligible for HackerOne porting (default: high; enforced HIGH/CRITICAL floor for HackerOne)")
     parser.add_argument("--hackerone-max-reports", dest="hackerone_max_reports", type=int, default=5, help="Maximum eligible drafts to generate per run (default: 5)")
 
     # Intelligent Native-First Zero-Skip Ensemble (--ensemble) & N-Model Hybrid ModelFusion Flags
+    parser.add_argument(
+        "--scan-profile",
+        dest="scan_profile",
+        choices=["general", "hackerone"],
+        default=None,
+        help="Scan gating profile: 'general' (default for all non-HackerOne scans — zero HackerOne bounty/triage gates applied) or 'hackerone' (enforces all 5 HackerOne bug-bounty rules; auto-selected when --hackerone, --hackerone-auto, or --hackerone-program is passed)",
+    )
     parser.add_argument("--ensemble", "--esemble", "--essmble", "--essamble", "--run-ensemble", dest="enable_ensemble_flag", action="store_true", default=False, help="Run the native-first zero-skip security ensemble (aiscan.exe, Trivy, TruffleHog --no-verification, Infisical CLI, Semgrep OSS, Perplexity AI Bumblebee, NVIDIA SkillSpector, Cloudflare Coverage Ledger, Comp-AI Compliance Mapper, CodeQL) standalone or with --all (dropped_count==0 guarantee)")
     parser.add_argument("--no-ensemble", dest="no_ensemble", action="store_true", default=False, help="Disable the multi-tool security ensemble during --all")
     parser.add_argument("--ensemble-tools", dest="ensemble_tools", type=str, default=None, help="Comma-separated subset of ensemble tools (e.g. aiscan,trivy,trufflehog,infisical,semgrep_oss,bumblebee,skillspector,cloudflare_audit,compliance_mapper,codeql)")

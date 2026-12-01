@@ -30,6 +30,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hmac
+import inspect
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -58,6 +59,7 @@ class LifecycleTask:
     authorized: bool = False
     strict_poe: bool = True
     enable_external_scanners: bool = False
+    scan_profile: str = "general"
     status: str = "queued"  # queued | running | completed | failed | cancelled
     created_at: str = field(default_factory=_utc_now_iso)
     started_at: Optional[str] = None
@@ -194,6 +196,7 @@ class MissionControlOrchestrator:
         authorized: bool = False,
         strict_poe: bool = True,
         enable_external_scanners: bool = False,
+        scan_profile: str = "general",
     ) -> LifecycleTask:
         clean_target = str(target or "").strip()
         if not clean_target:
@@ -201,6 +204,10 @@ class MissionControlOrchestrator:
         norm_mode = str(mode or "repo_all").strip().lower()
         if norm_mode not in ("repo_all", "network_lifecycle", "deep_audit"):
             raise ValueError(f"Unsupported task mode: {norm_mode}")
+
+        from engine.scan_accuracy_gate import resolve_scan_profile
+
+        eff_scan_profile = resolve_scan_profile(scan_profile)
 
         is_local_path = os.path.exists(clean_target)
         if not is_local_path:
@@ -219,6 +226,7 @@ class MissionControlOrchestrator:
             authorized=bool(authorized),
             strict_poe=bool(strict_poe),
             enable_external_scanners=bool(enable_external_scanners),
+            scan_profile=eff_scan_profile,
             reports_dir=task_reports,
         )
         with self._lock:
@@ -249,14 +257,23 @@ class MissionControlOrchestrator:
         try:
             is_local_path = os.path.exists(task.target)
             if self._scan_runner is not None:
-                res = self._scan_runner(
-                    target=task.target,
-                    mode=task.mode,
-                    reports_dir=task.reports_dir,
-                    authorized=task.authorized,
-                    strict_poe=task.strict_poe,
-                    enable_external_scanners=task.enable_external_scanners,
-                )
+                runner_kwargs: Dict[str, Any] = {
+                    "target": task.target,
+                    "mode": task.mode,
+                    "reports_dir": task.reports_dir,
+                    "authorized": task.authorized,
+                    "strict_poe": task.strict_poe,
+                    "enable_external_scanners": task.enable_external_scanners,
+                }
+                try:
+                    sig = inspect.signature(self._scan_runner)
+                    if "scan_profile" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        runner_kwargs["scan_profile"] = task.scan_profile
+                except Exception:
+                    pass
+                res = self._scan_runner(**runner_kwargs)
             else:
                 from database import Database
                 from engine.mantis_integrator import run_unified_all_scans
@@ -270,6 +287,7 @@ class MissionControlOrchestrator:
                         "include_leads": False,
                         "authorized": task.authorized,
                         "quiet": True,
+                        "scan_profile": task.scan_profile,
                     }
                     if is_local_path:
                         kwargs["repo"] = task.target
@@ -366,6 +384,7 @@ class MissionControlOrchestrator:
             authorized=orig.authorized,
             strict_poe=orig.strict_poe,
             enable_external_scanners=orig.enable_external_scanners,
+            scan_profile=orig.scan_profile,
         )
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -530,10 +549,8 @@ def _render_mission_control_html(session_token: str) -> str:
     <div class="row">
       <input id="h1-program-input" placeholder="HackerOne program handle (e.g. anthropic-vdp)" />
       <select id="h1-sev-select">
-        <option value="medium">Min Severity: Medium</option>
-        <option value="high">Min Severity: High</option>
+        <option value="high" selected>Min Severity: High</option>
         <option value="critical">Min Severity: Critical</option>
-        <option value="low">Min Severity: Low</option>
       </select>
       <button id="h1-port-btn">Build HITL Drafts</button>
     </div>
@@ -910,6 +927,7 @@ class MissionControlServer:
                             authorized=bool(body.get("authorized", False)),
                             strict_poe=bool(body.get("strict_poe", True)),
                             enable_external_scanners=bool(body.get("enable_external_scanners", False)),
+                            scan_profile=str(body.get("scan_profile") or "general"),
                         )
                         self._send_json(HTTPStatus.ACCEPTED, {"task": task.to_dict()})
                     except PermissionError as exc:
@@ -950,7 +968,7 @@ class MissionControlServer:
                             primary_items,
                             program_handle=(str(body.get("program_handle") or "").strip() or None),
                             query=str(body.get("query") or ""),
-                            min_severity=str(body.get("min_severity") or "medium"),
+                            min_severity=str(body.get("min_severity") or "high"),
                             max_reports=int(body.get("max_reports") or 5),
                             use_api=bool(body.get("use_api", False)),
                             use_browser=False,

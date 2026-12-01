@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import difflib
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -2875,6 +2876,8 @@ class MantisIntegrator:
         target_path: str = ".",
         depth: int = 30,
         mode: str = "full",
+        scan_profile: str = "general",
+        policy_text: str = "",
     ) -> Dict[str, Any]:
         """
         Execute the Google Mantis 5-phase pipeline on a target file or repository directory.
@@ -3023,7 +3026,15 @@ class MantisIntegrator:
                     for finding in findings:
                         self.db.save_mantis_finding(finding.to_dict())
 
-        report_files = self._export_reports(resolved, effective_depth, mode, threat_model, findings)
+        report_files = self._export_reports(
+            resolved,
+            effective_depth,
+            mode,
+            threat_model,
+            findings,
+            scan_profile=scan_profile,
+            policy_text=policy_text,
+        )
         elapsed_sec = round(time.monotonic() - t_start, 3)
 
         sev_counts: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
@@ -3060,6 +3071,9 @@ class MantisIntegrator:
         mode: str,
         threat_model: MantisThreatModel,
         findings: List[MantisFinding],
+        *,
+        scan_profile: str = "general",
+        policy_text: str = "",
     ) -> Dict[str, str]:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         sarif_path = self.reports_dir / "mantis_report.sarif"
@@ -3153,7 +3167,9 @@ class MantisIntegrator:
                 trust_boundaries=threat_model.trust_boundaries,
                 data_flows=threat_model.data_flows,
                 findings=[item.to_dict() for item in findings],
+                policy_text=policy_text,
                 reports_dir=self.reports_dir,
+                scan_profile=scan_profile,
             )
             stride_extra_files = dict(stride_doc.get("report_files") or {})
             threat_model.report_files = stride_extra_files
@@ -3308,13 +3324,24 @@ def build_sarif_document(
             msg += f" | Sink: {norm_item.get('sink', '')}"
 
         acc_tier = str(norm_item.get("accuracy_tier") or "").strip().upper()
+        acc_gate = norm_item.get("scan_accuracy_gate") if isinstance(norm_item.get("scan_accuracy_gate"), dict) else {}
+        h1_gates_applied = bool(
+            acc_gate.get("hackerone_gates_applied")
+            if "hackerone_gates_applied" in acc_gate
+            else norm_item.get("hackerone_gates_applied", False)
+        )
+        is_h1_hardening_downgrade = (
+            acc_tier == "HARDENING_OR_NON_BOUNDARY"
+            and (h1_gates_applied or "hackerone_gates_applied" not in acc_gate)
+        )
         sarif_lvl = (
             "note"
             if (
                 evidence_lane == "SPECULATIVE_HYPOTHESIS"
                 or ep_status == EpistemicStatus.REFUTED.value
                 or is_flaky_item
-                or acc_tier in ("HARDENING_OR_NON_BOUNDARY", "REFUTED_INACCURATE")
+                or acc_tier == "REFUTED_INACCURATE"
+                or is_h1_hardening_downgrade
             )
             else _sarif_level(sev)
         )
@@ -3353,6 +3380,8 @@ def build_sarif_document(
                 **({
                     "accuracy_tier": acc_tier,
                     "scan_accuracy_gate": norm_item.get("scan_accuracy_gate"),
+                    "scan_profile": acc_gate.get("scan_profile") or norm_item.get("scan_profile") or "general",
+                    "hackerone_gates_applied": h1_gates_applied,
                 } if norm_item.get("scan_accuracy_gate") else {}),
                 **({
                     "parser_sink_verdict": norm_item.get("parser_sink_verdict"),
@@ -3930,6 +3959,10 @@ def run_unified_all_scans(
     apk_path: Optional[str] = None,
     android_package: Optional[str] = None,
     android_adb_reverse: bool = False,
+    scan_profile: str = "general",
+    program_meta: Optional[Dict[str, Any]] = None,
+    policy_text: str = "",
+    _skip_pre_hunt_rl_sync: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute ALL integrated RFCHunt security scanners against `--repo`, `--path`, or remote `--host` in one pass,
@@ -3951,6 +3984,14 @@ def run_unified_all_scans(
       - MultiImplementationDifferentialOracle: Differential 4-parser evaluation
     """
     t0 = time.monotonic()
+    from engine.scan_accuracy_gate import SCAN_PROFILE_HACKERONE, resolve_scan_profile
+
+    effective_scan_profile = resolve_scan_profile(
+        scan_profile,
+        program_meta=program_meta,
+        policy_text=policy_text,
+    )
+    hackerone_gates_applied = effective_scan_profile == SCAN_PROFILE_HACKERONE
     if isinstance(artex_intent_turns, bool):
         raise ValueError("artex_intent_turns must be an integer, not bool.")
     if isinstance(artex_intent_tokens, bool):
@@ -4005,6 +4046,16 @@ def run_unified_all_scans(
     base_dir = Path(__file__).resolve().parent.parent
     out_dir = Path(reports_dir) if reports_dir else (base_dir / "reports")
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    pre_hunt_email_rl: Optional[Dict[str, Any]] = None
+    if hackerone_gates_applied and not _skip_pre_hunt_rl_sync:
+        from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+        pre_hunt_email_rl = run_pre_hunt_h1_email_rl_sync(
+            reports_dir=out_dir,
+            dry_run=False,
+            offline=strict_offline,
+        )
 
     # Mandatory enforcement of depth (default 100) and ModelFusion + Abliterated models
     effective_depth = 100 if depth is None else max(1, min(100, int(depth)))
@@ -4457,6 +4508,8 @@ def run_unified_all_scans(
                 auto_install=False,
                 offline=offline_or_ci,
                 use_native_binaries=not (offline_or_ci or _approval_deny or in_test_env),
+                scan_profile=effective_scan_profile,
+                policy_text=policy_text,
             )
         except Exception as exc:
             return {"status": "error", "error": str(exc), "runtime_capabilities": {}, "planner": {}, "scanners": {}, "total_findings": 0, "findings": []}
@@ -4895,9 +4948,24 @@ def run_unified_all_scans(
     fut_mantis = fut_aiscan = fut_raptor_local = fut_rea = fut_verif_inv = fut_arxiv_detect = fut_last30days = fut_phi = fut_ensemble = fut_dlh = None
     fut_raptor_remote = fut_prober = fut_ruler = fut_harness = fut_oracle = fut_h2_desync = None
     rea_local_root = str(rea_target) if rea_target else (local_target_path if has_local else None)
+    def _run_mantis_task(scan_root: str) -> Dict[str, Any]:
+        try:
+            sig = inspect.signature(mantis_engine.run_scan)
+            if "scan_profile" in sig.parameters:
+                return mantis_engine.run_scan(
+                    scan_root,
+                    effective_depth,
+                    mantis_mode,
+                    scan_profile=effective_scan_profile,
+                    policy_text=policy_text,
+                )
+        except Exception:
+            pass
+        return mantis_engine.run_scan(scan_root, effective_depth, mantis_mode)
+
     with ThreadPoolExecutor(max_workers=10) as pool:
         if has_local and local_target_path:
-            fut_mantis = pool.submit(mantis_engine.run_scan, local_target_path, effective_depth, mantis_mode)
+            fut_mantis = pool.submit(_run_mantis_task, local_target_path)
             fut_aiscan = pool.submit(_run_aiscan_task, local_target_path)
             fut_raptor_local = pool.submit(_run_raptor_local_task, local_target_path, candidate_files)
             if enable_verification_inversion:
@@ -6056,6 +6124,8 @@ def run_unified_all_scans(
                 "hipaa_identifier": pf.get("hipaa_identifier", ""),
                 "zk_commitment": pf.get("zk_commitment", ""),
                 "zero_leakage_verified": bool(pf.get("zero_leakage_verified", True)),
+                **({"epistemic_status": pf["epistemic_status"]} if pf.get("epistemic_status") else {}),
+                **({"status_justification": pf["status_justification"]} if isinstance(pf.get("status_justification"), dict) else {}),
             })
 
     for ef in (ensemble_run_res.get("findings") if isinstance(ensemble_run_res, dict) else []) or []:
@@ -6137,6 +6207,9 @@ def run_unified_all_scans(
                 extra_scanner_statuses=_extra_statuses,
                 enable_cloudflare_audit=bool(enable_cloudflare_audit),
                 enable_compliance_map=bool(enable_compliance_map),
+                scan_profile=effective_scan_profile,
+                program_meta=program_meta,
+                policy_text=policy_text,
             )
         except Exception as ens_fin_exc:
             ensemble_finalized["error"] = str(ens_fin_exc)
@@ -6150,9 +6223,9 @@ def run_unified_all_scans(
 
     from engine.epistemic_state import (
         EpistemicStatus as _EpStatus,
-        attach_epistemic_metadata as _attach_ep,
         has_flaky_reproduction as _has_flaky,
     )
+    from engine.scan_accuracy_gate import _attach_epistemic_preserving_static_invariant as _attach_ep
 
     for raw_item in raw_aggregated_findings:
         item = dict(raw_item)
@@ -6325,6 +6398,37 @@ def run_unified_all_scans(
         _exact_index[exact_key] = new_idx
         if is_specific_loc and norm_cwe and not is_speculative_item:
             _cross_engine_index.setdefault(cross_key, new_idx)
+
+    # Apply profile-aware lossless ScanAccuracyGate across aggregated_findings BEFORE splitting lanes/SARIF
+    # so `combined_report.sarif` and `aggregated_findings` always reflect `scan_profile` & `hackerone_gates_applied`
+    # even when `enable_ensemble=False` (preserving `dropped_count == 0` and all severities in `"general"`).
+    unified_scan_accuracy_summary: Dict[str, Any] = {
+        "scan_profile": effective_scan_profile,
+        "hackerone_gates_applied": hackerone_gates_applied,
+        "total_evaluated": len(aggregated_findings),
+        "dropped_count": 0,
+    }
+    try:
+        from engine.scan_accuracy_gate import ScanAccuracyGate as _UnifiedAccuracyGate
+
+        _acc_unified = _UnifiedAccuracyGate.apply_to_findings(
+            aggregated_findings,
+            target_root=local_target_path if has_local else None,
+            program_meta=program_meta,
+            policy_text=policy_text,
+            scan_profile=effective_scan_profile,
+        )
+        aggregated_findings = list(_acc_unified.get("findings") or aggregated_findings)
+        unified_scan_accuracy_summary = dict(_acc_unified.get("summary") or unified_scan_accuracy_summary)
+        if hackerone_gates_applied:
+            for _af in aggregated_findings:
+                if isinstance(_af, dict) and str(_af.get("epistemic_status") or "").upper() == _EpStatus.REFUTED.value:
+                    _af["evidence_lane"] = "REFUTED"
+                    _af["poe_level"] = 0
+                    _af["verification_status"] = "REFUTED"
+                    _af["finding_tier"] = "REFUTED"
+    except Exception:
+        pass
 
     verified_exploits: List[Dict[str, Any]] = [
         f for f in aggregated_findings if f.get("evidence_lane") == "VERIFIED_EXPLOIT"
@@ -6604,6 +6708,10 @@ def run_unified_all_scans(
     result_payload = {
         "target_path": target_path,
         "mode": scan_mode,
+        "scan_profile": effective_scan_profile,
+        "hackerone_gates_applied": hackerone_gates_applied,
+        "scan_accuracy_summary": unified_scan_accuracy_summary,
+        **({"pre_hunt_email_rl": pre_hunt_email_rl} if pre_hunt_email_rl is not None else {}),
         "depth": effective_depth,
         "local_executed": has_local,
         "remote_executed": has_remote,
@@ -6693,8 +6801,11 @@ def run_unified_all_scans(
         "runtime_capabilities": ensemble_run_res.get("runtime_capabilities") or {},
         "ensemble": {
             "enabled": bool(enable_ensemble),
+            "scan_profile": effective_scan_profile,
+            "hackerone_gates_applied": hackerone_gates_applied,
             "zero_findings_dropped": bool(ensemble_finalized.get("zero_findings_dropped", True)),
             "accounting_proof": ensemble_finalized.get("accounting_proof") or {},
+            "scan_accuracy_summary": ensemble_finalized.get("scan_accuracy_summary") or unified_scan_accuracy_summary,
             "consensus_clusters": ensemble_finalized.get("consensus_clusters") or [],
             "planner": ensemble_run_res.get("planner") or {},
             "coverage_ledger": ensemble_finalized.get("coverage_ledger") or {},

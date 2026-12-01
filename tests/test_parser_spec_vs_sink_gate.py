@@ -145,16 +145,37 @@ def test_ruby_4246031_mailto_to_mailtext_blocked_as_zero_capability_delta(tmp_pa
     mailto_file.write_text("".join(lines), encoding="utf-8")
 
     # Lossless EnsembleOrchestrator + SARIF 2.1.0 must preserve finding (dropped_count == 0)
-    # and annotate SARIF level as "note" with parser_sink_verdict
-    orch = EnsembleOrchestrator(reports_dir=str(tmp_path / "reports"))
-    fin = orch.finalize_lossless_artifacts(
-        all_raw_findings=[finding],
+    # In `general` profile, Gate 5 parser-lenience demotion is skipped completely.
+    orch_gen = EnsembleOrchestrator(reports_dir=str(tmp_path / "reports_general"))
+    fin_gen = orch_gen.finalize_lossless_artifacts(
+        all_raw_findings=[dict(finding)],
         target_root=str(tmp_path),
         ensemble_run={"scanners": {}, "planner": {"target_root": str(tmp_path), "total_files_discovered": 1}},
         enable_cloudflare_audit=False,
         enable_compliance_map=False,
+        scan_profile="general",
+    )
+    assert fin_gen["accounting_proof"]["dropped_count"] == 0
+    assert fin_gen["scan_accuracy_summary"]["scan_profile"] == "general"
+    assert fin_gen["scan_accuracy_summary"]["hackerone_gates_applied"] is False
+    assert "parser_sink_verdict" not in fin_gen["all_findings"][0]
+    sarif_gen = json.loads(Path(fin_gen["report_files"]["ensemble_sarif"]).read_text(encoding="utf-8"))
+    assert sarif_gen["runs"][0]["results"][0]["level"] != "note"
+
+    # In explicit `hackerone` profile with program_meta, Gate 5 annotates SARIF level as "note" with parser_sink_verdict
+    orch = EnsembleOrchestrator(reports_dir=str(tmp_path / "reports"))
+    fin = orch.finalize_lossless_artifacts(
+        all_raw_findings=[dict(finding)],
+        target_root=str(tmp_path),
+        ensemble_run={"scanners": {}, "planner": {"target_root": str(tmp_path), "total_files_discovered": 1}},
+        enable_cloudflare_audit=False,
+        enable_compliance_map=False,
+        scan_profile="hackerone",
+        program_meta=RUBY_PROGRAM_META,
     )
     assert fin["accounting_proof"]["dropped_count"] == 0
+    assert fin["scan_accuracy_summary"]["scan_profile"] == "hackerone"
+    assert fin["scan_accuracy_summary"]["hackerone_gates_applied"] is True
     assert len(fin["all_findings"]) == 1
     sarif_doc = json.loads(Path(fin["report_files"]["ensemble_sarif"]).read_text(encoding="utf-8"))
     sarif_res = sarif_doc["runs"][0]["results"][0]

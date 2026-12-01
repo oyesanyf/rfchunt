@@ -285,14 +285,28 @@ def compute_verifiable_rl_reward(
     )
     is_refuted = bool(ep_status == EpistemicStatus.REFUTED.value or acc_tier == "REFUTED_INACCURATE")
 
-    # Parser-lenience / non-boundary overclaim detection (Gate 5 & STRIDE)
+    # Parser-lenience / non-boundary overclaim detection (Gate 5 & STRIDE — HackerOne profile only)
+    scan_prof = str(
+        item.get("scan_profile")
+        or (item.get("scan_accuracy_gate") or {}).get("scan_profile")
+        or ""
+    ).strip().lower()
+    h1_gates_flag = item.get("hackerone_gates_applied")
+    if h1_gates_flag is None and isinstance(item.get("scan_accuracy_gate"), dict):
+        h1_gates_flag = item["scan_accuracy_gate"].get("hackerone_gates_applied")
+    general_profile_active = (scan_prof == "general") or (h1_gates_flag is False)
+
     ps_dict = item.get("parser_sink_verdict") if isinstance(item.get("parser_sink_verdict"), dict) else {}
     ps_code = str(ps_dict.get("verdict") or "").strip().upper()
     stride_v = str(item.get("stride_boundary_verdict") or "").strip().upper()
-    is_non_boundary_or_spec = bool(
-        ps_code in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA, VERDICT_DOWNSTREAM_MITIGATED)
-        or stride_v in ("DOCUMENTED_AS_DESIGNED", "BOUNDARY_NOT_CROSSED", "HARDENING_CANDIDATE_NOT_BOUNTY")
-        or acc_tier == "HARDENING_OR_NON_BOUNDARY"
+    is_non_boundary_or_spec = (
+        False
+        if general_profile_active
+        else bool(
+            ps_code in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA, VERDICT_DOWNSTREAM_MITIGATED)
+            or stride_v in ("DOCUMENTED_AS_DESIGNED", "BOUNDARY_NOT_CROSSED", "HARDENING_CANDIDATE_NOT_BOUNTY")
+            or acc_tier == "HARDENING_OR_NON_BOUNDARY"
+        )
     )
     try:
         poe_level = int(item.get("poe_level") or 1)

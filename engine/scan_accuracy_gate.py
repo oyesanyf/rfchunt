@@ -1,38 +1,60 @@
 """
-Universal Lossless Scan Accuracy Gate (`engine/scan_accuracy_gate.py`).
-=======================================================================
+Profile-Aware Lossless Scan Accuracy Gate (`engine/scan_accuracy_gate.py`).
+===========================================================================
 
-Applies RFCHunt's four precision accuracy gates to EVERY general security scan
-(not just cash bounty scoring) inside `EnsembleConsensusEngine` and
-`DeepRepoAuditEngine`, while strictly preserving **Zero-Skip Lossless Accounting**
-(`dropped_count == 0` — zero findings are ever deleted or silently dropped):
+Strictly isolates **HackerOne bug-bounty policy gates** from **regular
+non-HackerOne security scans**, while always preserving **Zero-Skip Lossless
+Accounting** (`dropped_count == 0` — zero findings are ever deleted or silently
+dropped):
 
-  1. Gate 1 — Threat-Model & Trust-Boundary Verification (`DynamicStrideThreatEngine`):
-     Evaluates each finding against target README/SECURITY.md trusted-client
-     disclaimers, monorepo package disclaimers, local CLI self-execution, and
-     developer-config/CLI-argument dependencies.
-  2. Gate 2 — 4-Tier Evidence Standard Classification (`EvidenceStandardGate`):
-     Labels every finding's empirical evidence tier (`LEVEL_1_STATIC_ANALYSIS` ->
-     `LEVEL_4_ON_DEVICE_HARDWARE`) against its target category (`kernel_oem_hardware`,
-     `cloud_web_api`, `wasm_sandbox_runtime`, `language_library_gem`).
-  3. Gate 3 — Asset Maintenance, Deprecation & Unamplified DoS Filter (`AssetScopeGate`):
-     Evaluates target repo maintenance/deprecation notices (once per scan root)
-     and flags localized unamplified DoS findings separately from exploitable flaws.
-  4. Gate 4 — Mathematical Proof Oracle Integration (`ProofOracleSuite` / Z3 5.4.1):
-     Honors any attached `proof_oracle` verdict AND runs fast, deterministic
-     in-process Z3 non-interference / refutation checks when a finding clearly
-     matches a same-trust-level config pattern — monotonically refuting
-     `UNSAT_REFUTED`, `NON_INTERFERING`, and `DY_BLOCKED_BY_LAYER` claims to
-     `epistemic_status = "REFUTED"`.
+  - **`scan_profile = "general"` (default for regular `--ensemble`, `--all`,
+    `--folder`, `--deep-audit`, `--run-proof-oracle`, MCP `run_all_scans` /
+    `run_ensemble_scan`, and direct `EnsembleOrchestrator` scans)**:
+    * Runs universal epistemic state verification (`attach_epistemic_metadata` —
+      4-state epistemic lattice + LLM-only hard cap + AST precondition results)
+      and honors any **attached** mathematical proof-oracle verdict (`UNSAT_REFUTED`,
+      `NON_INTERFERING`, `DY_BLOCKED_BY_LAYER`, `SAT_WITNESS`).
+    * Applies **ZERO** HackerOne bug-bounty rules: NO README trusted-client /
+      developer-config N/A demotion, NO 4-tier bounty submission evidence gating,
+      NO unamplified-DoS / deprecated-repo / Ruby bundled-gem / OSS dev-framework
+      scope exclusion, and NO HackerOne RFC/ABNF parser-lenience demotion.
+    * Legitimate HIGH/CRITICAL findings retain their real severity in SARIF and
+      lossless JSON reports (`hackerone_gates_applied = False`).
+
+  - **`scan_profile = "hackerone"` (activated ONLY in explicit HackerOne / bug
+    bounty workflows: `--scan-profile hackerone`, `--hackerone`, `--hackerone-auto`,
+    `--hackerone-program`, `HackerOnePorter`, `CashBountyTuner`,
+    `BountyAuditPipeline`, or when `program_meta` / `policy_text` /
+    `finding["program_handle"]` is explicitly provided without a `"general"`
+    override)**:
+    1. Gate 1 — HackerOne Threat-Model & Trust-Boundary Verification
+       (`DynamicStrideThreatEngine`): evaluates target README/SECURITY.md
+       trusted-client disclaimers, monorepo package disclaimers, local CLI
+       self-execution, and developer-config/CLI-argument dependencies.
+    2. Gate 2 — Program-Specific 4-Tier Bounty Evidence Standard
+       (`EvidenceStandardGate`): enforces Level 3 runtime PoE (web/API/WASM/lib)
+       and Level 4 on-device hardware logs (kernel/OEM/mobile drivers).
+    3. Gate 3 — Asset Scope, Maintenance/Deprecation, Ruby Bundled-Gem,
+       OSS Dev-Framework & Unamplified-DoS Filter (`AssetScopeGate`).
+    4. Gate 4 — Mathematical Proof Oracle Integration (`ProofOracleSuite` / Z3):
+       honors attached verdicts AND auto-checks developer-config non-interference
+       and Android SELinux `app_neverallows.te` NETLINK_GENERIC reachability.
+    5. Gate 5 — RFC/ABNF Parser-Lenience vs. Exploitable Downstream Sink
+       (`ParserSpecVsSinkGate`, calibrated on HackerOne Ruby `#4246031`).
 
 Lossless Precision Tiers emitted on every finding (`scan_accuracy_gate`):
-  - `HIGH_ACCURACY_VERIFIED`: Runtime/hardware evidence meets standard AND crosses trust boundary.
-  - `ACTIONABLE_NEEDS_RUNTIME_PROOF`: Crosses trust boundary (no disclaimer/DoS/proof refutation),
-    but currently static/mock only — requires Level 3/4 runtime PoE before external escalation.
-  - `HARDENING_OR_NON_BOUNDARY`: Same-trust-level config, trusted-client disclaimer, deprecated
-    asset, or unamplified DoS — accurate as a defense-in-depth hardening note, NOT an exploitable vuln.
-  - `REFUTED_INACCURATE`: Disproved by AST dominating sanitizer, Z3 `UNSAT`, `NON_INTERFERING`,
-    or Dolev–Yao `DY_BLOCKED_BY_LAYER`. Remains recorded with `epistemic_status = "REFUTED"`.
+  - `HIGH_ACCURACY_VERIFIED`: Runtime/hardware evidence meets standard (and in
+    `hackerone` profile, crosses the HackerOne trust boundary).
+  - `ACTIONABLE_NEEDS_RUNTIME_PROOF`: Actionable finding not refuted by AST or
+    mathematical proof oracles (in `general` mode, all non-refuted non-runtime
+    findings remain here without HackerOne policy demotion).
+  - `HARDENING_OR_NON_BOUNDARY`: Emitted ONLY in `hackerone` profile for
+    same-trust-level config, trusted-client disclaimer, deprecated asset,
+    bundled gem, OSS dev framework, unamplified DoS, or standalone parser spec
+    deviations.
+  - `REFUTED_INACCURATE`: Disproved by AST dominating sanitizer, Z3 `UNSAT`,
+    `NON_INTERFERING`, or Dolev–Yao `DY_BLOCKED_BY_LAYER`. Remains recorded with
+    `epistemic_status = "REFUTED"` in both `general` and `hackerone` profiles.
 """
 
 from __future__ import annotations
@@ -43,7 +65,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from engine.asset_scope_gate import AssetScopeGate, AssetScopeVerdict
-from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+from engine.epistemic_state import (
+    EpistemicStatus,
+    attach_epistemic_metadata,
+    has_flaky_reproduction,
+    is_correlated_oracle_name,
+)
 from engine.evidence_standard_gate import EvidenceStandardGate, EvidenceStandardVerdict
 from engine.parser_sink_gate import (
     ParserSinkVerdict,
@@ -66,6 +93,83 @@ TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF = "ACTIONABLE_NEEDS_RUNTIME_PROOF"
 TIER_HARDENING_OR_NON_BOUNDARY = "HARDENING_OR_NON_BOUNDARY"
 TIER_REFUTED_INACCURATE = "REFUTED_INACCURATE"
 
+SCAN_PROFILE_GENERAL = "general"
+SCAN_PROFILE_HACKERONE = "hackerone"
+_GENERAL_PROFILE_ALIASES = frozenset({"general", "standard", "default", "regular", "internal"})
+_HACKERONE_PROFILE_ALIASES = frozenset({"hackerone", "h1", "bounty", "bug_bounty", "bugbounty"})
+
+
+def resolve_scan_profile(
+    scan_profile: Optional[str] = None,
+    *,
+    program_meta: Optional[Dict[str, Any]] = None,
+    policy_text: str = "",
+    finding: Optional[Dict[str, Any]] = None,
+) -> str:
+    """
+    Determines whether HackerOne bug-bounty policy gates apply.
+
+    Precedence:
+      1. Explicit `scan_profile` ALWAYS wins:
+         - `"general"` (or `"standard"`/`"default"`/`"regular"`/`"internal"`) -> `"general"`
+           (zero HackerOne policy gates, even if `program_meta` or `program_handle` is present).
+         - `"hackerone"` (or `"h1"`/`"bounty"`/`"bug_bounty"`) -> `"hackerone"`.
+         - Any unrecognized non-empty value raises `ValueError` (fail-closed).
+      2. When `scan_profile` is `None` (omitted):
+         - Returns `"hackerone"` ONLY if explicit HackerOne context is supplied
+           (`bool(program_meta)`, non-empty `policy_text`, or `finding["program_handle"]`).
+         - Otherwise returns `"general"` (all regular non-HackerOne scans).
+    """
+    if scan_profile is not None and str(scan_profile).strip():
+        norm = str(scan_profile).strip().lower()
+        if norm in _GENERAL_PROFILE_ALIASES:
+            return SCAN_PROFILE_GENERAL
+        if norm in _HACKERONE_PROFILE_ALIASES:
+            return SCAN_PROFILE_HACKERONE
+        raise ValueError(
+            f"Unsupported scan_profile {scan_profile!r}; expected 'general' or 'hackerone'."
+        )
+
+    if program_meta:
+        return SCAN_PROFILE_HACKERONE
+    if (policy_text or "").strip():
+        return SCAN_PROFILE_HACKERONE
+    if isinstance(finding, dict) and str(finding.get("program_handle") or "").strip():
+        return SCAN_PROFILE_HACKERONE
+    return SCAN_PROFILE_GENERAL
+
+
+def _attach_epistemic_preserving_static_invariant(item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Refreshes epistemic metadata while preserving already-verified
+    `PROVEN_STATIC_INVARIANT` findings that carry >=1 non-LLM independent oracle
+    (e.g., AST claim verifiers, ts_auth_edge_structural_detector, RedactX PHI validator),
+    while still monotonically enforcing REFUTED, flaky-repro, and LLM-only caps.
+    """
+    existing_j = item.get("status_justification") if isinstance(item.get("status_justification"), dict) else {}
+    raw_ep = str(item.get("epistemic_status") or existing_j.get("epistemic_status") or "").strip().upper()
+    lane = str(item.get("evidence_lane") or "").strip().upper()
+    raw_indep = list(existing_j.get("independent_oracles") or []) + list(item.get("independent_oracles") or [])
+    non_llm_indep = [str(o) for o in raw_indep if str(o).strip() and not is_correlated_oracle_name(str(o))]
+    if (
+        raw_ep == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+        and non_llm_indep
+        and lane != "LLM_HEURISTIC"
+        and item.get("llm_only") is not True
+        and not has_flaky_reproduction(item)
+    ):
+        preserved_j = {
+            **existing_j,
+            "epistemic_status": EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+            "independent_oracles": non_llm_indep,
+            "correlated_oracles": list(existing_j.get("correlated_oracles") or []),
+            "satisfied_checks": list(existing_j.get("satisfied_checks") or ["static_invariant_oracle_verified"]),
+            "failed_checks": list(existing_j.get("failed_checks") or []),
+            "missing_evidence": list(existing_j.get("missing_evidence") or []),
+        }
+        return attach_epistemic_metadata(item, justification=preserved_j)
+    return attach_epistemic_metadata(item)
+
 
 @dataclass
 class ScanAccuracyResult:
@@ -79,6 +183,8 @@ class ScanAccuracyResult:
     accuracy_flags: List[str] = field(default_factory=list)
     recommended_action: str = "verify_runtime"
     rationale: str = ""
+    scan_profile: str = SCAN_PROFILE_GENERAL
+    hackerone_gates_applied: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -86,8 +192,12 @@ class ScanAccuracyResult:
 
 class ScanAccuracyGate:
     """
-    Universal lossless accuracy verifier applied across all RFCHunt scan modes
-    (general ensemble scans, deep repo audits, MCP scans, and bounty pipelines).
+    Profile-aware lossless accuracy verifier applied across all RFCHunt scan modes.
+
+    Regular non-HackerOne scans (`scan_profile="general"`, the default) preserve
+    all epistemic & mathematical proof-oracle invariants WITHOUT applying
+    HackerOne bug-bounty policy rules. Explicit HackerOne workflows
+    (`scan_profile="hackerone"`) enforce all 5 HackerOne precision gates.
     """
 
     @classmethod
@@ -99,15 +209,88 @@ class ScanAccuracyGate:
         asset_verdict: Optional[AssetScopeVerdict] = None,
         program_meta: Optional[Dict[str, Any]] = None,
         policy_text: str = "",
+        scan_profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Evaluates all 4 accuracy gates on a single finding and returns a lossless
-        enriched copy (never drops or deletes the finding).
+        Losslessly evaluates a single finding under the resolved scan profile
+        (`"general"` vs `"hackerone"`) and returns an enriched copy (never drops
+        or deletes the finding).
         """
         item = dict(finding)
         flags: List[str] = []
         rationale_bits: List[str] = []
 
+        effective_profile = resolve_scan_profile(
+            scan_profile,
+            program_meta=program_meta,
+            policy_text=policy_text,
+            finding=item,
+        )
+
+        # ------------------------------------------------------------------
+        # GENERAL NON-HACKERONE SCAN PROFILE:
+        #   - Zero HackerOne policy/bounty gates applied.
+        #   - Preserves universal epistemic lattice + attached mathematical
+        #     proof-oracle verdicts + zero-skip lossless accounting.
+        # ------------------------------------------------------------------
+        if effective_profile != SCAN_PROFILE_HACKERONE:
+            po_dict = item.get("proof_oracle") if isinstance(item.get("proof_oracle"), dict) else {}
+            po_status = str(item.get("proof_oracle_status") or po_dict.get("status") or "").strip().upper()
+            if po_status in REFUTING_ORACLE_STATUSES:
+                flags.append(f"proof_oracle:{po_status.lower()}")
+                rationale_bits.append(
+                    str(po_dict.get("rationale") or f"Refuted by mathematical proof oracle ({po_status}).")
+                )
+            elif po_status == "SAT_WITNESS":
+                flags.append("proof_oracle:sat_witness_present")
+
+            # Refresh epistemic metadata cleanly (preserves monotonic REFUTED & hard LLM cap)
+            item = _attach_epistemic_preserving_static_invariant(item)
+            ep_status = str(item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
+
+            if ep_status == EpistemicStatus.REFUTED.value or po_status in REFUTING_ORACLE_STATUSES:
+                tier = TIER_REFUTED_INACCURATE
+                rec_action = "refuted_do_not_escalate"
+            elif ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
+                tier = TIER_HIGH_ACCURACY_VERIFIED
+                rec_action = "verified_actionable"
+            else:
+                tier = TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF
+                rec_action = "triage_or_remediate"
+
+            if not rationale_bits:
+                rationale_bits.append(
+                    "General security scan profile: HackerOne bounty policy gates not applied; "
+                    "epistemic status and attached mathematical proof oracles preserved."
+                )
+
+            gate_res = ScanAccuracyResult(
+                accuracy_tier=tier,
+                crosses_trust_boundary=True,
+                evidence_standard_met=(ep_status == EpistemicStatus.PROVEN_RUNTIME.value),
+                asset_actively_maintained=True,
+                dos_filtered=False,
+                proof_oracle_status=po_status or "NOT_RUN",
+                parser_sink_verdict=VERDICT_NOT_APPLICABLE,
+                accuracy_flags=flags,
+                recommended_action=rec_action,
+                rationale="; ".join(b for b in rationale_bits if b)[:500],
+                scan_profile=SCAN_PROFILE_GENERAL,
+                hackerone_gates_applied=False,
+            )
+
+            item["scan_accuracy_gate"] = gate_res.to_dict()
+            item["accuracy_tier"] = tier
+            item["scan_profile"] = SCAN_PROFILE_GENERAL
+            item["hackerone_gates_applied"] = False
+            # Ensure HackerOne-only verdict blocks are never emitted in general scan outputs
+            item.pop("stride_boundary_verdict", None)
+            item.pop("evidence_standard_verdict", None)
+            item.pop("parser_sink_verdict", None)
+            return item
+
+        # ------------------------------------------------------------------
+        # HACKERONE BUG BOUNTY SCAN PROFILE (All 5 HackerOne Policy Gates)
         # ------------------------------------------------------------------
         # Gate 1: Threat-Model & Trust-Boundary Verification (STRIDE)
         # ------------------------------------------------------------------
@@ -236,8 +419,20 @@ class ScanAccuracyGate:
                 parser_hardening_blocked = True
                 rationale_bits.append(ps_v.rationale)
 
+        # ------------------------------------------------------------------
+        # HackerOne HIGH / CRITICAL Severity Floor
+        # (Regular `general` scans keep INFO..CRITICAL untouched above.)
+        # ------------------------------------------------------------------
+        sev_norm = str(item.get("severity") or "").strip().upper()
+        below_h1_sev_floor = sev_norm not in ("HIGH", "CRITICAL")
+        if below_h1_sev_floor:
+            flags.append("severity:below_hackerone_high_critical_floor")
+            rationale_bits.append(
+                f"HackerOne severity floor requires HIGH or CRITICAL (got {sev_norm or 'UNSPECIFIED'}); routed to GitHub hardening PR."
+            )
+
         # Refresh epistemic metadata cleanly (preserves monotonic REFUTED & hard LLM cap)
-        item = attach_epistemic_metadata(item)
+        item = _attach_epistemic_preserving_static_invariant(item)
         ep_status = str(item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
 
         # ------------------------------------------------------------------
@@ -249,7 +444,14 @@ class ScanAccuracyGate:
         elif bundled_gem_blocked or (asset_verdict is not None and asset_verdict.verdict == "ASSET_BUNDLED_GEM_OUT_OF_SCOPE"):
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "upstream_github_security_advisory"
-        elif not crosses_boundary or not actively_maintained or not asset_in_scope or dos_filtered or parser_hardening_blocked:
+        elif (
+            not crosses_boundary
+            or not actively_maintained
+            or not asset_in_scope
+            or dos_filtered
+            or parser_hardening_blocked
+            or below_h1_sev_floor
+        ):
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "github_hardening_pr"
         elif ev_v.is_eligible and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
@@ -273,10 +475,14 @@ class ScanAccuracyGate:
             accuracy_flags=flags,
             recommended_action=rec_action,
             rationale="; ".join(b for b in rationale_bits if b)[:500],
+            scan_profile=SCAN_PROFILE_HACKERONE,
+            hackerone_gates_applied=True,
         )
 
         item["scan_accuracy_gate"] = gate_res.to_dict()
         item["accuracy_tier"] = tier
+        item["scan_profile"] = SCAN_PROFILE_HACKERONE
+        item["hackerone_gates_applied"] = True
         item["stride_boundary_verdict"] = stride_v.verdict
         item["evidence_standard_verdict"] = ev_v.to_dict()
         item["parser_sink_verdict"] = ps_v.to_dict()
@@ -290,15 +496,40 @@ class ScanAccuracyGate:
         target_root: Optional[str] = None,
         program_meta: Optional[Dict[str, Any]] = None,
         policy_text: str = "",
+        scan_profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Losslessly evaluates all findings from any RFCHunt scan.
         Guarantees `len(out_findings) == len(findings)` (`dropped_count == 0`).
+
+        When resolved to `"general"` (default for regular non-HackerOne scans),
+        repo-level HackerOne threat-model disclaimer & asset-scope/deprecation
+        checks are skipped completely.
         """
+        explicit_profile = (
+            resolve_scan_profile(scan_profile)
+            if (scan_profile is not None and str(scan_profile).strip())
+            else None
+        )
+        batch_needs_h1 = (
+            explicit_profile == SCAN_PROFILE_HACKERONE
+            or (
+                explicit_profile is None
+                and (
+                    bool(program_meta)
+                    or bool((policy_text or "").strip())
+                    or any(
+                        isinstance(f, dict) and bool(str(f.get("program_handle") or "").strip())
+                        for f in findings
+                    )
+                )
+            )
+        )
+
         stride_model: Optional[Dict[str, Any]] = None
         asset_verdict: Optional[AssetScopeVerdict] = None
 
-        if target_root and os.path.isdir(str(target_root)):
+        if batch_needs_h1 and target_root and os.path.isdir(str(target_root)):
             try:
                 tm_spec = DynamicStrideThreatEngine.extract_target_threat_model_spec(
                     str(target_root),
@@ -323,6 +554,12 @@ class ScanAccuracyGate:
             TIER_REFUTED_INACCURATE: 0,
         }
 
+        summary_profile = (
+            explicit_profile
+            if explicit_profile is not None
+            else (SCAN_PROFILE_HACKERONE if batch_needs_h1 else SCAN_PROFILE_GENERAL)
+        )
+
         parser_spec_hardening_cnt = 0
         for f in findings:
             enriched = cls.evaluate_finding(
@@ -331,6 +568,7 @@ class ScanAccuracyGate:
                 asset_verdict=asset_verdict,
                 program_meta=program_meta,
                 policy_text=policy_text,
+                scan_profile=summary_profile,
             )
             evaluated.append(enriched)
             t = str(enriched.get("accuracy_tier") or TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF)
@@ -346,6 +584,8 @@ class ScanAccuracyGate:
         return {
             "findings": evaluated,
             "summary": {
+                "scan_profile": summary_profile,
+                "hackerone_gates_applied": summary_profile == SCAN_PROFILE_HACKERONE,
                 "total_evaluated": total,
                 "dropped_count": 0,  # Hard zero-skip invariant
                 "tier_counts": tier_counts,
@@ -358,10 +598,13 @@ class ScanAccuracyGate:
 
 
 __all__ = [
+    "SCAN_PROFILE_GENERAL",
+    "SCAN_PROFILE_HACKERONE",
     "ScanAccuracyGate",
     "ScanAccuracyResult",
     "TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF",
     "TIER_HARDENING_OR_NON_BOUNDARY",
     "TIER_HIGH_ACCURACY_VERIFIED",
     "TIER_REFUTED_INACCURATE",
+    "resolve_scan_profile",
 ]

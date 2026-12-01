@@ -1288,6 +1288,16 @@ def cmd_deep_audit(args):
     fuzz_langs_raw = getattr(args, "fuzz_languages", None)
     fuzz_langs = [x.strip() for x in str(fuzz_langs_raw).split(",") if x.strip()] if fuzz_langs_raw else None
 
+    eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
+    pre_hunt_email_rl: Optional[Dict[str, Any]] = None
+    if eff_scan_profile == "hackerone":
+        from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+        pre_hunt_email_rl = run_pre_hunt_h1_email_rl_sync(
+            reports_dir=output_dir,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+
     db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
     try:
         report = run_deep_repo_audit(
@@ -1317,6 +1327,23 @@ def cmd_deep_audit(args):
         if dlh_proxy_res.get("findings"):
             payload.setdefault("findings", []).extend(dlh_proxy_res["findings"])
 
+        from engine.scan_accuracy_gate import ScanAccuracyGate
+
+        acc_out = ScanAccuracyGate.apply_to_findings(
+            payload.get("findings") or [],
+            target_root=repo_path if os.path.isdir(str(repo_path)) else None,
+            program_meta=eff_program_meta,
+            policy_text=eff_policy_text,
+            scan_profile=eff_scan_profile,
+        )
+        payload["findings"] = acc_out["findings"]
+        payload["total_findings"] = len(payload["findings"])
+        payload["scan_profile"] = acc_out["summary"]["scan_profile"]
+        payload["hackerone_gates_applied"] = acc_out["summary"]["hackerone_gates_applied"]
+        payload["scan_accuracy_summary"] = acc_out["summary"]
+        if pre_hunt_email_rl is not None:
+            payload["pre_hunt_email_rl"] = pre_hunt_email_rl
+
         if getattr(args, "enable_poc", False):
             from engine.poc_generator import generate_poc_bundle
             poc_dir = Path(str(output_dir)) / "deep_audit" / "pocs"
@@ -1345,6 +1372,7 @@ def cmd_deep_audit(args):
         "RFCHunt --deep-audit Code Repository Security Audit",
         {
             "Repository": payload.get("repo_path", ""),
+            "Scan Profile": f"{payload.get('scan_profile', eff_scan_profile)} (HackerOne gates: {'ON' if payload.get('hackerone_gates_applied') else 'OFF'})",
             "Total Findings": payload.get("total_findings", 0),
             "Live Proxy Fuzz": f"{lp.get('status', 'disabled')} (probes={lp.get('probes_sent', 0)}, divergences={len(lp.get('confirmed_divergences') or [])})",
             "Trust-Boundary Review": f"{tb.get('status', 'disabled')} (files={tb.get('files_reviewed', 0)}, findings={tb.get('findings_count', 0)})",
@@ -1596,6 +1624,50 @@ def cmd_stride(args: Any) -> Dict[str, Any]:
     return res
 
 
+def _resolve_cli_scan_profile(args: Any) -> Tuple[str, Optional[Dict[str, Any]], str]:
+    """
+    Resolves `(scan_profile, program_meta, policy_text)` from CLI arguments.
+
+    Regular non-HackerOne scans ALWAYS default to `scan_profile="general"` with
+    zero HackerOne policy gates applied. HackerOne rules activate ONLY when
+    `--scan-profile hackerone` or an explicit HackerOne flag (`--hackerone`,
+    `--hackerone-auto`, `--hackerone-program`) is passed.
+    """
+    from engine.scan_accuracy_gate import (
+        SCAN_PROFILE_GENERAL,
+        SCAN_PROFILE_HACKERONE,
+        resolve_scan_profile,
+    )
+
+    raw_profile = getattr(args, "scan_profile", None)
+    h1_program = str(getattr(args, "hackerone_program", None) or "").strip()
+    h1_explicit = bool(
+        getattr(args, "enable_hackerone", False)
+        or getattr(args, "hackerone_auto", False)
+        or h1_program
+    )
+
+    if raw_profile:
+        effective = resolve_scan_profile(raw_profile)
+    elif h1_explicit:
+        effective = SCAN_PROFILE_HACKERONE
+    else:
+        effective = SCAN_PROFILE_GENERAL
+
+    if effective != SCAN_PROFILE_HACKERONE:
+        return SCAN_PROFILE_GENERAL, None, ""
+
+    program_meta: Optional[Dict[str, Any]] = {"handle": h1_program} if h1_program else None
+    policy_text = ""
+    pol_path = getattr(args, "hackerone_policy_file", None)
+    if pol_path and os.path.isfile(str(pol_path)):
+        try:
+            policy_text = Path(str(pol_path)).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            policy_text = ""
+    return SCAN_PROFILE_HACKERONE, program_meta, policy_text
+
+
 def cmd_ensemble(args: Any) -> Dict[str, Any]:
     """
     Standalone `--ensemble` (aliases `--essmble`, `--essamble`, `--run-ensemble`):
@@ -1632,6 +1704,7 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
     auto_install = bool(getattr(args, "auto_install", True))
 
     trace_fn = (lambda msg: print(msg, file=sys.stderr, flush=True)) if as_json else (lambda msg: print(msg, flush=True))
+    eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
     orch = EnsembleOrchestrator(reports_dir=str(out_dir), on_trace=trace_fn)
     res = orch.run_standalone(
         str(repo),
@@ -1652,6 +1725,9 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         enable_compliance_map=not bool(getattr(args, "no_compliance_map", False)),
         hybrid_panel=bool(getattr(args, "hybrid_panel", False)),
         auto_install=auto_install,
+        scan_profile=eff_scan_profile,
+        program_meta=eff_program_meta,
+        policy_text=eff_policy_text,
     )
 
     if getattr(args, "art_log_trajectories", False):
@@ -1682,6 +1758,7 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
     art_summary = res.get("openpipe_art") or {}
     kv_items = {
         "Target Folder": res.get("target_path", str(repo)),
+        "Scan Profile": f"{res.get('scan_profile', eff_scan_profile)} (HackerOne gates: {'ON' if res.get('hackerone_gates_applied') else 'OFF'})",
         "Native Binaries Executed": f"{nat.get('native_executed_count', 0)} native / {nat.get('python_fallback_count', 0)} fallback ({', '.join(nat.get('native_tools') or []) or 'none'})",
         "Total Findings (Zero Dropped)": f"{proof.get('preserved_findings_count', 0)} / {proof.get('input_findings_count', 0)} (dropped={proof.get('dropped_count', 0)})",
         "Consensus Clusters": f"{proof.get('cluster_count', 0)} (corroborated >=2 scanners: {proof.get('corroborated_clusters_count', 0)})",
@@ -1903,6 +1980,7 @@ def cmd_all(args):
         _res_n = int(getattr(args, "research_num", 5) or 5)
         _sk_n_raw = getattr(args, "skills_num", None)
         _sk_n = int(_sk_n_raw) if _sk_n_raw is not None else _res_n
+        _all_scan_profile, _all_program_meta, _all_policy_text = _resolve_cli_scan_profile(args)
         _extra_unified = {
             "include_models": include_models_val,
             "include_leads": bool(getattr(args, "include_leads", False)),
@@ -1955,6 +2033,9 @@ def cmd_all(args):
             "apk_path": getattr(args, "apk_path", None),
             "android_package": getattr(args, "android_package", None),
             "android_adb_reverse": bool(getattr(args, "android_adb_reverse", False)),
+            "scan_profile": _all_scan_profile,
+            "program_meta": _all_program_meta,
+            "policy_text": _all_policy_text,
         }
         try:
             _unified_sig = inspect.signature(run_unified_all_scans)
@@ -2221,6 +2302,7 @@ def cmd_all(args):
         chains_for_render = db.get_attack_chains(limit=25, task_id=tid_val) if hasattr(db, "get_attack_chains") else []
 
         print(f"[+] Unified --all Completed in {res['elapsed_sec']}s")
+        print(f"    Scan Profile        : {res.get('scan_profile', 'general')} (HackerOne gates: {'ON' if res.get('hackerone_gates_applied') else 'OFF'})")
         print(f"    Fusion Enabled      : {res['fusion_enabled']} | Models: {', '.join(res.get('fusion_models', []))}")
         print(f"    Aggregated Findings : {res['total_aggregated_findings']} {res.get('severity_counts', {})}")
         print(f"    Module 20 Mantis    : {eng.get('mantis', {}).get('total_findings', 0)} (Reproduced: {eng.get('mantis', {}).get('reproduced_count', 0)})")

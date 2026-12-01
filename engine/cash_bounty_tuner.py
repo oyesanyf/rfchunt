@@ -354,6 +354,7 @@ class CashEvEvaluation:
     evidence_standard: Dict[str, Any] = field(default_factory=dict)
     proof_oracle: Dict[str, Any] = field(default_factory=dict)
     parser_sink: Dict[str, Any] = field(default_factory=dict)
+    rl_prior_adjustment: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -553,6 +554,7 @@ def score_finding_cash_ev(
     local_repo_path: Optional[str] = None,
     dry_run: bool = False,
     current_os: Optional[str] = None,
+    rl_priors: Optional[Dict[str, Any]] = None,
 ) -> CashEvEvaluation:
     """
     Evaluates a single finding end-to-end for Cash EV, Precision STRIDE boundary validity,
@@ -653,13 +655,13 @@ def score_finding_cash_ev(
     if stride_v.verdict == "CASH_GRADE_BOUNDARY_VIOLATION" and getattr(stride_v, "na_risk_disclaimer", ""):
         p_valid = round(p_valid * 0.60, 3)
 
-    # 6. Expected Gross Payout & Net Cash EV
+    # 6. Expected Gross Payout & Net Cash EV (with HackerOne HIGH/CRITICAL floor & Gmail RL Priors)
     sev_low = str(finding.get("severity") or "medium").strip().lower()
+    below_h1_sev_floor = sev_low not in ("high", "critical")
     sev_mult = _SEV_PAYOUT_MULT.get(sev_low, 0.5)
     base_avg = (avg_low + avg_high) / 2.0 if (avg_low > 0 or avg_high > 0) else max(min_bounty, 100.0)
     expected_payout = round(base_avg * sev_mult * arch_mult, 2) if offers_bounties else 0.0
     slot_cost = max(0.0, float(cooldown_slot_cost_usd)) if offers_bounties else 0.0
-    cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
     # 7. Exact Routing & SQLite Ticket State Decision (Enforcing ProofOracle, Parser-vs-Sink & Evidence Standard Gates)
     from engine.evidence_standard_gate import EvidenceStandardGate
@@ -672,6 +674,55 @@ def score_finding_cash_ev(
 
     ps_v = ParserSpecVsSinkGate.evaluate(finding, pm)
     ev_v = EvidenceStandardGate.evaluate(finding, pm)
+
+    # Consume Dream-RSI / Gmail HackerOne RL calibration priors (bounded multiplier)
+    eff_priors = rl_priors
+    if eff_priors is None:
+        try:
+            from engine.gmail_h1_rl_ingester import load_live_gmail_rl_priors
+
+            eff_priors = load_live_gmail_rl_priors()
+        except Exception:
+            eff_priors = {"available": False, "dream_rsi_weight_adjustments": {}}
+    weights = (eff_priors or {}).get("dream_rsi_weight_adjustments") or {}
+    rl_mult = 1.0
+    rl_weights_used: Dict[str, float] = {}
+    if not below_h1_sev_floor and p_valid > 0.0 and isinstance(weights, dict) and weights:
+        if poc_assess.poc_verified_runtime and "verified_runtime_boost" in weights:
+            try:
+                w = min(1.15, max(0.85, float(weights["verified_runtime_boost"])))
+                rl_mult *= w
+                rl_weights_used["verified_runtime_boost"] = w
+            except (TypeError, ValueError):
+                pass
+        if ev_v.target_category == "kernel_oem_hardware" and not poc_assess.poc_verified_runtime and "static_kernel_weight" in weights:
+            try:
+                w = max(0.35, min(1.0, float(weights["static_kernel_weight"])))
+                rl_mult *= w
+                rl_weights_used["static_kernel_weight"] = w
+            except (TypeError, ValueError):
+                pass
+        if getattr(stride_v, "na_risk_disclaimer", "") and "trusted_client_weight" in weights:
+            try:
+                w = max(0.35, min(1.0, float(weights["trusted_client_weight"])))
+                rl_mult *= w
+                rl_weights_used["trusted_client_weight"] = w
+            except (TypeError, ValueError):
+                pass
+        if rl_weights_used:
+            p_valid = min(0.98, max(0.0, round(p_valid * rl_mult, 4)))
+
+    if below_h1_sev_floor:
+        p_valid = 0.0
+
+    rl_prior_adj = {
+        "available": bool((eff_priors or {}).get("available")),
+        "applied": bool(rl_weights_used),
+        "multiplier": round(rl_mult, 4),
+        "weights_used": rl_weights_used,
+    }
+
+    cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
     if ps_v.verdict == VERDICT_DOWNSTREAM_MITIGATED:
         p_valid = 0.0
@@ -707,6 +758,9 @@ def score_finding_cash_ev(
     elif dedup_gate.gate_verdict in ("HOLD_CROSS_REPORT_DUPLICATE", "HOLD_LIKELY_PATCHED_UPSTREAM"):
         route = "HOLD_DO_NOT_SUBMIT"
         t_state = "duplicate_risk_hold"
+    elif below_h1_sev_floor:
+        route = "GITHUB_HARDENING_PR"
+        t_state = "hardening_pr_only"
     elif not ev_v.is_eligible:
         route = ev_v.recommended_route
         t_state = ev_v.target_ticket_state
@@ -742,6 +796,7 @@ def score_finding_cash_ev(
         evidence_standard=ev_v.to_dict(),
         proof_oracle=dict(po_dict),
         parser_sink=ps_v.to_dict(),
+        rl_prior_adjustment=rl_prior_adj,
     )
 
 
@@ -771,7 +826,12 @@ def rank_submission_queue(tickets: Sequence[Dict[str, Any]]) -> List[Dict[str, A
         "draft_local": 4,
         "needs_live_poc": 5,
     }
-    eligible = [dict(t) for t in tickets if str(t.get("state") or "") in actionable_states]
+    eligible = [
+        dict(t)
+        for t in tickets
+        if str(t.get("state") or "") in actionable_states
+        and str(t.get("severity_rating") or "").strip().lower() in ("high", "critical")
+    ]
     eligible.sort(
         key=lambda t: (
             state_priority.get(str(t.get("state") or ""), 9),

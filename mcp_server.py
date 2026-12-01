@@ -613,6 +613,9 @@ class TerminatorMCPServer:
                         "enable_diff_review": {"type": "boolean", "default": False, "description": "Opt-in free local-Ollama git diff security review"},
                         "enable_compliance_map": {"type": "boolean", "default": True, "description": "Export SOC2/ISO27001/HIPAA/GDPR compliance evidence JSON"},
                         "panel_models": {"type": "array", "items": {"type": "string"}, "description": "Optional N-model panel for ModelFusion voting"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default, zero HackerOne bounty gates) or 'hackerone' (enforces all 5 HackerOne gates + HIGH/CRITICAL floor + pre-hunt email RL ingestion)"},
+                        "program_meta": {"type": "object", "description": "Optional HackerOne program metadata (used when scan_profile='hackerone')"},
+                        "policy_text": {"type": "string", "description": "Optional HackerOne program RoE/policy text (used when scan_profile='hackerone')"},
                     },
                 },
             },
@@ -635,6 +638,9 @@ class TerminatorMCPServer:
                         "authorized": {"type": "boolean", "default": False},
                         "enable_compliance_map": {"type": "boolean", "default": True},
                         "output_dir": {"type": "string", "default": "reports"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default) or 'hackerone'"},
+                        "program_meta": {"type": "object", "description": "Optional HackerOne program metadata"},
+                        "policy_text": {"type": "string", "description": "Optional HackerOne program RoE/policy text"},
                     },
                 },
             },
@@ -712,6 +718,9 @@ class TerminatorMCPServer:
                         "enable_diff_review": {"type": "boolean", "default": False, "description": "Opt-in free local-Ollama git diff security review"},
                         "enable_compliance_map": {"type": "boolean", "default": True, "description": "Export SOC2/ISO27001/HIPAA/GDPR compliance evidence JSON"},
                         "panel_models": {"type": "array", "items": {"type": "string"}, "description": "Optional N-model panel for ModelFusion voting"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default) or 'hackerone'"},
+                        "program_meta": {"type": "object", "description": "Optional HackerOne program metadata"},
+                        "policy_text": {"type": "string", "description": "Optional HackerOne program RoE/policy text"},
                     },
                 },
             },
@@ -1938,6 +1947,18 @@ class TerminatorMCPServer:
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
             panel_models = self._parse_str_list(args, "panel_models", None)
+            from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
+
+            raw_scan_profile = self._parse_strict_str(args, "scan_profile", None)
+            raw_program_meta = args.get("program_meta")
+            if raw_program_meta is not None and not isinstance(raw_program_meta, dict):
+                raise ValueError("Parameter 'program_meta' must be an object.")
+            policy_text_arg = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
+            eff_scan_profile = _mcp_resolve_scan_profile(
+                raw_scan_profile,
+                program_meta=raw_program_meta,
+                policy_text=policy_text_arg,
+            )
 
             if remote_host is not None:
                 self._authorize_mcp_target(
@@ -2043,6 +2064,9 @@ class TerminatorMCPServer:
                     enable_diff_review=enable_diff_review,
                     enable_compliance_map=enable_compliance_map,
                     panel_models=panel_models,
+                    scan_profile=eff_scan_profile,
+                    program_meta=raw_program_meta,
+                    policy_text=policy_text_arg,
                 )
 
         elif name == "run_ensemble_scan":
@@ -2069,6 +2093,18 @@ class TerminatorMCPServer:
             android_package = self._parse_strict_str(args, "android_package", None, allow_empty=True) or None
             authorized = bool(self._parse_strict_bool(args, "authorized", False))
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
+            from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
+
+            raw_scan_profile = self._parse_strict_str(args, "scan_profile", None)
+            raw_program_meta = args.get("program_meta")
+            if raw_program_meta is not None and not isinstance(raw_program_meta, dict):
+                raise ValueError("Parameter 'program_meta' must be an object.")
+            policy_text_arg = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
+            eff_scan_profile = _mcp_resolve_scan_profile(
+                raw_scan_profile,
+                program_meta=raw_program_meta,
+                policy_text=policy_text_arg,
+            )
             with _suppress_stdout_to_stderr():
                 orch = EnsembleOrchestrator(reports_dir=reports_dir)
                 return orch.run_standalone(
@@ -2083,6 +2119,9 @@ class TerminatorMCPServer:
                     authorized=authorized,
                     enable_compliance_map=enable_compliance_map,
                     auto_install=False,
+                    scan_profile=eff_scan_profile,
+                    program_meta=raw_program_meta,
+                    policy_text=policy_text_arg,
                 )
 
         elif name == "run_formal_verification":

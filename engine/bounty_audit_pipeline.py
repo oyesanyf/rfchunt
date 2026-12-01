@@ -269,6 +269,12 @@ def run_reusable_bounty_audit(
     head_sha = get_repo_head_sha(root)
     net_allowed = bool(allow_network and os.environ.get("RFCHUNT_OFFLINE") != "1")
 
+    from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+    rl_reports_dir = Path(output_dir).parent if output_dir else Path("reports")
+    pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=rl_reports_dir, dry_run=dry_run)
+    eff_rl_priors = pre_hunt_rl.get("priors")
+
     raw_findings: List[Dict[str, Any]] = (
         [dict(f) for f in findings_override]
         if findings_override is not None
@@ -321,14 +327,18 @@ def run_reusable_bounty_audit(
                 prior_signatures=prior_sigs,
                 local_repo_path=str(root),
                 dry_run=dry_run,
+                rl_priors=eff_rl_priors,
             )
         )
+
+        sev_low = str(finding.get("severity") or "medium").strip().lower()
+        h1_sev_eligible = sev_low in ("high", "critical")
 
         slug = re.sub(r"[^A-Z0-9]+", "_", f"{program_handle}_{root.name}_{finding.get('rule_id', idx)}".upper()).strip("_")
         draft_id = str(finding.get("draft_id") or f"H1-{slug[:44]}-{idx:03d}")
         bundle_path = ""
 
-        if write_drafts and output_dir:
+        if write_drafts and output_dir and h1_sev_eligible:
             out_dir = Path(output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             md_path = out_dir / f"DRAFT_{slug[:56]}_{idx:03d}.md"
@@ -354,7 +364,7 @@ def run_reusable_bounty_audit(
                 submit_url=submit_url,
                 title=str(finding.get("title") or draft_id),
                 weakness_cwe=str(finding.get("cwe") or "CWE-284"),
-                severity_rating=str(finding.get("severity") or "medium").lower(),
+                severity_rating=sev_low,
                 asset_identifier=repo_url or root.name,
                 evidence_lane="DETERMINISTIC_STATIC",
                 poe_level=1,
@@ -378,11 +388,15 @@ def run_reusable_bounty_audit(
             )
             store.upsert_draft(
                 draft,
-                state="held_cool_off",
+                state="held_cool_off" if h1_sev_eligible else "hardening_pr_only",
                 bundle_path=bundle_path,
                 program_name=program_name,
                 offers_bounties=True,
-                reason="reusable_pipeline_defensive_cool_off_draft",
+                reason=(
+                    "reusable_pipeline_defensive_cool_off_draft"
+                    if h1_sev_eligible
+                    else "below_hackerone_high_critical_floor"
+                ),
                 actor="rfchunt-bounty-audit-pipeline",
                 target_boundary=str(st.get("target_boundary") or ""),
                 duplicate_check_status=str(dg.get("gate_verdict") or ""),
@@ -391,6 +405,7 @@ def run_reusable_bounty_audit(
         evaluated.append(
             {
                 "draft_id": draft_id,
+                "hackerone_eligible": h1_sev_eligible,
                 "finding": finding,
                 "stride": st,
                 "dedup": dg,
@@ -409,6 +424,7 @@ def run_reusable_bounty_audit(
         "repo_path": str(root),
         "github_repo": github_repo,
         "head_sha": head_sha,
+        "pre_hunt_email_rl": pre_hunt_rl,
         "findings_count": len(evaluated),
         "evaluated_findings": evaluated,
         "drafts_written": drafts_written,

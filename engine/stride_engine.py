@@ -963,9 +963,13 @@ class DynamicStrideThreatEngine:
         findings: Optional[Sequence[Dict[str, Any]]] = None,
         policy_text: str = "",
         reports_dir: Optional[Path] = None,
+        scan_profile: str = "general",
     ) -> Dict[str, Any]:
         resolved = str(Path(target_path).resolve())
         root = Path(resolved)
+        from engine.scan_accuracy_gate import SCAN_PROFILE_HACKERONE, resolve_scan_profile
+
+        eff_scan_profile = resolve_scan_profile(scan_profile, policy_text=policy_text)
 
         # Discover source/config files if not supplied by MantisThreatModeler
         if files is None:
@@ -1218,6 +1222,8 @@ class DynamicStrideThreatEngine:
         result: Dict[str, Any] = {
             "model_id": model_id,
             "target_repo": resolved,
+            "scan_profile": eff_scan_profile,
+            "hackerone_gates_applied": eff_scan_profile == SCAN_PROFILE_HACKERONE,
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
             "files_indexed": len(files_list),
             "components_discovered": len(components),
@@ -1236,7 +1242,7 @@ class DynamicStrideThreatEngine:
             },
             "report_files": {},
         }
-        if findings_list:
+        if findings_list and eff_scan_profile == SCAN_PROFILE_HACKERONE:
             verdicts: List[Dict[str, Any]] = []
             for f_item in findings_list[:100]:
                 v = cls.evaluate_finding_against_threat_model(f_item, result, policy_text=policy_text)

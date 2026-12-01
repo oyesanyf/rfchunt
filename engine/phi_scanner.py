@@ -1105,6 +1105,18 @@ class PhiScanner:
                         "detector_source": ent.detector_source,
                         "encoding_depth": ent.encoding_depth,
                         "zero_leakage_verified": line_proof.zero_leakage_verified,
+                        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+                        "status_justification": {
+                            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+                            "satisfied_checks": [
+                                f"deterministic_phi_pattern_verified:{ent.entity_type}",
+                                "zero_knowledge_commitment_verified",
+                            ],
+                            "failed_checks": [],
+                            "missing_evidence": ["runtime_exposure_verification"],
+                            "independent_oracles": ["redactx_phi_validator"],
+                            "correlated_oracles": [],
+                        },
                     }
                 )
 
