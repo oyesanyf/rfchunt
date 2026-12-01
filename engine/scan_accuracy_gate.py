@@ -334,6 +334,8 @@ class ScanAccuracyGate:
         dos_filtered = not bool(scope_eval.get("is_eligible", True))
         bundled_gem_blocked = scope_verdict_code == "OUT_OF_SCOPE_BUNDLED_GEM"
         oss_dev_blocked = scope_verdict_code == "OUT_OF_SCOPE_OSS_DEV_FRAMEWORK"
+        trusted_datastore_blocked = scope_verdict_code == "OUT_OF_SCOPE_TRUSTED_DATASTORE"
+        kernel_mitigated_blocked = scope_verdict_code == "OUT_OF_SCOPE_KERNEL_MITIGATED"
         if bundled_gem_blocked:
             matched_gem = str(scope_eval.get("matched_gem") or "unknown")
             flags.append(f"scope:bundled_gem_out_of_scope:{matched_gem}")
@@ -341,6 +343,12 @@ class ScanAccuracyGate:
             rationale_bits.append(str(scope_eval.get("rationale") or ""))
         elif oss_dev_blocked:
             flags.append("scope:oss_dev_framework_not_prod_infra")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif trusted_datastore_blocked:
+            flags.append("scope:trusted_datastore_not_boundary")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif kernel_mitigated_blocked:
+            flags.append("scope:kernel_mitigated_no_hw_trace")
             rationale_bits.append(str(scope_eval.get("rationale") or ""))
         elif dos_filtered:
             flags.append("scope:unamplified_dos")

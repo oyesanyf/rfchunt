@@ -541,6 +541,14 @@ def check_hackerone_signal_exclusions(
     if oss_hit is not None:
         return "rejected_h1_oss_dev_framework_not_prod_infra"
 
+    ds_hit = AssetScopeGate.check_trusted_datastore_exclusion(finding, prog_meta)
+    if ds_hit is not None:
+        return "rejected_h1_trusted_datastore_not_boundary"
+
+    kmit_hit = AssetScopeGate.check_kernel_mitigated_primitive_exclusion(finding, prog_meta)
+    if kmit_hit is not None:
+        return "rejected_h1_kernel_mitigated_without_hw_trace"
+
     return None
 
 

@@ -121,17 +121,45 @@ _BUNDLED_GEM_POLICY_EXCL_RX = re.compile(
     re.IGNORECASE,
 )
 
-# Precedent: ServiceNow #4244478 (ServiceNow/TapeAgents local IPC/self-hosted dev framework closed Informative)
+# Precedent: ServiceNow #4244478 (TapeAgents local IPC) & #4244016 (AgentLab / Agent X-Ray localhost Gradio UI)
 _OSS_DEV_FRAMEWORK_LOCAL_IPC_RX = re.compile(
     r"(?:\bpickle\.loads\b[^.\n]{0,80}(?:/tmp|ipc|unix\s+socket)|"
     r"\bunauthenticated\s+(?:local\s+)?(?:environmentserver|dev[- ]?server)\b|"
-    r"\b(?:tapeagents|open[- ]source\s+developer\s+framework|self[- ]hosted\s+research\s+framework)\b)",
+    r"\b(?:tapeagents|agentlab|agent_xray|agent\s+x-ray|open[- ]source\s+developer\s+framework|"
+    r"self[- ]hosted\s+research\s+framework|open[- ]source\s+[^\n.]{0,30}research\s+project)\b|"
+    r"(?:\bgradio\b|\bstreamlit\b)[^.\n]{0,80}(?:\blocalhost\b|127\.0\.0\.1|no\s+login|episode_to_html|srcdoc))",
     re.IGNORECASE,
 )
 _PROD_INFRA_PROOF_RX = re.compile(
     r"(?:\bproduction\s+(?:infrastructure|endpoint|host|cluster|instance)\b|"
     r"\bhttps?://[a-z0-9.-]+\.(?:service-now|servicenow|prod|corp|cloud)\.[a-z]{2,}\b|"
     r"\bverified_prod_deployment\b)",
+    re.IGNORECASE,
+)
+
+# Precedent: HackerOne Rails #4244496 / #3757934 (ActiveJob::Serializers deserializing from trusted queue backend)
+_TRUSTED_DATASTORE_DESER_RX = re.compile(
+    r"(?:\bActiveJob::Serializers\b|\bactive_job/serializers\b|"
+    r"\bdeserialize\b[^.\n]{0,90}(?:queue\s+backend|trusted\s+data\s*store|job\s+queue|sidekiq|resque|solid_queue|delayed_job))",
+    re.IGNORECASE,
+)
+_REMOTE_QUEUE_WRITE_PROOF_RX = re.compile(
+    r"(?:\bunauthenticated\s+remote\s+queue\s+write\b|\bverified_unauth_queue_injection\b|"
+    r"\bremote\s+attacker\s+writes?\s+to\s+queue\b)",
+    re.IGNORECASE,
+)
+
+# Precedent: HackerOne Oppo #4243926, #4243951, #4244573 (kernel mitigations / bounded primitives without KASAN/dmesg)
+_KERNEL_FILE_OR_CTX_RX = re.compile(
+    r"(?:\.c\b|drivers/|kernel/|net/oplus|procfs|sysfs|netlink|skb|kasan|android15|linux\s+kernel|kernel\s+driver)",
+    re.IGNORECASE,
+)
+_KERNEL_MITIGATED_PRIMITIVE_RX = re.compile(
+    r"(?:\bsnprintf\b[^.\n]{0,80}(?:stack\s+buffer\s+overflow|size_t\s+underflow|heap\s+oob\s+read|heap\s+disclosure)|"
+    r"\bvsnprintf\b[^.\n]{0,80}(?:underflow|INT_MAX)|"
+    r"\bskb\b[^.\n]{0,80}(?:slab\s+oob\s+read|oob\s+read)|"
+    r"\b(?:nla_len|nlattr)\b[^.\n]{0,80}(?:slab\s+oob\s+read|oob\s+read)|"
+    r"\bnull(?:\+1)?\s+deref(?:erence)?\b[^.\n]{0,80}(?:oom|memory\s+pressure|kmalloc|kzalloc))",
     re.IGNORECASE,
 )
 
@@ -408,7 +436,7 @@ class AssetScopeGate:
             or "servicenow" in handle
             or "production infrastructure" in eff_policy
             or "customer-facing" in eff_policy
-            or bool(re.search(r"\btapeagents\b", blob, re.IGNORECASE))
+            or bool(re.search(r"\b(?:tapeagents|agentlab)\b", blob, re.IGNORECASE))
         )
         if not requires_prod:
             return None
@@ -416,11 +444,88 @@ class AssetScopeGate:
             "is_eligible": False,
             "verdict": "OUT_OF_SCOPE_OSS_DEV_FRAMEWORK",
             "rationale": (
-                "Finding targets local IPC / self-hosted endpoints in an open-source developer framework "
-                "without verified proof of impact on corporate production infrastructure or customer-facing assets "
-                "(precedent: ServiceNow #4244478). Route to public GitHub issue/PR."
+                "Finding targets local IPC / localhost research UI or self-hosted endpoints in an open-source "
+                "developer/research project without verified proof of impact on corporate production infrastructure "
+                "(precedent: ServiceNow #4244478 TapeAgents & #4244016 AgentLab). Route to public GitHub issue/PR."
             ),
             "recommended_action": "github_hardening_pr",
+        }
+
+    @classmethod
+    def check_trusted_datastore_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Proactive gate preventing N/A closures when deserialization/reads assume an
+        attacker already controls an internal trusted queue/datastore backend without
+        an unauthenticated remote write vector (precedent: Rails #4244496 / #3757934).
+        """
+        blob = " ".join(
+            [
+                str(finding.get("file_path") or finding.get("file") or ""),
+                str(finding.get("title") or ""),
+                str(finding.get("description") or "")[:1500],
+            ]
+        )
+        if not _TRUSTED_DATASTORE_DESER_RX.search(blob):
+            return None
+        if bool(finding.get("verified_unauth_queue_injection")) or _REMOTE_QUEUE_WRITE_PROOF_RX.search(blob):
+            return None
+        return {
+            "is_eligible": False,
+            "verdict": "OUT_OF_SCOPE_TRUSTED_DATASTORE",
+            "rationale": (
+                "Finding targets deserialization from an internal queue/backend treated as a trusted data store "
+                "without proving a remote unauthenticated write path into that backend "
+                "(precedent: Rails #4244496 / #3757934 closed N/A). Do not submit to HackerOne."
+            ),
+            "recommended_action": "github_hardening_pr",
+        }
+
+    @classmethod
+    def check_kernel_mitigated_primitive_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Proactive gate preventing Informative closures on static Linux/Android kernel
+        primitives already neutralized by modern kernel mitigations (e.g. `vsnprintf`
+        `size > INT_MAX` guard, Netlink `nlmsg_len <= skb->len` intra-skb bounds, or
+        non-attacker-controlled OOM NULL deref) when no physical on-device KASAN/dmesg
+        trace exists (precedent: Oppo #4243926, #4243951, #4244573).
+        """
+        has_hw_trace = bool(
+            finding.get("hardware_dmesg_verified")
+            or finding.get("kasan_trace_verified")
+            or int(finding.get("evidence_level") or 0) >= 4
+        )
+        if has_hw_trace:
+            return None
+        blob = " ".join(
+            [
+                str(finding.get("file_path") or finding.get("file") or ""),
+                str(finding.get("title") or ""),
+                str(finding.get("description") or "")[:1500],
+            ]
+        )
+        if not (_KERNEL_FILE_OR_CTX_RX.search(blob) and _KERNEL_MITIGATED_PRIMITIVE_RX.search(blob)):
+            return None
+        return {
+            "is_eligible": False,
+            "verdict": "OUT_OF_SCOPE_KERNEL_MITIGATED",
+            "rationale": (
+                "Static kernel primitive (`snprintf` underflow, intra-`skb` Netlink OOB read, or OOM NULL deref) "
+                "lacks on-device KASAN/dmesg proof and is commonly neutralized by modern kernel bounds/SELinux "
+                "(precedent: Oppo #4243926, #4243951, #4244573). Hold locally until physical device PoC exists."
+            ),
+            "recommended_action": "hold_do_not_submit",
         }
 
     @classmethod
@@ -432,8 +537,9 @@ class AssetScopeGate:
         policy_text: str = "",
     ) -> Dict[str, Any]:
         """
-        Gate 3: Enforces scope boundaries (including Ruby bundled-gem exclusions and
-        self-hosted OSS dev frameworks without prod impact) and filters unamplified DoS.
+        Gate 3: Enforces scope boundaries (including Ruby bundled-gem exclusions,
+        self-hosted OSS dev/research frameworks, trusted backend datastores, and
+        unverified kernel-mitigated primitives) and filters unamplified DoS.
         Returns dict with is_eligible, verdict, rationale, and recommended_action.
         """
         bundled_verdict = cls.check_bundled_gem_exclusion(finding, program_meta, policy_text=policy_text)
@@ -443,6 +549,14 @@ class AssetScopeGate:
         oss_verdict = cls.check_oss_dev_framework_exclusion(finding, program_meta, policy_text=policy_text)
         if oss_verdict is not None:
             return oss_verdict
+
+        datastore_verdict = cls.check_trusted_datastore_exclusion(finding, program_meta, policy_text=policy_text)
+        if datastore_verdict is not None:
+            return datastore_verdict
+
+        kernel_mit_verdict = cls.check_kernel_mitigated_primitive_exclusion(finding, program_meta, policy_text=policy_text)
+        if kernel_mit_verdict is not None:
+            return kernel_mit_verdict
 
         title = str(finding.get("title") or "")
         cwe = str(finding.get("weakness_cwe") or finding.get("cwe") or "").upper()

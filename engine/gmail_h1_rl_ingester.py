@@ -131,7 +131,9 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "duplicate_congestion",
         re.compile(
-            r"(?:closed\s+(?:your\s+)?report.*as\s+duplicate|marked\s+as\s+duplicate|duplicate\s+of\s+#?\d+|already\s+reported)",
+            r"(?:closed\s+(?:your\s+)?report.*as\s+duplicate|marked\s+as\s+duplicate|"
+            r"duplicate\s+of\s+(?:a\s+report|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|#?\d+)|"
+            r"already\s+reported|previously\s+submitted)",
             re.IGNORECASE,
         ),
     ),
@@ -139,7 +141,8 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         "maintainer_invited_github_pr",
         re.compile(
             r"(?:open\s+(?:an\s+)?issue\s+or\s+(?:a\s+)?pull\s+request|pull\s+request\s+at\s+https://github\.com|"
-            r"submit\s+a\s+(?:pr|pull\s+request)|welcome\s+a\s+pull\s+request)",
+            r"submit\s+a\s+(?:pr|pull\s+request)|welcome\s+a\s+pull\s+request|"
+            r"share\s+this\s+with\s+the\s+[^\n.]{1,40}maintainers\s+directly\s+via\s+the\s+project['’]s\s+github)",
             re.IGNORECASE,
         ),
     ),
@@ -158,6 +161,7 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+|"
             r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b|"
+            r"\bGHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}\b|"
             r"duplicate\s+of\s+(?:public\s+)?upstream\s+issue)",
             re.IGNORECASE,
         ),
@@ -173,9 +177,36 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "open_source_repo_not_prod_infra",
         re.compile(
-            r"(?:open[- ]source\s+developer\s+framework|do\s+not\s+affect\s+any\s+.*production\s+infrastructure|"
+            r"(?:open[- ]source\s+(?:developer\s+framework|[^\n.]{0,50}research\s+project)|"
+            r"do\s+not\s+affect\s+any\s+.*production\s+infrastructure|"
+            r"does\s+not\s+run\s+on\s+any\s+in[- ]scope|"
+            r"runs\s+on\s+a\s+researcher['’]s\s+own\s+computer|"
+            r"by\s+default\s+only\s+on\s+[`']?localhost[`']?|"
             r"requires?\s+local\s+user\s+access\s+on\s+the\s+same\s+host|self[- ]hosted\s+deployment|"
             r"no\s+evidence\s+of\s+unauthorized\s+access\s+to\s+production\s+data)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "trusted_backend_datastore_not_boundary",
+        re.compile(
+            r"(?:treats?\s+as\s+a\s+trusted\s+data\s*store|"
+            r"trusted\s+data\s*store|trusted\s+queue\s+backend|"
+            r"requires?\s+the\s+ability\s+to\s+write\s+crafted\s+payloads\s+to\s+(?:your|the)\s+queue|"
+            r"not\s+a\s+remote\s+or\s+default\s+attack\s+surface)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "kernel_mitigation_or_bounded_primitive",
+        re.compile(
+            r"(?:vsnprintf\(\)[^.\n]{0,80}INT_MAX|neutralizing\s+the\s+[`']?size_t[`']?\s+underflow|"
+            r"within\s+the\s+same\s+skb\s+allocation|within\s+the\s+skb\s+head\s+allocation|"
+            r"no\s+cross[- ]object\s+out[- ]of[- ]bounds|"
+            r"returns?\s+[`']?NF_ACCEPT[`']?\s+on\s+every\s+code\s+path|"
+            r"returns?\s+[`']?-EEXIST[`']?|"
+            r"non[- ]attacker[- ]controlled\s+memory\s+pressure|"
+            r"app_neverallows\.te|netlink_generic_socket|dmesg_restrict)",
             re.IGNORECASE,
         ),
     ),
@@ -316,22 +347,22 @@ def classify_h1_email_outcome(subject: str, body: str, snippet: str = "") -> Tup
         except ValueError:
             bounty_usd = 0.0
 
-    # Strict outcome precedence (strongest concrete resolution first)
+    # Strict outcome precedence (strongest concrete resolution on THIS report first)
     if bounty_usd > 0.0 or re.search(r"\b(?:awarded\s+(?:you\s+)?a\s+bounty|bounty\s+awarded)\b", low):
         outcome = "bounty_awarded"
-    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+spam|marked\s+as\s+spam|state.*to\s+spam)\b", low):
+    elif re.search(r"\b(?:closed\s+your\s+report[^\n]*?\bas\s+spam|marked\s+as\s+spam|state[^\n]*?to\s+spam)\b", low):
         outcome = "spam"
-    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+(?:not\s+applicable|n/a)|changed\s+the\s+state.*to\s+(?:not\s+applicable|n/a)|not\s+applicable\s*\(n/a\)|as\s+n/a)\b", low):
-        outcome = "not_applicable"
-    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+informative|changed\s+the\s+state.*to\s+informative)\b", low):
-        outcome = "informative"
-    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+duplicate|changed\s+the\s+state.*to\s+duplicate|marked.*as\s+a?\s*duplicate)\b", low):
+    elif re.search(r"\b(?:closed\s+your\s+report[^\n]*?\bas\s+duplicate|changed\s+the\s+state[^\n]*?to\s+duplicate|marked[^\n]*?as\s+a?\s*duplicate)\b", low):
         outcome = "duplicate"
-    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report.*)?as\s+resolved|changed\s+the\s+state.*to\s+resolved)\b", low):
+    elif re.search(r"\b(?:closed\s+your\s+report[^\n]*?\bas\s+(?:not\s+applicable|n/a)|changed\s+the\s+state[^\n]*?to\s+(?:not\s+applicable|n/a)|not\s+applicable\s*\(n/a\)|closed\s+(?:(?:your\s+)?report[^\n]*?)?as\s+n/a)\b", low):
+        outcome = "not_applicable"
+    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report[^\n]*?)?as\s+informative|changed\s+the\s+state[^\n]*?to\s+informative)\b", low):
+        outcome = "informative"
+    elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report[^\n]*?)?as\s+resolved|changed\s+the\s+state[^\n]*?to\s+resolved)\b", low):
         outcome = "resolved"
-    elif re.search(r"\b(?:changed\s+the\s+state.*to\s+triaged|triaged\s+your\s+report|status\s+changed\s+to\s+triaged)\b", low):
+    elif re.search(r"\b(?:changed\s+the\s+state[^\n]*?to\s+triaged|triaged\s+your\s+report|status\s+changed\s+to\s+triaged)\b", low):
         outcome = "triaged"
-    elif re.search(r"\b(?:changed\s+the\s+state.*to\s+needs\s+more\s+info|needs\s+more\s+info)\b", low):
+    elif re.search(r"\b(?:changed\s+the\s+state[^\n]*?to\s+needs\s+more\s+info|needs\s+more\s+info|requested\s+more\s+information\s+about\s+your\s+report)\b", low):
         outcome = "needs_more_info"
     else:
         outcome = "comment_update"
@@ -394,6 +425,10 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
         rec_action = "enforce_bundled_gem_scope_gate"
     elif "open_source_repo_not_prod_infra" in failure_tags:
         rec_action = "enforce_prod_infra_asset_gate"
+    elif "trusted_backend_datastore_not_boundary" in failure_tags:
+        rec_action = "enforce_trusted_datastore_boundary_gate"
+    elif "kernel_mitigation_or_bounded_primitive" in failure_tags:
+        rec_action = "enforce_kernel_mitigation_and_hardware_gate"
     elif "spec_hardening_not_vulnerability" in failure_tags:
         rec_action = "enforce_exploit_sink_gate"
     elif "proxy_rejects_malformed_response" in failure_tags:
@@ -1192,6 +1227,8 @@ class GmailHackerOneRLFeedbackEngine:
             "deprecated_asset_weight": round(max(0.35, 1.0 - 0.30 * int(ft.get("deprecated_or_out_of_scope", 0))), 3),
             "bundled_gem_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("bundled_gem_out_of_scope", 0))), 3),
             "oss_non_prod_weight": round(max(0.25, 1.0 - 0.35 * int(ft.get("open_source_repo_not_prod_infra", 0))), 3),
+            "trusted_datastore_weight": round(max(0.25, 1.0 - 0.40 * int(ft.get("trusted_backend_datastore_not_boundary", 0))), 3),
+            "kernel_mitigation_weight": round(max(0.25, 1.0 - 0.25 * int(ft.get("kernel_mitigation_or_bounded_primitive", 0))), 3),
             "spec_hardening_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("spec_hardening_not_vulnerability", 0))), 3),
             "trusted_client_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("trusted_client_or_as_designed", 0))), 3),
             "duplicate_surface_weight": round(max(0.35, 1.0 - 0.15 * int(ft.get("duplicate_congestion", 0))), 3),

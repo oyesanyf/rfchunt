@@ -85,3 +85,78 @@ def test_out_of_scope_dos_filtration() -> None:
     verdict_rce = AssetScopeGate.evaluate_finding_scope_and_dos(rce_finding)
     assert verdict_rce["is_eligible"] is True
     assert verdict_rce["verdict"] == "QUALIFIED_SCOPE"
+
+
+def test_dec2026_email_calibrated_exclusions_agentlab_activejob_kernel_mitigations() -> None:
+    from engine.scan_accuracy_gate import (
+        SCAN_PROFILE_GENERAL,
+        SCAN_PROFILE_HACKERONE,
+        ScanAccuracyGate,
+        TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF,
+        TIER_HARDENING_OR_NON_BOUNDARY,
+    )
+
+    # 1. ServiceNow/AgentLab (#4244016): localhost Gradio research UI blocked for enterprise BBP
+    agentlab_finding = {
+        "rule_id": "XSS-AGENTLAB-001",
+        "title": "ServiceNow/AgentLab (Agent X-Ray): Stored XSS in Gradio iframe srcdoc",
+        "file_path": "src/agentlab/analyze/agent_xray.py",
+        "severity": "HIGH",
+        "cwe": "CWE-79",
+        "description": "Unescaped episode_to_html rendered inside Gradio UI running on localhost with no login.",
+    }
+    v_ag = AssetScopeGate.evaluate_finding_scope_and_dos(
+        agentlab_finding, {"handle": "servicenow-disclosure"}
+    )
+    assert v_ag["is_eligible"] is False
+    assert v_ag["verdict"] == "OUT_OF_SCOPE_OSS_DEV_FRAMEWORK"
+
+    # 2. Rails ActiveJob (#4244496 / #3757934): trusted queue backend deserialization blocked in H1
+    activejob_finding = {
+        "rule_id": "DESER-AJ-001",
+        "title": "ActiveJob::Serializers.deserialize calls safe_constantize without allowlist",
+        "file_path": "activejob/lib/active_job/serializers.rb",
+        "severity": "HIGH",
+        "cwe": "CWE-502",
+        "description": "Deserializes crafted payloads from the job queue backend without enforcing @serializers.",
+    }
+    v_aj = AssetScopeGate.evaluate_finding_scope_and_dos(activejob_finding, {"handle": "rails"})
+    assert v_aj["is_eligible"] is False
+    assert v_aj["verdict"] == "OUT_OF_SCOPE_TRUSTED_DATASTORE"
+
+    # 3. Oppo kernel snprintf/intra-skb without KASAN/dmesg (#4243926, #4243951, #4244573)
+    kernel_finding = {
+        "rule_id": "KERN-SNPRINTF-001",
+        "title": "Oplus game_opt (rt_info.c): snprintf Stack Buffer Overflow via size_t underflow",
+        "file_path": "drivers/oplus/game_opt/rt_info.c",
+        "severity": "HIGH",
+        "cwe": "CWE-787",
+        "description": "Static review shows snprintf size_t underflow on android15-6.6 procfs handler.",
+    }
+    v_km = AssetScopeGate.evaluate_finding_scope_and_dos(kernel_finding, {"handle": "oppo_bbp"})
+    assert v_km["is_eligible"] is False
+    assert v_km["verdict"] == "OUT_OF_SCOPE_KERNEL_MITIGATED"
+
+    # With verified physical on-device KASAN/dmesg trace, kernel primitive is NOT blocked by static gate
+    v_km_hw = AssetScopeGate.evaluate_finding_scope_and_dos(
+        {**kernel_finding, "kasan_trace_verified": True}, {"handle": "oppo_bbp"}
+    )
+    assert v_km_hw["is_eligible"] is True
+
+    # Crucial profile-isolation check: regular `general` scans MUST NOT apply ANY of these H1 rules!
+    for f_item, prog in (
+        (agentlab_finding, {"handle": "servicenow-disclosure"}),
+        (activejob_finding, {"handle": "rails"}),
+        (kernel_finding, {"handle": "oppo_bbp"}),
+    ):
+        h1_out = ScanAccuracyGate.evaluate_finding(
+            f_item, program_meta=prog, scan_profile=SCAN_PROFILE_HACKERONE
+        )
+        assert h1_out["accuracy_tier"] == TIER_HARDENING_OR_NON_BOUNDARY
+        assert h1_out["hackerone_gates_applied"] is True
+
+        gen_out = ScanAccuracyGate.evaluate_finding(
+            f_item, program_meta=prog, scan_profile=SCAN_PROFILE_GENERAL
+        )
+        assert gen_out["accuracy_tier"] == TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF
+        assert gen_out["hackerone_gates_applied"] is False

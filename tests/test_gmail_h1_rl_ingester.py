@@ -237,3 +237,98 @@ def test_dynamic_rl_weights_include_bundled_gem_oss_and_spec_hardening(tmp_path)
     assert adj["bundled_gem_weight"] == 0.5
     assert adj["oss_non_prod_weight"] == 0.65
     assert adj["spec_hardening_weight"] == 1.0
+
+
+def test_dec2026_rails_servicenow_oppo_email_rules_and_rl_weights(tmp_path):
+    from engine.gmail_h1_rl_ingester import GmailHackerOneRLFeedbackEngine, parse_gmail_h1_message
+
+    ev_ghsa = parse_gmail_h1_message(
+        {
+            "id": "m_rails_ghsa",
+            "threadId": "t_rails_ghsa",
+            "from": '"flavorjones (via HackerOne)" <no-reply@hackerone.com>',
+            "subject": "[rails] #4243825: ActionController::Parameters Strong Parameters Bypass",
+            "body": "flavorjones closed your report #4243825 as Duplicate. We're closing this as a duplicate of GHSA-j8q8-8c9h-gmwv which we're tracking.",
+        }
+    )
+    assert ev_ghsa is not None
+    assert ev_ghsa.outcome_state == "duplicate"
+    assert "public_upstream_github_issue_duplicate" in ev_ghsa.failure_tags
+    assert "duplicate_congestion" in ev_ghsa.failure_tags
+
+    ev_aj = parse_gmail_h1_message(
+        {
+            "id": "m_rails_aj",
+            "threadId": "t_rails_aj",
+            "from": '"flavorjones (via HackerOne)" <no-reply@hackerone.com>',
+            "subject": "[rails] #4244496: ActiveJob::Serializers.deserialize",
+            "body": (
+                "flavorjones closed your report #4244496 as Duplicate. "
+                "Thank you. We're closing this as a duplicate of #3757934 which was closed as not applicable. "
+                "Active Job deserializes job arguments from the queue backend, which Rails treats as a trusted data store. "
+                "Reaching this code path requires the ability to write crafted payloads to your queue, which is not a remote or default attack surface."
+            ),
+        }
+    )
+    assert ev_aj is not None
+    assert ev_aj.outcome_state == "duplicate"
+    assert "trusted_backend_datastore_not_boundary" in ev_aj.failure_tags
+    assert ev_aj.recommended_action == "enforce_trusted_datastore_boundary_gate"
+
+    ev_agentlab = parse_gmail_h1_message(
+        {
+            "id": "m_sn_agentlab",
+            "threadId": "t_sn_agentlab",
+            "from": '"h1_analyst_dhruva (via HackerOne)" <no-reply@hackerone.com>',
+            "subject": "[servicenow-disclosure] #4244016: ServiceNow/AgentLab (Agent X-Ray): Stored XSS",
+            "body": (
+                "h1_analyst_dhruva closed your report #4244016 as Informative. "
+                "Agent X-Ray is part of the open-source ServiceNow/AgentLab research project and runs on a researcher's own computer "
+                "(by default only on localhost, with no login). It does not run on any in-scope ServiceNow domain."
+            ),
+        }
+    )
+    assert ev_agentlab is not None
+    assert ev_agentlab.outcome_state == "informative"
+    assert "open_source_repo_not_prod_infra" in ev_agentlab.failure_tags
+
+    ev_oppo = parse_gmail_h1_message(
+        {
+            "id": "m_oppo_mit",
+            "threadId": "t_oppo_mit",
+            "from": '"h1_analyst_shawn (via HackerOne)" <no-reply@hackerone.com>',
+            "subject": "[oppo_bbp] #4244573: Oplus game_opt Kernel Driver",
+            "body": (
+                "h1_analyst_shawn closed your report #4244573 as Informative. "
+                "vsnprintf() in android15-6.6 returns zero without writing when the size argument exceeds INT_MAX, "
+                "neutralizing the size_t underflow."
+            ),
+        }
+    )
+    assert ev_oppo is not None
+    assert ev_oppo.outcome_state == "informative"
+    assert "kernel_mitigation_or_bounded_primitive" in ev_oppo.failure_tags
+
+    eng = GmailHackerOneRLFeedbackEngine(reports_dir=tmp_path)
+    res = eng.sync_and_export(
+        messages_override=[
+            {
+                "id": "m_rails_aj",
+                "threadId": "t_rails_aj",
+                "from": '"flavorjones (via HackerOne)" <no-reply@hackerone.com>',
+                "subject": "[rails] #4244496: ActiveJob::Serializers.deserialize",
+                "body": "flavorjones closed your report #4244496 as Duplicate. Rails treats as a trusted data store.",
+            },
+            {
+                "id": "m_oppo_mit",
+                "threadId": "t_oppo_mit",
+                "from": '"h1_analyst_shawn (via HackerOne)" <no-reply@hackerone.com>',
+                "subject": "[oppo_bbp] #4244573: Oplus game_opt",
+                "body": "h1_analyst_shawn closed your report #4244573 as Informative. vsnprintf() returns zero when exceeding INT_MAX.",
+            },
+        ],
+        offline=True,
+    )
+    adj = res["dream_rsi_weight_adjustments"]
+    assert adj["trusted_datastore_weight"] == 0.6
+    assert adj["kernel_mitigation_weight"] == 0.75
