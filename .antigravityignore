@@ -2,9 +2,11 @@
 bin/
 tools/
 .pytest_temp/
+.pytest_temp*/
 .pytest_tmp_e2e/
 .pytest_cache/
 __pycache__/
+logs/
 reports/
 runs/
 rfcs/
@@ -14,6 +16,9 @@ caldera_plugin/
 *.db-wal
 *.db-shm
 *.sqlite
+*.log
 *.exe
 *.dll
+*.msi
+*.vsix
 *.olean

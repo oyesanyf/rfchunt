@@ -7,8 +7,8 @@
 - **Portable Lean 4**: `tools/lean4/lean-4.36.0-windows/bin/lean.exe` (zero Windows Registry / global `PATH` mutations).
 - **Docker**: Per-user Windows Docker Desktop installs at `%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin\docker.exe` (auto-discovered by `engine/docker_wsl_doctor.py`, `ToolProvisioner._docker_available()`, and `RuntimeCapabilityProbe`).
 - **No Heavy Parallel Agents**: Work as a **solo developer** (single agent, sequential edits/tests). Do not spawn multi-worker `/swarm` or parallel pytest processes on 8 GB RAM laptops.
-- **Language Server Stability**: Keep `tools/`, `bin/`, `.pytest_temp/`, `reports/`, `rfcs/`, `runs/`, and `*.db` excluded via `.antigravityignore` and `.vscode/settings.json`.
-- **Running Tests**: Always set `$env:RFCHUNT_OFFLINE = "1"` and run small targeted `pytest` batches (`-q --tb=short`) rather than stacking all E2E suites in one heavy process.
+- **Language Server Stability**: Keep `tools/`, `bin/`, `.pytest_temp*/`, `logs/`, `reports/`, `rfcs/`, `runs/`, `*.log`, and `*.db*` excluded via `.antigravityignore` and `.vscode/settings.json`.
+- **Running Tests & Scanners**: Verify live Free RAM `>= 1.5 GB` and zero competing `rustc`/`cargo`/`semgrep` builds before heavy suites; always set `$env:RFCHUNT_OFFLINE = "1"`, run small targeted `pytest` batches (`-q --tb=short`) using `$env:TEMP\pytest_<slug>` for `--basetemp`, and pass `--jobs 1 --disable-version-check --no-git-ignore` to `semgrep`.
 
 ## 2. Architecture & Dynamic Resource-Gating Policy
 - **Native-First Wrappers (Zero Tools Statically Excluded)**: Wrap real native binaries (`bin/*.exe`, `semgrep.exe`, `lean.exe`, `raptor.py`, `tools/bumblebee`, `strix`) rather than stubs. Never statically exclude a tool because of low local hardware—gate heavy/Docker engines dynamically via `RESOURCE_BUDGET_PROFILES` and `evaluate_resource_budget(...)` in `engine/ensemble_orchestrator.py` using live memory/CPU/disk from `ollama_manager.get_runtime_system_resources()`.
