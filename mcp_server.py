@@ -1383,6 +1383,63 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "plan_language_verification_ladder",
+                "description": (
+                    "[Multi-Language Evidence Verification Router] Selects the optimal ordered verification ladder "
+                    "for a candidate finding/repo across C/Kernel (Smatch, CBMC, syzkaller+KASAN, Kernel Fault Injection), "
+                    "Python (Hypothesis), JS/TS (fast-check), Java/Kotlin (Jazzer), Go (native fuzz + -race), "
+                    "Rust (Miri, Kani), C#/.NET (Microsoft Coyote), and PHP (Psalm) with live resource budget checks."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "finding": {"type": "object", "default": {}},
+                        "folder": {"type": "string", "default": ""},
+                        "repo_path": {"type": "string", "default": ""},
+                    },
+                },
+            },
+            {
+                "name": "run_evidence_verifier",
+                "description": (
+                    "[Multi-Language Evidence-Producing Verifier] Runs a targeted language-appropriate verifier "
+                    "(hypothesis, fast_check, cbmc, smatch, syzkaller_kasan, kernel_fault_injection, go_fuzz_native, "
+                    "go_race_detector, miri, kani, jazzer, coyote, psalm) under strict Lean 4 epistemic ceilings "
+                    "(non-reproduction stays UNRESOLVED rather than falsely labeled REFUTED; static triage caps below PROVEN_RUNTIME)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "finding": {"type": "object"},
+                        "tool": {"type": "string", "default": ""},
+                        "folder": {"type": "string", "default": ""},
+                        "repo_path": {"type": "string", "default": ""},
+                        "captured_output": {"type": "string", "default": ""},
+                    },
+                    "required": ["finding"],
+                },
+            },
+            {
+                "name": "verify_patch_delta_reproducer",
+                "description": (
+                    "[Fail-Before-Fix / Pass-After-Fix Reproducer Gate] Validates test preconditions (rejecting "
+                    "tautological or mock-only tests), executes the reproducer against unpatched code (must fail), "
+                    "and optionally verifies candidate patched files (must pass) in an isolated temp workspace copy."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "finding": {"type": "object", "default": {}},
+                        "test_code": {"type": "string"},
+                        "folder": {"type": "string", "default": ""},
+                        "repo_path": {"type": "string", "default": ""},
+                        "patched_files": {"type": "object", "default": {}},
+                        "timeout": {"type": "integer", "default": 30},
+                    },
+                    "required": ["test_code"],
+                },
+            },
+            {
                 "name": "list_active_last30days_security_skills",
                 "description": (
                     "[Zero-API Last30Days Skills Catalog] Lists all active zero-API security & pentesting "
@@ -3307,6 +3364,61 @@ class TerminatorMCPServer:
                 template=template,
                 params=params,
                 timeout_ms=timeout_ms,
+            )
+            return {
+                "status": "completed",
+                "result": res.to_dict(),
+            }
+
+        elif name == "plan_language_verification_ladder":
+            self._reject_shell_execution(args)
+            from engine.evidence_verifiers import plan_verification_ladder
+
+            finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
+            folder_arg = self._parse_strict_str(args, "folder", "", allow_empty=True) or ""
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg, allow_empty=True) or None
+            return {
+                "status": "completed",
+                "plan": plan_verification_ladder(finding, repo_path=repo_path),
+            }
+
+        elif name == "run_evidence_verifier":
+            self._reject_shell_execution(args)
+            from engine.evidence_verifiers import run_evidence_verifier
+
+            finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
+            tool = self._parse_strict_str(args, "tool", "", allow_empty=True) or None
+            folder_arg = self._parse_strict_str(args, "folder", "", allow_empty=True) or ""
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg, allow_empty=True) or None
+            captured_output = str(args.get("captured_output") or "")
+            res = run_evidence_verifier(
+                finding,
+                tool=tool,
+                repo_path=repo_path,
+                captured_output=captured_output,
+            )
+            return {
+                "status": "completed",
+                "result": res.to_dict(),
+                "annotated_finding": res.apply_to_finding(finding),
+            }
+
+        elif name == "verify_patch_delta_reproducer":
+            self._reject_shell_execution(args)
+            from engine.evidence_verifiers import PatchDeltaReproducerVerifier
+
+            finding = args.get("finding") if isinstance(args.get("finding"), dict) else {}
+            test_code = str(args.get("test_code") or "")
+            folder_arg = self._parse_strict_str(args, "folder", "", allow_empty=True) or ""
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg or ".", allow_empty=True) or "."
+            patched_files = args.get("patched_files") if isinstance(args.get("patched_files"), dict) else None
+            timeout = min(60, max(5, int(args.get("timeout", 30) or 30)))
+            res = PatchDeltaReproducerVerifier.verify_patch_delta(
+                finding,
+                test_code,
+                repo_path=repo_path,
+                patched_files=patched_files,
+                timeout=timeout,
             )
             return {
                 "status": "completed",

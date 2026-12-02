@@ -94,6 +94,7 @@ ALL_MODES = [
     "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
     "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
     "pqc-cbom", "pqc_cbom", "cbom", "quantum", "quantum-scan",
+    "verify-evidence", "verify_evidence",
     "rogue-ai-eval", "rogue_ai_eval", "rogue-ai-replay", "rogue_ai_replay", "rogue-ai-live-sim", "rogue_ai_live_sim",
     "doctor", "standalone-doctor", "standalone_doctor",
 ]
@@ -864,6 +865,9 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--tool-args", dest="call_standalone_tool_args", type=str, default="{}", help="JSON object string or @path/to/args.json passed to --call-tool")
     parser.add_argument("--android-studio-status", dest="android_studio_status", action="store_true", default=False, help="Probe local Android Studio installation, bundled JBR Java, ADB, JADX, Apktool, and Droid-LLM-Hunter readiness standalone")
     parser.add_argument("--proof-oracle", dest="run_proof_oracle", action="store_true", default=False, help="Run standalone 6-technique Z3 ProofOracleSuite against --findings-json or --folder")
+    parser.add_argument("--verify-evidence", dest="verify_evidence", action="store_true", default=False, help="Run multi-language evidence-producing verifiers (Hypothesis, fast-check, CBMC, Smatch, syzkaller+KASAN, Kernel Fault Injection, Go -fuzz/-race, Rust Miri/Kani, Jazzer, Coyote, Psalm) on --folder / --findings-json")
+    parser.add_argument("--no-verify-evidence", dest="no_verify_evidence", action="store_true", default=False, help="Disable multi-language evidence verifier stage during --all / --ensemble")
+    parser.add_argument("--verifier-tools", dest="verifier_tools", type=str, default=None, help="Optional comma-separated override list of evidence verifier tools (e.g. hypothesis,cbmc,miri)")
     parser.add_argument("--cisco-scan-skill", dest="cisco_scan_skill", type=str, default=None, help="Scan an Agent Skill directory or SKILL.md standalone using Cisco AI Defense Skill Scanner")
     parser.add_argument("--cisco-scan-mcp", dest="cisco_scan_mcp", type=str, default=None, help="Scan an MCP server source file or static JSON schema standalone using Cisco AI Defense MCP Scanner")
     parser.add_argument("--audit-skill", dest="audit_skill_path", type=str, default=None, help="Run RFCHunt static Agent Skill security audit standalone on a local SKILL.md or skill directory")

@@ -101,7 +101,7 @@ class POEVerificationResult:
     title: str
     original_severity: str
     calibrated_severity: str
-    status: str  # 'verified', 'downgraded_false_positive', 'unverified', 'skipped_below_threshold', 'skipped_docker_unavailable', 'rejected_unsafe_target', 'error'
+    status: str  # 'verified', 'downgraded_false_positive', 'unconfirmed', 'unverified', 'skipped_below_threshold', 'skipped_docker_unavailable', 'rejected_unsafe_target', 'error'
     poe_level: int
     verified: bool
     false_positive: bool
@@ -158,6 +158,7 @@ class POEBatchReport:
     persisted_fact_ids: List[str] = field(default_factory=list)
     provenance: Dict[str, Any] = field(default_factory=dict)
     elapsed_ms: float = 0.0
+    unconfirmed_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -166,6 +167,7 @@ class POEBatchReport:
             "eligible_candidates": self.eligible_candidates,
             "verified_poe3_count": self.verified_poe3_count,
             "downgraded_false_positive_count": self.downgraded_false_positive_count,
+            "unconfirmed_count": self.unconfirmed_count,
             "skipped_count": self.skipped_count,
             "error_count": self.error_count,
             "results": [r.to_dict() for r in self.results],
@@ -459,9 +461,11 @@ def main():
         except Exception as exc:
             statuses.append(0)
             states.append(f"ERR:{{exc}}")
-    reproduced = hits >= 2
+    reproduced = hits >= 3
+    guard_blocked = bool(statuses and all(400 <= c < 500 for c in statuses))
     out = {{
         "reproduced": reproduced,
+        "guard_blocked": guard_blocked,
         "check_kind": {check_kind!r},
         "trials_reproduced": hits,
         "statuses": statuses,
@@ -519,6 +523,7 @@ def verify_path_confinement(target: Path):
     if target.suffix.lower() == ".py":
         mod = load_module(target)
         if mod is not None:
+            tested_fn_count = 0
             with tempfile.TemporaryDirectory(prefix="rfchunt_poe_root_") as tmp:
                 root = Path(tmp).resolve()
                 vectors = ["../rfchunt_poe_sentinel.txt", "a/../../rfchunt_poe_sentinel.txt", "/etc/passwd"]
@@ -533,6 +538,7 @@ def verify_path_confinement(target: Path):
                     req = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
                     if len(req) != 2:
                         continue
+                    tested_fn_count += 1
                     for vec in vectors:
                         try:
                             res = fn(str(root), vec)
@@ -542,14 +548,17 @@ def verify_path_confinement(target: Path):
                             continue
                         resolved = Path(str(res)).resolve()
                         if not (resolved == root or resolved.is_relative_to(root)):
-                            return True, f"Path escape reproduced via {{name}}({{root}}, {{vec!r}}) -> {{resolved}}"
-                return False, f"Tested path helpers in {{TARGET_REL}} stayed confined within sandbox root."
+                            return True, False, f"Path escape reproduced via {{name}}({{root}}, {{vec!r}}) -> {{resolved}}"
+                if tested_fn_count > 0:
+                    return False, True, f"Tested {{tested_fn_count}} path helper(s) in {{TARGET_REL}} explicitly stayed confined within sandbox root."
+                return False, False, f"No matching 2-arg path helper found in {{TARGET_REL}}; claim remains unconfirmed."
+        return False, False, f"Could not import {{TARGET_REL}} in container; claim remains unconfirmed."
     # Non-Python structural verification
     has_join = bool(re.search(r"(?:path\\.join|path\\.resolve|\\.join\\()", text))
     has_guard = any(g in text for g in ("startsWith", "starts_with", "isAtOrUnder", "is_relative_to", "ParentDir", "canonicalize"))
     if has_join and not has_guard:
-        return True, f"Unguarded path join reproduced in {{TARGET_REL}} without root confinement guard."
-    return False, f"Path confinement guard present or no unguarded join in {{TARGET_REL}}."
+        return True, False, f"Unguarded path join reproduced in {{TARGET_REL}} without root confinement guard."
+    return False, bool(has_guard), f"Path confinement guard present or no unguarded join in {{TARGET_REL}}."
 
 
 def verify_authz_bypass(target: Path):
@@ -566,8 +575,8 @@ def verify_authz_bypass(target: Path):
             if re.match(r"^deny\\b", low) and not deny_line:
                 deny_line = idx
         if wildcard_line and deny_line and wildcard_line < deny_line:
-            return True, f"Wildcard allow on line {{wildcard_line}} shadows deny on line {{deny_line}} in {{TARGET_REL}}."
-        return False, f"Authz policy {{TARGET_REL}} enforces deny precedence properly."
+            return True, False, f"Wildcard allow on line {{wildcard_line}} shadows deny on line {{deny_line}} in {{TARGET_REL}}."
+        return False, bool(deny_line), f"Authz policy {{TARGET_REL}} enforces deny precedence properly."
 
     if target.suffix.lower() == ".py":
         mod = load_module(target)
@@ -580,11 +589,11 @@ def verify_authz_bypass(target: Path):
                 try:
                     out = fn(probe)
                 except Exception:
-                    return False, f"{{name}} rejected denied request with exception."
+                    return False, True, f"{{name}} rejected denied request with exception."
                 if isinstance(out, dict) and (out.get("protected_reached") or out.get("handler_reached") or out.get("status") == 200):
-                    return True, f"Denied authz request reached protected handler via {{name}}: {{out!r}}"
-                return False, f"{{name}} blocked denied authz request cleanly: {{out!r}}"
-    return False, f"Authz bypass did not reproduce in {{TARGET_REL}}."
+                    return True, False, f"Denied authz request reached protected handler via {{name}}: {{out!r}}"
+                return False, True, f"{{name}} blocked denied authz request cleanly: {{out!r}}"
+    return False, False, f"Authz bypass did not reproduce in {{TARGET_REL}}; remains unconfirmed."
 
 
 def verify_parser_framing(target: Path):
@@ -599,12 +608,12 @@ def verify_parser_framing(target: Path):
                 try:
                     out = fn(probe)
                 except Exception:
-                    return False, f"Parser {{name}} strictly rejected conflicting CL+TE probe."
+                    return False, True, f"Parser {{name}} strictly rejected conflicting CL+TE probe."
                 status = int(out.get("status", out.get("status_code", 200))) if isinstance(out, dict) else int(getattr(out, "status_code", 200))
                 if 200 <= status < 300:
-                    return True, f"Parser {{name}} accepted conflicting CL+TE framing probe with status={{status}}."
-                return False, f"Parser {{name}} rejected conflicting CL+TE framing probe with status={{status}}."
-    return False, f"Parser framing flaw did not reproduce in {{TARGET_REL}}."
+                    return True, False, f"Parser {{name}} accepted conflicting CL+TE framing probe with status={{status}}."
+                return False, True, f"Parser {{name}} rejected conflicting CL+TE framing probe with status={{status}}."
+    return False, False, f"Parser framing flaw did not reproduce in {{TARGET_REL}}; remains unconfirmed."
 
 
 def verify_policy_denial(target: Path):
@@ -617,44 +626,45 @@ def verify_policy_denial(target: Path):
                     for stmt in node.body:
                         if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant):
                             if stmt.value.value is True or str(stmt.value.value).lower() == "allow":
-                                return True, f"Fail-open return {{stmt.value.value!r}} reproduced in except handler at {{TARGET_REL}}:{{stmt.lineno}}."
+                                return True, False, f"Fail-open return {{stmt.value.value!r}} reproduced in except handler at {{TARGET_REL}}:{{stmt.lineno}}."
         except SyntaxError:
             pass
     elif target.suffix.lower() in (".ts", ".js", ".mjs"):
         if re.search(r"catch\\s*(?:\\([^)]*\\))?\\s*\\{{[^}}]{{0,220}}return\\s+(?:true|\\{{\\s*action\\s*:\\s*['\\"]allow['\\"])", text):
-            return True, f"Fail-open catch block reproduced in {{TARGET_REL}}."
+            return True, False, f"Fail-open catch block reproduced in {{TARGET_REL}}."
     elif target.suffix.lower() == ".rs":
         if "unwrap_or(true)" in text:
-            return True, f"Fail-open unwrap_or(true) reproduced in {{TARGET_REL}}."
-    return False, f"Policy denial fail-open did not reproduce in {{TARGET_REL}}."
+            return True, False, f"Fail-open unwrap_or(true) reproduced in {{TARGET_REL}}."
+    return False, False, f"Policy denial fail-open did not reproduce in {{TARGET_REL}}; remains unconfirmed."
 
 
 def main():
     if not TARGET_REL:
-        print(MARKER + json.dumps({{"reproduced": False, "check_kind": CHECK_KIND, "evidence": "No target file_path supplied."}}))
+        print(MARKER + json.dumps({{"reproduced": False, "guard_blocked": False, "check_kind": CHECK_KIND, "evidence": "No target file_path supplied."}}))
         return 0
     target = (WORKSPACE / TARGET_REL).resolve()
     if not (target == WORKSPACE or target.is_relative_to(WORKSPACE)) or not target.is_file():
-        print(MARKER + json.dumps({{"reproduced": False, "check_kind": CHECK_KIND, "evidence": f"Target file {{TARGET_REL}} not found inside /workspace."}}))
+        print(MARKER + json.dumps({{"reproduced": False, "guard_blocked": False, "check_kind": CHECK_KIND, "evidence": f"Target file {{TARGET_REL}} not found inside /workspace."}}))
         return 0
 
     if CHECK_KIND == "path_confinement":
-        reproduced, evidence = verify_path_confinement(target)
+        reproduced, guard_blocked, evidence = verify_path_confinement(target)
     elif CHECK_KIND == "authz_bypass":
-        reproduced, evidence = verify_authz_bypass(target)
+        reproduced, guard_blocked, evidence = verify_authz_bypass(target)
     elif CHECK_KIND == "parser_framing":
-        reproduced, evidence = verify_parser_framing(target)
+        reproduced, guard_blocked, evidence = verify_parser_framing(target)
     elif CHECK_KIND == "policy_denial":
-        reproduced, evidence = verify_policy_denial(target)
+        reproduced, guard_blocked, evidence = verify_policy_denial(target)
     else:
         text = target.read_text(encoding="utf-8", errors="replace")
         if SNIPPET_HINT and SNIPPET_HINT in text:
-            reproduced, evidence = verify_policy_denial(target)
+            reproduced, guard_blocked, evidence = verify_policy_denial(target)
         else:
-            reproduced, evidence = False, f"Candidate assertion did not reproduce against {{TARGET_REL}}."
+            reproduced, guard_blocked, evidence = False, False, f"Candidate assertion did not reproduce against {{TARGET_REL}}; remains unconfirmed."
 
     out = {{
         "reproduced": bool(reproduced),
+        "guard_blocked": bool(guard_blocked),
         "check_kind": CHECK_KIND,
         "file_path": TARGET_REL,
         "evidence": evidence,
@@ -1032,26 +1042,56 @@ class ContainerPOEVerifier:
                     elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
 
-            # Non-reproduced in container -> downgrade false positive before final reporting
-            downgraded_sev = _downgrade_severity(orig_sev)
+            # Distinguish explicit guard/mitigation refutation from mere failure to reproduce.
+            # Failure to reproduce without an observed guard leaves the claim UNCONFIRMED
+            # (`EpistemicStatus.UNRESOLVED`), NEVER silently labeled false/REFUTED.
+            explicit_guard_blocked = bool(parsed.get("guard_blocked", False)) or bool(parsed.get("refuted", False))
+            if explicit_guard_blocked:
+                downgraded_sev = _downgrade_severity(orig_sev)
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=downgraded_sev,
+                    status="downgraded_false_positive",
+                    poe_level=int(POELevel.NONE),
+                    verified=False,
+                    false_positive=True,
+                    verification_mode=mode,
+                    generated_test_code=script_code,
+                    docker_command=cmd,
+                    evidence=evidence or "Target security guard explicitly blocked the candidate exploit inside isolated container.",
+                    exit_code=proc.returncode,
+                    provenance={
+                        "docker_available": True,
+                        "docker_version": docker_info,
+                        "image": self.image,
+                        "guard_blocked": True,
+                        "container_output": parsed,
+                        **gen_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
             return POEVerificationResult(
                 finding_id=finding_id,
                 title=title,
                 original_severity=orig_sev,
-                calibrated_severity=downgraded_sev,
-                status="downgraded_false_positive",
-                poe_level=int(POELevel.NONE),
+                calibrated_severity=orig_sev,
+                status="unconfirmed",
+                poe_level=existing_poe,
                 verified=False,
-                false_positive=True,
+                false_positive=False,
                 verification_mode=mode,
                 generated_test_code=script_code,
                 docker_command=cmd,
-                evidence=evidence or "Candidate assertion did not reproduce inside isolated container.",
+                evidence=evidence or "Candidate assertion did not reproduce inside isolated container; remains unconfirmed (not labeled false).",
                 exit_code=proc.returncode,
                 provenance={
                     "docker_available": True,
                     "docker_version": docker_info,
                     "image": self.image,
+                    "guard_blocked": False,
                     "container_output": parsed,
                     **gen_meta,
                 },
@@ -1164,6 +1204,7 @@ class ContainerPOEVerifier:
         final_results = [ordered_results[i] for i in range(len(finding_list))]
         verified_cnt = sum(1 for r in final_results if r.verified and r.poe_level == int(POELevel.VERIFIED_EXPLOIT))
         fp_cnt = sum(1 for r in final_results if r.false_positive)
+        unconf_cnt = sum(1 for r in final_results if r.status == "unconfirmed")
         skip_cnt = sum(1 for r in final_results if r.status.startswith("skipped_") or r.status == "rejected_unsafe_target")
         err_cnt = sum(1 for r in final_results if r.status == "error")
         fact_ids = [r.cairn_fact_id for r in final_results if r.cairn_fact_id]
@@ -1187,6 +1228,7 @@ class ContainerPOEVerifier:
                 "threshold": sorted(allowed_sevs),
             },
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            unconfirmed_count=unconf_cnt,
         )
 
     @staticmethod
@@ -1235,6 +1277,12 @@ class ContainerPOEVerifier:
                     attach_epistemic_metadata(copy, refuted=True)
                     if drop_false_positives:
                         continue
+                elif res.status == "unconfirmed":
+                    copy["poe_verification_status"] = "unconfirmed"
+                    copy["verification_status"] = "UNCONFIRMED_NOT_REPRODUCED"
+                    copy["poe_evidence"] = res.evidence
+                    copy["false_positive"] = False
+                    attach_epistemic_metadata(copy)
                 else:
                     copy["poe_verification_status"] = res.status
                     attach_epistemic_metadata(copy)

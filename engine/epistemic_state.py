@@ -74,6 +74,36 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "codeql_native",
     "dlh_sast_android",
     "deterministic_static",
+    # Multi-language evidence-producing verifiers (`engine/evidence_verifiers.py`)
+    "hypothesis_pbt",
+    "fast_check_pbt",
+    "cbmc_bmc",
+    "kani_bmc",
+    "miri_ub",
+    "go_fuzz_native",
+    "go_race_detector",
+    "jazzer_jvm",
+    "coyote_concurrency",
+    "syzkaller_kasan",
+    "kernel_fault_injection",
+    "smatch_static",
+    "psalm_taint",
+    "patch_delta_reproducer",
+})
+
+# Static triage-only verifiers that identify suspicious paths but NEVER alone prove runtime exploitability
+_STATIC_TRIAGE_ONLY_ORACLES = frozenset({
+    "smatch_static",
+    "psalm_taint",
+})
+
+# Non-reproduction statuses that leave a claim UNCONFIRMED/UNRESOLVED rather than REFUTED/false
+_UNCONFIRMED_NON_REPRO_STATUSES = frozenset({
+    "unconfirmed",
+    "not_reproduced",
+    "unconfirmed_not_reproduced",
+    "bounded_safe_within_assumptions",
+    "tests_passed_unconfirmed",
 })
 
 # Scanner names that provide correlated LLM / speculative / heuristic signals rather than independent proof
@@ -514,7 +544,32 @@ def derive_epistemic_status(
     po_status = str(finding.get("proof_oracle_status") or po_meta.get("status") or "").strip().upper()
     po_refuted = po_status in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER")
 
-    is_refuted = bool(refuted) or claim_refuted or po_refuted or bool(finding.get("false_positive") is True) or (
+    ev_meta = finding.get("evidence_verifier") if isinstance(finding.get("evidence_verifier"), dict) else {}
+    ev_status = str(finding.get("evidence_verifier_status") or ev_meta.get("status") or "").strip().lower()
+    ev_oracle_id = str(ev_meta.get("independent_oracle_id") or "").strip()
+    if ev_oracle_id and not is_correlated_oracle_name(ev_oracle_id):
+        indep.append(ev_oracle_id)
+    ev_refuted = ev_status == "refuted_explicit_guard"
+    ev_unconfirmed = (
+        ev_status in _UNCONFIRMED_NON_REPRO_STATUSES
+        or poe_status_str in _UNCONFIRMED_NON_REPRO_STATUSES
+    )
+    ev_static_triage = ev_status == "static_suspicious_path"
+    ev_large_alloc_unverified = bool(ev_meta.get("large_allocation_only_unverified", False))
+    ev_preconds_ok = bool(ev_meta.get("preconditions_validated", True))
+    ev_rt_reproduced = (
+        ev_status == "reproduced_counterexample"
+        and ev_preconds_ok
+        and not ev_large_alloc_unverified
+        and ev_oracle_id not in _STATIC_TRIAGE_ONLY_ORACLES
+    )
+    ev_static_counterexample = (
+        ev_status == "static_counterexample"
+        and ev_preconds_ok
+        and ev_oracle_id not in _STATIC_TRIAGE_ONLY_ORACLES
+    )
+
+    is_refuted = bool(refuted) or claim_refuted or po_refuted or ev_refuted or bool(finding.get("false_positive") is True) or (
         z3_status == "unsat"
     ) or (
         poe_status_str in ("downgraded_false_positive", "refuted")
@@ -541,10 +596,12 @@ def derive_epistemic_status(
             failed.append("proof_oracle_dolev_yao_blocked_by_outer_layer")
         elif po_status == "UNSAT_REFUTED":
             failed.append("proof_oracle_unsat_unreachable")
+        elif ev_refuted:
+            failed.append("evidence_verifier_explicit_guard_refuted")
         elif z3_status == "unsat":
             failed.append("z3_smt_unsat_no_exploit_path")
         elif poe_status_str == "downgraded_false_positive":
-            failed.append("runtime_poe_container_not_reproduced")
+            failed.append("runtime_poe_container_guard_blocked")
         elif dominating_sanitizer:
             failed.append("dominating_sanitizer_present")
         else:
@@ -556,14 +613,22 @@ def derive_epistemic_status(
         missing.append("flaky_reproduction_below_3of3")
         missing.append("flaky_reproduction_below_100pct")
 
-    # Determine independent runtime execution evidence (NEVER satisfied by LLM consensus alone or flaky <100% trials)
+    if ev_unconfirmed and not is_refuted:
+        missing.append("reproduction_not_achieved_remains_unconfirmed")
+    if ev_static_triage and not is_refuted:
+        missing.append("requires_runtime_validation")
+    if ev_large_alloc_unverified and not is_refuted:
+        missing.append("fault_injection_error_path_proof_missing")
+
+    # Determine independent runtime execution evidence (NEVER satisfied by LLM consensus alone, static triage, or flaky <100% trials)
     _flag_verified = bool(
         finding.get("verified") is True
         or finding.get("reproduced") is True
         or bool(finding.get("is_verified"))
     )
-    rt_executed = bool(
+    rt_executed = (not ev_static_triage) and (not ev_large_alloc_unverified) and bool(
         runtime_poe_verified
+        or ev_rt_reproduced
         or finding.get("runtime_poe_executed") is True
         or finding.get("runtime_poe_verified") is True
         or poe_status_str == "verified"
@@ -571,24 +636,28 @@ def derive_epistemic_status(
         or (int(finding.get("differential_trials_passed") or 0) >= 3)
         or (poe_level >= 3 and _flag_verified and bool(indep))
     )
-    rt_passed = (not flaky_repro) and bool(
+    rt_passed = (not flaky_repro) and (not ev_static_triage) and (not ev_large_alloc_unverified) and bool(
         runtime_poe_verified
+        or ev_rt_reproduced
         or finding.get("runtime_poe_passed") is True
         or finding.get("runtime_poe_verified") is True
         or poe_status_str == "verified"
         or (int(finding.get("differential_trials_passed") or 0) >= 3)
         or (poe_level >= 3 and _flag_verified and bool(indep))
     )
-    if runtime_poe_verified and not flaky_repro:
+    if (runtime_poe_verified or ev_rt_reproduced) and not flaky_repro:
         poe_level = max(poe_level, 3)
-        if "runtime_poe_container" not in indep and "runtime_3trial_wire" not in indep:
+        if ev_rt_reproduced:
+            satisfied.append("evidence_verifier_runtime_counterexample")
+        elif "runtime_poe_container" not in indep and "runtime_3trial_wire" not in indep:
             indep.append("runtime_poe_container")
-        satisfied.append("runtime_poe_verified")
+            satisfied.append("runtime_poe_verified")
 
     # Determine independent static/formal invariant witness
-    has_concrete_witness = bool(
+    has_concrete_witness = (not ev_static_triage) and bool(
         static_invariant_verified
         or claim_static_witness
+        or ev_static_counterexample
         or (po_status == "SAT_WITNESS" and bool(po_meta.get("witness") or finding.get("z3_witness")))
         or (z3_status == "sat" and bool(finding.get("z3_witness") or finding.get("counterexample_witness")))
     )

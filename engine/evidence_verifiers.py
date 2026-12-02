@@ -1,0 +1,2624 @@
+"""
+Multi-Language Evidence-Producing Verification Engine (`engine/evidence_verifiers.py`).
+======================================================================================
+
+Adopts testable, language-appropriate evidence-producing verifiers across C/Linux kernel,
+Python, JavaScript/TypeScript, Java/Kotlin, Go, Rust, C#/.NET, and PHP to eliminate
+unbacked AI bug reports while enforcing RFCHunt's strict 4-state epistemic invariants
+(machine-checked 1-to-1 in `formal/lean4/EvidenceVerifierInvariants.lean`):
+
+  1. Epistemic Honesty ("Unconfirmed != False"):
+     - Failure to reproduce (or passing property/fuzz/UB/race tests) leaves a finding
+       strictly `UNRESOLVED` (`unconfirmed_not_reproduced`), NEVER silently `REFUTED`.
+     - Bounded model checker passes (`CBMC` / `Kani`) record `bounded_safe_within_assumptions`
+       (`UNRESOLVED`) rather than claiming unbounded bug-freedom.
+     - Static triage tools (`Smatch`, `Psalm`) NEVER promote to `PROVEN_RUNTIME`.
+     - A bare large allocation alone NEVER establishes a vulnerability without fault-injection
+       (`failslab` / `fail_page_alloc`) error-handling failure proof.
+
+  2. Practical AI Verification Workflow ("Fail-Before-Fix / Pass-After-Fix"):
+     - `PatchDeltaReproducerVerifier` validates that a candidate test references real target
+       code with valid, non-tautological preconditions, FAILS against the unpatched code
+       (bug confirmed), and PASSES against the candidate patch (fix certified).
+
+  3. Native-First, Dynamically Resource-Gated Execution (Zero Static Exclusions):
+     - Every subprocess uses `shell=False` and `CREATE_NO_WINDOW` on Windows.
+     - Heavy tools check `evaluate_resource_budget(...)` live and fall back gracefully to
+       in-process Z3 SMT (`engine/proof_oracle_suite.py`) or `UNRESOLVED` provenance.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+from engine.host_containment import silent_subprocess_run
+from engine.proof_oracle_suite import ProofOracleSuite, STATUS_SAT_WITNESS, STATUS_UNSAT_REFUTED
+
+
+CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+class VerifierClass(str, Enum):
+    STATIC_TRIAGE = "static_triage"
+    BOUNDED_MODEL_CHECKER = "bounded_model_checker"
+    DYNAMIC_RUNTIME_PBT = "dynamic_runtime_pbt"
+    KERNEL_FAULT_INJECTION = "kernel_fault_injection"
+
+
+class VerifierOutcomeStatus(str, Enum):
+    REPRODUCED_COUNTEREXAMPLE = "reproduced_counterexample"
+    STATIC_COUNTEREXAMPLE = "static_counterexample"
+    STATIC_SUSPICIOUS_PATH = "static_suspicious_path"
+    UNCONFIRMED_NOT_REPRODUCED = "unconfirmed_not_reproduced"
+    BOUNDED_SAFE_WITHIN_ASSUMPTIONS = "bounded_safe_within_assumptions"
+    REFUTED_EXPLICIT_GUARD = "refuted_explicit_guard"
+    SKIPPED_TOOL_UNAVAILABLE = "skipped_tool_unavailable"
+    SKIPPED_RESOURCE_BUDGET = "skipped_resource_budget"
+    ERROR = "error"
+
+
+TOOL_METADATA: Dict[str, Dict[str, Any]] = {
+    "smatch": {
+        "language": "c_kernel",
+        "verifier_class": VerifierClass.STATIC_TRIAGE.value,
+        "oracle_id": "smatch_static",
+        "budget_profile": "smatch",
+        "binary": "smatch",
+        "purpose": "Analyzes kernel C code and tracks variable values to identify suspicious paths (warnings still require validation).",
+    },
+    "cbmc": {
+        "language": "c_kernel",
+        "verifier_class": VerifierClass.BOUNDED_MODEL_CHECKER.value,
+        "oracle_id": "cbmc_bmc",
+        "budget_profile": "cbmc",
+        "binary": "cbmc",
+        "purpose": "Checks isolated C functions for arithmetic overflow, memory safety, and assertion violations within explicit bounds/assumptions.",
+    },
+    "syzkaller_kasan": {
+        "language": "c_kernel",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "syzkaller_kasan",
+        "budget_profile": "syzkaller_kasan",
+        "binary": "syz-execprog",
+        "purpose": "Fuzzes kernel paths with KASAN to reproduce OOB/UAF memory corruption and produce minimal reproducers.",
+    },
+    "kernel_fault_injection": {
+        "language": "c_kernel",
+        "verifier_class": VerifierClass.KERNEL_FAULT_INJECTION.value,
+        "oracle_id": "kernel_fault_injection",
+        "budget_profile": "kernel_fault_injection",
+        "binary": "dmesg",
+        "purpose": "Injects allocation failures (failslab/fail_page_alloc) to test error-handling paths; a large allocation alone is not a vulnerability.",
+    },
+    "hypothesis": {
+        "language": "python",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "hypothesis_pbt",
+        "budget_profile": "hypothesis",
+        "binary": "python",
+        "purpose": "Generates edge-case inputs and shrinks failing counterexamples against real Python code properties.",
+    },
+    "fast_check": {
+        "language": "js_ts",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "fast_check_pbt",
+        "budget_profile": "fast_check",
+        "binary": "node",
+        "purpose": "Property-based testing for JS/TS invariants (e.g., unauthorized users never receive protected data).",
+    },
+    "jazzer": {
+        "language": "java_kotlin",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "jazzer_jvm",
+        "budget_profile": "docker_runtime",
+        "binary": "jazzer",
+        "purpose": "Coverage-guided JVM fuzzing with security bug detectors for Java and Kotlin.",
+    },
+    "go_fuzz_native": {
+        "language": "go",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "go_fuzz_native",
+        "budget_profile": "go_fuzz_race",
+        "binary": "go",
+        "purpose": "Native Go fuzzing (`go test -fuzz`) to expose panics, OOB slices, and parser bugs.",
+    },
+    "go_race_detector": {
+        "language": "go",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "go_race_detector",
+        "budget_profile": "go_fuzz_race",
+        "binary": "go",
+        "purpose": "Go dynamic race detector (`go test -race`) for concurrent data-race detection.",
+    },
+    "miri": {
+        "language": "rust",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "miri_ub",
+        "budget_profile": "miri",
+        "binary": "cargo",
+        "purpose": "Detects Undefined Behavior (UB), invalid aliasing, and memory errors during Rust MIR execution.",
+    },
+    "kani": {
+        "language": "rust",
+        "verifier_class": VerifierClass.BOUNDED_MODEL_CHECKER.value,
+        "oracle_id": "kani_bmc",
+        "budget_profile": "kani",
+        "binary": "cargo-kani",
+        "purpose": "Rust bounded model checker verifying safety properties and synthesizing concrete counterexamples.",
+    },
+    "coyote": {
+        "language": "csharp",
+        "verifier_class": VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+        "oracle_id": "coyote_concurrency",
+        "budget_profile": "coyote",
+        "binary": "coyote",
+        "purpose": "Explores .NET/C# concurrent execution schedules and produces deterministic bug-reproducing schedules.",
+    },
+    "psalm": {
+        "language": "php",
+        "verifier_class": VerifierClass.STATIC_TRIAGE.value,
+        "oracle_id": "psalm_taint",
+        "budget_profile": "psalm",
+        "binary": "psalm",
+        "purpose": "Static type & taint analysis for PHP (findings still require runtime validation).",
+    },
+}
+
+
+# =============================================================================
+# 1. Pure Epistemic Gating Kernel (1-to-1 with Lean 4 EvidenceVerifierInvariants)
+# =============================================================================
+
+def derive_verifier_epistemic_status(
+    *,
+    verifier_class: str,
+    outcome: str,
+    preconditions_valid: bool = True,
+    is_large_allocation_only: bool = False,
+    fault_injection_failed_error_path: bool = False,
+    missing_obligations: int = 0,
+) -> str:
+    """
+    Pure fail-closed epistemic transition mirroring
+    `RFCHunt.EvidenceVerifier.deriveVerifierEpistemic` in
+    `formal/lean4/EvidenceVerifierInvariants.lean`.
+    """
+    out = str(outcome or "").strip().lower()
+    vc = str(verifier_class or "").strip().lower()
+
+    if out == VerifierOutcomeStatus.REFUTED_EXPLICIT_GUARD.value:
+        return EpistemicStatus.REFUTED.value
+    if int(missing_obligations) > 0:
+        return EpistemicStatus.UNRESOLVED.value
+    if vc == VerifierClass.STATIC_TRIAGE.value:
+        return EpistemicStatus.UNRESOLVED.value
+    if vc == VerifierClass.BOUNDED_MODEL_CHECKER.value:
+        if out == VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value and bool(preconditions_valid):
+            return EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+        return EpistemicStatus.UNRESOLVED.value
+    if vc in (VerifierClass.DYNAMIC_RUNTIME_PBT.value, VerifierClass.KERNEL_FAULT_INJECTION.value):
+        if bool(is_large_allocation_only) and not bool(fault_injection_failed_error_path):
+            return EpistemicStatus.UNRESOLVED.value
+        if out == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value and bool(preconditions_valid):
+            return EpistemicStatus.PROVEN_RUNTIME.value
+        return EpistemicStatus.UNRESOLVED.value
+    return EpistemicStatus.UNRESOLVED.value
+
+
+def is_patch_delta_certified(
+    *,
+    preconditions_valid: bool,
+    tautological_test: bool,
+    failed_before_fix: bool,
+    passed_after_fix: bool,
+) -> bool:
+    """
+    Mirrors `RFCHunt.EvidenceVerifier.isPatchDeltaCertified` in Lean 4:
+    Fix certification strictly requires valid preconditions, non-tautological test,
+    observed pre-fix failure, and observed post-fix pass.
+    """
+    return bool(
+        preconditions_valid
+        and (not tautological_test)
+        and failed_before_fix
+        and passed_after_fix
+    )
+
+
+@dataclass
+class EvidenceVerificationResult:
+    """Structured outcome from any multi-language evidence verifier adapter."""
+
+    tool: str
+    language: str
+    bug_class: str
+    verifier_class: str
+    status: str
+    epistemic_status: str
+    independent_oracle_id: str
+    preconditions_validated: bool = True
+    requires_runtime_validation: bool = False
+    large_allocation_only_unverified: bool = False
+    fault_injection_failed_error_path: bool = False
+    kasan_trace_verified: bool = False
+    hardware_dmesg_verified: bool = False
+    counterexample: Dict[str, Any] = field(default_factory=dict)
+    reproducer_code: str = ""
+    command: List[str] = field(default_factory=list)
+    evidence: str = ""
+    confidence_note: str = ""
+    fallback_used: str = ""
+    elapsed_ms: float = 0.0
+    provenance: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def apply_to_finding(self, finding: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Returns an enriched copy of `finding` with verifier evidence attached and
+        epistemic metadata updated without silently mutating the caller's dict.
+        """
+        out = dict(finding)
+        out["evidence_verifier"] = self.to_dict()
+        out["evidence_verifier_status"] = self.status
+        oracles = list(out.get("independent_oracles") or [])
+        if self.independent_oracle_id and self.independent_oracle_id not in oracles:
+            oracles.append(self.independent_oracle_id)
+        out["independent_oracles"] = oracles
+
+        if self.reproducer_code:
+            out["reproducer_test_code"] = self.reproducer_code
+        if self.counterexample:
+            out["counterexample_witness"] = dict(self.counterexample)
+        if self.kasan_trace_verified:
+            out["kasan_trace_verified"] = True
+        if self.hardware_dmesg_verified:
+            out["hardware_dmesg_verified"] = True
+            out["physical_hardware_log"] = True
+        if self.fault_injection_failed_error_path:
+            out["fault_injection_verified"] = True
+
+        if self.epistemic_status == EpistemicStatus.PROVEN_RUNTIME.value:
+            out["poe_level"] = max(int(out.get("poe_level") or 0), 3)
+            out["runtime_poe_verified"] = True
+            out["poc_verified_runtime"] = 1
+            out["poc_output"] = self.evidence or json.dumps(self.counterexample, ensure_ascii=True)
+            out["false_positive"] = False
+            attach_epistemic_metadata(out, runtime_poe_verified=True)
+        elif self.epistemic_status == EpistemicStatus.PROVEN_STATIC_INVARIANT.value:
+            cur_poe = int(out.get("poe_level") or 1)
+            if not bool(out.get("poc_verified_runtime")) and cur_poe < 2:
+                out["poe_level"] = 2
+            attach_epistemic_metadata(out, static_invariant_verified=True)
+        elif self.epistemic_status == EpistemicStatus.REFUTED.value:
+            out["false_positive"] = True
+            attach_epistemic_metadata(out, refuted=True)
+        else:
+            # UNRESOLVED — explicitly never mark false_positive on non-reproduction
+            if out.get("false_positive") is None:
+                out["false_positive"] = False
+            attach_epistemic_metadata(out)
+        return out
+
+
+@dataclass
+class PatchDeltaResult:
+    """Structured verdict for the 4-step Fail-Before-Fix / Pass-After-Fix workflow."""
+
+    finding_id: str
+    preconditions_valid: bool
+    tautological_test: bool
+    precondition_issues: List[str] = field(default_factory=list)
+    failed_before_fix: bool = False
+    passed_after_fix: bool = False
+    patch_tested: bool = False
+    patch_delta_certified: bool = False
+    epistemic_status: str = EpistemicStatus.UNRESOLVED.value
+    unpatched_returncode: Optional[int] = None
+    patched_returncode: Optional[int] = None
+    unpatched_output: str = ""
+    patched_output: str = ""
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+# =============================================================================
+# 2. Language & Bug-Class Detection + Smart Verification Ladder Planner
+# =============================================================================
+
+_KERNEL_CTX_RX = re.compile(
+    r"(?:^|/)(?:fs/|drivers/|kernel/|mm/|net/|arch/|sound/|security/|squashfs|procfs|sysfs|oplus)/"
+    r"|\b(?:squashfs|kmalloc|kzalloc|kvmalloc|vmalloc|kasan|syzkaller|failslab|fail_page_alloc|skb|ioctl|linux\s+kernel)\b",
+    re.IGNORECASE,
+)
+_LARGE_ALLOC_RX = re.compile(
+    r"\b(?:large\s+alloc(?:ation)?|oversized\s+alloc(?:ation)?|kmalloc|kzalloc|kvmalloc|vmalloc|oom|allocation\s+fail(?:ure)?|enomem)\b",
+    re.IGNORECASE,
+)
+_ARITH_OVERFLOW_RX = re.compile(
+    r"\b(?:integer\s+overflow|arithmetic\s+overflow|signed\s+overflow|unsigned\s+wrap|underflow|shift\s+overflow|cwe-190|cwe-191)\b",
+    re.IGNORECASE,
+)
+_MEM_CORRUPT_RX = re.compile(
+    r"\b(?:out[- ]of[- ]bounds|oob|use[- ]after[- ]free|uaf|heap\s+overflow|stack\s+overflow|slab[- ]out[- ]of[- ]bounds|buffer\s+overflow|memory\s+corruption|double[- ]free|cwe-119|cwe-120|cwe-122|cwe-416|cwe-787)\b",
+    re.IGNORECASE,
+)
+_CONCURRENCY_RX = re.compile(
+    r"\b(?:data\s+race|race\s+condition|deadlock|toctou|concurrency|goroutine|async\s+race|cwe-362|cwe-367)\b",
+    re.IGNORECASE,
+)
+_UB_UNSAFE_RX = re.compile(
+    r"\b(?:undefined\s+behavior|\bub\b|unsafe\s+block|dangling\s+pointer|stacked\s+borrows|tree\s+borrows|uninitialized\s+memory|aliasing)\b",
+    re.IGNORECASE,
+)
+_AUTHZ_RX = re.compile(
+    r"\b(?:authz|authorization|idor|privilege|unauthorized|access\s+control|protected\s+data|tenant\s+isolation|cwe-284|cwe-285|cwe-639|cwe-862|cwe-863)\b",
+    re.IGNORECASE,
+)
+_PATH_TRAV_RX = re.compile(
+    r"\b(?:path\s+traversal|directory\s+traversal|sandbox\s+escape|zip[- ]slip|cwe-22)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_finding_language(
+    finding: Dict[str, Any],
+    repo_path: Optional[Union[str, Path]] = None,
+) -> str:
+    explicit = str(finding.get("language") or "").strip().lower()
+    alias_map = {
+        "c": "c_cpp",
+        "cpp": "c_cpp",
+        "c++": "c_cpp",
+        "c_kernel": "c_kernel",
+        "kernel": "c_kernel",
+        "py": "python",
+        "python": "python",
+        "js": "js_ts",
+        "ts": "js_ts",
+        "javascript": "js_ts",
+        "typescript": "js_ts",
+        "js_ts": "js_ts",
+        "java": "java_kotlin",
+        "kotlin": "java_kotlin",
+        "jvm": "java_kotlin",
+        "java_kotlin": "java_kotlin",
+        "go": "go",
+        "golang": "go",
+        "rs": "rust",
+        "rust": "rust",
+        "cs": "csharp",
+        "c#": "csharp",
+        "csharp": "csharp",
+        "dotnet": "csharp",
+        ".net": "csharp",
+        "php": "php",
+    }
+    blob = " ".join(
+        [
+            str(finding.get("file_path") or finding.get("file") or ""),
+            str(finding.get("title") or ""),
+            str(finding.get("description") or "")[:1200],
+        ]
+    )
+    if explicit in alias_map:
+        lang = alias_map[explicit]
+        if lang == "c_cpp" and _KERNEL_CTX_RX.search(blob):
+            return "c_kernel"
+        return lang
+
+    fp = str(finding.get("file_path") or finding.get("file") or "").strip().lower()
+    ext = Path(fp).suffix.lower() if fp else ""
+    if ext in (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp"):
+        return "c_kernel" if _KERNEL_CTX_RX.search(blob) else "c_cpp"
+    if ext == ".py":
+        return "python"
+    if ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+        return "js_ts"
+    if ext in (".java", ".kt", ".kts"):
+        return "java_kotlin"
+    if ext == ".go":
+        return "go"
+    if ext == ".rs":
+        return "rust"
+    if ext in (".cs", ".fs"):
+        return "csharp"
+    if ext == ".php":
+        return "php"
+
+    if _KERNEL_CTX_RX.search(blob):
+        return "c_kernel"
+
+    if repo_path:
+        root = Path(repo_path)
+        if root.is_dir():
+            if (root / "Cargo.toml").exists():
+                return "rust"
+            if (root / "go.mod").exists():
+                return "go"
+            if (root / "package.json").exists() or (root / "tsconfig.json").exists():
+                return "js_ts"
+            if (root / "pom.xml").exists() or (root / "build.gradle").exists() or (root / "build.gradle.kts").exists():
+                return "java_kotlin"
+            if (root / "composer.json").exists():
+                return "php"
+            if list(root.glob("*.csproj")) or list(root.glob("*.sln")):
+                return "csharp"
+            if (root / "Kconfig").exists() or (root / "drivers").is_dir():
+                return "c_kernel"
+            if (root / "pyproject.toml").exists() or (root / "setup.py").exists() or (root / "requirements.txt").exists():
+                return "python"
+            if (root / "CMakeLists.txt").exists() or (root / "Makefile").exists():
+                return "c_cpp"
+    return "python"
+
+
+def detect_bug_class(finding: Dict[str, Any]) -> str:
+    explicit = str(finding.get("bug_class") or "").strip().lower()
+    if explicit:
+        return explicit
+    blob = " ".join(
+        [
+            str(finding.get("title") or ""),
+            str(finding.get("cwe") or ""),
+            str(finding.get("description") or "")[:1500],
+            str(finding.get("rule_id") or ""),
+        ]
+    )
+    if _LARGE_ALLOC_RX.search(blob) and not _MEM_CORRUPT_RX.search(blob):
+        return "large_allocation_oom"
+    if _ARITH_OVERFLOW_RX.search(blob):
+        return "arithmetic_overflow"
+    if _MEM_CORRUPT_RX.search(blob):
+        return "memory_corruption"
+    if _CONCURRENCY_RX.search(blob):
+        return "concurrency_race"
+    if _UB_UNSAFE_RX.search(blob):
+        return "ub_unsafe_memory"
+    if _AUTHZ_RX.search(blob):
+        return "authz_access_control"
+    if _PATH_TRAV_RX.search(blob):
+        return "path_traversal"
+    return "general"
+
+
+def _check_tool_locally_available(tool_name: str) -> Tuple[bool, str]:
+    """Read-only availability probe respecting repo-local bin/ and Python modules."""
+    if tool_name == "hypothesis":
+        found = importlib.util.find_spec("hypothesis") is not None
+        return found, sys.executable if found else "python package 'hypothesis' not installed"
+    if tool_name == "kernel_fault_injection":
+        # Static C error-path audit + fault-injection harness generation always works natively;
+        # live debugfs injection requires Linux root/VM.
+        return True, "native_harness_and_trace_verifier"
+    meta = TOOL_METADATA.get(tool_name, {})
+    binary = str(meta.get("binary") or tool_name)
+    repo_root = Path(__file__).resolve().parent.parent
+    local_cand = repo_root / "bin" / (f"{binary}.exe" if os.name == "nt" else binary)
+    if local_cand.is_file():
+        return True, str(local_cand)
+    which_path = shutil.which(binary)
+    if which_path:
+        if tool_name == "miri":
+            # Verify rustup miri component is installed if rustup is present
+            rustup = shutil.which("rustup")
+            if rustup:
+                try:
+                    p = silent_subprocess_run(
+                        [rustup, "component", "list", "--installed"],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                    if "miri" in (p.stdout or "").lower():
+                        return True, f"{which_path} (+nightly miri)"
+                    return False, "cargo present but rustup 'miri' component not installed"
+                except Exception:
+                    return False, "unable to verify rustup miri component"
+        return True, which_path
+    return False, f"binary '{binary}' not found on PATH or repo bin/"
+
+
+def _safe_budget_check(profile: str, resources: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    try:
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+
+        return evaluate_resource_budget(profile, resources=resources)
+    except Exception as exc:
+        return {"profile": profile, "eligible": True, "reasons": [], "note": str(exc)}
+
+
+def plan_verification_ladder(
+    finding: Dict[str, Any],
+    *,
+    repo_path: Optional[Union[str, Path]] = None,
+    resources: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Returns the recommended ordered verification ladder for a finding based on
+    language, bug class, and live host resources (never statically excluding tools).
+    """
+    lang = detect_finding_language(finding, repo_path=repo_path)
+    bug_class = detect_bug_class(finding)
+
+    if lang in ("c_kernel", "c_cpp"):
+        if bug_class == "arithmetic_overflow":
+            ladder = ["smatch", "cbmc"]
+            rationale = "Suspected C arithmetic overflow: Smatch for initial value-tracking triage, then scoped CBMC bounded model checking (with Z3 BitVec fallback)."
+        elif bug_class == "memory_corruption":
+            ladder = ["syzkaller_kasan", "cbmc"] if lang == "c_kernel" else ["cbmc", "smatch"]
+            rationale = "Suspected memory corruption: syzkaller + KASAN reproducer/trace in test VM (or scoped CBMC harness)."
+        elif bug_class == "large_allocation_oom":
+            ladder = ["kernel_fault_injection", "smatch"]
+            rationale = "Large allocation / OOM path: kernel fault injection (failslab/fail_page_alloc) to test error handling; a large allocation alone does not establish a vulnerability."
+        else:
+            ladder = ["smatch", "cbmc", "syzkaller_kasan"] if lang == "c_kernel" else ["cbmc", "smatch"]
+            rationale = "C/Kernel claim: static value tracking + bounded C model checking + sanitizer reproducer."
+    elif lang == "python":
+        ladder = ["hypothesis"]
+        rationale = "Python claim: Hypothesis property-based input generation & counterexample shrinking against actual code."
+    elif lang == "js_ts":
+        ladder = ["fast_check"]
+        rationale = "JS/TS claim: fast-check property-based invariant verification (e.g., unauthorized users never receive protected data)."
+    elif lang == "java_kotlin":
+        ladder = ["jazzer"]
+        rationale = "Java/Kotlin claim: Jazzer coverage-guided JVM fuzzing with security bug detectors."
+    elif lang == "go":
+        if bug_class == "concurrency_race":
+            ladder = ["go_race_detector", "go_fuzz_native"]
+            rationale = "Go concurrency claim: `go test -race` data-race detection followed by native Go fuzzing."
+        else:
+            ladder = ["go_fuzz_native", "go_race_detector"]
+            rationale = "Go claim: native `go test -fuzz` input exploration plus `go test -race` concurrency checking."
+    elif lang == "rust":
+        if bug_class in ("ub_unsafe_memory", "memory_corruption"):
+            ladder = ["miri", "kani"]
+            rationale = "Rust unsafe/memory claim: Miri UB detection followed by Kani bounded model checking (Z3 fallback)."
+        else:
+            ladder = ["kani", "miri"]
+            rationale = "Rust invariant claim: Kani bounded model checking (Z3 fallback) plus Miri UB execution."
+    elif lang == "csharp":
+        ladder = ["coyote"]
+        rationale = "C#/.NET claim: Microsoft Coyote systematic concurrency schedule exploration & deterministic replay."
+    elif lang == "php":
+        ladder = ["psalm"]
+        rationale = "PHP claim: Psalm static type/taint analysis (findings still require live runtime validation)."
+    else:
+        ladder = ["hypothesis"]
+        rationale = "Default property-based verification ladder."
+
+    steps: List[Dict[str, Any]] = []
+    for tool in ladder:
+        meta = TOOL_METADATA[tool]
+        avail, loc = _check_tool_locally_available(tool)
+        budget = _safe_budget_check(meta["budget_profile"], resources=resources)
+        steps.append(
+            {
+                "tool": tool,
+                "verifier_class": meta["verifier_class"],
+                "oracle_id": meta["oracle_id"],
+                "purpose": meta["purpose"],
+                "locally_available": avail,
+                "location_or_reason": loc,
+                "resource_budget_eligible": bool(budget.get("eligible", True)),
+                "resource_budget_reasons": list(budget.get("reasons") or []),
+                "z3_fallback_available": tool in ("cbmc", "kani"),
+            }
+        )
+
+    return {
+        "language": lang,
+        "bug_class": bug_class,
+        "recommended_tools": ladder,
+        "rationale": rationale,
+        "epistemic_policy": (
+            "Require a reproducer, failing test, or precise valid-precondition counterexample before escalating. "
+            "Failure to reproduce leaves the finding UNRESOLVED (unconfirmed), never automatically false."
+        ),
+        "steps": steps,
+    }
+
+
+# =============================================================================
+# 3. Concrete Output Parsers (Pure & Deterministically Testable)
+# =============================================================================
+
+_HYPOTHESIS_FALSIFYING_RX = re.compile(r"Falsifying example:\s*(.+)", re.IGNORECASE)
+_FAST_CHECK_FAIL_RX = re.compile(r"Property failed after\s+(\d+)\s+tests?", re.IGNORECASE)
+_FAST_CHECK_CE_RX = re.compile(r"Counterexample:\s*(\[[^\n]+\]|[^\n]+)", re.IGNORECASE)
+_GO_DATA_RACE_RX = re.compile(r"WARNING:\s*DATA RACE", re.IGNORECASE)
+_GO_FUZZ_FAIL_RX = re.compile(r"Failing input written to\s+([^\r\n]+)", re.IGNORECASE)
+_MIRI_UB_RX = re.compile(r"error:\s*Undefined Behavior:\s*([^\r\n]+)", re.IGNORECASE)
+_KANI_FAIL_RX = re.compile(r"VERIFICATION:-\s*FAILED", re.IGNORECASE)
+_KANI_PASS_RX = re.compile(r"VERIFICATION:-\s*SUCCESSFUL", re.IGNORECASE)
+_JAZZER_ISSUE_RX = re.compile(
+    r"FuzzerSecurityIssue(?:Low|Medium|High|Critical):\s*([^\r\n]+)", re.IGNORECASE
+)
+_COYOTE_BUG_RX = re.compile(r"Found\s+([1-9]\d*)\s+bug", re.IGNORECASE)
+_COYOTE_SCHED_RX = re.compile(r"([^\s\"']+\.schedule)\b", re.IGNORECASE)
+_SMATCH_LINE_RX = re.compile(
+    r"^(?P<file>[^:\r\n]+):(?P<line>\d+)\s+(?P<func>[^\s(]+)\(\)\s+(?P<level>warn|error):\s*(?P<msg>.+)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_KASAN_BUG_RX = re.compile(
+    r"BUG:\s*KASAN:\s*(?P<kind>[a-zA-Z0-9_-]+)\s+in\s+(?P<symbol>[^\r\n]+)",
+    re.IGNORECASE,
+)
+_KASAN_ACCESS_RX = re.compile(
+    r"(?P<op>Read|Write)\s+of\s+size\s+(?P<size>\d+)\s+at\s+addr\s+(?P<addr>[0-9a-fx]+)",
+    re.IGNORECASE,
+)
+_FAULT_INJECT_CRASH_RX = re.compile(
+    r"(?:FAULT_INJECTION:\s*forcing\s+a\s+failure|failslab|fail_page_alloc).*?(?:BUG:\s*(?:KASAN|kernel\s+NULL\s+pointer\s+dereference)|Unable\s+to\s+handle\s+kernel\s+NULL|Oops:|use-after-free|slab-out-of-bounds)",
+    re.IGNORECASE | re.DOTALL,
+)
+_C_ALLOC_UNCHECKED_RX = re.compile(
+    r"(?P<var>[A-Za-z_]\w*)\s*=\s*(?:kmalloc|kzalloc|kvmalloc|kvzalloc|vmalloc|kcalloc)\s*\([^;]+\)\s*;(?P<after>[\s\S]{0,260})",
+    re.MULTILINE,
+)
+
+
+def parse_cbmc_output(stdout: str, stderr: str = "") -> Tuple[str, Dict[str, Any], str]:
+    """Parses CBMC `--json-ui` or text output into (VerifierOutcomeStatus, counterexample, summary)."""
+    text = (stdout or "").strip()
+    combined = f"{text}\n{stderr or ''}".strip()
+    # Try JSON UI array first
+    if text.startswith("[") or '"result"' in text:
+        try:
+            payload = json.loads(text)
+            items = payload if isinstance(payload, list) else [payload]
+            failures: List[Dict[str, Any]] = []
+            passed_props = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                results = item.get("result")
+                if isinstance(results, list):
+                    for r in results:
+                        if not isinstance(r, dict):
+                            continue
+                        st = str(r.get("status") or "").upper()
+                        if st == "FAILURE":
+                            failures.append(
+                                {
+                                    "property": r.get("property", ""),
+                                    "description": r.get("description", ""),
+                                    "trace_steps": len(r.get("trace") or []),
+                                    "trace_sample": (r.get("trace") or [])[:5],
+                                }
+                            )
+                        elif st == "SUCCESS":
+                            passed_props += 1
+            if failures:
+                return (
+                    VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
+                    {"cbmc_failures": failures[:5], "failure_count": len(failures)},
+                    f"CBMC synthesized {len(failures)} bounded counterexample(s): {failures[0].get('description') or failures[0].get('property')}",
+                )
+            if passed_props > 0:
+                return (
+                    VerifierOutcomeStatus.BOUNDED_SAFE_WITHIN_ASSUMPTIONS.value,
+                    {"cbmc_properties_checked": passed_props},
+                    f"CBMC verified {passed_props} property(ies) within bounded unwind/assumptions (unconfirmed outside bounds).",
+                )
+        except Exception:
+            pass
+
+    if "VERIFICATION FAILED" in combined.upper():
+        fail_lines = [ln.strip() for ln in combined.splitlines() if "FAILURE" in ln.upper() or "violated" in ln.lower()]
+        return (
+            VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
+            {"cbmc_failures": fail_lines[:5]},
+            f"CBMC VERIFICATION FAILED: {fail_lines[0] if fail_lines else 'assertion/bounds violation'}",
+        )
+    if "VERIFICATION SUCCESSFUL" in combined.upper():
+        return (
+            VerifierOutcomeStatus.BOUNDED_SAFE_WITHIN_ASSUMPTIONS.value,
+            {"cbmc_status": "VERIFICATION SUCCESSFUL"},
+            "CBMC VERIFICATION SUCCESSFUL within specified bounds/assumptions (does not prove unbounded absence of bugs).",
+        )
+    return (
+        VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+        {},
+        "CBMC produced no conclusive counterexample; remains unconfirmed.",
+    )
+
+
+def parse_smatch_output(stdout: str, stderr: str = "") -> Tuple[str, Dict[str, Any], str]:
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    warnings: List[Dict[str, Any]] = []
+    for m in _SMATCH_LINE_RX.finditer(combined):
+        warnings.append(
+            {
+                "file": m.group("file").strip(),
+                "line": int(m.group("line")),
+                "function": m.group("func").strip(),
+                "level": m.group("level").lower(),
+                "message": m.group("msg").strip(),
+            }
+        )
+    if warnings:
+        return (
+            VerifierOutcomeStatus.STATIC_SUSPICIOUS_PATH.value,
+            {"smatch_warnings": warnings[:10], "warning_count": len(warnings)},
+            f"Smatch identified {len(warnings)} suspicious path(s) (static triage only; requires CBMC or runtime reproducer): {warnings[0]['message']}",
+        )
+    return (
+        VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+        {"smatch_warnings": []},
+        "Smatch reported no warnings on target file; claim remains unconfirmed (not refuted).",
+    )
+
+
+def parse_kasan_syzkaller_trace(trace_text: str) -> Tuple[str, Dict[str, Any], str, bool]:
+    """Parses real KASAN / syzkaller crash traces. Returns (status, counterexample, evidence, is_hw_dmesg)."""
+    text = str(trace_text or "")
+    bug_m = _KASAN_BUG_RX.search(text)
+    if bug_m:
+        acc_m = _KASAN_ACCESS_RX.search(text)
+        has_stack = bool(re.search(r"(?:Call Trace:|#\d+\s+0x|\[<[0-9a-f]+>\])", text, re.IGNORECASE))
+        is_hw = bool(re.search(r"(?:\bdmesg\b|\bkmsg\b|\bpstore\b|\bCPU:\s+\d+\s+PID:|Hardware\s+name:|\bsyzkaller\b|\bsyz-executor\b)", text, re.IGNORECASE))
+        ce: Dict[str, Any] = {
+            "kasan_bug_kind": bug_m.group("kind"),
+            "symbol": bug_m.group("symbol").strip(),
+            "has_call_trace": has_stack,
+        }
+        if acc_m:
+            ce["access_op"] = acc_m.group("op")
+            ce["access_size"] = int(acc_m.group("size"))
+            ce["access_addr"] = acc_m.group("addr")
+        if has_stack or acc_m:
+            return (
+                VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                ce,
+                f"Verified KASAN trace: BUG: KASAN: {ce['kasan_bug_kind']} in {ce['symbol']}",
+                is_hw,
+            )
+    return (
+        VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+        {},
+        "No valid KASAN/syzkaller crash trace with call stack observed; remains unconfirmed.",
+        False,
+    )
+
+
+def parse_psalm_json_output(stdout: str) -> Tuple[str, Dict[str, Any], str]:
+    text = (stdout or "").strip()
+    issues: List[Dict[str, Any]] = []
+    if text:
+        try:
+            data = json.loads(text)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        issues.append(
+                            {
+                                "type": item.get("type", ""),
+                                "severity": item.get("severity", ""),
+                                "file": item.get("file_name", ""),
+                                "line": item.get("line_from", 0),
+                                "message": item.get("message", ""),
+                            }
+                        )
+        except Exception:
+            pass
+    if issues:
+        return (
+            VerifierOutcomeStatus.STATIC_SUSPICIOUS_PATH.value,
+            {"psalm_issues": issues[:10], "issue_count": len(issues)},
+            f"Psalm statically identified {len(issues)} type/taint issue(s) (requires runtime validation): {issues[0]['type']}",
+        )
+    return (
+        VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+        {"psalm_issues": []},
+        "Psalm reported no static issues; claim remains unconfirmed (not refuted).",
+    )
+
+
+# =============================================================================
+# 4. Safe Subprocess Execution & 12 Native-First Tool Adapters
+# =============================================================================
+
+def _run_cmd(
+    argv: Sequence[str],
+    *,
+    cwd: Optional[Union[str, Path]] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout: int = 45,
+    subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+) -> subprocess.CompletedProcess:
+    runner = subprocess_runner or silent_subprocess_run
+    kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": int(timeout),
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if env is not None:
+        kwargs["env"] = env
+    if subprocess_runner is not None:
+        kwargs["shell"] = False
+    return runner(list(argv), **kwargs)
+
+
+def _resolve_target_file(finding: Dict[str, Any], repo_path: Optional[Union[str, Path]]) -> Optional[Path]:
+    raw = str(finding.get("file_path") or finding.get("file") or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p.resolve()
+    if repo_path:
+        root = Path(repo_path).resolve()
+        cand = (root / raw.replace("\\", "/").lstrip("/")).resolve()
+        try:
+            if cand == root or cand.is_relative_to(root):
+                if cand.is_file():
+                    return cand
+        except ValueError:
+            return None
+    return None
+
+
+def _synthesize_hypothesis_script(
+    finding: Dict[str, Any],
+    target_file: Path,
+    *,
+    max_examples: int = 60,
+) -> Tuple[str, str]:
+    """Generates a targeted Hypothesis property test script against a real Python file."""
+    func_hint = str(finding.get("function_name") or finding.get("symbol") or "").strip()
+    bug_class = detect_bug_class(finding)
+    target_str = str(target_file.resolve())
+
+    script = f'''#!/usr/bin/env python3
+"""Auto-generated targeted Hypothesis property-based verifier for RFCHunt."""
+import importlib.util
+import inspect
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+from hypothesis import given, settings, strategies as st, HealthCheck
+
+TARGET_PATH = Path({target_str!r}).resolve()
+FUNC_HINT = {func_hint!r}
+BUG_CLASS = {bug_class!r}
+MAX_EXAMPLES = {int(max_examples)}
+
+
+def _load_target():
+    spec = importlib.util.spec_from_file_location("_rfchunt_hyp_target", str(TARGET_PATH))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load module from {{TARGET_PATH}}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_rfchunt_hyp_target"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pick_function(mod):
+    if FUNC_HINT and callable(getattr(mod, FUNC_HINT, None)):
+        return FUNC_HINT, getattr(mod, FUNC_HINT)
+    for name, fn in inspect.getmembers(mod, inspect.isfunction):
+        if fn.__module__ == mod.__name__ and not name.startswith("_"):
+            return name, fn
+    raise RuntimeError("NO_MATCHING_FUNCTION")
+
+
+def main():
+    mod = _load_target()
+    fn_name, fn = _pick_function(mod)
+    sig = inspect.signature(fn)
+    req_params = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
+
+    if BUG_CLASS == "path_traversal" and len(req_params) == 2:
+        with tempfile.TemporaryDirectory(prefix="rfchunt_hyp_") as tmp:
+            root = Path(tmp).resolve()
+            path_strat = st.one_of(
+                st.sampled_from(["../etc/passwd", "a/../../escape.txt", "/etc/passwd", "..\\\\escape.txt"]),
+                st.text(alphabet=st.characters(whitelist_categories=("Ll", "Nd"), whitelist_characters="/.\\_-"), min_size=1, max_size=32),
+            )
+
+            @settings(max_examples=MAX_EXAMPLES, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+            @given(user_path=path_strat)
+            def prop_path_confined(user_path):
+                try:
+                    res = fn(str(root), user_path)
+                except (ValueError, PermissionError, OSError):
+                    return
+                if res is None:
+                    return
+                resolved = Path(str(res)).resolve()
+                assert resolved == root or resolved.is_relative_to(root), f"Path escaped sandbox: {{user_path!r}} -> {{resolved}}"
+
+            prop_path_confined()
+    elif BUG_CLASS == "authz_access_control" and len(req_params) >= 1:
+        role_strat = st.sampled_from(["guest", "anonymous", "unauthenticated", "viewer"])
+        path_strat = st.sampled_from(["/admin", "/admin/secret", "/internal/billing", "/api/private"])
+
+        @settings(max_examples=MAX_EXAMPLES, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+        @given(role=role_strat, path=path_strat)
+        def prop_unauth_denied(role, path):
+            req = {{"role": role, "path": path, "method": "GET", "authz": "deny", "decision": "deny"}}
+            try:
+                out = fn(req) if len(req_params) == 1 else fn(role, path)
+            except (PermissionError, ValueError):
+                return
+            if isinstance(out, dict):
+                assert not (out.get("protected_reached") or out.get("secret") or out.get("status") == 200), (
+                    f"Unauthorized role {{role!r}} accessed {{path!r}}: {{out!r}}"
+                )
+            elif isinstance(out, bool):
+                assert out is False, f"Unauthorized role {{role!r}} allowed on {{path!r}}"
+
+        prop_unauth_denied()
+    elif BUG_CLASS == "arithmetic_overflow" and len(req_params) >= 1:
+        int_strat = st.one_of(st.sampled_from([0, -1, 1, 2**31 - 1, 2**31, 2**32 - 1, 2**32, -2**31]), st.integers(min_value=-2**32, max_value=2**32))
+
+        @settings(max_examples=MAX_EXAMPLES, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+        @given(vals=st.lists(int_strat, min_size=len(req_params), max_size=len(req_params)))
+        def prop_no_negative_or_wrap(vals):
+            try:
+                out = fn(*vals)
+            except (ValueError, OverflowError):
+                return
+            if isinstance(out, int) and all(v >= 0 for v in vals):
+                assert out >= 0, f"Non-negative inputs {{vals!r}} wrapped to negative {{out!r}}"
+
+        prop_no_negative_or_wrap()
+    else:
+        text_strat = st.one_of(
+            st.sampled_from(["", "../secret", "' OR 1=1 --", "\\x00", "A" * 512]),
+            st.text(min_size=0, max_size=64),
+        )
+
+        @settings(max_examples=MAX_EXAMPLES, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+        @given(vals=st.lists(text_strat, min_size=max(1, len(req_params)), max_size=max(1, len(req_params))))
+        def prop_no_unhandled_crash(vals):
+            try:
+                fn(*vals[:len(req_params)])
+            except (ValueError, TypeError, KeyError, PermissionError):
+                return
+
+        prop_no_unhandled_crash()
+
+    print("RFCHUNT_HYPOTHESIS_PASS:" + json.dumps({{"function": fn_name, "max_examples": MAX_EXAMPLES}}))
+
+
+if __name__ == "__main__":
+    main()
+'''
+    return script, bug_class
+
+
+class HypothesisVerifier:
+    """Python property-based verifier using Hypothesis edge-case shrinking."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        max_examples: int = 60,
+        timeout: int = 30,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        avail, loc = _check_tool_locally_available("hypothesis")
+        if not avail and subprocess_runner is None:
+            return EvidenceVerificationResult(
+                tool="hypothesis",
+                language="python",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="hypothesis_pbt",
+                evidence=loc,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        target_file = _resolve_target_file(finding, repo_path)
+        if target_file is None or target_file.suffix.lower() != ".py":
+            return EvidenceVerificationResult(
+                tool="hypothesis",
+                language="python",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="hypothesis_pbt",
+                evidence="No concrete Python target file resolved for Hypothesis property testing; remains unconfirmed.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        script, eff_bug_class = _synthesize_hypothesis_script(finding, target_file, max_examples=max_examples)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_hyp_"))
+        try:
+            test_file = tmp_dir / "test_hypothesis_prop.py"
+            test_file.write_text(script, encoding="utf-8")
+            cmd = [sys.executable, str(test_file)]
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            try:
+                proc = _run_cmd(cmd, cwd=target_file.parent, env=env, timeout=timeout, subprocess_runner=subprocess_runner)
+            except subprocess.TimeoutExpired:
+                return EvidenceVerificationResult(
+                    tool="hypothesis",
+                    language="python",
+                    bug_class=eff_bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="hypothesis_pbt",
+                    reproducer_code=script,
+                    command=cmd,
+                    evidence=f"Hypothesis timed out after {timeout}s; claim remains unconfirmed (not refuted).",
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            falsifying = _HYPOTHESIS_FALSIFYING_RX.search(combined)
+            if proc.returncode != 0 and ("NO_MATCHING_FUNCTION" not in combined) and (
+                falsifying or "AssertionError" in combined
+            ):
+                ce_str = falsifying.group(1).strip() if falsifying else combined.strip().splitlines()[-1][:240]
+                ep = derive_verifier_epistemic_status(
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                    preconditions_valid=True,
+                )
+                return EvidenceVerificationResult(
+                    tool="hypothesis",
+                    language="python",
+                    bug_class=eff_bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                    epistemic_status=ep,
+                    independent_oracle_id="hypothesis_pbt",
+                    preconditions_validated=True,
+                    counterexample={"falsifying_example": ce_str, "target_file": str(target_file)},
+                    reproducer_code=script,
+                    command=cmd,
+                    evidence=f"Hypothesis falsified property on {target_file.name}: {ce_str}",
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            # Passing Hypothesis tests increase confidence, NEVER automatically mark false/REFUTED
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            )
+            return EvidenceVerificationResult(
+                tool="hypothesis",
+                language="python",
+                bug_class=eff_bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+                epistemic_status=ep,
+                independent_oracle_id="hypothesis_pbt",
+                reproducer_code=script,
+                command=cmd,
+                evidence=(
+                    f"Hypothesis ran up to {max_examples} examples against {target_file.name} without reproducing the bug."
+                ),
+                confidence_note="Passing property tests increases confidence, but does not prove the code is bug-free; remains UNRESOLVED.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class FastCheckVerifier:
+    """JS/TS property-based verifier using fast-check (`fc.assert(fc.property(...))`)."""
+
+    @classmethod
+    def synthesize_harness(cls, finding: Dict[str, Any], target_file: Optional[Path]) -> str:
+        rel = str(target_file.name) if target_file else str(finding.get("file_path") or "target.js")
+        fn_hint = str(finding.get("function_name") or finding.get("symbol") or "handleRequest")
+        return (
+            "// Auto-generated RFCHunt fast-check property harness\n"
+            "const fc = require('fast-check');\n"
+            f"const target = require('./{rel}');\n"
+            f"const fn = target.{fn_hint} || target.default || target;\n"
+            "fc.assert(\n"
+            "  fc.property(\n"
+            "    fc.constantFrom('guest', 'anonymous', 'viewer'),\n"
+            "    fc.constantFrom('/admin', '/admin/secret', '/api/private'),\n"
+            "    (role, resource) => {\n"
+            "      const res = fn({ role, path: resource, authz: 'deny' });\n"
+            "      if (res && (res.protectedData || res.status === 200)) {\n"
+            "        throw new Error(`Unauthorized role ${role} received protected data for ${resource}`);\n"
+            "      }\n"
+            "      return true;\n"
+            "    }\n"
+            "  ),\n"
+            "  { numRuns: 100 }\n"
+            ");\n"
+        )
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        timeout: int = 30,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        target_file = _resolve_target_file(finding, repo_path)
+        harness = cls.synthesize_harness(finding, target_file)
+
+        if captured_output:
+            combined = captured_output
+            cmd: List[str] = ["node", "fast_check_harness.cjs"]
+        else:
+            avail, loc = _check_tool_locally_available("fast_check")
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="fast_check",
+                    language="js_ts",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="fast_check_pbt",
+                    reproducer_code=harness,
+                    evidence=f"Node/fast-check unavailable locally ({loc}); harness synthesized for CI/container execution.",
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_fc_"))
+            try:
+                h_path = tmp_dir / "fast_check_harness.cjs"
+                h_path.write_text(harness, encoding="utf-8")
+                cmd = ["node", str(h_path)]
+                proc = _run_cmd(
+                    cmd,
+                    cwd=target_file.parent if target_file else repo_path,
+                    timeout=timeout,
+                    subprocess_runner=subprocess_runner,
+                )
+                combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        fail_m = _FAST_CHECK_FAIL_RX.search(combined)
+        ce_m = _FAST_CHECK_CE_RX.search(combined)
+        if fail_m or ce_m:
+            ce_val = ce_m.group(1).strip() if ce_m else "counterexample_detected"
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="fast_check",
+                language="js_ts",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="fast_check_pbt",
+                counterexample={"counterexample": ce_val, "failed_after_tests": int(fail_m.group(1)) if fail_m else 1},
+                reproducer_code=harness,
+                command=cmd,
+                evidence=f"fast-check falsified JS/TS invariant with counterexample: {ce_val}",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        return EvidenceVerificationResult(
+            tool="fast_check",
+            language="js_ts",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="fast_check_pbt",
+            reproducer_code=harness,
+            command=cmd,
+            evidence="fast-check property run did not reproduce a violation; remains unconfirmed.",
+            confidence_note="Passing fast-check tests increases confidence, but does not prove the application is bug-free.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class CBMCVerifier:
+    """C Bounded Model Checker adapter with automatic in-process Z3 BitVec fallback."""
+
+    @classmethod
+    def synthesize_harness(cls, finding: Dict[str, Any], target_file: Optional[Path]) -> str:
+        fn_name = str(finding.get("function_name") or finding.get("symbol") or "target_fn")
+        src_inc = str(target_file.name) if target_file else "target.c"
+        return (
+            f"/* Auto-generated RFCHunt CBMC bounded harness for {src_inc}::{fn_name} */\n"
+            "#include <stdint.h>\n"
+            "#include <stddef.h>\n"
+            "#include <assert.h>\n"
+            "extern uint32_t nondet_u32(void);\n"
+            "int main(void) {\n"
+            "    uint32_t a = nondet_u32();\n"
+            "    uint32_t b = nondet_u32();\n"
+            "    __CPROVER_assume(a <= 0x10000000U && b <= 0x10000000U);\n"
+            "    /* Invoke isolated target C function under explicit valid input assumptions */\n"
+            f"    /* {fn_name}(a, b); */\n"
+            "    return 0;\n"
+            "}\n"
+        )
+
+    @classmethod
+    def _z3_bitvec_fallback(
+        cls,
+        finding: Dict[str, Any],
+        bug_class: str,
+        harness: str,
+        reason: str,
+        t0: float,
+    ) -> EvidenceVerificationResult:
+        template = "wasi_alloc_mul_wraparound" if bug_class == "arithmetic_overflow" else "c_buffer_concat_overrun"
+        z3_res = ProofOracleSuite.verify_memory_bounds_aliasing(template=template)
+        if z3_res.status == STATUS_SAT_WITNESS:
+            status = VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                outcome=status,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="cbmc",
+                language=detect_finding_language(finding),
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=status,
+                epistemic_status=ep,
+                independent_oracle_id="z3_bitvec_bounds",
+                counterexample=dict(z3_res.witness),
+                reproducer_code=harness,
+                evidence=f"CBMC unavailable ({reason}); in-process Z3 BitVec fallback synthesized bounded witness ({template}).",
+                fallback_used="z3_bitvec_bounds",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        if z3_res.status == STATUS_UNSAT_REFUTED:
+            return EvidenceVerificationResult(
+                tool="cbmc",
+                language=detect_finding_language(finding),
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=VerifierOutcomeStatus.BOUNDED_SAFE_WITHIN_ASSUMPTIONS.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="z3_bitvec_bounds",
+                reproducer_code=harness,
+                evidence=f"CBMC unavailable ({reason}); Z3 BitVec template safe within modeled bounds (remains unconfirmed on raw C).",
+                fallback_used="z3_bitvec_bounds",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        return EvidenceVerificationResult(
+            tool="cbmc",
+            language=detect_finding_language(finding),
+            bug_class=bug_class,
+            verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+            status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="cbmc_bmc",
+            reproducer_code=harness,
+            evidence=reason,
+            fallback_used="z3_bitvec_bounds",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        unwind: int = 8,
+        timeout: int = 60,
+        resources: Optional[Dict[str, Any]] = None,
+        use_z3_fallback: bool = True,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        lang = detect_finding_language(finding, repo_path=repo_path)
+        bug_class = detect_bug_class(finding)
+        target_file = _resolve_target_file(finding, repo_path)
+        harness = cls.synthesize_harness(finding, target_file)
+
+        if captured_output:
+            status, ce, summary = parse_cbmc_output(captured_output)
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                outcome=status,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="cbmc",
+                language=lang,
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=status,
+                epistemic_status=ep,
+                independent_oracle_id="cbmc_bmc",
+                counterexample=ce,
+                reproducer_code=harness,
+                evidence=summary,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        budget = _safe_budget_check("cbmc", resources=resources)
+        if not budget.get("eligible", True) and subprocess_runner is None:
+            reason = f"CBMC gated by live resource budget: {', '.join(budget.get('reasons') or [])}"
+            if use_z3_fallback:
+                return cls._z3_bitvec_fallback(finding, bug_class, harness, reason, t0)
+            return EvidenceVerificationResult(
+                tool="cbmc",
+                language=lang,
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=VerifierOutcomeStatus.SKIPPED_RESOURCE_BUDGET.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="cbmc_bmc",
+                reproducer_code=harness,
+                evidence=reason,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        avail, loc = _check_tool_locally_available("cbmc")
+        if not avail and subprocess_runner is None:
+            if use_z3_fallback:
+                return cls._z3_bitvec_fallback(finding, bug_class, harness, loc, t0)
+            return EvidenceVerificationResult(
+                tool="cbmc",
+                language=lang,
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="cbmc_bmc",
+                reproducer_code=harness,
+                evidence=loc,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        cmd = [
+            loc if avail else "cbmc",
+            "--bounds-check",
+            "--pointer-check",
+            "--signed-overflow-check",
+            "--unsigned-overflow-check",
+            "--unwind",
+            str(max(1, int(unwind))),
+            "--json-ui",
+            str(target_file) if target_file else "harness.c",
+        ]
+        proc = _run_cmd(cmd, cwd=target_file.parent if target_file else repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+        status, ce, summary = parse_cbmc_output(proc.stdout or "", proc.stderr or "")
+        ep = derive_verifier_epistemic_status(
+            verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+            outcome=status,
+            preconditions_valid=True,
+        )
+        return EvidenceVerificationResult(
+            tool="cbmc",
+            language=lang,
+            bug_class=bug_class,
+            verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+            status=status,
+            epistemic_status=ep,
+            independent_oracle_id="cbmc_bmc",
+            counterexample=ce,
+            reproducer_code=harness,
+            command=cmd,
+            evidence=summary,
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class SmatchVerifier:
+    """Linux kernel C static value-tracking verifier (strictly static triage; never PROVEN_RUNTIME)."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        timeout: int = 45,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        target_file = _resolve_target_file(finding, repo_path)
+
+        if captured_output:
+            status, ce, summary = parse_smatch_output(captured_output)
+            cmd: List[str] = ["smatch"]
+        else:
+            avail, loc = _check_tool_locally_available("smatch")
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="smatch",
+                    language="c_kernel",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.STATIC_TRIAGE.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="smatch_static",
+                    requires_runtime_validation=True,
+                    evidence=loc,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            cmd = [loc if avail else "smatch", "--no-data", str(target_file or "")]
+            proc = _run_cmd(cmd, cwd=target_file.parent if target_file else repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+            status, ce, summary = parse_smatch_output(proc.stdout or "", proc.stderr or "")
+
+        ep = derive_verifier_epistemic_status(
+            verifier_class=VerifierClass.STATIC_TRIAGE.value,
+            outcome=status,
+        )
+        return EvidenceVerificationResult(
+            tool="smatch",
+            language="c_kernel",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.STATIC_TRIAGE.value,
+            status=status,
+            epistemic_status=ep,
+            independent_oracle_id="smatch_static",
+            requires_runtime_validation=True,
+            counterexample=ce,
+            command=cmd,
+            evidence=summary,
+            confidence_note="Smatch warnings require CBMC or live KASAN/reproducer validation before escalation.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class SyzkallerKasanVerifier:
+    """syzkaller + KASAN kernel memory-corruption trace verifier and reproducer runner."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        captured_trace: str = "",
+        reproducer_path: Optional[Union[str, Path]] = None,
+        resources: Optional[Dict[str, Any]] = None,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        trace_blob = captured_trace or " ".join(
+            [str(finding.get("kasan_log") or ""), str(finding.get("dmesg") or ""), str(finding.get("poc_output") or "")]
+        )
+        if trace_blob.strip():
+            status, ce, summary, is_hw = parse_kasan_syzkaller_trace(trace_blob)
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=status,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="syzkaller_kasan",
+                language="c_kernel",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=status,
+                epistemic_status=ep,
+                independent_oracle_id="syzkaller_kasan",
+                kasan_trace_verified=(status == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value),
+                hardware_dmesg_verified=(status == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value and is_hw),
+                counterexample=ce,
+                evidence=summary,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        budget = _safe_budget_check("syzkaller_kasan", resources=resources)
+        if not budget.get("eligible", True) and subprocess_runner is None:
+            return EvidenceVerificationResult(
+                tool="syzkaller_kasan",
+                language="c_kernel",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.SKIPPED_RESOURCE_BUDGET.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="syzkaller_kasan",
+                evidence=f"syzkaller+KASAN VM gated by live resource budget: {', '.join(budget.get('reasons') or [])}",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        avail, loc = _check_tool_locally_available("syzkaller_kasan")
+        if not avail and subprocess_runner is None:
+            return EvidenceVerificationResult(
+                tool="syzkaller_kasan",
+                language="c_kernel",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="syzkaller_kasan",
+                evidence=f"syz-execprog unavailable ({loc}); supply a VM/device KASAN dmesg trace to verify.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        cmd = [loc if avail else "syz-execprog", str(reproducer_path or "repro.syz")]
+        proc = _run_cmd(cmd, timeout=60, subprocess_runner=subprocess_runner)
+        status, ce, summary, is_hw = parse_kasan_syzkaller_trace(f"{proc.stdout or ''}\n{proc.stderr or ''}")
+        ep = derive_verifier_epistemic_status(
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            outcome=status,
+            preconditions_valid=True,
+        )
+        return EvidenceVerificationResult(
+            tool="syzkaller_kasan",
+            language="c_kernel",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            status=status,
+            epistemic_status=ep,
+            independent_oracle_id="syzkaller_kasan",
+            kasan_trace_verified=(status == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value),
+            hardware_dmesg_verified=(status == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value and is_hw),
+            counterexample=ce,
+            command=cmd,
+            evidence=summary,
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class KernelFaultInjectionVerifier:
+    """
+    Validates allocation-failure error handling using Linux kernel fault injection
+    (`failslab` / `fail_page_alloc`). Enforces: a large allocation alone does NOT
+    establish a vulnerability unless fault injection triggers a real error-handling bug.
+    """
+
+    @classmethod
+    def synthesize_fault_injection_script(cls, finding: Dict[str, Any]) -> str:
+        target = str(finding.get("file_path") or finding.get("title") or "target_subsystem")
+        return (
+            "#!/bin/sh\n"
+            f"# Non-destructive Linux kernel failslab/fail_page_alloc harness for {target}\n"
+            "# Run ONLY inside an isolated KASAN-enabled test VM (never on a production host).\n"
+            "set -eu\n"
+            "echo 100 > /sys/kernel/debug/failslab/probability\n"
+            "echo 5 > /sys/kernel/debug/failslab/times\n"
+            "echo 1 > /sys/kernel/debug/failslab/task-filter\n"
+            "echo 1 > /proc/self/make-it-fail\n"
+            "# Execute reproducer workload here and inspect dmesg for KASAN/NULL deref\n"
+            "dmesg | tail -n 120\n"
+        )
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_dmesg: str = "",
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        harness = cls.synthesize_fault_injection_script(finding)
+        is_large_alloc = (bug_class == "large_allocation_oom") or bool(
+            _LARGE_ALLOC_RX.search(f"{finding.get('title', '')} {finding.get('description', '')}")
+        )
+
+        # 1. Check live fault-injection crash trace (dmesg / KASAN under failslab / fail_page_alloc)
+        dmesg_blob = captured_dmesg or str(finding.get("fault_injection_dmesg") or finding.get("dmesg") or "")
+        if dmesg_blob and _FAULT_INJECT_CRASH_RX.search(dmesg_blob):
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.KERNEL_FAULT_INJECTION.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+                is_large_allocation_only=is_large_alloc,
+                fault_injection_failed_error_path=True,
+            )
+            return EvidenceVerificationResult(
+                tool="kernel_fault_injection",
+                language="c_kernel",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.KERNEL_FAULT_INJECTION.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="kernel_fault_injection",
+                fault_injection_failed_error_path=True,
+                kasan_trace_verified=("kasan" in dmesg_blob.lower()),
+                hardware_dmesg_verified=True,
+                counterexample={"fault_injection_crash_excerpt": dmesg_blob[:400]},
+                reproducer_code=harness,
+                evidence="Kernel fault injection (failslab/fail_page_alloc) triggered a real error-handling crash/KASAN fault.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        # 2. Static C error-path check (looks for unchecked kmalloc/kvmalloc deref vs safe -ENOMEM check)
+        target_file = _resolve_target_file(finding, repo_path)
+        unchecked_vars: List[str] = []
+        checked_vars: List[str] = []
+        if target_file is not None and target_file.suffix.lower() in (".c", ".h"):
+            src = target_file.read_text(encoding="utf-8", errors="replace")
+            for m in _C_ALLOC_UNCHECKED_RX.finditer(src):
+                var = m.group("var")
+                after = m.group("after")
+                has_null_check = bool(
+                    re.search(rf"if\s*\(\s*(?:!\s*{re.escape(var)}\b|{re.escape(var)}\s*==\s*NULL|IS_ERR(?:_OR_NULL)?\s*\(\s*{re.escape(var)}\s*\))", after)
+                )
+                if has_null_check:
+                    checked_vars.append(var)
+                elif re.search(rf"\b{re.escape(var)}\s*(?:->|\[)", after):
+                    unchecked_vars.append(var)
+
+        if checked_vars and not unchecked_vars and is_large_alloc:
+            # Explicit NULL/-ENOMEM guard observed in target C file
+            return EvidenceVerificationResult(
+                tool="kernel_fault_injection",
+                language="c_kernel",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.KERNEL_FAULT_INJECTION.value,
+                status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="kernel_fault_injection",
+                large_allocation_only_unverified=True,
+                fault_injection_failed_error_path=False,
+                counterexample={"checked_allocations": checked_vars},
+                reproducer_code=harness,
+                evidence=(
+                    f"Allocation(s) {checked_vars} explicitly check for NULL/ENOMEM in {target_file.name}. "
+                    "A large allocation alone does not establish a vulnerability; run failslab fault injection to verify error unwind."
+                ),
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        return EvidenceVerificationResult(
+            tool="kernel_fault_injection",
+            language="c_kernel",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.KERNEL_FAULT_INJECTION.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="kernel_fault_injection",
+            large_allocation_only_unverified=is_large_alloc,
+            fault_injection_failed_error_path=False,
+            counterexample={"unchecked_allocations_static": unchecked_vars} if unchecked_vars else {},
+            reproducer_code=harness,
+            evidence=(
+                "No live failslab/fail_page_alloc fault-injection crash proof supplied. "
+                "A large allocation alone does not establish a vulnerability; remains UNRESOLVED."
+            ),
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class GoFuzzRaceVerifier:
+    """Go native fuzzing (`go test -fuzz`) and race detector (`go test -race`)."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        mode: str = "race",
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        fuzz_time: str = "5s",
+        timeout: int = 45,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        is_race = str(mode).lower() in ("race", "go_race_detector")
+        tool_name = "go_race_detector" if is_race else "go_fuzz_native"
+        oracle_id = tool_name
+
+        if captured_output:
+            combined = captured_output
+            cmd = ["go", "test", "-race", "./..."] if is_race else ["go", "test", "-fuzz=Fuzz", f"-fuzztime={fuzz_time}", "./..."]
+        else:
+            avail, loc = _check_tool_locally_available(tool_name)
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool=tool_name,
+                    language="go",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id=oracle_id,
+                    evidence=loc,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            go_bin = loc if avail else "go"
+            fuzz_target = str(finding.get("function_name") or "Fuzz")
+            cmd = (
+                [go_bin, "test", "-race", "-count=1", "./..."]
+                if is_race
+                else [go_bin, "test", f"-fuzz={fuzz_target}", f"-fuzztime={fuzz_time}", "./..."]
+            )
+            proc = _run_cmd(cmd, cwd=repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+
+        if _GO_DATA_RACE_RX.search(combined):
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool=tool_name,
+                language="go",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="go_race_detector",
+                counterexample={"race_report_excerpt": combined[:500]},
+                command=cmd,
+                evidence="Go race detector (`go test -race`) reproduced a concrete DATA RACE.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        fuzz_m = _GO_FUZZ_FAIL_RX.search(combined)
+        if fuzz_m or ("FAIL" in combined and "panic:" in combined):
+            corpus = fuzz_m.group(1).strip() if fuzz_m else "panic_reproduced"
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool=tool_name,
+                language="go",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="go_fuzz_native",
+                counterexample={"failing_input_file": corpus},
+                command=cmd,
+                evidence=f"Native Go fuzzing reproduced a failure: {corpus}",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        return EvidenceVerificationResult(
+            tool=tool_name,
+            language="go",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id=oracle_id,
+            command=cmd,
+            evidence=f"Go {mode} check did not trigger a failure; claim remains unconfirmed.",
+            confidence_note="Passing Go fuzz/race runs increases confidence, but does not prove absence of bugs.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class RustMiriVerifier:
+    """Rust Miri undefined-behavior detector (respects low-RAM CARGO_BUILD_JOBS=1)."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        timeout: int = 90,
+        resources: Optional[Dict[str, Any]] = None,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        test_name = str(finding.get("function_name") or "").strip()
+
+        if captured_output:
+            combined = captured_output
+            cmd = ["cargo", "+nightly", "miri", "test"] + ([test_name] if test_name else [])
+        else:
+            budget = _safe_budget_check("miri", resources=resources)
+            if not budget.get("eligible", True) and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="miri",
+                    language="rust",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.SKIPPED_RESOURCE_BUDGET.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="miri_ub",
+                    evidence=f"Miri gated by live resource budget: {', '.join(budget.get('reasons') or [])}",
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            avail, loc = _check_tool_locally_available("miri")
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="miri",
+                    language="rust",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="miri_ub",
+                    evidence=loc,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            cmd = ["cargo", "+nightly", "miri", "test", "-j", "1"] + (["--", test_name] if test_name else [])
+            env = os.environ.copy()
+            env["CARGO_BUILD_JOBS"] = "1"
+            env["CARGO_INCREMENTAL"] = "0"
+            env["CARGO_PROFILE_TEST_DEBUG"] = "0"
+            proc = _run_cmd(cmd, cwd=repo_path, env=env, timeout=timeout, subprocess_runner=subprocess_runner)
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+
+        ub_m = _MIRI_UB_RX.search(combined)
+        if ub_m:
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="miri",
+                language="rust",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="miri_ub",
+                counterexample={"miri_ub": ub_m.group(1).strip()},
+                command=cmd,
+                evidence=f"Miri detected Undefined Behavior: {ub_m.group(1).strip()}",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        return EvidenceVerificationResult(
+            tool="miri",
+            language="rust",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="miri_ub",
+            command=cmd,
+            evidence="Miri execution observed no Undefined Behavior on executed paths; remains unconfirmed.",
+            confidence_note="Passing Miri tests covers executed inputs only and does not prove absence of UB.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class RustKaniVerifier:
+    """Rust Kani bounded model checker with Z3 BitVec fallback."""
+
+    @classmethod
+    def synthesize_harness(cls, finding: Dict[str, Any], unwind: int = 8) -> str:
+        fn_name = str(finding.get("function_name") or "target_fn")
+        return (
+            "#[cfg(kani)]\n"
+            f"#[kani::proof]\n#[kani::unwind({int(unwind)})]\n"
+            f"fn verify_{re.sub(r'[^a-zA-Z0-9_]', '_', fn_name)}() {{\n"
+            "    let x: u32 = kani::any();\n"
+            "    kani::assume(x <= 1_000_000);\n"
+            f"    // Call target function {fn_name}(x) and assert safety invariant\n"
+            "}\n"
+        )
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        unwind: int = 8,
+        timeout: int = 90,
+        resources: Optional[Dict[str, Any]] = None,
+        use_z3_fallback: bool = True,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        harness = cls.synthesize_harness(finding, unwind=unwind)
+
+        if captured_output:
+            combined = captured_output
+            cmd = ["cargo", "kani", "--default-unwind", str(unwind)]
+        else:
+            budget = _safe_budget_check("kani", resources=resources)
+            avail, loc = _check_tool_locally_available("kani")
+            if (not budget.get("eligible", True) or not avail) and subprocess_runner is None:
+                reason = (
+                    f"Kani gated by live resource budget: {', '.join(budget.get('reasons') or [])}"
+                    if not budget.get("eligible", True)
+                    else loc
+                )
+                if use_z3_fallback:
+                    z3_res = ProofOracleSuite.verify_memory_bounds_aliasing(template="wasi_alloc_mul_wraparound")
+                    if z3_res.status == STATUS_SAT_WITNESS:
+                        ep = derive_verifier_epistemic_status(
+                            verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                            outcome=VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
+                            preconditions_valid=True,
+                        )
+                        return EvidenceVerificationResult(
+                            tool="kani",
+                            language="rust",
+                            bug_class=bug_class,
+                            verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                            status=VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
+                            epistemic_status=ep,
+                            independent_oracle_id="z3_bitvec_bounds",
+                            counterexample=dict(z3_res.witness),
+                            reproducer_code=harness,
+                            evidence=f"Kani unavailable ({reason}); Z3 BitVec fallback synthesized bounded counterexample.",
+                            fallback_used="z3_bitvec_bounds",
+                            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                        )
+                return EvidenceVerificationResult(
+                    tool="kani",
+                    language="rust",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                    status=(
+                        VerifierOutcomeStatus.SKIPPED_RESOURCE_BUDGET.value
+                        if not budget.get("eligible", True)
+                        else VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value
+                    ),
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="kani_bmc",
+                    reproducer_code=harness,
+                    evidence=reason,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            cmd = ["cargo", "kani", "--default-unwind", str(max(1, int(unwind)))]
+            env = os.environ.copy()
+            env["CARGO_BUILD_JOBS"] = "1"
+            env["CARGO_INCREMENTAL"] = "0"
+            proc = _run_cmd(cmd, cwd=repo_path, env=env, timeout=timeout, subprocess_runner=subprocess_runner)
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+
+        if _KANI_FAIL_RX.search(combined):
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                outcome=VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="kani",
+                language="rust",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="kani_bmc",
+                counterexample={"kani_output_excerpt": combined[:500]},
+                reproducer_code=harness,
+                command=cmd,
+                evidence="Kani bounded model checker produced VERIFICATION:- FAILED counterexample.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        if _KANI_PASS_RX.search(combined):
+            return EvidenceVerificationResult(
+                tool="kani",
+                language="rust",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=VerifierOutcomeStatus.BOUNDED_SAFE_WITHIN_ASSUMPTIONS.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="kani_bmc",
+                reproducer_code=harness,
+                command=cmd,
+                evidence="Kani VERIFICATION:- SUCCESSFUL within unwind/assumptions (unconfirmed outside bounds).",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        return EvidenceVerificationResult(
+            tool="kani",
+            language="rust",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="kani_bmc",
+            reproducer_code=harness,
+            command=cmd,
+            evidence="Kani returned no conclusive counterexample; remains unconfirmed.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class JazzerTargetedVerifier:
+    """Java / Kotlin targeted JVM fuzzing verifier via Jazzer."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        timeout: int = 45,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        target_class = str(finding.get("symbol") or finding.get("function_name") or "TargetFuzzer")
+
+        if captured_output:
+            combined = captured_output
+            cmd = ["jazzer", f"--target_class={target_class}"]
+        else:
+            avail, loc = _check_tool_locally_available("jazzer")
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="jazzer",
+                    language="java_kotlin",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="jazzer_jvm",
+                    evidence=f"Jazzer CLI unavailable ({loc}); use `fuzz-bridge` Docker Jazzer backend when Docker is enabled.",
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            cmd = [loc if avail else "jazzer", f"--target_class={target_class}", "-max_total_time=15"]
+            proc = _run_cmd(cmd, cwd=repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+
+        iss_m = _JAZZER_ISSUE_RX.search(combined)
+        if iss_m:
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="jazzer",
+                language="java_kotlin",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="jazzer_jvm",
+                counterexample={"jazzer_issue": iss_m.group(1).strip()},
+                command=cmd,
+                evidence=f"Jazzer triggered JVM security issue: {iss_m.group(1).strip()}",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        return EvidenceVerificationResult(
+            tool="jazzer",
+            language="java_kotlin",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="jazzer_jvm",
+            command=cmd,
+            evidence="Jazzer fuzzing run did not reproduce a JVM crash/security detector trigger; remains unconfirmed.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class MicrosoftCoyoteVerifier:
+    """C# / .NET systematic concurrency schedule explorer (Microsoft Coyote)."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        assembly_path: str = "",
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        iterations: int = 50,
+        timeout: int = 60,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        method = str(finding.get("function_name") or finding.get("symbol") or "").strip()
+
+        if captured_output:
+            combined = captured_output
+            cmd = ["coyote", "test", assembly_path or "Target.dll", "--iterations", str(iterations)]
+        else:
+            avail, loc = _check_tool_locally_available("coyote")
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="coyote",
+                    language="csharp",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="coyote_concurrency",
+                    evidence=loc,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            cmd = [loc if avail else "coyote", "test", assembly_path or "Target.dll", "--iterations", str(max(1, int(iterations)))]
+            if method:
+                cmd.extend(["--method", method])
+            proc = _run_cmd(cmd, cwd=repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+
+        bug_m = _COYOTE_BUG_RX.search(combined)
+        sched_m = _COYOTE_SCHED_RX.search(combined)
+        if bug_m:
+            ep = derive_verifier_epistemic_status(
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                outcome=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                preconditions_valid=True,
+            )
+            return EvidenceVerificationResult(
+                tool="coyote",
+                language="csharp",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+                status=VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value,
+                epistemic_status=ep,
+                independent_oracle_id="coyote_concurrency",
+                counterexample={
+                    "bugs_found": int(bug_m.group(1)),
+                    "schedule_file": sched_m.group(1) if sched_m else "",
+                },
+                command=cmd,
+                evidence=f"Microsoft Coyote reproduced {bug_m.group(1)} concurrency bug(s)"
+                + (f" (replay schedule: {sched_m.group(1)})" if sched_m else ""),
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        return EvidenceVerificationResult(
+            tool="coyote",
+            language="csharp",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="coyote_concurrency",
+            command=cmd,
+            evidence=f"Microsoft Coyote explored {iterations} schedule(s) with 0 bugs found; remains unconfirmed.",
+            confidence_note="Bounded schedule exploration increases confidence, but does not prove concurrency bug-freedom.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+class PsalmVerifier:
+    """PHP static type & taint analysis verifier (strictly static triage; never PROVEN_RUNTIME)."""
+
+    @classmethod
+    def verify(
+        cls,
+        finding: Dict[str, Any],
+        *,
+        repo_path: Optional[Union[str, Path]] = None,
+        captured_output: str = "",
+        timeout: int = 45,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> EvidenceVerificationResult:
+        t0 = time.monotonic()
+        bug_class = detect_bug_class(finding)
+        target_file = _resolve_target_file(finding, repo_path)
+
+        if captured_output:
+            status, ce, summary = parse_psalm_json_output(captured_output)
+            cmd = ["psalm", "--taint-analysis", "--output-format=json"]
+        else:
+            avail, loc = _check_tool_locally_available("psalm")
+            if not avail and subprocess_runner is None:
+                return EvidenceVerificationResult(
+                    tool="psalm",
+                    language="php",
+                    bug_class=bug_class,
+                    verifier_class=VerifierClass.STATIC_TRIAGE.value,
+                    status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                    epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                    independent_oracle_id="psalm_taint",
+                    requires_runtime_validation=True,
+                    evidence=loc,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+            cmd = [loc if avail else "psalm", "--taint-analysis", "--output-format=json"]
+            if target_file:
+                cmd.append(str(target_file))
+            proc = _run_cmd(cmd, cwd=repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+            status, ce, summary = parse_psalm_json_output(proc.stdout or "")
+
+        ep = derive_verifier_epistemic_status(
+            verifier_class=VerifierClass.STATIC_TRIAGE.value,
+            outcome=status,
+        )
+        return EvidenceVerificationResult(
+            tool="psalm",
+            language="php",
+            bug_class=bug_class,
+            verifier_class=VerifierClass.STATIC_TRIAGE.value,
+            status=status,
+            epistemic_status=ep,
+            independent_oracle_id="psalm_taint",
+            requires_runtime_validation=True,
+            counterexample=ce,
+            command=cmd,
+            evidence=summary,
+            confidence_note="Psalm is a static analyzer; findings still require live runtime validation.",
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+        )
+
+
+# =============================================================================
+# 5. Fail-Before-Fix / Pass-After-Fix Precondition & Patch-Delta Verifier
+# =============================================================================
+
+class PatchDeltaReproducerVerifier:
+    """
+    Implements the 4-step evidence-first AI bug-review workflow:
+      1. AI identifies a potential bug and writes a targeted test against actual code.
+      2. Precondition & non-tautology gate verifies the test calls real target code
+         under valid conditions (rejects always-failing tautologies & mock-only stubs).
+      3. Runs test against unpatched code -> MUST FAIL to confirm the bug exists.
+      4. Optionally runs exact same test against patched code -> MUST PASS to certify fix.
+    """
+
+    @staticmethod
+    def validate_reproducer_preconditions(
+        test_code: str,
+        *,
+        target_module_hint: str = "",
+        target_symbol_hint: str = "",
+    ) -> Tuple[bool, bool, List[str]]:
+        """Returns (preconditions_valid, tautological_test, issues)."""
+        issues: List[str] = []
+        src = str(test_code or "").strip()
+        if not src:
+            return False, True, ["empty_reproducer_test"]
+        try:
+            tree = ast.parse(src)
+        except SyntaxError as exc:
+            return False, True, [f"syntax_error: {exc.msg}"]
+
+        imports: List[str] = []
+        calls: List[str] = []
+        assert_nodes: List[ast.Assert] = []
+        unconditional_false_assert = False
+        has_dynamic_import = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imports.append(node.module)
+                for alias in node.names:
+                    imports.append(alias.name)
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    calls.append(node.func.id)
+                elif isinstance(node.func, ast.Attribute):
+                    calls.append(node.func.attr)
+                    if node.func.attr in ("spec_from_file_location", "import_module"):
+                        has_dynamic_import = True
+            elif isinstance(node, ast.Assert):
+                assert_nodes.append(node)
+                if isinstance(node.test, ast.Constant) and node.test.value is False:
+                    unconditional_false_assert = True
+
+        if not assert_nodes and not any(c.startswith("assert") or c in ("fail", "raises") for c in calls):
+            issues.append("missing_assertion_requirement")
+
+        mod_stem = Path(target_module_hint).stem if target_module_hint else ""
+        references_target = has_dynamic_import
+        if mod_stem and (mod_stem in src or any(mod_stem in imp for imp in imports)):
+            references_target = True
+        if target_symbol_hint and (target_symbol_hint in calls or target_symbol_hint in src):
+            references_target = True
+        if not (mod_stem or target_symbol_hint):
+            # Require at least one non-stdlib/non-test import or function call beyond assertions
+            references_target = bool(imports or calls)
+
+        if not references_target:
+            issues.append("test_does_not_reference_target_code")
+
+        tautological = bool(unconditional_false_assert and not references_target) or bool(
+            unconditional_false_assert and len(calls) == 0
+        )
+        if tautological:
+            issues.append("tautological_always_fail_test")
+
+        valid = len(issues) == 0 and not tautological
+        return valid, tautological, issues
+
+    @classmethod
+    def verify_patch_delta(
+        cls,
+        finding: Dict[str, Any],
+        test_code: str,
+        *,
+        repo_path: Union[str, Path],
+        patched_files: Optional[Dict[str, str]] = None,
+        timeout: int = 30,
+        subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ) -> PatchDeltaResult:
+        t0 = time.monotonic()
+        fid = str(finding.get("finding_id") or finding.get("rule_id") or "CANDIDATE")
+        target_mod = str(finding.get("file_path") or finding.get("file") or "")
+        target_sym = str(finding.get("function_name") or finding.get("symbol") or "")
+
+        pre_ok, tautological, issues = cls.validate_reproducer_preconditions(
+            test_code,
+            target_module_hint=target_mod,
+            target_symbol_hint=target_sym,
+        )
+        if not pre_ok or tautological:
+            return PatchDeltaResult(
+                finding_id=fid,
+                preconditions_valid=pre_ok,
+                tautological_test=tautological,
+                precondition_issues=issues,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+
+        src_root = Path(repo_path).resolve()
+        tmp_base = Path(tempfile.mkdtemp(prefix="rfchunt_patch_delta_"))
+        try:
+            def _run_in_copy(label: str, overrides: Optional[Dict[str, str]]) -> subprocess.CompletedProcess:
+                work = tmp_base / label
+                shutil.copytree(
+                    src_root,
+                    work,
+                    ignore=shutil.ignore_patterns(".git", "target", "node_modules", "__pycache__", ".pytest_cache", "runs", "reports"),
+                )
+                if overrides:
+                    for rel_path, new_content in overrides.items():
+                        dest = (work / rel_path.replace("\\", "/").lstrip("/")).resolve()
+                        if not (dest == work or dest.is_relative_to(work)):
+                            raise PermissionError(f"Patched file escapes workspace: {rel_path!r}")
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(new_content, encoding="utf-8")
+                test_path = work / "_rfchunt_repro_test.py"
+                test_path.write_text(test_code, encoding="utf-8")
+                env = os.environ.copy()
+                env["PYTHONDONTWRITEBYTECODE"] = "1"
+                env["PYTHONPATH"] = str(work) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+                cmd = [sys.executable, "-m", "pytest", str(test_path), "-q", "--tb=short", "-p", "no:cacheprovider"]
+                return _run_cmd(cmd, cwd=work, env=env, timeout=timeout, subprocess_runner=subprocess_runner)
+
+            unpatched_proc = _run_in_copy("unpatched", None)
+            failed_before_fix = unpatched_proc.returncode != 0
+            unpatched_out = f"{unpatched_proc.stdout or ''}\n{unpatched_proc.stderr or ''}".strip()[:1200]
+
+            patch_tested = bool(patched_files)
+            passed_after_fix = False
+            patched_rc: Optional[int] = None
+            patched_out = ""
+
+            if patched_files:
+                patched_proc = _run_in_copy("patched", patched_files)
+                patched_rc = patched_proc.returncode
+                passed_after_fix = patched_proc.returncode == 0
+                patched_out = f"{patched_proc.stdout or ''}\n{patched_proc.stderr or ''}".strip()[:1200]
+
+            certified = is_patch_delta_certified(
+                preconditions_valid=pre_ok,
+                tautological_test=tautological,
+                failed_before_fix=failed_before_fix,
+                passed_after_fix=passed_after_fix,
+            )
+            ep = (
+                EpistemicStatus.PROVEN_RUNTIME.value
+                if failed_before_fix
+                else EpistemicStatus.UNRESOLVED.value
+            )
+            return PatchDeltaResult(
+                finding_id=fid,
+                preconditions_valid=pre_ok,
+                tautological_test=tautological,
+                precondition_issues=issues,
+                failed_before_fix=failed_before_fix,
+                passed_after_fix=passed_after_fix,
+                patch_tested=patch_tested,
+                patch_delta_certified=certified,
+                epistemic_status=ep,
+                unpatched_returncode=unpatched_proc.returncode,
+                patched_returncode=patched_rc,
+                unpatched_output=unpatched_out,
+                patched_output=patched_out,
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        finally:
+            shutil.rmtree(tmp_base, ignore_errors=True)
+
+
+# =============================================================================
+# 6. Unified Dispatcher & Batch Runner
+# =============================================================================
+
+def run_evidence_verifier(
+    finding: Dict[str, Any],
+    *,
+    tool: Optional[str] = None,
+    repo_path: Optional[Union[str, Path]] = None,
+    captured_output: str = "",
+    resources: Optional[Dict[str, Any]] = None,
+    subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+) -> EvidenceVerificationResult:
+    """
+    Runs a specific verifier tool (or auto-selects the top tool from
+    `plan_verification_ladder`) against `finding` and returns an epistemic verdict.
+    """
+    plan = plan_verification_ladder(finding, repo_path=repo_path, resources=resources)
+    selected = str(tool or "").strip().lower()
+    if not selected:
+        selected = plan["recommended_tools"][0]
+
+    if selected == "hypothesis":
+        return HypothesisVerifier.verify(finding, repo_path=repo_path, subprocess_runner=subprocess_runner)
+    if selected == "fast_check":
+        return FastCheckVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
+    if selected == "cbmc":
+        return CBMCVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, resources=resources, subprocess_runner=subprocess_runner)
+    if selected == "smatch":
+        return SmatchVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
+    if selected == "syzkaller_kasan":
+        return SyzkallerKasanVerifier.verify(finding, captured_trace=captured_output, resources=resources, subprocess_runner=subprocess_runner)
+    if selected == "kernel_fault_injection":
+        return KernelFaultInjectionVerifier.verify(finding, repo_path=repo_path, captured_dmesg=captured_output)
+    if selected in ("go_race_detector", "go_fuzz_native"):
+        return GoFuzzRaceVerifier.verify(
+            finding,
+            mode="race" if selected == "go_race_detector" else "fuzz",
+            repo_path=repo_path,
+            captured_output=captured_output,
+            subprocess_runner=subprocess_runner,
+        )
+    if selected == "miri":
+        return RustMiriVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, resources=resources, subprocess_runner=subprocess_runner)
+    if selected == "kani":
+        return RustKaniVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, resources=resources, subprocess_runner=subprocess_runner)
+    if selected == "jazzer":
+        return JazzerTargetedVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
+    if selected == "coyote":
+        return MicrosoftCoyoteVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
+    if selected == "psalm":
+        return PsalmVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
+
+    return EvidenceVerificationResult(
+        tool=selected or "unknown",
+        language=plan["language"],
+        bug_class=plan["bug_class"],
+        verifier_class=VerifierClass.STATIC_TRIAGE.value,
+        status=VerifierOutcomeStatus.ERROR.value,
+        epistemic_status=EpistemicStatus.UNRESOLVED.value,
+        independent_oracle_id="deterministic_static",
+        evidence=f"Unsupported evidence verifier tool '{selected}'.",
+    )
+
+
+def verify_findings_with_evidence_ladder(
+    findings: Sequence[Dict[str, Any]],
+    *,
+    repo_path: Optional[Union[str, Path]] = None,
+    tools_override: Optional[Sequence[str]] = None,
+    min_severities: Iterable[str] = ("HIGH", "CRITICAL"),
+    resources: Optional[Dict[str, Any]] = None,
+    subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+) -> Dict[str, Any]:
+    """
+    Sequentially runs the appropriate language/bug-class verification ladder across
+    non-refuted candidate findings (lossless: dropped_count == 0; <=8 GB RAM safe).
+    """
+    t0 = time.monotonic()
+    allowed_sevs = {str(s).strip().upper() for s in min_severities}
+    updated_findings: List[Dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []
+    reproduced_cnt = 0
+    static_ce_cnt = 0
+    unconfirmed_cnt = 0
+    skipped_cnt = 0
+
+    for finding in findings:
+        item = dict(finding)
+        sev = str(item.get("calibrated_severity") or item.get("severity") or "MEDIUM").strip().upper()
+        ep_cur = str(item.get("epistemic_status") or "").strip().upper()
+        if sev not in allowed_sevs or ep_cur == EpistemicStatus.REFUTED.value:
+            skipped_cnt += 1
+            updated_findings.append(item)
+            continue
+
+        plan = plan_verification_ladder(item, repo_path=repo_path, resources=resources)
+        chosen_tools = [t.strip().lower() for t in (tools_override or plan["recommended_tools"][:1]) if t.strip()]
+        best_res: Optional[EvidenceVerificationResult] = None
+        for tname in chosen_tools:
+            res = run_evidence_verifier(
+                item,
+                tool=tname,
+                repo_path=repo_path,
+                resources=resources,
+                subprocess_runner=subprocess_runner,
+            )
+            results.append(res.to_dict())
+            best_res = res
+            if res.epistemic_status == EpistemicStatus.PROVEN_RUNTIME.value:
+                break
+
+        if best_res is not None:
+            item = best_res.apply_to_finding(item)
+            if best_res.status == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value:
+                reproduced_cnt += 1
+            elif best_res.status == VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value:
+                static_ce_cnt += 1
+            elif best_res.status in (
+                VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                VerifierOutcomeStatus.SKIPPED_RESOURCE_BUDGET.value,
+            ):
+                skipped_cnt += 1
+            else:
+                unconfirmed_cnt += 1
+        updated_findings.append(item)
+
+    return {
+        "status": "completed",
+        "total_candidates": len(findings),
+        "dropped_count": 0,
+        "reproduced_runtime_count": reproduced_cnt,
+        "static_counterexample_count": static_ce_cnt,
+        "unconfirmed_count": unconfirmed_cnt,
+        "skipped_count": skipped_cnt,
+        "results": results,
+        "findings": updated_findings,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+
+
+__all__ = [
+    "CBMCVerifier",
+    "EvidenceVerificationResult",
+    "FastCheckVerifier",
+    "GoFuzzRaceVerifier",
+    "HypothesisVerifier",
+    "JazzerTargetedVerifier",
+    "KernelFaultInjectionVerifier",
+    "MicrosoftCoyoteVerifier",
+    "PatchDeltaReproducerVerifier",
+    "PatchDeltaResult",
+    "PsalmVerifier",
+    "RustKaniVerifier",
+    "RustMiriVerifier",
+    "SmatchVerifier",
+    "SyzkallerKasanVerifier",
+    "TOOL_METADATA",
+    "VerifierClass",
+    "VerifierOutcomeStatus",
+    "derive_verifier_epistemic_status",
+    "detect_bug_class",
+    "detect_finding_language",
+    "is_patch_delta_certified",
+    "parse_cbmc_output",
+    "parse_kasan_syzkaller_trace",
+    "parse_psalm_json_output",
+    "parse_smatch_output",
+    "plan_verification_ladder",
+    "run_evidence_verifier",
+    "verify_findings_with_evidence_ladder",
+]

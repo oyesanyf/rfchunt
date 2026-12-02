@@ -919,6 +919,36 @@ def _run_all_aixcc_extensions(
     elif disable_poe:
         engines["poe_verifier"] = {"status": "disabled"}
 
+    # 5b. Multi-Language Evidence-Producing Verifiers (Hypothesis, fast-check, CBMC, Smatch, syzkaller+KASAN, Fault Injection, Go fuzz/race, Rust Miri/Kani, Jazzer, Coyote, Psalm)
+    explicit_ev = bool(getattr(args, "verify_evidence", False))
+    disable_ev = bool(getattr(args, "no_verify_evidence", False))
+    if not disable_ev:
+        if explicit_ev or not in_offline_or_pytest:
+            try:
+                from engine.evidence_verifiers import verify_findings_with_evidence_ladder
+
+                all_findings = res.get("findings") if isinstance(res.get("findings"), list) else []
+                tools_raw = getattr(args, "verifier_tools", None)
+                tools_list = [t.strip() for t in str(tools_raw).split(",") if t.strip()] if tools_raw else None
+                ev_batch = verify_findings_with_evidence_ladder(
+                    all_findings,
+                    repo_path=str(local_target) if local_target_exists else None,
+                    tools_override=tools_list,
+                )
+                res["findings"] = ev_batch["findings"]
+                engines["evidence_verifiers"] = {k: v for k, v in ev_batch.items() if k != "findings"}
+            except Exception as exc:
+                engines["evidence_verifiers"] = {"status": "error", "error": str(exc)}
+        else:
+            engines["evidence_verifiers"] = {
+                "status": "skipped_offline_or_test_guard",
+                "reason": "Skipped automatic multi-language evidence verification under offline/test/deny guard; pass --verify-evidence explicitly to run.",
+                "reproduced_runtime_count": 0,
+                "unconfirmed_count": 0,
+            }
+    elif disable_ev:
+        engines["evidence_verifiers"] = {"status": "disabled"}
+
     # 6. Offline Known-Technique Novelty Corpus + Optional Explicit Refresh (AIxCC #4)
     try:
         from engine.novelty_corpus import NoveltyCorpusIndex, refresh_novelty_corpus
@@ -1093,6 +1123,82 @@ def cmd_poe_verify(args):
         for r in (payload.get("results") or [])
     ]
     render_table("POE==3 Verification Results", ["Finding ID", "Status", "POE", "Verified", "Evidence"], rows, plain=plain)
+
+
+def cmd_verify_evidence(args):
+    """Runs multi-language evidence-producing verifiers (`verify-evidence` / `--verify-evidence`)."""
+    import json as _json
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.evidence_verifiers import plan_verification_ladder, verify_findings_with_evidence_ladder
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    repo_path = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+    findings_json_path = getattr(args, "findings_json", None)
+    tools_raw = getattr(args, "verifier_tools", None)
+    tools_list = [t.strip() for t in str(tools_raw).split(",") if t.strip()] if tools_raw else None
+
+    findings: List[Dict[str, Any]] = []
+    if findings_json_path:
+        raw_doc = _json.loads(Path(str(findings_json_path)).read_text(encoding="utf-8"))
+        if isinstance(raw_doc, list):
+            findings = [x for x in raw_doc if isinstance(x, dict)]
+        elif isinstance(raw_doc, dict) and isinstance(raw_doc.get("findings"), list):
+            findings = [x for x in raw_doc["findings"] if isinstance(x, dict)]
+    else:
+        db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+        try:
+            if hasattr(db, "get_mantis_findings"):
+                findings.extend(db.get_mantis_findings(limit=200) or [])
+            if hasattr(db, "get_attack_chains"):
+                findings.extend(db.get_attack_chains(limit=100, task_id=getattr(args, "task_id", None)) or [])
+        finally:
+            db.close()
+
+    valid_repo = str(repo_path) if repo_path and os.path.exists(str(repo_path)) else None
+    if not findings:
+        ladder = plan_verification_ladder({"file_path": valid_repo or ""}, repo_path=valid_repo)
+        payload = {
+            "status": "no_findings_planned_only",
+            "dropped_count": 0,
+            "recommended_ladder": ladder,
+            "results": [],
+        }
+    else:
+        payload = verify_findings_with_evidence_ladder(
+            findings,
+            repo_path=valid_repo,
+            tools_override=tools_list,
+        )
+
+    if as_json:
+        render_json(payload)
+        return
+
+    render_kv_panel(
+        "Multi-Language Evidence-Producing Verifiers",
+        {
+            "Status": payload.get("status", "unknown"),
+            "Candidates": payload.get("total_candidates", 0),
+            "Runtime Counterexamples (PROVEN_RUNTIME)": payload.get("reproduced_runtime_count", 0),
+            "Static Counterexamples (PROVEN_STATIC)": payload.get("static_counterexample_count", 0),
+            "Unconfirmed (UNRESOLVED != False)": payload.get("unconfirmed_count", 0),
+            "Skipped": payload.get("skipped_count", 0),
+        },
+        plain=plain,
+    )
+    rows = [
+        [
+            r.get("tool", ""),
+            r.get("language", ""),
+            r.get("status", ""),
+            r.get("epistemic_status", ""),
+            str(r.get("evidence", ""))[:80],
+        ]
+        for r in (payload.get("results") or [])
+    ]
+    if rows:
+        render_table("Evidence Verification Results", ["Tool", "Lang", "Status", "Epistemic", "Evidence"], rows, plain=plain)
 
 
 def cmd_poc(args):
@@ -2498,7 +2604,7 @@ def cmd_all(args):
 
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']

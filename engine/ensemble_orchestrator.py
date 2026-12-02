@@ -185,6 +185,78 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "docker_required": True,
         "description": "IBM Quantum Safe / CBOMkit-theia Docker CBOM scanner (falls back to native Python/Semgrep CycloneDX 1.6 CBOM engine on non-Docker/low-RAM hosts)",
     },
+    "hypothesis": {
+        "min_total_ram_gb": 4.0,
+        "min_free_ram_gb": 0.5,
+        "min_cpu_cores": 1,
+        "min_free_disk_gb": 0.5,
+        "docker_required": False,
+        "description": "Python Hypothesis property-based edge-case verifier (lightweight in-process/subprocess shrinking)",
+    },
+    "fast_check": {
+        "min_total_ram_gb": 4.0,
+        "min_free_ram_gb": 0.8,
+        "min_cpu_cores": 1,
+        "min_free_disk_gb": 1.0,
+        "docker_required": False,
+        "description": "JS/TS fast-check property-based invariant verifier (native Node or --network=none container)",
+    },
+    "miri": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 3.0,
+        "docker_required": False,
+        "description": "Rust Miri Undefined Behavior detector (runs with CARGO_BUILD_JOBS=1, CARGO_INCREMENTAL=0)",
+    },
+    "go_fuzz_race": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.2,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 2.0,
+        "docker_required": False,
+        "description": "Go native fuzzing (`go test -fuzz`) and dynamic race detector (`go test -race`)",
+    },
+    "smatch": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 2.0,
+        "docker_required": False,
+        "description": "Linux kernel C Smatch variable-value static analyzer (static triage only; requires CBMC/KASAN validation)",
+    },
+    "syzkaller_kasan": {
+        "min_total_ram_gb": 11.5,
+        "min_free_ram_gb": 4.0,
+        "min_cpu_cores": 4,
+        "min_free_disk_gb": 12.0,
+        "docker_required": False,
+        "description": "Linux kernel syzkaller + KASAN VM fuzzing & crash reproducer verification (trace parsing works offline at zero RAM overhead)",
+    },
+    "kernel_fault_injection": {
+        "min_total_ram_gb": 4.0,
+        "min_free_ram_gb": 0.5,
+        "min_cpu_cores": 1,
+        "min_free_disk_gb": 0.5,
+        "docker_required": False,
+        "description": "Linux kernel failslab/fail_page_alloc error-path audit, harness synthesis, and dmesg crash verifier",
+    },
+    "coyote": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 3.0,
+        "docker_required": False,
+        "description": "Microsoft Coyote .NET/C# systematic concurrency schedule explorer & deterministic replay",
+    },
+    "psalm": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 1.5,
+        "docker_required": False,
+        "description": "PHP Psalm static type & taint analyzer (static triage only; findings still require runtime validation)",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
@@ -4037,6 +4109,7 @@ class EnsembleOrchestrator:
         extra_scanner_statuses: Optional[Dict[str, Dict[str, Any]]] = None,
         enable_cloudflare_audit: bool = True,
         enable_compliance_map: bool = True,
+        enable_evidence_verifiers: bool = False,
         scan_profile: str = "general",
         program_meta: Optional[Dict[str, Any]] = None,
         policy_text: str = "",
@@ -4078,6 +4151,18 @@ class EnsembleOrchestrator:
             )
         except Exception:
             pass
+
+        if enable_evidence_verifiers:
+            try:
+                from engine.evidence_verifiers import verify_findings_with_evidence_ladder
+
+                ev_batch = verify_findings_with_evidence_ladder(
+                    preserved,
+                    repo_path=target_root if os.path.isdir(str(target_root)) else None,
+                )
+                preserved = ev_batch["findings"]
+            except Exception as exc:
+                logger.debug("Evidence verifier lossless pass warning: %s", exc)
 
         scan_accuracy_summary: Dict[str, Any] = {
             "scan_profile": effective_scan_profile,

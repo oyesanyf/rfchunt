@@ -94,6 +94,7 @@ CORE_AND_SECURITY_PYTHON_PACKAGES: Tuple[Tuple[str, str], ...] = (
 OPTIONAL_SECURITY_PYTHON_PACKAGES: Tuple[Tuple[str, str], ...] = (
     ("pyelftools", "pyelftools>=0.31"),
     ("playwright", "playwright>=1.45.0"),
+    ("hypothesis", "hypothesis>=6.100.0"),
 )
 
 GITHUB_RELEASE_TOOLS: Dict[str, Dict[str, str]] = {

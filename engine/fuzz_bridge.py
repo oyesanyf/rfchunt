@@ -72,6 +72,7 @@ class FuzzLanguage(str, Enum):
     PYTHON = "python"
     JS_TS = "js_ts"
     JAVA = "java"
+    GO = "go"
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ DEFAULT_DOCKER_IMAGES: Dict[str, str] = {
     "atheris": "gcr.io/oss-fuzz-base/base-builder-python:latest",
     "jazzer.js": "gcr.io/oss-fuzz-base/base-builder-javascript:latest",
     "jazzer": "gcr.io/oss-fuzz-base/base-builder-jvm:latest",
+    "go-fuzz": "golang:1.22-alpine",
 }
 
 FUZZ_BACKENDS: Dict[str, FuzzBackendSpec] = {
@@ -144,7 +146,17 @@ FUZZ_BACKENDS: Dict[str, FuzzBackendSpec] = {
         sanitizers=("jazzer-bug-detectors",),
         compile_flags=(),
         build_markers=("pom.xml", "build.gradle", "build.gradle.kts"),
-        source_extensions=(".java",),
+        source_extensions=(".java", ".kt", ".kts"),
+    ),
+    FuzzLanguage.GO.value: FuzzBackendSpec(
+        language=FuzzLanguage.GO.value,
+        backend="go-fuzz",
+        engine="GoNativeFuzz",
+        default_image=DEFAULT_DOCKER_IMAGES["go-fuzz"],
+        sanitizers=("race",),
+        compile_flags=("-race",),
+        build_markers=("go.mod",),
+        source_extensions=(".go",),
     ),
 }
 
@@ -1341,6 +1353,7 @@ def detect_repo_fuzz_targets(
         FuzzLanguage.PYTHON.value,
         FuzzLanguage.JS_TS.value,
         FuzzLanguage.JAVA.value,
+        FuzzLanguage.GO.value,
     ):
         if allowed_langs is not None and lang not in allowed_langs:
             continue
@@ -1361,6 +1374,21 @@ def detect_repo_fuzz_targets(
             pkg_name, build_sys, syms, toks = _inspect_python_files(root, bfiles, sfiles, max_file_bytes)
         elif lang_key == FuzzLanguage.JS_TS.value:
             pkg_name, build_sys, syms, toks = _inspect_js_ts_files(root, bfiles, sfiles, max_file_bytes)
+        elif lang_key == FuzzLanguage.GO.value:
+            go_syms: List[str] = []
+            go_pkg = root.name
+            for gf in sfiles[:16]:
+                try:
+                    txt = gf.read_text(encoding="utf-8", errors="ignore")[:max_file_bytes]
+                    pm = re.search(r"^\s*package\s+([A-Za-z_]\w*)", txt, re.MULTILINE)
+                    if pm and pm.group(1) != "main":
+                        go_pkg = pm.group(1)
+                    for fm in re.finditer(r"^\s*func\s+([A-Z][A-Za-z0-9_]*)\s*\(", txt, re.MULTILINE):
+                        if fm.group(1) not in go_syms:
+                            go_syms.append(fm.group(1))
+                except OSError:
+                    continue
+            pkg_name, build_sys, syms, toks = go_pkg, ("go-mod" if bfiles else "go"), go_syms[:12], []
         else:
             pkg_name, build_sys, syms, toks = _inspect_java_files(root, bfiles, sfiles, max_file_bytes)
 
@@ -2402,9 +2430,30 @@ def _render_deterministic_harness(
         )
         return f"fuzz_{pkg_id}.js", code, None
 
-    # Java (Jazzer JVM)
+    if target.language == FuzzLanguage.GO.value:
+        fn_name = f"Fuzz{_to_pascal_case(pkg_id)}"
+        sym_comments = "\n".join(f"// Discovered Go symbol: {s}" for s in top_syms) or "// Discovered Go target"
+        code = (
+            f"// Auto-synthesized by rfchunt LLMFuzzBridge (Go Native Fuzzing + -race)\n"
+            f"// Target package: {pkg_id} | Absorbed Cairn HINTs: {hint_banner}\n"
+            f"{sym_comments}\n\n"
+            f"package {pkg_id}\n\n"
+            f'import "testing"\n\n'
+            f"func {fn_name}(f *testing.F) {{\n"
+            f'    f.Add([]byte("GET / HTTP/1.1\\r\\nHost: local\\r\\n\\r\\n"))\n'
+            f"    f.Fuzz(func(t *testing.T, data []byte) {{\n"
+            f"        if len(data) == 0 || len(data) > 65536 {{\n"
+            f"            return\n"
+            f"        }}\n"
+            f"        _ = data\n"
+            f"    }})\n"
+            f"}}\n"
+        )
+        return f"fuzz_{pkg_id}_test.go", code, None
+
+    # Java / Kotlin (Jazzer JVM)
     cls_name = f"Fuzz{_to_pascal_case(pkg_id)}"
-    sym_comments = "\n".join(f"// Discovered Java symbol: {s}" for s in top_syms) or "// Discovered Java target"
+    sym_comments = "\n".join(f"// Discovered JVM symbol: {s}" for s in top_syms) or "// Discovered JVM target"
     code = (
         f"// Auto-synthesized by rfchunt LLMFuzzBridge (Jazzer JVM)\n"
         f"// Target artifact: {pkg_id} | Absorbed Cairn HINTs: {hint_banner}\n"
@@ -2441,6 +2490,8 @@ def _is_valid_llm_harness(language: str, code: str) -> bool:
         return "fuzz" in stripped and ("module.exports" in stripped or "export " in stripped)
     if language == FuzzLanguage.JAVA.value:
         return "fuzzerTestOneInput" in stripped and "FuzzedDataProvider" in stripped
+    if language == FuzzLanguage.GO.value:
+        return "func Fuzz" in stripped and "testing.F" in stripped
     return False
 
 

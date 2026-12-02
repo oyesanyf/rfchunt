@@ -162,6 +162,11 @@ _KERNEL_MITIGATED_PRIMITIVE_RX = re.compile(
     r"\bnull(?:\+1)?\s+deref(?:erence)?\b[^.\n]{0,80}(?:oom|memory\s+pressure|kmalloc|kzalloc))",
     re.IGNORECASE,
 )
+_KERNEL_LARGE_ALLOC_ONLY_RX = re.compile(
+    r"(?:\b(?:large|oversized|unbounded|excessive)\s+(?:memory\s+)?alloc(?:ation)?\b|"
+    r"\b(?:kmalloc|kzalloc|kvmalloc|vmalloc)\b[^.\n]{0,80}(?:large\s+alloc|allocation\s+size|oom\s+only))",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -504,6 +509,7 @@ class AssetScopeGate:
         has_hw_trace = bool(
             finding.get("hardware_dmesg_verified")
             or finding.get("kasan_trace_verified")
+            or finding.get("fault_injection_verified")
             or int(finding.get("evidence_level") or 0) >= 4
         )
         if has_hw_trace:
@@ -515,6 +521,17 @@ class AssetScopeGate:
                 str(finding.get("description") or "")[:1500],
             ]
         )
+        if _KERNEL_FILE_OR_CTX_RX.search(blob) and _KERNEL_LARGE_ALLOC_ONLY_RX.search(blob):
+            return {
+                "is_eligible": False,
+                "verdict": "OUT_OF_SCOPE_LARGE_ALLOC_UNPROVEN",
+                "rationale": (
+                    "A large allocation alone does not establish a vulnerability. Validate error-handling "
+                    "failure paths with kernel fault injection (`failslab`/`fail_page_alloc`) and KASAN/dmesg "
+                    "proof before submitting to HackerOne."
+                ),
+                "recommended_action": "hold_do_not_submit",
+            }
         if not (_KERNEL_FILE_OR_CTX_RX.search(blob) and _KERNEL_MITIGATED_PRIMITIVE_RX.search(blob)):
             return None
         return {
