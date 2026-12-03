@@ -1491,6 +1491,23 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_replicator_harness",
+                "description": (
+                    "[4-Stage AI Replicator Threat-Exposure & Grounding Evaluation Harness] Runs RFCHunt's 100% offline, "
+                    "non-destructive 3-suite evaluation harness verifying: (1) runtime containment across 25+ 4-stage & evasion "
+                    "attacks + benign controls + live Win32 JobObject kill-on-close + RFC 6962 Merkle proofs, (2) static threat "
+                    "exposure across synthetic replicator repos, poisoned SKILL.md files, and malicious MCP servers, and "
+                    "(3) exhaustive 2^10=1,024-state Lean 4 parity plus `.agents/skills/*/SKILL.md` codebase grounding."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "include_live_job_object": {"type": "boolean", "default": True},
+                        "output_dir": {"type": "string", "default": ""},
+                    },
+                },
+            },
+            {
                 "name": "list_active_last30days_security_skills",
                 "description": (
                     "[Zero-API Last30Days Skills Catalog] Lists all active zero-API security & pentesting "
@@ -3516,6 +3533,17 @@ class TerminatorMCPServer:
             from engine.replicator_shield import get_replicator_containment_posture
 
             return get_replicator_containment_posture()
+
+        elif name == "run_replicator_harness":
+            self._reject_shell_execution(args)
+            from engine.replicator_harness import run_replicator_harness
+
+            include_live_job = bool(self._parse_strict_bool(args, "include_live_job_object", True))
+            out_dir = self._parse_strict_str(args, "output_dir", "", allow_empty=True) or None
+            return run_replicator_harness(
+                include_live_job_object=include_live_job,
+                reports_dir=out_dir,
+            )
 
         elif name == "list_active_last30days_security_skills":
             self._reject_shell_execution(args)

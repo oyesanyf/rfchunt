@@ -1539,6 +1539,8 @@ class LocalSkillDiscoveryAndSafetyGate:
                     ".claude/skills",
                     ".codex/skills",
                     ".cursor/skills",
+                    ".gemini/config/skills",
+                    ".gemini/antigravity/skills",
                     ".gemini/antigravity/builtin/skills",
                 )
             )

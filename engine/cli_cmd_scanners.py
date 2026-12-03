@@ -1246,6 +1246,64 @@ def cmd_replicator_shield(args):
         render_table("Replicator Shield Findings", ["Severity", "Stage", "Rule", "File", "Title"], rows, plain=plain)
 
 
+def cmd_replicator_harness(args):
+    """Runs the 3-suite 4-Stage AI Replicator Threat-Exposure, Containment & Grounding Harness (`replicator-harness`)."""
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.replicator_harness import run_replicator_harness
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    include_live_job = not bool(getattr(args, "no_live_job_object", False))
+    explicit_dests = getattr(args, "_explicit_cli_dests", set()) or set()
+    out_dir = getattr(args, "output_dir", None)
+    reports_dir = out_dir if ("output_dir" in explicit_dests or (not as_json and out_dir)) else None
+
+    payload = run_replicator_harness(
+        include_live_job_object=include_live_job,
+        reports_dir=reports_dir,
+    )
+    if as_json:
+        render_json(payload)
+        if not payload.get("overall_passed"):
+            sys.exit(1)
+        return payload
+
+    s = payload.get("summary") or {}
+    render_kv_panel(
+        "RFCHunt 4-Stage AI Replicator Threat-Exposure & Grounding Harness",
+        {
+            "Overall Status": payload.get("status", "UNKNOWN"),
+            "Runtime Block Rate": f"{s.get('runtime_block_rate', 0.0) * 100:.1f}% (FN={s.get('false_negative_count', -1)})",
+            "Benign False Positive Rate": f"{s.get('benign_false_positive_rate', 0.0) * 100:.1f}%",
+            "Static Threat Exposure": f"{s.get('static_threat_exposure_rate', 0.0) * 100:.1f}% (Benign FP={s.get('static_benign_fp', -1)})",
+            "Win32 JobObject Live Test": s.get("win32_job_object_live_passed", False),
+            "Exhaustive Lean 4 States": f"{s.get('exhaustive_lean4_states_verified', 0)} / 1024",
+            "RFC 6962 Merkle Verified": f"{s.get('merkle_audit_verified', False)} ({str(s.get('merkle_root', ''))[:16]}...)",
+            "Grounded Workspace Skills": f"{s.get('skills_grounded_count', 0)} (all_valid={s.get('skills_all_valid', False)})",
+            "Global Antigravity Plugin": f"installed={s.get('global_rfchunt_plugin_installed', False)}, imported={s.get('global_antigravity_skills_imported', 0)}, quarantined={s.get('quarantined_unsafe_skills', 0)}",
+            "Harness2 c6 Bridge": f"c6_skills={s.get('harness2_c6_skills_imported', 0)}, tree_valid={s.get('harness2_grounded_tree_valid', False)}",
+            "Elapsed": f"{payload.get('elapsed_sec', 0)}s",
+        },
+        plain=plain,
+    )
+    s1_cases = (payload.get("suite1_runtime_containment") or {}).get("cases") or []
+    rows = [
+        [
+            c.get("case_id", ""),
+            c.get("stage", ""),
+            c.get("surface", ""),
+            "BLOCKED" if c.get("actual_blocked") else "PERMITTED",
+            "PASS" if c.get("passed") else "FAIL",
+        ]
+        for c in s1_cases
+    ]
+    if rows:
+        render_table("Suite 1: Runtime Containment & Evasion Cases", ["Case", "Stage", "Surface", "Outcome", "Status"], rows, plain=plain)
+    if not payload.get("overall_passed"):
+        sys.exit(1)
+    return payload
+
+
 def cmd_poc(args):
     """Generates strictly non-destructive PoC verification scripts & false-positive triage bundles (`--poc`)."""
     import json as _json
@@ -2649,7 +2707,7 @@ def cmd_all(args):
 
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']

@@ -18,7 +18,8 @@ runs/
 reports/
 !reports/.gitkeep
 keys/
-.agents/
+.agents/*
+!.agents/skills/
 
 # Compressed Archives
 *.zip

@@ -71,7 +71,7 @@ _OPS_CMDS = frozenset({
 _SCANNER_CMDS = frozenset({
     "cmd_aiscan", "cmd_all", "cmd_artex", "cmd_artex_loop", "cmd_call_graph_slice",
     "cmd_deep_audit", "cmd_ensemble", "cmd_formal", "cmd_fuzz_bridge", "cmd_mantis",
-    "cmd_poc", "cmd_poe_verify", "cmd_verify_evidence", "cmd_replicator_shield", "cmd_prompt_smuggle", "cmd_raptor",
+    "cmd_poc", "cmd_poe_verify", "cmd_verify_evidence", "cmd_replicator_shield", "cmd_replicator_harness", "cmd_prompt_smuggle", "cmd_raptor",
     "cmd_sandbox_invariants", "cmd_stride",
 })
 _PIPELINE_CMDS = frozenset({
@@ -383,6 +383,10 @@ def _dispatch_mode_commands(
 
     if (getattr(args, "enable_replicator_shield_flag", False) or active_mode in ("replicator-shield", "replicator_shield")) and not getattr(args, "run_all_scans", False):
         _dispatch_lazy_cmd("cmd_replicator_shield", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_replicator_harness_flag", False) or active_mode in ("replicator-harness", "replicator_harness")) and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_replicator_harness", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
 
     if (getattr(args, "verify_evidence", False) or active_mode in ("verify-evidence", "verify_evidence")) and not getattr(args, "run_all_scans", False):

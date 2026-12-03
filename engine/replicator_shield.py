@@ -706,7 +706,13 @@ class ReplicatorShieldScanner:
         for fpath in cls._iter_files(root, max_files=max_files):
             # Never self-flag RFCHunt's own replicator defense signatures/tests if scanning RFCHunt itself
             rel = str(fpath.relative_to(root) if root.is_dir() else fpath.name).replace("\\", "/")
-            if rel.endswith(("replicator_shield.py", "ai_replicator_defense.yaml", "test_replicator_shield.py")):
+            if rel.endswith((
+                "replicator_shield.py",
+                "replicator_harness.py",
+                "ai_replicator_defense.yaml",
+                "test_replicator_shield.py",
+                "test_replicator_harness_and_skills.py",
+            )):
                 continue
             try:
                 content = fpath.read_text(encoding="utf-8", errors="ignore")
