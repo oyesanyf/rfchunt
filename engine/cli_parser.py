@@ -94,6 +94,7 @@ ALL_MODES = [
     "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
     "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
     "pqc-cbom", "pqc_cbom", "cbom", "quantum", "quantum-scan",
+    "replicator-shield", "replicator_shield",
     "verify-evidence", "verify_evidence",
     "rogue-ai-eval", "rogue_ai_eval", "rogue-ai-replay", "rogue_ai_replay", "rogue-ai-live-sim", "rogue_ai_live_sim",
     "doctor", "standalone-doctor", "standalone_doctor",
@@ -827,6 +828,8 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--no-pqc-cbom", dest="no_pqc_cbom", action="store_true", default=False, help="Disable Module 24 Quantum-Ready CBOM & Hybrid PQC scanner during --all / --ensemble")
     parser.add_argument("--no-semgrep-crypto", dest="no_semgrep_crypto", action="store_true", default=False, help="Skip native Semgrep custom cryptographic AST ruleset during Module 24 CBOM/PQC scanning")
     parser.add_argument("--no-pqc-live-tls", dest="no_pqc_live_tls", action="store_true", default=False, help="Skip live TLS 1.3 PQC hybrid key-exchange wire probing during Module 24 CBOM/PQC scanning")
+    parser.add_argument("--replicator-shield", dest="enable_replicator_shield_flag", action="store_true", default=False, help="Run standalone Module 25 4-Stage AI Weight-Based Replicator Defense & Containment Scanner on --folder")
+    parser.add_argument("--no-replicator-shield", dest="no_replicator_shield", action="store_true", default=False, help="Disable Module 25 AI Replicator Shield scanner during --all / --ensemble")
     parser.add_argument("--formal", "--lean", "--lean4", "--z3", dest="enable_formal_flag", action="store_true", default=False, help="Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder")
     parser.add_argument("--stride", "--threat-model", dest="enable_stride_flag", action="store_true", default=False, help="Run standalone Dynamic STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees report on --folder")
     parser.add_argument("--diff-review", dest="enable_diff_review", action="store_true", default=False, help="Opt-in git diff security review (Claude CLI / local Ollama MIT rubric)")

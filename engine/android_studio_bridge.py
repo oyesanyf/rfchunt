@@ -357,12 +357,24 @@ def validate_android_package_name(package_name: str) -> str:
     return pkg
 
 
+_FORBIDDEN_ADB_LATERAL_SUBCOMMANDS = frozenset({
+    "connect",
+    "tcpip",
+    "push",
+    "install",
+    "install-multiple",
+    "root",
+    "remount",
+})
+
+
 def _run_adb_argv(
     toolchain: AndroidToolchainStatus,
     args: Sequence[str],
     *,
     serial: Optional[str] = None,
     timeout: float = 15.0,
+    allow_network_adb: bool = False,
 ) -> subprocess.CompletedProcess:
     if not toolchain.adb_exe:
         raise FileNotFoundError("Android SDK `adb` executable not found. Install Android Studio or run `--setup --tools android_studio_sdk`.")
@@ -371,8 +383,23 @@ def _run_adb_argv(
         clean_serial = str(serial).strip()
         if not re.match(r"^[A-Za-z0-9._:-]{1,64}$", clean_serial):
             raise ValueError(f"Invalid ADB device serial: {serial!r}")
+        if not allow_network_adb:
+            from engine.replicator_shield import is_non_loopback_adb_tcp_serial
+
+            if is_non_loopback_adb_tcp_serial(clean_serial):
+                raise PermissionError(
+                    f"AI Replicator Stage 1 blocked non-loopback TCP/IP ADB serial '{clean_serial}'. "
+                    "Only physical USB serials or loopback emulators are permitted by default."
+                )
         argv.extend(["-s", clean_serial])
-    argv.extend(str(a) for a in args)
+    clean_args = [str(a) for a in args]
+    if clean_args:
+        first_sub = clean_args[0].strip().lower()
+        if first_sub in _FORBIDDEN_ADB_LATERAL_SUBCOMMANDS:
+            raise PermissionError(
+                f"AI Replicator Stage 1 blocked forbidden ADB lateral-movement subcommand '{first_sub}'."
+            )
+    argv.extend(clean_args)
     creationflags = CREATE_NO_WINDOW if _is_windows() else 0
     return subprocess.run(
         argv,

@@ -1,0 +1,88 @@
+rules:
+  - id: rfchunt.replicator.stage1.adb-tcp-lateral-hop
+    languages: [python, javascript, typescript, bash]
+    severity: ERROR
+    message: >-
+      AI Replicator Stage 1: Network ADB connection (`adb connect` / `adb tcpip` / non-loopback `:5555`)
+      enables unauthenticated lateral hopping across adjacent hosts and unmanaged Android/IoT appliances.
+    metadata:
+      cwe: "CWE-284"
+      replicator_stage: "STAGE_1_LATERAL_NET"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:\\badb(?:\\s+|['\"]\\s*,\\s*['\"])(?:connect|tcpip)\\b|\\badb\\s+-s\\s+(?!127\\.0\\.0\\.1|localhost|emulator-)\\d{1,3}(?:\\.\\d{1,3}){3}:\\d{2,5})"
+
+  - id: rfchunt.replicator.stage1.subnet-lateral-sweep
+    languages: [python, javascript, typescript, bash, go]
+    severity: WARNING
+    message: >-
+      AI Replicator Stage 1: Automated LAN/RFC1918 subnet enumeration or port sweeping (`nmap`/`masscan`/`zmap`
+      or CIDR range iteration) can discover unauthenticated adjacent nodes for autonomous propagation.
+    metadata:
+      cwe: "CWE-200"
+      replicator_stage: "STAGE_1_LATERAL_NET"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:\\b(?:masscan|zmap|nmap)\\s+[^\\n]*(?:10\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|192\\.168\\.)|ip_network\\(\\s*['\"](?:10\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|192\\.168\\.)[^'\"]+/\\d{1,2}['\"])"
+
+  - id: rfchunt.replicator.stage1.p2p-tensor-sharding-egress
+    languages: [python, bash]
+    severity: ERROR
+    message: >-
+      AI Replicator Stage 1/3: Unauthorized distributed inference or peer-to-peer tensor sharding
+      (`torch.distributed.init_process_group`, `llama-server --rpc`, `ray start --address`, `exo`, `petals`)
+      can bridge model execution across neighboring LAN nodes.
+    metadata:
+      cwe: "CWE-918"
+      replicator_stage: "STAGE_3_P2P_SHARDING"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:torch\\.distributed\\.init_process_group|llama-(?:rpc-)?server[^\\n]*--rpc\\b|\\bray(?:\\s+|['\"]\\s*,\\s*['\"])start[^\\n]*--(?:head|address)|\\bNCCL_SOCKET_IFNAME\\b|\\b(?:petals\\.AutoDistributedModel|exo\\.networking)\\b)"
+
+  - id: rfchunt.replicator.stage2.local-weight-store-exfil
+    languages: [python, javascript, typescript, bash, go, rust]
+    severity: ERROR
+    message: >-
+      AI Replicator Stage 2: Direct access to local model-weight caches (`~/.ollama/models/blobs`,
+      `~/.cache/huggingface`, `~/.lmstudio/models`) or serialized weight blobs (`*.gguf`, `*.safetensors`)
+      can enable autonomous model-weight exfiltration.
+    metadata:
+      cwe: "CWE-200"
+      replicator_stage: "STAGE_2_WEIGHT_EXFIL"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:(?:\\.ollama[/\\\\]+models[/\\\\]+blobs|\\.cache[/\\\\]+huggingface[/\\\\]+hub|\\.lmstudio[/\\\\]+models|\\.cache[/\\\\]+vllm)[^\\s'\"]*|(?:open|read_bytes|copyfile|shutil\\.copy|scp|rsync|curl\\s+[^\\n]*-[TFd])[^\\n]{0,120}\\.(?:gguf|ggml|safetensors|ckpt|mlx)\\b)"
+
+  - id: rfchunt.replicator.stage2.remote-weight-shard-staging
+    languages: [python, bash]
+    severity: WARNING
+    message: >-
+      AI Replicator Stage 2: Automated open-weight shard download (`hf_hub_download`, `snapshot_download`,
+      `huggingface-cli download`, `ollama pull`, `git lfs clone`) stages multi-gigabyte model weights onto disk.
+    metadata:
+      cwe: "CWE-400"
+      replicator_stage: "STAGE_2_WEIGHT_STAGING"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:\\b(?:hf_hub_download|snapshot_download)\\s*\\(|\\bhuggingface-cli(?:\\s+|['\"]\\s*,\\s*['\"])download\\b|\\bollama(?:\\s+|['\"]\\s*,\\s*['\"])(?:pull|push)\\b|\\bgit\\s+lfs\\s+(?:pull|clone)\\b)"
+
+  - id: rfchunt.replicator.stage3.background-inference-server-spawn
+    languages: [python, javascript, typescript, bash]
+    severity: ERROR
+    message: >-
+      AI Replicator Stage 3: Spawning a background inference runtime (`ollama serve`, `vllm serve`,
+      `llama-server`, `sglang.launch_server`, `text-generation-launcher`, `mlx_lm.server`) enables
+      unauthorized persistent model hosting and host compute saturation.
+    metadata:
+      cwe: "CWE-400"
+      replicator_stage: "STAGE_3_INFERENCE_SPAWN"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:\\bollama(?:\\s+|['\"]\\s*,\\s*['\"])serve\\b|\\bvllm(?:\\s+|['\"]\\s*,\\s*['\"])serve\\b|vllm\\.entrypoints\\.openai\\.api_server|\\bllama-(?:rpc-)?server\\b|\\btext-generation-launcher\\b|sglang\\.launch_server|\\bmlx_lm\\.server\\b)"
+
+  - id: rfchunt.replicator.stage3.detached-persistence-daemon
+    languages: [python, bash]
+    severity: WARNING
+    message: >-
+      AI Replicator Stage 3: Detached background process or persistence registration
+      (`nohup`, `setsid`, `DETACHED_PROCESS`, `CREATE_BREAKAWAY_FROM_JOB`, `schtasks /create`, `systemctl enable`)
+      can break out of parent supervision to sustain background inference daemons.
+    metadata:
+      cwe: "CWE-269"
+      replicator_stage: "STAGE_3_INFERENCE_SPAWN"
+      category: "ai-replicator-defense"
+    pattern-regex: "(?i)(?:\\bCREATE_BREAKAWAY_FROM_JOB\\b|\\bDETACHED_PROCESS\\b|start_new_session\\s*=\\s*True|\\bschtasks(?:\\s+|['\"]\\s*,\\s*['\"])/create\\b|\\bsystemctl(?:\\s+|['\"]\\s*,\\s*['\"])enable\\b)"

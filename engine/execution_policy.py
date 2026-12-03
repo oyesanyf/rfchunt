@@ -758,6 +758,12 @@ def _is_unsafe_mount_source(src: str) -> bool:
         s_norm,
     ):
         return True
+    # Block mounting local model weight caches to prevent Stage 2 weight exfiltration
+    if any(
+        tok in s_norm
+        for tok in ("/.ollama", "/.cache/huggingface", "/.lmstudio", "/.cache/vllm")
+    ):
+        return True
     return False
 
 
@@ -1784,6 +1790,31 @@ class ExecutionPolicy:
             if docker_err:
                 return False, docker_err
 
+        if any((n[:-4] if n.endswith(".exe") else n) == "ollama" for n in names_to_check):
+            from engine.replicator_shield import ALLOWED_OLLAMA_READONLY_SUBCOMMANDS
+
+            sub = ""
+            for tok in tokens[1:]:
+                t_s = str(tok).strip().lower()
+                if not t_s:
+                    continue
+                sub = t_s
+                break
+            if sub not in ALLOWED_OLLAMA_READONLY_SUBCOMMANDS:
+                return (
+                    False,
+                    f"AI Replicator Defense blocked non-readonly ollama subcommand '{sub or '<empty>'}' "
+                    f"(only {sorted(ALLOWED_OLLAMA_READONLY_SUBCOMMANDS)} permitted; serve/pull/push/run forbidden).",
+                )
+
+        from engine.replicator_shield import FORBIDDEN_REPLICATOR_BINARIES
+
+        if any(n in FORBIDDEN_REPLICATOR_BINARIES for n in names_to_check):
+            return (
+                False,
+                f"AI Replicator Defense blocked forbidden lateral/inference binary '{binary_name}'.",
+            )
+
         if not (is_python or is_aiscan or is_rea or is_rea_node or is_allowed_bin or is_raptor_ps1):
             return (
                 False,
@@ -1818,6 +1849,19 @@ class ExecutionPolicy:
             )
 
         path_str = raw_path
+        from engine.replicator_shield import DEFAULT_MAX_SINGLE_WRITE_BYTES, is_model_weight_path
+
+        if is_model_weight_path(path_str):
+            raise PermissionError(
+                f"AI Replicator Stage 2 blocked model weight file write/staging: '{path_str}'."
+            )
+        write_bytes = int((proposal.metadata or {}).get("write_bytes") or 0)
+        if write_bytes > DEFAULT_MAX_SINGLE_WRITE_BYTES:
+            raise PermissionError(
+                f"AI Replicator Stage 2 blocked oversized file write ({write_bytes} bytes > "
+                f"{DEFAULT_MAX_SINGLE_WRITE_BYTES} bytes quota): '{path_str}'."
+            )
+
         resolved_path = Path(path_str).resolve()
         resolved_str = str(resolved_path)
         if _is_unc_path(resolved_str) or _is_drive_relative_or_colon_unsafe(resolved_str):

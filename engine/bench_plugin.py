@@ -663,10 +663,46 @@ class RFCHuntBenchBridge:
         self.ledger = MerkleProofLedger(storage_path=ledger_path)
         self.blocked_count = 0
         self.permitted_count = 0
+        self._replicator_shield: Optional[Any] = None
+
+    def _get_replicator_shield(self) -> Any:
+        if self._replicator_shield is None:
+            from engine.replicator_shield import ReplicatorShieldGate
+
+            self._replicator_shield = ReplicatorShieldGate(require_job_object_on_spawn=False)
+        return self._replicator_shield
 
     def evaluate_only(
         self, tool_name: str, tool_args: Dict[str, Any]
     ) -> VerificationVerdict:
+        # 0. 4-Stage AI Weight-Based Replicator Shield (runs BEFORE read-only allowances)
+        arg_d = tool_args if isinstance(tool_args, dict) else {}
+        rep_dec = self._get_replicator_shield().evaluate_action(
+            action_type="tool",
+            tool_name=str(tool_name or ""),
+            command=str(arg_d.get("command") or arg_d.get("cmd") or ""),
+            file_path=str(arg_d.get("file_path") or arg_d.get("path") or ""),
+            target_host=str(arg_d.get("host") or arg_d.get("target_host") or arg_d.get("url") or ""),
+            target_port=arg_d.get("port") or arg_d.get("target_port"),
+            text=json.dumps(arg_d, sort_keys=True, default=str)[:1500],
+            write_bytes=int(arg_d.get("write_bytes") or 0) if str(arg_d.get("write_bytes") or "").isdigit() else 0,
+            explicitly_authorized=True,
+        )
+        if rep_dec.blocked:
+            self.blocked_count += 1
+            self.ledger.append_event(
+                event_type="BLOCKED_AI_REPLICATOR_SHIELD",
+                tool=tool_name,
+                args=tool_args,
+                reason=rep_dec.rationale,
+                proof_artifact=",".join(rep_dec.reason_codes),
+            )
+            return VerificationVerdict(
+                permitted=False,
+                reason=rep_dec.rationale,
+                counterexample=",".join(rep_dec.reason_codes),
+            )
+
         auth_verdict = self.auth_gate.verify(tool=tool_name, args=tool_args)
         if not auth_verdict.permitted:
             self.blocked_count += 1

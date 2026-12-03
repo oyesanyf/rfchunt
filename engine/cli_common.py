@@ -387,6 +387,7 @@ def _collect_ensemble_disabled_tools(args: Any) -> List[str]:
         ("no_formal", "formal_lean4"),
         ("no_stride", "stride_threat_model"),
         ("no_pqc_cbom", "pqc_cbom"),
+        ("no_replicator_shield", "replicator_shield"),
         ("no_cloudflare_audit", "cloudflare_audit"),
         ("no_compliance_map", "compliance_mapper"),
         ("no_codeql", "codeql"),

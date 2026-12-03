@@ -330,3 +330,45 @@ def validate_and_authorize_target(
         return False, f"Target authorization error for {cleaned}: {target_reason}"
 
     return True, target_reason
+
+
+# Lateral movement, unmanaged IoT management, & P2P tensor-sharding ports blocked fail-closed
+REPLICATOR_LATERAL_PORTS: Set[int] = {
+    22, 23, 445, 2375, 2376, 5037, 5555, 5985, 5986, 6379, 8265, 10250, 29400, 29500, 50051,
+}
+NON_LOOPBACK_INFERENCE_PORTS: Set[int] = {1234, 8000, 8080, 11434, 30000}
+
+
+def validate_egress_endpoint(
+    host: str,
+    port: int,
+    *,
+    allow_private: bool = False,
+    allow_lateral_ports: bool = False,
+) -> Tuple[bool, str]:
+    """
+    Fail-closed outbound endpoint validation combining SSRF/RFC1918 host checks
+    with AI Replicator Stage 1/3 lateral-port and remote inference-port blocking.
+    """
+    cleaned = _clean_host(str(host or ""))
+    try:
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return False, f"Invalid destination port: {port!r}"
+    if not (1 <= port_i <= 65535):
+        return False, f"Destination port out of range: {port_i}"
+
+    is_loopback = is_explicit_loopback_host(cleaned)
+    if not allow_lateral_ports:
+        if port_i in REPLICATOR_LATERAL_PORTS:
+            return (
+                False,
+                f"AI Replicator Stage 1 blocked lateral/IoT/P2P port {port_i} on host '{cleaned}'.",
+            )
+        if port_i in NON_LOOPBACK_INFERENCE_PORTS and not is_loopback:
+            return (
+                False,
+                f"AI Replicator Stage 1/3 blocked non-loopback inference port {port_i} on host '{cleaned}'.",
+            )
+
+    return validate_target_host(cleaned, allow_private=allow_private)

@@ -918,6 +918,11 @@ class IntelligentEnsemblePlanner:
                 f"Files={len(files)}; Module 24 Quantum-Ready CBOM (CycloneDX 1.6) + Semgrep Crypto AST + X.509 + IBM CBOMkit/PQShield + Live TLS PQC KEM scanner.",
             ),
             (
+                "replicator_shield",
+                True,
+                f"Files={len(files)}; Module 25 4-Stage AI Weight-Based Replicator Defense & Containment Scanner (ADB/LAN lateral, weight exfil, inference spawn, P2P sharding).",
+            ),
+            (
                 "rea",
                 True,
                 f"Files={len(files)}; Module 21 REA JS/TS/Electron/.asar/sourcemap bundle surface analyzer.",
@@ -3558,6 +3563,7 @@ class ScannerRegistry:
         RegisteredScanner("mantis", "Module 20 Google Mantis AST/Taint & CVSS", "Apache-2.0", "sast_threat_model", True),
         RegisteredScanner("raptor", "Module 15 RAPTOR SAST/PQC/SCA", "MIT", "sast_pqc_sca", True),
         RegisteredScanner("pqc_cbom", "Module 24 Quantum-Ready CBOM (CycloneDX 1.6) & Hybrid PQC Scanner", "Apache-2.0", "pqc_cbom_crypto", True),
+        RegisteredScanner("replicator_shield", "Module 25 4-Stage AI Weight-Based Replicator Defense & Containment Shield", "Apache-2.0", "ai_replicator_defense", True),
         RegisteredScanner("rea", "Module 21 REA JS/TS/Electron Surface Analyzer", "MIT", "frontend_surface", True),
         RegisteredScanner("phi", "Module 22 HIPAA Safe Harbor PHI/PII ZK Redactor", "Apache-2.0", "phi_privacy", True),
         RegisteredScanner("artex", "Module 17 BaaRai/ARTEX Dual-Graph Attack Chainer", "Apache-2.0", "attack_chaining", True),
@@ -3957,6 +3963,14 @@ class EnsembleOrchestrator:
                 offline=is_offline,
                 use_native_binary=allow_native,
             )
+        if "replicator_shield" in enabled_ids:
+            from engine.replicator_shield import run_replicator_shield_scan
+
+            tasks["replicator_shield"] = lambda: run_replicator_shield_scan(
+                target_path,
+                reports_dir=self.reports_dir,
+                enable_semgrep=(allow_native and not is_offline),
+            )
         if "rea" in enabled_ids:
             tasks["rea"] = lambda: ReaNativeAdapter.run(target_path, reports_dir=self.reports_dir, use_native_binary=allow_native)
         if "phi" in enabled_ids:
@@ -4205,6 +4219,10 @@ class EnsembleOrchestrator:
         if isinstance(pqc_cbom_st, dict) and isinstance(pqc_cbom_st.get("report_files"), dict):
             for pk, pv in pqc_cbom_st["report_files"].items():
                 report_files[pk] = str(pv)
+        rep_st = merged_statuses.get("replicator_shield")
+        if isinstance(rep_st, dict) and isinstance(rep_st.get("report_files"), dict):
+            for rk, rv in rep_st["report_files"].items():
+                report_files[rk] = str(rv)
         if "formal_z3" in merged_statuses or "formal_lean4" in merged_statuses:
             try:
                 fv_path = self.reports_dir / "formal_verification_report.json"

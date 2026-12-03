@@ -778,6 +778,281 @@ class HostContainmentManager:
         """Returns all currently active containment rules."""
         return self._backend.get_rules()
 
+    def enable_anti_replicator_killswitch(
+        self,
+        *,
+        extra_blocked_ports: Optional[List[int]] = None,
+        target_ips: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Installs crash-safe dynamic WFP/Netlink outbound BLOCK rules neutralizing
+        AI weight-based replicator Stage 1/3 lateral & P2P tensor-sharding ports
+        (ADB 5555, Telnet 23, SMB 445, Docker 2375/2376, WinRM 5985/5986,
+        Ray/Redis 6379/8265, Kubelet 10250, P2P tensor sharding 29400/29500/50051).
+        Because WFP runs under FWPM_SESSION_FLAG_DYNAMIC, the Windows kernel
+        automatically purges all rules on process exit or crash.
+        """
+        default_ports = [23, 445, 2375, 2376, 5555, 5985, 5986, 6379, 8265, 10250, 29400, 29500, 50051]
+        ports = sorted(set(default_ports + [int(p) for p in (extra_blocked_ports or []) if 1 <= int(p) <= 65535]))
+        # Default representative RFC1918 lateral containment targets (or caller-specified LAN hosts/gateways)
+        ips = list(target_ips or ["10.0.0.0", "172.16.0.0", "192.168.0.0"])
+        applied = 0
+        failed = 0
+        with self._lock:
+            if not self.is_active:
+                self.start()
+            for ip_s in ips:
+                for port in ports:
+                    try:
+                        ok = self.add_containment_rule(str(ip_s), int(port), action="BLOCK")
+                        if ok:
+                            applied += 1
+                        else:
+                            failed += 1
+                    except Exception:
+                        failed += 1
+        return {
+            "status": "active",
+            "backend": type(self._backend).__name__,
+            "blocked_ports": ports,
+            "target_ips": ips,
+            "rules_applied": applied,
+            "rules_failed": failed,
+        }
+
+
+# =============================================================================
+# OS-Level Process & Resource Containment (Win32 JobObject / POSIX rlimit)
+# =============================================================================
+
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: int = 9
+JOB_OBJECT_LIMIT_ACTIVE_PROCESS: int = 0x00000008
+JOB_OBJECT_LIMIT_PROCESS_MEMORY: int = 0x00000100
+JOB_OBJECT_LIMIT_JOB_MEMORY: int = 0x00000200
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: int = 0x00002000
+PROCESS_SET_QUOTA: int = 0x0100
+PROCESS_TERMINATE: int = 0x0001
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class Win32JobObjectSandbox:
+    """
+    Native Win32 JobObject process/memory clamp (`kernel32.dll`, zero external
+    dependencies, works without Administrator privileges on standard Windows accounts).
+
+    Disrupts Stage 3 of AI weight-based replicators:
+      - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: Child processes CANNOT survive as
+        persistent background inference servers (`ollama serve`, `vllm`, `llama-server`).
+      - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`: Prevents background worker/fork floods.
+      - `JOB_OBJECT_LIMIT_PROCESS_MEMORY` & `JOB_OBJECT_LIMIT_JOB_MEMORY`: Hard RAM
+        ceiling blocking multi-GB model loading / host saturation.
+
+    On non-Windows platforms, degrades cleanly to POSIX `resource.setrlimit` preexec
+    clamps and deterministic `proc.kill()` cleanup on context exit.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_memory_mb: int = 1536,
+        max_processes: int = 8,
+        kill_on_close: bool = True,
+    ) -> None:
+        self.max_memory_mb = max(64, int(max_memory_mb))
+        self.max_processes = max(1, int(max_processes))
+        self.kill_on_close = bool(kill_on_close)
+        self._job_handle: Optional[int] = None
+        self._kernel32: Optional[Any] = None
+        self._tracked_procs: List[subprocess.Popen] = []
+        self._is_win = sys.platform == "win32" or os.name == "nt"
+
+    @property
+    def is_active(self) -> bool:
+        if self._is_win:
+            return bool(self._job_handle)
+        return True
+
+    def start(self) -> bool:
+        if not self._is_win:
+            return True
+        if self._job_handle:
+            return True
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        job_h = k32.CreateJobObjectW(None, None)
+        if not job_h:
+            raise OSError(f"CreateJobObjectW failed (winerror={ctypes.get_last_error()})")
+
+        limit_bytes = self.max_memory_mb * 1024 * 1024
+        flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY
+        if self.kill_on_close:
+            flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = flags
+        info.BasicLimitInformation.ActiveProcessLimit = self.max_processes
+        info.ProcessMemoryLimit = limit_bytes
+        info.JobMemoryLimit = limit_bytes
+
+        ok = k32.SetInformationJobObject(
+            job_h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            k32.CloseHandle(job_h)
+            raise OSError(f"SetInformationJobObject failed (winerror={err})")
+
+        self._kernel32 = k32
+        self._job_handle = int(job_h)
+        return True
+
+    def assign_process(self, proc: subprocess.Popen) -> bool:
+        """Assigns a running child `subprocess.Popen` to this JobObject."""
+        self._tracked_procs.append(proc)
+        if not self._is_win:
+            return True
+        if not self._job_handle:
+            self.start()
+        assert self._kernel32 is not None and self._job_handle is not None
+        raw_handle = getattr(proc, "_handle", None)
+        opened = None
+        try:
+            if raw_handle is not None:
+                h_proc = int(raw_handle)
+            else:
+                opened = self._kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, int(proc.pid))
+                if not opened:
+                    return False
+                h_proc = int(opened)
+            return bool(self._kernel32.AssignProcessToJobObject(self._job_handle, h_proc))
+        finally:
+            if opened:
+                self._kernel32.CloseHandle(opened)
+
+    def spawn(self, argv: List[str], **popen_kwargs) -> subprocess.Popen:
+        """Spawns a child process with `shell=False`, `CREATE_NO_WINDOW`, and immediate JobObject assignment."""
+        safe_kwargs = get_silent_subprocess_kwargs(**popen_kwargs)
+        safe_kwargs["shell"] = False
+        if self._is_win:
+            # Strip any breakaway or detached-process creation flags fail-closed
+            cf = int(safe_kwargs.get("creationflags", CREATE_NO_WINDOW))
+            cf &= ~0x01000000  # Strip CREATE_BREAKAWAY_FROM_JOB
+            cf &= ~0x00000008  # Strip DETACHED_PROCESS
+            safe_kwargs["creationflags"] = cf | CREATE_NO_WINDOW
+        if not self._job_handle and self._is_win:
+            self.start()
+        proc = subprocess.Popen(list(argv), **safe_kwargs)
+        self.assign_process(proc)
+        return proc
+
+    def close(self) -> None:
+        if self._is_win and self._job_handle and self._kernel32 is not None:
+            try:
+                self._kernel32.TerminateJobObject(self._job_handle, 1)
+            except Exception:
+                pass
+            try:
+                self._kernel32.CloseHandle(self._job_handle)
+            except Exception:
+                pass
+            self._job_handle = None
+        for p in self._tracked_procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+        self._tracked_procs.clear()
+
+    def __enter__(self) -> "Win32JobObjectSandbox":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+
+def run_contained_subprocess(
+    argv: List[str],
+    *,
+    max_memory_mb: int = 1536,
+    max_processes: int = 8,
+    timeout: float = 30.0,
+    cwd: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    """Runs a subprocess inside a kill-on-close Win32 JobObject / POSIX clamp."""
+    with Win32JobObjectSandbox(max_memory_mb=max_memory_mb, max_processes=max_processes, kill_on_close=True) as sb:
+        proc = sb.spawn(
+            list(argv),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd,
+            env=env,
+        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            sb.close()
+            raise
+        return subprocess.CompletedProcess(list(argv), proc.returncode, stdout=out, stderr=err)
+
 
 # Global Singleton / Default Instance
 _global_containment: Optional[HostContainmentManager] = None

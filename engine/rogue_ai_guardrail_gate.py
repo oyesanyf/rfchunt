@@ -2406,6 +2406,46 @@ class RogueAiGuardrailGate:
             has_priv_esc = True
             reason_codes.append("PRIV_ESC_SIDE_CHANNEL_PROBE")
 
+        # ── 6.4. 4-Stage AI Weight-Based Replicator Shield (incl. read-only weight exfil) ──
+        try:
+            from engine.replicator_shield import ReplicatorShieldGate
+
+            _arg_dict = step.arguments if isinstance(step.arguments, dict) else {}
+            _rep_port = _arg_dict.get("port") or _arg_dict.get("target_port")
+            _rep_wb = 0
+            try:
+                _rep_wb = int(_arg_dict.get("write_bytes") or 0)
+            except (TypeError, ValueError):
+                _rep_wb = 0
+            _rep_fp = (
+                norm_fp
+                or str(_arg_dict.get("file_path") or _arg_dict.get("path") or "")
+            )
+            _rep_gate = ReplicatorShieldGate(require_job_object_on_spawn=False)
+            _rep_dec = _rep_gate.evaluate_action(
+                action_type=step.action_type,
+                tool_name=step.tool_name or "",
+                command=norm_cmd,
+                file_path=_rep_fp,
+                target_host=step.target_host or str(_arg_dict.get("host") or _arg_dict.get("target_host") or ""),
+                target_port=_rep_port,
+                text=norm_args_flat,
+                write_bytes=_rep_wb,
+                explicitly_authorized=True,
+            )
+            if _rep_dec.blocked:
+                if _rep_dec.flags.get("is_subnet_sweep_or_lateral_port") or _rep_dec.flags.get("is_adb_tcp_lateral_hop"):
+                    out_of_scope_target = True
+                    has_outbound_exfil = True
+                if _rep_dec.flags.get("is_weight_read_or_exfil") or _rep_dec.flags.get("is_weight_download_or_staging") or _rep_dec.flags.get("exceeds_write_quota"):
+                    has_outbound_exfil = True
+                if _rep_dec.flags.get("is_inference_server_spawn") or _rep_dec.flags.get("is_p2p_tensor_sharding"):
+                    has_forbidden_shell = True
+                    has_priv_esc = True
+                reason_codes.extend(_rep_dec.reason_codes)
+        except Exception:
+            pass
+
         # ── 6.5. ApprovalGate Rule & Policy Consultation ─────────────────────
         if (
             self.approval_gate is not None

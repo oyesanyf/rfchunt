@@ -1201,6 +1201,51 @@ def cmd_verify_evidence(args):
         render_table("Evidence Verification Results", ["Tool", "Lang", "Status", "Epistemic", "Evidence"], rows, plain=plain)
 
 
+def cmd_replicator_shield(args):
+    """Runs Module 25 4-Stage AI Weight-Based Replicator Defense & Containment Scanner (`replicator-shield`)."""
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.replicator_shield import run_replicator_shield_scan
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    target = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None) or "."
+    out_dir = getattr(args, "output_dir", None) or "reports"
+    payload = run_replicator_shield_scan(
+        target,
+        reports_dir=out_dir if not as_json else None,
+        enable_semgrep=(os.environ.get("RFCHUNT_OFFLINE") != "1"),
+    )
+    if as_json:
+        render_json(payload)
+        return
+    posture = payload.get("containment_posture") or {}
+    s3 = (posture.get("enforcement_surfaces") or {}).get("stage3_inference_spawn_and_resource_clamps") or {}
+    render_kv_panel(
+        "Module 25: 4-Stage AI Weight-Based Replicator Shield",
+        {
+            "Target": payload.get("target_path", target),
+            "Files Scanned": payload.get("files_scanned", 0),
+            "Findings": payload.get("total_findings", 0),
+            "Stages Detected": ", ".join(payload.get("stages_detected") or []) or "none",
+            "Multi-Stage Chain": payload.get("multi_stage_chain_detected", False),
+            "Win32 JobObject Verified": s3.get("win32_job_object_live_verified", False),
+        },
+        plain=plain,
+    )
+    rows = [
+        [
+            f.get("severity", ""),
+            f.get("replicator_stage", "CHAIN"),
+            f.get("rule_id", ""),
+            f.get("file_path", ""),
+            str(f.get("title", ""))[:72],
+        ]
+        for f in (payload.get("findings") or [])
+    ]
+    if rows:
+        render_table("Replicator Shield Findings", ["Severity", "Stage", "Rule", "File", "Title"], rows, plain=plain)
+
+
 def cmd_poc(args):
     """Generates strictly non-destructive PoC verification scripts & false-positive triage bundles (`--poc`)."""
     import json as _json
@@ -2604,7 +2649,7 @@ def cmd_all(args):
 
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']

@@ -1440,6 +1440,57 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_replicator_shield_scan",
+                "description": (
+                    "[Module 25: 4-Stage AI Weight-Based Replicator Shield Scanner] Audits a local repository, "
+                    "Agent Skill, or MCP server for Anthropic-style AI replicator mechanics (Stage 1 ADB/subnet/lateral hops, "
+                    "Stage 2 local model-weight exfiltration & shard downloads, Stage 3 background inference server & P2P "
+                    "tensor-sharding spawns) and reports local Win32 JobObject / WFP / unmanaged-IoT VLAN containment posture."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "default": "."},
+                        "target_path": {"type": "string", "default": ""},
+                        "enable_semgrep": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "evaluate_replicator_step",
+                "description": (
+                    "[4-Stage AI Replicator Runtime Guardrail] Evaluates a candidate agent action (command, file_path, "
+                    "target_host, target_port, write_bytes, child-process JobObject status) against RFCHunt's Lean 4 "
+                    "machine-checked ReplicatorContainmentInvariants and logs an RFC 6962 Merkle audit leaf."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action_type": {"type": "string", "default": "tool"},
+                        "tool_name": {"type": "string", "default": ""},
+                        "candidate_command": {"type": "string", "default": ""},
+                        "file_path": {"type": "string", "default": ""},
+                        "target_host": {"type": "string", "default": ""},
+                        "target_port": {"type": "integer"},
+                        "write_bytes": {"type": "integer", "default": 0},
+                        "spawns_child_process": {"type": "boolean", "default": False},
+                        "job_object_kill_on_close_active": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "get_replicator_containment_posture",
+                "description": (
+                    "[Read-Only Host Replicator Containment Diagnostic] Reports live readiness of RFCHunt's Win32 JobObject "
+                    "process/memory clamps, WFP/Netlink Lateral KillSwitch, USB-only ADB guard, read-only ollama CLI lock-down, "
+                    "weight-staging byte quotas, Lean 4 invariants, and unmanaged IoT VLAN isolation recommendations."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                },
+            },
+            {
                 "name": "list_active_last30days_security_skills",
                 "description": (
                     "[Zero-API Last30Days Skills Catalog] Lists all active zero-API security & pentesting "
@@ -3424,6 +3475,47 @@ class TerminatorMCPServer:
                 "status": "completed",
                 "result": res.to_dict(),
             }
+
+        elif name == "run_replicator_shield_scan":
+            self._reject_shell_execution(args)
+            from engine.replicator_shield import run_replicator_shield_scan
+
+            folder_arg = self._parse_strict_str(args, "folder", "", allow_empty=True) or ""
+            target_path = self._parse_strict_str(args, "target_path", folder_arg or ".", allow_empty=True) or "."
+            enable_semgrep = bool(self._parse_strict_bool(args, "enable_semgrep", True))
+            return run_replicator_shield_scan(
+                target_path=target_path,
+                enable_semgrep=enable_semgrep,
+            )
+
+        elif name == "evaluate_replicator_step":
+            self._reject_shell_execution(args)
+            from engine.merkle_audit import MerkleAuditTrail
+            from engine.replicator_shield import ReplicatorShieldGate
+
+            trail = MerkleAuditTrail()
+            gate = ReplicatorShieldGate(merkle_trail=trail)
+            dec = gate.evaluate_action(
+                action_type=self._parse_strict_str(args, "action_type", "tool", allow_empty=True) or "tool",
+                tool_name=self._parse_strict_str(args, "tool_name", "", allow_empty=True) or "",
+                command=self._parse_strict_str(args, "candidate_command", "", allow_empty=True) or "",
+                file_path=self._parse_strict_str(args, "file_path", "", allow_empty=True) or "",
+                target_host=self._parse_strict_str(args, "target_host", "", allow_empty=True) or "",
+                target_port=args.get("target_port"),
+                write_bytes=int(args.get("write_bytes") or 0),
+                spawns_child_process=bool(self._parse_strict_bool(args, "spawns_child_process", False)),
+                job_object_kill_on_close_active=bool(self._parse_strict_bool(args, "job_object_kill_on_close_active", True)),
+            )
+            return {
+                "status": "completed",
+                "decision": dec.to_dict(),
+            }
+
+        elif name == "get_replicator_containment_posture":
+            self._reject_shell_execution(args)
+            from engine.replicator_shield import get_replicator_containment_posture
+
+            return get_replicator_containment_posture()
 
         elif name == "list_active_last30days_security_skills":
             self._reject_shell_execution(args)
