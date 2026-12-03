@@ -30,7 +30,7 @@ Every wrapper automatically sets `RFCHUNT_STANDALONE=1`, which isolates RFCHunt 
 ```
 
 Verifies all 10 pillars without Antigravity:
-1. Python 3.11+ runtime & pinned dependencies (`z3-solver`, `semgrep`, `mcp==1.29.0`, `opentelemetry-api==1.37.0`, `loguru`, `pytest`)
+1. Python 3.11+ runtime & core dependencies (`z3-solver`, `semgrep>=1.188.0`, `opentelemetry-api>=1.45.2`, `loguru`, `pytest`)
 2. Cross-platform zero-PATH launchers & `pyproject.toml`
 3. Native binaries & isolated toolchains (`bin/*`, `tools/lean4`, `tools/jadx`, `tools/apktool`, `tools/android/platform-tools/adb`, `tools/droid-llm-hunter`, `uv`, `semgrep`, Cisco AI Defense scanners)
 4. Formal verification oracles (Z3 SMT + portable Lean 4 kernel across all 8 `.lean` modules)
