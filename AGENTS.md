@@ -3,7 +3,7 @@
 > Keep this file as the **only** workspace instruction file in `c:\harfile\rfchunt` (do not create duplicate `GEMINI.md` or `.agents/rules/*` files, and do not register duplicate `rfchunt` MCP entries in `~/.gemini/config/mcp_config.json`).
 
 ## 1. Environment & Resource Discipline (8 GB RAM Laptop Safety)
-- **Python**: `C:\Users\oyesanyf\AppData\Local\Python\pythoncore-3.14-64\python.exe` (includes `z3-solver` 5.4.1, `semgrep` 1.187.0, `pytest`, `uv`, `cisco-ai-mcp-scanner`, `cisco-ai-skill-scanner`). Keep `mcp==1.29.0` and `opentelemetry-api==1.37.0` pinned globally so `semgrep`'s `FastMCP` import remains healthy while Cisco scanners run via `engine/cisco_defense_bridge.py`.
+- **Python**: `C:\Users\oyesanyf\AppData\Local\Python\pythoncore-3.14-64\python.exe` (includes `z3-solver` 5.4.1, `semgrep` 1.188.0, `pytest`, `uv`, `cisco-ai-mcp-scanner`, `cisco-ai-skill-scanner`). Keep `mcp==1.30.0` (1.x security patch, `< 2.0.0`) and `opentelemetry-api>=1.45.2` (`1.45.3` installed) globally so `semgrep`'s `FastMCP` import remains healthy while Cisco scanners run via `engine/cisco_defense_bridge.py`.
 - **Portable Lean 4**: `tools/lean4/lean-4.36.0-windows/bin/lean.exe` (zero Windows Registry / global `PATH` mutations).
 - **Docker**: Per-user Windows Docker Desktop installs at `%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin\docker.exe` (auto-discovered by `engine/docker_wsl_doctor.py`, `ToolProvisioner._docker_available()`, and `RuntimeCapabilityProbe`).
 - **No Heavy Parallel Agents**: Work as a **solo developer** (single agent, sequential edits/tests). Do not spawn multi-worker `/swarm` or parallel pytest processes on 8 GB RAM laptops.
