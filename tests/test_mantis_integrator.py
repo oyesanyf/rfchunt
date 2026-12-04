@@ -789,6 +789,12 @@ def test_unified_all_scans_none_findings_and_none_threat_model(monkeypatch: pyte
         res = run_unified_all_scans(
             repo=str(sample_repo),
             use_fusion=False,
+            enable_ensemble=False,
+            enable_verification_inversion=False,
+            enable_pqc_cbom=False,
+            enable_arxiv_detect=False,
+            enable_last30days_skills=False,
+            enable_cloudflare_audit=False,
             reports_dir=str(reports_dir),
         )
 
