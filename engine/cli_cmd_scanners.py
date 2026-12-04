@@ -14,7 +14,7 @@ import inspect
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from engine.cli_common import (
     _collect_ensemble_disabled_tools,
@@ -1529,6 +1529,7 @@ def cmd_deep_audit(args):
             approval_mode=approval_mode,
             db=db,
             task_id=task_id,
+            har_output_path=getattr(args, "har_out", None),
         )
         payload = report.to_dict()
         payload["proxy_switch_decision"] = da_proxy_decision.to_dict()
@@ -1552,6 +1553,25 @@ def cmd_deep_audit(args):
         payload["scan_accuracy_summary"] = acc_out["summary"]
         if pre_hunt_email_rl is not None:
             payload["pre_hunt_email_rl"] = pre_hunt_email_rl
+
+        lp_har_path = (payload.get("live_proxy_fuzz") or {}).get("har_path")
+        if lp_har_path and os.path.isfile(str(lp_har_path)) and not bool(getattr(args, "no_har_hunt", False)):
+            from engine.har_threat_hunter import HarThreatHunter
+
+            _da_hunter = HarThreatHunter(
+                db=db,
+                reports_dir=output_dir,
+                scan_profile=eff_scan_profile,
+                program_meta=eff_program_meta,
+                policy_text=eff_policy_text,
+                enable_rea=not bool(getattr(args, "no_rea", False)),
+                enable_llm=bool(getattr(args, "har_llm", False)),
+            )
+            _da_hunt_res = _da_hunter.analyze_har(str(lp_har_path), write_reports=True)
+            payload["har_threat_hunt"] = _da_hunt_res
+            if _da_hunt_res.get("findings"):
+                payload.setdefault("findings", []).extend(_da_hunt_res["findings"])
+                payload["total_findings"] = len(payload["findings"])
 
         if getattr(args, "enable_poc", False):
             from engine.poc_generator import generate_poc_bundle
@@ -2254,6 +2274,43 @@ def cmd_all(args):
         _sk_n_raw = getattr(args, "skills_num", None)
         _sk_n = int(_sk_n_raw) if _sk_n_raw is not None else _res_n
         _all_scan_profile, _all_program_meta, _all_policy_text = _resolve_cli_scan_profile(args)
+
+        has_deep_repo_intent = bool(
+            repo
+            or path
+            or getattr(args, "deep_audit", False)
+            or getattr(args, "live_proxy_fuzz", False)
+            or getattr(args, "trust_boundary_review", False)
+            or getattr(args, "coverage_fuzz", False)
+        )
+        is_case_c_live_proxy = bool(getattr(args, "proxy_target", None)) and bool(host or targets) and not has_deep_repo_intent
+        eff_har_out_all = getattr(args, "har_out", None)
+        if is_case_c_live_proxy:
+            from datetime import datetime as _dt, timezone as _tz
+            from engine.deep_repo_audit import parse_proxy_target
+
+            p_h, p_p, p_cmd, p_auto = parse_proxy_target(
+                getattr(args, "proxy_target", None),
+                default_host=str(getattr(args, "proxy_host", "127.0.0.1") or "127.0.0.1"),
+            )
+            if p_cmd:
+                raise ValueError("Live-target --all --proxy does not accept a --proxy-cmd command.")
+            if p_auto or p_p is None:
+                unified_kwargs["embedded_proxy"] = True
+            else:
+                fmt_p = f"[{p_h}]" if ":" in p_h and not p_h.startswith("[") else p_h
+                unified_kwargs["artex_proxy"] = f"http://{fmt_p}:{p_p}"
+            if not eff_har_out_all:
+                _ts_all = _dt.now(_tz.utc).strftime("%Y%m%d_%H%M%S_%f")
+                eff_har_out_all = str(Path(str(reports_dir)) / "har" / f"all_proxy_capture_{_ts_all}.har")
+        elif (
+            (bool(getattr(args, "capture_har", False)) or bool(getattr(args, "kitesurf_cdp", None)))
+            and not eff_har_out_all
+        ):
+            from datetime import datetime as _dt, timezone as _tz
+            _ts_all = _dt.now(_tz.utc).strftime("%Y%m%d_%H%M%S_%f")
+            eff_har_out_all = str(Path(str(reports_dir)) / "har" / f"all_capture_{_ts_all}.har")
+
         _extra_unified = {
             "include_models": include_models_val,
             "include_leads": bool(getattr(args, "include_leads", False)),
@@ -2312,6 +2369,13 @@ def cmd_all(args):
             "scan_profile": _all_scan_profile,
             "program_meta": _all_program_meta,
             "policy_text": _all_policy_text,
+            "kitesurf_cdp_url": getattr(args, "kitesurf_cdp", None),
+            "kitesurf_token": getattr(args, "kitesurf_token", None),
+            "kitesurf_url": getattr(args, "kitesurf_url", None),
+            "har_path": getattr(args, "har_path", None),
+            "har_output_path": eff_har_out_all,
+            "enable_har_hunt": not bool(getattr(args, "no_har_hunt", False)),
+            "har_enable_llm": bool(getattr(args, "har_llm", False)),
         }
         try:
             _unified_sig = inspect.signature(run_unified_all_scans)
@@ -2411,9 +2475,9 @@ def cmd_all(args):
 
         explicit_deep_flags = any(
             bool(getattr(args, flag, False))
-            for flag in ("deep_audit", "live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz", "proxy_target")
-        )
-        if explicit_deep_flags or all_proxy_decision.activate_loopback_proxy_fuzz:
+            for flag in ("deep_audit", "live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz")
+        ) or (bool(getattr(args, "proxy_target", None)) and not is_case_c_live_proxy)
+        if (explicit_deep_flags or all_proxy_decision.activate_loopback_proxy_fuzz) and not is_case_c_live_proxy:
             deep_repo = deep_repo_cand
             if deep_repo and os.path.isdir(str(deep_repo)):
                 try:
@@ -2466,6 +2530,7 @@ def cmd_all(args):
                         approval_mode=approval_mode_val,
                         db=db,
                         task_id=all_task_id,
+                        har_output_path=getattr(args, "har_out", None),
                     )
                     deep_dict = deep_rep.to_dict()
                     res["deep_audit"] = deep_dict
@@ -2705,9 +2770,461 @@ def cmd_all(args):
     finally:
         db.close()
 
+def _resolve_live_http_target(args: Any) -> Tuple[str, int, bool, str]:
+    """Resolves `(clean_host, port, use_tls, target_url)` from CLI args and validates target."""
+    from urllib.parse import urlparse
+    from engine.safe_network_validator import parse_host_and_port, validate_and_authorize_target
+
+    explicit_url = getattr(args, "kitesurf_url", None)
+    authorized = bool(getattr(args, "authorized", False))
+    if explicit_url:
+        parsed = urlparse(str(explicit_url).strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Target URL must be a valid http:// or https:// URL: {explicit_url!r}")
+        clean_host, resolved_port, resolved_tls = parse_host_and_port(
+            str(explicit_url).strip(),
+            default_port=443 if parsed.scheme.lower() == "https" else 80,
+            use_tls=(parsed.scheme.lower() == "https"),
+        )
+        ok, reason = validate_and_authorize_target(clean_host, authorized=authorized)
+        if not ok:
+            raise PermissionError(f"Target authorization error for {explicit_url}: {reason}")
+        return clean_host, resolved_port, resolved_tls, str(explicit_url).strip()
+
+    raw_host = getattr(args, "host", None) or getattr(args, "target", None) or "127.0.0.1"
+    raw_port = getattr(args, "port", None)
+    explicit_dests = getattr(args, "_explicit_cli_dests", set()) or set()
+    raw_tls = getattr(args, "tls", None)
+    if "port" in explicit_dests and raw_port is not None:
+        eff_port = int(raw_port)
+    elif "://" in str(raw_host):
+        eff_port = None
+    elif raw_port is not None and int(raw_port) != 5006:
+        eff_port = int(raw_port)
+    else:
+        eff_port = 443 if raw_tls else 80
+
+    clean_host, resolved_port, resolved_tls = parse_host_and_port(
+        raw_host,
+        default_port=eff_port,
+        use_tls=bool(raw_tls) if raw_tls is not None else None,
+    )
+    ok, reason = validate_and_authorize_target(clean_host, authorized=authorized)
+    if not ok:
+        raise PermissionError(f"Target authorization error for {raw_host}: {reason}")
+    fmt_host = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
+    target_url = f"{'https' if resolved_tls else 'http'}://{fmt_host}:{resolved_port}/"
+    return clean_host, resolved_port, resolved_tls, target_url
+
+
+def _discover_same_origin_urls(html_text: str, base_url: str, max_urls: int = 12) -> List[str]:
+    """Extracts unique same-origin `<script src>` / `<a href>` / `<link href>` URLs."""
+    import re as _re
+    from urllib.parse import urljoin, urlparse
+
+    if not html_text:
+        return []
+    base_p = urlparse(base_url)
+    base_origin = ((base_p.scheme or "").lower(), (base_p.netloc or "").lower())
+    out: List[str] = []
+    seen = {base_url}
+    for m_ref in _re.findall(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", html_text, _re.IGNORECASE):
+        raw_ref = m_ref.strip()
+        if not raw_ref or raw_ref.startswith(("javascript:", "data:", "mailto:", "#")):
+            continue
+        joined = urljoin(base_url, raw_ref)
+        jp = urlparse(joined)
+        if ((jp.scheme or "").lower(), (jp.netloc or "").lower()) != base_origin:
+            continue
+        clean_u = jp._replace(fragment="").geturl()
+        if clean_u not in seen:
+            seen.add(clean_u)
+            out.append(clean_u)
+            if len(out) >= max_urls:
+                break
+    return out
+
+
+def cmd_kitesurf(args: Any) -> Dict[str, Any]:
+    """Runs stateless JS-rendered crawl & HAR capture via Kitesurf CDP + optional HAR Threat Hunt."""
+    from datetime import datetime, timezone
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.kitesurf_cdp import KitesurfClient, KitesurfConfig, resolve_cdp_url
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    err_stream = sys.stderr if as_json else sys.stdout
+    output_dir = str(getattr(args, "output_dir", None) or "reports")
+    authorized = bool(getattr(args, "authorized", False))
+
+    try:
+        clean_host, _, _, target_url = _resolve_live_http_target(args)
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] Kitesurf target error: {exc}", file=err_stream)
+        sys.exit(1)
+
+    cdp_url = resolve_cdp_url(getattr(args, "kitesurf_cdp", None))
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    capture_har = bool(getattr(args, "capture_har", False) or getattr(args, "har_out", None) or not getattr(args, "no_har_hunt", False))
+    har_out_path = getattr(args, "har_out", None) or (
+        str(Path(output_dir) / "har" / f"kitesurf_capture_{ts}.har") if capture_har else None
+    )
+
+    cfg = KitesurfConfig(
+        cdp_url=cdp_url or None,
+        auth_token=getattr(args, "kitesurf_token", None),
+        authorized=authorized,
+        capture_har=capture_har,
+        har_output_path=har_out_path,
+    )
+
+    try:
+        crawl_res = KitesurfClient(cfg).crawl(target_url)
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] Kitesurf CDP rejected: {exc}", file=err_stream)
+        sys.exit(1)
+
+    hunt_res: Optional[Dict[str, Any]] = None
+    if (
+        crawl_res.status == "completed"
+        and not bool(getattr(args, "no_har_hunt", False))
+        and (crawl_res.har_path or crawl_res.har_dict)
+    ):
+        from engine.har_threat_hunter import HarThreatHunter
+
+        eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
+        db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+        try:
+            hunter = HarThreatHunter(
+                db=db,
+                reports_dir=output_dir,
+                scan_profile=eff_scan_profile,
+                program_meta=eff_program_meta,
+                policy_text=eff_policy_text,
+                enable_rea=not bool(getattr(args, "no_rea", False)),
+                enable_llm=bool(getattr(args, "har_llm", False)),
+            )
+            with (contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()):
+                if crawl_res.har_path and os.path.isfile(crawl_res.har_path):
+                    hunt_res = hunter.analyze_har(crawl_res.har_path, write_reports=True)
+                elif crawl_res.har_dict is not None:
+                    hunt_res = hunter.analyze_har_dict(crawl_res.har_dict, source_label=target_url, write_reports=True)
+        finally:
+            db.close()
+
+    payload: Dict[str, Any] = {
+        "status": crawl_res.status,
+        "crawl": crawl_res.to_dict(),
+        "har_path": crawl_res.har_path,
+        "entries_captured": crawl_res.entries_captured,
+        "local_browser_launched": crawl_res.local_browser_launched,
+        "har_threat_hunt": hunt_res,
+    }
+    if as_json:
+        render_json(payload)
+        return payload
+
+    render_kv_panel(
+        "RFCHunt Kitesurf Stateless CDP Crawl",
+        {
+            "Status": crawl_res.status,
+            "CDP Endpoint": crawl_res.cdp_endpoint or "not configured",
+            "Target URL": crawl_res.target_url,
+            "Final URL": crawl_res.final_url or "-",
+            "Title": crawl_res.title or "-",
+            "Local Browser Launched": crawl_res.local_browser_launched,
+            "HAR Path": crawl_res.har_path or "-",
+            "Entries Captured": crawl_res.entries_captured,
+            "HAR Findings": (hunt_res or {}).get("total_findings", 0) if hunt_res else 0,
+            "Error": crawl_res.error or "-",
+        },
+        plain=plain,
+    )
+    if hunt_res and hunt_res.get("findings"):
+        rows = [
+            [f.get("severity", ""), f.get("rule_id", ""), f.get("epistemic_status", ""), str(f.get("title", ""))[:70]]
+            for f in hunt_res["findings"][:25]
+        ]
+        render_table("HAR Threat Hunt Findings", ["Severity", "Rule ID", "Epistemic", "Title"], rows, plain=plain)
+    return payload
+
+
+def cmd_har_hunt(args: Any) -> Dict[str, Any]:
+    """Threat-hunts a supplied HAR 1.2 archive through RFCHunt detectors, Module 21 REA & optional LLM."""
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.har_threat_hunter import HarThreatHunter
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    err_stream = sys.stderr if as_json else sys.stdout
+    output_dir = str(getattr(args, "output_dir", None) or "reports")
+    har_file = (
+        getattr(args, "har_path", None)
+        or getattr(args, "import_har", None)
+        or getattr(args, "path", None)
+        or getattr(args, "target_arg", None)
+    )
+    if not har_file:
+        print("[!] Specify a HAR 1.2 file with --har <path>.", file=err_stream)
+        sys.exit(1)
+
+    eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
+    db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+    try:
+        hunter = HarThreatHunter(
+            db=db,
+            reports_dir=output_dir,
+            scan_profile=eff_scan_profile,
+            program_meta=eff_program_meta,
+            policy_text=eff_policy_text,
+            enable_rea=not bool(getattr(args, "no_rea", False)),
+            enable_llm=bool(getattr(args, "har_llm", False)),
+        )
+        with (contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()):
+            res = hunter.analyze_har(har_file, write_reports=True)
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
+        print(f"[!] HAR Threat Hunt error: {exc}", file=err_stream)
+        sys.exit(1)
+    finally:
+        db.close()
+
+    if as_json:
+        render_json(res)
+        return res
+
+    acct = res.get("accounting_proof") or {}
+    rfiles = res.get("report_files") or {}
+    render_kv_panel(
+        "RFCHunt HAR 1.2 Threat Hunter",
+        {
+            "HAR Source": res.get("source", str(har_file)),
+            "Entries Analyzed": res.get("entries_analyzed", 0),
+            "Total Findings": res.get("total_findings", 0),
+            "Deterministic / REA / LLM": f"{res.get('deterministic_findings_count', 0)} / {res.get('rea_findings_count', 0)} / {res.get('llm_findings_count', 0)}",
+            "Scan Profile": f"{res.get('scan_profile', eff_scan_profile)} (dropped={acct.get('dropped_count', 0)})",
+            "JSON Report": rfiles.get("json", "-"),
+            "SARIF Report": rfiles.get("sarif", "-"),
+        },
+        plain=plain,
+    )
+    if res.get("findings"):
+        rows = [
+            [f.get("severity", ""), f.get("rule_id", ""), f.get("epistemic_status", ""), str(f.get("title", ""))[:70]]
+            for f in res["findings"][:30]
+        ]
+        render_table("HAR Threat Findings", ["Severity", "Rule ID", "Epistemic", "Title"], rows, plain=plain)
+    return res
+
+
+def cmd_proxy_har_capture(args: Any) -> Dict[str, Any]:
+    """Case B live HTTP target `--proxy` capture + HAR Threat Hunter (single-recorder guarantee)."""
+    from datetime import datetime, timezone
+    import httpx
+    from engine.artex_bridge import ArtexProxyConfig, TrafficCaptureSession
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.deep_repo_audit import parse_proxy_target
+    from engine.dual_graph_engine import NoiseGovernor
+    from engine.execution_policy import ActionType, ExecutionPolicy, ScannerTask, StructuredIntentProposal
+    from engine.har_capture import write_har_file
+    from engine.har_threat_hunter import HarThreatHunter
+    from engine.kitesurf_cdp import crawl_with_kitesurf, resolve_cdp_url
+    from engine.local_mitm_proxy import LocalRecordingMITMProxy
+    from engine.safe_network_validator import is_explicit_loopback_host
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    err_stream = sys.stderr if as_json else sys.stdout
+    output_dir = str(getattr(args, "output_dir", None) or "reports")
+    authorized = bool(getattr(args, "authorized", False))
+
+    try:
+        proxy_spec = getattr(args, "proxy_target", None) or "auto"
+        p_host, p_port, p_cmd, p_auto = parse_proxy_target(
+            proxy_spec,
+            default_host=str(getattr(args, "proxy_host", "127.0.0.1") or "127.0.0.1"),
+        )
+        if p_cmd:
+            raise ValueError(
+                "Live-target `--proxy` HAR capture accepts bare `--proxy`, `<port>`, or `<loopback_host>:<port>`; use `--repo` for `--proxy-cmd`."
+            )
+        clean_host, resolved_port, resolved_tls, target_url = _resolve_live_http_target(args)
+        ExecutionPolicy.get_instance().validate_intent(
+            StructuredIntentProposal(
+                task=ScannerTask.HAR_HUNTER,
+                action_type=ActionType.NETWORK_SOCKET,
+                target_host=clean_host,
+                target_port=resolved_port,
+                http_method="GET",
+                rationale="Live HTTP target proxy HAR capture",
+            )
+        )
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] Live proxy HAR capture rejected: {exc}", file=err_stream)
+        sys.exit(1)
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    har_out_path = str(
+        getattr(args, "har_out", None)
+        or (Path(output_dir) / "har" / f"proxy_capture_{ts}.har")
+    )
+    eff_auth = bool(authorized or is_explicit_loopback_host(clean_host))
+    eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
+    kitesurf_cdp = resolve_cdp_url(getattr(args, "kitesurf_cdp", None))
+
+    db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+    proxy_url_used = ""
+    kitesurf_info: Optional[Dict[str, Any]] = None
+    entries_captured = 0
+    try:
+        session = TrafficCaptureSession(
+            db=db,
+            task_id=str(getattr(args, "task_id", None) or "PROXY-HAR-CAPTURE"),
+        )
+        governor = NoiseGovernor(profile=getattr(args, "noise_profile", None))
+
+        if p_auto or p_port is None or int(p_port) == 0:
+            # Embedded LocalRecordingMITMProxy is the SOLE recorder (zero double-recording)
+            proxy = LocalRecordingMITMProxy(
+                host="127.0.0.1",
+                port=0,
+                db=db,
+                task_id=session.task_id,
+                traffic_session=session,
+                noise_governor=governor,
+                authorized=eff_auth,
+                har_output_path=har_out_path,
+            )
+            proxy.start()
+            proxy_url_used = proxy.proxy_url
+            used_kitesurf_har = False
+            try:
+                if kitesurf_cdp:
+                    ks_res = crawl_with_kitesurf(
+                        target_url,
+                        cdp_url=kitesurf_cdp,
+                        auth_token=getattr(args, "kitesurf_token", None),
+                        authorized=eff_auth,
+                        capture_har=True,
+                        har_output_path=None,
+                    )
+                    kitesurf_info = ks_res.to_dict()
+                    if ks_res.status == "completed" and ks_res.har_dict and ks_res.entries_captured > 0:
+                        write_har_file(ks_res.har_dict, har_out_path)
+                        entries_captured = int(ks_res.entries_captured)
+                        used_kitesurf_har = True
+
+                if not used_kitesurf_har:
+                    with httpx.Client(
+                        proxy=proxy.proxy_url,
+                        verify=proxy.ca_cert_path if resolved_tls else True,
+                        trust_env=False,
+                        timeout=10.0,
+                        follow_redirects=False,
+                    ) as client:
+                        root_resp = client.get(target_url)
+                        ct = str(root_resp.headers.get("content-type") or "").lower()
+                        if "html" in ct and root_resp.text:
+                            for sub_u in _discover_same_origin_urls(root_resp.text, target_url):
+                                try:
+                                    client.get(sub_u)
+                                except Exception:
+                                    pass
+            finally:
+                if used_kitesurf_har:
+                    proxy.har_output_path = None
+                proxy.stop()
+
+            if not used_kitesurf_har:
+                entries_captured = len(session.list_exchanges())
+        else:
+            # External running loopback proxy: TrafficCaptureSession is the SOLE recorder
+            fmt_p = f"[{p_host}]" if ":" in p_host and not p_host.startswith("[") else p_host
+            proxy_url_used = f"http://{fmt_p}:{int(p_port)}"
+            session.proxy_config = ArtexProxyConfig(
+                proxy_url=proxy_url_used,
+                ca_cert_path=getattr(args, "artex_ca_cert", None),
+                authorized=True,
+                enabled=True,
+            )
+            if kitesurf_cdp:
+                ks_res = crawl_with_kitesurf(
+                    target_url,
+                    cdp_url=kitesurf_cdp,
+                    auth_token=getattr(args, "kitesurf_token", None),
+                    authorized=eff_auth,
+                    capture_har=True,
+                    har_output_path=None,
+                )
+                kitesurf_info = ks_res.to_dict()
+            root_ex = session.send_and_capture("GET", target_url, authorized=eff_auth, timeout=10.0)
+            body_txt = root_ex.decoded_response_text() if root_ex else ""
+            if body_txt:
+                for sub_u in _discover_same_origin_urls(body_txt, target_url):
+                    try:
+                        session.send_and_capture("GET", sub_u, authorized=eff_auth, timeout=10.0)
+                    except Exception:
+                        pass
+            session.export_har(har_out_path, page_url=target_url, page_title="RFCHunt Proxy HAR Capture")
+            entries_captured = len(session.list_exchanges())
+
+        hunt_res: Optional[Dict[str, Any]] = None
+        if Path(har_out_path).is_file() and not bool(getattr(args, "no_har_hunt", False)):
+            hunter = HarThreatHunter(
+                db=db,
+                reports_dir=output_dir,
+                scan_profile=eff_scan_profile,
+                program_meta=eff_program_meta,
+                policy_text=eff_policy_text,
+                enable_rea=not bool(getattr(args, "no_rea", False)),
+                enable_llm=bool(getattr(args, "har_llm", False)),
+            )
+            with (contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()):
+                hunt_res = hunter.analyze_har(har_out_path, write_reports=True)
+    finally:
+        db.close()
+
+    payload: Dict[str, Any] = {
+        "status": "completed",
+        "mode": "proxy_har_capture",
+        "target": target_url,
+        "proxy_url": proxy_url_used,
+        "har_path": str(har_out_path),
+        "entries_captured": int(entries_captured),
+        "kitesurf": kitesurf_info,
+        "har_threat_hunt": hunt_res,
+    }
+    if as_json:
+        render_json(payload)
+        return payload
+
+    acct = (hunt_res or {}).get("accounting_proof") or {}
+    rfiles = (hunt_res or {}).get("report_files") or {}
+    render_kv_panel(
+        "RFCHunt Live Proxy HAR Capture & Threat Hunt",
+        {
+            "Target URL": target_url,
+            "Proxy URL": proxy_url_used,
+            "HAR File": str(har_out_path),
+            "Entries Captured": entries_captured,
+            "HAR Findings": (hunt_res or {}).get("total_findings", 0) if hunt_res else 0,
+            "Dropped Findings": acct.get("dropped_count", 0),
+            "JSON Report": rfiles.get("json", "-"),
+            "SARIF Report": rfiles.get("sarif", "-"),
+        },
+        plain=plain,
+    )
+    if hunt_res and hunt_res.get("findings"):
+        rows = [
+            [f.get("severity", ""), f.get("rule_id", ""), f.get("epistemic_status", ""), str(f.get("title", ""))[:70]]
+            for f in hunt_res["findings"][:30]
+        ]
+        render_table("HAR Threat Findings", ["Severity", "Rule ID", "Epistemic", "Title"], rows, plain=plain)
+    return payload
+
+
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']

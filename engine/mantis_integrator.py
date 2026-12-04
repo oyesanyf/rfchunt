@@ -3967,6 +3967,13 @@ def run_unified_all_scans(
     program_meta: Optional[Dict[str, Any]] = None,
     policy_text: str = "",
     _skip_pre_hunt_rl_sync: bool = False,
+    kitesurf_cdp_url: Optional[str] = None,
+    kitesurf_token: Optional[str] = None,
+    kitesurf_url: Optional[str] = None,
+    har_path: Optional[str] = None,
+    har_output_path: Optional[str] = None,
+    enable_har_hunt: bool = True,
+    har_enable_llm: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute ALL integrated RFCHunt security scanners against `--repo`, `--path`, or remote `--host` in one pass,
@@ -5153,7 +5160,32 @@ def run_unified_all_scans(
         "total_findings": 0,
         "findings_ingested": 0,
     }
+    kitesurf_res: Dict[str, Any] = {"status": "disabled", "local_browser_launched": False}
+    har_hunt_res: Dict[str, Any] = {"status": "disabled", "total_findings": 0, "findings": []}
+    kitesurf_har_doc: Optional[Dict[str, Any]] = None
+    captured_har_file: Optional[str] = None
     artex_res: Dict[str, Any] = {"chains_synthesized": 0, "chains": []}
+    kitesurf_auth_rejected = False
+    # Eagerly fail-closed validate any configured Kitesurf CDP/target URLs before entering ARTEX try/except
+    from engine.kitesurf_cdp import _validate_url_and_policy as _validate_kitesurf_url, resolve_cdp_url as _resolve_kitesurf_cdp
+
+    pre_resolved_kitesurf_cdp = _resolve_kitesurf_cdp(kitesurf_cdp_url)
+    if pre_resolved_kitesurf_cdp:
+        _validate_kitesurf_url(
+            pre_resolved_kitesurf_cdp,
+            allowed_schemes=("ws", "wss", "http", "https"),
+            authorized=bool(authorized),
+            rationale="Validate Kitesurf CDP endpoint before unified scan",
+            label="Kitesurf CDP endpoint",
+        )
+    if kitesurf_url:
+        _validate_kitesurf_url(
+            str(kitesurf_url),
+            allowed_schemes=("http", "https"),
+            authorized=bool(authorized),
+            rationale="Validate Kitesurf target URL before unified scan",
+            label="Kitesurf target",
+        )
     try:
         from datetime import datetime, timezone
         import secrets as _secrets
@@ -5237,6 +5269,7 @@ def run_unified_all_scans(
                     traffic_session=traffic_session,
                     noise_governor=shared_noise_governor,
                     authorized=authorized or bool(clean_host and is_explicit_loopback_host(clean_host)),
+                    har_output_path=None if kitesurf_cdp_url else har_output_path,
                 )
                 embedded_mitm.start()
                 proxy_cfg = ArtexProxyConfig(
@@ -5369,6 +5402,119 @@ def run_unified_all_scans(
                     )
                     if live_registry is not None:
                         live_registry.auth_profiles.update(loaded_auth_profiles)
+
+            # Optional Kitesurf stateless CDP JS crawl & HAR capture
+            try:
+                from engine.kitesurf_cdp import crawl_with_kitesurf, resolve_cdp_url
+
+                resolved_kitesurf_cdp = resolve_cdp_url(kitesurf_cdp_url)
+                ks_target_url = kitesurf_url
+                if not ks_target_url and has_remote and clean_host:
+                    fmt_ks_h = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
+                    ks_target_url = f"{'https' if resolved_tls else 'http'}://{fmt_ks_h}:{resolved_port}/"
+                if resolved_kitesurf_cdp and ks_target_url:
+                    ks_out = crawl_with_kitesurf(
+                        ks_target_url,
+                        cdp_url=resolved_kitesurf_cdp,
+                        auth_token=kitesurf_token,
+                        authorized=bool(authorized or _is_loopback_target),
+                        capture_har=True,
+                        har_output_path=har_output_path,
+                    )
+                    kitesurf_res = ks_out.to_dict()
+                    if ks_out.har_dict is not None:
+                        kitesurf_har_doc = ks_out.har_dict
+                    if ks_out.har_path:
+                        captured_har_file = ks_out.har_path
+                    if ks_out.status == "completed":
+                        for ks_ep in list(ks_out.discovered_links) + list(ks_out.script_srcs):
+                            if isinstance(ks_ep, str) and ks_ep.strip():
+                                artex.asset_graph.add_asset(
+                                    f"KITESURF:{ks_ep.strip()[:120]}",
+                                    "ENDPOINT",
+                                    ks_ep.strip(),
+                                    {"route": ks_ep.strip(), "host": primary_artex_host if "primary_artex_host" in locals() else (clean_host or "localhost"), "port": resolved_port if has_remote else 443, "method": "GET"},
+                                )
+            except (PermissionError, ValueError):
+                kitesurf_auth_rejected = True
+                raise
+            except Exception as ks_exc:
+                kitesurf_res = {"status": "error", "error": str(ks_exc), "local_browser_launched": False}
+
+            # Single-recorder non-destructive live target discovery when proxy HAR capture is active
+            _proxy_har_loopback_ok = False
+            if _is_loopback_target and not _approval_deny:
+                if embedded_mitm is not None:
+                    _proxy_har_loopback_ok = True
+                elif proxy_cfg.enabled and proxy_cfg.proxy_url:
+                    from urllib.parse import urlparse as _proxy_urlparse
+
+                    _p_host = (_proxy_urlparse(str(proxy_cfg.proxy_url)).hostname or "").strip("[]").lower()
+                    _proxy_har_loopback_ok = bool(_p_host and is_explicit_loopback_host(_p_host))
+            if (
+                har_output_path
+                and has_remote
+                and clean_host
+                and (allow_live_sockets or _proxy_har_loopback_ok)
+                and (embedded_mitm is not None or (proxy_cfg.enabled and proxy_cfg.proxy_url))
+                and not kitesurf_har_doc
+            ):
+                fmt_p_h = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
+                base_p_url = f"{'https' if resolved_tls else 'http'}://{fmt_p_h}:{resolved_port}"
+                try:
+                    import httpx as _httpx
+                    from bs4 import BeautifulSoup as _BS  # type: ignore
+                except ImportError:
+                    _BS = None
+                try:
+                    if embedded_mitm is not None:
+                        with _httpx.Client(
+                            proxy=embedded_mitm.proxy_url,
+                            verify=embedded_mitm.ca_cert_path if resolved_tls else True,
+                            trust_env=False,
+                            timeout=min(10.0, max(2.0, net_timeout)),
+                            follow_redirects=False,
+                        ) as p_client:
+                            root_resp = p_client.get(f"{base_p_url}/")
+                            extra_paths: List[str] = []
+                            ct_val = str(root_resp.headers.get("content-type") or "").lower()
+                            if "html" in ct_val and root_resp.text:
+                                import re as _re
+                                for m_src in _re.findall(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", root_resp.text, _re.IGNORECASE):
+                                    cand_u = m_src.strip()
+                                    if cand_u.startswith("/") and not cand_u.startswith("//") and cand_u not in extra_paths:
+                                        extra_paths.append(cand_u)
+                            for ep_p in extra_paths[:10]:
+                                try:
+                                    p_client.get(f"{base_p_url}{ep_p}")
+                                except Exception:
+                                    pass
+                    else:
+                        r_root = traffic_session.send_and_capture(
+                            "GET",
+                            f"{base_p_url}/",
+                            authorized=bool(authorized or _is_loopback_target),
+                            timeout=min(10.0, max(2.0, net_timeout)),
+                        )
+                        if r_root and r_root.decoded_response_text():
+                            import re as _re
+                            seen_ep: List[str] = []
+                            for m_src in _re.findall(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", r_root.decoded_response_text(), _re.IGNORECASE):
+                                cand_u = m_src.strip()
+                                if cand_u.startswith("/") and not cand_u.startswith("//") and cand_u not in seen_ep:
+                                    seen_ep.append(cand_u)
+                            for ep_p in seen_ep[:10]:
+                                try:
+                                    traffic_session.send_and_capture(
+                                        "GET",
+                                        f"{base_p_url}{ep_p}",
+                                        authorized=bool(authorized or _is_loopback_target),
+                                        timeout=min(10.0, max(2.0, net_timeout)),
+                                    )
+                                except Exception:
+                                    pass
+                except Exception as p_cap_exc:
+                    _log(f"[proxy-har] Non-destructive proxy discovery warning: {p_cap_exc}")
 
             tm_dict = mantis_res.get("threat_model")
             raw_eps = tm_dict.get("entry_points") if isinstance(tm_dict, dict) else []
@@ -5782,12 +5928,74 @@ def run_unified_all_scans(
                     embedded_mitm.stop()
                 except Exception:
                     pass
+            if har_output_path:
+                if Path(str(har_output_path)).is_file():
+                    captured_har_file = str(har_output_path)
+                elif traffic_session.list_exchanges():
+                    try:
+                        captured_har_file = str(
+                            traffic_session.export_har(
+                                har_output_path,
+                                page_url=remote_target_label or target_path,
+                                page_title="RFCHunt Unified Proxy Capture",
+                            )
+                        )
+                    except Exception:
+                        pass
     except (PermissionError, ValueError) as exc:
-        if ext_scanners_active and resolved_targets:
+        if kitesurf_auth_rejected or (ext_scanners_active and resolved_targets):
             raise
         artex_res = {"error": str(exc), "chains_synthesized": 0, "chains": []}
     except Exception as exc:
         artex_res = {"error": str(exc), "chains_synthesized": 0, "chains": []}
+
+    # Optional HAR Threat Hunting (before lossless aggregation & ScanAccuracyGate)
+    if enable_har_hunt and (har_path or captured_har_file or kitesurf_har_doc is not None):
+        try:
+            from engine.har_threat_hunter import HarThreatHunter
+
+            hunter = HarThreatHunter(
+                db=db,
+                reports_dir=str(out_dir),
+                scan_profile=effective_scan_profile,
+                program_meta=program_meta,
+                policy_text=policy_text,
+                enable_rea=bool(enable_rea),
+                enable_llm=bool(har_enable_llm),
+            )
+            har_runs: List[Dict[str, Any]] = []
+            if har_path:
+                har_runs.append(hunter.analyze_har(har_path, write_reports=True))
+            if captured_har_file and captured_har_file != har_path and Path(captured_har_file).is_file():
+                har_runs.append(hunter.analyze_har(captured_har_file, write_reports=True))
+            elif kitesurf_har_doc is not None and not captured_har_file:
+                har_runs.append(
+                    hunter.analyze_har_dict(
+                        kitesurf_har_doc,
+                        source_label=str(kitesurf_res.get("target_url") or "kitesurf.har"),
+                        write_reports=True,
+                    )
+                )
+            if len(har_runs) == 1:
+                har_hunt_res = har_runs[0]
+            elif len(har_runs) > 1:
+                merged_f: List[Dict[str, Any]] = []
+                merged_reports: Dict[str, Any] = {}
+                for hr in har_runs:
+                    merged_f.extend(hr.get("findings") or [])
+                    merged_reports.update(hr.get("report_files") or {})
+                har_hunt_res = {
+                    "status": "completed",
+                    "entries_analyzed": sum(int(hr.get("entries_analyzed", 0) or 0) for hr in har_runs),
+                    "total_findings": len(merged_f),
+                    "findings": merged_f,
+                    "report_files": merged_reports,
+                    "runs": [{k: v for k, v in hr.items() if k != "findings"} for hr in har_runs],
+                }
+        except (PermissionError, ValueError):
+            raise
+        except Exception as har_exc:
+            har_hunt_res = {"status": "error", "error": str(har_exc), "total_findings": 0, "findings": []}
 
     # 4. Aggregate all findings into Unified SARIF 2.1.0 + JSON + TXT
     raw_aggregated_findings: List[Dict[str, Any]] = []
@@ -6237,6 +6445,23 @@ def run_unified_all_scans(
                 "poe_level": int(qf.get("poe_level", 2) or 2),
             })
 
+    for hf_item in (har_hunt_res.get("findings") if isinstance(har_hunt_res, dict) else []) or []:
+        if isinstance(hf_item, dict):
+            raw_aggregated_findings.append({
+                **hf_item,
+                "rule_id": hf_item.get("rule_id", "HAR-FINDING"),
+                "title": hf_item.get("title", "HAR Threat Hunter Finding"),
+                "severity": str(hf_item.get("severity", "MEDIUM")).upper(),
+                "cwe": hf_item.get("cwe", "CWE-200"),
+                "file_path": hf_item.get("file_path") or hf_item.get("url") or target_path,
+                "line_number": int(hf_item.get("line_number", 1) or 1),
+                "description": hf_item.get("description", ""),
+                "remediation": hf_item.get("remediation", ""),
+                "scanner": hf_item.get("scanner", "HarThreatHunter"),
+                "evidence_lane": hf_item.get("evidence_lane", "DETERMINISTIC_STATIC"),
+                "poe_level": int(hf_item.get("poe_level", 2) or 2),
+            })
+
     # Lossless Zero-Skip Intelligent Ensemble Consensus across EVERY raw finding (dropped_count == 0)
     ensemble_finalized: Dict[str, Any] = {
         "zero_findings_dropped": True,
@@ -6279,6 +6504,12 @@ def run_unified_all_scans(
                     "mode": str(pqc_cbom_res.get("mode", "hybrid_static_ast_semgrep_cbom_live_tls")),
                     "total_findings": int(pqc_cbom_res.get("total_findings", 0) or 0),
                     "report_files": pqc_cbom_res.get("report_files") or {},
+                },
+                "har_threat_hunter": {
+                    "status": str(har_hunt_res.get("status", "disabled")),
+                    "mode": "har_detectors_rea_llm",
+                    "total_findings": int(har_hunt_res.get("total_findings", 0) or 0),
+                    "report_files": har_hunt_res.get("report_files") or {},
                 },
             }
             ensemble_finalized = _ens_orch.finalize_lossless_artifacts(
@@ -6881,6 +7112,10 @@ def run_unified_all_scans(
             "preflight_discovery": {
                 k: v for k, v in preflight_res.items() if k != "checklist_markdown"
             },
+            "kitesurf_cdp": kitesurf_res,
+            "har_threat_hunter": {
+                k: v for k, v in har_hunt_res.items() if k != "findings"
+            },
         },
         "runtime_capabilities": ensemble_run_res.get("runtime_capabilities") or {},
         "ensemble": {
@@ -6946,6 +7181,19 @@ def run_unified_all_scans(
             "rea_sarif": (rea_res.get("report_files") or {}).get("sarif", "") if isinstance(rea_res.get("report_files"), dict) else "",
             "preflight_checklist_json": (preflight_res.get("artifacts") or {}).get("json", "") if isinstance(preflight_res.get("artifacts"), dict) else "",
             "preflight_checklist_md": (preflight_res.get("artifacts") or {}).get("markdown", "") if isinstance(preflight_res.get("artifacts"), dict) else "",
+            **(
+                {"har_capture": captured_har_file}
+                if captured_har_file
+                else {}
+            ),
+            **(
+                {
+                    "har_threat_json": (har_hunt_res.get("report_files") or {}).get("json", ""),
+                    "har_threat_sarif": (har_hunt_res.get("report_files") or {}).get("sarif", ""),
+                }
+                if isinstance(har_hunt_res.get("report_files"), dict) and har_hunt_res.get("report_files")
+                else {}
+            ),
             **(pqc_cbom_res.get("report_files") or {}),
             **(ensemble_finalized.get("report_files") or {}),
             **extra_report_files,

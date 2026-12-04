@@ -232,6 +232,7 @@ class CapturedExchange:
     source: str = "local"
     task_id: str = "default"
     captured_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    elapsed_ms: float = 0.0
 
     @property
     def response_body_b64(self) -> str:
@@ -286,6 +287,7 @@ class CapturedExchange:
             "content_encoding": self.content_encoding,
             "source": self.source,
             "captured_at": self.captured_at,
+            "elapsed_ms": float(self.elapsed_ms),
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -305,6 +307,7 @@ class CapturedExchange:
             "is_preview_only": self.is_preview_only,
             "source": self.source,
             "captured_at": self.captured_at,
+            "elapsed_ms": float(self.elapsed_ms),
         }
 
 
@@ -345,6 +348,7 @@ class TrafficCaptureSession:
         is_preview_only: bool = False,
         source: Optional[str] = None,
         traffic_id: Optional[str] = None,
+        elapsed_ms: float = 0.0,
     ) -> CapturedExchange:
         fallback_host = host or "localhost"
         if ":" in fallback_host and not fallback_host.startswith("["):
@@ -387,6 +391,7 @@ class TrafficCaptureSession:
                 is_preview_only=bool(is_preview_only),
                 source=resolved_source,
                 task_id=self.task_id,
+                elapsed_ms=float(elapsed_ms or 0.0),
             )
             self.exchanges[traffic_id] = ex
         if self.db and hasattr(self.db, "save_traffic_evidence"):
@@ -487,7 +492,9 @@ class TrafficCaptureSession:
 
         client_kwargs = self.proxy_config.httpx_client_kwargs(timeout=timeout)
         with httpx.Client(**client_kwargs) as client:
+            t0 = time.perf_counter()
             resp = client.request(method.upper(), url, headers=effective_headers, content=body.encode("utf-8") if body else None)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             resp_headers = dict(resp.headers)
             # httpx decodes Content-Encoding into resp.content automatically;
             # mark content_encoding="identity" so decoded_response_bytes() does not double-decompress.
@@ -505,6 +512,7 @@ class TrafficCaptureSession:
                 response_body=raw_content,
                 content_encoding=enc,
                 is_preview_only=False,
+                elapsed_ms=elapsed_ms,
             )
 
     def replay_exchange(
@@ -561,6 +569,27 @@ class TrafficCaptureSession:
 
     def to_ingest_batch(self) -> List[Dict[str, Any]]:
         return [ex.to_artex_ingest_item() for ex in self.list_exchanges()]
+
+    def to_har_dict(self, *, page_url: str = "", page_title: str = "") -> Dict[str, Any]:
+        from engine.har_capture import exchanges_to_har_dict
+
+        return exchanges_to_har_dict(
+            self.list_exchanges(),
+            page_url=page_url,
+            page_title=page_title,
+        )
+
+    def export_har(
+        self,
+        output_path: Union[str, Path],
+        *,
+        page_url: str = "",
+        page_title: str = "",
+    ) -> Path:
+        from engine.har_capture import write_har_file
+
+        har_doc = self.to_har_dict(page_url=page_url, page_title=page_title)
+        return write_har_file(har_doc, output_path)
 
 
 @dataclass

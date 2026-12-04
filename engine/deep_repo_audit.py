@@ -1507,6 +1507,60 @@ process.exit(0);
         return None
 
 
+def _record_raw_probe_to_session(
+    traffic_session: Any,
+    *,
+    proxy_host: str,
+    proxy_port: int,
+    raw_probe: bytes,
+    status_code: int,
+    first_line: str,
+    elapsed_ms: float,
+) -> None:
+    text = raw_probe.decode("latin-1", errors="replace")
+    if "\r\n\r\n" in text:
+        head, body_str = text.split("\r\n\r\n", 1)
+    elif "\n\n" in text:
+        head, body_str = text.split("\n\n", 1)
+    else:
+        head, body_str = text, ""
+
+    lines = head.replace("\r\n", "\n").split("\n")
+    req_line = lines[0].strip() if lines else ""
+    parts = req_line.split(" ")
+    method = parts[0].strip().upper() if parts and parts[0].strip() else "GET"
+    req_target = parts[1].strip() if len(parts) >= 2 and parts[1].strip() else "/"
+
+    if req_target.startswith(("http://", "https://")):
+        full_url = req_target
+    else:
+        host_fmt = f"[{proxy_host}]" if (":" in proxy_host and not proxy_host.startswith("[")) else proxy_host
+        rel = req_target if req_target.startswith("/") else f"/{req_target}"
+        full_url = f"http://{host_fmt}:{int(proxy_port)}{rel}"
+
+    req_headers: Dict[str, str] = {}
+    for hline in lines[1:]:
+        if ":" in hline:
+            hk, hv = hline.split(":", 1)
+            if hk.strip():
+                req_headers[hk.strip()] = hv.strip()
+
+    traffic_session.record_exchange(
+        method=method,
+        url=full_url,
+        host=proxy_host,
+        port=int(proxy_port),
+        request_headers=req_headers,
+        request_body=body_str,
+        status_code=int(status_code or 0),
+        response_headers={},
+        response_body=(first_line or "").encode("latin-1", errors="replace"),
+        content_encoding="identity",
+        source="deep_repo_audit_proxy_fuzz",
+        elapsed_ms=float(elapsed_ms or 0.0),
+    )
+
+
 def run_live_proxy_fuzz(
     repo_path: Union[str, Path],
     *,
@@ -1520,6 +1574,7 @@ def run_live_proxy_fuzz(
     approval_mode: str = "policy",
     db: Any = None,
     task_id: str = "default",
+    har_output_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Runs Pillar 1: Live loopback-only proxy fuzzing + 3-trial RFC 9112 differential verification.
@@ -1647,7 +1702,7 @@ def run_live_proxy_fuzz(
                             docker_matrix_summary = oracle.run_docker_parser_matrix(fallback_to_4parsers=True)
                         except Exception as exc:
                             docker_matrix_summary = {"status": "error", "error": str(exc)}
-                    return {
+                    auto_out: Dict[str, Any] = {
                         "status": "completed",
                         "mode": "auto_spawned_node_proxy",
                         "entrypoint": node_entry.relative_to(root).as_posix(),
@@ -1660,6 +1715,34 @@ def run_live_proxy_fuzz(
                         "docker_parser_matrix": docker_matrix_summary,
                         "elapsed_sec": round(time.perf_counter() - t0, 3),
                     }
+                    if har_output_path is not None:
+                        from engine.artex_bridge import TrafficCaptureSession
+
+                        auto_sess = TrafficCaptureSession(db=db, task_id=task_id)
+                        tgt_str = str(auto_res.get("target") or "127.0.0.1:0")
+                        tgt_host, _, tgt_port_s = tgt_str.rpartition(":")
+                        tgt_port = int(tgt_port_s) if tgt_port_s.isdigit() else 0
+                        for row in probe_rows:
+                            raw_b = str(row.get("raw_probe") or "").encode("latin-1", errors="replace")
+                            fl_s = str(row.get("first_line") or "")
+                            for st_code in (row.get("trial_statuses") or [0]):
+                                _record_raw_probe_to_session(
+                                    auto_sess,
+                                    proxy_host=tgt_host or "127.0.0.1",
+                                    proxy_port=tgt_port,
+                                    raw_probe=raw_b,
+                                    status_code=int(st_code or 0),
+                                    first_line=fl_s,
+                                    elapsed_ms=0.0,
+                                )
+                        exported_p = auto_sess.export_har(
+                            har_output_path,
+                            page_url=f"http://{tgt_str}/",
+                            page_title="RFCHunt DeepRepoAudit Auto Proxy Fuzz",
+                        )
+                        auto_out["har_path"] = str(exported_p)
+                        auto_out["har_entries"] = len(auto_sess.list_exchanges())
+                    return auto_out
 
         if proxy_cmd and not active_port:
             argv = _validate_safe_proxy_cmd(proxy_cmd, allow_repo_exec=effective_allow_repo_exec)
@@ -1713,15 +1796,32 @@ def run_live_proxy_fuzz(
         oracle = MultiImplementationDifferentialOracle()
         probe_results: List[Dict[str, Any]] = []
         confirmed_findings: List[Dict[str, Any]] = []
+        traffic_session = None
+        if har_output_path is not None:
+            from engine.artex_bridge import TrafficCaptureSession
+
+            traffic_session = TrafficCaptureSession(db=db, task_id=task_id)
 
         for rule_id, desc, raw_probe in active_probes:
             trial_statuses: List[int] = []
             trial_lines: List[str] = []
             for _ in range(LIVE_PROBE_TRIALS):
+                t_probe = time.perf_counter()
                 try:
                     st, fl, _ = _send_raw_loopback_probe(proxy_host, active_port, raw_probe)
                 except OSError as exc:
                     st, fl = 0, f"socket_error:{type(exc).__name__}"
+                probe_ms = round((time.perf_counter() - t_probe) * 1000.0, 3)
+                if traffic_session is not None:
+                    _record_raw_probe_to_session(
+                        traffic_session,
+                        proxy_host=proxy_host,
+                        proxy_port=active_port,
+                        raw_probe=raw_probe,
+                        status_code=st,
+                        first_line=fl,
+                        elapsed_ms=probe_ms,
+                    )
                 trial_statuses.append(st)
                 trial_lines.append(fl)
 
@@ -1797,7 +1897,7 @@ def run_live_proxy_fuzz(
             except Exception as exc:
                 docker_matrix_summary = {"status": "error", "error": str(exc)}
 
-        return {
+        res_payload: Dict[str, Any] = {
             "status": "completed",
             "target": f"{proxy_host}:{active_port}",
             "ephemeral_sink_port": sink_port,
@@ -1812,6 +1912,15 @@ def run_live_proxy_fuzz(
             "docker_parser_matrix": docker_matrix_summary,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
         }
+        if traffic_session is not None and har_output_path is not None:
+            exported_har = traffic_session.export_har(
+                har_output_path,
+                page_url=f"http://{proxy_host}:{active_port}/",
+                page_title="RFCHunt DeepRepoAudit Live Proxy Fuzz",
+            )
+            res_payload["har_path"] = str(exported_har)
+            res_payload["har_entries"] = len(traffic_session.list_exchanges())
+        return res_payload
     finally:
         if sink_stop_evt is not None:
             sink_stop_evt.set()
@@ -2010,6 +2119,7 @@ def run_deep_repo_audit(
     approval_mode: str = "policy",
     db: Any = None,
     task_id: str = "default",
+    har_output_path: Optional[Union[str, Path]] = None,
 ) -> DeepRepoAuditReport:
     """Executes the unified `--deep-audit` 3-pillar real-bug discovery pipeline on `repo_path`."""
     t0 = time.perf_counter()
@@ -2043,6 +2153,7 @@ def run_deep_repo_audit(
             approval_mode=approval_mode,
             db=db,
             task_id=task_id,
+            har_output_path=har_output_path,
         )
         aggregated.extend(live_res.get("confirmed_divergences") or [])
 

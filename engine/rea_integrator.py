@@ -34,7 +34,7 @@ import re
 import shutil
 import struct
 import subprocess
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
 from engine.approval_gate import ApprovalGate
@@ -363,6 +363,63 @@ def _make_finding_id(rule_id: str, file_path: str, line_num: int, extra: str = "
     return f"{rule_id}-{digest}"
 
 
+def _normalized_artifact_path(display_path: str) -> str:
+    raw = str(display_path or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw or raw.startswith("/") or "?" in raw or "#" in raw:
+        try:
+            parsed = urlparse(raw)
+            if parsed.path:
+                return parsed.path.replace("\\", "/").lower()
+        except ValueError:
+            pass
+    return raw.split("?", 1)[0].split("#", 1)[0].replace("\\", "/").lower()
+
+
+def _is_sourcemap_artifact(
+    display_path: str,
+    content: str,
+    *,
+    content_type: str = "",
+    artifact_kind: str = "",
+) -> bool:
+    url_path = _normalized_artifact_path(display_path)
+    ct_low = str(content_type or "").lower()
+    kind_low = str(artifact_kind or "").strip().lower()
+    if url_path.endswith(".map") or kind_low in ("sourcemap", "source_map", "map"):
+        return True
+    if "json" in ct_low and '"sources"' in content and ('"mappings"' in content or '"sourcescontent"' in content.lower()):
+        return True
+    return False
+
+
+_REA_SECRET_PLACEHOLDER_MARKERS: Tuple[str, ...] = (
+    "EXAMPLE",
+    "DUMMY",
+    "FAKE",
+    "PLACEHOLDER",
+    "YOUR_KEY",
+    "YOUR_TOKEN",
+    "TEST_KEY",
+    "CHANGEME",
+    "REPLACE_ME",
+    "XXXX",
+)
+
+
+def _is_placeholder_secret_rea(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    up = s.upper()
+    if any(m in up for m in _REA_SECRET_PLACEHOLDER_MARKERS):
+        return True
+    if len(set(s)) <= 2:
+        return True
+    return False
+
+
 def _mask_secret(raw: str) -> str:
     if len(raw) <= 10:
         return raw[:2] + "***"
@@ -590,6 +647,8 @@ class ReaIntegrator:
         unknowns: List[str],
         host_hint: Optional[str] = None,
         port_hint: Optional[int] = None,
+        content_type: str = "",
+        artifact_kind: str = "",
     ) -> None:
         bundle_endpoints = 0
         bundle_findings = 0
@@ -667,7 +726,12 @@ class ReaIntegrator:
                 ))
 
         # 1. Source map JSON (`sources` / `sourcesContent`) handling
-        if display_path.lower().endswith(".map"):
+        if _is_sourcemap_artifact(
+            display_path,
+            content,
+            content_type=content_type,
+            artifact_kind=artifact_kind,
+        ):
             try:
                 smap = json.loads(content)
                 if isinstance(smap, dict):
@@ -808,7 +872,7 @@ class ReaIntegrator:
                 # Hardcoded client-side secrets / API keys
                 for s_rx, s_title, s_sev in _CLIENT_SECRET_PATTERNS:
                     sm = s_rx.search(win)
-                    if sm and _can_add_finding():
+                    if sm and not _is_placeholder_secret_rea(sm.group(1)) and _can_add_finding():
                         masked = _mask_secret(sm.group(1))
                         findings.append(ReaFinding(
                             finding_id=_make_finding_id("REA-SECRET-004", display_path, line_no, masked),
@@ -1336,6 +1400,173 @@ class ReaIntegrator:
         )
         if write_reports:
             result.report_files = self.write_reports(result, base_root=resolved_tp)
+        return result
+
+    def analyze_in_memory_artifacts(
+        self,
+        artifacts: Sequence[Dict[str, Any]],
+        *,
+        target_label: str = "in-memory",
+        write_reports: bool = False,
+    ) -> ReaAnalysisResult:
+        """
+        Executes Module 21 surface & bundle analysis directly over in-memory
+        artifacts (e.g., HAR response payloads or CDP scripts) without touching disk.
+        """
+        seen_endpoints: Set[Tuple[str, str]] = set()
+        discovered_endpoints: List[Dict[str, Any]] = []
+        ai_sinks: List[Dict[str, Any]] = []
+        ipc_channels: List[Dict[str, Any]] = []
+        findings: List[ReaFinding] = []
+        evidence_items: List[Dict[str, Any]] = []
+        limitations: List[str] = []
+        unknowns: List[str] = []
+
+        if not artifacts:
+            return ReaAnalysisResult(
+                target=target_label,
+                status="skipped_no_js_artifacts",
+                mode="python_static",
+                limitations=limitations,
+            )
+
+        inspected_any = False
+        for idx, art in enumerate(artifacts, start=1):
+            if not isinstance(art, dict):
+                continue
+            display_path = str(
+                art.get("display_path") or art.get("url") or art.get("path") or f"in-memory-{idx}"
+            ).strip()
+            raw_content = art.get("content")
+            if raw_content is None:
+                raw_content = art.get("text")
+            if raw_content is None:
+                continue
+
+            if isinstance(raw_content, (bytes, bytearray)):
+                raw_bytes = bytes(raw_content)
+                if len(raw_bytes) > MAX_STATIC_BUNDLE_BYTES:
+                    limitations.append(
+                        f"Truncated in-memory artifact '{display_path}' at {MAX_STATIC_BUNDLE_BYTES} bytes (size={len(raw_bytes)})."
+                    )
+                    raw_bytes = raw_bytes[:MAX_STATIC_BUNDLE_BYTES]
+                text_content = raw_bytes.decode("utf-8", errors="replace")
+            else:
+                text_content = str(raw_content)
+                encoded = text_content.encode("utf-8", errors="replace")
+                if len(encoded) > MAX_STATIC_BUNDLE_BYTES:
+                    limitations.append(
+                        f"Truncated in-memory artifact '{display_path}' at {MAX_STATIC_BUNDLE_BYTES} bytes (size={len(encoded)})."
+                    )
+                    text_content = encoded[:MAX_STATIC_BUNDLE_BYTES].decode("utf-8", errors="replace")
+
+            if not text_content.strip():
+                continue
+
+            url_path = _normalized_artifact_path(display_path)
+            content_type = str(art.get("content_type") or "").strip()
+            ct_low = content_type.lower()
+            artifact_kind = str(art.get("artifact_kind") or "").strip()
+            kind_low = artifact_kind.lower()
+            source_mode = str(art.get("source_mode") or "in_memory_har").strip() or "in_memory_har"
+
+            if url_path.endswith(EXCLUDED_BINARY_EXTENSIONS):
+                limitations.append(
+                    f"Skipped excluded binary artifact '{display_path}' in Module 21 REA."
+                )
+                continue
+            if ct_low.startswith(("image/", "font/", "audio/", "video/")) or "text/css" in ct_low:
+                continue
+
+            host_hint = art.get("host_hint")
+            port_hint_raw = art.get("port_hint")
+            port_hint: Optional[int] = None
+            if port_hint_raw is not None:
+                try:
+                    port_hint = int(port_hint_raw)
+                except (TypeError, ValueError):
+                    port_hint = None
+
+            is_html = (
+                url_path.endswith((".html", ".htm"))
+                or ("text/html" in ct_low)
+                or (kind_low == "html")
+            )
+            inspected_any = True
+            if is_html:
+                parser = _ScriptSrcParser()
+                try:
+                    parser.feed(text_content)
+                except Exception:
+                    pass
+                combined = "\n".join(parser.inline_scripts) if parser.inline_scripts else text_content
+                self._inspect_text_artifact(
+                    display_path=display_path,
+                    content=combined,
+                    source_mode=source_mode,
+                    seen_endpoints=seen_endpoints,
+                    discovered_endpoints=discovered_endpoints,
+                    ai_sinks=ai_sinks,
+                    ipc_channels=ipc_channels,
+                    findings=findings,
+                    evidence_items=evidence_items,
+                    limitations=limitations,
+                    unknowns=unknowns,
+                    host_hint=str(host_hint) if host_hint else None,
+                    port_hint=port_hint,
+                    content_type=content_type,
+                    artifact_kind=artifact_kind or "html",
+                )
+            else:
+                self._inspect_text_artifact(
+                    display_path=display_path,
+                    content=text_content,
+                    source_mode=source_mode,
+                    seen_endpoints=seen_endpoints,
+                    discovered_endpoints=discovered_endpoints,
+                    ai_sinks=ai_sinks,
+                    ipc_channels=ipc_channels,
+                    findings=findings,
+                    evidence_items=evidence_items,
+                    limitations=limitations,
+                    unknowns=unknowns,
+                    host_hint=str(host_hint) if host_hint else None,
+                    port_hint=port_hint,
+                    content_type=content_type,
+                    artifact_kind=artifact_kind,
+                )
+
+        if not inspected_any:
+            return ReaAnalysisResult(
+                target=target_label,
+                status="skipped_no_js_artifacts",
+                mode="python_static",
+                limitations=limitations,
+            )
+
+        if self.db is not None and hasattr(self.db, "save_rea_finding"):
+            for f in findings:
+                payload = f.to_dict()
+                payload["target_path"] = target_label
+                try:
+                    self.db.save_rea_finding(payload)
+                except Exception as exc:
+                    logger.debug("Failed to persist REA finding %s: %s", f.finding_id, exc)
+
+        result = ReaAnalysisResult(
+            target=target_label,
+            status="completed",
+            mode="python_static",
+            discovered_endpoints=discovered_endpoints,
+            ipc_channels=ipc_channels,
+            ai_sinks=ai_sinks,
+            findings=findings,
+            evidence_items=evidence_items,
+            limitations=limitations,
+            unknowns=unknowns,
+        )
+        if write_reports:
+            result.report_files = self.write_reports(result, base_root=None)
         return result
 
     @staticmethod

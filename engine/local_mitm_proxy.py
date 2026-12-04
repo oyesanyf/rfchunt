@@ -227,6 +227,7 @@ class LocalRecordingMITMProxy:
         keys_dir: Optional[Union[str, Path]] = None,
         rewrite_rules: Optional[List[RewriteRule]] = None,
         upstream_verify: Union[bool, str] = True,
+        har_output_path: Optional[Union[str, Path]] = None,
     ):
         self.host = host or "127.0.0.1"
         self.port = int(port)
@@ -238,6 +239,7 @@ class LocalRecordingMITMProxy:
         self.ca = LocalCA(keys_dir=keys_dir)
         self.rewrite_rules: List[RewriteRule] = list(rewrite_rules or [])
         self.upstream_verify = upstream_verify
+        self.har_output_path: Optional[Path] = Path(har_output_path) if har_output_path else None
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -250,7 +252,8 @@ class LocalRecordingMITMProxy:
 
     @property
     def proxy_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return f"http://{host_fmt}:{self.port}"
 
     @property
     def ca_cert_path(self) -> str:
@@ -331,7 +334,9 @@ class LocalRecordingMITMProxy:
         clean_req_headers, req_rewrites = self._apply_rewrites("request", host, clean_req_headers)
 
         with httpx.Client(timeout=15.0, verify=self.upstream_verify, follow_redirects=False, trust_env=False) as client:
+            t0 = time.perf_counter()
             resp = client.request(method.upper(), url, headers=clean_req_headers, content=req_body or None)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             resp_headers = {
                 k: v for k, v in resp.headers.items()
                 if k.lower() not in ("transfer-encoding", "connection", "keep-alive", "content-encoding", "content-length")
@@ -360,6 +365,7 @@ class LocalRecordingMITMProxy:
                 content_encoding="identity",
                 is_preview_only=False,
                 source="mitm_proxy",
+                elapsed_ms=elapsed_ms,
             )
             with self._lock:
                 self.stats["requests_recorded"] += 1
@@ -684,6 +690,22 @@ class LocalRecordingMITMProxy:
         finally:
             self.stop()
 
+    def export_har(
+        self,
+        output_path: Optional[Union[str, Path]] = None,
+        *,
+        page_url: str = "",
+        page_title: str = "",
+    ) -> Path:
+        target = output_path or self.har_output_path
+        if target is None:
+            raise ValueError("No HAR output path provided for LocalRecordingMITMProxy.export_har().")
+        return self.traffic_session.export_har(
+            target,
+            page_url=page_url or self.proxy_url,
+            page_title=page_title or "RFCHunt MITM Proxy Capture",
+        )
+
     def stop(self) -> None:
         if self._httpd is not None:
             try:
@@ -692,4 +714,9 @@ class LocalRecordingMITMProxy:
             except Exception:
                 pass
             self._httpd = None
+        if self.har_output_path is not None:
+            try:
+                self.export_har(self.har_output_path)
+            except Exception as exc:
+                logger.warning("Failed flushing MITM proxy HAR to %s: %s", self.har_output_path, exc)
         self.ca.cleanup()

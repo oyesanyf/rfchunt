@@ -390,9 +390,11 @@ def cmd_scanner(args):
 
 def cmd_proxy(args):
     """Start the embedded pure-CLI recording HTTP/HTTPS MITM proxy (Pillar 2)."""
+    from datetime import datetime, timezone
+    from pathlib import Path as _Path
     import time as _time
     from engine.artex_bridge import TrafficCaptureSession
-    from engine.cli_render import render_kv_panel
+    from engine.cli_render import render_json, render_kv_panel
     from engine.dual_graph_engine import NoiseGovernor
     from engine.local_mitm_proxy import LocalRecordingMITMProxy, RewriteRule
 
@@ -410,6 +412,17 @@ def cmd_proxy(args):
                 RewriteRule(rule_id=f"set_{hname.strip()}", phase="request", header_name=hname.strip(), header_value=hval.strip())
             )
 
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    duration = getattr(args, "duration", None)
+    finite_duration = duration is not None and float(duration) >= 0
+    output_dir = str(getattr(args, "output_dir", None) or "reports")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    har_out_path = str(
+        getattr(args, "har_out", None)
+        or (_Path(output_dir) / "har" / f"proxy_capture_{ts}.har")
+    )
+
     db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
     try:
         session = TrafficCaptureSession(db=db, task_id=getattr(args, "task_id", None) or "PROXY-SESSION")
@@ -424,25 +437,29 @@ def cmd_proxy(args):
             noise_governor=governor,
             rewrite_rules=rewrite_rules,
             authorized=bool(getattr(args, "authorized", False)),
+            har_output_path=har_out_path,
         )
         proxy.start()
+        proxy_url_str = proxy.proxy_url
+        ca_cert_str = proxy.ca_cert_path
         try:
             info = {
-                "Proxy URL": proxy.proxy_url,
-                "CA Cert": proxy.ca_cert_path,
+                "Proxy URL": proxy_url_str,
+                "CA Cert": ca_cert_str,
                 "DB": args.db,
                 "Noise Profile": governor.profile,
                 "Authorized Remote": bool(getattr(args, "authorized", False)),
                 "Rewrite Rules": len(rewrite_rules),
+                "HAR Output": har_out_path,
             }
-            render_kv_panel(
-                "RFCHunt Embedded Recording MITM Proxy",
-                info,
-                as_json=bool(getattr(args, "as_json", False)),
-                plain=bool(getattr(args, "plain", False)),
-            )
-            duration = getattr(args, "duration", None)
-            if duration is not None and float(duration) >= 0:
+            if not (as_json and finite_duration):
+                render_kv_panel(
+                    "RFCHunt Embedded Recording MITM Proxy",
+                    info,
+                    as_json=as_json,
+                    plain=plain,
+                )
+            if finite_duration:
                 _time.sleep(float(duration))
             else:
                 try:
@@ -452,6 +469,60 @@ def cmd_proxy(args):
                     pass
         finally:
             proxy.stop()
+
+        entries_captured = len(session.list_exchanges())
+        har_written = _Path(har_out_path).is_file()
+        hunt_res = None
+        if har_written and entries_captured > 0 and not bool(getattr(args, "no_har_hunt", False)):
+            from engine.cli_cmd_scanners import _resolve_cli_scan_profile
+            from engine.har_threat_hunter import HarThreatHunter
+
+            eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
+            if eff_scan_profile == "hackerone":
+                from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+                with (contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()):
+                    run_pre_hunt_h1_email_rl_sync(
+                        reports_dir=output_dir,
+                        dry_run=bool(getattr(args, "dry_run", False)),
+                    )
+
+            hunter = HarThreatHunter(
+                db=db,
+                reports_dir=output_dir,
+                scan_profile=eff_scan_profile,
+                program_meta=eff_program_meta,
+                policy_text=eff_policy_text,
+                enable_rea=not bool(getattr(args, "no_rea", False)),
+                enable_llm=bool(getattr(args, "har_llm", False)),
+            )
+            with (contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()):
+                hunt_res = hunter.analyze_har(har_out_path, write_reports=True)
+
+        if as_json and finite_duration:
+            render_json(
+                {
+                    "status": "completed",
+                    "proxy_url": proxy_url_str,
+                    "ca_cert": ca_cert_str,
+                    "db": getattr(args, "db", "terminator.db"),
+                    "noise_profile": governor.profile,
+                    "authorized_remote": bool(getattr(args, "authorized", False)),
+                    "rewrite_rules": len(rewrite_rules),
+                    "har_path": har_out_path if har_written else None,
+                    "entries_captured": entries_captured,
+                    "har_threat_hunt": hunt_res,
+                }
+            )
+        elif not as_json:
+            print(
+                f"[+] Proxy stopped. Captured {entries_captured} exchange(s) -> HAR: {har_out_path if har_written else 'none'}"
+            )
+            if isinstance(hunt_res, dict):
+                print(
+                    f"[+] HAR Threat Hunt: {hunt_res.get('total_findings', 0)} finding(s) | "
+                    f"Reports: {hunt_res.get('report_files', {})}"
+                )
     finally:
         db.close()
 

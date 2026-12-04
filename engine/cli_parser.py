@@ -99,6 +99,7 @@ ALL_MODES = [
     "verify-evidence", "verify_evidence",
     "rogue-ai-eval", "rogue_ai_eval", "rogue-ai-replay", "rogue_ai_replay", "rogue-ai-live-sim", "rogue_ai_live_sim",
     "doctor", "standalone-doctor", "standalone_doctor",
+    "kitesurf", "har-hunt", "har_hunt",
 ]
 
 
@@ -564,6 +565,17 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--h2-desync", dest="enable_h2_desync", action="store_true", default=True, help="Enable live 3-trial binary HTTP/2 (ALPN h2 / h2c) desync probing (H2.CL, H2.TE, pseudo-header smuggling; default: True)")
     parser.add_argument("--no-h2-desync", dest="enable_h2_desync", action="store_false", help="Disable live binary HTTP/2 desync probing during --all")
     parser.add_argument("--import-har", dest="import_har", type=str, default=None, help="Import HAR 1.2 recording into AssetGraph + traffic_evidence")
+    parser.add_argument("--kitesurf-cdp", dest="kitesurf_cdp", type=str, default=None, help="Existing Cloudflare Kitesurf / DevTools CDP WebSocket or HTTP endpoint (e.g. ws://127.0.0.1:8787/devtools/browser)")
+    parser.add_argument("--kitesurf-token", dest="kitesurf_token", type=str, default=None, help="Optional Bearer token for Kitesurf CDP WebSocket upgrade")
+    parser.add_argument("--kitesurf-crawl", dest="kitesurf_crawl", action="store_true", default=False, help="Run stateless JS-rendered crawl & HAR capture via configured Kitesurf CDP endpoint")
+    parser.add_argument("--kitesurf-url", dest="kitesurf_url", type=str, default=None, help="Explicit HTTP(S) target URL for Kitesurf CDP crawl")
+    parser.add_argument("--har", dest="har_path", type=str, default=None, help="Existing HAR 1.2 archive file path to threat-hunt through RFCHunt detectors, Module 21 REA & optional redacted LLM")
+    parser.add_argument("--har-out", dest="har_out", type=str, default=None, help="Output path for captured HAR 1.2 archive (Kitesurf CDP, --proxy, or `proxy` mode)")
+    parser.add_argument("--capture-har", dest="capture_har", action="store_true", default=False, help="Capture observed HTTP/CDP traffic to a HAR 1.2 archive")
+    parser.add_argument("--har-hunt", dest="har_hunt", action="store_true", default=False, help="Threat-hunt captured or supplied HAR archive through RFCHunt detectors, Module 21 REA & optional redacted LLM")
+    parser.add_argument("--no-har-hunt", dest="no_har_hunt", action="store_true", default=False, help="Skip automatic HarThreatHunter analysis after CDP / --proxy HAR capture")
+    parser.add_argument("--har-llm", dest="har_llm", action="store_true", default=False, help="Enable secret-redacted LLM-assisted correlation during HAR Threat Hunting (strictly UNRESOLVED / LLM_HEURISTIC capped)")
+    parser.add_argument("--no-har-llm", dest="har_llm", action="store_false", help="Disable LLM-assisted correlation during HAR Threat Hunting")
     parser.add_argument("--import-openapi", dest="import_openapi", type=str, default=None, help="Import OpenAPI/Swagger spec into AssetGraph")
     parser.add_argument("--scope-file", dest="scope_file", type=str, default=None, help="Path to YAML/JSON allow/deny scope rules")
     parser.add_argument("--approval-mode", dest="approval_mode", choices=["policy", "prompt", "deny"], default="policy", help="Approval gate mode (policy|prompt|deny)")

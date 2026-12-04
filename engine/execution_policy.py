@@ -1308,6 +1308,8 @@ class ScannerTask(str, Enum):
     RFC_PROBE_GENERATOR = "rfc_probe_generator"
     DISCOVERY_CASCADE = "discovery_cascade"
     REA_SURFACE = "rea_surface"
+    KITESURF_CDP = "kitesurf_cdp"
+    HAR_HUNTER = "har_hunter"
 
 
 class ActionType(str, Enum):

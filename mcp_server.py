@@ -617,6 +617,10 @@ class TerminatorMCPServer:
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default, zero HackerOne bounty gates) or 'hackerone' (enforces all 5 HackerOne gates + HIGH/CRITICAL floor + pre-hunt email RL ingestion)"},
                         "program_meta": {"type": "object", "description": "Optional HackerOne program metadata (used when scan_profile='hackerone')"},
                         "policy_text": {"type": "string", "description": "Optional HackerOne program RoE/policy text (used when scan_profile='hackerone')"},
+                        "kitesurf_cdp_url": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint for stateless JS-rendered crawl"},
+                        "har_path": {"type": "string", "description": "Optional existing HAR 1.2 file path to threat-hunt"},
+                        "har_output_path": {"type": "string", "description": "Optional output path for captured HAR 1.2 archive"},
+                        "enable_har_hunt": {"type": "boolean", "default": True, "description": "Run HarThreatHunter on captured/supplied HAR archives"},
                     },
                 },
             },
@@ -1692,6 +1696,57 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "kitesurf_cdp_crawl",
+                "description": (
+                    "[Stateless Cloudflare Kitesurf CDP Crawl & HAR Capture] Connects to an existing "
+                    "Kitesurf / DevTools CDP endpoint for stateless JS-rendered DOM/script/link inspection "
+                    "and optional HAR 1.2 export + HarThreatHunter analysis without launching local Chromium."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target_url": {"type": "string", "description": "Target HTTP(S) URL to inspect"},
+                        "cdp_url": {"type": "string", "description": "Kitesurf CDP WebSocket or HTTP endpoint (or set RFCHUNT_KITESURF_CDP_URL)"},
+                        "auth_token": {"type": "string", "description": "Optional Bearer token for Kitesurf CDP WebSocket upgrade"},
+                        "authorized": {"type": "boolean", "default": False},
+                        "timeout_sec": {"type": "number", "default": 15.0},
+                        "settle_ms": {"type": "integer", "default": 800},
+                        "capture_har": {"type": "boolean", "default": True},
+                        "har_output_path": {"type": "string", "description": "Optional output path for HAR 1.2 file"},
+                        "run_har_hunt": {"type": "boolean", "default": False, "description": "Run HarThreatHunter on captured HAR"},
+                        "enable_rea": {"type": "boolean", "default": True},
+                        "enable_llm": {"type": "boolean", "default": False},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                    },
+                    "required": ["target_url"],
+                },
+            },
+            {
+                "name": "har_threat_hunt",
+                "description": (
+                    "[HAR 1.2 Threat Hunter (Detectors + Module 21 REA + Redacted LLM)] Analyzes a "
+                    "captured or supplied HAR 1.2 archive through deterministic security detectors, Module 21 REA "
+                    "on JS/HTML/source-map payloads, optional secret-redacted LLM correlation (UNRESOLVED/LLM_HEURISTIC capped), "
+                    "and lossless ScanAccuracyGate JSON/SARIF reporting."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "har_path": {"type": "string", "description": "Path to HAR 1.2 JSON file"},
+                        "folder": {"type": "string", "description": "Alias for har_path"},
+                        "reports_dir": {"type": "string", "default": "reports"},
+                        "output_dir": {"type": "string", "description": "Alias for reports_dir"},
+                        "enable_rea": {"type": "boolean", "default": True},
+                        "enable_llm": {"type": "boolean", "default": False},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "program_meta": {"type": "object"},
+                        "policy_text": {"type": "string"},
+                        "write_reports": {"type": "boolean", "default": True},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -2142,6 +2197,29 @@ class TerminatorMCPServer:
             if remote_host is None and targets_arg is None:
                 TargetAuthorizationGate.check_rate_limit()
 
+            kitesurf_cdp_url_arg = self._parse_strict_str(args, "kitesurf_cdp_url", None, allow_empty=True) or None
+            kitesurf_token_arg = self._parse_strict_str(args, "kitesurf_token", None, allow_empty=True) or None
+            kitesurf_url_arg = self._parse_strict_str(args, "kitesurf_url", None, allow_empty=True) or None
+            if kitesurf_cdp_url_arg or kitesurf_url_arg:
+                from engine.kitesurf_cdp import _validate_url_and_policy as _mcp_validate_ks_url
+
+                if kitesurf_cdp_url_arg:
+                    _mcp_validate_ks_url(
+                        kitesurf_cdp_url_arg,
+                        allowed_schemes=("ws", "wss", "http", "https"),
+                        authorized=authorized,
+                        rationale="Validate MCP Kitesurf CDP endpoint before unified scan",
+                        label="Kitesurf CDP endpoint",
+                    )
+                if kitesurf_url_arg:
+                    _mcp_validate_ks_url(
+                        kitesurf_url_arg,
+                        allowed_schemes=("http", "https"),
+                        authorized=authorized,
+                        rationale="Validate MCP Kitesurf target URL before unified scan",
+                        label="Kitesurf target",
+                    )
+
             resolved_repo = None
             resolved_path = path
             if repo or path or (not remote_host and not targets_arg):
@@ -2215,6 +2293,13 @@ class TerminatorMCPServer:
                     scan_profile=eff_scan_profile,
                     program_meta=raw_program_meta,
                     policy_text=policy_text_arg,
+                    kitesurf_cdp_url=kitesurf_cdp_url_arg,
+                    kitesurf_token=kitesurf_token_arg,
+                    kitesurf_url=kitesurf_url_arg,
+                    har_path=self._parse_strict_str(args, "har_path", None, allow_empty=True) or None,
+                    har_output_path=self._parse_strict_str(args, "har_output_path", None, allow_empty=True) or None,
+                    enable_har_hunt=bool(self._parse_strict_bool(args, "enable_har_hunt", True)),
+                    har_enable_llm=bool(self._parse_strict_bool(args, "har_enable_llm", False)),
                 )
 
         elif name == "run_ensemble_scan":
@@ -3778,6 +3863,115 @@ class TerminatorMCPServer:
                 no_docker=no_docker,
                 max_turns=max_turns,
             )
+
+        elif name == "kitesurf_cdp_crawl":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.kitesurf_cdp import KitesurfClient, KitesurfConfig
+
+            target_url = self._parse_strict_str(args, "target_url", None, allow_empty=False)
+            if not target_url:
+                raise ValueError("Parameter 'target_url' is required and must be a non-empty URL.")
+            cdp_url = self._parse_strict_str(args, "cdp_url", None, allow_empty=True) or None
+            auth_token = self._parse_strict_str(args, "auth_token", None, allow_empty=True) or None
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            timeout_sec = float(self._parse_strict_float(args, "timeout_sec", 15.0, min_val=0.5, max_val=120.0) or 15.0)
+            settle_ms = int(self._parse_strict_int(args, "settle_ms", 800, min_val=0, max_val=30000) or 800)
+            capture_har = bool(self._parse_strict_bool(args, "capture_har", True))
+            har_output_path = self._parse_strict_str(args, "har_output_path", None, allow_empty=True) or None
+            run_har_hunt = bool(self._parse_strict_bool(args, "run_har_hunt", False))
+            enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
+            enable_llm = bool(self._parse_strict_bool(args, "enable_llm", False))
+            output_dir = self._parse_strict_str(args, "output_dir", "reports", allow_empty=False) or "reports"
+            from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
+
+            raw_scan_profile = self._parse_strict_str(args, "scan_profile", None)
+            eff_scan_profile = _mcp_resolve_scan_profile(raw_scan_profile)
+
+            cfg = KitesurfConfig(
+                cdp_url=cdp_url,
+                auth_token=auth_token,
+                authorized=authorized,
+                timeout_sec=timeout_sec,
+                settle_ms=settle_ms,
+                capture_har=capture_har,
+                har_output_path=har_output_path,
+            )
+            with _suppress_stdout_to_stderr():
+                crawl_res = KitesurfClient(cfg).crawl(target_url)
+                out: Dict[str, Any] = crawl_res.to_dict()
+                if run_har_hunt and crawl_res.status == "completed" and (crawl_res.har_path or crawl_res.har_dict is not None):
+                    from engine.har_threat_hunter import HarThreatHunter
+
+                    hunter = HarThreatHunter(
+                        db=self.db,
+                        reports_dir=output_dir,
+                        scan_profile=eff_scan_profile,
+                        enable_rea=enable_rea,
+                        enable_llm=enable_llm,
+                    )
+                    if crawl_res.har_path and os.path.isfile(crawl_res.har_path):
+                        out["har_threat_hunt"] = hunter.analyze_har(crawl_res.har_path, write_reports=True)
+                    elif crawl_res.har_dict is not None:
+                        out["har_threat_hunt"] = hunter.analyze_har_dict(
+                            crawl_res.har_dict,
+                            source_label=target_url,
+                            write_reports=True,
+                        )
+            return out
+
+        elif name == "har_threat_hunt":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.har_threat_hunter import HarThreatHunter
+            from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
+
+            har_path = (
+                self._parse_strict_str(args, "har_path", None, allow_empty=False)
+                if args.get("har_path") is not None
+                else None
+            ) or (
+                self._parse_strict_str(args, "folder", None, allow_empty=False)
+                if args.get("folder") is not None
+                else None
+            ) or (
+                self._parse_strict_str(args, "path", None, allow_empty=False)
+                if args.get("path") is not None
+                else None
+            )
+            if not har_path:
+                raise ValueError("Parameter 'har_path' (or 'folder') is required and must be a non-empty file path.")
+
+            reports_dir = (
+                self._parse_strict_str(args, "reports_dir", None, allow_empty=True)
+                or self._parse_strict_str(args, "output_dir", "reports", allow_empty=True)
+                or "reports"
+            )
+            enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
+            enable_llm = bool(self._parse_strict_bool(args, "enable_llm", False))
+            write_reports = bool(self._parse_strict_bool(args, "write_reports", True))
+            raw_scan_profile = self._parse_strict_str(args, "scan_profile", None)
+            raw_program_meta = args.get("program_meta")
+            if raw_program_meta is not None and not isinstance(raw_program_meta, dict):
+                raise ValueError("Parameter 'program_meta' must be an object.")
+            policy_text_arg = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
+            eff_scan_profile = _mcp_resolve_scan_profile(
+                raw_scan_profile,
+                program_meta=raw_program_meta,
+                policy_text=policy_text_arg,
+            )
+
+            with _suppress_stdout_to_stderr():
+                hunter = HarThreatHunter(
+                    db=self.db,
+                    reports_dir=reports_dir,
+                    scan_profile=eff_scan_profile,
+                    program_meta=raw_program_meta,
+                    policy_text=policy_text_arg,
+                    enable_rea=enable_rea,
+                    enable_llm=enable_llm,
+                )
+                return hunter.analyze_har(har_path, write_reports=write_reports)
 
         raise ValueError(f"Unknown tool: {name}")
 

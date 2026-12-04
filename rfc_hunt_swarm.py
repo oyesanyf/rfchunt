@@ -2202,6 +2202,8 @@ from engine.cli_cmd_scanners import (  # noqa: E402
     cmd_ensemble,
     cmd_formal,
     cmd_fuzz_bridge,
+    cmd_har_hunt,
+    cmd_kitesurf,
     cmd_mantis,
     cmd_poc,
     cmd_poe_verify,

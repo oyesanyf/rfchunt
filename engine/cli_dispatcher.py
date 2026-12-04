@@ -70,9 +70,10 @@ _OPS_CMDS = frozenset({
 })
 _SCANNER_CMDS = frozenset({
     "cmd_aiscan", "cmd_all", "cmd_artex", "cmd_artex_loop", "cmd_call_graph_slice",
-    "cmd_deep_audit", "cmd_ensemble", "cmd_formal", "cmd_fuzz_bridge", "cmd_mantis",
-    "cmd_poc", "cmd_poe_verify", "cmd_verify_evidence", "cmd_replicator_shield", "cmd_replicator_harness", "cmd_prompt_smuggle", "cmd_raptor",
-    "cmd_sandbox_invariants", "cmd_stride",
+    "cmd_deep_audit", "cmd_ensemble", "cmd_formal", "cmd_fuzz_bridge", "cmd_har_hunt",
+    "cmd_kitesurf", "cmd_mantis", "cmd_poc", "cmd_poe_verify", "cmd_proxy_har_capture",
+    "cmd_verify_evidence", "cmd_replicator_shield", "cmd_replicator_harness",
+    "cmd_prompt_smuggle", "cmd_raptor", "cmd_sandbox_invariants", "cmd_stride",
 })
 _PIPELINE_CMDS = frozenset({
     "cmd_archive", "cmd_auto", "cmd_caldera", "cmd_cascade", "cmd_chains", "cmd_chunk",
@@ -114,6 +115,7 @@ _MODE_ALIASES = {
     "cbom": "pqc-cbom",
     "quantum": "pqc-cbom",
     "quantum-scan": "pqc-cbom",
+    "har_hunt": "har-hunt",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -143,6 +145,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "verify_repair_python", "list_arxiv_detectors", "list_last30days_skills",
     "art_status", "art_sync_gmail", "art_export_replay", "art_export_bundle", "art_train",
     "art_gmail_auth",
+    "kitesurf_crawl", "kitesurf_cdp", "har_path", "har_out", "capture_har", "har_hunt",
 )
 
 
@@ -233,6 +236,28 @@ def _dispatch_dry_run(
         a == "--port" or a.startswith("--port=") for a in raw_argv
     )
     _effective_dry_mode = active_mode
+    _has_repo_or_deep_for_proxy = bool(
+        getattr(args, "repo", None)
+        or getattr(args, "path", None)
+        or getattr(args, "deep_audit", False)
+        or getattr(args, "live_proxy_fuzz", False)
+        or getattr(args, "trust_boundary_review", False)
+        or getattr(args, "coverage_fuzz", False)
+    )
+    _is_case_b_proxy_capture = (
+        bool(getattr(args, "proxy_target", None))
+        and not getattr(args, "run_all_scans", False)
+        and not explicit_mode_given
+        and not _has_repo_or_deep_for_proxy
+        and (
+            _has_host_for_dry
+            or _has_port_for_dry
+            or bool(getattr(args, "kitesurf_cdp", None))
+            or bool(getattr(args, "kitesurf_url", None))
+            or bool(getattr(args, "capture_har", False))
+            or bool(getattr(args, "har_out", None))
+        )
+    )
     if (
         not explicit_mode_given
         and not _has_host_for_dry
@@ -253,6 +278,13 @@ def _dispatch_dry_run(
         args.host = None
         if not _has_port_for_dry and getattr(args, "port", 5006) in (443, 5006):
             args.port = None
+    elif not explicit_mode_given and not getattr(args, "run_all_scans", False) and not _is_case_b_proxy_capture:
+        if getattr(args, "kitesurf_crawl", False) or (
+            getattr(args, "kitesurf_cdp", None) and not getattr(args, "proxy_target", None)
+        ):
+            _effective_dry_mode = "kitesurf"
+        elif (getattr(args, "har_path", None) or getattr(args, "har_hunt", False)) and not getattr(args, "proxy_target", None):
+            _effective_dry_mode = "har-hunt"
     _resolve_swarm_attr("cmd_dry_run_plan", cmd_dry_run_plan)(
         args,
         active_mode=_effective_dry_mode,
@@ -507,6 +539,52 @@ def _dispatch_mode_commands(
         and not explicit_mode_given
     ):
         _dispatch_lazy_cmd("cmd_poc", args)
+        return True, has_port_flag, has_host_flag
+
+    has_repo_or_deep = bool(
+        getattr(args, "repo", None)
+        or getattr(args, "path", None)
+        or getattr(args, "deep_audit", False)
+        or getattr(args, "live_proxy_fuzz", False)
+        or getattr(args, "trust_boundary_review", False)
+        or getattr(args, "coverage_fuzz", False)
+    )
+    has_live_http_target = (
+        has_host_flag
+        or has_port_flag
+        or bool(getattr(args, "kitesurf_cdp", None))
+        or bool(getattr(args, "kitesurf_url", None))
+    )
+    has_har_capture_intent = bool(
+        getattr(args, "capture_har", False) or getattr(args, "har_out", None)
+    )
+
+    if (
+        bool(getattr(args, "proxy_target", None))
+        and not getattr(args, "run_all_scans", False)
+        and active_mode not in ("all", "all_scans", "deep-audit", "deep_audit", "proxy")
+        and not has_repo_or_deep
+        and (has_live_http_target or has_har_capture_intent)
+    ):
+        _dispatch_lazy_cmd("cmd_proxy_har_capture", args, check_main_shim=(caller_profile == "main"))
+        return True, has_port_flag, has_host_flag
+
+    if active_mode == "kitesurf" or (
+        (bool(getattr(args, "kitesurf_crawl", False)) or bool(getattr(args, "kitesurf_cdp", None)))
+        and not getattr(args, "run_all_scans", False)
+        and active_mode not in ("all", "all_scans", "deep-audit", "deep_audit", "proxy")
+        and not explicit_mode_given
+    ):
+        _dispatch_lazy_cmd("cmd_kitesurf", args, check_main_shim=(caller_profile == "main"))
+        return True, has_port_flag, has_host_flag
+
+    if active_mode == "har-hunt" or (
+        (bool(getattr(args, "har_path", None)) or bool(getattr(args, "har_hunt", False)))
+        and not getattr(args, "run_all_scans", False)
+        and active_mode not in ("all", "all_scans", "deep-audit", "deep_audit", "proxy")
+        and not explicit_mode_given
+    ):
+        _dispatch_lazy_cmd("cmd_har_hunt", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
     if active_mode in ("deep-audit", "deep_audit") or (

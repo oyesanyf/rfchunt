@@ -661,8 +661,48 @@ def cmd_dry_run_plan(
         )
     if getattr(args, "enable_phi", False) or active_mode == "phi":
         planned_modules.append("Module-22-PhiScanner(Presidio+GLiNER+RedactX-v3)")
-    if getattr(args, "deep_audit", False) or active_mode in ("deep-audit", "deep_audit") or getattr(args, "proxy_target", None):
+
+    _dry_explicit_dests = set(getattr(args, "_explicit_cli_dests", set()) or ())
+    _dry_has_host = "host" in _dry_explicit_dests or any(
+        a in ("--host", "--target") or a.startswith(("--host=", "--target=")) for a in raw_argv
+    )
+    _dry_has_port = "port" in _dry_explicit_dests or any(
+        a == "--port" or a.startswith("--port=") for a in raw_argv
+    )
+    _dry_has_repo_or_deep = bool(
+        getattr(args, "repo", None)
+        or getattr(args, "path", None)
+        or getattr(args, "deep_audit", False)
+        or getattr(args, "live_proxy_fuzz", False)
+        or getattr(args, "trust_boundary_review", False)
+        or getattr(args, "coverage_fuzz", False)
+        or active_mode in ("deep-audit", "deep_audit")
+    )
+    _dry_is_live_proxy_capture = (
+        bool(getattr(args, "proxy_target", None))
+        and not _dry_has_repo_or_deep
+        and (
+            _dry_has_host
+            or _dry_has_port
+            or bool(getattr(args, "kitesurf_cdp", None))
+            or bool(getattr(args, "kitesurf_url", None))
+            or bool(getattr(args, "capture_har", False))
+            or bool(getattr(args, "har_out", None))
+        )
+    )
+    if _dry_is_live_proxy_capture:
+        planned_modules.append("ProxyHarCapture+HarThreatHunter")
+    elif getattr(args, "deep_audit", False) or active_mode in ("deep-audit", "deep_audit") or getattr(args, "proxy_target", None):
         planned_modules.append("DeepRepoAudit(TrustBoundary+LoopbackProxy+CoverageFuzz)")
+
+    if active_mode == "kitesurf" or getattr(args, "kitesurf_crawl", False) or getattr(args, "kitesurf_cdp", None):
+        planned_modules.append("KitesurfCDPClient(StatelessCDP+HAR)")
+    if (
+        active_mode in ("har-hunt", "har_hunt")
+        or getattr(args, "har_path", None)
+        or getattr(args, "har_hunt", False)
+    ) and not _dry_is_live_proxy_capture:
+        planned_modules.append("HarThreatHunter(Deterministic+REA+OptionalRedactedLLM)")
     if getattr(args, "enable_poc", False):
         planned_modules.append("PoCVerifier")
     if getattr(args, "enable_hackerone", False) or active_mode in ("hackerone", "hackone"):
@@ -720,6 +760,14 @@ def cmd_dry_run_plan(
     except Exception:
         pass
 
+    _sanitized_kitesurf_cdp = None
+    if getattr(args, "kitesurf_cdp", None):
+        try:
+            from engine.kitesurf_cdp import sanitize_cdp_endpoint
+            _sanitized_kitesurf_cdp = sanitize_cdp_endpoint(str(args.kitesurf_cdp)) or None
+        except Exception:
+            _sanitized_kitesurf_cdp = None
+
     plan: Dict[str, Any] = {
         "status": "dry_run_plan_ready",
         "dry_run": True,
@@ -730,6 +778,9 @@ def cmd_dry_run_plan(
         "target_port": getattr(args, "port", None),
         "target_tls": bool(getattr(args, "tls", False)),
         "targets": list(targets),
+        "kitesurf_cdp": _sanitized_kitesurf_cdp,
+        "har_path": getattr(args, "har_path", None),
+        "har_out": getattr(args, "har_out", None),
         "llm_backend": llm_backend_plan,
         "authorization_checks": auth_checks,
         "request_hygiene": {
