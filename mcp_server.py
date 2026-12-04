@@ -1747,6 +1747,74 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "run_autonomous_24x7_cycle",
+                "description": (
+                    "[24/7 Autonomous Hunter (Zero-Cost ModelFusion + REA + HAR + Zero-Violation Gate + 24h Cooldown + Auto-Free-Memory)] "
+                    "Executes one or more bounded cycles (or dry_run plan) of RFCHunt's 24/7 autonomous hunt -> violation-check -> "
+                    "policy-gated submit -> cooldown -> adaptive memory reclamation loop."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository folder to audit (alias for repo)"},
+                        "repo": {"type": "string", "description": "Local repository path to audit"},
+                        "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
+                        "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
+                        "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
+                        "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
+                        "target_urls": {"type": "array", "items": {"type": "string"}, "description": "Authorized target URLs for Kitesurf/proxy HAR capture"},
+                        "authorized": {"type": "boolean", "default": False},
+                        "enable_rea": {"type": "boolean", "default": True},
+                        "enable_har_llm": {"type": "boolean", "default": True},
+                        "submission_mode": {"type": "string", "enum": ["draft_only", "auto_submit_clean"], "default": "draft_only"},
+                        "pre_authorized_submit": {"type": "boolean", "default": False},
+                        "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
+                        "cool_off_mode": {"type": "boolean", "default": False},
+                        "max_cycles": {"type": "integer", "default": 1, "minimum": 1, "maximum": 10},
+                        "submit_cooldown_sec": {"type": "number", "default": 86400.0},
+                        "max_submissions_per_24h": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
+                        "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
+                        "ollama_unload_policy": {"type": "string", "enum": ["auto", "always", "on_pressure", "never"], "default": "auto"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "dry_run": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "autonomous_24x7_status",
+                "description": (
+                    "[24/7 Autonomous Hunter Status] Returns persisted 24/7 daemon state, rolling 24h submission "
+                    "cooldown countdown, violation circuit breaker status, and adaptive host memory tier."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
+                    },
+                },
+            },
+            {
+                "name": "reclaim_runtime_memory",
+                "description": (
+                    "[Adaptive Auto-Free-Memory Reclaimer] Inspects host RAM/VRAM/RSS (scaling across 8 GB laptops "
+                    "to 64 GB+ workstations) and runs GC, OS heap/working-set trim, SQLite shrink, temp/HAR pruning, "
+                    "and optional local Ollama model eviction (keep_alive=0)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string", "default": "mcp_manual_reclaim"},
+                        "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
+                        "ollama_unload_policy": {"type": "string", "enum": ["auto", "always", "on_pressure", "never"], "default": "auto"},
+                        "entering_cooldown": {"type": "boolean", "default": False},
+                        "force_unload_ollama": {"type": "boolean", "default": False},
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -3972,6 +4040,124 @@ class TerminatorMCPServer:
                     enable_llm=enable_llm,
                 )
                 return hunter.analyze_har(har_path, write_reports=write_reports)
+
+        elif name == "run_autonomous_24x7_cycle":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from pathlib import Path as _Path
+            from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+            from engine.hackerone_porter import is_cool_off_env_enabled
+
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            repo_arg = self._parse_strict_str(args, "repo", None, allow_empty=True) or folder_arg
+            local_repos = [os.path.abspath(repo_arg)] if repo_arg else []
+            programs = self._parse_str_list(args, "programs", None) or []
+            har_watch_dir = self._parse_strict_str(args, "har_watch_dir", None, allow_empty=True) or None
+            har_path = self._parse_strict_str(args, "har_path", None, allow_empty=True) or None
+            kitesurf_cdp = self._parse_strict_str(args, "kitesurf_cdp", None, allow_empty=True) or None
+            target_urls = self._parse_str_list(args, "target_urls", None) or []
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
+            enable_har_llm = bool(self._parse_strict_bool(args, "enable_har_llm", True))
+            sub_mode = self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only"
+            pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
+            delivery_mode = self._parse_strict_str(args, "delivery_mode", "api") or "api"
+            cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False)) or is_cool_off_env_enabled()
+            max_cycles = int(self._parse_strict_int(args, "max_cycles", 1, min_val=1, max_val=10) or 1)
+            raw_cd = self._parse_strict_float(args, "submit_cooldown_sec", 86400.0, min_val=0.0)
+            submit_cooldown_sec = 86400.0 if raw_cd is None else float(raw_cd)
+            max_sub_24h = int(self._parse_strict_int(args, "max_submissions_per_24h", 1, min_val=1, max_val=20) or 1)
+            mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
+            unload_pol = self._parse_strict_str(args, "ollama_unload_policy", "auto") or "auto"
+            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+
+            if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
+                raise PermissionError("Refusing auto_submit_clean without pre_authorized_submit=True.")
+            if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
+                raise PermissionError("Refusing auto_submit_clean while cool-off lock is active.")
+
+            out_base = _Path(out_dir)
+            cfg = Autonomous24x7Config(
+                output_dir=str(out_base / "autonomous_24x7"),
+                hackerone_output_dir=str(out_base / "hackerone"),
+                programs=programs,
+                local_repos=local_repos,
+                har_watch_dir=har_watch_dir,
+                har_files=[har_path] if har_path else [],
+                kitesurf_cdp=kitesurf_cdp,
+                target_urls=target_urls,
+                authorized=authorized,
+                enable_rea=enable_rea,
+                enable_har_llm=enable_har_llm,
+                force_ollama=True,
+                cool_off_mode=cool_off,
+                submission_mode=sub_mode,
+                pre_authorized_submit=pre_auth,
+                delivery_mode=delivery_mode,
+                max_cycles=max_cycles,
+                cycle_interval_sec=0.0,
+                submit_cooldown_sec=submit_cooldown_sec,
+                max_submissions_per_24h=max_sub_24h,
+                memory_tier=mem_tier,
+                ollama_unload_policy=unload_pol,
+                dry_run=dry_run,
+            )
+            with _suppress_stdout_to_stderr():
+                hunter = Autonomous24x7Hunter(cfg)
+                if dry_run:
+                    return hunter.build_dry_run_plan()
+                return hunter.run_forever()
+
+        elif name == "autonomous_24x7_status":
+            self._reject_shell_execution(args)
+            from pathlib import Path as _Path
+            from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+
+            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
+            out_base = _Path(out_dir)
+            cfg = Autonomous24x7Config(
+                output_dir=str(out_base / "autonomous_24x7"),
+                hackerone_output_dir=str(out_base / "hackerone"),
+                memory_tier=mem_tier,
+            )
+            return Autonomous24x7Hunter(cfg).get_status()
+
+        elif name == "reclaim_runtime_memory":
+            self._reject_shell_execution(args)
+            from pathlib import Path as _Path
+            from engine.memory_reclaimer import MemoryReclaimer
+
+            reason = self._parse_strict_str(args, "reason", "mcp_manual_reclaim") or "mcp_manual_reclaim"
+            mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
+            unload_pol = self._parse_strict_str(args, "ollama_unload_policy", "auto") or "auto"
+            entering_cd = bool(self._parse_strict_bool(args, "entering_cooldown", False))
+            force_unload = bool(self._parse_strict_bool(args, "force_unload_ollama", False))
+            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
+            out_base = _Path(out_dir)
+            reclaimer = MemoryReclaimer(
+                tier_override=mem_tier,
+                ollama_unload_policy=unload_pol,
+                sqlite_paths=(
+                    self.db_path,
+                    out_base / "hackerone" / "hackerone_tickets.db",
+                    out_base / "autonomous_24x7" / "autonomous_24x7.db",
+                ),
+                har_dir=(out_base / "autonomous_24x7" / "captured_hars"),
+            )
+            rep = reclaimer.reclaim(
+                reason=reason,
+                entering_cooldown=entering_cd,
+                force_unload_ollama=force_unload,
+                dry_run=dry_run,
+            ).to_dict()
+            return {
+                "status": rep.get("status", "reclaimed"),
+                "adaptive_policy": reclaimer.policy.to_dict(),
+                "report": rep,
+            }
 
         raise ValueError(f"Unknown tool: {name}")
 

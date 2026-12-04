@@ -1,0 +1,319 @@
+"""
+Tests for Adaptive Auto-Free-Memory & Ollama Reclamation Engine
+(`engine/memory_reclaimer.py` and `ollama_manager.py`).
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Dict, List
+
+import pytest
+
+from engine.memory_reclaimer import (
+    MemoryReclaimer,
+    ReclaimPolicy,
+    get_process_rss_mb,
+    prune_ephemeral_artifacts,
+    shrink_sqlite_db,
+)
+from ollama_manager import (
+    OllamaLifecycleManager,
+    compute_adaptive_memory_profile,
+)
+
+
+def test_adaptive_memory_profile_scales_from_8gb_laptop_to_128gb_workstation() -> None:
+    prof_8 = compute_adaptive_memory_profile(total_ram_gb=8.0, free_ram_gb=3.0, free_vram_mb=0.0)
+    assert prof_8["tier"] == "constrained"
+    assert prof_8["unload_ollama_after_cycle"] is True
+    assert prof_8["max_loaded_models"] == 1
+    assert prof_8["ollama_keep_alive"] == "0"
+
+    prof_16 = compute_adaptive_memory_profile(total_ram_gb=16.0, free_ram_gb=10.0, free_vram_mb=0.0)
+    assert prof_16["tier"] == "standard"
+    assert prof_16["unload_ollama_after_cycle"] is False
+    assert prof_16["unload_ollama_on_cooldown"] is True
+    assert prof_16["max_loaded_models"] == 2
+
+    prof_32 = compute_adaptive_memory_profile(total_ram_gb=32.0, free_ram_gb=24.0, free_vram_mb=0.0)
+    assert prof_32["tier"] == "high_memory"
+    assert prof_32["max_loaded_models"] == 3
+    assert prof_32["num_parallel"] == 3
+    assert prof_32["recommended_qwen_model"] == "qwen2.5:14b"
+
+    prof_128 = compute_adaptive_memory_profile(total_ram_gb=128.0, free_ram_gb=96.0, free_vram_mb=24576.0)
+    assert prof_128["tier"] == "workstation"
+    assert prof_128["max_loaded_models"] == 3
+    assert prof_128["num_parallel"] == 4
+    assert prof_128["recommended_qwen_model"] == "qwen2.5:32b"
+    assert prof_128["unload_ollama_after_cycle"] is False
+    assert prof_128["unload_ollama_on_cooldown"] is True
+    assert prof_128["max_retained_har_files"] == 50
+    assert prof_128["max_process_rss_mb"] >= 4096.0
+
+
+def test_smart_ollama_unload_policy_for_high_memory_vs_constrained() -> None:
+    # 64 GB workstation with abundant free RAM
+    ws_unloads: List[str] = []
+    ws_reclaimer = MemoryReclaimer(
+        memory_probe_fn=lambda: (64.0, 48.0, 24576.0),
+        rss_probe_fn=lambda: 512.0,
+        os_trim_fn=lambda: (True, "mock_trim"),
+        ollama_unload_fn=lambda ep: (ws_unloads.append(ep) or {"status": "unloaded", "unloaded_models": ["qwen2.5:32b"]}),
+    )
+    assert ws_reclaimer.policy.tier == "workstation"
+    snap_normal = ws_reclaimer.inspect_memory()
+    assert snap_normal.pressure_level == "normal"
+    # Rapid back-to-back cycle on workstation keeps models warm
+    assert ws_reclaimer.should_unload_ollama(snap_normal, entering_cooldown=False) is False
+    # Entering cooldown sleep unloads models to keep 24/7 workstation clean
+    assert ws_reclaimer.should_unload_ollama(snap_normal, entering_cooldown=True) is True
+
+    # Under elevated RSS pressure on workstation -> auto-unloads!
+    ws_pressure = MemoryReclaimer(
+        memory_probe_fn=lambda: (64.0, 5.0, 0.0),
+        rss_probe_fn=lambda: 2048.0,
+        os_trim_fn=lambda: (True, "mock_trim"),
+        ollama_unload_fn=lambda ep: {"status": "unloaded", "unloaded_models": ["gemma"]},
+    )
+    snap_elev = ws_pressure.inspect_memory()
+    assert snap_elev.pressure_level == "elevated"
+    assert ws_pressure.should_unload_ollama(snap_elev, entering_cooldown=False) is True
+
+    # 8 GB constrained laptop -> unloads after every single cycle
+    low_reclaimer = MemoryReclaimer(
+        memory_probe_fn=lambda: (8.0, 3.2, 0.0),
+        rss_probe_fn=lambda: 220.0,
+        os_trim_fn=lambda: (True, "mock_trim"),
+    )
+    assert low_reclaimer.policy.tier == "constrained"
+    snap_low = low_reclaimer.inspect_memory()
+    assert low_reclaimer.should_unload_ollama(snap_low, entering_cooldown=False) is True
+
+    # Explicit "never" policy suppresses non-forced unload
+    never_rec = MemoryReclaimer(
+        memory_probe_fn=lambda: (8.0, 3.0, 0.0),
+        rss_probe_fn=lambda: 200.0,
+        ollama_unload_policy="never",
+    )
+    assert never_rec.should_unload_ollama(never_rec.inspect_memory(), entering_cooldown=True) is False
+    assert never_rec.should_unload_ollama(never_rec.inspect_memory(), force=True) is True
+
+
+def test_reclaim_full_pipeline_gc_caches_sqlite_pruning_and_os_trim(tmp_path: Path) -> None:
+    # Create a real WAL SQLite DB
+    db_file = tmp_path / "state.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+    conn.executemany("INSERT INTO items (val) VALUES (?)", [("x" * 512,) for _ in range(50)])
+    conn.commit()
+    conn.close()
+
+    # Create stale & fresh temp dirs + unrelated dir
+    t_root = tmp_path / "tmp_root"
+    t_root.mkdir()
+    stale_dir = t_root / "rfchunt_h1_old_clone"
+    stale_dir.mkdir()
+    (stale_dir / "a.txt").write_text("old", encoding="utf-8")
+    old_ts = time.time() - 7200.0
+    os.utime(stale_dir, (old_ts, old_ts))
+
+    fresh_dir = t_root / "rfchunt_h1_fresh"
+    fresh_dir.mkdir()
+    unrelated_dir = t_root / "user_important_folder"
+    unrelated_dir.mkdir()
+    os.utime(unrelated_dir, (old_ts, old_ts))
+
+    # Create 5 HAR files, retain only 2
+    har_dir = tmp_path / "hars"
+    har_dir.mkdir()
+    base_t = time.time() - 1000.0
+    for idx in range(5):
+        hp = har_dir / f"cap_{idx}.har"
+        hp.write_text(json.dumps({"log": {"version": "1.2", "entries": []}}), encoding="utf-8")
+        os.utime(hp, (base_t + idx * 10, base_t + idx * 10))
+
+    rss_readings = iter([920.0, 610.0])
+    cleared_flag = {"hit": False}
+    ollama_calls: List[str] = []
+
+    def _clear_ok() -> None:
+        cleared_flag["hit"] = True
+
+    def _clear_broken() -> None:
+        raise RuntimeError("boom cache")
+
+    # Create cyclic garbage to verify GC runs
+    a: List[Any] = []
+    b: List[Any] = [a]
+    a.append(b)
+    del a, b
+
+    pol = ReclaimPolicy.for_hardware(
+        total_ram_gb=32.0,
+        free_ram_gb=20.0,
+        max_retained_har_files=2,
+    )
+    reclaimer = MemoryReclaimer(
+        policy=pol,
+        temp_root=t_root,
+        sqlite_paths=(db_file,),
+        har_dir=har_dir,
+        memory_probe_fn=lambda: (32.0, 20.0, 8192.0),
+        rss_probe_fn=lambda: next(rss_readings, 610.0),
+        os_trim_fn=lambda: (True, "mock_win32_trim"),
+        ollama_unload_fn=lambda ep: (ollama_calls.append(ep) or {"status": "unloaded", "unloaded_models": ["gemma4:12b"]}),
+    )
+    reclaimer.register_cache_clearer("ok_cache", _clear_ok)
+    reclaimer.register_cache_clearer("broken_cache", _clear_broken)
+
+    # Dry run first -> zero mutations!
+    dry_rep = reclaimer.reclaim(reason="test_dry", entering_cooldown=True, dry_run=True)
+    assert dry_rep.status == "dry_run"
+    assert stale_dir.exists()
+    assert len(list(har_dir.glob("*.har"))) == 5
+    assert cleared_flag["hit"] is False
+    assert ollama_calls == []
+
+    # Real reclaim -> frees everything cleanly!
+    rss_readings = iter([920.0, 610.0])
+    rep = reclaimer.reclaim(reason="test_real", entering_cooldown=True, dry_run=False)
+    assert rep.status == "reclaimed"
+    assert rep.reclaimed_rss_mb == pytest.approx(310.0, abs=0.1)
+    assert rep.os_trim_applied is True
+    assert rep.os_trim_method == "mock_win32_trim"
+    assert cleared_flag["hit"] is True
+    assert "ok_cache" in rep.caches_cleared
+    assert str(db_file) in rep.sqlite_dbs_trimmed
+    assert rep.ollama_unload_triggered is True
+    assert len(ollama_calls) == 1
+    assert rep.temp_items_pruned == 1
+    assert not stale_dir.exists()
+    assert fresh_dir.exists()
+    assert unrelated_dir.exists()
+    assert rep.har_files_pruned == 3
+    remaining_hars = sorted(p.name for p in har_dir.glob("*.har"))
+    assert remaining_hars == ["cap_3.har", "cap_4.har"]
+    assert shrink_sqlite_db(tmp_path / "does_not_exist.db") is False
+    assert get_process_rss_mb() >= 0.0
+
+
+def test_prune_ephemeral_artifacts_refuses_system_dirs() -> None:
+    sys_path = Path("C:/Windows") if os.name == "nt" else Path("/etc")
+    t_cnt, h_cnt = prune_ephemeral_artifacts(temp_root=sys_path, har_dir=sys_path, max_retained_har=0, dry_run=False)
+    assert t_cnt == 0
+    assert h_cnt == 0
+
+
+def test_preflight_self_heals_and_detects_persistent_critical_pressure() -> None:
+    # Case A: starts elevated, recovers to normal after reclaim
+    ram_seq = iter([(16.0, 2.8, 0.0), (16.0, 2.8, 0.0), (16.0, 9.5, 0.0)])
+    rec_heal = MemoryReclaimer(
+        tier_override="standard",
+        memory_probe_fn=lambda: next(ram_seq, (16.0, 9.5, 0.0)),
+        rss_probe_fn=lambda: 300.0,
+        os_trim_fn=lambda: (True, "mock_trim"),
+        ollama_unload_fn=lambda ep: {"status": "unloaded", "unloaded_models": ["qwen2.5:7b"]},
+    )
+    pf_ok = rec_heal.preflight_check()
+    assert pf_ok["status"] == "reclaimed_ok"
+    assert pf_ok["can_proceed"] is True
+    assert pf_ok["reclaim_report"] is not None
+
+    # Case B: remains critically low even after forced Ollama unload -> pause cleanly!
+    forced_calls: List[str] = []
+    rec_crit = MemoryReclaimer(
+        tier_override="workstation",
+        memory_probe_fn=lambda: (64.0, 1.2, 0.0),
+        rss_probe_fn=lambda: 6000.0,
+        os_trim_fn=lambda: (True, "mock_trim"),
+        ollama_unload_fn=lambda ep: (forced_calls.append(ep) or {"status": "unloaded", "unloaded_models": ["m1"]}),
+    )
+    pf_crit = rec_crit.preflight_check()
+    assert pf_crit["status"] == "pressure_critical"
+    assert pf_crit["can_proceed"] is False
+    assert len(forced_calls) == 1
+
+
+def test_cycle_guard_reclaims_even_on_exception() -> None:
+    trimmed = {"count": 0}
+    rec = MemoryReclaimer(
+        memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+        rss_probe_fn=lambda: 200.0,
+        os_trim_fn=lambda: (trimmed.__setitem__("count", trimmed["count"] + 1) or True, "mock_trim"),
+    )
+    with pytest.raises(ValueError, match="cycle exploded"):
+        with rec.cycle_guard(reason="test_boom"):
+            raise ValueError("cycle exploded")
+    assert trimmed["count"] == 1
+    assert rec.get_status()["reclaim_count"] == 1
+
+
+def test_ollama_unload_models_respects_offline_and_sends_keep_alive_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Offline -> zero network calls
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    assert OllamaLifecycleManager.list_running_models(allow_in_tests=True) == []
+    res_off = OllamaLifecycleManager.unload_all_models(allow_in_tests=True)
+    assert res_off["status"] == "skipped_offline_or_test"
+
+    # Online mocked HTTP -> verifies GET /api/ps + POST /api/generate keep_alive=0
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    monkeypatch.delenv("RFCHUNT_AUTO_PULL_MODELS", raising=False)
+    posted_payloads: List[Dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, data: Dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._data = data
+
+        def json(self) -> Dict[str, Any]:
+            return self._data
+
+    def _fake_get(url: str, timeout: float = 0.4) -> _FakeResp:
+        assert url.endswith("/api/ps")
+        return _FakeResp(
+            200,
+            {
+                "models": [
+                    {"name": "qwen2.5:32b", "size": 20 * 1024 ** 3, "size_vram": 18 * 1024 ** 3},
+                    {"name": "huihui_ai/foundation-sec-abliterated:8b", "size": 5 * 1024 ** 3, "size_vram": 5 * 1024 ** 3},
+                ]
+            },
+        )
+
+    def _fake_post(url: str, json: Dict[str, Any], timeout: float = 5.0) -> _FakeResp:  # noqa: A002
+        assert url.endswith("/api/generate")
+        posted_payloads.append(dict(json))
+        return _FakeResp(200, {"done": True})
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "get", _fake_get)
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    res = OllamaLifecycleManager.unload_all_models(endpoint="http://127.0.0.1:11434", allow_in_tests=True)
+    assert res["status"] == "unloaded"
+    assert len(res["unloaded_models"]) == 2
+    assert all(p.get("keep_alive") == 0 for p in posted_payloads)
+    assert res["reclaimed_vram_estimate_mb"] > 20000.0
+    gc.collect()
+
+
+def test_real_os_rss_and_trim_do_not_crash() -> None:
+    """Executes real OS RSS probe and process working-set/heap trim without mocks."""
+    reclaimer = MemoryReclaimer()
+    snap = reclaimer.inspect_memory()
+    assert snap.total_ram_gb > 0.0
+    assert snap.free_ram_gb >= 0.0
+    assert snap.process_rss_mb > 0.0
+    rep = reclaimer.reclaim(reason="real_os_smoke", entering_cooldown=False, dry_run=False)
+    assert rep.status == "reclaimed"
+    assert rep.after.process_rss_mb >= 0.0
+    assert rep.duration_ms >= 0.0

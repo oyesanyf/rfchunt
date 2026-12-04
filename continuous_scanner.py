@@ -25,6 +25,7 @@ from engine.merkle_audit import MerkleAuditTrail
 from engine.exploit_exporter import ExploitExporter
 from engine.dashboard_generator import DashboardGenerator
 from engine.host_containment import HostContainmentManager
+from engine.memory_reclaimer import MemoryReclaimer
 
 
 class ContinuousFlawHunter:
@@ -84,6 +85,7 @@ class ContinuousFlawHunter:
         )
         self.merkle_audit = MerkleAuditTrail()
         self.containment = HostContainmentManager()
+        self.memory_reclaimer = MemoryReclaimer(sqlite_paths=(db_path,))
         if hasattr(self.research_engine, "publisher") and hasattr(self.research_engine.publisher, "containment_manager"):
             self.research_engine.publisher.containment_manager = self.containment
 
@@ -576,6 +578,20 @@ class ContinuousFlawHunter:
                             self.on_progress(f"[+] Forensic Evidence Report saved: {report_file}")
                             self.on_progress(f"[+] Full Run Log saved: {self.forensics.log_file}")
                             return confirmed_flaws
+
+            # Release per-RFC fragments & trim runtime memory for sustained 24/7 execution
+            try:
+                del rfc_text
+                del fragments
+                rec = self.memory_reclaimer.reclaim(reason=f"rfc_{rfc_num}_complete")
+                if rec.ollama_unload_triggered or rec.reclaimed_rss_mb > 1.0:
+                    self.on_progress(
+                        f"    [Auto-Memory Guard ({rec.memory_tier})]: rss={rec.after.process_rss_mb:.1f}MB "
+                        f"(delta={-rec.reclaimed_rss_mb:+.1f}MB), free_ram={rec.after.free_ram_gb:.2f}GB, "
+                        f"gc={rec.gc_collected_objects}"
+                    )
+            except Exception:
+                pass
 
         self.on_progress(f"\n[*] Continuous RFC scan cycle finished. Total flaws surfaced: {len(confirmed_flaws)}")
         self._print_scan_summary(scan_stats, confirmed_flaws)

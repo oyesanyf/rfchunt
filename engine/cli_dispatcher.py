@@ -31,9 +31,11 @@ from engine.cli_cmd_ops import (
     cmd_dry_run_plan,
     cmd_hackerone,
     cmd_hint,
+    cmd_hunt_24x7,
     cmd_list_terminators,
     cmd_phi,
     cmd_preflight,
+    cmd_reclaim_memory,
     cmd_serve_ui,
     cmd_setup,
     cmd_standalone_doctor,
@@ -62,8 +64,8 @@ from engine.cli_parser import (
 _OPS_CMDS = frozenset({
     "cmd_art_cli", "cmd_audit", "cmd_build", "cmd_clean_db", "cmd_dashboard",
     "cmd_docker_doctor", "cmd_dry_run_plan", "cmd_export", "cmd_h2", "cmd_hackerone",
-    "cmd_hint", "cmd_list_terminators", "cmd_mcp", "cmd_novelty", "cmd_oracle",
-    "cmd_phi", "cmd_preflight", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
+    "cmd_hint", "cmd_hunt_24x7", "cmd_list_terminators", "cmd_mcp", "cmd_novelty", "cmd_oracle",
+    "cmd_phi", "cmd_preflight", "cmd_reclaim_memory", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
     "cmd_rogue_ai_replay", "cmd_serve_ui", "cmd_setup", "cmd_standalone_doctor",
     "cmd_standalone_tool_shortcut", "cmd_start", "cmd_swarm_board", "cmd_ui",
     "cmd_vulns",
@@ -116,6 +118,11 @@ _MODE_ALIASES = {
     "quantum": "pqc-cbom",
     "quantum-scan": "pqc-cbom",
     "har_hunt": "har-hunt",
+    "hunt_24x7": "hunt-24x7",
+    "daemon": "hunt-24x7",
+    "daemon-24x7": "hunt-24x7",
+    "24x7": "hunt-24x7",
+    "reclaim_memory": "reclaim-memory",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -146,6 +153,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "art_status", "art_sync_gmail", "art_export_replay", "art_export_bundle", "art_train",
     "art_gmail_auth",
     "kitesurf_crawl", "kitesurf_cdp", "har_path", "har_out", "capture_har", "har_hunt",
+    "hunt_24x7", "reclaim_memory",
 )
 
 
@@ -196,6 +204,12 @@ def _dispatch_dry_run(
     raw_argv: List[str],
 ) -> None:
     """Handles universal `--dry-run` across every flag and subcommand with zero side effects."""
+    if (getattr(args, "hunt_24x7", False) or active_mode == "hunt-24x7") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_hunt_24x7", cmd_hunt_24x7)(args)
+        return
+    if (getattr(args, "reclaim_memory", False) or active_mode == "reclaim-memory") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_reclaim_memory", cmd_reclaim_memory)(args)
+        return
     _h1_dry = any(bool(getattr(args, k, False)) for k in _HACKERONE_FLAG_ATTRS) or active_mode == "hackerone"
     if _h1_dry and not getattr(args, "run_all_scans", False):
         args.enable_hackerone = True
@@ -390,6 +404,14 @@ def _dispatch_mode_commands(
         if getattr(args, "authorized", False):
             args.enable_external_discovery = True
             args.enable_external_nuclei = True
+
+    if (getattr(args, "hunt_24x7", False) or active_mode == "hunt-24x7") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_hunt_24x7", cmd_hunt_24x7)(args)
+        return True, False, False
+
+    if (getattr(args, "reclaim_memory", False) or active_mode == "reclaim-memory") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_reclaim_memory", cmd_reclaim_memory)(args)
+        return True, False, False
 
     _h1_standalone = any(bool(getattr(args, k, False)) for k in _HACKERONE_FLAG_ATTRS) or active_mode == "hackerone"
     if _h1_standalone and not getattr(args, "run_all_scans", False):

@@ -43,6 +43,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
+from engine.memory_reclaimer import MemoryReclaimer
 from engine.merkle_audit import MerkleAuditTrail
 from engine.safe_network_validator import is_explicit_loopback_host, validate_and_authorize_target
 
@@ -120,6 +121,121 @@ class MissionControlOrchestrator:
         self._merkle_snapshots: List[Dict[str, Any]] = []
         self._hackerone_drafts: Dict[str, Dict[str, Any]] = {}
         self._subscribers: List[queue.Queue] = []
+        self.memory_reclaimer = MemoryReclaimer(sqlite_paths=(db_path,))
+        self.memory_reclaimer.register_cache_clearer("mission_control_bounded_buffers", self._trim_in_memory_buffers)
+        self._daemon_24x7: Optional[Any] = None
+
+    def _trim_in_memory_buffers(self) -> None:
+        cap = max(100, int(self.memory_reclaimer.policy.max_mc_findings_per_lane))
+        with self._lock:
+            if len(self._verified_exploits) > cap:
+                self._verified_exploits = self._verified_exploits[-cap:]
+            if len(self._deterministic_static) > cap:
+                self._deterministic_static = self._deterministic_static[-cap:]
+            if len(self._speculative_hypotheses) > cap:
+                self._speculative_hypotheses = self._speculative_hypotheses[-cap:]
+            if len(self._merkle_snapshots) > 200:
+                self._merkle_snapshots = self._merkle_snapshots[-200:]
+
+    def reclaim_memory(
+        self,
+        *,
+        reason: str = "mission_control_manual",
+        entering_cooldown: bool = False,
+        force_unload_ollama: bool = False,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        rep = self.memory_reclaimer.reclaim(
+            reason=reason,
+            entering_cooldown=entering_cooldown,
+            force_unload_ollama=force_unload_ollama,
+            dry_run=dry_run,
+        ).to_dict()
+        self._broadcast("memory_reclaimed", {"tier": rep.get("memory_tier"), "reclaimed_rss_mb": rep.get("reclaimed_rss_mb")})
+        return rep
+
+    def get_daemon_24x7_status(self) -> Dict[str, Any]:
+        with self._lock:
+            daemon = self._daemon_24x7
+        if daemon is not None:
+            return daemon.get_status()
+        from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+
+        probe = Autonomous24x7Hunter(
+            Autonomous24x7Config(
+                output_dir=str(self.reports_root / "autonomous_24x7"),
+                hackerone_output_dir=str(self.reports_root / "hackerone"),
+            ),
+            memory_reclaimer=self.memory_reclaimer,
+        )
+        return probe.get_status()
+
+    def start_daemon_24x7(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        daemon_factory: Optional[Callable[[Any], Any]] = None,
+    ) -> Dict[str, Any]:
+        from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+
+        body = dict(payload or {})
+        sub_mode = str(body.get("submission_mode") or "draft_only").strip().lower()
+        pre_auth = bool(body.get("pre_authorized_submit", False))
+        cool_off = bool(body.get("cool_off_mode", False))
+        if sub_mode == "auto_submit_clean" and not pre_auth:
+            raise PermissionError(
+                "Refusing to arm 24/7 auto_submit_clean without explicit pre_authorized_submit=True."
+            )
+        if sub_mode == "auto_submit_clean" and cool_off:
+            raise PermissionError(
+                "Refusing to arm 24/7 auto_submit_clean while cool_off_mode=True."
+            )
+
+        cfg = Autonomous24x7Config(
+            output_dir=str(self.reports_root / "autonomous_24x7"),
+            hackerone_output_dir=str(self.reports_root / "hackerone"),
+            programs=[str(p).strip() for p in (body.get("programs") or []) if str(p).strip()],
+            local_repos=[str(r).strip() for r in (body.get("local_repos") or []) if str(r).strip()],
+            har_watch_dir=(str(body.get("har_watch_dir") or "").strip() or None),
+            kitesurf_cdp=(str(body.get("kitesurf_cdp") or "").strip() or None),
+            target_urls=[str(u).strip() for u in (body.get("target_urls") or []) if str(u).strip()],
+            authorized=bool(body.get("authorized", False)),
+            enable_rea=bool(body.get("enable_rea", True)),
+            enable_har_llm=bool(body.get("enable_har_llm", True)),
+            force_ollama=bool(body.get("force_ollama", True)),
+            cool_off_mode=cool_off,
+            submission_mode=sub_mode,
+            pre_authorized_submit=pre_auth,
+            delivery_mode=str(body.get("delivery_mode") or "api"),
+            max_cycles=int(body.get("max_cycles") or 0),
+            cycle_interval_sec=float(body.get("cycle_interval_sec", 300.0)),
+            submit_cooldown_sec=float(body.get("submit_cooldown_sec", 86400.0)),
+            max_submissions_per_24h=int(body.get("max_submissions_per_24h") or 1),
+            memory_tier=str(body.get("memory_tier") or "auto"),
+            ollama_unload_policy=str(body.get("ollama_unload_policy") or "auto"),
+            dry_run=bool(body.get("dry_run", False)),
+        )
+        with self._lock:
+            if self._daemon_24x7 is not None and self._daemon_24x7.is_running():
+                return {"status": "already_running", **self._daemon_24x7.get_status()}
+            daemon = daemon_factory(cfg) if daemon_factory is not None else Autonomous24x7Hunter(
+                cfg,
+                memory_reclaimer=self.memory_reclaimer,
+            )
+            self._daemon_24x7 = daemon
+            res = daemon.build_dry_run_plan() if cfg.dry_run else daemon.start_background()
+        self._broadcast("daemon_24x7_started", {"state": res.get("state", "RUNNING"), "dry_run": cfg.dry_run})
+        return res
+
+    def stop_daemon_24x7(self) -> Dict[str, Any]:
+        with self._lock:
+            daemon = self._daemon_24x7
+        if daemon is None:
+            return {"status": "not_running", "running": False}
+        daemon.stop(timeout=5.0)
+        st = daemon.get_status()
+        self._broadcast("daemon_24x7_stopped", {"state": st.get("state", "STOPPED")})
+        return {"status": "stopped", **st}
 
     def store_hackerone_drafts(self, port_result: Dict[str, Any]) -> None:
         campaign = dict(port_result.get("campaign") or {})
@@ -158,6 +274,13 @@ class MissionControlOrchestrator:
         self._broadcast("hackerone_report_submitted", {"draft_id": did, "receipt": dict(receipt)})
 
     def close(self) -> None:
+        with self._lock:
+            daemon = self._daemon_24x7
+        if daemon is not None:
+            try:
+                daemon.stop(timeout=3.0)
+            except Exception:
+                pass
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def subscribe_events(self) -> queue.Queue:
@@ -379,6 +502,7 @@ class MissionControlOrchestrator:
                     self._assets[task.target]["verified_count"] = len(verified)
                     self._assets[task.target]["deterministic_count"] = len(deterministic)
             self._broadcast("task_completed", task.to_dict())
+            self._trim_in_memory_buffers()
         except Exception as exc:
             with self._lock:
                 task.status = "failed"
@@ -606,6 +730,22 @@ def _render_mission_control_html(session_token: str) -> str:
       <tbody id="h1-drafts-body"></tbody>
     </table>
   </section>
+
+  <section class="panel">
+    <h2>24/7 Autonomous Hunter &amp; Auto-Memory Guard</h2>
+    <div class="row">
+      <input id="d24-programs" placeholder="Programs CSV (e.g. shopify,gitlab)" />
+      <select id="d24-sub-mode">
+        <option value="draft_only" selected>Mode: Draft-Only (Safe Default)</option>
+        <option value="auto_submit_clean">Mode: Auto-Submit Clean (0 Violations + Cooldown)</option>
+      </select>
+      <label class="muted"><input type="checkbox" id="d24-preauth" style="min-width:auto;" /> Pre-Authorized Submit</label>
+      <button id="d24-start-btn">Start 24/7</button>
+      <button id="d24-stop-btn" class="tab">Stop 24/7</button>
+      <button id="mem-reclaim-btn" class="tab">Free Memory Now</button>
+    </div>
+    <div class="muted" id="d24-status-msg" style="margin-top:8px;">Loading 24/7 daemon &amp; adaptive hardware memory status...</div>
+  </section>
 </main>
 <script>
 const TOKEN = {json.dumps(session_token)};
@@ -796,7 +936,58 @@ document.getElementById('h1-port-btn').addEventListener('click', async () => {{
 const es = new EventSource('/api/events');
 es.onmessage = () => refreshAll();
 es.onerror = () => {{ document.getElementById('sse-status').textContent = 'RECONNECTING...'; }};
+
+async function refreshDaemonStatus() {{
+  try {{
+    const res = await fetch('/api/daemon/status');
+    const st = await res.json();
+    const mem = (st.memory && st.memory.snapshot) ? st.memory.snapshot : {{}};
+    const cd = st.cooldown || {{}};
+    const vb = st.violation_breaker || {{}};
+    document.getElementById('d24-status-msg').textContent =
+      'Daemon: ' + (st.running ? 'RUNNING' : (st.state || 'IDLE')) +
+      ' | Cycles: ' + (st.cycles_completed || 0) +
+      ' | Submitted: ' + ((st.totals && st.totals.submitted) || 0) +
+      ' | Cooldown: ' + (cd.cooldown_active ? (Math.round(cd.cooldown_remaining_sec || 0) + 's') : 'CLEAR') +
+      ' | Violations Breaker: ' + (vb.tripped ? ('TRIPPED: ' + vb.reason) : 'OK') +
+      ' | Memory Tier: ' + (mem.memory_tier || 'auto') +
+      ' (' + (mem.free_ram_gb ?? '?') + '/' + (mem.total_ram_gb ?? '?') + ' GB free, RSS ' + (mem.process_rss_mb ?? '?') + ' MB)';
+  }} catch (e) {{}}
+}}
+
+document.getElementById('d24-start-btn').addEventListener('click', async () => {{
+  const progs = document.getElementById('d24-programs').value.split(',').map(s => s.trim()).filter(Boolean);
+  const submission_mode = document.getElementById('d24-sub-mode').value;
+  const pre_authorized_submit = document.getElementById('d24-preauth').checked;
+  const res = await fetch('/api/daemon/start', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json', 'X-RFCHunt-Token': TOKEN }},
+    body: JSON.stringify({{ programs: progs, submission_mode, pre_authorized_submit }})
+  }});
+  const body = await res.json();
+  document.getElementById('d24-status-msg').textContent = res.ok ? ('24/7 Started: ' + (body.status || 'ok')) : ('Error: ' + (body.error || res.status));
+  refreshDaemonStatus();
+}});
+
+document.getElementById('d24-stop-btn').addEventListener('click', async () => {{
+  await fetch('/api/daemon/stop', {{ method: 'POST', headers: {{ 'X-RFCHunt-Token': TOKEN }} }});
+  refreshDaemonStatus();
+}});
+
+document.getElementById('mem-reclaim-btn').addEventListener('click', async () => {{
+  const res = await fetch('/api/memory/reclaim', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json', 'X-RFCHunt-Token': TOKEN }},
+    body: JSON.stringify({{ force_unload_ollama: true }})
+  }});
+  const body = await res.json();
+  document.getElementById('d24-status-msg').textContent = res.ok
+    ? ('Memory Reclaimed (' + body.memory_tier + '): RSS delta ' + body.reclaimed_rss_mb + ' MB, GC=' + body.gc_collected_objects + ', trim=' + body.os_trim_method)
+    : ('Error: ' + (body.error || res.status));
+}});
+
 refreshAll();
+refreshDaemonStatus();
 </script>
 </body>
 </html>
@@ -818,6 +1009,7 @@ class MissionControlServer:
         orchestrator: Optional[MissionControlOrchestrator] = None,
         session_token: Optional[str] = None,
         hackerone_porter_factory: Optional[Callable[[str], Any]] = None,
+        daemon_24x7_factory: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         if not allow_non_loopback and not is_explicit_loopback_host(host):
             raise PermissionError(
@@ -828,6 +1020,7 @@ class MissionControlServer:
         self.session_token = session_token or secrets.token_urlsafe(24)
         self.orchestrator = orchestrator or MissionControlOrchestrator()
         self._hackerone_porter_factory = hackerone_porter_factory
+        self._daemon_24x7_factory = daemon_24x7_factory
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -981,6 +1174,14 @@ class MissionControlServer:
                         HTTPStatus.OK,
                         {"drafts": server_ref.orchestrator.list_hackerone_drafts()},
                     )
+                    return
+
+                if path == "/api/daemon/status":
+                    self._send_json(HTTPStatus.OK, server_ref.orchestrator.get_daemon_24x7_status())
+                    return
+
+                if path == "/api/memory/status":
+                    self._send_json(HTTPStatus.OK, server_ref.orchestrator.memory_reclaimer.get_status())
                     return
 
                 if path == "/api/events":
@@ -1254,6 +1455,36 @@ class MissionControlServer:
                         self._send_json(HTTPStatus.OK, res)
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                if path == "/api/daemon/start":
+                    try:
+                        body = self._read_json_body()
+                        res = server_ref.orchestrator.start_daemon_24x7(
+                            body,
+                            daemon_factory=server_ref._daemon_24x7_factory,
+                        )
+                        self._send_json(HTTPStatus.ACCEPTED, res)
+                    except PermissionError as exc:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                if path == "/api/daemon/stop":
+                    res = server_ref.orchestrator.stop_daemon_24x7()
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/memory/reclaim":
+                    body = self._read_json_body()
+                    res = server_ref.orchestrator.reclaim_memory(
+                        reason=str(body.get("reason") or "mission_control_api"),
+                        entering_cooldown=bool(body.get("entering_cooldown", False)),
+                        force_unload_ollama=bool(body.get("force_unload_ollama", False)),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
                     return
 
                 if path.startswith("/api/approvals/"):

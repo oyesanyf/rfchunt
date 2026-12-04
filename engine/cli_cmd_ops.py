@@ -711,6 +711,12 @@ def cmd_dry_run_plan(
             if getattr(args, "hackerone_auto", False)
             else "HackerOnePorter(HITL)"
         )
+    if getattr(args, "hunt_24x7", False) or active_mode in ("hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7"):
+        planned_modules.append(
+            "Autonomous24x7Hunter(ZeroCostModelFusion+REA+HAR+ZeroViolationGate+24hCooldown+AutoMemoryReclaimer)"
+        )
+    if getattr(args, "reclaim_memory", False) or active_mode in ("reclaim-memory", "reclaim_memory"):
+        planned_modules.append("MemoryReclaimer(AdaptiveHardwareTier+GC+OSTrim+SQLiteShrink+OllamaUnload)")
     if getattr(args, "enable_strix", False):
         try:
             from engine.ensemble_orchestrator import RuntimeCapabilityProbe, StrixAdapter
@@ -2244,6 +2250,176 @@ def cmd_rogue_ai_live_sim(args: Any) -> Dict[str, Any]:
     return result
 
 
+def cmd_reclaim_memory(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any]:
+    """Inspects live adaptive hardware RAM/VRAM tier and runs multi-stage auto-free-memory reclamation."""
+    from engine.memory_reclaimer import MemoryReclaimer
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "as_json", False))
+    tier_ov = str(getattr(args, "memory_tier", "auto") or "auto")
+    unload_pol = str(getattr(args, "ollama_unload_policy", "auto") or "auto")
+    out_root = Path(str(getattr(args, "output_dir", "reports") or "reports"))
+    db_candidates = [
+        Path(str(getattr(args, "db", "terminator.db") or "terminator.db")),
+        out_root / "hackerone" / "hackerone_tickets.db",
+        out_root / "autonomous_24x7" / "autonomous_24x7.db",
+    ]
+    reclaimer = MemoryReclaimer(
+        tier_override=tier_ov,
+        ollama_unload_policy=unload_pol,
+        sqlite_paths=db_candidates,
+        har_dir=(out_root / "autonomous_24x7" / "captured_hars"),
+    )
+    report = reclaimer.reclaim(
+        reason="cli_reclaim_memory",
+        entering_cooldown=True,
+        force_unload_ollama=(unload_pol != "never"),
+        dry_run=dry_run,
+    ).to_dict()
+    payload: Dict[str, Any] = {
+        "status": report.get("status", "reclaimed"),
+        "dry_run": dry_run,
+        "adaptive_policy": reclaimer.policy.to_dict(),
+        "report": report,
+    }
+    if return_dict_only:
+        return payload
+    if as_json:
+        from engine.cli_render import render_json
+
+        render_json(payload)
+        return payload
+    before = report.get("before") or {}
+    after = report.get("after") or {}
+    print("\n" + "=" * 78)
+    print("  RFCHUNT ADAPTIVE AUTO-FREE-MEMORY RECLAIMER (--reclaim-memory)")
+    print("=" * 78)
+    print(f"  Status / Tier     : {report.get('status')} | tier={report.get('memory_tier')} (pressure={after.get('pressure_level')})")
+    print(f"  Host RAM / VRAM   : free={after.get('free_ram_gb')} / {after.get('total_ram_gb')} GB | free_vram={after.get('free_vram_mb')} MB")
+    print(f"  Process RSS       : {before.get('process_rss_mb')} MB -> {after.get('process_rss_mb')} MB (reclaimed={report.get('reclaimed_rss_mb')} MB)")
+    print(f"  GC / OS Trim      : gc_objects={report.get('gc_collected_objects')} | os_trim={report.get('os_trim_applied')} ({report.get('os_trim_method')})")
+    print(f"  SQLite / Temp/HAR : dbs_trimmed={len(report.get('sqlite_dbs_trimmed') or [])} | temp_pruned={report.get('temp_items_pruned')} | har_pruned={report.get('har_files_pruned')}")
+    print(f"  Ollama Unload     : triggered={report.get('ollama_unload_triggered')} | result={(report.get('ollama_unload_result') or {}).get('status')}")
+    print("=" * 78 + "\n")
+    return payload
+
+
+def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any]:
+    """
+    Runs the 24/7 Autonomous Hunt -> Verify -> Zero-Violation Check -> Submit -> Cooldown ->
+    Auto-Free-Memory engine (`hunt-24x7` / `--hunt-24x7`) using zero-cost local ModelFusion,
+    Module 21 REA, Kitesurf/HAR threat hunting, and HackerOne 3-Tier RoE compliance.
+    """
+    from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+    from engine.hackerone_porter import is_cool_off_env_enabled
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "as_json", False))
+    out_base = Path(str(getattr(args, "output_dir", "reports") or "reports"))
+    cool_off = bool(getattr(args, "hackerone_cool_off", False) or is_cool_off_env_enabled())
+    auto_submit = bool(getattr(args, "auto_submit_clean", False))
+    pre_auth = bool(getattr(args, "pre_authorized_submit", False))
+    sub_mode = "auto_submit_clean" if auto_submit else "draft_only"
+
+    if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
+        raise PermissionError(
+            "Refusing 24/7 --auto-submit-clean without explicit --pre-authorized-submit."
+        )
+    if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
+        raise PermissionError(
+            "Refusing 24/7 --auto-submit-clean while cool-off lock (--hackerone-cool-off / RFCHUNT_HACKERONE_COOL_OFF=1) is active."
+        )
+
+    raw_prog = str(getattr(args, "hackerone_program", "") or "").strip()
+    programs = [p.strip() for p in raw_prog.split(",") if p.strip()] if raw_prog else []
+
+    local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+    local_repos = [str(local_repo)] if local_repo else []
+
+    har_files = [str(getattr(args, "har_path"))] if getattr(args, "har_path", None) else []
+    target_urls: List[str] = []
+    if getattr(args, "kitesurf_url", None):
+        target_urls.append(str(args.kitesurf_url))
+    elif getattr(args, "targets", None):
+        target_urls.extend(str(t) for t in args.targets if str(t).strip())
+
+    policy_text = ""
+    policy_file = getattr(args, "hackerone_policy_file", None)
+    if policy_file and Path(str(policy_file)).is_file():
+        policy_text = Path(str(policy_file)).read_text(encoding="utf-8", errors="replace")
+
+    raw_har_llm = getattr(args, "har_llm", None)
+    eff_har_llm = bool(getattr(args, "fusion", True)) if raw_har_llm is None else bool(raw_har_llm)
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(out_base / "autonomous_24x7"),
+        hackerone_output_dir=str(out_base / "hackerone"),
+        programs=programs,
+        local_repos=local_repos,
+        har_watch_dir=getattr(args, "har_watch_dir", None),
+        har_files=har_files,
+        kitesurf_cdp=getattr(args, "kitesurf_cdp", None),
+        kitesurf_token=getattr(args, "kitesurf_token", None),
+        proxy_target=getattr(args, "proxy_target", None),
+        target_urls=target_urls,
+        authorized=bool(getattr(args, "authorized", False)),
+        enable_rea=not bool(getattr(args, "no_rea", False)),
+        enable_har_llm=eff_har_llm,
+        enable_phi_scan=bool(getattr(args, "enable_phi", True)),
+        enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
+        force_ollama=True,
+        researcher_username=str(getattr(args, "hackerone_username", "") or ""),
+        policy_text_override=policy_text,
+        min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
+        max_reports_per_cycle=int(getattr(args, "hackerone_max_reports", 3) or 3),
+        use_api=bool(getattr(args, "hackerone_api", False)),
+        use_browser=bool(getattr(args, "hackerone_browser", False)),
+        include_ai_disclosure=bool(getattr(args, "hackerone_ai_disclosure", False)),
+        cool_off_mode=cool_off,
+        save_draft_on_site=bool(getattr(args, "hackerone_save_site_draft", False)),
+        submission_mode=sub_mode,
+        pre_authorized_submit=pre_auth,
+        delivery_mode=str(getattr(args, "submit_delivery", "api") or "api"),
+        max_cycles=int(getattr(args, "max_cycles", 0) or 0),
+        cycle_interval_sec=float(getattr(args, "cycle_interval_sec", 300.0)),
+        submit_cooldown_sec=float(getattr(args, "submit_cooldown_sec", 86400.0)),
+        max_submissions_per_24h=int(getattr(args, "max_submissions_24h", 1) or 1),
+        memory_tier=str(getattr(args, "memory_tier", "auto") or "auto"),
+        ollama_unload_policy=str(getattr(args, "ollama_unload_policy", "auto") or "auto"),
+        dry_run=dry_run,
+    )
+    hunter = Autonomous24x7Hunter(cfg)
+    result = hunter.build_dry_run_plan() if dry_run else hunter.run_forever()
+    if return_dict_only:
+        return result
+    if as_json:
+        from engine.cli_render import render_json
+
+        render_json(result)
+        return result
+    print("\n" + "=" * 78)
+    print("  RFCHUNT 24/7 AUTONOMOUS HUNTER & AUTO-MEMORY GUARD (hunt-24x7)")
+    print("=" * 78)
+    print(f"  Status             : {result.get('status')} (dry_run={dry_run})")
+    if dry_run:
+        prof = result.get("adaptive_memory_profile") or {}
+        snap = result.get("live_memory_snapshot") or {}
+        print(f"  Adaptive Memory    : tier={prof.get('tier')} | free={snap.get('free_ram_gb')}/{snap.get('total_ram_gb')} GB | unload={prof.get('ollama_unload_policy')} | keep_alive={prof.get('ollama_keep_alive')}")
+        print(f"  Zero-Cost AI       : Local ModelFusion (recommended={prof.get('recommended_qwen_model')}, parallel={prof.get('num_parallel')})")
+        print(f"  Submission Mode    : {result.get('submission_mode')} (auto_submit_armed={result.get('auto_submit_armed')}, cool_off={result.get('cool_off_lock_active')})")
+        print(f"  Surfaces           : {result.get('surfaces')}")
+    else:
+        st = result.get("state") or {}
+        cd = result.get("cooldown") or {}
+        mem = (result.get("memory") or {}).get("snapshot") or {}
+        print(f"  Cycles Executed    : {result.get('cycles_executed', 0)} (lifetime={st.get('cycles_completed', 0)})")
+        print(f"  Totals             : findings={st.get('total_findings', 0)} | clean={st.get('total_clean_drafts', 0)} | submitted={st.get('total_submitted', 0)} | blocked={st.get('total_blocked_violations', 0)}")
+        print(f"  Cooldown / Breaker : cooldown_active={cd.get('cooldown_active')} ({cd.get('cooldown_remaining_sec', 0)}s) | violation_breaker={st.get('violation_breaker_tripped')}")
+        print(f"  Live Memory        : tier={mem.get('memory_tier')} | free={mem.get('free_ram_gb')}/{mem.get('total_ram_gb')} GB | RSS={mem.get('process_rss_mb')} MB")
+    print("=" * 78 + "\n")
+    return result
+
+
 register_cli_commands(
     {
         name: globals()[name]
@@ -2259,12 +2435,14 @@ register_cli_commands(
             "cmd_h2",
             "cmd_hackerone",
             "cmd_hint",
+            "cmd_hunt_24x7",
             "cmd_list_terminators",
             "cmd_mcp",
             "cmd_novelty",
             "cmd_oracle",
             "cmd_phi",
             "cmd_preflight",
+            "cmd_reclaim_memory",
             "cmd_rogue_ai_eval",
             "cmd_rogue_ai_live_sim",
             "cmd_rogue_ai_replay",
@@ -2293,12 +2471,14 @@ __all__ = [
     "cmd_h2",
     "cmd_hackerone",
     "cmd_hint",
+    "cmd_hunt_24x7",
     "cmd_list_terminators",
     "cmd_mcp",
     "cmd_novelty",
     "cmd_oracle",
     "cmd_phi",
     "cmd_preflight",
+    "cmd_reclaim_memory",
     "cmd_rogue_ai_eval",
     "cmd_rogue_ai_live_sim",
     "cmd_rogue_ai_replay",

@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import httpx
 
@@ -278,6 +278,115 @@ def compute_ollama_concurrency_limits(
     if eff_ram >= 8.0 or eff_vram >= 6144.0:
         return (2, 2)
     return (1, 1)
+
+
+def compute_adaptive_memory_profile(
+    total_ram_gb: Optional[float] = None,
+    free_ram_gb: Optional[float] = None,
+    free_vram_mb: Optional[float] = None,
+    *,
+    tier_override: Optional[str] = None,
+    allow_in_tests: bool = False,
+) -> Dict[str, Any]:
+    """
+    Computes an adaptive hardware & 24/7 memory-reclamation profile scaling dynamically
+    across constrained laptops (<=8 GB), standard hosts (16 GB), high-memory servers
+    (32 GB), and multi-GPU / high-RAM workstations (64 GB+ / >=24 GB VRAM).
+    """
+    eff_total = max(
+        0.5,
+        get_total_memory_gb() if total_ram_gb is None else float(total_ram_gb),
+    )
+    eff_free = max(
+        0.0,
+        get_free_memory_gb() if free_ram_gb is None else float(free_ram_gb),
+    )
+    eff_vram = max(
+        0.0,
+        get_free_vram_mb(allow_in_tests=allow_in_tests) if free_vram_mb is None else float(free_vram_mb),
+    )
+
+    valid_tiers = ("constrained", "standard", "high_memory", "workstation")
+    norm_override = str(tier_override or "").strip().lower()
+    if norm_override in valid_tiers:
+        tier = norm_override
+    elif eff_total >= 64.0 or eff_vram >= 24576.0:
+        tier = "workstation"
+    elif eff_total >= 28.0 or eff_vram >= 14336.0:
+        tier = "high_memory"
+    elif eff_total >= 12.0 or eff_vram >= 6144.0:
+        tier = "standard"
+    else:
+        tier = "constrained"
+
+    if tier == "workstation":
+        max_loaded, num_parallel = (3, 4)
+        min_free_gb = 4.0
+        pressure_free_gb = max(8.0, round(eff_total * 0.12, 2))
+        max_rss_mb = max(4096.0, round(eff_total * 1024.0 * 0.25, 1))
+        unload_after_cycle = False
+        unload_on_cooldown = True
+        unload_on_pressure = True
+        ollama_keep_alive = "30m"
+        max_retained_har = 50
+        max_cycle_history = 200
+        max_mc_findings_per_lane = 5000
+    elif tier == "high_memory":
+        max_loaded, num_parallel = (3, 3)
+        min_free_gb = 3.0
+        pressure_free_gb = max(5.0, round(eff_total * 0.15, 2))
+        max_rss_mb = max(2560.0, round(eff_total * 1024.0 * 0.25, 1))
+        unload_after_cycle = False
+        unload_on_cooldown = True
+        unload_on_pressure = True
+        ollama_keep_alive = "15m"
+        max_retained_har = 30
+        max_cycle_history = 150
+        max_mc_findings_per_lane = 2500
+    elif tier == "standard":
+        max_loaded, num_parallel = (2, 2)
+        min_free_gb = 2.0
+        pressure_free_gb = max(3.5, round(eff_total * 0.18, 2))
+        max_rss_mb = 1536.0
+        unload_after_cycle = False
+        unload_on_cooldown = True
+        unload_on_pressure = True
+        ollama_keep_alive = "5m"
+        max_retained_har = 15
+        max_cycle_history = 100
+        max_mc_findings_per_lane = 1000
+    else:
+        max_loaded, num_parallel = (1, 1)
+        min_free_gb = 1.5
+        pressure_free_gb = 2.5
+        max_rss_mb = 768.0
+        unload_after_cycle = True
+        unload_on_cooldown = True
+        unload_on_pressure = True
+        ollama_keep_alive = "0"
+        max_retained_har = 8
+        max_cycle_history = 50
+        max_mc_findings_per_lane = 400
+
+    return {
+        "tier": tier,
+        "total_ram_gb": round(eff_total, 2),
+        "free_ram_gb": round(eff_free, 2),
+        "free_vram_mb": round(eff_vram, 1),
+        "max_loaded_models": max_loaded,
+        "num_parallel": num_parallel,
+        "recommended_qwen_model": size_qwen_for_free_memory(eff_free, eff_vram),
+        "min_free_ram_gb": round(min_free_gb, 2),
+        "pressure_free_ram_gb": round(pressure_free_gb, 2),
+        "max_process_rss_mb": round(max_rss_mb, 1),
+        "unload_ollama_after_cycle": unload_after_cycle,
+        "unload_ollama_on_cooldown": unload_on_cooldown,
+        "unload_ollama_on_pressure": unload_on_pressure,
+        "ollama_keep_alive": ollama_keep_alive,
+        "max_retained_har_files": max_retained_har,
+        "max_cycle_history": max_cycle_history,
+        "max_mc_findings_per_lane": max_mc_findings_per_lane,
+    }
 
 
 def get_runtime_free_memory(*, allow_in_tests: bool = False) -> Tuple[float, float]:
@@ -868,7 +977,146 @@ class OllamaLifecycleManager:
         t = threading.Thread(target=_pull_worker, daemon=True)
         t.start()
 
+    @classmethod
+    def list_running_models(
+        cls,
+        endpoint: str = DEFAULT_ENDPOINT,
+        fast_timeout: float = HEALTH_PROBE_MAX_TIMEOUT_SEC,
+        *,
+        allow_in_tests: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """
+        Queries Ollama `GET /api/ps` (<=400ms probe) for models currently resident in RAM/VRAM.
+        Returns `[]` with zero network I/O when offline or inside isolated unit tests.
+        """
+        if cls._is_automated_or_offline_env(allow_in_tests=allow_in_tests):
+            return []
+        norm_ep = (endpoint or cls.DEFAULT_ENDPOINT).rstrip("/")
+        probe_timeout = min(max(float(fast_timeout), 0.05), HEALTH_PROBE_MAX_TIMEOUT_SEC)
+        try:
+            resp = httpx.get(f"{norm_ep}/api/ps", timeout=probe_timeout)
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+            raw_models = payload.get("models") if isinstance(payload, dict) else []
+            out: List[Dict[str, Any]] = []
+            for item in raw_models or ():
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or item.get("model") or "").strip()
+                if not name:
+                    continue
+                out.append(
+                    {
+                        "name": name,
+                        "size_bytes": int(item.get("size") or 0),
+                        "size_vram_bytes": int(item.get("size_vram") or 0),
+                        "expires_at": str(item.get("expires_at") or ""),
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
+    @classmethod
+    def unload_model(
+        cls,
+        model_name: str,
+        endpoint: str = DEFAULT_ENDPOINT,
+        timeout_sec: float = 5.0,
+        *,
+        allow_in_tests: bool = False,
+    ) -> bool:
+        """
+        Requests Ollama to immediately evict `model_name` from RAM and GPU VRAM using
+        Ollama's native `keep_alive: 0` API (`POST /api/generate`).
+        """
+        clean = str(model_name or "").strip()
+        if not clean:
+            return False
+        if cls._is_automated_or_offline_env(allow_in_tests=allow_in_tests):
+            return False
+        norm_ep = (endpoint or cls.DEFAULT_ENDPOINT).rstrip("/")
+        eff_timeout = max(0.2, min(float(timeout_sec), 30.0))
+        try:
+            resp = httpx.post(
+                f"{norm_ep}/api/generate",
+                json={"model": clean, "prompt": "", "keep_alive": 0, "stream": False},
+                timeout=eff_timeout,
+            )
+            return resp.status_code == 200
+        except Exception as exc:
+            logger.debug("Ollama unload_model(%s) failed: %s", clean, exc)
+            return False
+
+    @classmethod
+    def unload_all_models(
+        cls,
+        endpoint: str = DEFAULT_ENDPOINT,
+        *,
+        models: Optional[Iterable[str]] = None,
+        timeout_sec: float = 5.0,
+        allow_in_tests: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Evicts all currently loaded Ollama models from RAM/VRAM (`keep_alive=0`) to
+        reclaim host memory between 24/7 hunting cycles, during cooldown sleeps, or
+        under memory pressure.
+        """
+        norm_ep = (endpoint or cls.DEFAULT_ENDPOINT).rstrip("/")
+        if cls._is_automated_or_offline_env(allow_in_tests=allow_in_tests):
+            return {
+                "status": "skipped_offline_or_test",
+                "endpoint": norm_ep,
+                "unloaded_models": [],
+                "failed_models": [],
+                "reclaimed_ram_estimate_mb": 0.0,
+                "reclaimed_vram_estimate_mb": 0.0,
+            }
+
+        running = cls.list_running_models(endpoint=norm_ep, allow_in_tests=allow_in_tests)
+        size_by_name = {m["name"]: m for m in running}
+        if models is not None:
+            targets = [str(m).strip() for m in models if str(m).strip()]
+        else:
+            targets = [m["name"] for m in running]
+
+        if not targets:
+            return {
+                "status": "no_running_models",
+                "endpoint": norm_ep,
+                "unloaded_models": [],
+                "failed_models": [],
+                "reclaimed_ram_estimate_mb": 0.0,
+                "reclaimed_vram_estimate_mb": 0.0,
+            }
+
+        unloaded: List[str] = []
+        failed: List[str] = []
+        reclaimed_ram_bytes = 0
+        reclaimed_vram_bytes = 0
+        for m_name in dict.fromkeys(targets):
+            if cls.unload_model(m_name, endpoint=norm_ep, timeout_sec=timeout_sec, allow_in_tests=allow_in_tests):
+                unloaded.append(m_name)
+                meta = size_by_name.get(m_name) or {}
+                reclaimed_ram_bytes += int(meta.get("size_bytes") or 0)
+                reclaimed_vram_bytes += int(meta.get("size_vram_bytes") or 0)
+            else:
+                failed.append(m_name)
+
+        return {
+            "status": "unloaded" if unloaded else "unload_failed",
+            "endpoint": norm_ep,
+            "unloaded_models": unloaded,
+            "failed_models": failed,
+            "reclaimed_ram_estimate_mb": round(reclaimed_ram_bytes / (1024 ** 2), 1),
+            "reclaimed_vram_estimate_mb": round(reclaimed_vram_bytes / (1024 ** 2), 1),
+        }
+
 
 filter_generative_tags = OllamaLifecycleManager.filter_generative_tags
 ensure_model_installed = OllamaLifecycleManager.ensure_model_installed
 ensure_panel_models_installed = OllamaLifecycleManager.ensure_panel_models_installed
+list_running_models = OllamaLifecycleManager.list_running_models
+unload_model = OllamaLifecycleManager.unload_model
+unload_all_models = OllamaLifecycleManager.unload_all_models
