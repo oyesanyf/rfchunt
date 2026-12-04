@@ -10,6 +10,7 @@ Specialists:
 """
 
 import ast
+import contextvars
 import json
 import logging
 import math
@@ -1255,7 +1256,7 @@ class FusionArbiter:
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
                 futs = [
-                    (mdl, role_label, pool.submit(self._query_model, mdl, user_p, sys_p))
+                    (mdl, role_label, pool.submit(contextvars.copy_context().run, self._query_model, mdl, user_p, sys_p))
                     for _, mdl, role_label, sys_p, user_p in role_tasks
                 ]
                 for mdl, role_label, fut in futs:
@@ -1703,7 +1704,10 @@ Output strict JSON matching:
                 raw_results.append((mdl, self._query_model(mdl, user_prompt, system_prompt, num_predict)))
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-                futs = [(mdl, pool.submit(self._query_model, mdl, user_prompt, system_prompt, num_predict)) for mdl in unique_specialists]
+                futs = [
+                    (mdl, pool.submit(contextvars.copy_context().run, self._query_model, mdl, user_prompt, system_prompt, num_predict))
+                    for mdl in unique_specialists
+                ]
                 for mdl, fut in futs:
                     raw_results.append((mdl, fut.result()))
 

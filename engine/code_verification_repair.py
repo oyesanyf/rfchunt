@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import contextvars
 import importlib.util
 import json
 import os
@@ -1108,11 +1109,12 @@ def run_deterministic_code_verification(
 
     if ast_syntax_valid and zero_dangerous_calls:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_lint = pool.submit(run_static_code_linters, source_code)
-            f_mypy = pool.submit(run_mypy_type_checker, source_code) if run_mypy_subprocess else None
-            f_pytest = pool.submit(run_generated_code_pytest, source_code, arxiv_id) if run_pytest_subprocess else None
+            f_lint = pool.submit(contextvars.copy_context().run, run_static_code_linters, source_code)
+            f_mypy = pool.submit(contextvars.copy_context().run, run_mypy_type_checker, source_code) if run_mypy_subprocess else None
+            f_pytest = pool.submit(contextvars.copy_context().run, run_generated_code_pytest, source_code, arxiv_id) if run_pytest_subprocess else None
             f_fuzz = (
                 pool.submit(
+                    contextvars.copy_context().run,
                     run_property_based_fuzzing_and_benchmark,
                     source_code,
                     2026,

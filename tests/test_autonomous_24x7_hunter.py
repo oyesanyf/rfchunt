@@ -1362,3 +1362,477 @@ def test_paused_memory_pressure_does_not_double_reclaim_and_prunes_cycle_dirs(tm
     assert res["memory_reclaim"]["cycle_dirs_pruned"] == 3
     remaining = sorted(p.name for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("cycle_"))
     assert remaining == ["cycle_4_acme", "cycle_5_acme"]
+
+
+def test_real_run_unified_all_scans_propagates_force_ollama_context_and_prunes_cycle_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import engine.mantis_integrator as mi
+    from engine.paid_model_provider import is_force_ollama_active, load_paid_model_config
+
+    monkeypatch.delenv("RFCHUNT_FORCE_OLLAMA", raising=False)
+    monkeypatch.delenv("RFCHUNT_USE_PAID_MODELS", raising=False)
+    env_file = tmp_path / ".env.local"
+    env_file.write_text("OPENAI_API_KEY=sk-test-unified-propagation-9876543210\n", encoding="utf-8")
+    assert load_paid_model_config(env_local_path=env_file).enabled is True
+
+    repo_dir = tmp_path / "tiny_repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+
+    out_dir = tmp_path / "auto_real_unified"
+    h1_dir = tmp_path / "h1_real_unified"
+    observed_worker_force: List[bool] = []
+    observed_worker_paid_enabled: List[bool] = []
+
+    def _spy_run_scan(self_m: Any, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        observed_worker_force.append(is_force_ollama_active())
+        observed_worker_paid_enabled.append(load_paid_model_config(env_local_path=env_file).enabled)
+        return {"status": "ok", "findings": [], "total_findings": 0}
+
+    monkeypatch.setattr(mi.MantisIntegrator, "run_scan", _spy_run_scan)
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(out_dir),
+        hackerone_output_dir=str(h1_dir),
+        programs=["acme"],
+        local_repos=[str(repo_dir)],
+        enable_phi_scan=False,
+        enable_ensemble=False,
+        enable_rea=False,
+        enable_har_llm=False,
+        max_retained_cycle_dirs=2,
+        force_ollama=True,
+    )
+
+    def _mk_rec() -> MemoryReclaimer:
+        return MemoryReclaimer(
+            tier_override="standard",
+            cycle_output_dir=out_dir,
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 200.0,
+            os_trim_fn=lambda: (True, "mock"),
+        )
+
+    h1 = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=_mk_rec(),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    r1 = h1.run_once()
+    r2 = h1.run_once()
+    r3 = h1.run_once()
+    assert [r1["status"], r2["status"], r3["status"]] == ["completed", "completed", "completed"]
+    assert [r1["cycle_number"], r2["cycle_number"], r3["cycle_number"]] == [1, 2, 3]
+    # Every Mantis worker thread inside run_unified_all_scans MUST inherit force_ollama_context!
+    assert observed_worker_force == [True, True, True]
+    assert observed_worker_paid_enabled == [False, False, False]
+    assert "RFCHUNT_FORCE_OLLAMA" not in os.environ
+    assert load_paid_model_config(env_local_path=env_file).enabled is True
+
+    # Bounded cycle_* directory pruning ran on real unified scan output directories
+    assert r3["memory_reclaim"]["cycle_dirs_pruned"] == 1
+    remaining = sorted(p.name for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("cycle_"))
+    assert remaining == ["cycle_2_acme", "cycle_3_acme"]
+
+    # Simulated restart resumes monotonically at cycle 4 instead of colliding on cycle_1_acme
+    h2 = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=_mk_rec(),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    r4 = h2.run_once()
+    assert r4["cycle_number"] == 4
+    remaining_after_restart = sorted(p.name for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("cycle_"))
+    assert remaining_after_restart == ["cycle_3_acme", "cycle_4_acme"]
+
+
+def test_unattended_save_draft_on_site_guard_mc_strict_bools_and_wait_for_human_forwarding(
+    tmp_path: Path,
+) -> None:
+    # 1. Core hunter blocks save_draft_on_site=True in unattended mode (even in draft_only)
+    cfg_site = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_site"),
+        hackerone_output_dir=str(tmp_path / "h1_site"),
+        programs=["acme"],
+        submission_mode="draft_only",
+        save_draft_on_site=True,
+        dry_run=False,
+    )
+    with pytest.raises(ValueError, match="save_draft_on_site=True"):
+        Autonomous24x7Hunter(cfg_site)
+
+    # Dry-run plan reports unattended_browser_site_draft_blocked=True
+    cfg_site_dry = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_site_dry"),
+        hackerone_output_dir=str(tmp_path / "h1_site_dry"),
+        programs=["acme"],
+        save_draft_on_site=True,
+        dry_run=True,
+    )
+    plan_site = Autonomous24x7Hunter(cfg_site_dry).build_dry_run_plan()
+    assert plan_site["unattended_browser_site_draft_blocked"] is True
+
+    # 2. When interactive wait_for_human_fn IS supplied, port_findings receives it cleanly
+    seen_wait_fns: List[Any] = []
+    repo_dir = tmp_path / "repo_site"
+    repo_dir.mkdir()
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_site_ok"))
+    orig_port = porter.port_findings
+
+    def _spy_port(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        seen_wait_fns.append(kwargs.get("wait_for_human_fn"))
+        kwargs["save_draft_on_site"] = False
+        kwargs["use_browser"] = False
+        return orig_port(*args, **kwargs)
+
+    porter.port_findings = _spy_port  # type: ignore[method-assign]
+    my_wait = lambda prompt: ""  # noqa: E731
+    cfg_site_ok = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_site_ok"),
+        hackerone_output_dir=str(tmp_path / "h1_site_ok"),
+        programs=["acme"],
+        local_repos=[str(repo_dir)],
+        save_draft_on_site=True,
+        dry_run=False,
+    )
+    h_ok = Autonomous24x7Hunter(
+        cfg_site_ok,
+        porter=porter,
+        wait_for_human_fn=my_wait,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=lambda **kw: {
+            "verified_exploits": [_make_clean_runtime_finding("RT-SITE-1", "src/a.py", 5, "Critical SSRF")]
+        },
+    )
+    assert h_ok.run_once()["status"] == "completed"
+    assert seen_wait_fns == [my_wait]
+
+    # 3. CLI blocks --hackerone-save-site-draft in unattended live hunt-24x7
+    with pytest.raises(ValueError, match="--hackerone-save-site-draft"):
+        main_swarm(["hunt-24x7", "--hackerone-save-site-draft", "--output-dir", str(tmp_path / "cli_site")])
+
+    # 4. Mission Control: strict boolean parsing (string "false" must NOT arm auto_submit_clean!),
+    #    blocks save_draft_on_site=True, wires cycle_output_dir/har_dir, and does not leak probe clearers
+    orch = MissionControlOrchestrator(
+        reports_root=str(tmp_path / "mc_strict"),
+        db_path=str(tmp_path / "mc_strict.db"),
+    )
+    srv = MissionControlServer(host="127.0.0.1", port=0, orchestrator=orch)
+    host, port = srv.start_background()
+    base = f"http://{host}:{port}"
+    tok_hdr = {"X-RFCHunt-Token": srv.session_token}
+    try:
+        assert orch.memory_reclaimer.cycle_output_dir == (tmp_path / "mc_strict").resolve() / "autonomous_24x7"
+        assert orch.memory_reclaimer.har_dir == (tmp_path / "mc_strict").resolve() / "autonomous_24x7" / "captured_hars"
+
+        # GET status probe must not leak autonomous_24x7_cycle_cache into MC reclaimer
+        st_code, _ = _http_json(f"{base}/api/daemon/status")
+        assert st_code == 200
+        assert "autonomous_24x7_cycle_cache" not in orch.memory_reclaimer._cache_clearers
+
+        # String "false" for pre_authorized_submit MUST return 403, NOT arm auto_submit_clean!
+        code_str_false, body_str_false = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={
+                "submission_mode": "auto_submit_clean",
+                "pre_authorized_submit": "false",
+                "dry_run": True,
+            },
+        )
+        assert code_str_false == 403
+        assert "pre_authorized_submit" in body_str_false["error"]
+
+        # Unattended save_draft_on_site=True rejected with HTTP 400
+        code_site_mc, body_site_mc = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={"save_draft_on_site": True, "dry_run": False},
+        )
+        assert code_site_mc == 400
+        assert "save_draft_on_site" in body_site_mc["error"]
+
+        # max_retained_cycle_dirs forwarded without mutating shared server reclaimer
+        orig_server_cdirs = orch.memory_reclaimer.policy.max_retained_cycle_dirs
+        code_cdir, plan_cdir = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={"programs": ["acme"], "max_retained_cycle_dirs": 3, "dry_run": True},
+        )
+        assert code_cdir == 202
+        assert plan_cdir["adaptive_memory_profile"]["max_retained_cycle_dirs"] == 3
+        assert orch.memory_reclaimer.policy.max_retained_cycle_dirs == orig_server_cdirs
+    finally:
+        srv.stop()
+
+    # 5. MCP normalizes uppercase submission_mode before pre_authorized_submit check
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_case.db")) as mcp_srv:
+        with pytest.raises(PermissionError, match="pre_authorized_submit"):
+            mcp_srv._execute_tool(
+                "run_autonomous_24x7_cycle",
+                {
+                    "submission_mode": "AUTO_SUBMIT_CLEAN",
+                    "pre_authorized_submit": False,
+                    "dry_run": False,
+                    "output_dir": str(tmp_path / "mcp_case_out"),
+                },
+            )
+
+
+def test_same_cycle_cooldown_enforcement_rate_limit_dict_and_queued_cool_off_duplicate_transitions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = tmp_path / "repo_cd"
+    repo_dir.mkdir()
+    fake_clock = {"t": 1_772_000_000.0}
+    submitted: List[str] = []
+
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_cd"))
+    porter.api_client.submit_report_api = lambda d, **kw: (  # type: ignore[method-assign]
+        submitted.append(d.draft_id) or {"data": {"id": f"cd-{len(submitted)}"}}
+    )
+
+    first_scan = {"done": False}
+
+    def _scan(**kwargs: Any) -> Dict[str, Any]:
+        if first_scan["done"]:
+            return {"verified_exploits": []}
+        first_scan["done"] = True
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding("CD-1", "src/x.py", 10, "Critical SQLi 1"),
+                _make_clean_runtime_finding("CD-2", "src/y.py", 20, "Critical SQLi 2"),
+            ]
+        }
+
+    # Even with max_submissions_per_cycle=2, submit_cooldown_sec=3600 MUST limit Cycle 1 to 1 submit + 1 queued!
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_cd"),
+        hackerone_output_dir=str(tmp_path / "h1_cd"),
+        programs=["acme"],
+        local_repos=[str(repo_dir)],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        submit_cooldown_sec=3600.0,
+        max_submissions_per_24h=5,
+        max_submissions_per_cycle=2,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_scan,
+        clock_fn=lambda: fake_clock["t"],
+    )
+    r1 = hunter.run_once()
+    assert r1["submitted_count"] == 1
+    assert r1["queued_cooldown_count"] == 1
+    assert len(submitted) == 1
+
+    # On Cycle 2 with RFCHUNT_HACKERONE_COOL_OFF=1, the previously queued draft transitions to held_cool_off!
+    monkeypatch.setenv("RFCHUNT_HACKERONE_COOL_OFF", "1")
+    fake_clock["t"] += 4000.0
+    r2 = hunter.run_once()
+    assert r2["state"] == "PAUSED_COOL_OFF"
+    assert r2["submitted_count"] == 0
+    queued_remaining = porter.ticket_store.list_tickets(program_handle="acme", state="queued_cooldown")
+    held_tickets = porter.ticket_store.list_tickets(program_handle="acme", state="held_cool_off")
+    assert queued_remaining == []
+    assert len(held_tickets) == 1
+
+    # Stale queued_cooldown draft whose fingerprint is already in the submitted ledger
+    # must transition cleanly to duplicate_risk_hold and remove its queued snapshot file.
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+    dup_clock = {"t": 1_772_100_000.0}
+    dup_submitted: List[str] = []
+    porter_dup = HackerOnePorter(output_dir=str(tmp_path / "h1_dup_hold"))
+    porter_dup.api_client.submit_report_api = lambda d, **kw: (  # type: ignore[method-assign]
+        dup_submitted.append(d.draft_id) or {"data": {"id": f"dup-{len(dup_submitted)}"}}
+    )
+    dup_scan_state = {"done": False}
+
+    def _dup_scan(**kwargs: Any) -> Dict[str, Any]:
+        if dup_scan_state["done"]:
+            return {"verified_exploits": []}
+        dup_scan_state["done"] = True
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding("DUP-1", "src/d1.py", 11, "Critical SSRF 1"),
+                _make_clean_runtime_finding("DUP-2", "src/d2.py", 22, "Critical SSRF 2"),
+            ]
+        }
+
+    h_dup = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_dup_hold"),
+            hackerone_output_dir=str(tmp_path / "h1_dup_hold"),
+            programs=["acme"],
+            local_repos=[str(repo_dir)],
+            submission_mode="auto_submit_clean",
+            pre_authorized_submit=True,
+            delivery_mode="api",
+            submit_cooldown_sec=3600.0,
+            max_submissions_per_24h=5,
+            max_submissions_per_cycle=2,
+        ),
+        porter=porter_dup,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_dup_scan,
+        clock_fn=lambda: dup_clock["t"],
+    )
+    r_dup1 = h_dup.run_once()
+    assert r_dup1["submitted_count"] == 1
+    assert r_dup1["queued_cooldown_count"] == 1
+    queued_before = porter_dup.ticket_store.list_tickets(program_handle="acme", state="queued_cooldown")
+    assert len(queued_before) == 1
+    stale_draft_id = str(queued_before[0]["draft_id"])
+    stale_snap = h_dup._queued_snapshot_path(stale_draft_id)
+    assert stale_snap.is_file()
+    stale_fp = str(json.loads(stale_snap.read_text(encoding="utf-8"))["draft"]["fingerprint"])
+    assert stale_fp
+
+    # Simulate out-of-band submission recording the queued draft's fingerprint into the ledger
+    dup_ledger = porter_dup._load_ledger()
+    dup_fps = list(dup_ledger.get("submitted_fingerprints") or [])
+    if stale_fp not in dup_fps:
+        dup_fps.append(stale_fp)
+    dup_ledger["submitted_fingerprints"] = dup_fps
+    porter_dup.ledger_path.write_text(json.dumps(dup_ledger, indent=2), encoding="utf-8")
+
+    dup_clock["t"] += 4000.0
+    r_dup2 = h_dup.run_once()
+    assert r_dup2["status"] == "completed"
+    assert r_dup2["submitted_count"] == 0
+    assert r_dup2["blocked_violations_count"] >= 1
+    assert any(
+        b.get("draft_id") == stale_draft_id
+        and any(v.get("code") == "already_submitted_fingerprint" for v in (b.get("violations") or []))
+        for b in (r_dup2.get("blocked_drafts") or [])
+    )
+    assert porter_dup.ticket_store.list_tickets(program_handle="acme", state="queued_cooldown") == []
+    dup_holds = porter_dup.ticket_store.list_tickets(program_handle="acme", state="duplicate_risk_hold")
+    assert len(dup_holds) == 1
+    assert dup_holds[0]["draft_id"] == stale_draft_id
+    assert not stale_snap.exists()
+
+    # Subsequent cycle does not re-load or re-block the resolved stale draft
+    dup_clock["t"] += 4000.0
+    r_dup3 = h_dup.run_once()
+    assert r_dup3["eligible_drafts_count"] == 0
+    assert r_dup3["blocked_violations_count"] == 0
+
+    # Non-exception HTTP 429 dict response also trips violation breaker & engages cooldown
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+    porter_429 = HackerOnePorter(output_dir=str(tmp_path / "h1_429_dict"))
+    porter_429.submit_draft_if_clean = lambda d, **kw: {  # type: ignore[method-assign]
+        "draft_id": d.draft_id,
+        "submitted": False,
+        "status_code": 429,
+        "detail": "Too many requests",
+    }
+    h_429 = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_429_dict"),
+            hackerone_output_dir=str(tmp_path / "h1_429_dict"),
+            programs=["acme"],
+            local_repos=[str(repo_dir)],
+            submission_mode="auto_submit_clean",
+            pre_authorized_submit=True,
+            delivery_mode="api",
+            submit_cooldown_sec=1800.0,
+        ),
+        porter=porter_429,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=lambda **kw: {
+            "verified_exploits": [_make_clean_runtime_finding("RT-429-DICT", "src/z.py", 12, "Critical RCE")]
+        },
+    )
+    r429 = h_429.run_once()
+    assert r429["violation_breaker_tripped"] is True
+    assert r429["state"] == "PAUSED_COOL_OFF"
+    assert r429["cooldown_active"] is True
+
+
+def test_proxy_auto_schemeless_loopback_target_and_cli_phi_flag_defaults(tmp_path: Path) -> None:
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    # 1. Real CLI argparse: enable_phi_scan defaults to True, --no-phi disables it
+    args_def = parse_swarm_arguments(["hunt-24x7", "--output-dir", str(tmp_path / "cli_phi1"), "--dry-run"])
+    plan_def = cmd_hunt_24x7(args_def, return_dict_only=True)
+    assert plan_def["config"]["enable_phi_scan"] is True
+
+    args_nophi = parse_swarm_arguments(["hunt-24x7", "--no-phi", "--output-dir", str(tmp_path / "cli_phi2"), "--dry-run"])
+    plan_nophi = cmd_hunt_24x7(args_nophi, return_dict_only=True)
+    assert plan_nophi["config"]["enable_phi_scan"] is False
+
+    # 2. proxy_target="auto" + scheme-less loopback target_url works end-to-end and cleans up ephemeral proxy
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b"fetch('/api/internal/keys'); const tok = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = int(httpd.server_address[1])
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_proxy_auto"),
+            hackerone_output_dir=str(tmp_path / "h1_proxy_auto"),
+            programs=["acme"],
+            proxy_target="auto",
+            target_urls=[f"127.0.0.1:{port}/bundle.js"],
+            authorized=True,
+            enable_rea=True,
+            enable_har_llm=False,
+        )
+        h = Autonomous24x7Hunter(
+            cfg,
+            memory_reclaimer=MemoryReclaimer(
+                memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+                rss_probe_fn=lambda: 150.0,
+                os_trim_fn=lambda: (True, "mock"),
+            ),
+            rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        )
+        res = h.run_once()
+        assert res["status"] == "completed"
+        assert res["har_files_hunted"] == 1
+        assert res["har_findings_count"] >= 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

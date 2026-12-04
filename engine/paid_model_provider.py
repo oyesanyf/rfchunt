@@ -570,6 +570,15 @@ def force_ollama_context(enabled: bool = True) -> Iterator[None]:
         _FORCE_OLLAMA_CTX.reset(token)
 
 
+def submit_with_context(pool: Any, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+    """
+    Submits `fn(*args, **kwargs)` to a `ThreadPoolExecutor` while preserving the
+    calling thread's `contextvars.Context` (including `force_ollama_context`).
+    """
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
+
+
 def load_paid_model_config(
     *,
     env_local_path: Optional[UnionPath] = None,

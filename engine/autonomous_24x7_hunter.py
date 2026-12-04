@@ -44,6 +44,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -688,7 +689,8 @@ class Autonomous24x7Hunter:
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
         self._bg_thread: Optional[threading.Thread] = None
-        self._cycle_counter: int = 0
+        # Resume monotonic cycle numbering from persisted SQLite history without touching disk when DB does not exist
+        self._cycle_counter: int = int(self.state_store.get_state().get("cycles_completed") or 0)
         self._ephemeral_cycle_cache: List[Any] = []
         self.memory_reclaimer.register_cache_clearer("autonomous_24x7_cycle_cache", self._clear_cycle_cache)
         if not self.config.dry_run:
@@ -696,9 +698,9 @@ class Autonomous24x7Hunter:
 
     def _validate_unattended_delivery_mode(self) -> None:
         """
-        Fail-closed deadlock guard: `delivery_mode='browser'` invokes blocking `input()`
-        inside `HackerOneComputerUsePorter` when no interactive `wait_for_human_fn` is
-        supplied, which would hang unattended 24/7 daemon threads indefinitely.
+        Fail-closed deadlock guard: `delivery_mode='browser'` and `save_draft_on_site=True`
+        invoke blocking `input()` inside `HackerOneComputerUsePorter` when no interactive
+        `wait_for_human_fn` is supplied, which would hang unattended 24/7 daemon threads indefinitely.
         """
         if (
             self.config.submission_mode == "auto_submit_clean"
@@ -709,6 +711,12 @@ class Autonomous24x7Hunter:
                 "Unattended 24/7 auto_submit_clean does not support delivery_mode='browser' "
                 "without an interactive wait_for_human_fn (browser sessions call blocking input() "
                 "and would deadlock the daemon); use delivery_mode='api' instead."
+            )
+        if self.config.save_draft_on_site and self._wait_for_human_fn is None:
+            raise ValueError(
+                "Unattended 24/7 mode does not support save_draft_on_site=True without an "
+                "interactive wait_for_human_fn (Playwright site-draft sessions call blocking input() "
+                "and would deadlock the daemon); disable save_draft_on_site or supply wait_for_human_fn."
             )
 
     def _clear_cycle_cache(self) -> None:
@@ -864,18 +872,19 @@ class Autonomous24x7Hunter:
             else:
                 from urllib.parse import urlparse
 
-                parsed_u = urlparse(target_url if "://" in target_url else f"https://{target_url}")
+                ks_target_url = target_url if "://" in target_url else f"https://{target_url}"
+                parsed_u = urlparse(ks_target_url)
                 host_only = parsed_u.hostname or target_url
                 ok, reason = validate_and_authorize_target(host_only, authorized=True)
                 if not ok:
                     logger.warning("Kitesurf target %s blocked by SSRF/auth guard: %s", target_url, reason)
                 elif not self.config.dry_run:
                     self.captured_har_dir.mkdir(parents=True, exist_ok=True)
-                    har_out = self.captured_har_dir / f"kitesurf_c{cycle_number}_{int(self._clock())}.har"
+                    har_out = self.captured_har_dir / f"kitesurf_c{cycle_number}_{int(self._clock())}_{secrets.token_hex(3)}.har"
                     try:
                         if self._kitesurf_crawl_fn is not None:
                             crawl_res = self._kitesurf_crawl_fn(
-                                target_url,
+                                ks_target_url,
                                 cdp_url=self.config.kitesurf_cdp,
                                 auth_token=self.config.kitesurf_token,
                                 authorized=True,
@@ -891,7 +900,7 @@ class Autonomous24x7Hunter:
                                 capture_har=True,
                                 har_output_path=str(har_out),
                             )
-                            crawl_res = KitesurfClient(ks_cfg).crawl(target_url)
+                            crawl_res = KitesurfClient(ks_cfg).crawl(ks_target_url)
 
                         kitesurf_crawled += 1
                         res_dict = crawl_res.to_dict() if hasattr(crawl_res, "to_dict") else (dict(crawl_res) if isinstance(crawl_res, dict) else {})
@@ -903,14 +912,14 @@ class Autonomous24x7Hunter:
                             hunter = self._build_har_hunter(program_handle=program_handle)
                             h_res = hunter.analyze_har_dict(
                                 res_dict["har_dict"],
-                                source_label=target_url,
+                                source_label=ks_target_url,
                                 write_reports=True,
                             )
                             hars_hunted += 1
                             har_findings.extend(list(h_res.get("findings") or []))
                             kitesurf_captured_har = True
                     except Exception as exc:
-                        logger.warning("Kitesurf capture error on %s: %s", target_url, exc)
+                        logger.warning("Kitesurf capture error on %s: %s", ks_target_url, exc)
 
         # 1b. Optional live Proxy HAR capture when `--proxy` + authorized target URL are configured
         #     (also acts as automatic fallback when Kitesurf CDP is not configured or failed/unavailable).
@@ -920,29 +929,48 @@ class Autonomous24x7Hunter:
             else:
                 from urllib.parse import urlparse
 
-                parsed_u = urlparse(target_url if "://" in target_url else f"http://{target_url}")
+                norm_target_url = target_url if "://" in target_url else f"http://{target_url}"
+                parsed_u = urlparse(norm_target_url)
                 host_only = parsed_u.hostname or target_url
                 ok, reason = validate_and_authorize_target(host_only, authorized=True)
                 if not ok:
                     logger.warning("Proxy HAR target %s blocked by SSRF/auth guard: %s", target_url, reason)
                 elif not self.config.dry_run:
                     self.captured_har_dir.mkdir(parents=True, exist_ok=True)
-                    har_out = self.captured_har_dir / f"proxy_c{cycle_number}_{int(self._clock())}.har"
+                    har_out = self.captured_har_dir / f"proxy_c{cycle_number}_{int(self._clock())}_{secrets.token_hex(3)}.har"
                     session: Optional[Any] = None
+                    ephemeral_proxy: Optional[Any] = None
                     try:
                         from engine.artex_bridge import ArtexProxyConfig, TrafficCaptureSession
 
+                        raw_proxy = str(self.config.proxy_target or "").strip()
+                        if raw_proxy.lower() == "auto":
+                            from engine.local_mitm_proxy import LocalRecordingMITMProxy
+
+                            ephemeral_proxy = LocalRecordingMITMProxy(
+                                host="127.0.0.1",
+                                port=0,
+                                keys_dir=self.output_dir / "proxy_ca",
+                                authorized=True,
+                            )
+                            ephemeral_proxy.start()
+                            eff_proxy_url = ephemeral_proxy.proxy_url
+                        elif raw_proxy.isdigit():
+                            eff_proxy_url = f"http://127.0.0.1:{int(raw_proxy)}"
+                        else:
+                            eff_proxy_url = raw_proxy
+
                         proxy_cfg = ArtexProxyConfig.from_env_or_args(
-                            proxy_url=self.config.proxy_target,
+                            proxy_url=eff_proxy_url,
                             authorized=True,
                         )
                         session = TrafficCaptureSession(proxy_config=proxy_cfg)
-                        session.send_and_capture("GET", target_url, authorized=True, timeout=10.0)
-                        session.export_har(str(har_out), page_url=target_url, page_title="RFCHunt 24/7 Proxy HAR")
+                        session.send_and_capture("GET", norm_target_url, authorized=True, timeout=10.0)
+                        session.export_har(str(har_out), page_url=norm_target_url, page_title="RFCHunt 24/7 Proxy HAR")
                         if har_out.is_file():
                             har_paths_to_hunt.append(har_out)
                     except Exception as exc:
-                        logger.warning("Proxy HAR capture error on %s: %s", target_url, exc)
+                        logger.warning("Proxy HAR capture error on %s: %s", norm_target_url, exc)
                     finally:
                         if session is not None:
                             try:
@@ -956,6 +984,12 @@ class Autonomous24x7Hunter:
                                 except Exception:
                                     pass
                             session = None
+                        if ephemeral_proxy is not None:
+                            try:
+                                ephemeral_proxy.stop()
+                            except Exception:
+                                pass
+                            ephemeral_proxy = None
 
         # 2. Threat-hunt unprocessed HAR files (deterministic + Module 21 REA + redacted local ModelFusion LLM)
         for hp in har_paths_to_hunt:
@@ -1156,6 +1190,9 @@ class Autonomous24x7Hunter:
             and self.config.delivery_mode == "browser"
             and self._wait_for_human_fn is None
         )
+        unattended_site_draft_blocked = bool(
+            self.config.save_draft_on_site and self._wait_for_human_fn is None
+        )
         can_auto_submit = bool(
             self.config.submission_mode == "auto_submit_clean"
             and self.config.pre_authorized_submit
@@ -1175,6 +1212,7 @@ class Autonomous24x7Hunter:
             "pre_authorized_submit": bool(self.config.pre_authorized_submit),
             "auto_submit_armed": can_auto_submit,
             "unattended_browser_auto_submit_blocked": unattended_browser_blocked,
+            "unattended_browser_site_draft_blocked": unattended_site_draft_blocked,
             "delivery_mode": self.config.delivery_mode,
             "surfaces": {
                 "programs": list(self.config.programs),
@@ -1347,13 +1385,16 @@ class Autonomous24x7Hunter:
                     seen_draft_ids: set[str] = set()
 
                     if raw_findings:
+                        eff_save_site_draft = bool(
+                            self.config.save_draft_on_site and self._wait_for_human_fn is not None
+                        )
                         port_res = self.porter.port_findings(
                             raw_findings,
                             program_handle=program_handle,
                             min_severity=self.config.min_severity,
                             max_reports=self.config.max_reports_per_cycle,
                             use_api=bool(self.config.use_api),
-                            use_browser=bool(self.config.save_draft_on_site and self.config.use_browser),
+                            use_browser=bool(eff_save_site_draft and self.config.use_browser),
                             submit_api=False,
                             submit_if_no_violations=False,
                             hitl_approved=False,
@@ -1362,11 +1403,12 @@ class Autonomous24x7Hunter:
                             policy_text_override=self.config.policy_text_override,
                             cool_off_mode=eff_cool_off,
                             draft_only=eff_cool_off,
-                            save_draft_on_site=bool(self.config.save_draft_on_site),
+                            save_draft_on_site=eff_save_site_draft,
                             strict_epistemic=True,
                             enforce_signal_filter=True,
                             cash_tune=True,
                             dry_run=False,
+                            wait_for_human_fn=self._wait_for_human_fn,
                             rl_priors=rl_priors,
                             _skip_pre_hunt_rl_sync=True,
                         )
@@ -1398,9 +1440,11 @@ class Autonomous24x7Hunter:
                         if configured_programs
                         else None
                     )
+                    queued_draft_ids: set[str] = set()
                     for queued_tuple in self._load_queued_cooldown_drafts(program_handles=queued_handles):
                         if queued_tuple[0].draft_id not in seen_draft_ids:
                             seen_draft_ids.add(queued_tuple[0].draft_id)
+                            queued_draft_ids.add(queued_tuple[0].draft_id)
                             candidate_drafts.append(queued_tuple)
 
                     outcome.eligible_drafts_count = len(candidate_drafts)
@@ -1409,6 +1453,7 @@ class Autonomous24x7Hunter:
                     ledger = self.porter._load_ledger()
                     submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
                     clean_candidates: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
+                    cool_off_only_drafts: List[HackerOneReportDraft] = []
                     for d_obj, camp_obj, rules_obj in candidate_drafts:
                         gate = evaluate_hackerone_submission_violations(
                             d_obj,
@@ -1436,6 +1481,25 @@ class Autonomous24x7Hunter:
                                     "summary": gate.summary,
                                 }
                             )
+                            v_codes = {
+                                str(v.get("code") or "")
+                                for v in gate.violations
+                                if isinstance(v, dict)
+                            }
+                            if eff_cool_off and v_codes == {"cool_off_active"}:
+                                cool_off_only_drafts.append(d_obj)
+                            elif (
+                                d_obj.draft_id in queued_draft_ids
+                                and "already_submitted_fingerprint" in v_codes
+                            ):
+                                self._remove_queued_draft_snapshot(d_obj.draft_id)
+                                if self.porter.ticket_store.get_ticket(d_obj.draft_id) is not None:
+                                    self.porter.ticket_store.transition_state(
+                                        d_obj.draft_id,
+                                        "duplicate_risk_hold",
+                                        reason="queued_draft_fingerprint_already_submitted",
+                                        actor="autonomous_24x7",
+                                    )
 
                     clean_candidates.sort(key=lambda tup: -float(tup[0].cash_ev_usd or 0.0))
                     outcome.zero_violation_drafts_count = len(clean_candidates)
@@ -1457,7 +1521,13 @@ class Autonomous24x7Hunter:
 
                     if eff_cool_off or outcome.violation_breaker_tripped:
                         outcome.state = "PAUSED_COOL_OFF"
-                        for d_obj, _, _ in clean_candidates:
+                        hold_targets: List[HackerOneReportDraft] = [d_obj for d_obj, _, _ in clean_candidates]
+                        seen_hold_ids = {d.draft_id for d in hold_targets}
+                        for d_obj in cool_off_only_drafts:
+                            if d_obj.draft_id not in seen_hold_ids:
+                                hold_targets.append(d_obj)
+                                seen_hold_ids.add(d_obj.draft_id)
+                        for d_obj in hold_targets:
                             if self.porter.ticket_store.get_ticket(d_obj.draft_id) is not None:
                                 self.porter.ticket_store.transition_state(
                                     d_obj.draft_id,
@@ -1493,9 +1563,16 @@ class Autonomous24x7Hunter:
                             )
                             submitted_this_cycle = 0
                             for d_obj, camp_obj, rules_obj in clean_candidates:
-                                if submitted_this_cycle >= max_allowed_now:
+                                live_cd = (
+                                    self.check_cooldown_status(now_ts=float(self._clock()))
+                                    if submitted_this_cycle > 0
+                                    else cooldown_info
+                                )
+                                if submitted_this_cycle >= max_allowed_now or (
+                                    submitted_this_cycle > 0 and live_cd["cooldown_active"]
+                                ):
                                     outcome.queued_cooldown_count += 1
-                                    unlock_at = str(self.check_cooldown_status().get("cooldown_until") or "")
+                                    unlock_at = str(live_cd.get("cooldown_until") or "")
                                     self._persist_queued_cooldown_draft(
                                         d_obj,
                                         camp_obj,
@@ -1555,9 +1632,17 @@ class Autonomous24x7Hunter:
                                             unlock_iso,
                                         )
                                     else:
-                                        # Inspect browser/API response for cool-off / antibot notices -> trip breaker
+                                        # Inspect browser/API response for cool-off / antibot / rate-limit notices -> trip breaker
                                         resp_blob = json.dumps(sub_res, default=str)
-                                        if detect_cool_off_notice(resp_blob) or detect_antibot_challenge(resp_blob):
+                                        resp_low = resp_blob.lower()
+                                        status_code_val = sub_res.get("status_code") or sub_res.get("http_status")
+                                        is_rate_limited = bool(
+                                            status_code_val == 429
+                                            or "too many requests" in resp_low
+                                            or "rate limit" in resp_low
+                                            or "rate_limit" in resp_low
+                                        )
+                                        if detect_cool_off_notice(resp_blob) or detect_antibot_challenge(resp_blob) or is_rate_limited:
                                             reason_tag = "live_cool_off_or_antibot_detected_during_submit"
                                             self.state_store.update_state(
                                                 violation_breaker_tripped=True,
@@ -1648,6 +1733,7 @@ class Autonomous24x7Hunter:
         """
         if self.config.dry_run:
             return self.build_dry_run_plan()
+        self._validate_unattended_delivery_mode()
 
         self._stop_event.clear()
         self.state_store.update_state(
@@ -1657,11 +1743,13 @@ class Autonomous24x7Hunter:
             config=self.config.to_safe_dict(),
         )
         cycle_results: List[Dict[str, Any]] = []
+        cycles_this_run = 0
         consecutive_errors = 0
 
         try:
             while not self._stop_event.is_set():
                 res = self.run_once()
+                cycles_this_run += 1
                 cycle_results.append(res)
                 if len(cycle_results) > 50:
                     cycle_results = cycle_results[-50:]
@@ -1682,7 +1770,7 @@ class Autonomous24x7Hunter:
                     else:
                         sleep_sec = self.config.cycle_interval_sec
 
-                if self.config.max_cycles > 0 and self._cycle_counter >= self.config.max_cycles:
+                if self.config.max_cycles > 0 and cycles_this_run >= self.config.max_cycles:
                     break
                 if self._stop_event.is_set():
                     break
@@ -1695,7 +1783,7 @@ class Autonomous24x7Hunter:
 
         return {
             "status": "stopped" if self._stop_event.is_set() else "completed_max_cycles",
-            "cycles_executed": len(cycle_results),
+            "cycles_executed": cycles_this_run,
             "state": self.state_store.get_state(),
             "cooldown": self.check_cooldown_status(),
             "memory": self.memory_reclaimer.get_status(),

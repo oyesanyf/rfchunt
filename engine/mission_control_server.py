@@ -52,6 +52,23 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_bool_flag(val: Any, default: bool = False, *, field_name: str = "flag") -> bool:
+    """Strictly parses JSON/API boolean fields so string 'false'/'0' never evaluates truthy."""
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off", ""):
+            return False
+    raise ValueError(f"Invalid boolean value for {field_name!r}: {val!r}")
+
+
 @dataclass
 class LifecycleTask:
     task_id: str
@@ -121,7 +138,11 @@ class MissionControlOrchestrator:
         self._merkle_snapshots: List[Dict[str, Any]] = []
         self._hackerone_drafts: Dict[str, Dict[str, Any]] = {}
         self._subscribers: List[queue.Queue] = []
-        self.memory_reclaimer = MemoryReclaimer(sqlite_paths=(db_path,))
+        self.memory_reclaimer = MemoryReclaimer(
+            sqlite_paths=(db_path,),
+            har_dir=(self.reports_root / "autonomous_24x7" / "captured_hars"),
+            cycle_output_dir=(self.reports_root / "autonomous_24x7"),
+        )
         self.memory_reclaimer.register_cache_clearer("mission_control_bounded_buffers", self._trim_in_memory_buffers)
         self._daemon_24x7: Optional[Any] = None
 
@@ -168,7 +189,10 @@ class MissionControlOrchestrator:
             ),
             memory_reclaimer=self.memory_reclaimer,
         )
-        return probe.get_status()
+        try:
+            return probe.get_status()
+        finally:
+            self.memory_reclaimer.unregister_cache_clearer("autonomous_24x7_cycle_cache")
 
     def start_daemon_24x7(
         self,
@@ -181,9 +205,14 @@ class MissionControlOrchestrator:
 
         body = dict(payload or {})
         sub_mode = str(body.get("submission_mode") or "draft_only").strip().lower()
-        pre_auth = bool(body.get("pre_authorized_submit", False))
-        dry_run = bool(body.get("dry_run", False))
-        cool_off = bool(body.get("cool_off_mode", False) or is_cool_off_env_enabled())
+        pre_auth = _parse_bool_flag(body.get("pre_authorized_submit"), False, field_name="pre_authorized_submit")
+        dry_run = _parse_bool_flag(body.get("dry_run"), False, field_name="dry_run")
+        cool_off = bool(
+            _parse_bool_flag(body.get("cool_off_mode"), False, field_name="cool_off_mode")
+            or is_cool_off_env_enabled()
+        )
+        save_draft_on_site = _parse_bool_flag(body.get("save_draft_on_site"), False, field_name="save_draft_on_site")
+        use_browser = _parse_bool_flag(body.get("use_browser"), False, field_name="use_browser")
         delivery_mode = str(body.get("delivery_mode") or "api").strip().lower()
         if sub_mode == "auto_submit_clean" and not pre_auth:
             raise PermissionError(
@@ -200,6 +229,11 @@ class MissionControlOrchestrator:
                 "(browser sessions block on input() and would deadlock the background thread); "
                 "use delivery_mode='api' instead."
             )
+        if save_draft_on_site and not dry_run:
+            raise ValueError(
+                "Unattended 24/7 mode in Mission Control cannot use save_draft_on_site=True "
+                "(Playwright site-draft sessions block on input() and would deadlock the background thread)."
+            )
 
         raw_interval = body.get("cycle_interval_sec")
         cycle_interval_sec = 300.0 if raw_interval is None else float(raw_interval)
@@ -207,6 +241,10 @@ class MissionControlOrchestrator:
         submit_cooldown_sec = 86400.0 if raw_cooldown is None else float(raw_cooldown)
         req_tier = str(body.get("memory_tier") or "auto").strip().lower() or "auto"
         req_unload = str(body.get("ollama_unload_policy") or "auto").strip().lower() or "auto"
+        raw_max_har = body.get("max_retained_har_files")
+        max_retained_har = None if raw_max_har is None else max(0, int(raw_max_har))
+        raw_max_cdirs = body.get("max_retained_cycle_dirs")
+        max_retained_cdirs = None if raw_max_cdirs is None else max(0, int(raw_max_cdirs))
 
         cfg = Autonomous24x7Config(
             output_dir=str(self.reports_root / "autonomous_24x7"),
@@ -217,10 +255,12 @@ class MissionControlOrchestrator:
             kitesurf_cdp=(str(body.get("kitesurf_cdp") or "").strip() or None),
             proxy_target=(str(body.get("proxy_target") or "").strip() or None),
             target_urls=[str(u).strip() for u in (body.get("target_urls") or []) if str(u).strip()],
-            authorized=bool(body.get("authorized", False)),
-            enable_rea=bool(body.get("enable_rea", True)),
-            enable_har_llm=bool(body.get("enable_har_llm", True)),
-            force_ollama=bool(body.get("force_ollama", True)),
+            authorized=_parse_bool_flag(body.get("authorized"), False, field_name="authorized"),
+            enable_rea=_parse_bool_flag(body.get("enable_rea"), True, field_name="enable_rea"),
+            enable_har_llm=_parse_bool_flag(body.get("enable_har_llm"), True, field_name="enable_har_llm"),
+            force_ollama=_parse_bool_flag(body.get("force_ollama"), True, field_name="force_ollama"),
+            use_browser=use_browser,
+            save_draft_on_site=save_draft_on_site,
             cool_off_mode=cool_off,
             submission_mode=sub_mode,
             pre_authorized_submit=pre_auth,
@@ -231,10 +271,17 @@ class MissionControlOrchestrator:
             max_submissions_per_24h=int(body.get("max_submissions_per_24h") or 1),
             memory_tier=req_tier,
             ollama_unload_policy=req_unload,
+            max_retained_har_files=max_retained_har,
+            max_retained_cycle_dirs=max_retained_cdirs,
             dry_run=dry_run,
         )
 
-        if req_tier != "auto" or req_unload != "auto":
+        if (
+            req_tier != "auto"
+            or req_unload != "auto"
+            or max_retained_har is not None
+            or max_retained_cdirs is not None
+        ):
             daemon_reclaimer = MemoryReclaimer(
                 tier_override=cfg.memory_tier,
                 ollama_unload_policy=cfg.ollama_unload_policy,
@@ -1512,14 +1559,17 @@ class MissionControlServer:
                     return
 
                 if path == "/api/memory/reclaim":
-                    body = self._read_json_body()
-                    res = server_ref.orchestrator.reclaim_memory(
-                        reason=str(body.get("reason") or "mission_control_api"),
-                        entering_cooldown=bool(body.get("entering_cooldown", False)),
-                        force_unload_ollama=bool(body.get("force_unload_ollama", False)),
-                        dry_run=bool(body.get("dry_run", False)),
-                    )
-                    self._send_json(HTTPStatus.OK, res)
+                    try:
+                        body = self._read_json_body()
+                        res = server_ref.orchestrator.reclaim_memory(
+                            reason=str(body.get("reason") or "mission_control_api"),
+                            entering_cooldown=_parse_bool_flag(body.get("entering_cooldown"), False, field_name="entering_cooldown"),
+                            force_unload_ollama=_parse_bool_flag(body.get("force_unload_ollama"), False, field_name="force_unload_ollama"),
+                            dry_run=_parse_bool_flag(body.get("dry_run"), False, field_name="dry_run"),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
 
                 if path.startswith("/api/approvals/"):

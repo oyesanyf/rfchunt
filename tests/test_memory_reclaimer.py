@@ -432,3 +432,74 @@ def test_preflight_check_forwards_sqlite_har_and_cycle_output_dir(tmp_path: Path
     assert str(db_file) in rep["sqlite_dbs_trimmed"]
     assert rep["har_files_pruned"] == 2
     assert rep["cycle_dirs_pruned"] == 2
+
+
+def test_prune_cycle_directories_refuses_symlinks_ntfs_junctions_and_removes_readonly_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+    from engine.memory_reclaimer import _is_protected_system_path
+
+    # 1. All Windows drive roots (F:/, Z:/) must be protected
+    assert _is_protected_system_path(Path("F:/")) is True
+    assert _is_protected_system_path(Path("Z:/")) is True
+
+    out_dir = tmp_path / "auto24_guard"
+    out_dir.mkdir()
+    queued_dir = out_dir / "queued_drafts"
+    queued_dir.mkdir()
+    (queued_dir / "keep_draft.json").write_text('{"ok": true}', encoding="utf-8")
+
+    # 2. Stale cycle dir with a read-only file on Windows must still prune cleanly
+    c1 = out_dir / "cycle_1_acme"
+    c1.mkdir()
+    ro_file = c1 / "readonly_report.json"
+    ro_file.write_text('{"findings": []}', encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+    os.utime(c1, (1000.0, 1000.0))
+
+    c2 = out_dir / "cycle_2_acme"
+    c2.mkdir()
+    os.utime(c2, (2000.0, 2000.0))
+
+    # 3. Simulated symlink refusal (executes deterministically even on non-elevated Windows)
+    fake_symlink_dir = out_dir / "cycle_0_mock_symlink"
+    fake_symlink_dir.mkdir()
+    (fake_symlink_dir / "secret.txt").write_text("do-not-delete", encoding="utf-8")
+    os.utime(fake_symlink_dir, (500.0, 500.0))
+
+    # 4. Real Windows NTFS directory junction pointing INSIDE cycle_root (to queued_drafts)
+    junc_path = out_dir / "cycle_0_ntfs_junction"
+    junc_created = False
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(queued_dir), str(junc_path))
+        junc_created = True
+
+    orig_is_symlink = Path.is_symlink
+
+    def _patched_is_symlink(self_p: Path) -> bool:
+        if self_p.name == "cycle_0_mock_symlink":
+            return True
+        return orig_is_symlink(self_p)
+
+    monkeypatch.setattr(Path, "is_symlink", _patched_is_symlink)
+    try:
+        pruned = prune_cycle_directories(out_dir, max_retained_dirs=1, dry_run=False)
+        assert pruned == 1
+        assert not c1.exists()
+        assert c2.is_dir()
+        # Mocked symlink was refused and untouched
+        assert (fake_symlink_dir / "secret.txt").is_file()
+        # Real Windows NTFS junction was refused and target queued_drafts untouched
+        if junc_created:
+            assert junc_path.is_junction()
+            assert (queued_dir / "keep_draft.json").is_file()
+    finally:
+        monkeypatch.undo()
+        if junc_created and junc_path.exists():
+            os.rmdir(junc_path)
+        if ro_file.exists():
+            os.chmod(ro_file, stat.S_IWRITE | stat.S_IREAD)

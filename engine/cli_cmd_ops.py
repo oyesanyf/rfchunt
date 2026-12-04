@@ -2336,6 +2336,11 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             "Unattended 24/7 --auto-submit-clean does not support --submit-delivery browser "
             "(interactive input() would deadlock the daemon); use --submit-delivery api."
         )
+    if bool(getattr(args, "hackerone_save_site_draft", False)) and not dry_run:
+        raise ValueError(
+            "Unattended 24/7 mode does not support --hackerone-save-site-draft "
+            "(Playwright site-draft sessions block on interactive input() and would deadlock the daemon)."
+        )
 
     raw_prog = str(getattr(args, "hackerone_program", "") or "").strip()
     programs = [p.strip() for p in raw_prog.split(",") if p.strip()] if raw_prog else []
@@ -2357,10 +2362,15 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         target_urls.append(raw_target_arg)
         seen_target_urls.add(raw_target_arg)
     raw_targets = getattr(args, "targets", None)
+    parsed_targets: List[str] = []
     if isinstance(raw_targets, str):
         parsed_targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
     else:
-        parsed_targets = [str(t or "").strip() for t in (raw_targets or []) if str(t or "").strip()]
+        for item in raw_targets or []:
+            for part in str(item or "").split(","):
+                clean_part = part.strip()
+                if clean_part:
+                    parsed_targets.append(clean_part)
     for clean_t in parsed_targets:
         if clean_t and clean_t not in seen_target_urls:
             target_urls.append(clean_t)
@@ -2392,7 +2402,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         authorized=bool(getattr(args, "authorized", False)),
         enable_rea=not bool(getattr(args, "no_rea", False)),
         enable_har_llm=eff_har_llm,
-        enable_phi_scan=bool(getattr(args, "enable_phi", True)),
+        enable_phi_scan=not bool(getattr(args, "no_phi", False)),
         enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
         force_ollama=True,
         researcher_username=str(getattr(args, "hackerone_username", "") or ""),

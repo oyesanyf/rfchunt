@@ -4061,9 +4061,9 @@ class TerminatorMCPServer:
             authorized = bool(self._parse_strict_bool(args, "authorized", False))
             enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
             enable_har_llm = bool(self._parse_strict_bool(args, "enable_har_llm", True))
-            sub_mode = self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only"
+            sub_mode = (self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only").strip().lower()
             pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
-            delivery_mode = self._parse_strict_str(args, "delivery_mode", "api") or "api"
+            delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api") or "api").strip().lower()
             cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False)) or is_cool_off_env_enabled()
             max_cycles = int(self._parse_strict_int(args, "max_cycles", 1, min_val=1, max_val=10) or 1)
             raw_cd = self._parse_strict_float(args, "submit_cooldown_sec", 86400.0, min_val=0.0)

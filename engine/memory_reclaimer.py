@@ -41,6 +41,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -89,18 +90,70 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    """Returns True for POSIX/Windows symlinks AND Windows NTFS directory junctions."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+    except OSError:
+        return True
+    return False
+
+
 def _is_protected_system_path(path: Path) -> bool:
     try:
         resolved = path.resolve(strict=False)
     except OSError:
         return True
     norm = str(resolved).replace("\\", "/").lower().rstrip("/")
-    if not norm or norm in ("/", "c:", "d:", "e:"):
+    if not norm or norm == "/" or (len(norm) == 2 and norm[1] == ":" and norm[0].isalpha()):
         return True
     for prefix in _SYSTEM_OS_PREFIXES_POSIX + _SYSTEM_OS_PREFIXES_WIN:
         if norm == prefix or norm.startswith(prefix + "/"):
             return True
     return False
+
+
+def _safe_rmtree_dir(target_dir: Path, expected_root: Path) -> bool:
+    """
+    Safely deletes a regular directory strictly contained under `expected_root`.
+    Refuses symlinks and Windows NTFS junctions, and clears read-only attributes
+    on non-link entries inside `expected_root` so Windows read-only scan artifacts
+    cannot stall 24/7 pruning.
+    """
+    if _is_link_or_junction(target_dir) or not target_dir.is_dir():
+        return False
+    try:
+        resolved_root = expected_root.resolve(strict=False)
+        resolved_target = target_dir.resolve(strict=False)
+        if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+            return False
+    except OSError:
+        return False
+
+    def _handle_exc(func: Callable[..., Any], failed_path: str, exc: Any) -> None:
+        p = Path(failed_path)
+        try:
+            if _is_link_or_junction(p):
+                return
+            if not p.resolve(strict=False).is_relative_to(resolved_root):
+                return
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(failed_path)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(target_dir, onexc=_handle_exc)
+        else:
+            shutil.rmtree(target_dir, onerror=lambda fn, fp, ei: _handle_exc(fn, fp, ei[1]))
+    except OSError:
+        pass
+    return not target_dir.exists()
 
 
 def get_process_rss_mb() -> float:
@@ -205,7 +258,7 @@ def shrink_sqlite_db(db_path: Union[str, Path]) -> bool:
     on an existing SQLite database without creating new files.
     """
     p = Path(db_path)
-    if not p.is_file() or p.is_symlink():
+    if not p.is_file() or _is_link_or_junction(p):
         return False
     conn: Optional[sqlite3.Connection] = None
     try:
@@ -259,19 +312,20 @@ def prune_ephemeral_artifacts(
     har_pruned = 0
 
     if temp_root is not None:
-        t_root = Path(temp_root).resolve(strict=False)
-        if t_root.is_dir() and not _is_protected_system_path(t_root):
+        t_raw = Path(temp_root)
+        t_root = t_raw.resolve(strict=False)
+        if not _is_link_or_junction(t_raw) and t_root.is_dir() and not _is_protected_system_path(t_root):
             valid_prefixes = tuple(p for p in temp_prefixes if p and "/" not in p and "\\" not in p and ".." not in p)
             if valid_prefixes:
                 try:
                     for child in list(t_root.iterdir()):
-                        if child.is_symlink():
+                        if _is_link_or_junction(child):
                             continue
                         if not any(child.name.startswith(pref) for pref in valid_prefixes):
                             continue
                         try:
                             resolved_child = child.resolve(strict=False)
-                            if not resolved_child.is_relative_to(t_root):
+                            if resolved_child == t_root or not resolved_child.is_relative_to(t_root):
                                 continue
                             age = now - float(child.stat().st_mtime)
                         except OSError:
@@ -280,7 +334,8 @@ def prune_ephemeral_artifacts(
                             continue
                         if not dry_run:
                             if child.is_dir():
-                                shutil.rmtree(child, ignore_errors=True)
+                                if not _safe_rmtree_dir(child, t_root):
+                                    continue
                             elif child.is_file():
                                 try:
                                     child.unlink()
@@ -291,12 +346,13 @@ def prune_ephemeral_artifacts(
                     pass
 
     if har_dir is not None and int(max_retained_har) >= 0:
-        h_root = Path(har_dir).resolve(strict=False)
-        if h_root.is_dir() and not _is_protected_system_path(h_root):
+        h_raw = Path(har_dir)
+        h_root = h_raw.resolve(strict=False)
+        if not _is_link_or_junction(h_raw) and h_root.is_dir() and not _is_protected_system_path(h_root):
             har_candidates: List[Tuple[float, Path]] = []
             try:
                 for child in list(h_root.iterdir()):
-                    if child.is_symlink() or not child.is_file():
+                    if _is_link_or_junction(child) or not child.is_file():
                         continue
                     if child.suffix.lower() != ".har":
                         continue
@@ -357,7 +413,7 @@ def prune_cycle_directories(
         return 0
 
     root_raw = Path(cycle_root)
-    if root_raw.is_symlink():
+    if _is_link_or_junction(root_raw):
         return 0
     c_root = root_raw.resolve(strict=False)
     if not c_root.is_dir() or _is_protected_system_path(c_root):
@@ -366,7 +422,7 @@ def prune_cycle_directories(
     candidates: List[Tuple[Tuple[float, int, str], Path]] = []
     try:
         for child in list(c_root.iterdir()):
-            if child.is_symlink() or not child.is_dir():
+            if _is_link_or_junction(child) or not child.is_dir():
                 continue
             if not child.name.startswith(prefix):
                 continue
@@ -386,11 +442,7 @@ def prune_cycle_directories(
     pruned = 0
     for _, stale_dir in candidates[keep_n:]:
         if not dry_run:
-            try:
-                shutil.rmtree(stale_dir, ignore_errors=True)
-                if stale_dir.exists():
-                    continue
-            except OSError:
+            if not _safe_rmtree_dir(stale_dir, c_root):
                 continue
         pruned += 1
     return pruned

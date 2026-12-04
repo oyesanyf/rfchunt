@@ -23,6 +23,7 @@ from __future__ import annotations
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
+import contextvars
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import difflib
@@ -827,7 +828,10 @@ class MantisThreatModeler:
         assets: Set[str] = {"Source Repository", "Configuration & Credentials", "Execution Environment"}
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(self._inspect_file_surface, fp, resolved): fp for fp in files}
+            futures = {
+                pool.submit(contextvars.copy_context().run, self._inspect_file_surface, fp, resolved): fp
+                for fp in files
+            }
             for fut in as_completed(futures):
                 file_risk, file_entries, file_boundaries, file_flows, file_assets = fut.result()
                 ranked.append(file_risk)
@@ -1084,7 +1088,7 @@ class MantisHypothesisGenerator:
         for pass_idx in range(1, passes + 1):
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {
-                    pool.submit(self._scan_file_ast_and_rules, fp, allowed_tiers, pass_idx): fp
+                    pool.submit(contextvars.copy_context().run, self._scan_file_ast_and_rules, fp, allowed_tiers, pass_idx): fp
                     for fp in selected_files
                 }
                 for fut in as_completed(futures):
@@ -5024,35 +5028,38 @@ def run_unified_all_scans(
         return mantis_engine.run_scan(scan_root, effective_depth, mantis_mode)
 
     with ThreadPoolExecutor(max_workers=10) as pool:
+        def _submit_ctx(fn: Callable[..., Any], *a: Any, **kw: Any) -> Any:
+            return pool.submit(contextvars.copy_context().run, fn, *a, **kw)
+
         if has_local and local_target_path:
-            fut_mantis = pool.submit(_run_mantis_task, local_target_path)
-            fut_aiscan = pool.submit(_run_aiscan_task, local_target_path)
-            fut_raptor_local = pool.submit(_run_raptor_local_task, local_target_path, candidate_files)
+            fut_mantis = _submit_ctx(_run_mantis_task, local_target_path)
+            fut_aiscan = _submit_ctx(_run_aiscan_task, local_target_path)
+            fut_raptor_local = _submit_ctx(_run_raptor_local_task, local_target_path, candidate_files)
             if enable_verification_inversion:
-                fut_verif_inv = pool.submit(_run_verification_inversion_task, local_target_path)
+                fut_verif_inv = _submit_ctx(_run_verification_inversion_task, local_target_path)
             if enable_arxiv_detect:
-                fut_arxiv_detect = pool.submit(_run_arxiv_detect_task, local_target_path)
+                fut_arxiv_detect = _submit_ctx(_run_arxiv_detect_task, local_target_path)
             if enable_last30days_skills:
-                fut_last30days = pool.submit(_run_last30days_skills_task, local_target_path)
+                fut_last30days = _submit_ctx(_run_last30days_skills_task, local_target_path)
             if enable_phi_scan:
-                fut_phi = pool.submit(_run_phi_local_task, local_target_path)
+                fut_phi = _submit_ctx(_run_phi_local_task, local_target_path)
             if enable_ensemble:
-                fut_ensemble = pool.submit(_run_ensemble_local_task, local_target_path)
+                fut_ensemble = _submit_ctx(_run_ensemble_local_task, local_target_path)
         if enable_droid_llm_hunter is not False and (has_local or apk_path or android_package or enable_droid_llm_hunter is True):
-            fut_dlh = pool.submit(_run_droid_llm_hunter_task, local_target_path if has_local else None)
+            fut_dlh = _submit_ctx(_run_droid_llm_hunter_task, local_target_path if has_local else None)
         if enable_pqc_cbom and (has_local or has_remote):
-            fut_pqc_cbom = pool.submit(_run_pqc_cbom_task, local_target_path if has_local else None)
+            fut_pqc_cbom = _submit_ctx(_run_pqc_cbom_task, local_target_path if has_local else None)
         if enable_rea and rea_local_root:
-            fut_rea = pool.submit(_run_rea_local_task, rea_local_root)
+            fut_rea = _submit_ctx(_run_rea_local_task, rea_local_root)
         if has_remote and clean_host:
-            fut_raptor_remote = pool.submit(_run_raptor_remote_task)
-            fut_prober = pool.submit(_run_prober_task)
-            fut_ruler = pool.submit(_run_ruler_task)
-            fut_harness = pool.submit(_run_harness_task, remote_probe_corpus)
+            fut_raptor_remote = _submit_ctx(_run_raptor_remote_task)
+            fut_prober = _submit_ctx(_run_prober_task)
+            fut_ruler = _submit_ctx(_run_ruler_task)
+            fut_harness = _submit_ctx(_run_harness_task, remote_probe_corpus)
             if enable_h2_desync:
-                fut_h2_desync = pool.submit(_run_h2_desync_task)
+                fut_h2_desync = _submit_ctx(_run_h2_desync_task)
             if len(resolved_targets) >= 2:
-                fut_oracle = pool.submit(_run_oracle_task, remote_probe_corpus)
+                fut_oracle = _submit_ctx(_run_oracle_task, remote_probe_corpus)
 
         if fut_mantis is not None:
             mantis_res = fut_mantis.result()
