@@ -16,12 +16,16 @@ from engine.hackerone_porter import (
     HackerOneAutonomousRunner,
     HackerOneCampaign,
     HackerOneComputerUsePorter,
+    HackerOnePolicyRules,
     HackerOnePorter,
     build_hackerone_report_draft,
     check_hackerone_signal_exclusions,
+    detect_antibot_challenge,
     detect_cool_off_notice,
+    evaluate_hackerone_submission_violations,
     filter_eligible_findings,
     is_safe_save_draft_button_label,
+    is_safe_submit_report_button_label,
     parse_hackerone_program_policy,
     validate_hackerone_handle,
     validate_hackerone_url,
@@ -947,5 +951,452 @@ def test_hackerone_high_critical_floor_blocks_medium_low_info(tmp_path: Path) ->
     assert dry_blk["status"] == "blocked_below_hackerone_high_critical_floor"
     with pytest.raises(PermissionError, match="HIGH or CRITICAL"):
         client.submit_report_api(med_draft, hitl_approved=True, dry_run=False)
+
+
+def test_zero_violation_submission_gate_button_guards_and_cli_flag() -> None:
+    # CLI opt-in flag & alias parsed cleanly
+    args_clean = parse_swarm_arguments(["--hackerone", "--hackerone-submit-on-clean"])
+    assert args_clean.hackerone_submit_on_clean is True
+    args_alias = parse_swarm_arguments(["--hackerone", "--hackerone-submit-if-clean"])
+    assert args_alias.hackerone_submit_on_clean is True
+
+    # Strict Submit button label validator
+    assert is_safe_submit_report_button_label("Submit report") is True
+    assert is_safe_submit_report_button_label("Submit") is True
+    assert is_safe_submit_report_button_label("Send report") is True
+    assert is_safe_submit_report_button_label("Save draft") is False
+    assert is_safe_submit_report_button_label("Delete draft") is False
+    assert is_safe_submit_report_button_label("Cancel") is False
+    assert is_safe_submit_report_button_label("") is False
+
+    # Anti-bot / CAPTCHA detector
+    assert detect_antibot_challenge("Please verify you are human via Cloudflare Turnstile.") is not None
+    assert detect_antibot_challenge("Standard HackerOne report submission form.") is None
+
+    camp = HackerOneCampaign(
+        handle="example-bounty",
+        name="Example Bounty",
+        url="https://hackerone.com/example-bounty",
+        submit_url="https://hackerone.com/example-bounty/reports/new",
+        in_scope_assets=["https://github.com/example/core"],
+    )
+    clean_finding = {
+        "rule_id": "INV-AUTHZ-BYPASS-01",
+        "title": "Cross-tenant authorization bypass in session handler",
+        "severity": "HIGH",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "independent_oracles": ["runtime_poe_container"],
+        "cwe": "CWE-287",
+        "file_path": "src/auth/session.ts",
+        "line_number": 52,
+        "poe_level": 3,
+        "runtime_poe_verified": True,
+        "evidence": "Observed cross-tenant token acceptance in isolated local runtime test.",
+    }
+    clean_draft = build_hackerone_report_draft(clean_finding, camp, cool_off_mode=False)
+    clean_draft.poc_verified_runtime = True
+    clean_draft.stride_boundary_verdict = "CASH_GRADE_BOUNDARY_VIOLATION"
+    clean_draft.recommended_route = "hackerone_submit"
+
+    gate_ok = evaluate_hackerone_submission_violations(clean_draft, cool_off_mode=False)
+    assert gate_ok.can_submit is True
+    assert gate_ok.violation_count == 0
+    assert gate_ok.violations == []
+
+    # Static Level 1 only (no runtime PoC) MUST produce violation
+    static_draft = build_hackerone_report_draft(
+        {
+            **clean_finding,
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+            "poe_level": 1,
+            "runtime_poe_verified": False,
+        },
+        camp,
+        cool_off_mode=False,
+    )
+    gate_static = evaluate_hackerone_submission_violations(static_draft, cool_off_mode=False)
+    assert gate_static.can_submit is False
+    assert any(v["code"] == "missing_live_runtime_poc" for v in gate_static.violations)
+
+    # Cool-off, anti-bot challenge, RoE AI disclosure missing, duplicate, and OEM Level 4 missing all block
+    rules_ai = HackerOnePolicyRules(
+        program_handle="example-bounty",
+        automation_tier="in_scope_only_no_redirect_escape",
+        automated_scanning_prohibited=False,
+        ai_disclosure_required=True,
+    )
+    gate_multi = evaluate_hackerone_submission_violations(
+        clean_draft,
+        cool_off_mode=True,
+        antibot_notice="Turnstile challenge",
+        policy_rules=rules_ai,
+        submitted_fingerprints=[clean_draft.fingerprint],
+    )
+    codes = {v["code"] for v in gate_multi.violations}
+    assert {"cool_off_active", "antibot_challenge_detected", "roe_ai_disclosure_missing", "already_submitted_fingerprint"} <= codes
+
+    # OEM mobile driver program without physical Level 4 hardware logs is blocked
+    oem_camp = HackerOneCampaign(
+        handle="oppo_bbp",
+        name="OPPO BBP",
+        url="https://hackerone.com/oppo_bbp",
+        submit_url="https://hackerone.com/oppo_bbp/reports/new",
+    )
+    oem_draft = build_hackerone_report_draft(
+        {**clean_finding, "file_path": "drivers/gpu/msm/kgsl.c"},
+        oem_camp,
+        cool_off_mode=False,
+    )
+    oem_draft.poc_verified_runtime = True
+    gate_oem = evaluate_hackerone_submission_violations(oem_draft, cool_off_mode=False)
+    assert gate_oem.can_submit is False
+    assert any(v["code"] == "oem_hardware_level4_missing" for v in gate_oem.violations)
+
+    # Ruby bundled gem RL violation rule blocks
+    ruby_camp = HackerOneCampaign(
+        handle="ruby",
+        name="Ruby",
+        url="https://hackerone.com/ruby",
+        submit_url="https://hackerone.com/ruby/reports/new",
+    )
+    ruby_draft = build_hackerone_report_draft(
+        {**clean_finding, "title": "Parser issue in net-imap bundled gem"},
+        ruby_camp,
+        cool_off_mode=False,
+    )
+    ruby_draft.poc_verified_runtime = True
+    gate_ruby = evaluate_hackerone_submission_violations(ruby_draft, cool_off_mode=False)
+    assert gate_ruby.can_submit is False
+    assert any(v["code"] == "gmail_h1_rl_violation_rule" for v in gate_ruby.violations)
+
+
+def test_browser_submit_button_clicks_only_on_zero_violations_and_blocks_otherwise(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verifies browser Submit button is clicked ONLY when 0 violations exist and button is present."""
+    clicked_buttons: list[str] = []
+
+    class _FakeLocator:
+        def __init__(self, selector: str, mode: str) -> None:
+            self.selector = selector
+            self.mode = mode
+
+        @property
+        def first(self) -> "_FakeLocator":
+            return self
+
+        def count(self) -> int:
+            if self.selector in (
+                "body",
+                'input[name*="title"]',
+                'textarea[name*="vulnerability_information"]',
+                'textarea[name*="impact"]',
+                'button:has-text("Submit report")',
+                'button:has-text("Save draft")',
+            ):
+                return 1
+            return 0
+
+        def inner_text(self) -> str:
+            if self.selector == "body":
+                if self.mode == "captcha":
+                    return "Please verify you are human to continue."
+                return "Submit a vulnerability report"
+            if "Submit report" in self.selector:
+                return "Submit report"
+            if "Save draft" in self.selector:
+                return "Save draft"
+            return ""
+
+        def get_attribute(self, name: str) -> str:
+            return ""
+
+        def is_disabled(self) -> bool:
+            return self.mode == "disabled_submit" and "Submit report" in self.selector
+
+        def fill(self, value: str) -> None:
+            pass
+
+        def click(self) -> None:
+            clicked_buttons.append(self.inner_text())
+
+    class _FakePage:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.url = "https://hackerone.com/example-bounty/reports/9988776"
+
+        def goto(self, url: str, **kwargs) -> None:
+            self.url = url
+
+        def wait_for_timeout(self, ms: int) -> None:
+            if clicked_buttons and clicked_buttons[-1] == "Submit report":
+                self.url = "https://hackerone.com/reports/9988776"
+
+        def locator(self, selector: str) -> _FakeLocator:
+            return _FakeLocator(selector, self.mode)
+
+    class _FakeContext:
+        def __init__(self, mode: str) -> None:
+            self.page = _FakePage(mode)
+
+        def new_page(self) -> _FakePage:
+            return self.page
+
+        def close(self) -> None:
+            pass
+
+    class _FakeBrowser:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def new_context(self) -> _FakeContext:
+            return _FakeContext(self.mode)
+
+        def close(self) -> None:
+            pass
+
+    class _FakePlaywrightCM:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def __enter__(self):
+            class _P:
+                def __init__(inner_self) -> None:
+                    class _Chromium:
+                        def launch(c_self, headless: bool = False):
+                            assert headless is False
+                            return _FakeBrowser(self.mode)
+
+                    inner_self.chromium = _Chromium()
+
+            return _P()
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    import sys
+    import types
+
+    def _install_fake_pw(mode: str) -> None:
+        fake_sync_api = types.ModuleType("playwright.sync_api")
+        fake_sync_api.sync_playwright = lambda: _FakePlaywrightCM(mode)  # type: ignore[attr-defined]
+        fake_pkg = types.ModuleType("playwright")
+        fake_pkg.sync_api = fake_sync_api  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+        monkeypatch.setattr(HackerOneComputerUsePorter, "_is_playwright_available", staticmethod(lambda: True))
+
+    proven_runtime_finding = {
+        "rule_id": "INV-RCE-ZERO-VIOL-01",
+        "title": "Verified authorization bypass on API gateway",
+        "severity": "HIGH",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "independent_oracles": ["runtime_poe_container"],
+        "scanner": "RuntimePoEVerifier",
+        "cwe": "CWE-287",
+        "file_path": "src/gateway/auth.ts",
+        "line_number": 91,
+        "poe_level": 3,
+        "runtime_poe_verified": True,
+        "evidence": "Reproduced token forgery in isolated container against upstream HEAD.",
+    }
+    static_only_finding = {
+        "rule_id": "INV-STATIC-ONLY-02",
+        "title": "Static candidate without runtime reproduction",
+        "severity": "HIGH",
+        "evidence_lane": "DETERMINISTIC_STATIC",
+        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        "independent_oracles": ["claim_precondition_ast"],
+        "scanner": "ClaimPreconditionVerifier",
+        "cwe": "CWE-287",
+        "file_path": "src/gateway/static.ts",
+        "line_number": 18,
+        "poe_level": 1,
+        "runtime_poe_verified": False,
+        "evidence": "AST check flagged missing verifier call.",
+    }
+
+    # Case 1: Clean PROVEN_RUNTIME draft -> 0 violations -> Submit report button clicked & ticket marked submitted
+    _install_fake_pw("clean")
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_submit_clean"))
+    res = porter.port_findings(
+        [proven_runtime_finding, static_only_finding],
+        program_handle="example-bounty",
+        cool_off_mode=False,
+        submit_if_no_violations=True,
+        hitl_approved=True,
+        cash_tune=False,
+        wait_for_human_fn=lambda prompt: "YES",
+    )
+    assert res["zero_violation_drafts_count"] == 1
+    assert clicked_buttons == ["Submit report"]
+    assert res["browser_session"]["status"] == "hitl_browser_submitted_zero_violations"
+    assert res["browser_session"]["submitted_via_browser_count"] == 1
+    assert len(res["browser_submissions"]) == 1
+    assert res["browser_submissions"][0]["remote_id"] == "9988776"
+    sub_id = res["browser_submissions"][0]["draft_id"]
+    tk = porter.ticket_store.get_ticket(sub_id)
+    assert tk is not None and tk["state"] == "submitted" and tk["remote_report_id"] == "9988776"
+    # Static-only draft was strictly blocked by violation gate
+    blocked_entries = [fd for fd in res["browser_session"]["filled_drafts"] if fd["draft_id"] != sub_id]
+    assert len(blocked_entries) == 1
+    assert blocked_entries[0]["submitted_via_browser"] is False
+    assert blocked_entries[0]["site_draft_status"] == "blocked_by_submission_violations"
+
+    # Case 2: Live CAPTCHA / anti-bot gate blocks submission even for a clean draft
+    clicked_buttons.clear()
+    _install_fake_pw("captcha")
+    porter2 = HackerOnePorter(output_dir=str(tmp_path / "h1_submit_captcha"))
+    res2 = porter2.port_findings(
+        [proven_runtime_finding],
+        program_handle="example-bounty",
+        cool_off_mode=False,
+        submit_if_no_violations=True,
+        hitl_approved=True,
+        cash_tune=False,
+        wait_for_human_fn=lambda prompt: "YES",
+    )
+    assert clicked_buttons == []
+    assert res2["browser_session"]["submitted_via_browser_count"] == 0
+    assert res2["browser_session"]["filled_drafts"][0]["antibot_challenge_detected"] is True
+    assert res2["browser_session"]["filled_drafts"][0]["site_draft_status"] == "blocked_by_submission_violations"
+
+
+def test_mission_control_hackerone_submit_button_and_zero_violation_endpoint(tmp_path: Path) -> None:
+    """Verifies Mission Control UI renders the Submit Report button and /api/hackerone/submit enforces 0 violations."""
+    import urllib.error
+
+    def _runner(**kwargs):
+        return {
+            "verified_exploits": [
+                {
+                    "rule_id": "H2-VERIFIED-RCE-01",
+                    "severity": "CRITICAL",
+                    "evidence_lane": "VERIFIED_EXPLOIT",
+                    "epistemic_status": "PROVEN_RUNTIME",
+                    "independent_oracles": ["runtime_poe_container"],
+                    "scanner": "LiveH2DesyncProber",
+                    "cwe": "CWE-444",
+                    "file_path": "src/proxy/h2.ts",
+                    "line_number": 77,
+                    "title": "Verified HTTP/2 request smuggling",
+                    "poe_level": 3,
+                    "runtime_poe_verified": True,
+                    "evidence": "Observed smuggled request response in loopback harness.",
+                }
+            ],
+            "deterministic_static_findings": [
+                {
+                    "rule_id": "STATIC-ONLY-01",
+                    "severity": "HIGH",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "epistemic_status": "PROVEN_STATIC_INVARIANT",
+                    "independent_oracles": ["claim_precondition_ast"],
+                    "scanner": "ClaimPreconditionVerifier",
+                    "cwe": "CWE-287",
+                    "file_path": "src/auth/check.ts",
+                    "line_number": 15,
+                    "title": "Static-only auth check without runtime proof",
+                    "poe_level": 1,
+                    "evidence": "Static AST match only.",
+                }
+            ],
+            "speculative_hypotheses": [],
+            "severity_counts": {"CRITICAL": 1, "HIGH": 1, "MEDIUM": 0, "LOW": 0, "INFO": 0},
+            "speculative_severity_counts": {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0},
+            "merkle_audit": {"status": "no_live_differential_wire_findings", "total_leaves": 0},
+            "defensive_intelligence": {"status": "skipped", "rules_published": 0},
+            "report_files": {},
+        }
+
+    def _porter_factory(out_dir: str) -> HackerOnePorter:
+        p = HackerOnePorter(output_dir=out_dir)
+        p.api_client._request_json = lambda path, method="GET", payload=None: {  # type: ignore[method-assign]
+            "data": {"id": "5544332", "type": "report"}
+        }
+        return p
+
+    orch = MissionControlOrchestrator(reports_root=str(tmp_path / "mc_sub"), db_path=str(tmp_path / "mc_sub.db"), scan_runner=_runner)
+    srv = MissionControlServer(host="127.0.0.1", port=0, orchestrator=orch, hackerone_porter_factory=_porter_factory)
+    host, port = srv.start_background()
+    base = f"http://{host}:{port}"
+    tok_hdr = {"X-RFCHunt-Token": srv.session_token, "Content-Type": "application/json"}
+
+    def _post(path: str, payload: dict):
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=tok_hdr,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        # 1. Mission Control SPA exposes the Submit Report button wired to /api/hackerone/submit
+        with urllib.request.urlopen(f"{base}/", timeout=5.0) as html_resp:
+            html_text = html_resp.read().decode("utf-8")
+            assert "Submit Report" in html_text
+            assert "/api/hackerone/submit" in html_text
+            assert "0 Violations" in html_text
+
+        # 2. Run local audit task so findings populate
+        st_t, t_body = _post("/api/tasks", {"target": str(tmp_path), "mode": "repo_all"})
+        assert st_t == 202
+        tid = t_body["task"]["task_id"]
+        for _ in range(40):
+            with urllib.request.urlopen(f"{base}/api/tasks/{tid}", timeout=5.0) as r2:
+                if json.loads(r2.read().decode("utf-8"))["task"]["status"] == "completed":
+                    break
+            time.sleep(0.05)
+
+        # 3. Create drafts with cool_off_mode=False -> 1 zero-violation draft, 1 blocked static draft
+        st_p, prev = _post(
+            "/api/hackerone/preview",
+            {"program_handle": "example-bounty", "cool_off_mode": False, "cash_tune": False},
+        )
+        assert st_p == 200
+        assert prev["eligible_drafts_count"] == 2
+        assert prev["zero_violation_drafts_count"] == 1
+        by_rule = {d["source_rule_id"]: d for d in prev["drafts"]}
+        clean_id = by_rule["H2-VERIFIED-RCE-01"]["draft_id"]
+        static_id = by_rule["STATIC-ONLY-01"]["draft_id"]
+        assert by_rule["H2-VERIFIED-RCE-01"]["submission_gate"]["can_submit"] is True
+        assert by_rule["STATIC-ONLY-01"]["submission_gate"]["can_submit"] is False
+
+        # 4. Submitting static-only draft is rejected with HTTP 403 and exact violation details
+        st_blk, blk_body = _post(
+            "/api/hackerone/submit",
+            {"draft_id": static_id, "hitl_approved": True, "delivery_mode": "api"},
+        )
+        assert st_blk == 403
+        assert blk_body["submitted"] is False
+        assert any(v["code"] == "missing_live_runtime_poc" for v in blk_body["submission_gate"]["violations"])
+
+        # 5. Submitting clean draft without HITL approval is rejected with HTTP 403
+        st_no_hitl, _ = _post(
+            "/api/hackerone/submit",
+            {"draft_id": clean_id, "hitl_approved": False, "delivery_mode": "api"},
+        )
+        assert st_no_hitl == 403
+
+        # 6. Submitting clean zero-violation draft WITH HITL approval succeeds and returns remote report ID
+        st_ok, ok_body = _post(
+            "/api/hackerone/submit",
+            {"draft_id": clean_id, "hitl_approved": True, "delivery_mode": "api"},
+        )
+        assert st_ok == 200
+        assert ok_body["submitted"] is True
+        assert ok_body["remote_id"] == "5544332"
+        assert ok_body["submission_gate"]["violation_count"] == 0
+    finally:
+        srv.stop()
+
 
 

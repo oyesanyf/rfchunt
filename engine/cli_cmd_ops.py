@@ -950,6 +950,8 @@ def cmd_hackerone(
     auto_mode = bool(getattr(args, "hackerone_auto", False))
     cool_off_mode = bool(getattr(args, "hackerone_cool_off", False) or is_cool_off_env_enabled())
     save_draft_on_site = bool(getattr(args, "hackerone_save_site_draft", False))
+    submit_on_clean = bool(getattr(args, "hackerone_submit_on_clean", False))
+    submit_api = bool(getattr(args, "hackerone_submit_api", False))
     enforce_signal_filter = bool(getattr(args, "hackerone_signal_filter", True))
     cash_tune = bool(getattr(args, "cash_tune", True))
     dedup_live_github = bool(getattr(args, "dedup_live_github", False))
@@ -960,7 +962,20 @@ def cmd_hackerone(
     if policy_file and Path(str(policy_file)).is_file():
         policy_text_override = Path(str(policy_file)).read_text(encoding="utf-8", errors="replace")
 
+    if cool_off_mode and (submit_api or submit_on_clean) and not dry_run:
+        raise PermissionError(
+            "Refusing HackerOne submission (--hackerone-submit-api / --hackerone-submit-on-clean) "
+            "while --hackerone-cool-off / --hackerone-draft-only (or RFCHUNT_HACKERONE_COOL_OFF=1) is active."
+        )
+
     if auto_mode:
+        auto_hitl_approved = False
+        if (submit_api or submit_on_clean) and not dry_run:
+            confirm = input(
+                "[HITL APPROVAL] You passed --hackerone-submit-on-clean / --hackerone-submit-api. "
+                "Type YES to confirm submitting zero-violation RFCHunt drafts after draft creation: "
+            ).strip()
+            auto_hitl_approved = confirm == "YES"
         runner = HackerOneAutonomousRunner(output_dir=out_root)
         local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
         result = runner.run_campaign_workflow(
@@ -970,8 +985,8 @@ def cmd_hackerone(
             local_repo_path=str(local_repo) if local_repo else None,
             policy_text_override=policy_text_override,
             researcher_username=researcher_username,
-            use_api=bool(getattr(args, "hackerone_api", False)),
-            use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
+            use_api=bool(getattr(args, "hackerone_api", False) or submit_api),
+            use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site or (submit_on_clean and not submit_api)),
             enable_phi_scan=bool(getattr(args, "enable_phi", False)),
             enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
             min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
@@ -979,6 +994,9 @@ def cmd_hackerone(
             include_ai_disclosure=include_ai_disclosure,
             cool_off_mode=cool_off_mode,
             save_draft_on_site=save_draft_on_site,
+            submit_if_no_violations=submit_on_clean,
+            submit_api=submit_api,
+            hitl_approved=auto_hitl_approved,
             strict_epistemic=True,
             enforce_signal_filter=enforce_signal_filter,
             dry_run=dry_run,
@@ -1020,17 +1038,12 @@ def cmd_hackerone(
             reports_dir=str(getattr(args, "output_dir", "reports") or "reports"),
         )
     )
-    submit_api = bool(getattr(args, "hackerone_submit_api", False))
-    if cool_off_mode and submit_api and not dry_run:
-        raise PermissionError(
-            "Refusing --hackerone-submit-api while --hackerone-cool-off / --hackerone-draft-only "
-            "(or RFCHUNT_HACKERONE_COOL_OFF=1) is active."
-        )
     hitl_approved = False
-    if submit_api and not dry_run:
+    if (submit_api or submit_on_clean) and not dry_run:
+        mode_lbl = "HackerOne API v1" if submit_api else "verified HackerOne Submit button (zero violations required)"
         confirm = input(
-            "[HITL APPROVAL] You passed --hackerone-submit-api. Type YES to confirm submitting "
-            "eligible RFCHunt drafts via the official HackerOne API v1: "
+            f"[HITL APPROVAL] You opted into {mode_lbl}. Type YES to confirm submitting "
+            "zero-violation RFCHunt drafts after draft creation: "
         ).strip()
         hitl_approved = confirm == "YES"
 
@@ -1042,8 +1055,9 @@ def cmd_hackerone(
         min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
         max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
         use_api=bool(getattr(args, "hackerone_api", False) or submit_api),
-        use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
+        use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site or (submit_on_clean and not submit_api)),
         submit_api=submit_api,
+        submit_if_no_violations=submit_on_clean,
         hitl_approved=hitl_approved,
         bounties_only=bool(getattr(args, "hackerone_bounties_only", False)),
         researcher_username=researcher_username,
@@ -1079,15 +1093,27 @@ def cmd_hackerone(
     if roe_rules:
         print(f"  RoE Compliance Tier : {roe_rules.get('automation_tier')} | max_rps={roe_rules.get('max_rps')} | headers={roe_rules.get('required_headers')}")
     print(f"  Epistemic & Signal  : ENFORCED (PROVEN_* only; REFUTED/UNRESOLVED/LLM-only/Low-Signal/DoS rejected; Secrets + PHI redacted)")
-    print(f"  Eligible Drafts     : {result.get('eligible_drafts_count', 0)} (Local Saved: {result.get('local_drafts_saved', 0)}, Site Saved: {result.get('site_drafts_saved', 0)})")
+    print(
+        f"  Eligible Drafts     : {result.get('eligible_drafts_count', 0)} "
+        f"(0-Violation Ready: {result.get('zero_violation_drafts_count', 0)}, "
+        f"Local Saved: {result.get('local_drafts_saved', 0)}, Site Saved: {result.get('site_drafts_saved', 0)})"
+    )
     print(f"  Rejected Findings   : {result.get('rejected_findings_count', 0)}")
     print(f"  Bundle JSON         : {result.get('bundle_path')}")
     for d in result.get("drafts") or []:
+        v_cnt = int(d.get("submission_violation_count", 0) or 0)
+        gate_lbl = "0 violations (READY)" if d.get("submission_eligible") else f"{v_cnt} violation(s) (BLOCKED)"
         print(f"    -> [{d['severity_rating'].upper():<8}] {d['draft_id']} | {d.get('epistemic_status', 'PROVEN_STATIC_INVARIANT')} | {d['weakness_cwe']} | {d['title'][:55]}")
-        print(f"       Draft Markdown : {d['markdown_path']} (site_draft_saved={d.get('site_draft_saved', False)})")
+        print(f"       Draft Markdown : {d['markdown_path']} (site_draft_saved={d.get('site_draft_saved', False)}, gate={gate_lbl})")
     if result.get("browser_session"):
         bs = result["browser_session"]
-        print(f"  HITL Browser Status : {bs.get('status')} (Final Submit Hard-Blocked for Human Review)")
+        sub_cnt = int(bs.get("submitted_via_browser_count", 0) or 0)
+        mode_note = (
+            f"Submitted {sub_cnt} zero-violation draft(s) via verified Submit button"
+            if sub_cnt > 0
+            else "Final Submit Hard-Blocked for Human Review"
+        )
+        print(f"  HITL Browser Status : {bs.get('status')} ({mode_note})")
         if bs.get("install_hint"):
             print(f"  Playwright Setup    : {bs.get('install_hint')}")
     print("=" * 78 + "\n")

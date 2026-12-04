@@ -118,7 +118,44 @@ class MissionControlOrchestrator:
         self._speculative_hypotheses: List[Dict[str, Any]] = []
         self._assets: Dict[str, Dict[str, Any]] = {}
         self._merkle_snapshots: List[Dict[str, Any]] = []
+        self._hackerone_drafts: Dict[str, Dict[str, Any]] = {}
         self._subscribers: List[queue.Queue] = []
+
+    def store_hackerone_drafts(self, port_result: Dict[str, Any]) -> None:
+        campaign = dict(port_result.get("campaign") or {})
+        policy_rules = dict(port_result.get("policy_rules") or {})
+        rl_priors = port_result.get("gmail_h1_rl_priors")
+        with self._lock:
+            for d in port_result.get("drafts") or []:
+                did = str(d.get("draft_id") or "").strip()
+                if not did:
+                    continue
+                self._hackerone_drafts[did] = {
+                    "draft": dict(d),
+                    "campaign": campaign,
+                    "policy_rules": policy_rules,
+                    "rl_priors": rl_priors if isinstance(rl_priors, dict) else None,
+                    "submitted": False,
+                    "submission_receipt": None,
+                }
+
+    def get_hackerone_draft(self, draft_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            rec = self._hackerone_drafts.get(str(draft_id or "").strip())
+            return dict(rec) if rec is not None else None
+
+    def list_hackerone_drafts(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(v["draft"], submitted=bool(v.get("submitted"))) for v in self._hackerone_drafts.values()]
+
+    def mark_hackerone_draft_submitted(self, draft_id: str, receipt: Dict[str, Any]) -> None:
+        did = str(draft_id or "").strip()
+        with self._lock:
+            rec = self._hackerone_drafts.get(did)
+            if rec is not None:
+                rec["submitted"] = True
+                rec["submission_receipt"] = dict(receipt)
+        self._broadcast("hackerone_report_submitted", {"draft_id": did, "receipt": dict(receipt)})
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
@@ -483,6 +520,10 @@ def _render_mission_control_html(session_token: str) -> str:
   input, select, button {{ background: #0b1120; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; font-size: 13px; }}
   input {{ min-width: 280px; flex: 1; }}
   button {{ cursor: pointer; background: #1d4ed8; border-color: #2563eb; font-weight: 600; }}
+  button.submit-clean {{ background: #15803d; border-color: #16a34a; color: #f8fafc; }}
+  button.submit-clean:disabled, button.submit-blocked {{ background: #1e293b; border-color: #334155; color: #94a3b8; cursor: not-allowed; }}
+  .badge-clean {{ color: #22c55e; font-weight: 600; }}
+  .badge-blocked {{ color: #f59e0b; font-weight: 600; }}
   button.tab {{ background: #111827; border-color: var(--border); font-weight: 500; }}
   button.tab.active {{ background: #1e293b; border-color: var(--accent); color: var(--accent); }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }}
@@ -552,11 +593,16 @@ def _render_mission_control_html(session_token: str) -> str:
         <option value="high" selected>Min Severity: High</option>
         <option value="critical">Min Severity: Critical</option>
       </select>
+      <select id="h1-delivery-select">
+        <option value="api" selected>Submit via: HackerOne API v1</option>
+        <option value="browser">Submit via: Browser Submit Button</option>
+      </select>
+      <label class="muted"><input type="checkbox" id="h1-cooloff-check" style="min-width:auto;" /> Cool-Off Lock</label>
       <button id="h1-port-btn">Build HITL Drafts</button>
     </div>
-    <div class="muted" id="h1-msg" style="margin-top:8px;">Strict Anti-Slop Gate: Only Lane 1 (Verified) &amp; Lane 2 (Deterministic Static) findings are ported. Final submission always requires human review on hackerone.com.</div>
+    <div class="muted" id="h1-msg" style="margin-top:8px;">Strict Anti-Slop &amp; Zero-Violation Gate: Only HIGH/CRITICAL drafts with 0 policy/accuracy violations unlock the Submit Report button after draft creation.</div>
     <table>
-      <thead><tr><th>Draft ID</th><th>Severity</th><th>Weakness</th><th>Scope</th><th>Title</th><th>Submit URL</th></tr></thead>
+      <thead><tr><th>Draft ID</th><th>Severity</th><th>Weakness</th><th>Scope</th><th>Violation Gate</th><th>Title</th><th>Submit / Form</th></tr></thead>
       <tbody id="h1-drafts-body"></tbody>
     </table>
   </section>
@@ -653,36 +699,96 @@ document.getElementById('launch-btn').addEventListener('click', async () => {{
 document.getElementById('h1-port-btn').addEventListener('click', async () => {{
   const program = document.getElementById('h1-program-input').value.trim();
   const min_severity = document.getElementById('h1-sev-select').value;
+  const delivery_mode = document.getElementById('h1-delivery-select').value;
+  const cool_off_mode = document.getElementById('h1-cooloff-check').checked;
   const msg = document.getElementById('h1-msg');
   const res = await fetch('/api/hackerone/preview', {{
     method: 'POST',
     headers: {{ 'Content-Type': 'application/json', 'X-RFCHunt-Token': TOKEN }},
-    body: JSON.stringify({{ program_handle: program, min_severity }})
+    body: JSON.stringify({{ program_handle: program, min_severity, cool_off_mode }})
   }});
   const body = await res.json();
   if (!res.ok) {{
     msg.textContent = 'Error: ' + (body.error || res.status);
     return;
   }}
-  msg.textContent = 'Built ' + body.eligible_drafts_count + ' HITL draft(s) for ' + body.campaign.handle + ' (rejected ' + body.rejected_findings_count + ' speculative/low items).';
+  const cleanCnt = Number(body.zero_violation_drafts_count || 0);
+  msg.textContent = 'Built ' + body.eligible_drafts_count + ' HITL draft(s) for ' + body.campaign.handle + ' (' + cleanCnt + ' with 0 violations ready to submit; rejected ' + body.rejected_findings_count + ' items).';
   const hb = document.getElementById('h1-drafts-body');
   hb.replaceChildren();
   (body.drafts || []).forEach(d => {{
     const tr = document.createElement('tr');
+    const gate = d.submission_gate || {{ can_submit: false, violation_count: Number(d.submission_violation_count || 1), violations: d.submission_violations || [] }};
+    const canSubmit = Boolean(gate.can_submit) && Number(gate.violation_count || 0) === 0;
+    const vCodes = (gate.violations || []).map(v => v.code || v.message || 'violation').join(', ');
+
     tdText(tr, d.draft_id);
     tdText(tr, (d.severity_rating || '').toUpperCase());
     tdText(tr, d.weakness_cwe);
     tdText(tr, d.scope_match_status);
+
+    const gateTd = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = canSubmit ? 'badge-clean' : 'badge-blocked';
+    badge.textContent = canSubmit ? '0 Violations — Ready' : (String(gate.violation_count || 0) + ' Violation(s) — Blocked');
+    if (vCodes) {{ badge.title = vCodes; }}
+    gateTd.appendChild(badge);
+    tr.appendChild(gateTd);
+
     tdText(tr, d.title);
-    const linkTd = document.createElement('td');
+
+    const actTd = document.createElement('td');
+    const actRow = document.createElement('div');
+    actRow.className = 'row';
+
+    const sbtn = document.createElement('button');
+    sbtn.setAttribute('data-draft-id', d.draft_id);
+    if (canSubmit) {{
+      sbtn.className = 'submit-clean';
+      sbtn.textContent = 'Submit Report';
+      sbtn.onclick = async () => {{
+        const ok = window.confirm('Confirm submitting zero-violation draft ' + d.draft_id + ' to ' + d.program_handle + ' via ' + delivery_mode + '?');
+        if (!ok) {{ return; }}
+        sbtn.disabled = true;
+        sbtn.textContent = 'Submitting...';
+        const sRes = await fetch('/api/hackerone/submit', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json', 'X-RFCHunt-Token': TOKEN }},
+          body: JSON.stringify({{
+            draft_id: d.draft_id,
+            hitl_approved: true,
+            delivery_mode,
+            cool_off_mode: false
+          }})
+        }});
+        const sBody = await sRes.json();
+        if (sRes.ok && sBody.submitted) {{
+          sbtn.textContent = 'Submitted' + (sBody.remote_id ? (' #' + sBody.remote_id) : '');
+          msg.textContent = 'Submitted ' + d.draft_id + ' to ' + d.program_handle + ' (0 violations).';
+        }} else {{
+          sbtn.disabled = false;
+          sbtn.textContent = 'Submit Report';
+          msg.textContent = 'Submission blocked/failed: ' + (sBody.error || (sBody.submission_gate && sBody.submission_gate.summary) || sBody.status || sRes.status);
+        }}
+      }};
+    }} else {{
+      sbtn.className = 'submit-blocked';
+      sbtn.disabled = true;
+      sbtn.textContent = 'Blocked (' + String(gate.violation_count || 0) + ')';
+      sbtn.title = vCodes || 'Policy violations block submission';
+    }}
+    actRow.appendChild(sbtn);
+
     const a = document.createElement('a');
     a.href = d.submit_url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
     a.style.color = '#38bdf8';
     a.textContent = 'Open HackerOne Form';
-    linkTd.appendChild(a);
-    tr.appendChild(linkTd);
+    actRow.appendChild(a);
+
+    actTd.appendChild(actRow);
+    tr.appendChild(actTd);
     hb.appendChild(tr);
   }});
 }});
@@ -711,6 +817,7 @@ class MissionControlServer:
         allow_non_loopback: bool = False,
         orchestrator: Optional[MissionControlOrchestrator] = None,
         session_token: Optional[str] = None,
+        hackerone_porter_factory: Optional[Callable[[str], Any]] = None,
     ) -> None:
         if not allow_non_loopback and not is_explicit_loopback_host(host):
             raise PermissionError(
@@ -720,6 +827,7 @@ class MissionControlServer:
         self.port = int(port)
         self.session_token = session_token or secrets.token_urlsafe(24)
         self.orchestrator = orchestrator or MissionControlOrchestrator()
+        self._hackerone_porter_factory = hackerone_porter_factory
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -868,6 +976,13 @@ class MissionControlServer:
                     )
                     return
 
+                if path == "/api/hackerone/drafts":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"drafts": server_ref.orchestrator.list_hackerone_drafts()},
+                    )
+                    return
+
                 if path == "/api/events":
                     once = (qs.get("once") or ["0"])[0] == "1"
                     init_frame = f"data: {json.dumps({'event': 'connected', 'timestamp': _utc_now_iso()})}\n\n".encode("utf-8")
@@ -963,7 +1078,13 @@ class MissionControlServer:
                         from engine.hackerone_porter import HackerOnePorter
                         body = self._read_json_body()
                         primary_items = server_ref.orchestrator.get_findings(lane="all").get("items") or []
-                        porter = HackerOnePorter(output_dir=str(server_ref.orchestrator.reports_root / "hackerone"))
+                        h1_out = str(server_ref.orchestrator.reports_root / "hackerone")
+                        porter = (
+                            server_ref._hackerone_porter_factory(h1_out)
+                            if server_ref._hackerone_porter_factory is not None
+                            else HackerOnePorter(output_dir=h1_out)
+                        )
+                        req_cool_off = bool(body.get("cool_off_mode", True))
                         res = porter.port_findings(
                             primary_items,
                             program_handle=(str(body.get("program_handle") or "").strip() or None),
@@ -972,8 +1093,8 @@ class MissionControlServer:
                             max_reports=int(body.get("max_reports") or 5),
                             use_api=bool(body.get("use_api", False)),
                             use_browser=False,
-                            cool_off_mode=bool(body.get("cool_off_mode", True)),
-                            draft_only=True,
+                            cool_off_mode=req_cool_off,
+                            draft_only=req_cool_off,
                             strict_epistemic=True,
                             enforce_signal_filter=bool(body.get("enforce_signal_filter", True)),
                             cash_tune=bool(body.get("cash_tune", True)),
@@ -983,6 +1104,82 @@ class MissionControlServer:
                             include_ai_disclosure=bool(body.get("include_ai_disclosure", False)),
                             dry_run=bool(body.get("dry_run", False)),
                         )
+                        server_ref.orchestrator.store_hackerone_drafts(res)
+                        self._send_json(HTTPStatus.OK, res)
+                    except PermissionError as exc:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                if path == "/api/hackerone/submit":
+                    try:
+                        from engine.hackerone_porter import (
+                            HackerOneCampaign,
+                            HackerOnePolicyRules,
+                            HackerOnePorter,
+                            HackerOneReportDraft,
+                        )
+                        body = self._read_json_body()
+                        draft_id = str(body.get("draft_id") or "").strip()
+                        if not draft_id:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "draft_id is required"})
+                            return
+                        rec = server_ref.orchestrator.get_hackerone_draft(draft_id)
+                        if rec is None:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Draft {draft_id!r} not found; build drafts via /api/hackerone/preview first."})
+                            return
+                        hitl_approved = bool(body.get("hitl_approved", False))
+                        delivery_mode = str(body.get("delivery_mode") or "api").strip().lower()
+                        cool_off_mode = bool(body.get("cool_off_mode", False))
+                        dry_run = bool(body.get("dry_run", False))
+
+                        raw_draft = dict(rec["draft"])
+                        allowed_fields = set(HackerOneReportDraft.__dataclass_fields__.keys())
+                        draft_obj = HackerOneReportDraft(**{k: v for k, v in raw_draft.items() if k in allowed_fields})
+                        raw_camp = rec.get("campaign") or {}
+                        camp_fields = set(HackerOneCampaign.__dataclass_fields__.keys())
+                        camp_obj = (
+                            HackerOneCampaign(**{k: v for k, v in raw_camp.items() if k in camp_fields})
+                            if raw_camp
+                            else None
+                        )
+                        raw_rules = rec.get("policy_rules") or {}
+                        rules_fields = set(HackerOnePolicyRules.__dataclass_fields__.keys())
+                        rules_obj = None
+                        if raw_rules:
+                            try:
+                                rules_obj = HackerOnePolicyRules(**{k: v for k, v in raw_rules.items() if k in rules_fields})
+                            except TypeError:
+                                rules_obj = None
+
+                        h1_out = str(server_ref.orchestrator.reports_root / "hackerone")
+                        porter = (
+                            server_ref._hackerone_porter_factory(h1_out)
+                            if server_ref._hackerone_porter_factory is not None
+                            else HackerOnePorter(output_dir=h1_out)
+                        )
+                        res = porter.submit_draft_if_clean(
+                            draft_obj,
+                            campaign=camp_obj,
+                            delivery_mode=delivery_mode,
+                            hitl_approved=hitl_approved,
+                            cool_off_mode=cool_off_mode,
+                            policy_rules=rules_obj,
+                            rl_priors=rec.get("rl_priors"),
+                            dry_run=dry_run,
+                        )
+                        if res.get("status") == "blocked_by_submission_violations":
+                            self._send_json(
+                                HTTPStatus.FORBIDDEN,
+                                {
+                                    "error": res["submission_gate"].get("summary") or "Blocked by submission violations",
+                                    **res,
+                                },
+                            )
+                            return
+                        if res.get("submitted") and not dry_run:
+                            server_ref.orchestrator.mark_hackerone_draft_submitted(draft_id, res)
                         self._send_json(HTTPStatus.OK, res)
                     except PermissionError as exc:
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
