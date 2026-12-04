@@ -1105,6 +1105,7 @@ def cmd_hackerone(
         hitl_approved = confirm == "YES"
 
     porter = HackerOnePorter(output_dir=out_root)
+    cli_repo_path = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
     result = porter.port_findings(
         findings,
         program_handle=getattr(args, "hackerone_program", None),
@@ -1128,6 +1129,7 @@ def cmd_hackerone(
         cash_tune=cash_tune,
         allow_network_dup_check=dedup_live_github,
         dry_run=dry_run,
+        repo_path=cli_repo_path,
     )
 
     if return_dict_only:

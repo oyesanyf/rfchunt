@@ -1399,4 +1399,209 @@ def test_mission_control_hackerone_submit_button_and_zero_violation_endpoint(tmp
         srv.stop()
 
 
+def test_intelligent_draft_extracts_source_snippet_sibling_contrast_policy_and_checklist(tmp_path: Path) -> None:
+    repo = tmp_path / "chat_repo"
+    disc_dir = repo / "packages" / "adapter-discord" / "src"
+    slack_dir = repo / "packages" / "adapter-slack" / "src"
+    disc_dir.mkdir(parents=True)
+    slack_dir.mkdir(parents=True)
+
+    (disc_dir / "index.ts").write_text(
+        "\n".join(
+            [
+                "export async function editMessage(channelId: string, messageId: string) {",
+                "  // Debug token Bearer bot_secret_leak_9876543210 must be redacted",
+                "  const path = `/channels/${channelId}/messages/${messageId}`;",
+                "  return discordFetch(path, 'PATCH');",
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (slack_dir / "index.ts").write_text(
+        "\n".join(
+            [
+                "export function safePath(messageId: string) {",
+                "  return `/messages/${encodeURIComponent(messageId)}`;",
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    policy = (
+        "Scope: https://github.com/vercel/chat\n"
+        "Valid reports include bypasses of configured tool scope, path traversal, and authorization boundary failures.\n"
+        "Out of scope: denial of service.\n"
+    )
+    finding = {
+        "rule_id": "CHAT-DISCORD-PATH-001",
+        "title": "Unvalidated messageId enables Discord REST path traversal across scoped channels",
+        "severity": "HIGH",
+        "cwe": "CWE-22",
+        "scanner": "VerificationInversionHunter",
+        "evidence_lane": "DETERMINISTIC_STATIC",
+        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        "poe_level": 1,
+        "independent_oracles": ["ast_sink_trace", "z3_path_solver"],
+        "file_path": "packages/adapter-discord/src/index.ts",
+        "line_number": 3,
+        "evidence": "Direct string template `/channels/${channelId}/messages/${messageId}` without encodeURIComponent.",
+        "violated_invariant_formula": "forall msgId: safePath(msgId) => !containsDotDotOrHash(msgId)",
+    }
+
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_out"))
+    res = porter.port_findings(
+        [finding],
+        program_handle="vercel",
+        policy_text_override=policy,
+        cool_off_mode=True,
+        cash_tune=True,
+        repo_path=repo,
+        dry_run=False,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert res["eligible_drafts_count"] == 1
+    draft = res["drafts"][0]
+    vi = draft["vulnerability_information"]
+
+    assert "## Executive Summary" in vi
+    assert "## Policy Alignment" in vi
+    assert "bypasses of configured tool scope" in vi
+    assert "## Source Context" in vi
+    assert "L3:   const path = `/channels/${channelId}/messages/${messageId}`;" in vi
+    assert "## Sibling-Module Invariant Contrast" in vi
+    assert "adapter-slack/src/index.ts" in vi
+    assert "encodeURIComponent" in vi
+    assert "## Authorized Local Verification Checklist" in vi
+    assert "fast_check" in vi
+    assert "verify-evidence" in vi
+    assert "Trigger the affected path identified by" not in vi
+    assert "bot_secret_leak_9876543210" not in vi
+    assert "Bearer <REDACTED>" in vi
+    assert draft["submission_gate"]["can_submit"] is False
+    codes = {v["code"] for v in draft["submission_gate"]["violations"]}
+    assert "missing_live_runtime_poc" in codes
+    assert "cool_off_active" in codes
+
+
+def test_intelligent_draft_llm_narrative_redacts_secrets_and_blocks_proof_fabrication(tmp_path: Path) -> None:
+    seen_payloads: list[dict] = []
+
+    def _fake_llm(payload: dict) -> dict:
+        seen_payloads.append(payload)
+        return {
+            "executive_summary": (
+                "Unvalidated redirect target crosses OAuth boundary. "
+                "This has poe_level=3 and PROVEN_RUNTIME confirmed on live production! "
+                "Missing allowlist validation allows token forwarding."
+            ),
+            "root_cause_steps": [
+                "Inspect callback handler accepting unvalidated URL.",
+                "Confirmed on live production with bypassed hackerone check.",
+                "Observe untrusted origin acceptance.",
+            ],
+            "security_impact": "OAuth authorization codes may leak. Live production exploit verified.",
+            "remediation_guidance": "Validate callback URL against isTrustedOrigin before redirect.",
+        }
+
+    camp = HackerOneCampaign(
+        handle="example-bounty",
+        name="Example Bounty",
+        url="https://hackerone.com/example-bounty",
+        submit_url="https://hackerone.com/example-bounty/reports/new",
+        in_scope_assets=["src/auth/callback.py"],
+        policy_text="Valid reports: authentication and OAuth boundary bypasses.",
+    )
+    finding = {
+        "rule_id": "OAUTH-ORIGIN-002",
+        "title": "Unvalidated OAuth callback origin bypass",
+        "severity": "HIGH",
+        "cwe": "CWE-601",
+        "scanner": "Mantis",
+        "evidence_lane": "DETERMINISTIC_STATIC",
+        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        "poe_level": 1,
+        "independent_oracles": ["ast_cfg"],
+        "file_path": "src/auth/callback.py",
+        "line_number": 42,
+        "description": "Callback uses sk-proj-secret1234567890abcdef without host check.",
+        "evidence": "Authorization: Bearer raw_bearer_secret_99887766",
+    }
+
+    draft = build_hackerone_report_draft(
+        finding,
+        camp,
+        enable_intelligent_llm=True,
+        llm_synthesizer_fn=_fake_llm,
+        dry_run=False,
+    )
+    assert len(seen_payloads) == 1
+    sent_blob = json.dumps(seen_payloads[0])
+    assert "sk-proj-secret1234567890abcdef" not in sent_blob
+    assert "raw_bearer_secret_99887766" not in sent_blob
+
+    assert "poe_level=3" not in draft.vulnerability_information
+    assert "PROVEN_RUNTIME" not in draft.vulnerability_information
+    assert "Confirmed on live production" not in draft.vulnerability_information
+    assert "Live production exploit verified" not in draft.impact
+    assert "OAuth boundary" in draft.vulnerability_information
+    assert "Validate callback URL against isTrustedOrigin" in draft.vulnerability_information
+    assert draft.epistemic_status == "PROVEN_STATIC_INVARIANT"
+    assert draft.poe_level == 1
+
+    gate = evaluate_hackerone_submission_violations(draft, require_runtime_poc=True)
+    assert gate.can_submit is False
+    assert any(v["code"] == "missing_live_runtime_poc" for v in gate.violations)
+
+
+def test_intelligent_draft_refuses_path_traversal_outside_repo(tmp_path: Path) -> None:
+    from engine.hackerone_draft_intel import extract_code_and_sibling_context
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOP_SECRET_OUTSIDE_CONTENT\n", encoding="utf-8")
+
+    ctx = extract_code_and_sibling_context(
+        {"file_path": "../outside_secret.txt", "line_number": 1},
+        repo_root=repo,
+    )
+    assert ctx["resolved_path"] == ""
+    assert ctx["snippet"] == ""
+    assert "TOP_SECRET_OUTSIDE_CONTENT" not in json.dumps(ctx)
+
+
+def test_intelligent_draft_runtime_proven_summary_when_poe_level_3(tmp_path: Path) -> None:
+    camp = HackerOneCampaign(
+        handle="example-bounty",
+        name="Example Bounty",
+        url="https://hackerone.com/example-bounty",
+        submit_url="https://hackerone.com/example-bounty/reports/new",
+        in_scope_assets=["src/proxy/parser.py"],
+    )
+    finding = {
+        "rule_id": "H2-SMUGGLE-01",
+        "title": "HTTP/2 header desync verified at runtime",
+        "severity": "CRITICAL",
+        "cwe": "CWE-444",
+        "scanner": "DeterministicHarness",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poe_level": 3,
+        "independent_oracles": ["live_proxy_harness"],
+        "file_path": "src/proxy/parser.py",
+        "line_number": 88,
+        "evidence": "Dual-parser differential confirmed smuggling",
+        "remediation": "Reject headers containing CR/LF bytes.",
+    }
+    draft = build_hackerone_report_draft(finding, camp, enable_intelligent_llm=False)
+    assert "## Runtime Verification Status" in draft.vulnerability_information
+    assert "poe_level=3" in draft.vulnerability_information
+    gate = evaluate_hackerone_submission_violations(draft, require_runtime_poc=True)
+    assert gate.can_submit is True
+    assert gate.violation_count == 0
+
+
+
 

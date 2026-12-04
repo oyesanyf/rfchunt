@@ -1494,6 +1494,7 @@ class Autonomous24x7Hunter:
                             dry_run=False,
                             wait_for_human_fn=self._wait_for_human_fn,
                             rl_priors=rl_priors,
+                            repo_path=local_repo,
                             _skip_pre_hunt_rl_sync=True,
                         )
                         allowed_d = set(HackerOneReportDraft.__dataclass_fields__.keys())

@@ -54,7 +54,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -385,9 +385,19 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_EXTRA_PROVIDER_SECRET_RX = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{24,}|AKIA[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33}|xox[baprs]-[0-9A-Za-z-]{10,48})\b"
+)
+_EXTRA_PEM_KEY_RX = re.compile(
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----(?:[\s\S]*?-----END [^-]+-----)?"
+)
+
+
 def _scrub_secrets_and_phi(text: str) -> str:
-    """Scrubs inline tokens/secrets AND HIPAA PHI (`<ZK_PII:TYPE:HASH8>`) prior to HackerOne export."""
+    """Scrubs inline tokens/secrets, provider API keys, PEM keys, AND HIPAA PHI (`<ZK_PII:TYPE:HASH8>`) prior to HackerOne export."""
     redacted = _redact_inline_tokens(str(text or ""))
+    redacted = _EXTRA_PEM_KEY_RX.sub("<REDACTED_PRIVATE_KEY>", redacted)
+    redacted = _EXTRA_PROVIDER_SECRET_RX.sub("<REDACTED_API_KEY>", redacted)
     try:
         from engine.phi_scanner import PresidioGlinerPiiZeroGuard
 
@@ -1456,8 +1466,16 @@ def build_hackerone_report_draft(
     asset_override: str = "",
     include_ai_disclosure: bool = False,
     cool_off_mode: bool = False,
+    repo_path: Optional[Union[str, Path]] = None,
+    ev_dict: Optional[Dict[str, Any]] = None,
+    policy_rules: Optional[HackerOnePolicyRules] = None,
+    enable_intelligent_llm: bool = True,
+    llm_synthesizer_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    dry_run: bool = False,
 ) -> HackerOneReportDraft:
-    """Formats a verified or deterministic RFCHunt finding into a secret- & PHI-redacted HackerOne draft."""
+    """Formats a verified or deterministic RFCHunt finding into a context-grounded, secret- & PHI-redacted HackerOne draft."""
+    from engine.hackerone_draft_intel import build_intelligent_draft_sections
+
     rule_id = str(finding.get("rule_id") or "RFCHUNT-SEC-001")
     scanner = str(finding.get("scanner") or "RFCHunt")
     cwe = str(finding.get("cwe") or finding.get("cwe_id") or "CWE-20").upper()
@@ -1477,69 +1495,95 @@ def build_hackerone_report_draft(
     line_num = int(finding.get("line_number") or finding.get("line") or 1)
 
     title = _scrub_secrets_and_phi(str(finding.get("title") or f"{rule_id} security defect in {Path(file_path).name}"))[:140]
-    description = _scrub_secrets_and_phi(str(finding.get("description") or title))
     evidence = _scrub_secrets_and_phi(str(finding.get("evidence") or finding.get("raw_probe") or ""))
-    remediation = _scrub_secrets_and_phi(str(finding.get("remediation") or "Enforce fail-closed validation at the trust boundary."))
     witness = _scrub_secrets_and_phi(str(finding.get("counterexample_witness") or ""))
-    trace_steps = [_scrub_secrets_and_phi(str(s)) for s in (finding.get("counterexample_trace") or []) if str(s).strip()]
     formula = str(finding.get("violated_invariant_formula") or "").strip()
 
-    policy_ai_req = bool((campaign.policy_rules or {}).get("ai_disclosure_required", False))
+    rules_dict = (
+        policy_rules.to_dict()
+        if policy_rules is not None
+        else (campaign.policy_rules if isinstance(campaign.policy_rules, dict) else {})
+    )
+    policy_ai_req = bool((rules_dict or {}).get("ai_disclosure_required", False))
     eff_ai_disclosure = bool(include_ai_disclosure or policy_ai_req)
+
+    intel = build_intelligent_draft_sections(
+        finding=finding,
+        program_handle=campaign.handle,
+        policy_text=campaign.policy_text,
+        policy_rules=rules_dict,
+        ev_dict=ev_dict,
+        repo_root=repo_path,
+        epistemic_status=epistemic_status,
+        poe_level=poe_level,
+        scrub_fn=_scrub_secrets_and_phi,
+        enable_llm=enable_intelligent_llm,
+        dry_run=dry_run,
+        llm_synthesizer_fn=llm_synthesizer_fn,
+    )
 
     fp = str(finding.get("_h1_fingerprint") or compute_finding_fingerprint(finding, campaign.handle))
     draft_id = f"H1-{campaign.handle.upper()}-{fp[:8].upper()}"
     asset_id = asset_override.strip() or (campaign.in_scope_assets[0] if campaign.in_scope_assets else f"{Path(file_path).name}:{line_num}")
     scope_status = validate_finding_against_scope({**finding, "asset_identifier": asset_id}, campaign)
 
-    steps_md_lines: List[str] = []
-    if trace_steps:
-        steps_md_lines.extend(trace_steps)
-    else:
-        steps_md_lines.extend(
-            [
-                f"1. Inspect `{Path(file_path).name}` around line `{line_num}`.",
-                f"2. Trigger the affected path identified by `{rule_id}` (`{cwe}`).",
-                "3. Observe the trust-boundary bypass / policy violation confirmed below.",
-            ]
-        )
-
-    vuln_info_parts = [
-        "## Summary",
-        description,
-        "",
-        "## Affected Component & Location",
-        f"- **Asset / File**: `{file_path}:{line_num}`",
-        f"- **Weakness**: `{cwe}`",
-        f"- **Epistemic Status**: `{epistemic_status}`",
-        f"- **Verification Tier**: `{lane}` (`poe_level={poe_level}`, detected by `{scanner}` / `{rule_id}`)",
-        "",
-        "## Steps to Reproduce (PoC)",
-        "\n".join(steps_md_lines),
+    vuln_info_parts: List[str] = [
+        "## Executive Summary",
+        intel.executive_summary,
     ]
+    if intel.policy_excerpts or intel.policy_alignment_summary:
+        vuln_info_parts.extend(["", "## Policy Alignment", f"- {intel.policy_alignment_summary}"])
+        for ex in intel.policy_excerpts:
+            vuln_info_parts.append(f'- *"{ex}"*')
+
+    vuln_info_parts.extend(
+        [
+            "",
+            "## Affected Component & Location",
+            f"- **Asset / File**: `{intel.display_path or file_path}:{line_num}`",
+            f"- **Weakness**: `{cwe}`",
+            f"- **Epistemic Status**: `{epistemic_status}`",
+            f"- **Verification Tier**: `{lane}` (`poe_level={poe_level}`, detected by `{scanner}` / `{rule_id}`, draft_intel=`{intel.llm_status}`)",
+        ]
+    )
+    if intel.code_snippet:
+        vuln_info_parts.extend(["", "## Source Context", f"```{intel.code_fence}\n{intel.code_snippet}\n```"])
+    if intel.sibling_contrasts:
+        vuln_info_parts.extend(["", f"## Sibling-Module Invariant Contrast ({intel.guard_description or 'defensive guards'})"])
+        for sib in intel.sibling_contrasts:
+            vuln_info_parts.append(f"- `{sib['file']}:{sib['line']}`: `{sib['snippet']}`")
+
+    vuln_info_parts.extend(
+        [
+            "",
+            "## Steps to Reproduce (PoC)",
+            "\n".join(intel.root_cause_steps),
+        ]
+    )
     if formula:
         vuln_info_parts.extend(["", "## Violated Security Invariant", f"```text\n{formula}\n```"])
     if evidence:
         vuln_info_parts.extend(["", "## Supporting Evidence (Secrets & PHI Redacted)", f"```text\n{evidence[:1500]}\n```"])
     if witness:
         vuln_info_parts.extend(["", "## Counterexample Witness", f"```json\n{witness[:1000]}\n```"])
-    vuln_info_parts.extend(["", "## Recommended Fix", remediation])
+    vuln_info_parts.extend(["", "## Recommended Fix", intel.remediation_guidance])
+    if intel.verification_items:
+        vuln_info_parts.extend(["", f"## {intel.verification_heading}"])
+        for item in intel.verification_items:
+            vuln_info_parts.append(f"- {item}")
     if eff_ai_disclosure:
         vuln_info_parts.extend(
             [
                 "",
                 "## Research Methodology & Tooling Disclosure",
                 (
-                    "Static/invariant analysis was assisted by RFCHunt (local deterministic analyzers) "
+                    "Static/invariant analysis was assisted by RFCHunt (local deterministic analyzers and/or local ModelFusion) "
                     "and manually validated by the submitting researcher with a concrete PoC prior to disclosure."
                 ),
             ]
         )
 
-    impact_text = _scrub_secrets_and_phi(
-        f"An attacker or untrusted workload reaching `{Path(file_path).name}:{line_num}` can exploit "
-        f"`{cwe}` ({rule_id}) to bypass the enforced security boundary. {description[:280]}"
-    )
+    impact_text = _scrub_secrets_and_phi(intel.security_impact)
 
     return HackerOneReportDraft(
         draft_id=draft_id,
@@ -3225,6 +3269,9 @@ class HackerOnePorter:
         dry_run: bool = False,
         wait_for_human_fn: Optional[Callable[[str], str]] = None,
         rl_priors: Optional[Dict[str, Any]] = None,
+        repo_path: Optional[Union[str, Path]] = None,
+        enable_intelligent_llm: bool = True,
+        llm_synthesizer_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         _skip_pre_hunt_rl_sync: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -3334,6 +3381,11 @@ class HackerOnePorter:
                             campaign,
                             include_ai_disclosure=include_ai_disclosure,
                             cool_off_mode=eff_cool_off,
+                            repo_path=repo_path,
+                            ev_dict=ev_dict,
+                            policy_rules=rules_obj,
+                            enable_intelligent_llm=False,
+                            dry_run=dry_run,
                         )
                         held_draft.cash_ev_usd = ev_res.cash_ev_usd
                         held_draft.expected_payout_usd = ev_res.expected_payout_usd
@@ -3376,6 +3428,12 @@ class HackerOnePorter:
                 campaign,
                 include_ai_disclosure=include_ai_disclosure,
                 cool_off_mode=eff_cool_off,
+                repo_path=repo_path,
+                ev_dict=ev_dict,
+                policy_rules=rules_obj,
+                enable_intelligent_llm=enable_intelligent_llm,
+                llm_synthesizer_fn=llm_synthesizer_fn,
+                dry_run=dry_run,
             )
             ticket_state = "held_cool_off" if eff_cool_off else "draft_local"
             target_boundary = ""
@@ -4080,6 +4138,7 @@ class HackerOneAutonomousRunner:
                 dry_run=dry_run,
                 wait_for_human_fn=wait_for_human_fn,
                 rl_priors=eff_rl_priors,
+                repo_path=local_repo_path,
                 _skip_pre_hunt_rl_sync=True,
             )
 
