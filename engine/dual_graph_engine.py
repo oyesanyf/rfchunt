@@ -2580,11 +2580,28 @@ class ArtexPlanner:
             target_asset_id=target_asset_id or anchored_asset_id,
             initial_prereq_facts=source_nodes,
         )
+        # Auto-backfill constituent severity & LOW/MEDIUM escalation metadata for ALL candidates (Phases 1-5)
         enriched_attrs = {
             **attributes,
             "todolist_step_ids": [s.step_id for s in todo_steps],
             "source_nodes": list(source_nodes),
         }
+        if "chained_from_severities" not in enriched_attrs and source_nodes:
+            with self.exploration_graph._lock:
+                src_objs = [
+                    self.exploration_graph.nodes[sid]
+                    for sid in source_nodes
+                    if sid in self.exploration_graph.nodes
+                ]
+            if src_objs:
+                auto_esc = self._build_chain_escalation_meta(
+                    src_objs,
+                    hop_count=int(enriched_attrs.get("hop_count") or max(1, len(src_objs))),
+                    has_ai_sink=bool(enriched_attrs.get("has_ai_sink", False)),
+                    chain_desc=str(enriched_attrs.get("description") or label),
+                )
+                for k_esc, v_esc in auto_esc.items():
+                    enriched_attrs.setdefault(k_esc, v_esc)
 
         node = self.exploration_graph.add_intent(
             node_id=cid,
@@ -2668,6 +2685,127 @@ class ArtexPlanner:
         if isinstance(rf, dict) and rf.get("raw_probe"):
             return str(rf.get("raw_probe")).strip()
         return ""
+
+    @staticmethod
+    def _node_severity(node: ExplorationNode) -> str:
+        return _normalize_artex_severity(node.attributes.get("severity"), default="MEDIUM")
+
+    @classmethod
+    def _step_from_prim(cls, step_no: int, prim: ExplorationNode, cap_override: Optional[str] = None) -> Dict[str, Any]:
+        cap = cap_override or str(prim.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+        sev = cls._node_severity(prim)
+        step: Dict[str, Any] = {
+            "step": step_no,
+            "finding_id": prim.node_id,
+            "capability": cap,
+            "scanner": str(prim.attributes.get("scanner") or "unknown"),
+            "severity": sev,
+            "cwe": str(prim.attributes.get("cwe") or ""),
+            "rule_id": str(prim.attributes.get("rule_id") or prim.attributes.get("anomaly_id") or prim.node_id),
+            "file_path": str(prim.attributes.get("file_path") or prim.attributes.get("route") or ""),
+            "desc": prim.label,
+        }
+        f_uid = str(prim.attributes.get("finding_uid") or "").strip()
+        if f_uid:
+            step["finding_uid"] = f_uid
+        return step
+
+    @classmethod
+    def _build_chain_escalation_meta(
+        cls,
+        prims: Sequence[ExplorationNode],
+        *,
+        hop_count: int,
+        has_ai_sink: bool = False,
+        chain_desc: str = "",
+    ) -> Dict[str, Any]:
+        sevs = [cls._node_severity(p) for p in prims]
+        caps = {str(p.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper() for p in prims}
+        scanners = sorted({str(p.attributes.get("scanner") or "unknown") for p in prims})
+        finding_ids = list(
+            dict.fromkeys(
+                str(p.attributes.get("finding_uid") or p.node_id)
+                for p in prims
+            )
+        )
+        rules = list(
+            dict.fromkeys(
+                str(p.attributes.get("rule_id") or p.attributes.get("anomaly_id") or p.node_id)
+                for p in prims
+            )
+        )
+        includes_low_or_med = any(s in ("INFO", "LOW", "MEDIUM") for s in sevs)
+        all_low_or_med = bool(sevs) and all(s in ("INFO", "LOW", "MEDIUM") for s in sevs)
+        low_med_escalation = bool(hop_count >= 2 and includes_low_or_med)
+
+        if (
+            hop_count >= 3
+            or has_ai_sink
+            or "CRITICAL" in sevs
+            or (hop_count >= 2 and bool(caps & {"EXEC_SINK", "AI_INJECTION", "ZERO_DAY_CANDIDATE"}))
+        ):
+            compound_impact = "CRITICAL"
+        elif hop_count >= 2:
+            compound_impact = "HIGH"
+        else:
+            compound_impact = "CRITICAL" if ("CRITICAL" in sevs or has_ai_sink) else "HIGH"
+
+        if low_med_escalation:
+            sev_expr = " + ".join(sevs)
+            rationale = (
+                f"Compound {hop_count}-hop chain escalates [{sev_expr}] findings across "
+                f"[{', '.join(scanners)}] into {compound_impact} potential impact"
+                + (f": {chain_desc}" if chain_desc else ".")
+            )
+        else:
+            rationale = chain_desc or f"Compound {hop_count}-hop attack path across [{', '.join(scanners)}]."
+
+        return {
+            "chained_from_severities": sevs,
+            "constituent_finding_ids": finding_ids,
+            "constituent_rules": rules,
+            "includes_low_or_medium": includes_low_or_med,
+            "all_low_or_medium": all_low_or_med,
+            "low_medium_chain_escalation": low_med_escalation,
+            "compound_potential_impact": compound_impact,
+            "escalation_rationale": rationale,
+        }
+
+    @classmethod
+    def _select_diverse_prims(cls, prims: Sequence[ExplorationNode], limit: int = 6) -> List[ExplorationNode]:
+        """Selects up to `limit` primitives ensuring distinct scanners and LOW/MEDIUM representation."""
+        if len(prims) <= limit:
+            return list(prims)
+        selected: List[ExplorationNode] = []
+        seen_ids: Set[str] = set()
+        seen_scanners: Set[str] = set()
+
+        # Pass 1: First cover distinct scanners (giving LOW/MEDIUM primitives fair representation)
+        low_med = [p for p in prims if cls._node_severity(p) in ("INFO", "LOW", "MEDIUM")]
+        high_crit = [p for p in prims if cls._node_severity(p) not in ("INFO", "LOW", "MEDIUM")]
+        interleaved: List[ExplorationNode] = []
+        max_len = max(len(low_med), len(high_crit))
+        for i in range(max_len):
+            if i < len(high_crit):
+                interleaved.append(high_crit[i])
+            if i < len(low_med):
+                interleaved.append(low_med[i])
+
+        for p in interleaved:
+            if len(selected) >= limit:
+                break
+            sc = str(p.attributes.get("scanner") or "unknown")
+            if sc not in seen_scanners and p.node_id not in seen_ids:
+                selected.append(p)
+                seen_ids.add(p.node_id)
+                seen_scanners.add(sc)
+        for p in interleaved:
+            if len(selected) >= limit:
+                break
+            if p.node_id not in seen_ids:
+                selected.append(p)
+                seen_ids.add(p.node_id)
+        return selected
 
     def plan_next_round(self, round_num: int = 1) -> List[ExplorationNode]:
         """
@@ -2911,149 +3049,293 @@ class ArtexPlanner:
                 if added:
                     new_candidates.append(added)
 
-        # Phase 2: Multi-hop (2-hop) cross-finding & cross-scanner escalation composition
-        max_multi_hop = 100
-        multi_hop_count = 0
-        for idx_a, prim_a in enumerate(primitives):
-            if multi_hop_count >= max_multi_hop:
-                break
-            cap_a = str(prim_a.attributes.get("capability_class") or "DESYNC").upper()
-            for prim_b in primitives[idx_a + 1 :]:
-                if multi_hop_count >= max_multi_hop:
-                    break
-                cap_b = str(prim_b.attributes.get("capability_class") or "DESYNC").upper()
-                rule_a = prim_a.attributes.get("rule_id", prim_a.node_id)
-                rule_b = prim_b.attributes.get("rule_id", prim_b.node_id)
-                scan_a = str(prim_a.attributes.get("scanner", "scanner-a"))
-                scan_b = str(prim_b.attributes.get("scanner", "scanner-b"))
-                if rule_a == rule_b and scan_a == scan_b:
-                    continue
-
-                pair_caps = {cap_a, cap_b}
-                chain_kind: Optional[str] = None
-                chain_desc: str = ""
-                if "DESYNC" in pair_caps and pair_caps & {"AI_INJECTION", "EXEC_SINK", "ZERO_DAY_CANDIDATE", "AUTH_SECRET", "AUTH_BOUNDARY"}:
-                    chain_kind = "MULTI_HOP_SMUGGLED_EXPLOIT"
-                    chain_desc = "HTTP Framing Desync unlocks downstream injection/auth boundary"
-                elif "AUTH_BOUNDARY" in pair_caps and pair_caps & {"EXEC_SINK", "ZERO_DAY_CANDIDATE", "AI_INJECTION"}:
-                    chain_kind = "MULTI_HOP_AUTH_BOUNDARY_ESCALATION"
-                    chain_desc = "Auth-boundary / OIDC audience confusion unlocks privileged service or AI sink"
-                elif "AUTH_SECRET" in pair_caps and pair_caps & {"EXEC_SINK", "ZERO_DAY_CANDIDATE", "AI_INJECTION"}:
-                    chain_kind = "MULTI_HOP_AUTH_BYPASS_EXEC"
-                    chain_desc = "Credential/Auth bypass unlocks privileged code/command/AI sink"
-                elif "SSRF_PIVOT" in pair_caps and pair_caps & {"AUTH_SECRET", "AUTH_BOUNDARY", "EXEC_SINK", "ZERO_DAY_CANDIDATE", "AI_INJECTION", "DESYNC"}:
-                    chain_kind = "MULTI_HOP_SSRF_ESCALATION"
-                    chain_desc = "SSRF pivot chains into internal credentials or execution sink"
-                elif "CRYPTO_WEAK" in pair_caps and pair_caps & {"AUTH_SECRET", "AUTH_BOUNDARY", "EXEC_SINK", "SUPPLY_CHAIN", "ZERO_DAY_CANDIDATE"}:
-                    chain_kind = "MULTI_HOP_CRYPTO_COMPROMISE"
-                    chain_desc = "Cryptographic weakness/SCA flaw enables token forgery or escalation"
-                elif "SUPPLY_CHAIN" in pair_caps and pair_caps & {"EXEC_SINK", "AUTH_SECRET", "AUTH_BOUNDARY", "SSRF_PIVOT", "AI_INJECTION"}:
-                    chain_kind = "MULTI_HOP_SUPPLY_CHAIN_ESCALATION"
-                    chain_desc = "Vulnerable third-party dependency chains into privileged sink or auth plane"
-                elif scan_a != scan_b and pair_caps & {"EXEC_SINK", "ZERO_DAY_CANDIDATE", "AUTH_SECRET", "AUTH_BOUNDARY", "SSRF_PIVOT"}:
-                    chain_kind = "MULTI_HOP_CROSS_SCANNER_CHAIN"
-                    chain_desc = f"Cross-scanner composition ({scan_a} + {scan_b})"
-
-                if not chain_kind:
-                    continue
-
-                has_ai = "AI_INJECTION" in pair_caps
-                has_auth_b = "AUTH_BOUNDARY" in pair_caps
-                anchor_id, target_route, target_method = self._pick_endpoint_for_primitives(
-                    [prim_b, prim_a],
+            elif cap in ("ACCESS_CONTROL", "CLIENT_INJECTION", "AGENT_SUPPLY_CHAIN") and default_asset_id:
+                attack_t_map = {
+                    "ACCESS_CONTROL": "ACCESS_CONTROL_BYPASS_PATH",
+                    "CLIENT_INJECTION": "CLIENT_BRIDGE_INJECTION_PATH",
+                    "AGENT_SUPPLY_CHAIN": "AGENT_SUPPLY_CHAIN_PATH",
+                }
+                attack_t = attack_t_map[cap]
+                t_asset, t_route, t_method = self._pick_endpoint_for_primitives(
+                    [prim],
                     http_endpoints,
                     ai_sinks,
                     default_asset_id,
-                    prefer_ai=has_ai,
-                    prefer_service=has_auth_b,
+                    prefer_service=(cap == "ACCESS_CONTROL"),
                 )
-                cid = f"CAND-CHAIN-{round_num}-{prim_a.node_id[-5:]}-{prim_b.node_id[-5:]}"
-                auth_prims_pair = [
-                    p for p in (prim_a, prim_b)
-                    if str(p.attributes.get("capability_class") or "").upper() in ("AUTH_BOUNDARY", "AUTH_SECRET")
-                ]
-                resolved_auth_route = (
-                    self._resolve_auth_route(auth_prims_pair, http_endpoints) or target_route
-                    if auth_prims_pair
-                    else None
-                )
-                resolved_ai_route = (
-                    str(ai_sinks[0].attributes.get("route") or target_route)
-                    if (has_ai and ai_sinks)
-                    else (target_route if has_ai else None)
-                )
-                desync_pair_p = next(
-                    (
-                        p for p in (prim_a, prim_b)
-                        if str(p.attributes.get("capability_class") or "").upper() in ("DESYNC", "WIRE_DESYNC")
-                        or p.node_type == "WIRE_PRIMITIVE"
-                    ),
-                    None,
-                )
-                probe_source_p = (
-                    desync_pair_p
-                    if (desync_pair_p is not None and str(desync_pair_p.attributes.get("raw_probe") or "").strip())
-                    else next(
-                        (p for p in (prim_a, prim_b) if self._extract_node_raw_probe(p)),
-                        desync_pair_p or prim_a,
-                    )
-                )
-                pair_raw_probe = self._extract_node_raw_probe(probe_source_p)
-                pair_scanner = str((desync_pair_p or probe_source_p).attributes.get("scanner") or scan_a)
-                chain_attrs: Dict[str, Any] = {
-                    "attack_type": chain_kind,
-                    "has_ai_sink": has_ai,
-                    "wire_primitive_id": prim_a.node_id,
-                    "secondary_primitive_id": prim_b.node_id,
+                cand_attrs_surf: Dict[str, Any] = {
+                    "attack_type": attack_t,
+                    "has_ai_sink": False,
+                    "wire_primitive_id": prim.node_id,
                     "target_host": default_host,
-                    "target_route": target_route,
-                    "method": ("POST" if has_ai else target_method),
-                    "target_path": prim_b.attributes.get("file_path") or target_route or "network-target",
-                    "hop_count": 2,
-                    "is_multi_hop": True,
-                    "scanner": pair_scanner,
-                    "source_scanners": sorted({scan_a, scan_b}),
+                    "target_route": t_route,
+                    "target_endpoint": t_route,
+                    "method": t_method,
+                    "target_path": prim.attributes.get("file_path") or t_route,
+                    "hop_count": 1,
+                    "scanner": source_scanner,
+                    "source_scanners": [source_scanner],
                     "chain_steps": [
-                        {"step": 1, "finding_id": prim_a.node_id, "capability": cap_a, "scanner": scan_a, "cwe": prim_a.attributes.get("cwe", ""), "desc": prim_a.label},
-                        {"step": 2, "finding_id": prim_b.node_id, "capability": cap_b, "scanner": scan_b, "cwe": prim_b.attributes.get("cwe", ""), "desc": prim_b.label},
-                        {"step": 3, "attack_type": chain_kind, "capability": cap_b, "desc": chain_desc},
+                        self._step_from_prim(1, prim, cap),
+                        {"step": 2, "capability": cap, "desc": f"Verify reachability and boundary enforcement on {t_route}"},
                     ],
                 }
-                if pair_raw_probe:
-                    chain_attrs["raw_probe"] = pair_raw_probe
-                if resolved_auth_route:
-                    chain_attrs["auth_route"] = resolved_auth_route
-                if resolved_ai_route:
-                    chain_attrs["ai_route"] = resolved_ai_route
+                if prim_raw_probe:
+                    cand_attrs_surf["raw_probe"] = prim_raw_probe
                 added = self._add_candidate(
-                    cid=cid,
-                    label=f"[{chain_kind}] ({scan_a}) {prim_a.label[:42]} -> ({scan_b}) {prim_b.label[:42]}",
-                    anchored_asset_id=anchor_id,
-                    attributes=chain_attrs,
-                    source_nodes=[prim_a.node_id, prim_b.node_id],
-                    target_asset_id=anchor_id,
+                    cid=f"CAND-{cap[:6]}-{round_num}-{prim.node_id[-8:]}",
+                    label=f"{cap.replace('_', ' ').title()} Path: {prim.label[:70]}",
+                    anchored_asset_id=t_asset,
+                    attributes=cand_attrs_surf,
+                    source_nodes=[prim.node_id],
+                    target_asset_id=t_asset,
                 )
                 if added:
                     new_candidates.append(added)
-                    multi_hop_count += 1
+
+        # Phase 2: Multi-hop (2-hop) cross-finding & cross-scanner escalation composition
+        # (Explicitly includes LOW and MEDIUM findings across ALL scanners with fair budget scheduling
+        #  so high-volume HIGH findings never starve LOW/MEDIUM cross-scanner chains.)
+        max_multi_hop = 200
+        multi_hop_count = 0
+
+        # Deduplicate exact scheduling archetypes while preserving distinct scanners, rules, files, and severities
+        sched_prims: List[ExplorationNode] = []
+        seen_archetypes: Set[Tuple[str, str, str, str, str]] = set()
+        for p in primitives:
+            arch = (
+                str(p.attributes.get("scanner") or "unknown").lower(),
+                str(p.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper(),
+                str(p.attributes.get("rule_id") or p.attributes.get("anomaly_id") or p.node_id).upper(),
+                str(p.attributes.get("file_path") or p.attributes.get("route") or "").lower(),
+                self._node_severity(p),
+            )
+            if arch in seen_archetypes:
+                continue
+            seen_archetypes.add(arch)
+            sched_prims.append(p)
+
+        # Build candidate pairs and prioritize cross-scanner & LOW/MEDIUM escalation pairs fairly
+        def _classify_pair(prim_a: ExplorationNode, prim_b: ExplorationNode) -> Tuple[Optional[str], str]:
+            cap_a = str(prim_a.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+            cap_b = str(prim_b.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+            rule_a = prim_a.attributes.get("rule_id", prim_a.node_id)
+            rule_b = prim_b.attributes.get("rule_id", prim_b.node_id)
+            scan_a = str(prim_a.attributes.get("scanner", "scanner-a"))
+            scan_b = str(prim_b.attributes.get("scanner", "scanner-b"))
+            if rule_a == rule_b and scan_a == scan_b:
+                return None, ""
+
+            pair_caps = {cap_a, cap_b}
+            sev_a = self._node_severity(prim_a)
+            sev_b = self._node_severity(prim_b)
+            has_low_med = sev_a in ("INFO", "LOW", "MEDIUM") or sev_b in ("INFO", "LOW", "MEDIUM")
+
+            if "DESYNC" in pair_caps and pair_caps & {"AI_INJECTION", "EXEC_SINK", "ZERO_DAY_CANDIDATE", "AUTH_SECRET", "AUTH_BOUNDARY", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_SMUGGLED_EXPLOIT", "HTTP Framing Desync unlocks downstream injection/auth boundary"
+            if "AUTH_BOUNDARY" in pair_caps and pair_caps & {"EXEC_SINK", "ZERO_DAY_CANDIDATE", "AI_INJECTION", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_AUTH_BOUNDARY_ESCALATION", "Auth-boundary / OIDC audience confusion unlocks privileged service or AI sink"
+            if "AUTH_SECRET" in pair_caps and pair_caps & {"EXEC_SINK", "ZERO_DAY_CANDIDATE", "AI_INJECTION", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_AUTH_BYPASS_EXEC", "Credential/Auth bypass unlocks privileged code/command/AI sink"
+            if "SSRF_PIVOT" in pair_caps and pair_caps & {"AUTH_SECRET", "AUTH_BOUNDARY", "EXEC_SINK", "ZERO_DAY_CANDIDATE", "AI_INJECTION", "DESYNC", "INFO_DISCLOSURE", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_SSRF_ESCALATION", "SSRF pivot chains into internal credentials, metadata, or execution sink"
+            if "INFO_DISCLOSURE" in pair_caps and pair_caps & {"AUTH_SECRET", "AUTH_BOUNDARY", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_RECON_TO_AUTHZ_TAKEOVER", "Exposed route/source-map/info disclosure enables targeted auth or access-control bypass"
+            if "INFO_DISCLOSURE" in pair_caps and pair_caps & {"EXEC_SINK", "AI_INJECTION", "DESYNC", "ZERO_DAY_CANDIDATE", "CLIENT_INJECTION"}:
+                return "MULTI_HOP_RECON_TO_EXPLOIT_PIVOT", "Information/route/error disclosure unlocks downstream exploit pivot"
+            if "MISCONFIG_SURFACE" in pair_caps and pair_caps & {"CLIENT_INJECTION", "AUTH_SECRET", "AUTH_BOUNDARY", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_MISCONFIG_SESSION_HIJACK", "CORS/cookie/header/redirect/IaC misconfiguration amplifies injection or auth flaw into session takeover"
+            if "CLIENT_INJECTION" in pair_caps and pair_caps & {"AUTH_SECRET", "AUTH_BOUNDARY", "ACCESS_CONTROL", "EXEC_SINK", "AI_INJECTION"}:
+                return "MULTI_HOP_CLIENT_TO_PRIVILEGED_ESCALATION", "Client/XSS/Electron-IPC/WebView injection chains into credential theft or privileged execution"
+            if "ACCESS_CONTROL" in pair_caps and pair_caps & {"EXEC_SINK", "AI_INJECTION", "CRYPTO_WEAK", "MISCONFIG_SURFACE", "SUPPLY_CHAIN", "AGENT_SUPPLY_CHAIN"}:
+                return "MULTI_HOP_ACCESS_CONTROL_ESCALATION", "Access-control/BOLA/race/fail-open weakness compounds into unauthorized privileged execution"
+            if "AGENT_SUPPLY_CHAIN" in pair_caps and pair_caps & {"EXEC_SINK", "AUTH_SECRET", "AUTH_BOUNDARY", "AI_INJECTION", "SSRF_PIVOT", "INFO_DISCLOSURE", "MISCONFIG_SURFACE", "ACCESS_CONTROL"}:
+                return "MULTI_HOP_AGENT_SUPPLY_CHAIN_COMPROMISE", "Agent skill/MCP/replicator supply-chain exposure chains into credential theft or execution"
+            if "CRYPTO_WEAK" in pair_caps and pair_caps & {"AUTH_SECRET", "AUTH_BOUNDARY", "EXEC_SINK", "SUPPLY_CHAIN", "ZERO_DAY_CANDIDATE", "MISCONFIG_SURFACE", "INFO_DISCLOSURE"}:
+                return "MULTI_HOP_CRYPTO_COMPROMISE", "Cryptographic weakness/SCA flaw enables token forgery or escalation"
+            if "SUPPLY_CHAIN" in pair_caps and pair_caps & {"EXEC_SINK", "AUTH_SECRET", "AUTH_BOUNDARY", "SSRF_PIVOT", "AI_INJECTION", "MISCONFIG_SURFACE", "INFO_DISCLOSURE"}:
+                return "MULTI_HOP_SUPPLY_CHAIN_ESCALATION", "Vulnerable third-party dependency chains into privileged sink or auth plane"
+            if "MISCONFIG_SURFACE" in pair_caps and pair_caps & {"EXEC_SINK", "DESYNC", "INFO_DISCLOSURE", "ZERO_DAY_CANDIDATE"}:
+                return "MULTI_HOP_LOW_MED_SURFACE_AMPLIFICATION", "Hardening/header/container/TLS misconfiguration compounds with secondary weakness into elevated impact"
+            if scan_a != scan_b and pair_caps & {"EXEC_SINK", "ZERO_DAY_CANDIDATE", "AUTH_SECRET", "AUTH_BOUNDARY", "SSRF_PIVOT"}:
+                return "MULTI_HOP_CROSS_SCANNER_CHAIN", f"Cross-scanner composition ({scan_a} + {scan_b})"
+            if scan_a != scan_b and cap_a != cap_b and has_low_med:
+                return "MULTI_HOP_LOW_MED_CROSS_SCANNER_CHAIN", f"Cross-scanner LOW/MEDIUM vulnerability composition ({scan_a}:{cap_a} + {scan_b}:{cap_b})"
+            return None, ""
+
+        # Collect eligible 2-hop pairs sorted so cross-scanner LOW/MEDIUM pairs and high-signal pairs both get fair slots
+        eligible_pairs: List[Tuple[int, ExplorationNode, ExplorationNode, str, str]] = []
+        for idx_a, prim_a in enumerate(sched_prims):
+            for prim_b in sched_prims[idx_a + 1 :]:
+                c_kind, c_desc = _classify_pair(prim_a, prim_b)
+                if not c_kind:
+                    continue
+                scan_a = str(prim_a.attributes.get("scanner", "scanner-a"))
+                scan_b = str(prim_b.attributes.get("scanner", "scanner-b"))
+                has_lm = (
+                    self._node_severity(prim_a) in ("INFO", "LOW", "MEDIUM")
+                    or self._node_severity(prim_b) in ("INFO", "LOW", "MEDIUM")
+                )
+                # Priority tiers:
+                # 0 = cross-scanner with LOW/MEDIUM finding (guarantees LOW/MEDIUM cross-scanner chains never starve!)
+                # 1 = cross-scanner HIGH/CRITICAL
+                # 2 = same-scanner distinct-capability LOW/MEDIUM escalation
+                # 3 = same-scanner HIGH/CRITICAL
+                if scan_a != scan_b and has_lm:
+                    prio = 0
+                elif scan_a != scan_b:
+                    prio = 1
+                elif has_lm:
+                    prio = 2
+                else:
+                    prio = 3
+                eligible_pairs.append((prio, prim_a, prim_b, c_kind, c_desc))
+
+        # Interleave priority buckets round-robin so neither cross-scanner HIGH nor LOW/MEDIUM pairs starve each other
+        buckets: Dict[int, List[Tuple[ExplorationNode, ExplorationNode, str, str]]] = {0: [], 1: [], 2: [], 3: []}
+        for prio, pa, pb, ck, cd in eligible_pairs:
+            buckets[prio].append((pa, pb, ck, cd))
+        ordered_pairs: List[Tuple[ExplorationNode, ExplorationNode, str, str]] = []
+        bucket_ptrs = {0: 0, 1: 0, 2: 0, 3: 0}
+        while len(ordered_pairs) < max_multi_hop:
+            progressed = False
+            for prio in (0, 1, 2, 3):
+                b_list = buckets[prio]
+                ptr = bucket_ptrs[prio]
+                if ptr < len(b_list):
+                    ordered_pairs.append(b_list[ptr])
+                    bucket_ptrs[prio] = ptr + 1
+                    progressed = True
+                    if len(ordered_pairs) >= max_multi_hop:
+                        break
+            if not progressed:
+                break
+
+        for prim_a, prim_b, chain_kind, chain_desc in ordered_pairs:
+            if multi_hop_count >= max_multi_hop:
+                break
+            cap_a = str(prim_a.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+            cap_b = str(prim_b.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+            scan_a = str(prim_a.attributes.get("scanner", "scanner-a"))
+            scan_b = str(prim_b.attributes.get("scanner", "scanner-b"))
+            pair_caps = {cap_a, cap_b}
+
+            has_ai = "AI_INJECTION" in pair_caps
+            has_auth_b = "AUTH_BOUNDARY" in pair_caps
+            anchor_id, target_route, target_method = self._pick_endpoint_for_primitives(
+                [prim_b, prim_a],
+                http_endpoints,
+                ai_sinks,
+                default_asset_id,
+                prefer_ai=has_ai,
+                prefer_service=has_auth_b,
+            )
+            cid = f"CAND-CHAIN-{round_num}-{prim_a.node_id[-5:]}-{prim_b.node_id[-5:]}"
+            auth_prims_pair = [
+                p for p in (prim_a, prim_b)
+                if str(p.attributes.get("capability_class") or "").upper() in ("AUTH_BOUNDARY", "AUTH_SECRET")
+            ]
+            resolved_auth_route = (
+                self._resolve_auth_route(auth_prims_pair, http_endpoints) or target_route
+                if auth_prims_pair
+                else None
+            )
+            resolved_ai_route = (
+                str(ai_sinks[0].attributes.get("route") or target_route)
+                if (has_ai and ai_sinks)
+                else (target_route if has_ai else None)
+            )
+            desync_pair_p = next(
+                (
+                    p for p in (prim_a, prim_b)
+                    if str(p.attributes.get("capability_class") or "").upper() in ("DESYNC", "WIRE_DESYNC")
+                    or p.node_type == "WIRE_PRIMITIVE"
+                ),
+                None,
+            )
+            probe_source_p = (
+                desync_pair_p
+                if (desync_pair_p is not None and str(desync_pair_p.attributes.get("raw_probe") or "").strip())
+                else next(
+                    (p for p in (prim_a, prim_b) if self._extract_node_raw_probe(p)),
+                    desync_pair_p or prim_a,
+                )
+            )
+            pair_raw_probe = self._extract_node_raw_probe(probe_source_p)
+            pair_scanner = str((desync_pair_p or probe_source_p).attributes.get("scanner") or scan_a)
+            esc_meta = self._build_chain_escalation_meta(
+                [prim_a, prim_b],
+                hop_count=2,
+                has_ai_sink=has_ai,
+                chain_desc=chain_desc,
+            )
+            chain_attrs: Dict[str, Any] = {
+                "attack_type": chain_kind,
+                "has_ai_sink": has_ai,
+                "wire_primitive_id": prim_a.node_id,
+                "secondary_primitive_id": prim_b.node_id,
+                "target_host": default_host,
+                "target_route": target_route,
+                "method": ("POST" if has_ai else target_method),
+                "target_path": prim_b.attributes.get("file_path") or prim_a.attributes.get("file_path") or target_route or "network-target",
+                "hop_count": 2,
+                "is_multi_hop": True,
+                "scanner": pair_scanner,
+                "source_scanners": sorted({scan_a, scan_b}),
+                "description": esc_meta["escalation_rationale"],
+                "chain_steps": [
+                    self._step_from_prim(1, prim_a, cap_a),
+                    self._step_from_prim(2, prim_b, cap_b),
+                    {"step": 3, "attack_type": chain_kind, "capability": cap_b, "desc": chain_desc},
+                ],
+                **esc_meta,
+            }
+            if pair_raw_probe:
+                chain_attrs["raw_probe"] = pair_raw_probe
+            if resolved_auth_route:
+                chain_attrs["auth_route"] = resolved_auth_route
+            if resolved_ai_route:
+                chain_attrs["ai_route"] = resolved_ai_route
+            added = self._add_candidate(
+                cid=cid,
+                label=f"[{chain_kind}] ({scan_a}) {prim_a.label[:42]} -> ({scan_b}) {prim_b.label[:42]}",
+                anchored_asset_id=anchor_id,
+                attributes=chain_attrs,
+                source_nodes=[prim_a.node_id, prim_b.node_id],
+                target_asset_id=anchor_id,
+            )
+            if added:
+                new_candidates.append(added)
+                multi_hop_count += 1
 
         # Phase 3: 3-Hop Compound Attack Paths (and 4-Hop Deep Pivot Chains)
         prims_by_cap: Dict[str, List[ExplorationNode]] = {}
         for p in primitives:
-            p_cap = str(p.attributes.get("capability_class") or "DESYNC").upper()
+            p_cap = str(p.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
             prims_by_cap.setdefault(p_cap, []).append(p)
 
-        desync_prims = prims_by_cap.get("DESYNC", []) + [
-            p for p in primitives if p.node_type == "WIRE_PRIMITIVE" and p not in prims_by_cap.get("DESYNC", [])
-        ]
-        auth_prims = prims_by_cap.get("AUTH_SECRET", []) + prims_by_cap.get("AUTH_BOUNDARY", [])
-        auth_boundary_prims = prims_by_cap.get("AUTH_BOUNDARY", [])
-        exec_prims = prims_by_cap.get("EXEC_SINK", [])
-        ai_prims = prims_by_cap.get("AI_INJECTION", [])
-        ssrf_prims = prims_by_cap.get("SSRF_PIVOT", [])
-        zero_day_prims = prims_by_cap.get("ZERO_DAY_CANDIDATE", [])
-        crypto_prims = prims_by_cap.get("CRYPTO_WEAK", [])
-        supply_prims = prims_by_cap.get("SUPPLY_CHAIN", [])
+        desync_prims = self._select_diverse_prims(
+            prims_by_cap.get("DESYNC", []) + [
+                p for p in primitives if p.node_type == "WIRE_PRIMITIVE" and p not in prims_by_cap.get("DESYNC", [])
+            ],
+            limit=6,
+        )
+        auth_prims = self._select_diverse_prims(
+            prims_by_cap.get("AUTH_SECRET", []) + prims_by_cap.get("AUTH_BOUNDARY", []),
+            limit=6,
+        )
+        auth_boundary_prims = self._select_diverse_prims(prims_by_cap.get("AUTH_BOUNDARY", []), limit=6)
+        exec_prims = self._select_diverse_prims(prims_by_cap.get("EXEC_SINK", []), limit=6)
+        ai_prims = self._select_diverse_prims(prims_by_cap.get("AI_INJECTION", []), limit=6)
+        ssrf_prims = self._select_diverse_prims(prims_by_cap.get("SSRF_PIVOT", []), limit=6)
+        zero_day_prims = self._select_diverse_prims(prims_by_cap.get("ZERO_DAY_CANDIDATE", []), limit=6)
+        crypto_prims = self._select_diverse_prims(prims_by_cap.get("CRYPTO_WEAK", []), limit=6)
+        supply_prims = self._select_diverse_prims(prims_by_cap.get("SUPPLY_CHAIN", []), limit=6)
+        info_prims = self._select_diverse_prims(prims_by_cap.get("INFO_DISCLOSURE", []), limit=6)
+        misconfig_prims = self._select_diverse_prims(prims_by_cap.get("MISCONFIG_SURFACE", []), limit=6)
+        client_prims = self._select_diverse_prims(prims_by_cap.get("CLIENT_INJECTION", []), limit=6)
+        access_prims = self._select_diverse_prims(prims_by_cap.get("ACCESS_CONTROL", []), limit=6)
+        agent_sc_prims = self._select_diverse_prims(prims_by_cap.get("AGENT_SUPPLY_CHAIN", []), limit=6)
 
         # Pattern 1: DESYNC -> AUTH_SECRET/AUTH_BOUNDARY -> EXEC_SINK
         for p_desync in desync_prims[:4]:
@@ -3384,6 +3666,12 @@ class ArtexPlanner:
                         prefer_service=True,
                     )
                     auth_route = self._resolve_auth_route([p_auth], http_endpoints) or target_route
+                    esc_meta_5 = self._build_chain_escalation_meta(
+                        [p_init, p_auth, p_exec],
+                        hop_count=3,
+                        has_ai_sink=False,
+                        chain_desc=f"{cap_tag} weakness compromises auth plane and chains into privileged sink",
+                    )
                     added = self._add_candidate(
                         cid=cid,
                         label=f"[3-HOP COMPOUND] {cap_tag} ({s1}) -> Auth Secret ({s2}) -> Exec Sink ({s3})",
@@ -3403,18 +3691,238 @@ class ArtexPlanner:
                             "is_multi_hop": True,
                             "scanner": s1,
                             "source_scanners": sorted({s1, s2, s3}),
+                            "description": esc_meta_5["escalation_rationale"],
                             "chain_steps": [
-                                {"step": 1, "finding_id": p_init.node_id, "capability": cap_tag, "scanner": s1, "desc": p_init.label},
-                                {"step": 2, "finding_id": p_auth.node_id, "capability": "AUTH_SECRET", "scanner": s2, "desc": p_auth.label},
-                                {"step": 3, "finding_id": p_exec.node_id, "capability": "EXEC_SINK", "scanner": s3, "desc": p_exec.label},
+                                self._step_from_prim(1, p_init, cap_tag),
+                                self._step_from_prim(2, p_auth, "AUTH_SECRET"),
+                                self._step_from_prim(3, p_exec, "EXEC_SINK"),
                                 {"step": 4, "desc": f"{cap_tag} weakness compromises auth plane and chains into privileged sink"},
                             ],
+                            **esc_meta_5,
                         },
                         source_nodes=[p_init.node_id, p_auth.node_id, p_exec.node_id],
                         target_asset_id=target_asset,
                     )
                     if added:
                         new_candidates.append(added)
+
+        # Pattern 6-8: 3-Hop LOW/MEDIUM Compound Escalation Kill Chains across all scanners
+        max_low_med_3hop = 40
+        count_low_med_3hop = 0
+
+        # Pattern 6: INFO_DISCLOSURE -> (MISCONFIG_SURFACE | CLIENT_INJECTION | CRYPTO_WEAK) -> (AUTH | ACCESS_CONTROL | EXEC | AI | SSRF)
+        mid_enablers_6 = self._select_diverse_prims(misconfig_prims + client_prims + crypto_prims, limit=6)
+        end_targets_6 = self._select_diverse_prims(auth_prims + access_prims + exec_prims + ai_prims + ssrf_prims, limit=6)
+        for p_info in info_prims[:4]:
+            if count_low_med_3hop >= max_low_med_3hop:
+                break
+            for p_mid in mid_enablers_6[:4]:
+                if count_low_med_3hop >= max_low_med_3hop:
+                    break
+                if p_mid.node_id == p_info.node_id:
+                    continue
+                for p_end in end_targets_6[:4]:
+                    if count_low_med_3hop >= max_low_med_3hop:
+                        break
+                    if p_end.node_id in (p_info.node_id, p_mid.node_id):
+                        continue
+                    mid_cap = str(p_mid.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+                    end_cap = str(p_end.attributes.get("capability_class") or "ACCESS_CONTROL").upper()
+                    is_ai_end = end_cap == "AI_INJECTION"
+                    s1 = str(p_info.attributes.get("scanner", "scanner-1"))
+                    s2 = str(p_mid.attributes.get("scanner", "scanner-2"))
+                    s3 = str(p_end.attributes.get("scanner", "scanner-3"))
+                    cid = f"CAND-3HOP-RECON-SURF-{round_num}-{p_info.node_id[-4:]}-{p_mid.node_id[-4:]}-{p_end.node_id[-4:]}"
+                    target_asset, target_route, target_method = self._pick_endpoint_for_primitives(
+                        [p_end, p_mid, p_info],
+                        http_endpoints,
+                        ai_sinks,
+                        default_asset_id,
+                        prefer_ai=is_ai_end,
+                        prefer_service=(end_cap in ("AUTH_BOUNDARY", "AUTH_SECRET", "ACCESS_CONTROL")),
+                    )
+                    desc_6 = f"Recon/info disclosure chains through {mid_cap} into {end_cap} takeover"
+                    esc_6 = self._build_chain_escalation_meta(
+                        [p_info, p_mid, p_end],
+                        hop_count=3,
+                        has_ai_sink=is_ai_end,
+                        chain_desc=desc_6,
+                    )
+                    added = self._add_candidate(
+                        cid=cid,
+                        label=f"[3-HOP LOW/MED ESCALATION] Info Disclosure ({s1}) -> {mid_cap} ({s2}) -> {end_cap} ({s3})",
+                        anchored_asset_id=target_asset,
+                        attributes={
+                            "attack_type": "3HOP_LOW_MED_RECON_MISCONFIG_ESCALATION",
+                            "has_ai_sink": is_ai_end,
+                            "wire_primitive_id": p_info.node_id,
+                            "secondary_primitive_id": p_mid.node_id,
+                            "tertiary_primitive_id": p_end.node_id,
+                            "target_host": default_host,
+                            "target_route": target_route,
+                            "method": ("POST" if is_ai_end else target_method),
+                            "target_path": p_end.attributes.get("file_path") or p_info.attributes.get("file_path") or target_route,
+                            "hop_count": 3,
+                            "is_multi_hop": True,
+                            "scanner": s1,
+                            "source_scanners": sorted({s1, s2, s3}),
+                            "description": esc_6["escalation_rationale"],
+                            "chain_steps": [
+                                self._step_from_prim(1, p_info, "INFO_DISCLOSURE"),
+                                self._step_from_prim(2, p_mid, mid_cap),
+                                self._step_from_prim(3, p_end, end_cap),
+                                {"step": 4, "desc": desc_6},
+                            ],
+                            **esc_6,
+                        },
+                        source_nodes=[p_info.node_id, p_mid.node_id, p_end.node_id],
+                        target_asset_id=target_asset,
+                    )
+                    if added:
+                        new_candidates.append(added)
+                        count_low_med_3hop += 1
+
+        # Pattern 7: MISCONFIG_SURFACE -> CLIENT_INJECTION -> (AUTH | ACCESS_CONTROL | EXEC)
+        end_targets_7 = self._select_diverse_prims(auth_prims + access_prims + exec_prims, limit=6)
+        for p_mis in misconfig_prims[:4]:
+            if count_low_med_3hop >= max_low_med_3hop:
+                break
+            for p_cli in client_prims[:4]:
+                if count_low_med_3hop >= max_low_med_3hop:
+                    break
+                if p_cli.node_id == p_mis.node_id:
+                    continue
+                for p_end in end_targets_7[:4]:
+                    if count_low_med_3hop >= max_low_med_3hop:
+                        break
+                    if p_end.node_id in (p_mis.node_id, p_cli.node_id):
+                        continue
+                    end_cap = str(p_end.attributes.get("capability_class") or "ACCESS_CONTROL").upper()
+                    s1 = str(p_mis.attributes.get("scanner", "scanner-1"))
+                    s2 = str(p_cli.attributes.get("scanner", "scanner-2"))
+                    s3 = str(p_end.attributes.get("scanner", "scanner-3"))
+                    cid = f"CAND-3HOP-MISCONFIG-CLIENT-{round_num}-{p_mis.node_id[-4:]}-{p_cli.node_id[-4:]}-{p_end.node_id[-4:]}"
+                    target_asset, target_route, target_method = self._pick_endpoint_for_primitives(
+                        [p_end, p_cli, p_mis],
+                        http_endpoints,
+                        ai_sinks,
+                        default_asset_id,
+                        prefer_service=True,
+                    )
+                    desc_7 = f"Misconfiguration enables client injection/IPC pivot leading to {end_cap} takeover"
+                    esc_7 = self._build_chain_escalation_meta(
+                        [p_mis, p_cli, p_end],
+                        hop_count=3,
+                        has_ai_sink=False,
+                        chain_desc=desc_7,
+                    )
+                    added = self._add_candidate(
+                        cid=cid,
+                        label=f"[3-HOP LOW/MED TAKEOVER] Misconfig ({s1}) -> Client Injection ({s2}) -> {end_cap} ({s3})",
+                        anchored_asset_id=target_asset,
+                        attributes={
+                            "attack_type": "3HOP_MISCONFIG_CLIENT_TAKEOVER",
+                            "has_ai_sink": False,
+                            "wire_primitive_id": p_mis.node_id,
+                            "secondary_primitive_id": p_cli.node_id,
+                            "tertiary_primitive_id": p_end.node_id,
+                            "target_host": default_host,
+                            "target_route": target_route,
+                            "method": target_method,
+                            "target_path": p_end.attributes.get("file_path") or p_cli.attributes.get("file_path") or target_route,
+                            "hop_count": 3,
+                            "is_multi_hop": True,
+                            "scanner": s1,
+                            "source_scanners": sorted({s1, s2, s3}),
+                            "description": esc_7["escalation_rationale"],
+                            "chain_steps": [
+                                self._step_from_prim(1, p_mis, "MISCONFIG_SURFACE"),
+                                self._step_from_prim(2, p_cli, "CLIENT_INJECTION"),
+                                self._step_from_prim(3, p_end, end_cap),
+                                {"step": 4, "desc": desc_7},
+                            ],
+                            **esc_7,
+                        },
+                        source_nodes=[p_mis.node_id, p_cli.node_id, p_end.node_id],
+                        target_asset_id=target_asset,
+                    )
+                    if added:
+                        new_candidates.append(added)
+                        count_low_med_3hop += 1
+
+        # Pattern 8: (SUPPLY_CHAIN | AGENT_SUPPLY_CHAIN) -> (MISCONFIG_SURFACE | INFO_DISCLOSURE | CRYPTO_WEAK) -> (AUTH | ACCESS_CONTROL | EXEC | AI)
+        sc_starts_8 = self._select_diverse_prims(supply_prims + agent_sc_prims, limit=6)
+        mid_8 = self._select_diverse_prims(misconfig_prims + info_prims + crypto_prims, limit=6)
+        end_8 = self._select_diverse_prims(auth_prims + access_prims + exec_prims + ai_prims, limit=6)
+        for p_sc in sc_starts_8[:4]:
+            if count_low_med_3hop >= max_low_med_3hop:
+                break
+            for p_mid in mid_8[:4]:
+                if count_low_med_3hop >= max_low_med_3hop:
+                    break
+                if p_mid.node_id == p_sc.node_id:
+                    continue
+                for p_end in end_8[:4]:
+                    if count_low_med_3hop >= max_low_med_3hop:
+                        break
+                    if p_end.node_id in (p_sc.node_id, p_mid.node_id):
+                        continue
+                    sc_cap = str(p_sc.attributes.get("capability_class") or "SUPPLY_CHAIN").upper()
+                    mid_cap = str(p_mid.attributes.get("capability_class") or "MISCONFIG_SURFACE").upper()
+                    end_cap = str(p_end.attributes.get("capability_class") or "EXEC_SINK").upper()
+                    is_ai_end = end_cap == "AI_INJECTION"
+                    s1 = str(p_sc.attributes.get("scanner", "scanner-1"))
+                    s2 = str(p_mid.attributes.get("scanner", "scanner-2"))
+                    s3 = str(p_end.attributes.get("scanner", "scanner-3"))
+                    cid = f"CAND-3HOP-SC-SURF-{round_num}-{p_sc.node_id[-4:]}-{p_mid.node_id[-4:]}-{p_end.node_id[-4:]}"
+                    target_asset, target_route, target_method = self._pick_endpoint_for_primitives(
+                        [p_end, p_mid, p_sc],
+                        http_endpoints,
+                        ai_sinks,
+                        default_asset_id,
+                        prefer_ai=is_ai_end,
+                        prefer_service=True,
+                    )
+                    desc_8 = f"{sc_cap} exposure combines with {mid_cap} to reach {end_cap}"
+                    esc_8 = self._build_chain_escalation_meta(
+                        [p_sc, p_mid, p_end],
+                        hop_count=3,
+                        has_ai_sink=is_ai_end,
+                        chain_desc=desc_8,
+                    )
+                    added = self._add_candidate(
+                        cid=cid,
+                        label=f"[3-HOP SUPPLY CHAIN] {sc_cap} ({s1}) -> {mid_cap} ({s2}) -> {end_cap} ({s3})",
+                        anchored_asset_id=target_asset,
+                        attributes={
+                            "attack_type": "3HOP_SUPPLY_CHAIN_SURFACE_COMPROMISE",
+                            "has_ai_sink": is_ai_end,
+                            "wire_primitive_id": p_sc.node_id,
+                            "secondary_primitive_id": p_mid.node_id,
+                            "tertiary_primitive_id": p_end.node_id,
+                            "target_host": default_host,
+                            "target_route": target_route,
+                            "method": ("POST" if is_ai_end else target_method),
+                            "target_path": p_end.attributes.get("file_path") or p_sc.attributes.get("file_path") or target_route,
+                            "hop_count": 3,
+                            "is_multi_hop": True,
+                            "scanner": s1,
+                            "source_scanners": sorted({s1, s2, s3}),
+                            "description": esc_8["escalation_rationale"],
+                            "chain_steps": [
+                                self._step_from_prim(1, p_sc, sc_cap),
+                                self._step_from_prim(2, p_mid, mid_cap),
+                                self._step_from_prim(3, p_end, end_cap),
+                                {"step": 4, "desc": desc_8},
+                            ],
+                            **esc_8,
+                        },
+                        source_nodes=[p_sc.node_id, p_mid.node_id, p_end.node_id],
+                        target_asset_id=target_asset,
+                    )
+                    if added:
+                        new_candidates.append(added)
+                        count_low_med_3hop += 1
 
         # Phase 4: 4-Hop Deep Kill Chains (DESYNC / ZERO_DAY -> SSRF_PIVOT -> AUTH_SECRET -> EXEC_SINK / AI_INJECTION)
         max_4hop = 20
@@ -4286,18 +4794,41 @@ class ArtexRetester:
 DEFAULT_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
 
 
+def _normalize_artex_severity(raw: Any, default: str = "MEDIUM") -> str:
+    sev = str(raw or "").strip().upper()
+    if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+        return sev
+    aliases = {
+        "ERROR": "HIGH",
+        "WARN": "MEDIUM",
+        "WARNING": "MEDIUM",
+        "MODERATE": "MEDIUM",
+        "NOTE": "LOW",
+        "INFORMATIONAL": "INFO",
+        "UNKNOWN": "LOW",
+    }
+    return aliases.get(sev, default)
+
+
 def derive_capability_class(f_dict: Dict[str, Any], scanner: str = "unknown") -> str:
     """
-    Derives the canonical ARTEX capability class for a scanner finding.
+    Derives the canonical ARTEX capability class for a scanner finding across ALL severities
+    (INFO, LOW, MEDIUM, HIGH, CRITICAL).
     Supported classes:
-    - DESYNC: Protocol framing anomalies, CL.TE, TE.CL, CRLF injection, chunk errors, CWE-444, ActiveFlawProber, ProtocolRuler, Harness2
-    - AUTH_SECRET: Hardcoded keys, token leaks, missing auth, CWE-798, CWE-287, CWE-306, CWE-522
-    - SSRF_PIVOT: Server-side request forgery, CWE-918, unvalidated fetch
-    - EXEC_SINK: Command injection, code execution, SQLi, unsafe deserialization, CWE-78, CWE-94, CWE-89, CWE-502, CWE-22
-    - AI_INJECTION: Prompt injection, jailbreak, unmetered AI endpoint, model inversion, aiscan, PromptSmugglingSynthesizer
     - ZERO_DAY_CANDIDATE: Synthesized zero-day hypotheses (is_zero_day=True, hypothesis_id), Harness2 differential divergence
+    - AI_INJECTION: Prompt injection, jailbreak, unmetered AI endpoint, model inversion, aiscan, PromptSmugglingSynthesizer
+    - SSRF_PIVOT: Server-side request forgery, CWE-918, unvalidated fetch
+    - AUTH_BOUNDARY: OIDC/JWT audience confusion, end-user tokens on service-only routes
+    - AUTH_SECRET: Hardcoded keys, token leaks, missing auth, CWE-798, CWE-287, CWE-306, CWE-522
+    - EXEC_SINK: Command injection, code execution, SQLi, unsafe deserialization, CWE-78, CWE-94, CWE-89, CWE-502, CWE-22
     - CRYPTO_WEAK: Classical/non-PQC cryptography, weak hashing, CWE-327, CWE-328, CWE-1395
     - SUPPLY_CHAIN: Vulnerable dependencies, SCA findings
+    - DESYNC: Protocol framing anomalies, CL.TE, TE.CL, CRLF injection, chunk errors, CWE-444, CWE-436, ActiveFlawProber, ProtocolRuler, Harness2
+    - AGENT_SUPPLY_CHAIN: MCP tool poisoning, untrusted agent skill/plugin, weight exfil / replicator stage, CWE-494, CWE-829
+    - CLIENT_INJECTION: XSS, DOM/template injection, prototype pollution, Electron preload/IPC, Android WebView/deep-link
+    - ACCESS_CONTROL: IDOR, BOLA, BFLA, broken access control, fail-open handler, rate-limit, race/TOCTOU/epoch rollback
+    - MISCONFIG_SURFACE: CORS wildcard, cookie flags (HttpOnly/Secure/SameSite), missing CSP/HSTS/headers, CSRF, open redirect, cleartext TLS, container root/unpinned IaC
+    - INFO_DISCLOSURE: Source maps, stack traces, exposed internal routes/endpoints, PHI/PII exposure, debug/version disclosure
     """
     if f_dict.get("capability_class"):
         return str(f_dict["capability_class"]).upper()
@@ -4310,6 +4841,9 @@ def derive_capability_class(f_dict: Dict[str, Any], scanner: str = "unknown") ->
     evidence = str(f_dict.get("evidence") or f_dict.get("reproducible_evidence") or "").upper()
     scanner_upper = str(f_dict.get("scanner") or scanner or "").upper()
     full_text = f"{rule_id} {title} {cwe} {desc} {cat} {evidence} {scanner_upper}"
+    cwe_tokens: Set[str] = set(re.findall(r"\bCWE-\d+\b", full_text))
+    word_tokens: Set[str] = set(re.findall(r"[A-Z0-9]+", full_text))
+    scanner_tokens: Set[str] = set(re.findall(r"[A-Z0-9]+", scanner_upper))
 
     # 1. ZERO_DAY_CANDIDATE
     if (
@@ -4323,27 +4857,38 @@ def derive_capability_class(f_dict: Dict[str, Any], scanner: str = "unknown") ->
     ):
         return "ZERO_DAY_CANDIDATE"
 
+    # 1b. AGENT_SUPPLY_CHAIN (MCP, skills, Bumblebee, ReplicatorShield - checked before generic "PROMPT")
+    if (
+        bool(cwe_tokens & {"CWE-494", "CWE-829"})
+        or any(s in scanner_upper for s in ("SKILLSPECTOR", "BUMBLEBEE", "REPLICATORSHIELD", "REPLICATOR_SHIELD"))
+        or any(k in full_text for k in ("MCP-POISON", "MCP TOOL POISON", "AGENT SKILL", "SKILL.MD", "REPLICATOR", "WEIGHT EXFIL", "UNPINNED MCP", "AGENT_SUPPLY_CHAIN"))
+    ):
+        return "AGENT_SUPPLY_CHAIN"
+
     # 2. AI_INJECTION
     if (
         any(s in scanner_upper for s in ("AISCAN", "PROMPTSMUGGLINGSYNTHESIZER", "PROMPTSMUGGLER"))
-        or any(k in full_text for k in ("PROMPT INJECTION", "JAILBREAK", "UNMETERED AI", "MODEL INVERSION", "PROMPT SMUGGLING", "AI_INJECTION", "PROMPT"))
+        or any(k in full_text for k in ("PROMPT INJECTION", "JAILBREAK", "UNMETERED AI", "MODEL INVERSION", "PROMPT SMUGGLING", "AI_INJECTION"))
+        or "PROMPT" in word_tokens
     ):
         return "AI_INJECTION"
 
     # 3. SSRF_PIVOT
     if (
-        "CWE-918" in full_text
-        or any(k in full_text for k in ("SSRF", "SERVER-SIDE REQUEST FORGERY", "UNVALIDATED FETCH", "METADATA PIVOT", "SSRF_PIVOT"))
+        "CWE-918" in cwe_tokens
+        or "SSRF" in word_tokens
+        or any(k in full_text for k in ("SERVER-SIDE REQUEST FORGERY", "UNVALIDATED FETCH", "METADATA PIVOT", "SSRF_PIVOT"))
     ):
         return "SSRF_PIVOT"
 
     # 3b. AUTH_BOUNDARY: OIDC/JWT audience confusion, end-user tokens on service-only routes (e.g. GHSA-797p-rrgm-4p56)
     if (
         "MANTIS-AUTH-011" in rule_id
-        or any(c in full_text for c in ("CWE-285", "CWE-863"))
+        or bool(cwe_tokens & {"CWE-285", "CWE-863"})
+        or "OIDC" in word_tokens
         or any(k in full_text for k in (
             "AUTH_BOUNDARY", "AUTH BOUNDARY", "AUTHORIZATION BOUNDARY",
-            "OIDC", "SERVICE-ONLY", "SERVICE ONLY", "TOKEN AUDIENCE",
+            "SERVICE-ONLY", "SERVICE ONLY", "TOKEN AUDIENCE",
             "AUDIENCE CONFUSION", "CALLER IDENTITY", "ROLE CONFUSION",
             "AUDIENCE", "ISSUER", "PRIVILEGE BOUNDARY", "SERVICE ROUTE", "SERVICE-ROUTE",
         ))
@@ -4352,43 +4897,107 @@ def derive_capability_class(f_dict: Dict[str, Any], scanner: str = "unknown") ->
 
     # 4. AUTH_SECRET
     if (
-        any(c in full_text for c in ("CWE-798", "CWE-287", "CWE-306", "CWE-522"))
-        or any(k in full_text for k in ("HARDCODED", "SECRET", "TOKEN LEAK", "API_KEY", "JWT", "PASSWORD", "MISSING AUTH", "UNAUTHENTICATED", "AUTH BYPASS", "CREDENTIAL", "AUTH_SECRET"))
+        bool(cwe_tokens & {"CWE-798", "CWE-287", "CWE-306", "CWE-522"})
+        or "JWT" in word_tokens
+        or any(k in full_text for k in ("HARDCODED", "SECRET", "TOKEN LEAK", "API_KEY", "PASSWORD", "MISSING AUTH", "UNAUTHENTICATED", "AUTH BYPASS", "CREDENTIAL", "AUTH_SECRET"))
     ):
         return "AUTH_SECRET"
 
     # 5. EXEC_SINK
     if (
-        any(c in full_text for c in ("CWE-78", "CWE-94", "CWE-89", "CWE-502", "CWE-22"))
-        or any(k in full_text for k in ("COMMAND INJECTION", "CODE EXECUTION", "RCE", "SQLI", "SQL INJECTION", "DESERIALIZATION", "PATH TRAVERSAL", "EXEC_SINK", "SYSTEM(", "SUBPROCESS"))
+        bool(cwe_tokens & {"CWE-78", "CWE-94", "CWE-89", "CWE-502", "CWE-22"})
+        or bool(word_tokens & {"RCE", "SQLI"})
+        or any(k in full_text for k in ("COMMAND INJECTION", "CODE EXECUTION", "SQL INJECTION", "DESERIALIZATION", "PATH TRAVERSAL", "EXEC_SINK", "SYSTEM(", "SUBPROCESS"))
     ):
         return "EXEC_SINK"
 
     # 6. CRYPTO_WEAK
     if (
-        any(c in full_text for c in ("CWE-327", "CWE-328", "CWE-1395"))
-        or any(k in full_text for k in ("NON-PQC", "NON_PQC", "CLASSICAL CRYPTOGRAPHY", "WEAK HASH", "MD5", "SHA1", "WEAK CRYPTO", "PQC", "CRYPTO_WEAK"))
+        bool(cwe_tokens & {"CWE-327", "CWE-328", "CWE-1395"})
+        or bool(word_tokens & {"MD5", "SHA1", "PQC"})
+        or any(k in full_text for k in ("NON-PQC", "NON_PQC", "CLASSICAL CRYPTOGRAPHY", "WEAK HASH", "WEAK CRYPTO", "CRYPTO_WEAK"))
     ):
         return "CRYPTO_WEAK"
 
     # 7. SUPPLY_CHAIN
     if (
         any(k in full_text for k in ("SUPPLY_CHAIN", "SUPPLY CHAIN", "DEPENDENCY", "CVE-", "OUTDATED PACKAGE", "VULNERABLE DEPENDENCY"))
-        or re.search(r"\bSCA\b", full_text) is not None
+        or "SCA" in word_tokens
     ):
         return "SUPPLY_CHAIN"
 
-    # 8. DESYNC
+    # 8. DESYNC (explicit framing/protocol desync signals only)
     if (
-        "CWE-444" in full_text
-        or any(k in full_text for k in ("CL.TE", "TE.CL", "CL_TE", "TE_CL", "CRLF", "CHUNK", "DESYNC", "SMUGGLING", "FRAMING"))
-        or any(s in scanner_upper for s in ("ACTIVEFLAWPROBER", "PROTOCOLRULER", "HARNESS2"))
+        bool(cwe_tokens & {"CWE-444", "CWE-436"})
+        or "CRLF" in word_tokens
+        or any(k in full_text for k in ("CL.TE", "TE.CL", "CL_TE", "TE_CL", "CHUNK", "DESYNC", "SMUGGLING", "FRAMING", "HTTP/2", "H2-DESYNC", "PIPELINE"))
+        or any(s in scanner_upper for s in ("ACTIVEFLAWPROBER", "PROTOCOLRULER", "HARNESS2", "LIVEH2DESYNC", "DETERMINISTICHARNESS"))
         or rule_id.startswith("RFC")
         or rule_id.startswith("PROBE-")
     ):
         return "DESYNC"
 
-    return "DESYNC"
+    # 9. CLIENT_INJECTION (XSS, DOM/template injection, Electron preload/IPC, Android WebView/deep-link)
+    if (
+        bool(cwe_tokens & {"CWE-79", "CWE-80", "CWE-749", "CWE-926", "CWE-1321", "CWE-1336"})
+        or bool(word_tokens & {"XSS", "SSTI"})
+        or any(k in full_text for k in (
+            "CROSS-SITE SCRIPTING", "INNERHTML", "DANGEROUSLYSETINNERHTML",
+            "DOM INJECTION", "PROTOTYPE POLLUTION", "TEMPLATE INJECTION",
+            "PRELOAD", "CONTEXTBRIDGE", "IPCRENDERER", "ELECTRON", "NODEINTEGRATION",
+            "WEBVIEW", "DEEP LINK", "DEEPLINK", "EXPORTED ACTIVITY", "CLIENT_INJECTION",
+        ))
+    ):
+        return "CLIENT_INJECTION"
+
+    # 10. ACCESS_CONTROL (IDOR, BOLA, BFLA, fail-open, rate-limit, race/TOCTOU/epoch rollback)
+    if (
+        bool(cwe_tokens & {"CWE-284", "CWE-269", "CWE-362", "CWE-367", "CWE-639", "CWE-755", "CWE-799", "CWE-862"})
+        or bool(word_tokens & {"IDOR", "BOLA", "BFLA", "TOCTOU"})
+        or any(k in full_text for k in (
+            "BROKEN ACCESS", "ACCESS CONTROL", "MISSING AUTHORIZATION",
+            "FAIL-OPEN", "FAIL OPEN", "EXCEPT EXCEPTION", "RACE CONDITION",
+            "EPOCH ROLLBACK", "RATE LIMIT", "PRIVILEGE ESCALATION", "ACCESS_CONTROL",
+        ))
+    ):
+        return "ACCESS_CONTROL"
+
+    # 11. MISCONFIG_SURFACE (CORS, cookie flags, CSP/HSTS/headers, CSRF, open redirect, TLS, container/IaC)
+    if (
+        bool(cwe_tokens & {
+            "CWE-16", "CWE-250", "CWE-295", "CWE-319", "CWE-352", "CWE-384",
+            "CWE-601", "CWE-613", "CWE-614", "CWE-693", "CWE-942", "CWE-1004",
+            "CWE-1021", "CWE-1104",
+        })
+        or bool(word_tokens & {"CORS", "CSRF", "HSTS", "HTTPONLY", "SAMESITE"})
+        or any(k in full_text for k in (
+            "SECURE FLAG", "COOKIE", "CLICKJACKING",
+            "X-FRAME-OPTIONS", "CONTENT-SECURITY-POLICY", "MISSING CSP",
+            "SECURITY HEADER", "OPEN REDIRECT", "CLEARTEXT", "TLS VERIFY",
+            "VERIFY=FALSE", "DEBUG MODE", "RUNS AS ROOT", "NON-ROOT USER", ":LATEST",
+            "UNPINNED", "MISCONFIGURATION", "MISCONFIG", "SESSION FIXATION",
+            "WEAK SESSION", "MISCONFIG_SURFACE",
+        ))
+    ):
+        return "MISCONFIG_SURFACE"
+
+    # 12. INFO_DISCLOSURE (source maps, stack traces, internal routes, PHI/PII, exposed debug/banner)
+    if (
+        bool(cwe_tokens & {"CWE-200", "CWE-209", "CWE-359", "CWE-532", "CWE-538", "CWE-540", "CWE-548", "CWE-598"})
+        or bool(word_tokens & {"PHI", "PII"})
+        or bool(scanner_tokens & {"REA", "PHISCANNER"})
+        or any(s in scanner_upper for s in ("PHISCANNER", "MODULE-22-PHI", "MODULE-21-REA"))
+        or any(k in full_text for k in (
+            "INFO DISCLOSURE", "INFORMATION DISCLOSURE", "SOURCE MAP", "SOURCEMAP", ".MAP",
+            "STACK TRACE", "VERBOSE ERROR", "DIRECTORY LISTING", "EXPOSED ROUTE",
+            "INTERNAL ROUTE", "HIDDEN ROUTE", "EXPOSED ENDPOINT", "ADMIN ROUTE",
+            "SENSITIVE DATA", "BANNER", "VERSION DISCLOSURE",
+            "EXPOSED", "EXPOSURE", "LEAK", "DEBUG ENDPOINT", "INFO_DISCLOSURE",
+        ))
+    ):
+        return "INFO_DISCLOSURE"
+
+    return "MISCONFIG_SURFACE"
 
 
 class DualGraphAttackEngine:
@@ -4671,7 +5280,14 @@ class DualGraphAttackEngine:
         rule_id = str(f_dict.get("rule_id") or f_dict.get("ruleId") or f_dict.get("anomaly_id") or f_dict.get("finding_id") or f_dict.get("id") or "UNKNOWN_RULE")
         title = str(f_dict.get("title") or f_dict.get("name") or f_dict.get("description") or f_dict.get("label") or rule_id)
         cwe = str(f_dict.get("cwe") or f_dict.get("cwe_id") or "")
-        severity = str(f_dict.get("severity") or "HIGH").upper()
+        severity = _normalize_artex_severity(f_dict.get("severity"), default="MEDIUM")
+        finding_uid = str(
+            f_dict.get("ensemble_finding_id")
+            or f_dict.get("finding_uid")
+            or f_dict.get("finding_id")
+            or f_dict.get("id")
+            or ""
+        ).strip()
         file_path = str(f_dict.get("file_path") or f_dict.get("path") or f_dict.get("file") or f_dict.get("target_path") or "")
         try:
             line_number = int(f_dict.get("line_number") or f_dict.get("line") or 1)
@@ -4681,13 +5297,23 @@ class DualGraphAttackEngine:
 
         capability_class = derive_capability_class(f_dict, scanner=scanner_name)
 
-        # Resolve asset anchor (extracting service route for AUTH_BOUNDARY findings)
+        # Resolve asset anchor (extracting service route for AUTH_BOUNDARY and URL/endpoint paths for all scanners)
         http_endpoints = self.asset_graph.find_endpoints_by_type("ENDPOINT")
         ai_sinks = self.asset_graph.find_endpoints_by_type("AI_SINK")
         ip_ports = self.asset_graph.find_endpoints_by_type("IP_PORT")
         domains = self.asset_graph.find_endpoints_by_type("DOMAIN")
 
-        extracted_route = str(f_dict.get("route") or f_dict.get("target_route") or "").strip()
+        extracted_route = str(f_dict.get("route") or f_dict.get("target_route") or f_dict.get("endpoint") or "").strip()
+        if not extracted_route:
+            raw_url = str(f_dict.get("url") or "").strip()
+            if raw_url.lower().startswith(("http://", "https://")):
+                try:
+                    from urllib.parse import urlparse as _urlp
+                    parsed_path = (_urlp(raw_url).path or "").strip()
+                    if parsed_path.startswith("/"):
+                        extracted_route = parsed_path
+                except Exception:
+                    pass
         if not extracted_route:
             sink_txt = str(f_dict.get("sink") or "")
             m_sink = re.search(r"\((/[^)\s]+)\)", sink_txt)
@@ -4788,6 +5414,8 @@ class DualGraphAttackEngine:
             "rule_id": rule_id,
             "cwe": cwe,
             "severity": severity,
+            "is_low_or_medium": severity in ("INFO", "LOW", "MEDIUM"),
+            "finding_uid": finding_uid or node_id,
             "file_path": file_path,
             "line_number": line_number,
             "evidence": evidence,
@@ -6206,6 +6834,8 @@ class DualGraphAttackEngine:
         poe_breakdown: Dict[str, int] = {lvl.name: 0 for lvl in POELevel}
         max_hop = 0
         leads_count = 0
+        low_med_chains_count = 0
+        multi_hop_chains_count = 0
         for n in explore_snap:
             if n.node_type in ("CONFIRMED_EXPLOIT", "MANUAL_REVIEW_LEAD"):
                 lvl_int = int(n.attributes.get("poe_level", int(POELevel.PASSIVE_CORRELATION)))
@@ -6214,7 +6844,12 @@ class DualGraphAttackEngine:
                 except ValueError:
                     lvl_name = POELevel.PASSIVE_CORRELATION.name
                 poe_breakdown[lvl_name] = poe_breakdown.get(lvl_name, 0) + 1
-                max_hop = max(max_hop, int(n.attributes.get("hop_count") or 1))
+                hc = int(n.attributes.get("hop_count") or 1)
+                max_hop = max(max_hop, hc)
+                if hc >= 2:
+                    multi_hop_chains_count += 1
+                if n.attributes.get("low_medium_chain_escalation") or (hc >= 2 and n.attributes.get("includes_low_or_medium")):
+                    low_med_chains_count += 1
                 if n.node_type == "MANUAL_REVIEW_LEAD":
                     leads_count += 1
 
@@ -6229,6 +6864,8 @@ class DualGraphAttackEngine:
             "candidates_planned": len(total_planned),
             "exploits_verified": verified_count,
             "leads_recorded": leads_count,
+            "multi_hop_chains_count": multi_hop_chains_count,
+            "low_medium_chains_count": low_med_chains_count,
             "max_hop_count": max_hop,
             "goal_proven": goal_status["proven"],
             "goal_status": goal_status,
@@ -6423,11 +7060,14 @@ class DualGraphAttackEngine:
                 finding_tier = "HYPOTHESIS"
                 title_out = f"HYPOTHESIS: {norm_label}"
 
-            potential_impact = (
-                "CRITICAL"
-                if (poe_level >= 3 or cand.attributes.get("has_ai_sink") or hop_count >= 3)
-                else "HIGH"
-            )
+            potential_impact = str(
+                cand.attributes.get("compound_potential_impact")
+                or (
+                    "CRITICAL"
+                    if (poe_level >= 3 or cand.attributes.get("has_ai_sink") or hop_count >= 3)
+                    else "HIGH"
+                )
+            ).upper()
             if poe_level >= 3:
                 effective_severity = potential_impact
                 evidence_lane = "VERIFIED_EXPLOIT"
@@ -6443,9 +7083,26 @@ class DualGraphAttackEngine:
 
             from engine.epistemic_state import attach_epistemic_metadata
 
+            chained_sevs = list(cand.attributes.get("chained_from_severities") or [])
+            if not chained_sevs and isinstance(cand.attributes.get("chain_steps"), list):
+                chained_sevs = [
+                    _normalize_artex_severity(st.get("severity"), "MEDIUM")
+                    for st in cand.attributes["chain_steps"]
+                    if isinstance(st, dict) and st.get("severity")
+                ]
+            includes_lm = bool(
+                cand.attributes.get("includes_low_or_medium")
+                or any(s in ("INFO", "LOW", "MEDIUM") for s in chained_sevs)
+            )
+            lm_escalated = bool(
+                cand.attributes.get("low_medium_chain_escalation")
+                or (hop_count >= 2 and includes_lm)
+            )
+
             finding = attach_epistemic_metadata(
                 {
                     "rule_id": rule_id,
+                    "attack_type": str(attack_type),
                     "title": title_out,
                     "severity": effective_severity,
                     "potential_impact": potential_impact,
@@ -6462,6 +7119,13 @@ class DualGraphAttackEngine:
                     "finding_tier": finding_tier,
                     "verified": poe_level >= 3,
                     "source_scanners": cand.attributes.get("source_scanners", []),
+                    "chained_from_severities": chained_sevs,
+                    "constituent_finding_ids": list(cand.attributes.get("constituent_finding_ids") or []),
+                    "constituent_rules": list(cand.attributes.get("constituent_rules") or []),
+                    "includes_low_or_medium": includes_lm,
+                    "all_low_or_medium": bool(cand.attributes.get("all_low_or_medium", False)),
+                    "low_medium_chain_escalation": lm_escalated,
+                    "escalation_rationale": str(cand.attributes.get("escalation_rationale") or ""),
                     "evidence_quote": cand.attributes.get("evidence_quote", ""),
                     "traffic_id": cand.attributes.get("traffic_id", ""),
                     "todolist_step_ids": cand.attributes.get("todolist_step_ids", []),

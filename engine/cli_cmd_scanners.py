@@ -2054,6 +2054,11 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         "Scan Profile": f"{res.get('scan_profile', eff_scan_profile)} (HackerOne gates: {'ON' if res.get('hackerone_gates_applied') else 'OFF'})",
         "Native Binaries Executed": f"{nat.get('native_executed_count', 0)} native / {nat.get('python_fallback_count', 0)} fallback ({', '.join(nat.get('native_tools') or []) or 'none'})",
         "Total Findings (Zero Dropped)": f"{proof.get('preserved_findings_count', 0)} / {proof.get('input_findings_count', 0)} (dropped={proof.get('dropped_count', 0)})",
+        "ARTEX Attack Chains": (
+            f"{(res.get('attack_chaining') or {}).get('chains_synthesized', len(res.get('chains') or []))} chains "
+            f"(LOW/MED chained: {(res.get('attack_chaining') or {}).get('low_medium_chains_count', proof.get('low_medium_chains_count', 0))}, "
+            f"max hops: {(res.get('attack_chaining') or {}).get('max_hop_count', 0)})"
+        ),
         "Consensus Clusters": f"{proof.get('cluster_count', 0)} (corroborated >=2 scanners: {proof.get('corroborated_clusters_count', 0)})",
         "Host Free RAM / Workers": f"{caps.get('free_ram_gb', '?')} GB / max_workers={caps.get('max_scanner_workers', '?')}",
         "Lossless Ledger JSON": (res.get("report_files") or {}).get("ensemble_all_findings_json", "-"),
@@ -2642,8 +2647,10 @@ def cmd_all(args):
         traces_for_render = db.list_worker_traces(task_id=tid_val, limit=25) if hasattr(db, "list_worker_traces") else []
         chains_for_render = db.get_attack_chains(limit=25, task_id=tid_val) if hasattr(db, "get_attack_chains") else []
 
+        proof_all = res.get("accounting_proof") or {}
         print(f"[+] Unified --all Completed in {res['elapsed_sec']}s")
         print(f"    Scan Profile        : {res.get('scan_profile', 'general')} (HackerOne gates: {'ON' if res.get('hackerone_gates_applied') else 'OFF'})")
+        print(f"    Zero-Skip Proof     : {proof_all.get('preserved_findings_count', res['total_aggregated_findings'])}/{proof_all.get('input_findings_count', res['total_aggregated_findings'])} preserved (dropped={proof_all.get('dropped_count', 0)})")
         print(f"    Fusion Enabled      : {res['fusion_enabled']} | Models: {', '.join(res.get('fusion_models', []))}")
         print(f"    Aggregated Findings : {res['total_aggregated_findings']} {res.get('severity_counts', {})}")
         print(f"    Module 20 Mantis    : {eng.get('mantis', {}).get('total_findings', 0)} (Reproduced: {eng.get('mantis', {}).get('reproduced_count', 0)})")
@@ -2652,7 +2659,7 @@ def cmd_all(args):
         print(f"    Module 21 REA       : {eng.get('rea_surface', {}).get('total_findings', 0)} ({eng.get('rea_surface', {}).get('status', 'disabled')}, routes={eng.get('rea_surface', {}).get('total_endpoints', 0)})")
         print(
             f"    Module 17 ARTEX     : {chaining.get('chains_synthesized', 0)} chains synthesized "
-            f"(Verified: {chaining.get('exploits_verified', 0)}, Max Hops: {chaining.get('max_hop_count', 0)}, "
+            f"(LOW/MED chained: {chaining.get('low_medium_chains_count', 0)}, Verified: {chaining.get('exploits_verified', 0)}, Max Hops: {chaining.get('max_hop_count', 0)}, "
             f"Coverage: {cov.get('coverage_pct', 0.0)}%, Traces: {chaining.get('worker_traces_count', 0)}, Goal Proven: {chaining.get('goal_proven', False)})"
         )
         print(f"    POE Breakdown       : {poe_bd}")

@@ -580,6 +580,8 @@ class MantisFinding:
     poe_level: int = 1
     verification_status: str = "LEAD_PASSIVE_CORRELATION"
     finding_tier: str = "MANUAL_REVIEW_LEAD"
+    triage_verdict: str = ""
+    triage_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -2882,6 +2884,7 @@ class MantisIntegrator:
         mode: str = "full",
         scan_profile: str = "general",
         policy_text: str = "",
+        zero_skip: bool = True,
     ) -> Dict[str, Any]:
         """
         Execute the Google Mantis 5-phase pipeline on a target file or repository directory.
@@ -3007,19 +3010,43 @@ class MantisIntegrator:
                 )
                 findings.append(finding)
 
-            # Gap 7: Source-Aware Triage Engine filtering (suppresses test fixtures & static constant FPs offline)
+            # Gap 7: Source-Aware Triage Engine (default zero_skip=True preserves 100% of findings
+            # with triage metadata instead of silently deleting them; only filters if zero_skip=False)
             triage_filtered_count = 0
+            triage_annotated_count = 0
             try:
-                from engine.poc_generator import SourceAwareTriageEngine, TriageVerdict
+                from engine.poc_generator import (
+                    VERDICT_FALSE_POSITIVE,
+                    VERDICT_TEST_FIXTURE,
+                    _triage_single_finding,
+                )
 
-                triage_engine = SourceAwareTriageEngine(repo_path=resolved)
                 surviving_findings: List[MantisFinding] = []
-                for f_item in findings:
-                    tr_rec = triage_engine.triage_finding(f_item.to_dict(), idx=1)
-                    if tr_rec.verdict in (TriageVerdict.FALSE_POSITIVE.value, TriageVerdict.TEST_FIXTURE.value):
-                        triage_filtered_count += 1
-                        continue
-                    surviving_findings.append(f_item)
+                for idx_t, f_item in enumerate(findings):
+                    f_dict_t = f_item.to_dict()
+                    raw_fp_t = str(f_dict_t.get("file_path") or "")
+                    if raw_fp_t and os.path.isdir(resolved):
+                        try:
+                            rel_fp_t = os.path.relpath(os.path.abspath(raw_fp_t), resolved)
+                            if not rel_fp_t.startswith(".."):
+                                f_dict_t["file_path"] = rel_fp_t
+                        except ValueError:
+                            pass
+                    tr_rec = _triage_single_finding(idx_t, f_dict_t, repo_path=resolved)
+                    if tr_rec.verdict in (VERDICT_FALSE_POSITIVE, VERDICT_TEST_FIXTURE):
+                        if zero_skip:
+                            f_item.triage_verdict = str(tr_rec.verdict)
+                            f_item.triage_reason = str(
+                                getattr(tr_rec, "rationale", "")
+                                or f"Annotated by source-aware triage ({tr_rec.verdict}); preserved under zero_skip=True."
+                            )
+                            triage_annotated_count += 1
+                            surviving_findings.append(f_item)
+                        else:
+                            triage_filtered_count += 1
+                            continue
+                    else:
+                        surviving_findings.append(f_item)
                 findings = surviving_findings
             except Exception:
                 pass
@@ -3053,6 +3080,9 @@ class MantisIntegrator:
             "mode": mode,
             "depth": effective_depth,
             "depth_profile": profile["tier_label"],
+            "zero_skip": bool(zero_skip),
+            "triage_filtered_count": triage_filtered_count if mode != "threat-model" else 0,
+            "triage_annotated_count": triage_annotated_count if mode != "threat-model" else 0,
             "files_discovered": len(files),
             "fusion_enabled": self.use_fusion,
             "abliterated_model": self.preferred_model,
@@ -3394,6 +3424,13 @@ def build_sarif_document(
                     "hop_count": norm_item.get("hop_count"),
                     "source_scanners": norm_item.get("source_scanners"),
                     "chain_steps": norm_item.get("chain_steps"),
+                    "chained_from_severities": norm_item.get("chained_from_severities"),
+                    "constituent_finding_ids": norm_item.get("constituent_finding_ids"),
+                    "constituent_rules": norm_item.get("constituent_rules"),
+                    "includes_low_or_medium": norm_item.get("includes_low_or_medium"),
+                    "all_low_or_medium": norm_item.get("all_low_or_medium"),
+                    "low_medium_chain_escalation": norm_item.get("low_medium_chain_escalation"),
+                    "escalation_rationale": norm_item.get("escalation_rationale"),
                 } if norm_item.get("chain_steps") or norm_item.get("hop_count") else {}),
             },
         }
@@ -5015,13 +5052,18 @@ def run_unified_all_scans(
     def _run_mantis_task(scan_root: str) -> Dict[str, Any]:
         try:
             sig = inspect.signature(mantis_engine.run_scan)
+            kwargs_m: Dict[str, Any] = {}
             if "scan_profile" in sig.parameters:
+                kwargs_m["scan_profile"] = effective_scan_profile
+                kwargs_m["policy_text"] = policy_text
+            if "zero_skip" in sig.parameters:
+                kwargs_m["zero_skip"] = True
+            if kwargs_m:
                 return mantis_engine.run_scan(
                     scan_root,
                     effective_depth,
                     mantis_mode,
-                    scan_profile=effective_scan_profile,
-                    policy_text=policy_text,
+                    **kwargs_m,
                 )
         except Exception:
             pass
@@ -5172,6 +5214,7 @@ def run_unified_all_scans(
     kitesurf_har_doc: Optional[Dict[str, Any]] = None
     captured_har_file: Optional[str] = None
     artex_res: Dict[str, Any] = {"chains_synthesized": 0, "chains": []}
+    artex_instance: Optional[Any] = None
     kitesurf_auth_rejected = False
     # Eagerly fail-closed validate any configured Kitesurf CDP/target URLs before entering ARTEX try/except
     from engine.kitesurf_cdp import _validate_url_and_policy as _validate_kitesurf_url, resolve_cdp_url as _resolve_kitesurf_cdp
@@ -5359,6 +5402,7 @@ def run_unified_all_scans(
                 approval_gate=approval_gate,
                 default_executor_fn=live_executor_fn,
             )
+            artex_instance = artex
             artex.noise_governor = shared_noise_governor
             artex.worker.noise_governor = shared_noise_governor
             if live_registry is not None:
@@ -5802,6 +5846,9 @@ def run_unified_all_scans(
                     ("Module-24-QuantumReadyCBOM", "PQC-CBOM-FIND", pqc_cbom_res.get("findings") or []),
                     ("FreeOSSEnsemble", "ENSEMBLE-FIND", ensemble_run_res.get("findings") or []),
                     ("Module-21-REA", "REA-FIND", rea_res.get("findings") or []),
+                    ("Module-22-PhiScanner", "PHI-FIND", phi_res.get("findings") or []),
+                    ("DroidLLMHunter", "DLH-FIND", droid_llm_hunter_res.get("findings") or []),
+                    ("external_nuclei", "NUCLEI-FIND", ext_nuclei_res.get("findings") or []),
                     ("ActiveFlawProber", "PROBER-FIND", prober_res.get("findings") or []),
                     ("ProtocolRuler", "RULER-FIND", ruler_res.get("findings") or []),
                     ("DeterministicHarness", "HARNESS-FIND", harness_res.get("findings") or []),
@@ -6004,6 +6051,32 @@ def run_unified_all_scans(
         except Exception as har_exc:
             har_hunt_res = {"status": "error", "error": str(har_exc), "total_findings": 0, "findings": []}
 
+    # Post-HAR ARTEX chaining pass: ingest HAR Threat Hunter findings (including LOW/MEDIUM cookie,
+    # CORS, header, source-map, and token findings) into ARTEX so they chain with SAST/DAST findings.
+    if (
+        artex_instance is not None
+        and isinstance(har_hunt_res, dict)
+        and (har_hunt_res.get("findings") or [])
+    ):
+        try:
+            har_ingester = getattr(artex_instance, "ingest_finding", None)
+            if har_ingester:
+                for hf_c in har_hunt_res.get("findings") or []:
+                    if isinstance(hf_c, dict):
+                        har_ingester(hf_c, scanner=str(hf_c.get("scanner") or "HarThreatHunter"))
+                post_har_cycle = artex_instance.run_attack_chain_cycle(round_num=max(1, int(artex_rounds)) + 2)
+                updated_chains = (
+                    artex_instance.export_attack_chains_to_sarif_findings()
+                    if hasattr(artex_instance, "export_attack_chains_to_sarif_findings")
+                    else []
+                )
+                if isinstance(post_har_cycle, dict):
+                    artex_res.update(post_har_cycle)
+                artex_res["chains"] = updated_chains
+                artex_res["chains_synthesized"] = len(updated_chains) if updated_chains else int(artex_res.get("chains_synthesized", 0) or 0)
+        except Exception:
+            pass
+
     # 4. Aggregate all findings into Unified SARIF 2.1.0 + JSON + TXT
     raw_aggregated_findings: List[Dict[str, Any]] = []
     for item in (mantis_res.get("findings") or []):
@@ -6129,6 +6202,7 @@ def run_unified_all_scans(
                 )
                 raw_aggregated_findings.append({
                     "rule_id": ch.get("rule_id", "ARTEX-CHAIN-001"),
+                    "attack_type": ch.get("attack_type", ""),
                     "title": ch.get("title", "Multi-Hop Cross-Scanner Attack Chain"),
                     "severity": ch_eff_sev,
                     "potential_impact": ch_potential,
@@ -6145,6 +6219,13 @@ def run_unified_all_scans(
                     "finding_tier": "VERIFIED_EXPLOIT" if ch_poe >= 3 else "MANUAL_REVIEW_LEAD",
                     "source_scanners": ch.get("source_scanners", []),
                     "chain_steps": ch.get("chain_steps", []),
+                    "chained_from_severities": list(ch.get("chained_from_severities") or []),
+                    "constituent_finding_ids": list(ch.get("constituent_finding_ids") or []),
+                    "constituent_rules": list(ch.get("constituent_rules") or []),
+                    "includes_low_or_medium": bool(ch.get("includes_low_or_medium", False)),
+                    "all_low_or_medium": bool(ch.get("all_low_or_medium", False)),
+                    "low_medium_chain_escalation": bool(ch.get("low_medium_chain_escalation", False)),
+                    "escalation_rationale": str(ch.get("escalation_rationale") or ""),
                 })
 
     for pf in prober_res.get("findings", []):
@@ -6533,11 +6614,16 @@ def run_unified_all_scans(
         except Exception as ens_fin_exc:
             ensemble_finalized["error"] = str(ens_fin_exc)
 
-    # R1: Normalize truthful POE tiering and cross-engine deduplication across all aggregated findings
+    # R1: Normalize truthful POE tiering and LOSSLESS cross-engine corroboration across ALL aggregated findings.
+    # Zero-Skip Mathematical Invariant: EVERY raw finding is preserved in `aggregated_findings` (`dropped_count == 0`);
+    # overlapping exact/cross-engine findings are cross-linked via `consensus_cluster_id`, `corroborating_scanners`,
+    # and `corroborated_finding_ids`, while a collapsed cluster view is also exposed as `deduplicated_findings`.
     _sev_order = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
     aggregated_findings: List[Dict[str, Any]] = []
-    _exact_index: Dict[Tuple[str, int, str, str], int] = {}
-    _cross_engine_index: Dict[Tuple[str, int, str], int] = {}
+    deduplicated_findings: List[Dict[str, Any]] = []
+    _exact_cluster_idx: Dict[Tuple[str, int, str, str], int] = {}
+    _cross_cluster_idx: Dict[Tuple[str, int, str], int] = {}
+    _cluster_members: Dict[int, List[int]] = {}
     _norm_target_root = str(target_path).replace("\\", "/").rstrip("/").lower()
 
     from engine.epistemic_state import (
@@ -6546,8 +6632,9 @@ def run_unified_all_scans(
     )
     from engine.scan_accuracy_gate import _attach_epistemic_preserving_static_invariant as _attach_ep
 
-    for raw_item in raw_aggregated_findings:
+    for raw_idx, raw_item in enumerate(raw_aggregated_findings, start=1):
         item = dict(raw_item)
+        item["finding_uid"] = str(item.get("finding_uid") or item.get("ensemble_finding_id") or f"ALL-{raw_idx:05d}")
         item_flaky = _has_flaky(item)
         raw_poe_probe = item.get("poe_level")
         try:
@@ -6668,55 +6755,76 @@ def run_unified_all_scans(
         norm_cwe = str(item.get("cwe") or "").strip().upper()
 
         exact_key = (norm_fp, norm_line, norm_rule, norm_title)
-        if exact_key in _exact_index:
-            existing = aggregated_findings[_exact_index[exact_key]]
-            for sc in item["corroborating_scanners"]:
-                if sc not in existing["corroborating_scanners"]:
-                    existing["corroborating_scanners"].append(sc)
-            if not is_speculative_item and poe_val > int(existing.get("poe_level", 1) or 1):
-                existing["poe_level"] = poe_val
-                existing["verification_status"] = ver_status
-                existing["finding_tier"] = tier_label
-                existing["evidence_lane"] = item["evidence_lane"]
-            if not is_speculative_item and _sev_order.get(str(item.get("severity", "INFO")).upper(), 0) > _sev_order.get(
-                str(existing.get("severity", "INFO")).upper(), 0
-            ):
-                existing["severity"] = str(item.get("severity", "INFO")).upper()
-            continue
-
         is_specific_loc = (norm_fp != _norm_target_root) and (norm_line > 1 or norm_fp.startswith("/"))
         cross_key = (norm_fp, norm_line, norm_cwe)
-        if (
+
+        matched_cluster: Optional[int] = None
+        if exact_key in _exact_cluster_idx:
+            matched_cluster = _exact_cluster_idx[exact_key]
+        elif (
             not is_speculative_item
             and is_specific_loc
             and norm_cwe
-            and cross_key in _cross_engine_index
+            and cross_key in _cross_cluster_idx
         ):
-            cand_idx = _cross_engine_index[cross_key]
-            existing = aggregated_findings[cand_idx]
+            cand_c = _cross_cluster_idx[cross_key]
+            existing_c = deduplicated_findings[cand_c]
             if (
-                existing.get("scanner") != scanner_name
-                and existing.get("evidence_lane") != "SPECULATIVE_HYPOTHESIS"
+                existing_c.get("scanner") != scanner_name
+                and existing_c.get("evidence_lane") != "SPECULATIVE_HYPOTHESIS"
             ):
-                for sc in item["corroborating_scanners"]:
-                    if sc not in existing["corroborating_scanners"]:
-                        existing["corroborating_scanners"].append(sc)
-                if poe_val > int(existing.get("poe_level", 1) or 1):
-                    existing["poe_level"] = poe_val
-                    existing["verification_status"] = ver_status
-                    existing["finding_tier"] = tier_label
-                    existing["evidence_lane"] = item["evidence_lane"]
-                if _sev_order.get(str(item.get("severity", "INFO")).upper(), 0) > _sev_order.get(
-                    str(existing.get("severity", "INFO")).upper(), 0
-                ):
-                    existing["severity"] = str(item.get("severity", "INFO")).upper()
-                continue
+                matched_cluster = cand_c
 
         new_idx = len(aggregated_findings)
-        aggregated_findings.append(item)
-        _exact_index[exact_key] = new_idx
-        if is_specific_loc and norm_cwe and not is_speculative_item:
-            _cross_engine_index.setdefault(cross_key, new_idx)
+        if matched_cluster is not None:
+            cluster_id = f"ALL-CLUSTER-{matched_cluster + 1:04d}"
+            cluster_rep = deduplicated_findings[matched_cluster]
+            for sc in item["corroborating_scanners"]:
+                if sc not in cluster_rep["corroborating_scanners"]:
+                    cluster_rep["corroborating_scanners"].append(sc)
+            if not is_speculative_item and poe_val > int(cluster_rep.get("poe_level", 1) or 1):
+                cluster_rep["poe_level"] = poe_val
+                cluster_rep["verification_status"] = ver_status
+                cluster_rep["finding_tier"] = tier_label
+                cluster_rep["evidence_lane"] = item["evidence_lane"]
+            if not is_speculative_item and _sev_order.get(str(item.get("severity", "INFO")).upper(), 0) > _sev_order.get(
+                str(cluster_rep.get("severity", "INFO")).upper(), 0
+            ):
+                cluster_rep["severity"] = str(item.get("severity", "INFO")).upper()
+            cluster_rep.setdefault("corroborated_finding_ids", []).append(item["finding_uid"])
+
+            item["consensus_cluster_id"] = cluster_id
+            item["is_corroborating_duplicate"] = True
+            item["primary_corroborated_id"] = cluster_rep["finding_uid"]
+            aggregated_findings.append(item)
+            _cluster_members[matched_cluster].append(new_idx)
+            shared_scanners = list(cluster_rep["corroborating_scanners"])
+            shared_ids = list(cluster_rep["corroborated_finding_ids"])
+            for mem_idx in _cluster_members[matched_cluster]:
+                aggregated_findings[mem_idx]["corroborating_scanners"] = list(shared_scanners)
+                aggregated_findings[mem_idx]["corroboration_count"] = len(shared_scanners)
+                aggregated_findings[mem_idx]["corroborated_finding_ids"] = list(shared_ids)
+                aggregated_findings[mem_idx]["consensus_cluster_id"] = cluster_id
+        else:
+            cluster_idx = len(deduplicated_findings)
+            cluster_id = f"ALL-CLUSTER-{cluster_idx + 1:04d}"
+            item["consensus_cluster_id"] = cluster_id
+            item["corroboration_count"] = len(item["corroborating_scanners"])
+            item["corroborated_finding_ids"] = [item["finding_uid"]]
+            item["is_corroborating_duplicate"] = False
+            aggregated_findings.append(item)
+            rep_copy = dict(item)
+            rep_copy["corroborating_scanners"] = list(item["corroborating_scanners"])
+            rep_copy["corroborated_finding_ids"] = [item["finding_uid"]]
+            deduplicated_findings.append(rep_copy)
+            _cluster_members[cluster_idx] = [new_idx]
+            _exact_cluster_idx[exact_key] = cluster_idx
+            if is_specific_loc and norm_cwe and not is_speculative_item:
+                _cross_cluster_idx.setdefault(cross_key, cluster_idx)
+
+    assert len(aggregated_findings) == len(raw_aggregated_findings), (
+        f"Zero-skip invariant violated in --all: raw={len(raw_aggregated_findings)}, preserved={len(aggregated_findings)}"
+    )
 
     # Apply profile-aware lossless ScanAccuracyGate across aggregated_findings BEFORE splitting lanes/SARIF
     # so `combined_report.sarif` and `aggregated_findings` always reflect `scan_profile` & `hackerone_gates_applied`
@@ -6749,15 +6857,73 @@ def run_unified_all_scans(
     except Exception:
         pass
 
-    verified_exploits: List[Dict[str, Any]] = [
-        f for f in aggregated_findings if f.get("evidence_lane") == "VERIFIED_EXPLOIT"
-    ]
-    deterministic_static_findings: List[Dict[str, Any]] = [
-        f for f in aggregated_findings if f.get("evidence_lane") == "DETERMINISTIC_STATIC"
-    ]
-    speculative_hypotheses: List[Dict[str, Any]] = [
-        f for f in aggregated_findings if f.get("evidence_lane") == "SPECULATIVE_HYPOTHESIS"
-    ]
+    # Exhaustive 6-lane partition guaranteeing zero findings fall between lanes
+    verified_exploits: List[Dict[str, Any]] = []
+    deterministic_static_findings: List[Dict[str, Any]] = []
+    active_indicators: List[Dict[str, Any]] = []
+    llm_heuristic_findings: List[Dict[str, Any]] = []
+    speculative_hypotheses: List[Dict[str, Any]] = []
+    refuted_findings: List[Dict[str, Any]] = []
+    for _af_lane in aggregated_findings:
+        _l_val = str(_af_lane.get("evidence_lane") or "DETERMINISTIC_STATIC").upper()
+        if _l_val == "VERIFIED_EXPLOIT":
+            verified_exploits.append(_af_lane)
+        elif _l_val == "DETERMINISTIC_STATIC":
+            deterministic_static_findings.append(_af_lane)
+        elif _l_val == "ACTIVE_INDICATOR":
+            active_indicators.append(_af_lane)
+        elif _l_val == "LLM_HEURISTIC":
+            llm_heuristic_findings.append(_af_lane)
+        elif _l_val == "SPECULATIVE_HYPOTHESIS":
+            speculative_hypotheses.append(_af_lane)
+        elif _l_val == "REFUTED":
+            refuted_findings.append(_af_lane)
+        else:
+            deterministic_static_findings.append(_af_lane)
+    assert (
+        len(verified_exploits)
+        + len(deterministic_static_findings)
+        + len(active_indicators)
+        + len(llm_heuristic_findings)
+        + len(speculative_hypotheses)
+        + len(refuted_findings)
+    ) == len(aggregated_findings), "Lane partition dropped findings!"
+
+    all_sev_breakdown: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+    per_scanner_all: Dict[str, int] = {}
+    per_lane_all: Dict[str, int] = {}
+    all_chains_cnt = 0
+    all_low_med_chains_cnt = 0
+    for _af_cnt in aggregated_findings:
+        _s_k = str(_af_cnt.get("severity") or "INFO").upper()
+        all_sev_breakdown[_s_k] = all_sev_breakdown.get(_s_k, 0) + 1
+        _sc_k = str(_af_cnt.get("scanner") or "RFCHunt")
+        per_scanner_all[_sc_k] = per_scanner_all.get(_sc_k, 0) + 1
+        _ln_k = str(_af_cnt.get("evidence_lane") or "DETERMINISTIC_STATIC").upper()
+        per_lane_all[_ln_k] = per_lane_all.get(_ln_k, 0) + 1
+        if _af_cnt.get("chain_steps") or str(_af_cnt.get("rule_id") or "").upper().startswith("ARTEX-"):
+            all_chains_cnt += 1
+            if _af_cnt.get("low_medium_chain_escalation") or (
+                int(_af_cnt.get("hop_count") or 1) >= 2 and _af_cnt.get("includes_low_or_medium")
+            ):
+                all_low_med_chains_cnt += 1
+
+    unified_accounting_proof: Dict[str, Any] = {
+        "input_findings_count": len(raw_aggregated_findings),
+        "preserved_findings_count": len(aggregated_findings),
+        "dropped_count": len(raw_aggregated_findings) - len(aggregated_findings),
+        "zero_findings_skipped": len(raw_aggregated_findings) == len(aggregated_findings),
+        "deduplicated_clusters_count": len(deduplicated_findings),
+        "per_severity_counts": all_sev_breakdown,
+        "per_lane_counts": per_lane_all,
+        "per_scanner_counts": per_scanner_all,
+        "chains_count": all_chains_cnt,
+        "low_medium_chains_count": all_low_med_chains_cnt,
+    }
+    assert unified_accounting_proof["dropped_count"] == 0, "Zero-skip invariant violated in --all accounting_proof!"
+    if not enable_ensemble:
+        ensemble_finalized["all_findings"] = aggregated_findings
+        ensemble_finalized["accounting_proof"] = unified_accounting_proof
 
     # When --phi is active, enforce end-to-end zero raw PHI leakage across ALL aggregated findings
     # (including findings emitted by Mantis/aiscan/RAPTOR/ARTEX) before serializing JSON/SARIF.
@@ -6811,12 +6977,14 @@ def run_unified_all_scans(
 
     combined_sarif_path = out_dir / "combined_report.sarif"
     speculative_sarif_path = out_dir / "speculative_hypotheses.sarif"
+    all_findings_sarif_path = out_dir / "all_findings_lossless.sarif"
     combined_json_path = out_dir / "combined_audit_summary.json"
     combined_txt_path = out_dir / "combined_summary.txt"
 
     # Operational Rigor: primary combined_report.sarif contains ONLY verified exploits (POE=3) +
     # deterministic static invariant findings by default, isolating speculative multi-hop hypotheses
-    # into speculative_hypotheses.sarif unless --include-leads is explicitly passed.
+    # into speculative_hypotheses.sarif unless --include-leads is explicitly passed, WHILE
+    # all_findings_lossless.sarif ALWAYS contains 100% of every finding across all lanes & severities (`dropped_count == 0`).
     sarif_primary_inputs = aggregated_findings if include_leads else primary_findings
     combined_sarif = build_sarif_document(
         tool_name="RFCHunt-Unified-All-Scans",
@@ -6835,6 +7003,15 @@ def run_unified_all_scans(
     )
     with open(speculative_sarif_path, "w", encoding="utf-8") as f:
         json.dump(speculative_sarif, f, indent=2)
+
+    all_findings_sarif = build_sarif_document(
+        tool_name="RFCHunt-Unified-All-Scans-Lossless",
+        tool_uri=MANTIS_REPO_URL,
+        target_root=target_path,
+        findings=aggregated_findings,
+    )
+    with open(all_findings_sarif_path, "w", encoding="utf-8") as f:
+        json.dump(all_findings_sarif, f, indent=2)
 
     elapsed = round(time.monotonic() - t0, 3)
     sev_breakdown: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
@@ -7041,16 +7218,26 @@ def run_unified_all_scans(
         "fusion_models": list(mantis_engine.fusion_models),
         "llm_backend": paid_cfg_summary,
         "strict_evidence_separation": True,
+        "zero_findings_dropped": True,
+        "accounting_proof": unified_accounting_proof,
         "total_aggregated_findings": len(aggregated_findings),
         "primary_findings_count": len(primary_findings),
         "verified_exploits_count": len(verified_exploits),
         "deterministic_static_count": len(deterministic_static_findings),
+        "active_indicators_count": len(active_indicators),
+        "llm_heuristic_findings_count": len(llm_heuristic_findings),
         "speculative_hypotheses_count": len(speculative_hypotheses),
+        "refuted_findings_count": len(refuted_findings),
         "manual_review_leads_count": len(manual_review_leads),
         "verified_exploits": verified_exploits,
         "deterministic_static_findings": deterministic_static_findings,
+        "active_indicators": active_indicators,
+        "llm_heuristic_findings": llm_heuristic_findings,
         "speculative_hypotheses": speculative_hypotheses,
+        "refuted_findings": refuted_findings,
         "manual_review_leads": manual_review_leads,
+        "deduplicated_findings": deduplicated_findings,
+        "all_findings": aggregated_findings,
         "merkle_audit": merkle_audit_summary,
         "defensive_intelligence": defensive_export_summary,
         "request_hygiene": {
@@ -7060,6 +7247,7 @@ def run_unified_all_scans(
         },
         "proxy_switch_decision": proxy_switch_decision.to_dict() if "proxy_switch_decision" in locals() else {},
         "severity_counts": sev_breakdown,
+        "all_severity_counts": all_sev_breakdown,
         "speculative_severity_counts": speculative_sev_breakdown,
         "executive_summary": fusion_summary,
         "engines": {
@@ -7168,6 +7356,14 @@ def run_unified_all_scans(
         "attack_chaining": {
             "task_id": artex_res.get("task_id"),
             "chains_synthesized": artex_res.get("chains_synthesized", len(artex_res.get("chains") or [])),
+            "multi_hop_chains_count": artex_res.get(
+                "multi_hop_chains_count",
+                sum(1 for c in (artex_res.get("chains") or []) if isinstance(c, dict) and int(c.get("hop_count") or 1) >= 2),
+            ),
+            "low_medium_chains_count": artex_res.get(
+                "low_medium_chains_count",
+                all_low_med_chains_cnt,
+            ),
             "exploits_verified": artex_res.get("exploits_verified", 0),
             "leads_recorded": artex_res.get("leads_recorded", 0),
             "max_hop_count": artex_res.get("max_hop_count", 0),
@@ -7182,6 +7378,7 @@ def run_unified_all_scans(
         "report_files": {
             "combined_sarif": str(combined_sarif_path),
             "speculative_sarif": str(speculative_sarif_path),
+            "all_findings_sarif": str(all_findings_sarif_path),
             "combined_json": str(combined_json_path),
             "combined_txt": str(combined_txt_path),
             "mantis_sarif": (mantis_res.get("report_files") or {}).get("sarif", "") if isinstance(mantis_res.get("report_files"), dict) else "",
@@ -7243,8 +7440,10 @@ def run_unified_all_scans(
         txt_lines.append(f"Differential Oracle Findings: {oracle_res.get('total_findings', 0)}")
     txt_lines.extend([
         "",
+        f"Lossless Zero-Skip Proof:                 preserved={len(aggregated_findings)}/{len(raw_aggregated_findings)} (dropped=0, LOW/MED chains={all_low_med_chains_cnt})",
         f"Primary SARIF (Verified + Deterministic): {combined_sarif_path}",
         f"Speculative SARIF (Isolated Hypotheses):  {speculative_sarif_path}",
+        f"Lossless All-Findings SARIF (100%):       {all_findings_sarif_path}",
         f"Combined JSON:                            {combined_json_path}",
     ])
     with open(combined_txt_path, "w", encoding="utf-8") as f:

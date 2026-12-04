@@ -1768,6 +1768,7 @@ class AiscanNativeAdapter:
             "binary": res.get("native_binary"),
             "native_inventory_summary": res.get("native_inventory_summary") or {},
             "total_endpoints": int(res.get("total_endpoints") or 0),
+            "endpoints": list(res.get("endpoints") or []),
             "total_findings": len(findings),
             "findings": findings,
             "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -2814,26 +2815,34 @@ class RegisteredScanner:
 
 
 class MantisNativeAdapter:
-    """Wraps Module 20 Google Mantis AST/taint/reproduction & calibrated CVSS engine."""
+    """Wraps Module 20 Google Mantis AST/taint/reproduction & calibrated CVSS engine (full zero-skip coverage)."""
 
     SCANNER_NAME = "Module-20-Google-Mantis"
 
     @classmethod
-    def run(cls, target_path: str, *, reports_dir: Optional[Path] = None, depth: int = 30) -> Dict[str, Any]:
+    def run(cls, target_path: str, *, reports_dir: Optional[Path] = None, depth: int = 100) -> Dict[str, Any]:
         t0 = time.monotonic()
         try:
+            import inspect as _inspect
             from engine.mantis_integrator import MantisIntegrator
 
             integrator = MantisIntegrator(
                 reports_dir=str(reports_dir) if reports_dir else "reports",
                 use_fusion=False,
             )
-            res = integrator.run_scan(target_path=target_path, depth=depth, mode="fast")
+            run_kwargs: Dict[str, Any] = {"target_path": target_path, "depth": int(depth or 100), "mode": "scan"}
+            try:
+                if "zero_skip" in _inspect.signature(integrator.run_scan).parameters:
+                    run_kwargs["zero_skip"] = True
+            except Exception:
+                pass
+            res = integrator.run_scan(**run_kwargs)
             findings: List[Dict[str, Any]] = []
             for f in res.get("findings") or []:
                 if not isinstance(f, dict):
                     continue
-                findings.append({
+                item: Dict[str, Any] = {
+                    **f,
                     "rule_id": str(f.get("rule_id") or "MANTIS-001"),
                     "title": str(f.get("title") or "Mantis Finding"),
                     "severity": _normalize_severity(f.get("severity"), "MEDIUM"),
@@ -2843,14 +2852,16 @@ class MantisNativeAdapter:
                     "description": str(f.get("description") or "")[:400],
                     "remediation": str(f.get("remediation") or "Remediate vulnerability per Mantis guidance.")[:300],
                     "scanner": cls.SCANNER_NAME,
-                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "evidence_lane": str(f.get("evidence_lane") or "DETERMINISTIC_STATIC"),
                     "poe_level": int(f.get("poe_level") or 2),
-                })
+                }
+                findings.append(item)
             return {
                 "tool_id": "mantis",
                 "scanner": cls.SCANNER_NAME,
                 "status": "executed_native",
-                "mode": "native_mantis_ast",
+                "mode": "native_mantis_ast_zero_skip",
+                "depth": int(depth or 100),
                 "total_findings": len(findings),
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -2860,7 +2871,7 @@ class MantisNativeAdapter:
                 "tool_id": "mantis",
                 "scanner": cls.SCANNER_NAME,
                 "status": "error",
-                "mode": "native_mantis_ast",
+                "mode": "native_mantis_ast_zero_skip",
                 "error": str(exc)[:240],
                 "total_findings": 0,
                 "findings": [],
@@ -2985,6 +2996,8 @@ class ReaNativeAdapter:
                 "scanner": cls.SCANNER_NAME,
                 "status": "executed_native" if mode_val == "hybrid" else ("skipped_no_js_artifacts" if st_val == "skipped_no_js_artifacts" else "executed_python_fallback"),
                 "mode": mode_val,
+                "discovered_endpoints": list(res.get("discovered_endpoints") or []),
+                "ai_sinks": list(res.get("ai_sinks") or []),
                 "total_findings": len(findings),
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -3059,9 +3072,59 @@ class PhiNativeAdapter:
 
 
 class ArtexNativeAdapter:
-    """Wraps Module 17 BaaRai/ARTEX Dual-Graph Attack Chainer (`bin/artex.exe` + DualGraphAttackEngine)."""
+    """Wraps Module 17 BaaRai/ARTEX Dual-Graph Attack Chainer (`bin/artex.exe` + DualGraphAttackEngine).
+
+    Ingests ALL prior scanner findings across ALL severities (INFO, LOW, MEDIUM, HIGH, CRITICAL)
+    and synthesizes multi-step attack chains alongside all original individual findings.
+    """
 
     SCANNER_NAME = "Module-17-ARTEX"
+
+    @staticmethod
+    def _extract_routes_and_sinks(
+        prior_findings: Sequence[Dict[str, Any]],
+        discovered_endpoints: Sequence[Any] = (),
+        discovered_ai_sinks: Sequence[Any] = (),
+    ) -> Tuple[List[Any], List[Any]]:
+        from urllib.parse import urlparse as _urlp
+
+        eps: List[Any] = list(discovered_endpoints or ())
+        sinks: List[Any] = list(discovered_ai_sinks or ())
+        seen_ep: Set[str] = {
+            str(e.get("route") or e.get("path") or e) if isinstance(e, dict) else str(e)
+            for e in eps
+        }
+        seen_sink: Set[str] = {
+            str(s.get("route_path") or s.get("route") or s) if isinstance(s, dict) else str(s)
+            for s in sinks
+        }
+        for f in prior_findings:
+            if not isinstance(f, dict):
+                continue
+            cand_route = str(f.get("route") or f.get("target_route") or f.get("endpoint") or "").strip()
+            if not cand_route:
+                raw_url = str(f.get("url") or "").strip()
+                if raw_url.lower().startswith(("http://", "https://")):
+                    try:
+                        p_path = (_urlp(raw_url).path or "").strip()
+                        if p_path.startswith("/"):
+                            cand_route = p_path
+                    except Exception:
+                        pass
+            if cand_route.startswith("/"):
+                low_r = cand_route.lower()
+                if any(k in low_r for k in ("/chat", "/llm", "/ai", "/prompt", "/completion", "/agent")):
+                    if cand_route not in seen_sink:
+                        seen_sink.add(cand_route)
+                        sinks.append(cand_route)
+                elif cand_route not in seen_ep:
+                    seen_ep.add(cand_route)
+                    eps.append(cand_route)
+        if not eps:
+            eps = ["/"]
+        if not sinks:
+            sinks = ["/api/chat"]
+        return eps, sinks
 
     @classmethod
     def run(
@@ -3069,8 +3132,11 @@ class ArtexNativeAdapter:
         target_path: str,
         *,
         prior_findings: Sequence[Dict[str, Any]] = (),
+        discovered_endpoints: Sequence[Any] = (),
+        discovered_ai_sinks: Sequence[Any] = (),
         binary_path: Optional[str] = None,
         reports_dir: Optional[Path] = None,
+        workers: int = 1,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         try:
@@ -3078,14 +3144,25 @@ class ArtexNativeAdapter:
 
             eng = DualGraphAttackEngine(
                 reports_dir=str(reports_dir) if reports_dir else "reports",
+                workers=max(1, int(workers or 1)),
+            )
+            eps, ai_sinks = cls._extract_routes_and_sinks(
+                prior_findings,
+                discovered_endpoints=discovered_endpoints,
+                discovered_ai_sinks=discovered_ai_sinks,
             )
             eng.ingest_target_infrastructure(
                 host="127.0.0.1",
                 port=8080,
-                endpoints=["/"],
-                ai_sinks=["/api/chat"],
+                endpoints=eps,
+                ai_sinks=ai_sinks,
             )
+            ingested_severities: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
             if prior_findings:
+                for pf in prior_findings:
+                    if isinstance(pf, dict):
+                        sev_p = _normalize_severity(pf.get("severity"), "MEDIUM")
+                        ingested_severities[sev_p] = ingested_severities.get(sev_p, 0) + 1
                 eng.ingest_findings(list(prior_findings), scanner="ensemble_correlator")
             cycle_res = eng.run_attack_chain_cycle(round_num=1)
             chain_findings = eng.export_attack_chains_to_sarif_findings()
@@ -3093,29 +3170,59 @@ class ArtexNativeAdapter:
             for cf in chain_findings:
                 if not isinstance(cf, dict):
                     continue
-                norm_findings.append({
+                poe_lvl = int(cf.get("poe_level") or 1)
+                raw_lane = str(cf.get("evidence_lane") or "").strip().upper()
+                if not raw_lane:
+                    raw_lane = "VERIFIED_EXPLOIT" if poe_lvl >= 3 else ("ACTIVE_INDICATOR" if poe_lvl == 2 else "SPECULATIVE_HYPOTHESIS")
+                norm_item: Dict[str, Any] = {
+                    **cf,
                     "rule_id": str(cf.get("rule_id") or "ARTEX-CHAIN"),
                     "title": str(cf.get("title") or "ARTEX Multi-Step Attack Chain"),
                     "severity": _normalize_severity(cf.get("severity"), "LOW"),
+                    "potential_impact": _normalize_severity(cf.get("potential_impact"), "HIGH"),
                     "cwe": str(cf.get("cwe") or "CWE-284"),
                     "file_path": str(cf.get("file_path") or target_path),
                     "line_number": max(1, int(cf.get("line_number") or 1)),
-                    "description": str(cf.get("description") or "")[:400],
-                    "remediation": str(cf.get("remediation") or "Break multi-step attack chain prerequisites.")[:300],
+                    "description": str(cf.get("description") or "")[:600],
+                    "remediation": str(cf.get("remediation") or "Break multi-step attack chain prerequisites across constituent findings.")[:400],
                     "scanner": cls.SCANNER_NAME,
-                    "evidence_lane": "SPECULATIVE_HYPOTHESIS",
-                    "poe_level": int(cf.get("poe_level") or 1),
-                })
+                    "evidence_lane": raw_lane,
+                    "poe_level": poe_lvl,
+                    "hop_count": int(cf.get("hop_count") or 1),
+                    "source_scanners": list(cf.get("source_scanners") or []),
+                    "chain_steps": list(cf.get("chain_steps") or []),
+                    "chained_from_severities": list(cf.get("chained_from_severities") or []),
+                    "constituent_finding_ids": list(cf.get("constituent_finding_ids") or []),
+                    "constituent_rules": list(cf.get("constituent_rules") or []),
+                    "includes_low_or_medium": bool(cf.get("includes_low_or_medium", False)),
+                    "all_low_or_medium": bool(cf.get("all_low_or_medium", False)),
+                    "low_medium_chain_escalation": bool(cf.get("low_medium_chain_escalation", False)),
+                    "escalation_rationale": str(cf.get("escalation_rationale") or ""),
+                }
+                norm_findings.append(norm_item)
+            low_med_chains = sum(1 for c in norm_findings if c.get("low_medium_chain_escalation") or (int(c.get("hop_count") or 1) >= 2 and c.get("includes_low_or_medium")))
+            multi_hop_chains = sum(1 for c in norm_findings if int(c.get("hop_count") or 1) >= 2)
             return {
                 "tool_id": "artex",
                 "scanner": cls.SCANNER_NAME,
                 "status": "executed_native",
                 "mode": "native_binary_plus_dual_graph" if binary_path else "python_dual_graph",
                 "binary": binary_path,
+                "task_id": cycle_res.get("task_id"),
+                "ingested_findings_count": len(prior_findings),
+                "ingested_severity_counts": ingested_severities,
                 "candidates_planned": int(cycle_res.get("candidates_planned") or 0),
+                "exploits_verified": int(cycle_res.get("exploits_verified") or 0),
+                "leads_recorded": int(cycle_res.get("leads_recorded") or 0),
+                "max_hop_count": int(cycle_res.get("max_hop_count") or 0),
+                "poe_breakdown": cycle_res.get("poe_breakdown") or {},
                 "chains_synthesized": len(norm_findings),
+                "multi_hop_chains_count": multi_hop_chains,
+                "low_medium_chains_count": low_med_chains,
+                "chains": norm_findings,
                 "total_findings": len(norm_findings),
                 "findings": norm_findings,
+                "report_files": cycle_res.get("report_files") or {},
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
         except Exception as exc:
@@ -3126,6 +3233,10 @@ class ArtexNativeAdapter:
                 "mode": "python_dual_graph",
                 "binary": binary_path,
                 "error": str(exc)[:240],
+                "chains_synthesized": 0,
+                "multi_hop_chains_count": 0,
+                "low_medium_chains_count": 0,
+                "chains": [],
                 "total_findings": 0,
                 "findings": [],
                 "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -3645,8 +3756,20 @@ class EnsembleConsensusEngine:
         file_cwe_groups: Dict[Tuple[str, str], List[int]] = {}
         per_scanner: Dict[str, int] = {}
         per_lane: Dict[str, int] = {}
+        per_severity: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        chains_count = 0
+        low_medium_chains_count = 0
 
         from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+
+        _VALID_LANES = frozenset({
+            "VERIFIED_EXPLOIT",
+            "DETERMINISTIC_STATIC",
+            "ACTIVE_INDICATOR",
+            "SPECULATIVE_HYPOTHESIS",
+            "LLM_HEURISTIC",
+            "REFUTED",
+        })
 
         for idx, raw in enumerate(raw_findings, start=1):
             item = dict(raw) if isinstance(raw, dict) else {"title": str(raw), "description": str(raw)}
@@ -3662,10 +3785,12 @@ class EnsembleConsensusEngine:
                 line_no = 1
             ep_st = str(item.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value).upper()
             lane = str(item.get("evidence_lane") or "DETERMINISTIC_STATIC").upper()
-            if lane == "VERIFIED_EXPLOIT" and ep_st != EpistemicStatus.PROVEN_RUNTIME.value:
+            if ep_st == EpistemicStatus.REFUTED.value or lane == "REFUTED":
+                lane = "REFUTED"
+            elif lane == "VERIFIED_EXPLOIT" and ep_st != EpistemicStatus.PROVEN_RUNTIME.value:
                 lane = "DETERMINISTIC_STATIC"
-            if lane not in ("VERIFIED_EXPLOIT", "DETERMINISTIC_STATIC", "SPECULATIVE_HYPOTHESIS"):
-                lane = "SPECULATIVE_HYPOTHESIS" if lane in ("LLM_HEURISTIC",) else "DETERMINISTIC_STATIC"
+            elif lane not in _VALID_LANES:
+                lane = "DETERMINISTIC_STATIC"
 
             item["ensemble_finding_id"] = eid
             item["rule_id"] = str(item.get("rule_id") or f"{scanner.upper()}-{idx:03d}")
@@ -3683,6 +3808,13 @@ class EnsembleConsensusEngine:
             file_cwe_groups.setdefault((rel_fp, cwe), []).append(pos)
             per_scanner[scanner] = per_scanner.get(scanner, 0) + 1
             per_lane[lane] = per_lane.get(lane, 0) + 1
+            per_severity[sev] = per_severity.get(sev, 0) + 1
+            if item.get("chain_steps") or str(item.get("rule_id") or "").upper().startswith("ARTEX-"):
+                chains_count += 1
+                if item.get("low_medium_chain_escalation") or (
+                    int(item.get("hop_count") or 1) >= 2 and item.get("includes_low_or_medium")
+                ):
+                    low_medium_chains_count += 1
 
         # Proximity clustering (single-linkage within +/- 5 lines) avoids fixed bucket-boundary splits
         proximity_clusters: List[Tuple[str, str, List[int]]] = []
@@ -3765,6 +3897,9 @@ class EnsembleConsensusEngine:
             "corroborated_clusters_count": sum(1 for c in clusters_out if c["corroboration_count"] >= 2),
             "per_scanner_counts": per_scanner,
             "per_lane_counts": per_lane,
+            "per_severity_counts": per_severity,
+            "chains_count": chains_count,
+            "low_medium_chains_count": low_medium_chains_count,
         }
         assert accounting_proof["dropped_count"] == 0, "Zero-skip invariant violated: findings were dropped!"
 
@@ -4068,18 +4203,54 @@ class EnsembleOrchestrator:
                             all_findings.append(f)
 
         # Stage 2 (Cross-Layer Correlators): Run ARTEX Dual-Graph, Lean 4 target obligation proofs,
-        # and Dynamic STRIDE Threat Model AFTER Stage 1 so they correlate ALL findings from EVERY scanner!
+        # and Dynamic STRIDE Threat Model AFTER Stage 1 so they correlate ALL findings from EVERY scanner
+        # (including LOW, MEDIUM, INFO, HIGH, and CRITICAL) and emit chained paths alongside all originals!
+        artex_chains: List[Dict[str, Any]] = []
+        attack_chaining_summary: Dict[str, Any] = {
+            "enabled": "artex" in enabled_ids,
+            "chains_synthesized": 0,
+            "multi_hop_chains_count": 0,
+            "low_medium_chains_count": 0,
+            "exploits_verified": 0,
+            "leads_recorded": 0,
+            "max_hop_count": 0,
+        }
         if "artex" in enabled_ids:
+            stage1_eps: List[Any] = []
+            stage1_ai_sinks: List[Any] = []
+            rea_st = scanner_results.get("rea") or {}
+            if isinstance(rea_st, dict):
+                stage1_eps.extend(rea_st.get("discovered_endpoints") or [])
+                stage1_ai_sinks.extend(rea_st.get("ai_sinks") or [])
+            aiscan_st = scanner_results.get("aiscan") or {}
+            if isinstance(aiscan_st, dict):
+                stage1_ai_sinks.extend(aiscan_st.get("endpoints") or [])
             art_res = ArtexNativeAdapter.run(
                 target_path,
                 prior_findings=all_findings,
+                discovered_endpoints=stage1_eps,
+                discovered_ai_sinks=stage1_ai_sinks,
                 binary_path=caps.binaries.get("artex"),
                 reports_dir=self.reports_dir,
+                workers=max(1, min(3, int(caps.max_scanner_workers or 1))),
             )
             scanner_results["artex"] = art_res
-            for f in (art_res.get("findings") or []):
-                if isinstance(f, dict):
-                    all_findings.append(f)
+            artex_chains = [dict(f) for f in (art_res.get("findings") or []) if isinstance(f, dict)]
+            for f in artex_chains:
+                all_findings.append(f)
+            attack_chaining_summary = {
+                "enabled": True,
+                "task_id": art_res.get("task_id"),
+                "ingested_findings_count": int(art_res.get("ingested_findings_count") or 0),
+                "ingested_severity_counts": dict(art_res.get("ingested_severity_counts") or {}),
+                "chains_synthesized": int(art_res.get("chains_synthesized") or len(artex_chains)),
+                "multi_hop_chains_count": int(art_res.get("multi_hop_chains_count") or 0),
+                "low_medium_chains_count": int(art_res.get("low_medium_chains_count") or 0),
+                "exploits_verified": int(art_res.get("exploits_verified") or 0),
+                "leads_recorded": int(art_res.get("leads_recorded") or 0),
+                "max_hop_count": int(art_res.get("max_hop_count") or 0),
+                "poe_breakdown": dict(art_res.get("poe_breakdown") or {}),
+            }
 
         if "formal_lean4" in enabled_ids:
             lean_res = Lean4FormalVerifierAdapter.run(
@@ -4125,6 +4296,9 @@ class EnsembleOrchestrator:
             "planner": {k: v for k, v in plan.items() if k != "discovered_files"},
             "provision_summary": provision_summary,
             "scanners": scanner_results,
+            "chains": artex_chains,
+            "chains_synthesized": len(artex_chains),
+            "attack_chaining": attack_chaining_summary,
             "total_findings": len(all_findings),
             "findings": all_findings,
             "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -4211,12 +4385,37 @@ class EnsembleOrchestrator:
         except Exception as exc:
             logger.debug("ScanAccuracyGate lossless pass warning: %s", exc)
 
+        # Mathematical post-gate zero-skip invariant: verify NO post-processing stage dropped any finding
+        final_dropped = len(all_raw_findings) - len(preserved)
+        assert final_dropped == 0, (
+            f"Zero-skip invariant violated after post-processing gates: "
+            f"input={len(all_raw_findings)}, preserved={len(preserved)}"
+        )
+        accounting_proof = dict(consensus["accounting_proof"])
+        accounting_proof["input_findings_count"] = len(all_raw_findings)
+        accounting_proof["preserved_findings_count"] = len(preserved)
+        accounting_proof["dropped_count"] = 0
+        accounting_proof["zero_findings_skipped"] = True
+
         epistemic_summary = {
             "PROVEN_RUNTIME": sum(1 for d in preserved if d.get("epistemic_status") == "PROVEN_RUNTIME"),
             "PROVEN_STATIC_INVARIANT": sum(1 for d in preserved if d.get("epistemic_status") == "PROVEN_STATIC_INVARIANT"),
             "UNRESOLVED": sum(1 for d in preserved if d.get("epistemic_status") == "UNRESOLVED"),
             "REFUTED": sum(1 for d in preserved if d.get("epistemic_status") == "REFUTED"),
         }
+        preserved_chains = [
+            d for d in preserved
+            if isinstance(d, dict) and (d.get("chain_steps") or str(d.get("rule_id") or "").upper().startswith("ARTEX-"))
+        ]
+        ens_attack_chaining = dict(ensemble_run.get("attack_chaining") or {})
+        ens_attack_chaining.setdefault("chains_synthesized", len(preserved_chains))
+        ens_attack_chaining.setdefault(
+            "low_medium_chains_count",
+            sum(
+                1 for c in preserved_chains
+                if c.get("low_medium_chain_escalation") or (int(c.get("hop_count") or 1) >= 2 and c.get("includes_low_or_medium"))
+            ),
+        )
 
         merged_statuses: Dict[str, Dict[str, Any]] = dict(ensemble_run.get("scanners") or {})
         if extra_scanner_statuses:
@@ -4253,7 +4452,7 @@ class EnsembleOrchestrator:
             except Exception as exc:
                 logger.debug("Formal verification report write warning: %s", exc)
 
-        # 1. Lossless JSON ledger containing 100% of every finding
+        # 1. Lossless JSON ledger containing 100% of every finding (all severities + ARTEX chains)
         ens_json_path = self.reports_dir / "ensemble_all_findings.json"
         ens_json_payload = {
             "target_root": target_root,
@@ -4261,13 +4460,16 @@ class EnsembleOrchestrator:
             "scan_profile": effective_scan_profile,
             "hackerone_gates_applied": hackerone_gates_applied,
             "zero_findings_dropped": True,
-            "accounting_proof": consensus["accounting_proof"],
+            "accounting_proof": accounting_proof,
             "epistemic_summary": epistemic_summary,
             "scan_accuracy_summary": scan_accuracy_summary,
             "native_binary_summary": ensemble_run.get("native_binary_summary") or {},
             "runtime_capabilities": ensemble_run.get("runtime_capabilities") or {},
             "planner": ensemble_run.get("planner") or {},
             "consensus_clusters": consensus["consensus_clusters"],
+            "attack_chaining": ens_attack_chaining,
+            "chains_synthesized": len(preserved_chains),
+            "chains": preserved_chains,
             "all_findings": preserved,
         }
         ens_json_path.write_text(json.dumps(ens_json_payload, indent=2), encoding="utf-8")
@@ -4330,10 +4532,13 @@ class EnsembleOrchestrator:
             "scan_profile": effective_scan_profile,
             "hackerone_gates_applied": hackerone_gates_applied,
             "zero_findings_dropped": True,
-            "accounting_proof": consensus["accounting_proof"],
+            "accounting_proof": accounting_proof,
             "epistemic_summary": epistemic_summary,
             "scan_accuracy_summary": scan_accuracy_summary,
             "consensus_clusters": consensus["consensus_clusters"],
+            "attack_chaining": ens_attack_chaining,
+            "chains_synthesized": len(preserved_chains),
+            "chains": preserved_chains,
             "all_findings": preserved,
             "coverage_ledger": coverage_ledger,
             "compliance_evidence": compliance_evidence,
@@ -4421,6 +4626,8 @@ class EnsembleOrchestrator:
         out = {
             **run_res,
             **finalized,
+            "findings": finalized["all_findings"],
+            "total_findings": len(finalized["all_findings"]),
         }
         if pre_hunt_email_rl is not None:
             out["pre_hunt_email_rl"] = pre_hunt_email_rl
