@@ -571,7 +571,20 @@ def test_mission_control_daemon_24x7_and_memory_reclaim_endpoints(tmp_path: Path
         reports_root=str(tmp_path / "mc_reports"),
         db_path=str(tmp_path / "mc.db"),
     )
-    srv = MissionControlServer(host="127.0.0.1", port=0, orchestrator=orch)
+    srv = MissionControlServer(
+        host="127.0.0.1",
+        port=0,
+        orchestrator=orch,
+        daemon_24x7_factory=lambda cfg: Autonomous24x7Hunter(
+            cfg,
+            memory_reclaimer=MemoryReclaimer(
+                memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+                rss_probe_fn=lambda: 150.0,
+                os_trim_fn=lambda: (True, "mock"),
+            ),
+            rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        ),
+    )
     host, port = srv.start_background()
     base = f"http://{host}:{port}"
     tok_hdr = {"X-RFCHunt-Token": srv.session_token}
@@ -605,7 +618,7 @@ def test_mission_control_daemon_24x7_and_memory_reclaim_endpoints(tmp_path: Path
         assert st_forb == 403
         assert "pre_authorized_submit" in forb_body["error"]
 
-        # 5. Dry-run start returns 202 plan without launching background thread
+        # 5. Dry-run start returns 202 plan without launching background thread or mutating server daemon handle
         st_start, start_body = _http_json(
             f"{base}/api/daemon/start",
             method="POST",
@@ -614,8 +627,19 @@ def test_mission_control_daemon_24x7_and_memory_reclaim_endpoints(tmp_path: Path
         )
         assert st_start == 202
         assert start_body["status"] == "dry_run_24x7_plan_ready"
+        st_stop_dry, stop_dry_body = _http_json(f"{base}/api/daemon/stop", method="POST", headers=tok_hdr, payload={})
+        assert st_stop_dry == 200
+        assert stop_dry_body["status"] == "not_running"
 
-        # 6. Stop endpoint succeeds cleanly
+        # 6. Live start + stop lifecycle works cleanly
+        st_live, live_body = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={"programs": ["acme"], "dry_run": False, "max_cycles": 1, "cycle_interval_sec": 0.0},
+        )
+        assert st_live == 202
+        assert live_body["status"] == "started"
         st_stop, stop_body = _http_json(f"{base}/api/daemon/stop", method="POST", headers=tok_hdr, payload={})
         assert st_stop == 200
         assert stop_body["status"] == "stopped"
@@ -1836,3 +1860,392 @@ def test_proxy_auto_schemeless_loopback_target_and_cli_phi_flag_defaults(tmp_pat
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_high_memory_workstation_keeps_ollama_warm_across_default_cycles_and_unloads_on_long_sleep(
+    tmp_path: Path,
+) -> None:
+    unload_calls: List[str] = []
+
+    def _mk_ws_reclaimer() -> MemoryReclaimer:
+        return MemoryReclaimer(
+            tier_override="workstation",
+            memory_probe_fn=lambda: (64.0, 48.0, 24576.0),
+            rss_probe_fn=lambda: 320.0,
+            os_trim_fn=lambda: (True, "mock"),
+            ollama_unload_fn=lambda ep: (unload_calls.append(ep) or {"status": "unloaded", "unloaded_models": ["qwen2.5:32b"]}),
+        )
+
+    # Normal 5-minute default cycle on 64 GB workstation (keep_alive="30m") keeps models warm!
+    h_warm = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "ws_warm"),
+            hackerone_output_dir=str(tmp_path / "ws_warm_h1"),
+            programs=["acme"],
+            cycle_interval_sec=300.0,
+        ),
+        memory_reclaimer=_mk_ws_reclaimer(),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    r_warm = h_warm.run_once()
+    assert r_warm["status"] == "completed"
+    assert r_warm["memory_reclaim"]["entering_cooldown"] is False
+    assert r_warm["memory_reclaim"]["ollama_unload_triggered"] is False
+    assert unload_calls == []
+
+    # Long inter-cycle sleep >= keep_alive ("30m" = 1800s) triggers cooldown Ollama unload cleanly
+    h_sleep = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "ws_sleep"),
+            hackerone_output_dir=str(tmp_path / "ws_sleep_h1"),
+            programs=["acme"],
+            cycle_interval_sec=1800.0,
+        ),
+        memory_reclaimer=_mk_ws_reclaimer(),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    r_sleep = h_sleep.run_once()
+    assert r_sleep["status"] == "completed"
+    assert r_sleep["memory_reclaim"]["entering_cooldown"] is True
+    assert r_sleep["memory_reclaim"]["ollama_unload_triggered"] is True
+    assert len(unload_calls) == 1
+
+
+def test_stop_preserves_running_thread_on_timeout_and_max_consecutive_errors_status(
+    tmp_path: Path,
+) -> None:
+    # 1. stop() timing out while a cycle is still executing MUST NOT blind is_running() or permit a 2nd thread
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _blocking_rl(**kw: Any) -> Dict[str, Any]:
+        started_ev.set()
+        release_ev.wait(timeout=3.0)
+        return {"status": "ok", "priors": {}}
+
+    h_bg = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "bg_timeout"),
+            hackerone_output_dir=str(tmp_path / "bg_timeout_h1"),
+            programs=["acme"],
+            max_cycles=1,
+            cycle_interval_sec=0.0,
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=_blocking_rl,
+    )
+    h_bg.start_background()
+    assert started_ev.wait(timeout=2.0)
+    try:
+        h_bg.stop(timeout=0.1)
+        assert h_bg.is_running() is True
+        dup_start = h_bg.start_background()
+        assert dup_start["status"] == "already_running"
+    finally:
+        release_ev.set()
+        h_bg.stop(timeout=5.0)
+    assert h_bg.is_running() is False
+
+    # 2. run_forever() terminating on max_consecutive_errors reports truthful status (not completed_max_cycles)
+    h_err = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "err_exit"),
+            hackerone_output_dir=str(tmp_path / "err_exit_h1"),
+            programs=["acme"],
+            max_cycles=0,
+            max_consecutive_errors=2,
+            cycle_interval_sec=0.0,
+            error_backoff_base_sec=0.0,
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: (_ for _ in ()).throw(RuntimeError("transient_failure")),
+        sleep_fn=lambda s: None,
+    )
+    err_out = h_err.run_forever()
+    assert err_out["status"] == "stopped_max_consecutive_errors"
+    assert err_out["cycles_executed"] == 2
+
+
+def test_post_submit_24h_slot_cap_cooldown_nested_429_and_cool_off_plus_duplicate_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+    repo_dir = tmp_path / "repo_slots"
+    repo_dir.mkdir()
+
+    # 1. submit_cooldown_sec=0.0 with max_submissions_per_24h=1 must still report COOLDOWN (~86400s) after 1st submit
+    clock1 = {"t": 1_773_000_000.0}
+    porter1 = HackerOnePorter(output_dir=str(tmp_path / "h1_slot24"))
+    porter1.api_client.submit_report_api = lambda d, **kw: {"data": {"id": "slot-1"}}  # type: ignore[method-assign]
+    h1 = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_slot24"),
+            hackerone_output_dir=str(tmp_path / "h1_slot24"),
+            programs=["acme"],
+            local_repos=[str(repo_dir)],
+            submission_mode="auto_submit_clean",
+            pre_authorized_submit=True,
+            delivery_mode="api",
+            submit_cooldown_sec=0.0,
+            max_submissions_per_24h=1,
+            max_submissions_per_cycle=1,
+        ),
+        porter=porter1,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=lambda **kw: {"verified_exploits": [_make_clean_runtime_finding("SLOT-1", "src/s.py", 9, "Critical SSRF")]},
+        clock_fn=lambda: clock1["t"],
+    )
+    r_slot = h1.run_once()
+    assert r_slot["submitted_count"] == 1
+    assert r_slot["cooldown_active"] is True
+    assert r_slot["cooldown_remaining_sec"] >= 86000.0
+    assert r_slot["state"] == "COOLDOWN"
+
+    # 2. Nested string HTTP 429 dict response trips violation breaker
+    for idx, payload in enumerate(
+        (
+            {"draft_id": "d", "submitted": False, "api_result": {"status_code": "429"}},
+            {"draft_id": "d", "submitted": False, "error": "Upstream returned HTTP 429"},
+        ),
+        start=1,
+    ):
+        porter_n = HackerOnePorter(output_dir=str(tmp_path / f"h1_nested429_{idx}"))
+        porter_n.submit_draft_if_clean = lambda d, _p=payload, **kw: dict(_p, draft_id=d.draft_id)  # type: ignore[method-assign]
+        h_n = Autonomous24x7Hunter(
+            Autonomous24x7Config(
+                output_dir=str(tmp_path / f"auto_nested429_{idx}"),
+                hackerone_output_dir=str(tmp_path / f"h1_nested429_{idx}"),
+                programs=["acme"],
+                local_repos=[str(repo_dir)],
+                submission_mode="auto_submit_clean",
+                pre_authorized_submit=True,
+                delivery_mode="api",
+                submit_cooldown_sec=1200.0,
+            ),
+            porter=porter_n,
+            memory_reclaimer=MemoryReclaimer(
+                memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+                rss_probe_fn=lambda: 150.0,
+                os_trim_fn=lambda: (True, "mock"),
+            ),
+            rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+            repo_scan_fn=lambda **kw: {"verified_exploits": [_make_clean_runtime_finding(f"N429-{idx}", "src/n.py", 7, "Critical SSRF")]},
+        )
+        rn = h_n.run_once()
+        assert rn["violation_breaker_tripped"] is True
+        assert rn["state"] == "PAUSED_COOL_OFF"
+
+    # 3. Combined RFCHUNT_HACKERONE_COOL_OFF=1 + already-submitted queued draft transitions to duplicate_risk_hold
+    clock_c = {"t": 1_773_100_000.0}
+    porter_c = HackerOnePorter(output_dir=str(tmp_path / "h1_combo"))
+    combo_subs: List[str] = []
+    porter_c.api_client.submit_report_api = lambda d, **kw: (  # type: ignore[method-assign]
+        combo_subs.append(d.draft_id) or {"data": {"id": f"c-{len(combo_subs)}"}}
+    )
+    combo_scan_ran = {"done": False}
+
+    def _combo_scan(**kw: Any) -> Dict[str, Any]:
+        if combo_scan_ran["done"]:
+            return {"verified_exploits": []}
+        combo_scan_ran["done"] = True
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding("CMB-1", "src/c1.py", 10, "Critical SSRF 1"),
+                _make_clean_runtime_finding("CMB-2", "src/c2.py", 20, "Critical SSRF 2"),
+            ]
+        }
+
+    h_c = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_combo"),
+            hackerone_output_dir=str(tmp_path / "h1_combo"),
+            programs=["acme"],
+            local_repos=[str(repo_dir)],
+            submission_mode="auto_submit_clean",
+            pre_authorized_submit=True,
+            delivery_mode="api",
+            submit_cooldown_sec=3600.0,
+            max_submissions_per_24h=5,
+            max_submissions_per_cycle=2,
+        ),
+        porter=porter_c,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_combo_scan,
+        clock_fn=lambda: clock_c["t"],
+    )
+    rc1 = h_c.run_once()
+    assert rc1["submitted_count"] == 1
+    assert rc1["queued_cooldown_count"] == 1
+    q_rows = porter_c.ticket_store.list_tickets(program_handle="acme", state="queued_cooldown")
+    assert len(q_rows) == 1
+    q_did = str(q_rows[0]["draft_id"])
+    q_snap = h_c._queued_snapshot_path(q_did)
+    q_fp = str(json.loads(q_snap.read_text(encoding="utf-8"))["draft"]["fingerprint"])
+    led = porter_c._load_ledger()
+    led["submitted_fingerprints"] = sorted(set(list(led.get("submitted_fingerprints") or []) + [q_fp]))
+    porter_c.ledger_path.write_text(json.dumps(led, indent=2), encoding="utf-8")
+
+    monkeypatch.setenv("RFCHUNT_HACKERONE_COOL_OFF", "1")
+    clock_c["t"] += 4000.0
+    rc2 = h_c.run_once()
+    assert rc2["state"] == "PAUSED_COOL_OFF"
+    assert porter_c.ticket_store.list_tickets(program_handle="acme", state="queued_cooldown") == []
+    dup_rows = porter_c.ticket_store.list_tickets(program_handle="acme", state="duplicate_risk_hold")
+    assert len(dup_rows) == 1 and dup_rows[0]["draft_id"] == q_did
+    assert not q_snap.exists()
+
+
+def test_mission_control_status_probe_race_safety_dry_run_isolation_and_strict_parsing(
+    tmp_path: Path,
+) -> None:
+    from engine.mission_control_server import MissionControlOrchestrator, MissionControlServer
+
+    orch = MissionControlOrchestrator(
+        reports_root=str(tmp_path / "mc_iso"),
+        db_path=str(tmp_path / "mc_iso.db"),
+    )
+    # Pre-register a simulated live clearer on shared reclaimer; status probe must NEVER touch it
+    orch.memory_reclaimer.register_cache_clearer("autonomous_24x7_cycle_cache", lambda: None)
+    st = orch.get_daemon_24x7_status()
+    assert "autonomous_24x7_cycle_cache" in orch.memory_reclaimer._cache_clearers
+    assert st["memory"]["registered_cache_clearers"] == orch.memory_reclaimer.get_status()["registered_cache_clearers"]
+
+    # dry_run=True must NOT overwrite _daemon_24x7, emit RUNNING SSE, or split string programs into chars
+    sse_events: List[Any] = []
+    orig_bc = orch._broadcast
+    orch._broadcast = lambda ev, data: (sse_events.append((ev, data)) or orig_bc(ev, data))  # type: ignore[method-assign]
+
+    srv = MissionControlServer(host="127.0.0.1", port=0, orchestrator=orch)
+    host, port = srv.start_background()
+    base = f"http://{host}:{port}"
+    tok_hdr = {"X-RFCHunt-Token": srv.session_token}
+    try:
+        code_dry, body_dry = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={"dry_run": True, "programs": "acme, beta", "memory_tier": "workstation"},
+        )
+        assert code_dry == 202
+        assert body_dry["config"]["programs"] == ["acme", "beta"]
+        assert orch._daemon_24x7 is None
+        assert not any(ev == "daemon_24x7_started" for ev, _ in sse_events)
+
+        # Invalid list/numeric field types must return HTTP 400 (not HTTP 500)
+        code_bad_int, _ = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={"dry_run": True, "max_cycles": {"bad": 1}},
+        )
+        assert code_bad_int == 400
+        code_bad_list, _ = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={"dry_run": True, "programs": 12345},
+        )
+        assert code_bad_list == 400
+    finally:
+        srv.stop()
+
+
+def test_sqlite_connections_closed_processed_hars_bounded_and_har_arbiter_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import fusion_engine
+    from engine.har_threat_hunter import HarThreatHunter
+
+    # 1. Autonomous24x7StateStore & HackerOneTicketStore close SQLite handles immediately (Windows unlink-safe!)
+    h_db = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "db_close_auto"),
+            hackerone_output_dir=str(tmp_path / "db_close_h1"),
+            programs=["acme"],
+            max_cycles=1,
+            cycle_interval_sec=0.0,
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    h_db.run_forever()
+    # Record 505 HAR digests into a store with max_cycle_history=10 (bound = max(500, 100) = 500)
+    h_db.state_store.max_cycle_history = 10
+    for i in range(505):
+        h_db.state_store.mark_har_processed(f"sha_{i:04d}", f"/tmp/{i}.har", 0)
+    conn = sqlite3.connect(str(h_db.state_store.db_path))
+    try:
+        cnt = conn.execute("SELECT COUNT(*) FROM processed_hars").fetchone()[0]
+    finally:
+        conn.close()
+    assert cnt == 500
+    # Unlinking the SQLite DB immediately without gc.collect() proves zero leaked handles!
+    h_db.state_store.db_path.unlink()
+    assert not h_db.state_store.db_path.exists()
+
+    # 2. HarThreatHunter closes FusionArbiter context manager cleanly on every LLM correlation call
+    closed_flags: List[bool] = []
+
+    class _SpyArbiter:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def __enter__(self) -> "_SpyArbiter":
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            closed_flags.append(True)
+            return False
+
+        def arbitrate_structured_json(self, **kwargs: Any) -> Dict[str, Any]:
+            return {"status": "ok", "data": {"correlations": [], "summary": "clean"}, "participating_models": ["local-qwen"]}
+
+    monkeypatch.setattr(fusion_engine, "FusionArbiter", _SpyArbiter)
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    har_hunter = HarThreatHunter(
+        reports_dir=str(tmp_path / "har_close_rep"),
+        enable_rea=False,
+        enable_llm=True,
+        force_ollama=True,
+    )
+    har_hunter.analyze_har_dict(
+        {
+            "log": {
+                "version": "1.2",
+                "entries": [
+                    {
+                        "request": {"method": "GET", "url": "https://example.com/api", "headers": []},
+                        "response": {"status": 200, "headers": [], "content": {"mimeType": "application/json", "text": "{}"}},
+                    }
+                ],
+            }
+        },
+        source_label="https://example.com/api",
+        write_reports=False,
+    )
+    assert closed_flags == [True]

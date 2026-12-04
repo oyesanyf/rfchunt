@@ -53,3 +53,32 @@ def test_abliterated_model_prioritization(monkeypatch):
     ]
     assert len(abliterated) == 1
     assert "deepseek-r1-abliterated" in abliterated[0]
+
+
+def test_unload_model_embedding_fallback_to_embed_endpoint(monkeypatch):
+    """Verifies OllamaLifecycleManager.unload_model falls back to /api/embed for embedding models returning 400."""
+    from types import SimpleNamespace
+    import httpx
+
+    calls = []
+
+    def _fake_post(url, json=None, timeout=None):
+        calls.append((url, json))
+        if url.endswith("/api/generate"):
+            return SimpleNamespace(status_code=400)
+        if url.endswith("/api/embed"):
+            return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=404)
+
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    ok = OllamaLifecycleManager.unload_model(
+        "nomic-embed-text:latest",
+        endpoint="http://127.0.0.1:11434",
+        allow_in_tests=True,
+    )
+    assert ok is True
+    assert len(calls) == 2
+    assert calls[0][0].endswith("/api/generate")
+    assert calls[1][0].endswith("/api/embed")
+    assert calls[1][1]["keep_alive"] == 0

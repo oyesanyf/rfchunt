@@ -1655,19 +1655,19 @@ class HarThreatHunter:
             try:
                 from fusion_engine import FusionArbiter
 
-                arbiter = FusionArbiter(force_ollama=self.force_ollama)
-                sys_prompt = (
-                    "You are a defensive HTTP security analyst reviewing secret-redacted HAR telemetry. "
-                    "Return JSON with keys: 'summary' (string) and 'correlations' (list of objects with "
-                    "'rule_id', 'title', 'severity', 'cwe', 'url', 'evidence', 'remediation')."
-                )
-                usr_prompt = json.dumps(redacted_bundle, ensure_ascii=False)[:12000]
-                arb_res = arbiter.arbitrate_structured_json(
-                    task_name="har_threat_correlation",
-                    system_prompt=sys_prompt,
-                    user_prompt=usr_prompt,
-                    default_payload={"correlations": [], "summary": ""},
-                )
+                with FusionArbiter(force_ollama=self.force_ollama) as arbiter:
+                    sys_prompt = (
+                        "You are a defensive HTTP security analyst reviewing secret-redacted HAR telemetry. "
+                        "Return JSON with keys: 'summary' (string) and 'correlations' (list of objects with "
+                        "'rule_id', 'title', 'severity', 'cwe', 'url', 'evidence', 'remediation')."
+                    )
+                    usr_prompt = json.dumps(redacted_bundle, ensure_ascii=False)[:12000]
+                    arb_res = arbiter.arbitrate_structured_json(
+                        task_name="har_threat_correlation",
+                        system_prompt=sys_prompt,
+                        user_prompt=usr_prompt,
+                        default_payload={"correlations": [], "summary": ""},
+                    )
                 arb_status = str(arb_res.get("status") or "")
                 if arb_status == "offline_fallback":
                     return [], {"status": "offline_skipped", "redacted": True}

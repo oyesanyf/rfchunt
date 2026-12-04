@@ -10,7 +10,6 @@ Specialists:
 """
 
 import ast
-import contextvars
 import json
 import logging
 import math
@@ -31,6 +30,7 @@ from engine.paid_model_provider import (
     is_ollama_model_tag,
     load_paid_model_config,
     strip_ollama_prefix,
+    submit_with_context,
 )
 from ollama_manager import (
     HEALTH_PROBE_MAX_TIMEOUT_SEC,
@@ -1256,7 +1256,7 @@ class FusionArbiter:
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
                 futs = [
-                    (mdl, role_label, pool.submit(contextvars.copy_context().run, self._query_model, mdl, user_p, sys_p))
+                    (mdl, role_label, submit_with_context(pool, self._query_model, mdl, user_p, sys_p))
                     for _, mdl, role_label, sys_p, user_p in role_tasks
                 ]
                 for mdl, role_label, fut in futs:
@@ -1705,7 +1705,7 @@ Output strict JSON matching:
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
                 futs = [
-                    (mdl, pool.submit(contextvars.copy_context().run, self._query_model, mdl, user_prompt, system_prompt, num_predict))
+                    (mdl, submit_with_context(pool, self._query_model, mdl, user_prompt, system_prompt, num_predict))
                     for mdl in unique_specialists
                 ]
                 for mdl, fut in futs:

@@ -69,6 +69,46 @@ def _parse_bool_flag(val: Any, default: bool = False, *, field_name: str = "flag
     raise ValueError(f"Invalid boolean value for {field_name!r}: {val!r}")
 
 
+def _parse_str_list_field(val: Any, *, field_name: str) -> List[str]:
+    """Parses a JSON list of strings (or comma-separated string) without iterating characters."""
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [part.strip() for part in val.split(",") if part.strip()]
+    if isinstance(val, (list, tuple)):
+        out: List[str] = []
+        for item in val:
+            if not isinstance(item, str):
+                raise ValueError(f"Invalid list element for {field_name!r}: expected string, got {type(item).__name__}")
+            clean = item.strip()
+            if clean:
+                out.append(clean)
+        return out
+    raise ValueError(f"Invalid list value for {field_name!r}: expected list of strings or comma-separated string.")
+
+
+def _parse_int_field(val: Any, default: int, *, field_name: str) -> int:
+    if val is None:
+        return int(default)
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid integer value for {field_name!r}: {val!r}")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer value for {field_name!r}: {val!r}") from exc
+
+
+def _parse_float_field(val: Any, default: float, *, field_name: str) -> float:
+    if val is None:
+        return float(default)
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid numeric value for {field_name!r}: {val!r}")
+    try:
+        return float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric value for {field_name!r}: {val!r}") from exc
+
+
 @dataclass
 class LifecycleTask:
     task_id: str
@@ -182,17 +222,20 @@ class MissionControlOrchestrator:
             return daemon.get_status()
         from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
 
+        # Use an isolated read-only throwaway probe so GET /api/daemon/status NEVER mutates
+        # or races with cache clearers / SQLite paths registered on `self.memory_reclaimer`.
+        probe_reclaimer = MemoryReclaimer(policy=self.memory_reclaimer.policy)
         probe = Autonomous24x7Hunter(
             Autonomous24x7Config(
                 output_dir=str(self.reports_root / "autonomous_24x7"),
                 hackerone_output_dir=str(self.reports_root / "hackerone"),
+                dry_run=True,
             ),
-            memory_reclaimer=self.memory_reclaimer,
+            memory_reclaimer=probe_reclaimer,
         )
-        try:
-            return probe.get_status()
-        finally:
-            self.memory_reclaimer.unregister_cache_clearer("autonomous_24x7_cycle_cache")
+        status = probe.get_status()
+        status["memory"] = self.memory_reclaimer.get_status()
+        return status
 
     def start_daemon_24x7(
         self,
@@ -235,26 +278,32 @@ class MissionControlOrchestrator:
                 "(Playwright site-draft sessions block on input() and would deadlock the background thread)."
             )
 
-        raw_interval = body.get("cycle_interval_sec")
-        cycle_interval_sec = 300.0 if raw_interval is None else float(raw_interval)
-        raw_cooldown = body.get("submit_cooldown_sec")
-        submit_cooldown_sec = 86400.0 if raw_cooldown is None else float(raw_cooldown)
+        cycle_interval_sec = _parse_float_field(body.get("cycle_interval_sec"), 300.0, field_name="cycle_interval_sec")
+        submit_cooldown_sec = _parse_float_field(body.get("submit_cooldown_sec"), 86400.0, field_name="submit_cooldown_sec")
         req_tier = str(body.get("memory_tier") or "auto").strip().lower() or "auto"
         req_unload = str(body.get("ollama_unload_policy") or "auto").strip().lower() or "auto"
         raw_max_har = body.get("max_retained_har_files")
-        max_retained_har = None if raw_max_har is None else max(0, int(raw_max_har))
+        max_retained_har = (
+            None
+            if raw_max_har is None
+            else max(0, _parse_int_field(raw_max_har, 0, field_name="max_retained_har_files"))
+        )
         raw_max_cdirs = body.get("max_retained_cycle_dirs")
-        max_retained_cdirs = None if raw_max_cdirs is None else max(0, int(raw_max_cdirs))
+        max_retained_cdirs = (
+            None
+            if raw_max_cdirs is None
+            else max(0, _parse_int_field(raw_max_cdirs, 0, field_name="max_retained_cycle_dirs"))
+        )
 
         cfg = Autonomous24x7Config(
             output_dir=str(self.reports_root / "autonomous_24x7"),
             hackerone_output_dir=str(self.reports_root / "hackerone"),
-            programs=[str(p).strip() for p in (body.get("programs") or []) if str(p).strip()],
-            local_repos=[str(r).strip() for r in (body.get("local_repos") or []) if str(r).strip()],
+            programs=_parse_str_list_field(body.get("programs"), field_name="programs"),
+            local_repos=_parse_str_list_field(body.get("local_repos"), field_name="local_repos"),
             har_watch_dir=(str(body.get("har_watch_dir") or "").strip() or None),
             kitesurf_cdp=(str(body.get("kitesurf_cdp") or "").strip() or None),
             proxy_target=(str(body.get("proxy_target") or "").strip() or None),
-            target_urls=[str(u).strip() for u in (body.get("target_urls") or []) if str(u).strip()],
+            target_urls=_parse_str_list_field(body.get("target_urls"), field_name="target_urls"),
             authorized=_parse_bool_flag(body.get("authorized"), False, field_name="authorized"),
             enable_rea=_parse_bool_flag(body.get("enable_rea"), True, field_name="enable_rea"),
             enable_har_llm=_parse_bool_flag(body.get("enable_har_llm"), True, field_name="enable_har_llm"),
@@ -265,16 +314,35 @@ class MissionControlOrchestrator:
             submission_mode=sub_mode,
             pre_authorized_submit=pre_auth,
             delivery_mode=delivery_mode,
-            max_cycles=int(body.get("max_cycles") or 0),
+            max_cycles=_parse_int_field(body.get("max_cycles"), 0, field_name="max_cycles"),
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,
-            max_submissions_per_24h=int(body.get("max_submissions_per_24h") or 1),
+            max_submissions_per_24h=_parse_int_field(
+                body.get("max_submissions_per_24h"), 1, field_name="max_submissions_per_24h"
+            ),
             memory_tier=req_tier,
             ollama_unload_policy=req_unload,
             max_retained_har_files=max_retained_har,
             max_retained_cycle_dirs=max_retained_cdirs,
             dry_run=dry_run,
         )
+
+        # Pure read-only dry-run plan: NEVER mutate `self._daemon_24x7`, NEVER touch
+        # `self.memory_reclaimer`, and NEVER broadcast a fake RUNNING state over SSE.
+        if cfg.dry_run:
+            dry_reclaimer = MemoryReclaimer(
+                tier_override=cfg.memory_tier,
+                ollama_unload_policy=cfg.ollama_unload_policy,
+                ollama_endpoint=cfg.ollama_endpoint,
+                sqlite_paths=(self.db_path,),
+                har_dir=Path(cfg.output_dir) / "captured_hars",
+                cycle_output_dir=Path(cfg.output_dir),
+            )
+            dry_daemon = daemon_factory(cfg) if daemon_factory is not None else Autonomous24x7Hunter(
+                cfg,
+                memory_reclaimer=dry_reclaimer,
+            )
+            return dry_daemon.build_dry_run_plan()
 
         if (
             req_tier != "auto"
@@ -305,8 +373,8 @@ class MissionControlOrchestrator:
                 memory_reclaimer=daemon_reclaimer,
             )
             self._daemon_24x7 = daemon
-            res = daemon.build_dry_run_plan() if cfg.dry_run else daemon.start_background()
-        self._broadcast("daemon_24x7_started", {"state": res.get("state", "RUNNING"), "dry_run": cfg.dry_run})
+            res = daemon.start_background()
+        self._broadcast("daemon_24x7_started", {"state": res.get("state", "RUNNING"), "dry_run": False})
         return res
 
     def stop_daemon_24x7(self) -> Dict[str, Any]:
@@ -1549,7 +1617,7 @@ class MissionControlServer:
                         self._send_json(HTTPStatus.ACCEPTED, res)
                     except PermissionError as exc:
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
-                    except ValueError as exc:
+                    except (ValueError, TypeError) as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
 
@@ -1568,7 +1636,7 @@ class MissionControlServer:
                             dry_run=_parse_bool_flag(body.get("dry_run"), False, field_name="dry_run"),
                         )
                         self._send_json(HTTPStatus.OK, res)
-                    except ValueError as exc:
+                    except (ValueError, TypeError) as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
 

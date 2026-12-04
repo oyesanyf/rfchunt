@@ -1049,7 +1049,16 @@ class OllamaLifecycleManager:
                 json={"model": clean, "prompt": "", "keep_alive": 0, "stream": False},
                 timeout=eff_timeout,
             )
-            return resp.status_code == 200
+            if resp.status_code == 200:
+                return True
+            if resp.status_code == 400 and is_embedding_model(clean):
+                emb_resp = httpx.post(
+                    f"{norm_ep}/api/embed",
+                    json={"model": clean, "input": "", "keep_alive": 0},
+                    timeout=eff_timeout,
+                )
+                return emb_resp.status_code == 200
+            return False
         except Exception as exc:
             logger.debug("Ollama unload_model(%s) failed: %s", clean, exc)
             return False

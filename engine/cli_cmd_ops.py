@@ -2274,7 +2274,7 @@ def cmd_reclaim_memory(args: Any, *, return_dict_only: bool = False) -> Dict[str
     report = reclaimer.reclaim(
         reason="cli_reclaim_memory",
         entering_cooldown=True,
-        force_unload_ollama=(unload_pol != "never"),
+        force_unload_ollama=False,
         dry_run=dry_run,
     ).to_dict()
     payload: Dict[str, Any] = {

@@ -35,7 +35,7 @@ Safety & Epistemic Invariants:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -48,7 +48,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 from engine.hackerone_porter import (
@@ -80,6 +80,55 @@ _RL_VIOLATION_NOTICE_RX = re.compile(
     r"signal\s+(?:requirement|restriction)|code\s+of\s+conduct\s+violation)",
     re.IGNORECASE,
 )
+
+_DURATION_RX = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)?\s*$", re.IGNORECASE)
+_HTTP_429_RX = re.compile(
+    r"(?:\bhttp\s*/?\s*(?:\d(?:\.\d)?\s+)?429\b|\"(?:http_)?status(?:_code)?\"\s*:\s*\"?429\"?|\bstatus[_\s]*code\s*[:=]\s*429\b)",
+    re.IGNORECASE,
+)
+
+
+def _parse_duration_sec(raw: Any) -> float:
+    """Parses Ollama keep_alive / interval strings like '0', '5m', '15m', '30m', '1h', '90s' into seconds."""
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return max(0.0, float(raw))
+    m = _DURATION_RX.match(str(raw))
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    if unit.startswith("h"):
+        return max(0.0, val * 3600.0)
+    if unit.startswith("m"):
+        return max(0.0, val * 60.0)
+    return max(0.0, val)
+
+
+def _has_http_429_status(obj: Any, _depth: int = 0) -> bool:
+    if _depth > 4:
+        return False
+    if isinstance(obj, dict):
+        for key in ("status_code", "http_status", "status"):
+            val = obj.get(key)
+            if val == 429 or str(val or "").strip() == "429":
+                return True
+        for nested_key in ("api_result", "response", "browser_session", "result", "error_detail"):
+            nested = obj.get(nested_key)
+            if isinstance(nested, dict) and _has_http_429_status(nested, _depth + 1):
+                return True
+    return False
+
+
+def _is_rate_limit_dict_response(sub_res: Dict[str, Any], resp_low: str) -> bool:
+    return bool(
+        _has_http_429_status(sub_res)
+        or "too many requests" in resp_low
+        or "rate limit" in resp_low
+        or "rate_limit" in resp_low
+        or _HTTP_429_RX.search(resp_low)
+    )
 
 
 def _utc_now_dt(ts: Optional[float] = None) -> datetime:
@@ -265,6 +314,16 @@ class Autonomous24x7StateStore:
         self._init_schema(conn)
         return conn
 
+    @contextmanager
+    def _open_db(self) -> Iterator[sqlite3.Connection]:
+        """Commits/rolls back AND deterministically closes the SQLite connection (prevents 24/7 FD/WAL locks)."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     @staticmethod
     def _init_schema(conn: sqlite3.Connection) -> None:
         conn.executescript(
@@ -357,7 +416,7 @@ class Autonomous24x7StateStore:
                 "config": {},
             }
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 row = conn.execute("SELECT * FROM daemon_state WHERE id = 1").fetchone()
                 if row is None:
                     return {"exists": False, "state": "IDLE"}
@@ -376,7 +435,7 @@ class Autonomous24x7StateStore:
 
     def update_state(self, **fields: Any) -> Dict[str, Any]:
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 allowed = {
                     "state",
                     "started_at",
@@ -413,7 +472,7 @@ class Autonomous24x7StateStore:
 
     def record_cycle(self, outcome: CycleOutcome, *, reclaim_dict: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 conn.execute(
                     """
                     INSERT INTO cycle_history (
@@ -493,7 +552,7 @@ class Autonomous24x7StateStore:
         ts_iso = _utc_iso(ts)
         unlock_iso = _utc_iso(ts + max(0.0, float(cooldown_sec)))
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 conn.execute(
                     """
                     INSERT INTO submission_events (draft_id, program_handle, delivery_mode, remote_id, submitted_at, submitted_epoch)
@@ -515,7 +574,7 @@ class Autonomous24x7StateStore:
         if not self.db_path.is_file():
             return []
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 rows = conn.execute(
                     "SELECT submitted_epoch FROM submission_events WHERE submitted_epoch >= ? ORDER BY submitted_epoch ASC",
                     (float(since_epoch),),
@@ -526,7 +585,7 @@ class Autonomous24x7StateStore:
         if not self.db_path.is_file():
             return []
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 rows = conn.execute(
                     "SELECT outcome_json FROM cycle_history ORDER BY id DESC LIMIT ?",
                     (max(1, int(limit or 20)),),
@@ -543,7 +602,7 @@ class Autonomous24x7StateStore:
         if not self.db_path.is_file():
             return False
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 row = conn.execute(
                     "SELECT 1 FROM processed_hars WHERE har_sha256 = ?",
                     (str(har_sha256),),
@@ -551,14 +610,25 @@ class Autonomous24x7StateStore:
                 return row is not None
 
     def mark_har_processed(self, har_sha256: str, har_path: str, findings_count: int) -> None:
+        max_hars = max(500, self.max_cycle_history * 10)
         with self._lock:
-            with self._connect() as conn:
+            with self._open_db() as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO processed_hars (har_sha256, har_path, findings_count, processed_at)
                     VALUES (?, ?, ?, ?)
                     """,
                     (str(har_sha256), str(har_path), int(findings_count), _utc_iso()),
+                )
+                # Keep processed_hars bounded across multi-month 24/7 HAR capture runs
+                conn.execute(
+                    """
+                    DELETE FROM processed_hars
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM processed_hars ORDER BY processed_at DESC, rowid DESC LIMIT ?
+                    )
+                    """,
+                    (max_hars,),
                 )
 
 
@@ -741,13 +811,20 @@ class Autonomous24x7Hunter:
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop_event.set()
-        t = self._bg_thread
+        with self._lock:
+            t = self._bg_thread
         if t is not None and t.is_alive():
             t.join(timeout=max(0.1, float(timeout)))
-        self._bg_thread = None
+        with self._lock:
+            # Only detach the handle once the thread has actually exited; keeping a live
+            # thread attached prevents `is_running()` from falsely reporting False and
+            # blocks `start_background()` from spawning an overlapping concurrent loop.
+            if self._bg_thread is t and (t is None or not t.is_alive()):
+                self._bg_thread = None
 
     def is_running(self) -> bool:
-        t = self._bg_thread
+        with self._lock:
+            t = self._bg_thread
         return bool(t is not None and t.is_alive())
 
     def reset_violation_breaker(self, reason: str = "operator_manual_reset") -> Dict[str, Any]:
@@ -1250,7 +1327,14 @@ class Autonomous24x7Hunter:
         started_at = _utc_iso(self._clock())
         program_handle, local_repo, target_url = self._select_cycle_targets(cycle_no)
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
-        entering_cooldown_reclaim = bool(self.config.cycle_interval_sec >= 60.0)
+        # Respect the adaptive tier's keep-alive window: high-memory/workstation hosts
+        # keep hot Ollama models warm across normal 5-minute cycles and only treat the
+        # inter-cycle sleep as a cooldown unload when it meets/exceeds ollama_keep_alive
+        # (or when an actual submission cooldown / cool-off / pressure / error occurs).
+        keep_alive_sec = _parse_duration_sec(self.memory_reclaimer.policy.ollama_keep_alive)
+        entering_cooldown_reclaim = bool(
+            keep_alive_sec > 0.0 and self.config.cycle_interval_sec >= keep_alive_sec
+        )
         sqlite_targets = (self.state_store.db_path, self.porter.ticket_store.db_path)
 
         self.state_store.update_state(
@@ -1613,35 +1697,31 @@ class Autonomous24x7Hunter:
                                         submitted_this_cycle += 1
                                         outcome.submitted_count += 1
                                         self._remove_queued_draft_snapshot(d_obj.draft_id)
+                                        sub_ts = float(self._clock())
                                         unlock_iso = self.state_store.record_submission_event(
                                             draft_id=d_obj.draft_id,
                                             program_handle=d_obj.program_handle,
                                             delivery_mode=self.config.delivery_mode,
                                             remote_id=str(sub_res.get("remote_id") or ""),
-                                            submitted_epoch=float(self._clock()),
+                                            submitted_epoch=sub_ts,
                                             cooldown_sec=self.config.submit_cooldown_sec,
                                         )
-                                        outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
-                                        outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
+                                        post_cd = self.check_cooldown_status(now_ts=sub_ts)
+                                        outcome.cooldown_active = bool(post_cd["cooldown_active"])
+                                        outcome.cooldown_remaining_sec = float(post_cd["cooldown_remaining_sec"])
                                         outcome.state = "COOLDOWN" if outcome.cooldown_active else "IDLE"
                                         entering_cooldown_reclaim = True
                                         logger.info(
                                             "24/7 submitted %s -> %s (cooldown until %s)",
                                             d_obj.draft_id,
                                             d_obj.program_handle,
-                                            unlock_iso,
+                                            post_cd.get("cooldown_until") or unlock_iso,
                                         )
                                     else:
                                         # Inspect browser/API response for cool-off / antibot / rate-limit notices -> trip breaker
                                         resp_blob = json.dumps(sub_res, default=str)
                                         resp_low = resp_blob.lower()
-                                        status_code_val = sub_res.get("status_code") or sub_res.get("http_status")
-                                        is_rate_limited = bool(
-                                            status_code_val == 429
-                                            or "too many requests" in resp_low
-                                            or "rate limit" in resp_low
-                                            or "rate_limit" in resp_low
-                                        )
+                                        is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
                                         if detect_cool_off_notice(resp_blob) or detect_antibot_challenge(resp_blob) or is_rate_limited:
                                             reason_tag = "live_cool_off_or_antibot_detected_during_submit"
                                             self.state_store.update_state(
@@ -1745,6 +1825,7 @@ class Autonomous24x7Hunter:
         cycle_results: List[Dict[str, Any]] = []
         cycles_this_run = 0
         consecutive_errors = 0
+        stop_reason = "completed_max_cycles"
 
         try:
             while not self._stop_event.is_set():
@@ -1757,6 +1838,7 @@ class Autonomous24x7Hunter:
                 if res.get("status") == "error":
                     consecutive_errors += 1
                     if self.config.max_consecutive_errors > 0 and consecutive_errors >= self.config.max_consecutive_errors:
+                        stop_reason = "stopped_max_consecutive_errors"
                         break
                     backoff = min(
                         self.config.error_backoff_max_sec,
@@ -1771,18 +1853,23 @@ class Autonomous24x7Hunter:
                         sleep_sec = self.config.cycle_interval_sec
 
                 if self.config.max_cycles > 0 and cycles_this_run >= self.config.max_cycles:
+                    stop_reason = "completed_max_cycles"
                     break
                 if self._stop_event.is_set():
+                    stop_reason = "stopped"
                     break
                 self._interruptible_sleep(sleep_sec)
         except KeyboardInterrupt:
             self._stop_event.set()
+            stop_reason = "stopped"
         finally:
             self.state_store.update_state(state="STOPPED")
             self._write_status_snapshot()
 
+        if self._stop_event.is_set():
+            stop_reason = "stopped"
         return {
-            "status": "stopped" if self._stop_event.is_set() else "completed_max_cycles",
+            "status": stop_reason,
             "cycles_executed": cycles_this_run,
             "state": self.state_store.get_state(),
             "cooldown": self.check_cooldown_status(),

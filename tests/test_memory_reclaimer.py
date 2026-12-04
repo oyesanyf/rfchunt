@@ -503,3 +503,113 @@ def test_prune_cycle_directories_refuses_symlinks_ntfs_junctions_and_removes_rea
             os.rmdir(junc_path)
         if ro_file.exists():
             os.chmod(ro_file, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_prune_readonly_har_temp_files_har_reports_and_cli_on_pressure_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+    from types import SimpleNamespace
+    import engine.memory_reclaimer as mr
+    from engine.cli_cmd_ops import cmd_reclaim_memory
+    from engine.memory_reclaimer import prune_har_reports
+
+    # 1. Read-only expired temp file & read-only stale .har file prune cleanly on Windows
+    temp_root = tmp_path / "ro_tmp"
+    temp_root.mkdir()
+    ro_tmp_file = temp_root / "rfchunt_har_stale.tmp"
+    ro_tmp_file.write_text("stale", encoding="utf-8")
+    os.utime(ro_tmp_file, (1000.0, 1000.0))
+    os.chmod(ro_tmp_file, stat.S_IREAD)
+
+    har_dir = tmp_path / "ro_hars"
+    har_dir.mkdir()
+    ro_har_old = har_dir / "old.har"
+    har_new = har_dir / "new.har"
+    ro_har_old.write_text("{}", encoding="utf-8")
+    har_new.write_text("{}", encoding="utf-8")
+    os.utime(ro_har_old, (1000.0, 1000.0))
+    os.utime(har_new, (2000.0, 2000.0))
+    os.chmod(ro_har_old, stat.S_IREAD)
+
+    t_pruned, h_pruned = prune_ephemeral_artifacts(
+        temp_root=temp_root,
+        temp_max_age_sec=60.0,
+        har_dir=har_dir,
+        max_retained_har=1,
+        now_ts=5000.0,
+        dry_run=False,
+    )
+    assert t_pruned == 1
+    assert h_pruned == 1
+    assert not ro_tmp_file.exists()
+    assert not ro_har_old.exists()
+    assert har_new.is_file()
+
+    # 2. prune_har_reports bounds har_reports/ and clears read-only files while respecting dry_run
+    out_dir = tmp_path / "auto24_reports"
+    har_rep_dir = out_dir / "har_reports"
+    har_rep_dir.mkdir(parents=True)
+    for idx in range(1, 5):
+        jp = har_rep_dir / f"har_threat_report_20260101_00000{idx}.json"
+        sp = har_rep_dir / f"har_threat_report_20260101_00000{idx}.sarif"
+        jp.write_text("{}", encoding="utf-8")
+        sp.write_text("{}", encoding="utf-8")
+        os.utime(jp, (1000.0 * idx, 1000.0 * idx))
+        os.utime(sp, (1000.0 * idx, 1000.0 * idx))
+        if idx == 1:
+            os.chmod(jp, stat.S_IREAD)
+    unrelated = har_rep_dir / "notes.txt"
+    unrelated.write_text("keep", encoding="utf-8")
+
+    assert prune_har_reports(har_rep_dir, max_retained_reports=4, dry_run=True) == 4
+    assert len(list(har_rep_dir.glob("har_threat_report_*"))) == 8
+
+    rec = MemoryReclaimer(
+        tier_override="workstation",
+        cycle_output_dir=out_dir,
+        memory_probe_fn=lambda: (64.0, 48.0, 0.0),
+        rss_probe_fn=lambda: 200.0,
+        os_trim_fn=lambda: (True, "mock"),
+    )
+    rec.policy.max_retained_har_files = 2  # retains 2 * 2 = 4 report files
+    rep = rec.reclaim(reason="bound_har_reports", dry_run=False)
+    assert rep.har_reports_pruned == 4
+    assert len(list(har_rep_dir.glob("har_threat_report_*"))) == 4
+    assert unrelated.is_file()
+
+    # 3. CLI cmd_reclaim_memory honors --ollama-unload-policy on_pressure (no unload when pressure==normal)
+    monkeypatch.setattr(mr, "get_total_memory_gb", lambda: 64.0)
+    monkeypatch.setattr(mr, "get_free_memory_gb", lambda: 48.0)
+    monkeypatch.setattr(mr, "get_free_vram_mb", lambda **kw: 0.0)
+    monkeypatch.setattr(mr, "get_process_rss_mb", lambda: 200.0)
+    res_norm = cmd_reclaim_memory(
+        SimpleNamespace(
+            dry_run=True,
+            as_json=True,
+            memory_tier="workstation",
+            ollama_unload_policy="on_pressure",
+            output_dir=str(tmp_path / "cli_onp"),
+            db=str(tmp_path / "none.db"),
+        ),
+        return_dict_only=True,
+    )
+    assert res_norm["report"]["before"]["pressure_level"] == "normal"
+    assert res_norm["report"]["ollama_unload_triggered"] is False
+
+    # Under elevated pressure, --ollama-unload-policy on_pressure DOES trigger unload
+    monkeypatch.setattr(mr, "get_free_memory_gb", lambda: 5.0)
+    res_elev = cmd_reclaim_memory(
+        SimpleNamespace(
+            dry_run=True,
+            as_json=True,
+            memory_tier="workstation",
+            ollama_unload_policy="on_pressure",
+            output_dir=str(tmp_path / "cli_onp"),
+            db=str(tmp_path / "none.db"),
+        ),
+        return_dict_only=True,
+    )
+    assert res_elev["report"]["before"]["pressure_level"] in ("elevated", "critical")
+    assert res_elev["report"]["ollama_unload_triggered"] is True

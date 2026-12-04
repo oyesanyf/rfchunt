@@ -117,6 +117,37 @@ def _is_protected_system_path(path: Path) -> bool:
     return False
 
 
+def _safe_unlink_file(target_file: Path, expected_root: Path) -> bool:
+    """
+    Safely deletes a regular file strictly contained under `expected_root`.
+    Refuses symlinks and Windows NTFS junctions, and clears read-only attributes
+    so Windows read-only `.har`/temp/report artifacts cannot stall 24/7 pruning.
+    """
+    if _is_link_or_junction(target_file) or not target_file.is_file():
+        return False
+    try:
+        resolved_root = expected_root.resolve(strict=False)
+        resolved_target = target_file.resolve(strict=False)
+        if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+            return False
+    except OSError:
+        return False
+    try:
+        target_file.unlink()
+        return True
+    except PermissionError:
+        try:
+            if _is_link_or_junction(target_file):
+                return False
+            os.chmod(target_file, stat.S_IWRITE | stat.S_IREAD)
+            target_file.unlink()
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def _safe_rmtree_dir(target_dir: Path, expected_root: Path) -> bool:
     """
     Safely deletes a regular directory strictly contained under `expected_root`.
@@ -337,9 +368,7 @@ def prune_ephemeral_artifacts(
                                 if not _safe_rmtree_dir(child, t_root):
                                     continue
                             elif child.is_file():
-                                try:
-                                    child.unlink()
-                                except OSError:
+                                if not _safe_unlink_file(child, t_root):
                                     continue
                         temp_pruned += 1
                 except OSError:
@@ -369,13 +398,60 @@ def prune_ephemeral_artifacts(
             keep_n = max(0, int(max_retained_har))
             for _, stale_har in har_candidates[keep_n:]:
                 if not dry_run:
-                    try:
-                        stale_har.unlink()
-                    except OSError:
+                    if not _safe_unlink_file(stale_har, h_root):
                         continue
                 har_pruned += 1
 
     return temp_pruned, har_pruned
+
+
+def prune_har_reports(
+    har_reports_dir: Optional[Union[str, Path]],
+    *,
+    max_retained_reports: int = 30,
+    dry_run: bool = False,
+) -> int:
+    """
+    Safely bounds rotated `har_threat_report_*.json` / `.sarif` files written during
+    24/7 HAR threat hunting so continuous multi-month captures cannot exhaust disk space.
+    Refuses OS system paths, symlinks, and Windows NTFS junctions, clears read-only
+    attributes on contained files, and respects `dry_run=True`.
+    """
+    if har_reports_dir is None or int(max_retained_reports) < 0:
+        return 0
+    raw = Path(har_reports_dir)
+    if _is_link_or_junction(raw):
+        return 0
+    r_root = raw.resolve(strict=False)
+    if not r_root.is_dir() or _is_protected_system_path(r_root):
+        return 0
+
+    candidates: List[Tuple[float, str, Path]] = []
+    try:
+        for child in list(r_root.iterdir()):
+            if _is_link_or_junction(child) or not child.is_file():
+                continue
+            if not child.name.startswith("har_threat_report_") or child.suffix.lower() not in (".json", ".sarif"):
+                continue
+            try:
+                resolved_child = child.resolve(strict=False)
+                if resolved_child == r_root or not resolved_child.is_relative_to(r_root):
+                    continue
+                candidates.append((float(child.stat().st_mtime), child.name, child))
+            except OSError:
+                continue
+    except OSError:
+        return 0
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    keep_n = max(0, int(max_retained_reports))
+    pruned = 0
+    for _, _, stale_rep in candidates[keep_n:]:
+        if not dry_run:
+            if not _safe_unlink_file(stale_rep, r_root):
+                continue
+        pruned += 1
+    return pruned
 
 
 _CYCLE_DIR_NUM_RX = re.compile(r"^cycle_(\d+)(?:_|$)")
@@ -557,6 +633,7 @@ class ReclaimReport:
     ollama_unload_result: Dict[str, Any] = field(default_factory=dict)
     temp_items_pruned: int = 0
     har_files_pruned: int = 0
+    har_reports_pruned: int = 0
     cycle_dirs_pruned: int = 0
     duration_ms: float = 0.0
 
@@ -734,6 +811,15 @@ class MemoryReclaimer:
                     max_retained_dirs=self.policy.max_retained_cycle_dirs,
                     dry_run=True,
                 )
+                har_rep_cnt = (
+                    prune_har_reports(
+                        eff_cycle_dir / "har_reports",
+                        max_retained_reports=max(0, self.policy.max_retained_har_files * 2),
+                        dry_run=True,
+                    )
+                    if eff_cycle_dir is not None
+                    else 0
+                )
                 rep = ReclaimReport(
                     status="dry_run",
                     reason=str(reason or "dry_run"),
@@ -752,6 +838,7 @@ class MemoryReclaimer:
                     ollama_unload_result={"status": "dry_run_planned" if want_unload else "dry_run_not_needed"},
                     temp_items_pruned=temp_cnt,
                     har_files_pruned=har_cnt,
+                    har_reports_pruned=har_rep_cnt,
                     cycle_dirs_pruned=cycle_cnt,
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
@@ -817,6 +904,15 @@ class MemoryReclaimer:
                 max_retained_dirs=self.policy.max_retained_cycle_dirs,
                 dry_run=False,
             )
+            har_rep_cnt = (
+                prune_har_reports(
+                    eff_cycle_dir / "har_reports",
+                    max_retained_reports=max(0, self.policy.max_retained_har_files * 2),
+                    dry_run=False,
+                )
+                if eff_cycle_dir is not None
+                else 0
+            )
 
             # Stage 6: OS process working-set / glibc malloc_trim
             os_trim_ok = False
@@ -843,6 +939,7 @@ class MemoryReclaimer:
                 ollama_unload_result=ollama_res,
                 temp_items_pruned=temp_cnt,
                 har_files_pruned=har_cnt,
+                har_reports_pruned=har_rep_cnt,
                 cycle_dirs_pruned=cycle_cnt,
                 duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
@@ -950,6 +1047,7 @@ __all__ = [
     "get_process_rss_mb",
     "prune_cycle_directories",
     "prune_ephemeral_artifacts",
+    "prune_har_reports",
     "shrink_sqlite_db",
     "trim_process_memory",
 ]

@@ -2513,10 +2513,12 @@ class LocalDiffSecurityReviewer:
         findings: List[Dict[str, Any]] = []
         mode_used = "local_ollama"
         try:
+            from engine.paid_model_provider import is_force_ollama_active
             from model_adapter import ModelFusionAdapter
 
-            with ModelFusionAdapter(use_fusion=False, force_ollama=(not hybrid_panel)) as adapter:
-                mode_used = "hybrid_or_cloud" if (hybrid_panel and not getattr(adapter, "using_ollama", True)) else "local_ollama"
+            eff_force_ollama = bool((not hybrid_panel) or is_force_ollama_active())
+            with ModelFusionAdapter(use_fusion=False, force_ollama=eff_force_ollama) as adapter:
+                mode_used = "hybrid_or_cloud" if (not eff_force_ollama and not getattr(adapter, "using_ollama", True)) else "local_ollama"
                 sys_inst = (
                     "You are a defensive AppSec code reviewer analyzing a git diff. "
                     "Identify concrete high-confidence security bugs only (injection, auth bypass, secrets, SSRF, unsafe deserialization). "
@@ -2658,11 +2660,24 @@ class CodexSecurityAdapter:
                 "findings": [],
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        has_key = bool(os.environ.get("OPENAI_API_KEY"))
-        if not has_key:
-            try:
-                from engine.paid_model_provider import load_paid_model_config
+        try:
+            from engine.paid_model_provider import is_force_ollama_active, load_paid_model_config
 
+            if is_force_ollama_active():
+                return {
+                    "tool_id": "codex_security",
+                    "scanner": cls.SCANNER_NAME,
+                    "status": "skipped:forced_ollama",
+                    "mode": "opt_in_cli",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+        except Exception:
+            load_paid_model_config = None  # type: ignore[assignment]
+        has_key = bool(os.environ.get("OPENAI_API_KEY"))
+        if not has_key and load_paid_model_config is not None:
+            try:
                 cfg = load_paid_model_config()
                 has_key = bool(cfg.enabled and cfg.api_key)
             except Exception:

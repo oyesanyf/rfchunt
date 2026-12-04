@@ -437,3 +437,97 @@ def test_unified_all_scans_records_paid_backend_and_skips_ollama(
     serialized = json.dumps(summary)
     assert "loopback-anthropic-token-1234567890" not in serialized
 
+
+def test_submit_with_context_and_worker_pools_propagate_force_ollama_and_block_codex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    import engine.code_verification_repair as cvr
+    import engine.ensemble_orchestrator as eo
+    from engine.paid_model_provider import (
+        force_ollama_context,
+        is_force_ollama_active,
+        submit_with_context,
+    )
+    from fusion_engine import FusionArbiter
+
+    monkeypatch.delenv("RFCHUNT_FORCE_OLLAMA", raising=False)
+    monkeypatch.delenv("RFCHUNT_USE_PAID_MODELS", raising=False)
+
+    # 1. Direct coverage of submit_with_context propagating force_ollama_context into worker threads
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert submit_with_context(pool, is_force_ollama_active).result() is False
+        with force_ollama_context(True):
+            assert submit_with_context(pool, is_force_ollama_active).result() is True
+        assert submit_with_context(pool, is_force_ollama_active).result() is False
+
+    # 2. FusionArbiter specialist ThreadPoolExecutor inherits force_ollama_context on real worker threads
+    import threading
+
+    main_tid = threading.get_ident()
+    observed_arbiter_workers: list[tuple[bool, int]] = []
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    with force_ollama_context(True):
+        with FusionArbiter(force_ollama=True) as arbiter:
+            arbiter.available_tags = ["model-a:latest", "model-b:latest"]
+            arbiter.specialist_models = ["model-a:latest", "model-b:latest"]
+            arbiter.max_concurrent_queries = 2
+
+            def _spy_query(model_tag: str, prompt: str, system_prompt: str = "", num_predict: int = 256) -> str:
+                observed_arbiter_workers.append((is_force_ollama_active(), threading.get_ident()))
+                return '{"ok": true}'
+
+            monkeypatch.setattr(arbiter, "_query_model", _spy_query)
+            arbiter.arbitrate_structured_json(
+                task_name="ctx_test",
+                system_prompt="Return JSON",
+                user_prompt="Hello",
+                default_payload={"ok": False},
+            )
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    assert len(observed_arbiter_workers) >= 2
+    assert all(flag is True for flag, _ in observed_arbiter_workers)
+    assert any(tid != main_tid for _, tid in observed_arbiter_workers)
+
+    # 3. run_deterministic_code_verification worker pool inherits force_ollama_context
+    observed_cvr_workers: list[bool] = []
+    orig_linters = cvr.run_static_code_linters
+
+    def _spy_linters(src: str) -> Any:
+        observed_cvr_workers.append(is_force_ollama_active())
+        return orig_linters(src)
+
+    monkeypatch.setattr(cvr, "run_static_code_linters", _spy_linters)
+    with force_ollama_context(True):
+        cvr.run_deterministic_code_verification(
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+            run_mypy_subprocess=False,
+            run_pytest_subprocess=False,
+            run_fuzzing=False,
+        )
+    assert observed_cvr_workers == [True]
+
+    # 4. CodexSecurityAdapter refuses to invoke paid `codex` CLI under force_ollama_context even if OPENAI_API_KEY is set
+    fake_codex = tmp_path / "codex.exe"
+    fake_codex.write_text("stub", encoding="utf-8")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-codex-should-not-run-1234567890")
+    monkeypatch.setattr(eo, "_is_offline_or_test_env", lambda: False)
+    codex_calls: list[Any] = []
+    monkeypatch.setattr(
+        eo,
+        "_run_safe_subprocess",
+        lambda cmd, **kw: (codex_calls.append(cmd) or SimpleNamespace(returncode=0, stdout="{}", stderr="")),
+    )
+    with force_ollama_context(True):
+        c_res = eo.CodexSecurityAdapter.run(
+            str(tmp_path),
+            binary_path=str(fake_codex),
+            offline=False,
+            use_native_binary=True,
+        )
+    assert c_res["status"] == "skipped:forced_ollama"
+    assert codex_calls == []
+
+

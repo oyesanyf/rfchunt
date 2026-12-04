@@ -42,6 +42,7 @@ each individual program's Rules of Engagement (RoE):
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -53,7 +54,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2398,6 +2399,16 @@ class HackerOneTicketStore:
         self._init_schema(conn)
         return conn
 
+    @contextmanager
+    def _open_db(self) -> Iterator[sqlite3.Connection]:
+        """Commits/rolls back AND deterministically closes the SQLite connection."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     @staticmethod
     def _init_schema(conn: sqlite3.Connection) -> None:
         states_sql = ", ".join(f"'{s}'" for s in HACKERONE_TICKET_STATES)
@@ -2593,7 +2604,7 @@ class HackerOneTicketStore:
     def list_report_signatures(self, *, program_handle: Optional[str] = None) -> List[Dict[str, Any]]:
         if not self.db_path.is_file():
             return []
-        with self._connect() as conn:
+        with self._open_db() as conn:
             if program_handle:
                 rows = conn.execute(
                     "SELECT * FROM report_signatures WHERE program_handle = ? ORDER BY updated_at DESC",
@@ -2650,7 +2661,7 @@ class HackerOneTicketStore:
         eff_rt = str(draft.required_runtime if required_runtime is None else required_runtime)
         eff_poc_ok = 1 if (draft.poc_verified_runtime if poc_verified_runtime is None else poc_verified_runtime) else 0
 
-        with self._connect() as conn:
+        with self._open_db() as conn:
             existing = conn.execute(
                 "SELECT draft_id, state FROM tickets WHERE draft_id = ? OR fingerprint = ?",
                 (draft.draft_id, draft.fingerprint),
@@ -2811,7 +2822,7 @@ class HackerOneTicketStore:
     ) -> Dict[str, Any]:
         clean_state = self.validate_state(new_state)
         now = _utc_now_iso()
-        with self._connect() as conn:
+        with self._open_db() as conn:
             row = conn.execute("SELECT * FROM tickets WHERE draft_id = ?", (draft_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown HackerOne ticket draft_id: {draft_id!r}")
@@ -2856,7 +2867,7 @@ class HackerOneTicketStore:
     def get_ticket(self, draft_id: str) -> Optional[Dict[str, Any]]:
         if not self.db_path.is_file():
             return None
-        with self._connect() as conn:
+        with self._open_db() as conn:
             row = conn.execute("SELECT * FROM tickets WHERE draft_id = ?", (draft_id,)).fetchone()
             if row is None:
                 return None
@@ -2890,7 +2901,7 @@ class HackerOneTicketStore:
             params.append(self.validate_state(state))
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(1000, int(limit or 100))))
-        with self._connect() as conn:
+        with self._open_db() as conn:
             rows = conn.execute(
                 f"SELECT * FROM tickets {where_sql} ORDER BY updated_at DESC LIMIT ?",
                 params,
@@ -2906,7 +2917,7 @@ class HackerOneTicketStore:
         if not target_states:
             return []
         placeholders = ", ".join("?" for _ in target_states)
-        with self._connect() as conn:
+        with self._open_db() as conn:
             rows = conn.execute(
                 f"SELECT fingerprint FROM tickets WHERE state IN ({placeholders})",
                 target_states,
@@ -2946,7 +2957,7 @@ class HackerOneTicketStore:
             automated_scanning_prohibited=automated_scanning_prohibited,
         )
         now = _utc_now_iso()
-        with self._connect() as conn:
+        with self._open_db() as conn:
             conn.execute(
                 """
                 INSERT INTO bounty_programs (
@@ -3018,7 +3029,7 @@ class HackerOneTicketStore:
             clauses.append("has_source_code_scope = 1")
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(200, int(limit or 25))))
-        with self._connect() as conn:
+        with self._open_db() as conn:
             rows = conn.execute(
                 f"SELECT * FROM bounty_programs {where_sql} ORDER BY payout_score DESC, avg_bounty_high_usd DESC LIMIT ?",
                 params,
@@ -3042,7 +3053,7 @@ class HackerOneTicketStore:
                 "total_bounty_usd": 0.0,
                 "tracked_bounty_programs": 0,
             }
-        with self._connect() as conn:
+        with self._open_db() as conn:
             state_rows = conn.execute("SELECT state, COUNT(*) AS cnt FROM tickets GROUP BY state").fetchall()
             by_state = {str(r["state"]): int(r["cnt"]) for r in state_rows}
             agg = conn.execute(
