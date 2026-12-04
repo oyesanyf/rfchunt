@@ -37,6 +37,7 @@ Design & Safety Invariants:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -4031,7 +4032,7 @@ class EnsembleOrchestrator:
 
         if tasks:
             with ThreadPoolExecutor(max_workers=caps.max_scanner_workers, thread_name_prefix="ensemble-scan") as pool:
-                futs = {pool.submit(fn): tid for tid, fn in tasks.items()}
+                futs = {pool.submit(contextvars.copy_context().run, fn): tid for tid, fn in tasks.items()}
                 for fut in as_completed(futs):
                     tid = futs[fut]
                     try:

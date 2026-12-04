@@ -35,6 +35,7 @@ Safety & Epistemic Invariants:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -64,6 +65,7 @@ from engine.hackerone_porter import (
 )
 from engine.har_threat_hunter import HarThreatHunter
 from engine.memory_reclaimer import MemoryReclaimer
+from engine.paid_model_provider import force_ollama_context
 from engine.safe_network_validator import validate_and_authorize_target
 from ollama_manager import OllamaLifecycleManager
 
@@ -171,6 +173,7 @@ class Autonomous24x7Config:
     ollama_unload_policy: str = "auto"  # auto | always | on_pressure | never
     memory_pressure_backoff_sec: float = 60.0
     max_retained_har_files: Optional[int] = None
+    max_retained_cycle_dirs: Optional[int] = None
 
     dry_run: bool = False
 
@@ -187,8 +190,8 @@ class Autonomous24x7Config:
             )
         self.min_severity = "critical" if str(self.min_severity or "high").strip().lower() == "critical" else "high"
         self.max_cycles = max(0, int(self.max_cycles or 0))
-        self.cycle_interval_sec = max(0.0, float(self.cycle_interval_sec))
-        self.submit_cooldown_sec = max(0.0, float(self.submit_cooldown_sec))
+        self.cycle_interval_sec = max(0.0, float(300.0 if self.cycle_interval_sec is None else self.cycle_interval_sec))
+        self.submit_cooldown_sec = max(0.0, float(86400.0 if self.submit_cooldown_sec is None else self.submit_cooldown_sec))
         self.max_submissions_per_24h = max(1, int(self.max_submissions_per_24h or 1))
         self.max_submissions_per_cycle = max(1, int(self.max_submissions_per_cycle or 1))
         self.max_reports_per_cycle = max(1, int(self.max_reports_per_cycle or 1))
@@ -634,6 +637,7 @@ class Autonomous24x7Hunter:
         repo_scan_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         kitesurf_crawl_fn: Optional[Callable[..., Any]] = None,
         har_hunter_factory: Optional[Callable[..., Any]] = None,
+        wait_for_human_fn: Optional[Callable[[str], str]] = None,
         clock_fn: Optional[Callable[[], float]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> None:
@@ -654,9 +658,12 @@ class Autonomous24x7Hunter:
             ollama_unload_policy=self.config.ollama_unload_policy,
             ollama_endpoint=self.config.ollama_endpoint,
             har_dir=self.captured_har_dir,
+            cycle_output_dir=self.output_dir,
         )
         if self.config.max_retained_har_files is not None:
             self.memory_reclaimer.policy.max_retained_har_files = max(0, int(self.config.max_retained_har_files))
+        if self.config.max_retained_cycle_dirs is not None:
+            self.memory_reclaimer.policy.max_retained_cycle_dirs = max(0, int(self.config.max_retained_cycle_dirs))
 
         state_db = (
             Path(self.config.state_db_path)
@@ -674,6 +681,7 @@ class Autonomous24x7Hunter:
         self._repo_scan_fn = repo_scan_fn
         self._kitesurf_crawl_fn = kitesurf_crawl_fn
         self._har_hunter_factory = har_hunter_factory
+        self._wait_for_human_fn = wait_for_human_fn
         self._clock = clock_fn or time.time
         self._sleep_fn = sleep_fn
 
@@ -683,6 +691,25 @@ class Autonomous24x7Hunter:
         self._cycle_counter: int = 0
         self._ephemeral_cycle_cache: List[Any] = []
         self.memory_reclaimer.register_cache_clearer("autonomous_24x7_cycle_cache", self._clear_cycle_cache)
+        if not self.config.dry_run:
+            self._validate_unattended_delivery_mode()
+
+    def _validate_unattended_delivery_mode(self) -> None:
+        """
+        Fail-closed deadlock guard: `delivery_mode='browser'` invokes blocking `input()`
+        inside `HackerOneComputerUsePorter` when no interactive `wait_for_human_fn` is
+        supplied, which would hang unattended 24/7 daemon threads indefinitely.
+        """
+        if (
+            self.config.submission_mode == "auto_submit_clean"
+            and self.config.delivery_mode == "browser"
+            and self._wait_for_human_fn is None
+        ):
+            raise ValueError(
+                "Unattended 24/7 auto_submit_clean does not support delivery_mode='browser' "
+                "without an interactive wait_for_human_fn (browser sessions call blocking input() "
+                "and would deadlock the daemon); use delivery_mode='api' instead."
+            )
 
     def _clear_cycle_cache(self) -> None:
         self._ephemeral_cycle_cache.clear()
@@ -828,6 +855,7 @@ class Autonomous24x7Hunter:
         kitesurf_crawled = 0
 
         har_paths_to_hunt = self._collect_pending_har_files()
+        kitesurf_captured_har = False
 
         # 1. Optional live Kitesurf CDP capture -> HAR 1.2
         if self.config.kitesurf_cdp and target_url:
@@ -870,6 +898,7 @@ class Autonomous24x7Hunter:
                         res_har_path = str(res_dict.get("har_path") or "")
                         if res_har_path and Path(res_har_path).is_file():
                             har_paths_to_hunt.append(Path(res_har_path))
+                            kitesurf_captured_har = True
                         elif isinstance(res_dict.get("har_dict"), dict):
                             hunter = self._build_har_hunter(program_handle=program_handle)
                             h_res = hunter.analyze_har_dict(
@@ -879,11 +908,13 @@ class Autonomous24x7Hunter:
                             )
                             hars_hunted += 1
                             har_findings.extend(list(h_res.get("findings") or []))
+                            kitesurf_captured_har = True
                     except Exception as exc:
                         logger.warning("Kitesurf capture error on %s: %s", target_url, exc)
 
         # 1b. Optional live Proxy HAR capture when `--proxy` + authorized target URL are configured
-        if self.config.proxy_target and target_url and not self.config.kitesurf_cdp:
+        #     (also acts as automatic fallback when Kitesurf CDP is not configured or failed/unavailable).
+        if self.config.proxy_target and target_url and not kitesurf_captured_har:
             if not self.config.authorized:
                 logger.info("Skipping live proxy HAR capture for %s because authorized=False.", target_url)
             else:
@@ -897,6 +928,7 @@ class Autonomous24x7Hunter:
                 elif not self.config.dry_run:
                     self.captured_har_dir.mkdir(parents=True, exist_ok=True)
                     har_out = self.captured_har_dir / f"proxy_c{cycle_number}_{int(self._clock())}.har"
+                    session: Optional[Any] = None
                     try:
                         from engine.artex_bridge import ArtexProxyConfig, TrafficCaptureSession
 
@@ -911,6 +943,19 @@ class Autonomous24x7Hunter:
                             har_paths_to_hunt.append(har_out)
                     except Exception as exc:
                         logger.warning("Proxy HAR capture error on %s: %s", target_url, exc)
+                    finally:
+                        if session is not None:
+                            try:
+                                session.exchanges.clear()
+                            except Exception:
+                                pass
+                            close_fn = getattr(session, "close", None)
+                            if callable(close_fn):
+                                try:
+                                    close_fn()
+                                except Exception:
+                                    pass
+                            session = None
 
         # 2. Threat-hunt unprocessed HAR files (deterministic + Module 21 REA + redacted local ModelFusion LLM)
         for hp in har_paths_to_hunt:
@@ -953,6 +998,7 @@ class Autonomous24x7Hunter:
             policy_text=self.config.policy_text_override,
             enable_rea=self.config.enable_rea,
             enable_llm=self.config.enable_har_llm,
+            force_ollama=self.config.force_ollama,
         )
 
     def _queued_snapshot_path(self, draft_id: str) -> Path:
@@ -1002,11 +1048,17 @@ class Autonomous24x7Hunter:
         except OSError:
             pass
 
-    def _load_queued_cooldown_drafts(self, program_handle: Optional[str] = None) -> List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]]:
+    def _load_queued_cooldown_drafts(
+        self,
+        program_handle: Optional[str] = None,
+        *,
+        program_handles: Optional[Sequence[str]] = None,
+    ) -> List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]]:
         """
         Loads previously clean drafts waiting in `queued_cooldown` / `ready_to_submit` from
         immutable per-draft snapshots (with fallback to saved port bundles) so unlocked cooldown
-        slots can submit queued clean findings reliably across restarts and later scan cycles.
+        slots can submit queued clean findings reliably across restarts, multi-program rotations,
+        and later scan cycles.
         """
         out: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
         seen_ids: set[str] = set()
@@ -1028,13 +1080,25 @@ class Autonomous24x7Hunter:
                     rules_obj = None
             return camp_obj, rules_obj
 
-        try:
+        if program_handles is not None:
+            clean_handles = list(dict.fromkeys(str(h).strip() for h in program_handles if str(h or "").strip()))
+            handles_to_query: List[Optional[str]] = list(clean_handles) if clean_handles else [None]
+        elif program_handle is not None and str(program_handle).strip():
+            handles_to_query = [str(program_handle).strip()]
+        else:
+            handles_to_query = [None]
+
+        for handle_filter in handles_to_query:
             for st_name in ("queued_cooldown", "ready_to_submit"):
-                rows = self.porter.ticket_store.list_tickets(
-                    program_handle=program_handle,
-                    state=st_name,
-                    limit=20,
-                )
+                try:
+                    rows = self.porter.ticket_store.list_tickets(
+                        program_handle=handle_filter,
+                        state=st_name,
+                        limit=20,
+                    )
+                except Exception as exc:
+                    logger.debug("Skipping queued ticket lookup for handle=%r state=%s: %s", handle_filter, st_name, exc)
+                    continue
                 for row in rows:
                     did = str(row.get("draft_id") or "").strip()
                     if not did or did in seen_ids:
@@ -1080,8 +1144,6 @@ class Autonomous24x7Hunter:
                                 break
                         if found:
                             break
-        except Exception as exc:
-            logger.debug("Failed loading queued cooldown drafts: %s", exc)
         return out
 
     def build_dry_run_plan(self) -> Dict[str, Any]:
@@ -1089,10 +1151,16 @@ class Autonomous24x7Hunter:
         mem_status = self.memory_reclaimer.get_status()
         cooldown = self.check_cooldown_status()
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
+        unattended_browser_blocked = bool(
+            self.config.submission_mode == "auto_submit_clean"
+            and self.config.delivery_mode == "browser"
+            and self._wait_for_human_fn is None
+        )
         can_auto_submit = bool(
             self.config.submission_mode == "auto_submit_clean"
             and self.config.pre_authorized_submit
             and not eff_cool_off
+            and not unattended_browser_blocked
         )
         return {
             "status": "dry_run_24x7_plan_ready",
@@ -1106,6 +1174,7 @@ class Autonomous24x7Hunter:
             "submission_mode": self.config.submission_mode,
             "pre_authorized_submit": bool(self.config.pre_authorized_submit),
             "auto_submit_armed": can_auto_submit,
+            "unattended_browser_auto_submit_blocked": unattended_browser_blocked,
             "delivery_mode": self.config.delivery_mode,
             "surfaces": {
                 "programs": list(self.config.programs),
@@ -1113,6 +1182,7 @@ class Autonomous24x7Hunter:
                 "har_watch_dir": self.config.har_watch_dir,
                 "har_files": list(self.config.har_files),
                 "kitesurf_cdp_configured": bool(self.config.kitesurf_cdp),
+                "proxy_target": self.config.proxy_target,
                 "target_urls": list(self.config.target_urls),
                 "authorized_live_targets": bool(self.config.authorized),
                 "rea_enabled": bool(self.config.enable_rea),
@@ -1135,6 +1205,7 @@ class Autonomous24x7Hunter:
         """Executes a single full 24/7 cycle with guaranteed post-cycle memory reclamation."""
         if self.config.dry_run:
             return self.build_dry_run_plan()
+        self._validate_unattended_delivery_mode()
 
         self._cycle_counter += 1
         cycle_no = self._cycle_counter
@@ -1142,6 +1213,7 @@ class Autonomous24x7Hunter:
         program_handle, local_repo, target_url = self._select_cycle_targets(cycle_no)
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
         entering_cooldown_reclaim = bool(self.config.cycle_interval_sec >= 60.0)
+        sqlite_targets = (self.state_store.db_path, self.porter.ticket_store.db_path)
 
         self.state_store.update_state(
             state="PREFLIGHT_MEMORY",
@@ -1160,375 +1232,412 @@ class Autonomous24x7Hunter:
         )
 
         raw_findings: List[Dict[str, Any]] = []
-        _prev_force_ollama = os.environ.get("RFCHUNT_FORCE_OLLAMA")
-        if self.config.force_ollama:
-            os.environ["RFCHUNT_FORCE_OLLAMA"] = "1"
-        try:
-            # ------------------------------------------------------------------
-            # PHASE 1: Adaptive Memory Preflight (self-heals elevated/critical)
-            # ------------------------------------------------------------------
-            preflight = self.memory_reclaimer.preflight_check(dry_run=False)
-            outcome.memory_preflight = preflight
-            if not preflight.get("can_proceed", True):
-                outcome.status = "paused_memory_pressure"
-                outcome.state = "PAUSED_MEMORY_PRESSURE"
-                outcome.completed_at = _utc_iso(self._clock())
-                entering_cooldown_reclaim = True
-                return outcome.to_dict()
-
-            # ------------------------------------------------------------------
-            # PHASE 2: Mandatory Read-Only Pre-Hunt Gmail HackerOne RL & Violation Sync
-            # ------------------------------------------------------------------
-            self.state_store.update_state(state="RL_FEEDBACK_SYNC")
-            outcome.state = "RL_FEEDBACK_SYNC"
-            reports_root = (
-                self.h1_output_dir.parent
-                if self.h1_output_dir.name.lower() == "hackerone"
-                else self.h1_output_dir
-            )
-            rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
-            rl_priors = rl_res.get("priors") if isinstance(rl_res, dict) else None
-            outcome.rl_sync_status = str((rl_res or {}).get("status") or "unknown")
-
-            breaker_hit, breaker_reason = inspect_rl_sync_for_violations(
-                rl_res,
-                na_spike_threshold=self.config.violation_breaker_threshold,
-            )
-            persisted_state = self.state_store.get_state()
-            if breaker_hit:
-                self.state_store.update_state(
-                    violation_breaker_tripped=True,
-                    violation_breaker_reason=breaker_reason,
-                    state="PAUSED_COOL_OFF",
-                )
-                outcome.violation_breaker_tripped = True
-                outcome.violation_breaker_reason = breaker_reason
-            elif persisted_state.get("violation_breaker_tripped"):
-                outcome.violation_breaker_tripped = True
-                outcome.violation_breaker_reason = str(persisted_state.get("violation_breaker_reason") or "persisted_violation_breaker")
-
-            # ------------------------------------------------------------------
-            # PHASE 3: Multi-Surface Autonomous Hunting (Repo/Campaign + HAR/Kitesurf + REA + Local ModelFusion)
-            # ------------------------------------------------------------------
-            self.state_store.update_state(state="HUNTING")
-            outcome.state = "HUNTING"
-
-            if local_repo and Path(local_repo).exists():
-                if self._repo_scan_fn is not None:
-                    scan_res = self._repo_scan_fn(
-                        repo=str(Path(local_repo).resolve()),
-                        program_handle=program_handle,
-                        scan_profile=self.config.scan_profile,
-                        force_ollama=self.config.force_ollama,
-                    )
-                else:
-                    from engine.mantis_integrator import run_unified_all_scans
-
-                    scan_out = self.output_dir / f"cycle_{cycle_no}_{program_handle}"
-                    scan_res = run_unified_all_scans(
-                        repo=str(Path(local_repo).resolve()),
-                        depth=30,
-                        reports_dir=str(scan_out),
-                        enable_external_scanners=False,
-                        enable_phi_scan=self.config.enable_phi_scan,
-                        enable_ensemble=self.config.enable_ensemble,
-                        auto_install_tools=False,
-                        include_models=False,
-                        scan_profile=self.config.scan_profile,
-                        program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
-                        policy_text=self.config.policy_text_override,
-                        _skip_pre_hunt_rl_sync=True,
-                    )
-                if isinstance(scan_res, dict):
-                    raw_findings.extend(list(scan_res.get("verified_exploits") or []))
-                    raw_findings.extend(list(scan_res.get("deterministic_static_findings") or []))
-                    if not raw_findings and isinstance(scan_res.get("findings"), list):
-                        raw_findings.extend(list(scan_res.get("findings") or []))
-
-            har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
-                cycle_number=cycle_no,
-                program_handle=program_handle,
-                target_url=target_url,
-            )
-            outcome.har_files_hunted = hars_hunted
-            outcome.har_findings_count = len(har_findings)
-            outcome.kitesurf_urls_crawled = kitesurf_crawled
-            raw_findings.extend(har_findings)
-            outcome.findings_discovered = len(raw_findings)
-
-            # ------------------------------------------------------------------
-            # PHASE 4: Zero-Violation Check & Draft Creation (Lossless)
-            # ------------------------------------------------------------------
-            self.state_store.update_state(state="EVALUATING_VIOLATIONS")
-            outcome.state = "EVALUATING_VIOLATIONS"
-
-            candidate_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
-            seen_draft_ids: set[str] = set()
-
-            if raw_findings:
-                port_res = self.porter.port_findings(
-                    raw_findings,
-                    program_handle=program_handle,
-                    min_severity=self.config.min_severity,
-                    max_reports=self.config.max_reports_per_cycle,
-                    use_api=bool(self.config.use_api),
-                    use_browser=bool(self.config.save_draft_on_site and self.config.use_browser),
-                    submit_api=False,
-                    submit_if_no_violations=False,
-                    hitl_approved=False,
-                    researcher_username=self.config.researcher_username,
-                    include_ai_disclosure=self.config.include_ai_disclosure,
-                    policy_text_override=self.config.policy_text_override,
-                    cool_off_mode=eff_cool_off,
-                    draft_only=eff_cool_off,
-                    save_draft_on_site=bool(self.config.save_draft_on_site),
-                    strict_epistemic=True,
-                    enforce_signal_filter=True,
-                    cash_tune=True,
+        preflight_reclaim_report: Optional[Dict[str, Any]] = None
+        ollama_scope = force_ollama_context(True) if self.config.force_ollama else nullcontext()
+        with ollama_scope:
+            try:
+                # ------------------------------------------------------------------
+                # PHASE 1: Adaptive Memory Preflight (self-heals elevated/critical)
+                # ------------------------------------------------------------------
+                preflight = self.memory_reclaimer.preflight_check(
+                    sqlite_paths=sqlite_targets,
+                    har_dir=self.captured_har_dir,
+                    cycle_output_dir=self.output_dir,
                     dry_run=False,
-                    rl_priors=rl_priors,
-                    _skip_pre_hunt_rl_sync=True,
                 )
-                allowed_d = set(HackerOneReportDraft.__dataclass_fields__.keys())
-                allowed_c = set(HackerOneCampaign.__dataclass_fields__.keys())
-                allowed_r = set(HackerOnePolicyRules.__dataclass_fields__.keys())
-                raw_camp = port_res.get("campaign") if isinstance(port_res.get("campaign"), dict) else {}
-                camp_obj = HackerOneCampaign(**{k: v for k, v in raw_camp.items() if k in allowed_c}) if raw_camp else None
-                raw_rules = port_res.get("policy_rules") if isinstance(port_res.get("policy_rules"), dict) else {}
-                rules_obj = None
-                if raw_rules:
-                    try:
-                        rules_obj = HackerOnePolicyRules(**{k: v for k, v in raw_rules.items() if k in allowed_r})
-                    except TypeError:
-                        rules_obj = None
-                for raw_d in port_res.get("drafts") or []:
-                    if not isinstance(raw_d, dict):
-                        continue
-                    d_obj = HackerOneReportDraft(**{k: v for k, v in raw_d.items() if k in allowed_d})
-                    seen_draft_ids.add(d_obj.draft_id)
-                    candidate_drafts.append((d_obj, camp_obj, rules_obj))
-
-            # Also pull previously clean drafts waiting in `queued_cooldown` / `ready_to_submit`
-            for queued_tuple in self._load_queued_cooldown_drafts(program_handle=program_handle):
-                if queued_tuple[0].draft_id not in seen_draft_ids:
-                    seen_draft_ids.add(queued_tuple[0].draft_id)
-                    candidate_drafts.append(queued_tuple)
-
-            outcome.eligible_drafts_count = len(candidate_drafts)
-
-            # Evaluate authoritative 14-check Zero-Violation Gate on every candidate draft
-            ledger = self.porter._load_ledger()
-            submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
-            clean_candidates: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
-            for d_obj, camp_obj, rules_obj in candidate_drafts:
-                gate = evaluate_hackerone_submission_violations(
-                    d_obj,
-                    cool_off_mode=eff_cool_off,
-                    draft_only=eff_cool_off,
-                    policy_rules=rules_obj,
-                    submitted_fingerprints=submitted_fps,
-                    rl_priors=rl_priors,
-                    require_runtime_poc=self.config.require_runtime_poc,
-                )
-                d_obj.submission_eligible = gate.can_submit
-                d_obj.submission_violation_count = gate.violation_count
-                d_obj.submission_violations = list(gate.violations)
-                d_obj.submission_gate = gate.to_dict()
-                if gate.can_submit and gate.violation_count == 0:
-                    clean_candidates.append((d_obj, camp_obj, rules_obj))
-                else:
-                    outcome.blocked_violations_count += 1
-                    outcome.blocked_drafts.append(
-                        {
-                            "draft_id": d_obj.draft_id,
-                            "program_handle": d_obj.program_handle,
-                            "violation_count": gate.violation_count,
-                            "violations": list(gate.violations),
-                            "summary": gate.summary,
-                        }
-                    )
-
-            clean_candidates.sort(key=lambda tup: -float(tup[0].cash_ev_usd or 0.0))
-            outcome.zero_violation_drafts_count = len(clean_candidates)
-
-            # ------------------------------------------------------------------
-            # PHASE 5 & 6: Policy-Gated Submission + Crash-Proof Cooldown Enforcement
-            # ------------------------------------------------------------------
-            now_ts = float(self._clock())
-            cooldown_info = self.check_cooldown_status(now_ts=now_ts)
-            outcome.cooldown_active = bool(cooldown_info["cooldown_active"])
-            outcome.cooldown_remaining_sec = float(cooldown_info["cooldown_remaining_sec"])
-
-            auto_submit_armed = bool(
-                self.config.submission_mode == "auto_submit_clean"
-                and self.config.pre_authorized_submit
-                and not eff_cool_off
-                and not outcome.violation_breaker_tripped
-            )
-
-            if eff_cool_off or outcome.violation_breaker_tripped:
-                outcome.state = "PAUSED_COOL_OFF"
-                for d_obj, _, _ in clean_candidates:
-                    if self.porter.ticket_store.get_ticket(d_obj.draft_id) is not None:
-                        self.porter.ticket_store.transition_state(
-                            d_obj.draft_id,
-                            "held_cool_off",
-                            reason=(
-                                f"violation_breaker:{outcome.violation_breaker_reason}"
-                                if outcome.violation_breaker_tripped
-                                else "cool_off_lock_active"
-                            ),
-                            actor="autonomous_24x7",
-                        )
-                entering_cooldown_reclaim = True
-            elif auto_submit_armed and clean_candidates:
-                if cooldown_info["cooldown_active"]:
-                    outcome.state = "COOLDOWN"
+                outcome.memory_preflight = preflight
+                if not preflight.get("can_proceed", True):
+                    outcome.status = "paused_memory_pressure"
+                    outcome.state = "PAUSED_MEMORY_PRESSURE"
+                    outcome.completed_at = _utc_iso(self._clock())
                     entering_cooldown_reclaim = True
-                    unlock_at = str(cooldown_info["cooldown_until"] or "")
-                    for d_obj, camp_obj, rules_obj in clean_candidates:
-                        outcome.queued_cooldown_count += 1
-                        self._persist_queued_cooldown_draft(
-                            d_obj,
-                            camp_obj,
-                            rules_obj,
-                            unlock_at=unlock_at,
-                            reason="queued_until_cooldown_unlock",
-                        )
+                    if isinstance(preflight.get("reclaim_report"), dict):
+                        preflight_reclaim_report = dict(preflight["reclaim_report"])
                 else:
-                    self.state_store.update_state(state="SUBMITTING")
-                    outcome.state = "SUBMITTING"
-                    max_allowed_now = min(
-                        int(self.config.max_submissions_per_cycle),
-                        int(cooldown_info["slots_available_24h"]),
+                    # ------------------------------------------------------------------
+                    # PHASE 2: Mandatory Read-Only Pre-Hunt Gmail HackerOne RL & Violation Sync
+                    # ------------------------------------------------------------------
+                    self.state_store.update_state(state="RL_FEEDBACK_SYNC")
+                    outcome.state = "RL_FEEDBACK_SYNC"
+                    reports_root = (
+                        self.h1_output_dir.parent
+                        if self.h1_output_dir.name.lower() == "hackerone"
+                        else self.h1_output_dir
                     )
-                    submitted_this_cycle = 0
-                    for d_obj, camp_obj, rules_obj in clean_candidates:
-                        if submitted_this_cycle >= max_allowed_now:
-                            outcome.queued_cooldown_count += 1
-                            unlock_at = str(self.check_cooldown_status().get("cooldown_until") or "")
-                            self._persist_queued_cooldown_draft(
-                                d_obj,
-                                camp_obj,
-                                rules_obj,
-                                unlock_at=unlock_at,
-                                reason="queued_after_cycle_submission_slot_filled",
+                    rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
+                    rl_priors = rl_res.get("priors") if isinstance(rl_res, dict) else None
+                    outcome.rl_sync_status = str((rl_res or {}).get("status") or "unknown")
+
+                    breaker_hit, breaker_reason = inspect_rl_sync_for_violations(
+                        rl_res,
+                        na_spike_threshold=self.config.violation_breaker_threshold,
+                    )
+                    persisted_state = self.state_store.get_state()
+                    if breaker_hit:
+                        self.state_store.update_state(
+                            violation_breaker_tripped=True,
+                            violation_breaker_reason=breaker_reason,
+                            state="PAUSED_COOL_OFF",
+                        )
+                        outcome.violation_breaker_tripped = True
+                        outcome.violation_breaker_reason = breaker_reason
+                    elif persisted_state.get("violation_breaker_tripped"):
+                        outcome.violation_breaker_tripped = True
+                        outcome.violation_breaker_reason = str(
+                            persisted_state.get("violation_breaker_reason") or "persisted_violation_breaker"
+                        )
+
+                    # ------------------------------------------------------------------
+                    # PHASE 3: Multi-Surface Autonomous Hunting (Repo/Campaign + HAR/Kitesurf + REA + Local ModelFusion)
+                    # ------------------------------------------------------------------
+                    self.state_store.update_state(state="HUNTING")
+                    outcome.state = "HUNTING"
+
+                    if local_repo and Path(local_repo).exists():
+                        if self._repo_scan_fn is not None:
+                            scan_res = self._repo_scan_fn(
+                                repo=str(Path(local_repo).resolve()),
+                                program_handle=program_handle,
+                                scan_profile=self.config.scan_profile,
+                                force_ollama=self.config.force_ollama,
                             )
-                            continue
-                        try:
-                            sub_res = self.porter.submit_draft_if_clean(
-                                d_obj,
-                                campaign=camp_obj,
-                                delivery_mode=self.config.delivery_mode,
-                                hitl_approved=True,
-                                cool_off_mode=False,
-                                policy_rules=rules_obj,
-                                rl_priors=rl_priors,
-                                require_runtime_poc=self.config.require_runtime_poc,
-                                dry_run=False,
+                        else:
+                            from engine.mantis_integrator import run_unified_all_scans
+
+                            safe_prog = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(program_handle or "target").strip())[:64] or "target"
+                            scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
+                            scan_res = run_unified_all_scans(
+                                repo=str(Path(local_repo).resolve()),
+                                depth=30,
+                                reports_dir=str(scan_out),
+                                enable_external_scanners=False,
+                                enable_phi_scan=self.config.enable_phi_scan,
+                                enable_ensemble=self.config.enable_ensemble,
+                                auto_install_tools=False,
+                                include_models=False,
+                                scan_profile=self.config.scan_profile,
+                                program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
+                                policy_text=self.config.policy_text_override,
+                                _skip_pre_hunt_rl_sync=True,
                             )
-                            outcome.submissions.append(sub_res)
-                            if sub_res.get("submitted"):
-                                submitted_this_cycle += 1
-                                outcome.submitted_count += 1
-                                self._remove_queued_draft_snapshot(d_obj.draft_id)
-                                unlock_iso = self.state_store.record_submission_event(
-                                    draft_id=d_obj.draft_id,
-                                    program_handle=d_obj.program_handle,
-                                    delivery_mode=self.config.delivery_mode,
-                                    remote_id=str(sub_res.get("remote_id") or ""),
-                                    submitted_epoch=float(self._clock()),
-                                    cooldown_sec=self.config.submit_cooldown_sec,
-                                )
-                                outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
-                                outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
-                                outcome.state = "COOLDOWN" if outcome.cooldown_active else "IDLE"
-                                entering_cooldown_reclaim = True
-                                logger.info(
-                                    "24/7 submitted %s -> %s (cooldown until %s)",
-                                    d_obj.draft_id,
-                                    d_obj.program_handle,
-                                    unlock_iso,
-                                )
-                            else:
-                                # Inspect browser/API response for cool-off / antibot notices -> trip breaker
-                                resp_blob = json.dumps(sub_res, default=str)
-                                if detect_cool_off_notice(resp_blob) or detect_antibot_challenge(resp_blob):
-                                    reason_tag = "live_cool_off_or_antibot_detected_during_submit"
-                                    self.state_store.update_state(
-                                        violation_breaker_tripped=True,
-                                        violation_breaker_reason=reason_tag,
-                                        cooldown_until=_utc_iso(float(self._clock()) + self.config.submit_cooldown_sec),
-                                        state="PAUSED_COOL_OFF",
-                                    )
-                                    outcome.violation_breaker_tripped = True
-                                    outcome.violation_breaker_reason = reason_tag
-                                    outcome.state = "PAUSED_COOL_OFF"
-                                    entering_cooldown_reclaim = True
-                                    break
-                        except Exception as sub_exc:
-                            err_txt = str(sub_exc)
-                            outcome.submissions.append(
+                        if isinstance(scan_res, dict):
+                            raw_findings.extend(list(scan_res.get("verified_exploits") or []))
+                            raw_findings.extend(list(scan_res.get("deterministic_static_findings") or []))
+                            if not raw_findings and isinstance(scan_res.get("findings"), list):
+                                raw_findings.extend(list(scan_res.get("findings") or []))
+
+                    har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
+                        cycle_number=cycle_no,
+                        program_handle=program_handle,
+                        target_url=target_url,
+                    )
+                    outcome.har_files_hunted = hars_hunted
+                    outcome.har_findings_count = len(har_findings)
+                    outcome.kitesurf_urls_crawled = kitesurf_crawled
+                    raw_findings.extend(har_findings)
+                    outcome.findings_discovered = len(raw_findings)
+
+                    # ------------------------------------------------------------------
+                    # PHASE 4: Zero-Violation Check & Draft Creation (Lossless)
+                    # ------------------------------------------------------------------
+                    self.state_store.update_state(state="EVALUATING_VIOLATIONS")
+                    outcome.state = "EVALUATING_VIOLATIONS"
+
+                    candidate_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
+                    seen_draft_ids: set[str] = set()
+
+                    if raw_findings:
+                        port_res = self.porter.port_findings(
+                            raw_findings,
+                            program_handle=program_handle,
+                            min_severity=self.config.min_severity,
+                            max_reports=self.config.max_reports_per_cycle,
+                            use_api=bool(self.config.use_api),
+                            use_browser=bool(self.config.save_draft_on_site and self.config.use_browser),
+                            submit_api=False,
+                            submit_if_no_violations=False,
+                            hitl_approved=False,
+                            researcher_username=self.config.researcher_username,
+                            include_ai_disclosure=self.config.include_ai_disclosure,
+                            policy_text_override=self.config.policy_text_override,
+                            cool_off_mode=eff_cool_off,
+                            draft_only=eff_cool_off,
+                            save_draft_on_site=bool(self.config.save_draft_on_site),
+                            strict_epistemic=True,
+                            enforce_signal_filter=True,
+                            cash_tune=True,
+                            dry_run=False,
+                            rl_priors=rl_priors,
+                            _skip_pre_hunt_rl_sync=True,
+                        )
+                        allowed_d = set(HackerOneReportDraft.__dataclass_fields__.keys())
+                        allowed_c = set(HackerOneCampaign.__dataclass_fields__.keys())
+                        allowed_r = set(HackerOnePolicyRules.__dataclass_fields__.keys())
+                        raw_camp = port_res.get("campaign") if isinstance(port_res.get("campaign"), dict) else {}
+                        camp_obj = HackerOneCampaign(**{k: v for k, v in raw_camp.items() if k in allowed_c}) if raw_camp else None
+                        raw_rules = port_res.get("policy_rules") if isinstance(port_res.get("policy_rules"), dict) else {}
+                        rules_obj = None
+                        if raw_rules:
+                            try:
+                                rules_obj = HackerOnePolicyRules(**{k: v for k, v in raw_rules.items() if k in allowed_r})
+                            except TypeError:
+                                rules_obj = None
+                        for raw_d in port_res.get("drafts") or []:
+                            if not isinstance(raw_d, dict):
+                                continue
+                            d_obj = HackerOneReportDraft(**{k: v for k, v in raw_d.items() if k in allowed_d})
+                            seen_draft_ids.add(d_obj.draft_id)
+                            candidate_drafts.append((d_obj, camp_obj, rules_obj))
+
+                    # Also pull previously clean drafts waiting in `queued_cooldown` / `ready_to_submit`
+                    # across ALL configured programs (or all programs when `config.programs` is empty)
+                    # so multi-program rotation never strands unlocked cooldown drafts.
+                    configured_programs = [p.strip() for p in self.config.programs if str(p or "").strip()]
+                    queued_handles: Optional[List[str]] = (
+                        list(dict.fromkeys([*configured_programs, program_handle]))
+                        if configured_programs
+                        else None
+                    )
+                    for queued_tuple in self._load_queued_cooldown_drafts(program_handles=queued_handles):
+                        if queued_tuple[0].draft_id not in seen_draft_ids:
+                            seen_draft_ids.add(queued_tuple[0].draft_id)
+                            candidate_drafts.append(queued_tuple)
+
+                    outcome.eligible_drafts_count = len(candidate_drafts)
+
+                    # Evaluate authoritative 14-check Zero-Violation Gate on every candidate draft
+                    ledger = self.porter._load_ledger()
+                    submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
+                    clean_candidates: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
+                    for d_obj, camp_obj, rules_obj in candidate_drafts:
+                        gate = evaluate_hackerone_submission_violations(
+                            d_obj,
+                            cool_off_mode=eff_cool_off,
+                            draft_only=eff_cool_off,
+                            policy_rules=rules_obj,
+                            submitted_fingerprints=submitted_fps,
+                            rl_priors=rl_priors,
+                            require_runtime_poc=self.config.require_runtime_poc,
+                        )
+                        d_obj.submission_eligible = gate.can_submit
+                        d_obj.submission_violation_count = gate.violation_count
+                        d_obj.submission_violations = list(gate.violations)
+                        d_obj.submission_gate = gate.to_dict()
+                        if gate.can_submit and gate.violation_count == 0:
+                            clean_candidates.append((d_obj, camp_obj, rules_obj))
+                        else:
+                            outcome.blocked_violations_count += 1
+                            outcome.blocked_drafts.append(
                                 {
                                     "draft_id": d_obj.draft_id,
                                     "program_handle": d_obj.program_handle,
-                                    "submitted": False,
-                                    "status": "submission_error_cooldown_engaged",
-                                    "error": err_txt,
+                                    "violation_count": gate.violation_count,
+                                    "violations": list(gate.violations),
+                                    "summary": gate.summary,
                                 }
                             )
-                            # Fail closed: engage cooldown on HTTP 429 / cool-off / permission errors
-                            self.state_store.update_state(
-                                cooldown_until=_utc_iso(float(self._clock()) + self.config.submit_cooldown_sec),
-                                last_error=err_txt[:500],
-                            )
-                            if detect_cool_off_notice(err_txt) or "429" in err_txt or "rate limit" in err_txt.lower():
-                                self.state_store.update_state(
-                                    violation_breaker_tripped=True,
-                                    violation_breaker_reason=f"submit_rate_limit_or_cooloff:{err_txt[:160]}",
-                                    state="PAUSED_COOL_OFF",
-                                )
-                                outcome.violation_breaker_tripped = True
-                                outcome.violation_breaker_reason = f"submit_rate_limit_or_cooloff:{err_txt[:160]}"
-                                outcome.state = "PAUSED_COOL_OFF"
-                            else:
-                                outcome.state = "COOLDOWN"
-                            entering_cooldown_reclaim = True
-                            break
-            else:
-                # Draft-only mode (safe default): preserve all clean drafts locally without submitting
-                outcome.state = "COOLDOWN" if cooldown_info["cooldown_active"] else "IDLE"
 
-            outcome.status = "completed"
-            outcome.completed_at = _utc_iso(self._clock())
-        except Exception as exc:
-            outcome.status = "error"
-            outcome.state = "ERROR_BACKOFF"
-            outcome.error = f"{type(exc).__name__}: {exc}"
-            outcome.completed_at = _utc_iso(self._clock())
-            entering_cooldown_reclaim = True
-        finally:
-            if self.config.force_ollama:
-                if _prev_force_ollama is None:
-                    os.environ.pop("RFCHUNT_FORCE_OLLAMA", None)
+                    clean_candidates.sort(key=lambda tup: -float(tup[0].cash_ev_usd or 0.0))
+                    outcome.zero_violation_drafts_count = len(clean_candidates)
+
+                    # ------------------------------------------------------------------
+                    # PHASE 5 & 6: Policy-Gated Submission + Crash-Proof Cooldown Enforcement
+                    # ------------------------------------------------------------------
+                    now_ts = float(self._clock())
+                    cooldown_info = self.check_cooldown_status(now_ts=now_ts)
+                    outcome.cooldown_active = bool(cooldown_info["cooldown_active"])
+                    outcome.cooldown_remaining_sec = float(cooldown_info["cooldown_remaining_sec"])
+
+                    auto_submit_armed = bool(
+                        self.config.submission_mode == "auto_submit_clean"
+                        and self.config.pre_authorized_submit
+                        and not eff_cool_off
+                        and not outcome.violation_breaker_tripped
+                    )
+
+                    if eff_cool_off or outcome.violation_breaker_tripped:
+                        outcome.state = "PAUSED_COOL_OFF"
+                        for d_obj, _, _ in clean_candidates:
+                            if self.porter.ticket_store.get_ticket(d_obj.draft_id) is not None:
+                                self.porter.ticket_store.transition_state(
+                                    d_obj.draft_id,
+                                    "held_cool_off",
+                                    reason=(
+                                        f"violation_breaker:{outcome.violation_breaker_reason}"
+                                        if outcome.violation_breaker_tripped
+                                        else "cool_off_lock_active"
+                                    ),
+                                    actor="autonomous_24x7",
+                                )
+                        entering_cooldown_reclaim = True
+                    elif auto_submit_armed and clean_candidates:
+                        if cooldown_info["cooldown_active"]:
+                            outcome.state = "COOLDOWN"
+                            entering_cooldown_reclaim = True
+                            unlock_at = str(cooldown_info["cooldown_until"] or "")
+                            for d_obj, camp_obj, rules_obj in clean_candidates:
+                                outcome.queued_cooldown_count += 1
+                                self._persist_queued_cooldown_draft(
+                                    d_obj,
+                                    camp_obj,
+                                    rules_obj,
+                                    unlock_at=unlock_at,
+                                    reason="queued_until_cooldown_unlock",
+                                )
+                        else:
+                            self.state_store.update_state(state="SUBMITTING")
+                            outcome.state = "SUBMITTING"
+                            max_allowed_now = min(
+                                int(self.config.max_submissions_per_cycle),
+                                int(cooldown_info["slots_available_24h"]),
+                            )
+                            submitted_this_cycle = 0
+                            for d_obj, camp_obj, rules_obj in clean_candidates:
+                                if submitted_this_cycle >= max_allowed_now:
+                                    outcome.queued_cooldown_count += 1
+                                    unlock_at = str(self.check_cooldown_status().get("cooldown_until") or "")
+                                    self._persist_queued_cooldown_draft(
+                                        d_obj,
+                                        camp_obj,
+                                        rules_obj,
+                                        unlock_at=unlock_at,
+                                        reason="queued_after_cycle_submission_slot_filled",
+                                    )
+                                    continue
+                                if self.config.delivery_mode == "browser" and self._wait_for_human_fn is None:
+                                    outcome.submissions.append(
+                                        {
+                                            "draft_id": d_obj.draft_id,
+                                            "program_handle": d_obj.program_handle,
+                                            "submitted": False,
+                                            "status": "blocked_unattended_browser_delivery",
+                                            "error": (
+                                                "Refused non-interactive delivery_mode='browser' auto-submission; "
+                                                "use delivery_mode='api' for unattended 24/7 execution."
+                                            ),
+                                        }
+                                    )
+                                    break
+                                try:
+                                    sub_res = self.porter.submit_draft_if_clean(
+                                        d_obj,
+                                        campaign=camp_obj,
+                                        delivery_mode=self.config.delivery_mode,
+                                        hitl_approved=True,
+                                        cool_off_mode=False,
+                                        policy_rules=rules_obj,
+                                        rl_priors=rl_priors,
+                                        require_runtime_poc=self.config.require_runtime_poc,
+                                        dry_run=False,
+                                        wait_for_human_fn=self._wait_for_human_fn,
+                                    )
+                                    outcome.submissions.append(sub_res)
+                                    if sub_res.get("submitted"):
+                                        submitted_this_cycle += 1
+                                        outcome.submitted_count += 1
+                                        self._remove_queued_draft_snapshot(d_obj.draft_id)
+                                        unlock_iso = self.state_store.record_submission_event(
+                                            draft_id=d_obj.draft_id,
+                                            program_handle=d_obj.program_handle,
+                                            delivery_mode=self.config.delivery_mode,
+                                            remote_id=str(sub_res.get("remote_id") or ""),
+                                            submitted_epoch=float(self._clock()),
+                                            cooldown_sec=self.config.submit_cooldown_sec,
+                                        )
+                                        outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
+                                        outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
+                                        outcome.state = "COOLDOWN" if outcome.cooldown_active else "IDLE"
+                                        entering_cooldown_reclaim = True
+                                        logger.info(
+                                            "24/7 submitted %s -> %s (cooldown until %s)",
+                                            d_obj.draft_id,
+                                            d_obj.program_handle,
+                                            unlock_iso,
+                                        )
+                                    else:
+                                        # Inspect browser/API response for cool-off / antibot notices -> trip breaker
+                                        resp_blob = json.dumps(sub_res, default=str)
+                                        if detect_cool_off_notice(resp_blob) or detect_antibot_challenge(resp_blob):
+                                            reason_tag = "live_cool_off_or_antibot_detected_during_submit"
+                                            self.state_store.update_state(
+                                                violation_breaker_tripped=True,
+                                                violation_breaker_reason=reason_tag,
+                                                cooldown_until=_utc_iso(float(self._clock()) + self.config.submit_cooldown_sec),
+                                                state="PAUSED_COOL_OFF",
+                                            )
+                                            outcome.violation_breaker_tripped = True
+                                            outcome.violation_breaker_reason = reason_tag
+                                            outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
+                                            outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
+                                            outcome.state = "PAUSED_COOL_OFF"
+                                            entering_cooldown_reclaim = True
+                                            break
+                                except Exception as sub_exc:
+                                    err_txt = str(sub_exc)
+                                    outcome.submissions.append(
+                                        {
+                                            "draft_id": d_obj.draft_id,
+                                            "program_handle": d_obj.program_handle,
+                                            "submitted": False,
+                                            "status": "submission_error_cooldown_engaged",
+                                            "error": err_txt,
+                                        }
+                                    )
+                                    # Fail closed: engage cooldown on HTTP 429 / cool-off / permission errors
+                                    self.state_store.update_state(
+                                        cooldown_until=_utc_iso(float(self._clock()) + self.config.submit_cooldown_sec),
+                                        last_error=err_txt[:500],
+                                    )
+                                    outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
+                                    outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
+                                    if detect_cool_off_notice(err_txt) or "429" in err_txt or "rate limit" in err_txt.lower():
+                                        self.state_store.update_state(
+                                            violation_breaker_tripped=True,
+                                            violation_breaker_reason=f"submit_rate_limit_or_cooloff:{err_txt[:160]}",
+                                            state="PAUSED_COOL_OFF",
+                                        )
+                                        outcome.violation_breaker_tripped = True
+                                        outcome.violation_breaker_reason = f"submit_rate_limit_or_cooloff:{err_txt[:160]}"
+                                        outcome.state = "PAUSED_COOL_OFF"
+                                    else:
+                                        outcome.state = "COOLDOWN"
+                                    entering_cooldown_reclaim = True
+                                    break
+                    else:
+                        # Draft-only mode (safe default): preserve all clean drafts locally without submitting
+                        outcome.state = "COOLDOWN" if cooldown_info["cooldown_active"] else "IDLE"
+
+                    outcome.status = "completed"
+                    outcome.completed_at = _utc_iso(self._clock())
+            except Exception as exc:
+                outcome.status = "error"
+                outcome.state = "ERROR_BACKOFF"
+                outcome.error = f"{type(exc).__name__}: {exc}"
+                outcome.completed_at = _utc_iso(self._clock())
+                entering_cooldown_reclaim = True
+            finally:
+                # ------------------------------------------------------------------
+                # PHASE 7: Guaranteed Auto-Free-Memory Reclamation (Leak-Proof 24/7)
+                # ------------------------------------------------------------------
+                raw_findings.clear()
+                del raw_findings
+                self._clear_cycle_cache()
+                if preflight_reclaim_report is not None:
+                    # Avoid redundant back-to-back full reclaim when preflight just reclaimed
+                    # and paused the cycle on persistent critical memory pressure.
+                    outcome.memory_reclaim = preflight_reclaim_report
                 else:
-                    os.environ["RFCHUNT_FORCE_OLLAMA"] = _prev_force_ollama
-            # ------------------------------------------------------------------
-            # PHASE 7: Guaranteed Auto-Free-Memory Reclamation (Leak-Proof 24/7)
-            # ------------------------------------------------------------------
-            raw_findings.clear()
-            del raw_findings
-            self._clear_cycle_cache()
-            reclaim_rep = self.memory_reclaimer.reclaim(
-                reason=f"cycle_{cycle_no}_{outcome.status}",
-                entering_cooldown=entering_cooldown_reclaim,
-                sqlite_paths=(self.state_store.db_path, self.porter.ticket_store.db_path),
-                har_dir=self.captured_har_dir,
-                dry_run=False,
-            )
-            outcome.memory_reclaim = reclaim_rep.to_dict()
-            self.state_store.record_cycle(outcome, reclaim_dict=outcome.memory_reclaim)
-            self._write_status_snapshot(extra=outcome.to_dict())
+                    reclaim_rep = self.memory_reclaimer.reclaim(
+                        reason=f"cycle_{cycle_no}_{outcome.status}",
+                        entering_cooldown=entering_cooldown_reclaim,
+                        sqlite_paths=sqlite_targets,
+                        har_dir=self.captured_har_dir,
+                        cycle_output_dir=self.output_dir,
+                        dry_run=False,
+                    )
+                    outcome.memory_reclaim = reclaim_rep.to_dict()
+                self.state_store.record_cycle(outcome, reclaim_dict=outcome.memory_reclaim)
+                self._write_status_snapshot(extra=outcome.to_dict())
 
         return outcome.to_dict()
 
@@ -1595,6 +1704,7 @@ class Autonomous24x7Hunter:
 
     def start_background(self) -> Dict[str, Any]:
         """Starts the 24/7 loop in a managed background daemon thread (used by Mission Control UI)."""
+        self._validate_unattended_delivery_mode()
         with self._lock:
             if self.is_running():
                 return {"status": "already_running", **self.get_status()}

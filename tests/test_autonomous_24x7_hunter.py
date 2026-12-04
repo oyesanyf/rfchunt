@@ -6,9 +6,14 @@ CLI `hunt-24x7` / `reclaim-memory`, and MCP Tools.
 
 from __future__ import annotations
 
+import contextvars
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import threading
 import time
+from types import SimpleNamespace
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List
@@ -764,3 +769,596 @@ def test_background_thread_start_stop_and_submit_429_trips_breaker(tmp_path: Pat
     assert (time.monotonic() - t_stop) < 3.0
     assert h_bg.is_running() is False
     assert h_bg.get_status()["state"] == "STOPPED"
+
+
+def test_multi_program_rotation_reloads_queued_cooldown_drafts_without_stranding(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    fake_clock = {"t": 1_771_000_000.0}
+    submitted: List[tuple[str, str]] = []
+
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_mp"))
+    porter.api_client.submit_report_api = lambda d, **kw: (  # type: ignore[method-assign]
+        submitted.append((d.program_handle, d.draft_id)) or {"data": {"id": f"mp-{len(submitted)}"}}
+    )
+
+    # Pre-seed an unrelated unconfigured program 'gamma' in queued_cooldown; must NOT be submitted
+    # when config.programs is restricted to ["acme", "beta"].
+    gamma_port = porter.port_findings(
+        [_make_clean_runtime_finding("GAMMA-1", "src/gamma.py", 9, "Gamma Critical RCE")],
+        program_handle="gamma",
+        min_severity="high",
+        submit_api=False,
+        submit_if_no_violations=False,
+        strict_epistemic=True,
+        enforce_signal_filter=True,
+        cash_tune=True,
+        dry_run=False,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    gamma_draft_id = gamma_port["drafts"][0]["draft_id"]
+    porter.ticket_store.transition_state(gamma_draft_id, "queued_cooldown", reason="preexisting_gamma")
+
+    scanned_programs: List[str] = []
+
+    def _scan(**kwargs: Any) -> Dict[str, Any]:
+        prog = kwargs["program_handle"]
+        scanned_programs.append(prog)
+        if prog == "acme" and len(scanned_programs) == 1:
+            return {
+                "verified_exploits": [
+                    _make_clean_runtime_finding("ACME-1", "src/acme_a.py", 10, "Acme Critical SQLi"),
+                    _make_clean_runtime_finding("ACME-2", "src/acme_b.py", 20, "Acme Critical IDOR"),
+                ]
+            }
+        return {"verified_exploits": []}
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_mp"),
+        hackerone_output_dir=str(tmp_path / "h1_mp"),
+        programs=["acme", "beta"],
+        local_repos=[str(repo_dir)],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        submit_cooldown_sec=3600.0,
+        max_submissions_per_24h=5,
+        max_submissions_per_cycle=1,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (64.0, 48.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_scan,
+        clock_fn=lambda: fake_clock["t"],
+    )
+
+    # Cycle 1 rotates to 'acme': submits #1, queues #2 (for 'acme')
+    c1 = hunter.run_once()
+    assert c1["program_handle"] == "acme"
+    assert c1["submitted_count"] == 1
+    assert c1["queued_cooldown_count"] == 1
+    assert len(submitted) == 1
+    assert submitted[0][0] == "acme"
+
+    # Advance past cooldown; Cycle 2 rotates to 'beta' (0 new findings).
+    # Queued 'acme' draft MUST reload and submit immediately on Cycle 2 instead of being stranded!
+    fake_clock["t"] += 3610.0
+    c2 = hunter.run_once()
+    assert c2["program_handle"] == "beta"
+    assert c2["submitted_count"] == 1
+    assert len(submitted) == 2
+    assert submitted[1][0] == "acme"
+    assert submitted[0][1] != submitted[1][1]
+    assert all(prog != "gamma" for prog, _ in submitted)
+
+    # When config.programs is empty, _load_queued_cooldown_drafts(program_handles=None) loads ALL programs including 'gamma'
+    all_queued = hunter._load_queued_cooldown_drafts(program_handles=None)
+    assert any(d.program_handle == "gamma" and d.draft_id == gamma_draft_id for d, _, _ in all_queued)
+
+
+def test_force_ollama_context_thread_isolation_preserves_concurrent_paid_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.paid_model_provider import load_paid_model_config
+
+    monkeypatch.delenv("RFCHUNT_FORCE_OLLAMA", raising=False)
+    monkeypatch.delenv("RFCHUNT_USE_PAID_MODELS", raising=False)
+    env_file = tmp_path / ".env.local"
+    env_file.write_text("OPENAI_API_KEY=sk-test-thread-isolation-1234567890\n", encoding="utf-8")
+    assert load_paid_model_config(env_local_path=env_file).enabled is True
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    barrier_in = threading.Barrier(2)
+    barrier_out = threading.Barrier(2)
+    observed: Dict[str, Any] = {}
+
+    def _scan(**kwargs: Any) -> Dict[str, Any]:
+        # Inside 24/7 thread: force_ollama_context must disable paid routing without touching os.environ
+        cfg_inside = load_paid_model_config(env_local_path=env_file)
+        observed["inside_enabled"] = cfg_inside.enabled
+        observed["inside_reason"] = cfg_inside.reason
+        observed["inside_env_mutated"] = "RFCHUNT_FORCE_OLLAMA" in os.environ
+
+        # Propagated child thread (as in EnsembleOrchestrator) inherits force_ollama_context
+        child_ctx = contextvars.copy_context()
+        child_res: List[bool] = []
+        child_t = threading.Thread(
+            target=lambda: child_ctx.run(lambda: child_res.append(load_paid_model_config(env_local_path=env_file).enabled))
+        )
+        child_t.start()
+        child_t.join(timeout=3.0)
+        observed["child_enabled"] = child_res[0] if child_res else None
+
+        barrier_in.wait(timeout=5.0)
+        barrier_out.wait(timeout=5.0)
+        return {"verified_exploits": []}
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_thr"),
+        hackerone_output_dir=str(tmp_path / "h1_thr"),
+        programs=["acme"],
+        local_repos=[str(repo_dir)],
+        force_ollama=True,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_scan,
+    )
+
+    err_box: List[BaseException] = []
+
+    def _run_hunter() -> None:
+        try:
+            hunter.run_once()
+        except BaseException as exc:  # noqa: BLE001
+            err_box.append(exc)
+
+    t = threading.Thread(target=_run_hunter)
+    t.start()
+    try:
+        barrier_in.wait(timeout=5.0)
+        # Concurrent sibling thread MUST still see paid models enabled and zero os.environ mutation!
+        cfg_other = load_paid_model_config(env_local_path=env_file)
+        observed["other_thread_enabled"] = cfg_other.enabled
+        observed["other_thread_env_present"] = "RFCHUNT_FORCE_OLLAMA" in os.environ
+        barrier_out.wait(timeout=5.0)
+    finally:
+        t.join(timeout=5.0)
+
+    assert not err_box
+    assert observed["inside_enabled"] is False
+    assert observed["inside_reason"] == "forced_ollama"
+    assert observed["inside_env_mutated"] is False
+    assert observed["child_enabled"] is False
+    assert observed["other_thread_enabled"] is True
+    assert observed["other_thread_env_present"] is False
+    assert "RFCHUNT_FORCE_OLLAMA" not in os.environ
+    assert load_paid_model_config(env_local_path=env_file).enabled is True
+
+
+def test_unattended_browser_delivery_mode_deadlock_guard(tmp_path: Path) -> None:
+    # 1. Core Autonomous24x7Hunter refuses unattended auto_submit_clean + browser without wait_for_human_fn
+    cfg_bad = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_browser"),
+        hackerone_output_dir=str(tmp_path / "h1_browser"),
+        programs=["acme"],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="browser",
+        dry_run=False,
+    )
+    with pytest.raises(ValueError, match="delivery_mode='api'"):
+        Autonomous24x7Hunter(cfg_bad)
+
+    # 2. Dry-run plan reports auto_submit_armed=False and unattended_browser_auto_submit_blocked=True
+    cfg_dry = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_browser_dry"),
+        hackerone_output_dir=str(tmp_path / "h1_browser_dry"),
+        programs=["acme"],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="browser",
+        dry_run=True,
+    )
+    plan = Autonomous24x7Hunter(cfg_dry).build_dry_run_plan()
+    assert plan["auto_submit_armed"] is False
+    assert plan["unattended_browser_auto_submit_blocked"] is True
+
+    # 3. Providing explicit interactive wait_for_human_fn permits browser mode cleanly
+    hunter_interactive = Autonomous24x7Hunter(
+        cfg_bad,
+        wait_for_human_fn=lambda prompt: "",
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 140.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    assert hunter_interactive.run_once()["status"] == "completed"
+
+    # 4. Mission Control HTTP /api/daemon/start rejects unattended auto_submit_clean + browser with HTTP 400
+    orch = MissionControlOrchestrator(
+        reports_root=str(tmp_path / "mc_browser"),
+        db_path=str(tmp_path / "mc_browser.db"),
+    )
+    srv = MissionControlServer(host="127.0.0.1", port=0, orchestrator=orch)
+    host, port = srv.start_background()
+    try:
+        code, body = _http_json(
+            f"http://{host}:{port}/api/daemon/start",
+            method="POST",
+            headers={"X-RFCHunt-Token": srv.session_token},
+            payload={
+                "submission_mode": "auto_submit_clean",
+                "pre_authorized_submit": True,
+                "delivery_mode": "browser",
+                "dry_run": False,
+            },
+        )
+        assert code == 400
+        assert "delivery_mode='api'" in body["error"]
+    finally:
+        srv.stop()
+
+    # 5. CLI & MCP also fail closed for unattended browser auto-submit
+    with pytest.raises(ValueError, match="--submit-delivery api"):
+        main_swarm(
+            [
+                "hunt-24x7",
+                "--auto-submit-clean",
+                "--pre-authorized-submit",
+                "--submit-delivery",
+                "browser",
+                "--output-dir",
+                str(tmp_path / "cli_browser"),
+            ]
+        )
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_browser.db")) as mcp_srv:
+        with pytest.raises(ValueError, match="delivery_mode='api'"):
+            mcp_srv._execute_tool(
+                "run_autonomous_24x7_cycle",
+                {
+                    "submission_mode": "auto_submit_clean",
+                    "pre_authorized_submit": True,
+                    "delivery_mode": "browser",
+                    "dry_run": False,
+                    "output_dir": str(tmp_path / "mcp_browser_out"),
+                },
+            )
+
+
+def test_mission_control_start_daemon_24x7_cool_off_env_memory_overrides_and_proxy_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orch = MissionControlOrchestrator(
+        reports_root=str(tmp_path / "mc_opts"),
+        db_path=str(tmp_path / "mc_opts.db"),
+    )
+    srv = MissionControlServer(host="127.0.0.1", port=0, orchestrator=orch)
+    host, port = srv.start_background()
+    base = f"http://{host}:{port}"
+    tok_hdr = {"X-RFCHunt-Token": srv.session_token}
+    try:
+        # 1. RFCHUNT_HACKERONE_COOL_OFF=1 must block arming auto_submit_clean even if body cool_off_mode=False
+        monkeypatch.setenv("RFCHUNT_HACKERONE_COOL_OFF", "1")
+        code_cool, body_cool = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={
+                "submission_mode": "auto_submit_clean",
+                "pre_authorized_submit": True,
+                "cool_off_mode": False,
+                "dry_run": False,
+            },
+        )
+        assert code_cool == 403
+        assert "cool-off" in body_cool["error"].lower()
+
+        # 2. Caller-supplied memory_tier, ollama_unload_policy, and proxy_target must be respected
+        monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+        code_ok, plan = _http_json(
+            f"{base}/api/daemon/start",
+            method="POST",
+            headers=tok_hdr,
+            payload={
+                "programs": ["acme"],
+                "memory_tier": "workstation",
+                "ollama_unload_policy": "on_pressure",
+                "proxy_target": "http://127.0.0.1:8788",
+                "cycle_interval_sec": None,
+                "submit_cooldown_sec": None,
+                "dry_run": True,
+            },
+        )
+        assert code_ok == 202
+        assert plan["adaptive_memory_profile"]["tier"] == "workstation"
+        assert plan["adaptive_memory_profile"]["ollama_unload_policy"] == "on_pressure"
+        assert plan["surfaces"]["proxy_target"] == "http://127.0.0.1:8788"
+        assert plan["config"]["cycle_interval_sec"] == 300.0
+        assert plan["config"]["submit_cooldown_sec"] == 86400.0
+    finally:
+        srv.stop()
+
+
+def test_cli_hunt_24x7_combines_kitesurf_url_targets_and_guards_none_timing(tmp_path: Path) -> None:
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    ns_none = SimpleNamespace(
+        output_dir=str(tmp_path / "cli_none"),
+        dry_run=True,
+        as_json=False,
+        kitesurf_url="https://alpha.example.test/app",
+        targets=["https://alpha.example.test/app", "https://beta.example.test/api"],
+        cycle_interval_sec=None,
+        submit_cooldown_sec=None,
+    )
+    plan_none = cmd_hunt_24x7(ns_none, return_dict_only=True)
+    assert plan_none["surfaces"]["target_urls"] == [
+        "https://alpha.example.test/app",
+        "https://beta.example.test/api",
+    ]
+    assert plan_none["config"]["cycle_interval_sec"] == 300.0
+    assert plan_none["config"]["submit_cooldown_sec"] == 86400.0
+
+    # Explicit 0.0 must be preserved (not overwritten by defaults), and CSV string targets also work
+    ns_zero = SimpleNamespace(
+        output_dir=str(tmp_path / "cli_zero"),
+        dry_run=True,
+        as_json=False,
+        targets="https://c.example.test,https://d.example.test",
+        cycle_interval_sec=0.0,
+        submit_cooldown_sec=0.0,
+    )
+    plan_zero = cmd_hunt_24x7(ns_zero, return_dict_only=True)
+    assert plan_zero["surfaces"]["target_urls"] == ["https://c.example.test", "https://d.example.test"]
+    assert plan_zero["config"]["cycle_interval_sec"] == 0.0
+    assert plan_zero["config"]["submit_cooldown_sec"] == 0.0
+
+
+def test_live_loopback_proxy_har_capture_and_kitesurf_fallback_end_to_end(tmp_path: Path) -> None:
+    from engine.local_mitm_proxy import LocalRecordingMITMProxy
+
+    class _LoopbackAppHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = (
+                b"fetch('/api/admin/export?all=1'); "
+                b"const gh = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz'; "
+                b"console.log('" + self.path.encode("ascii", errors="ignore") + b"');"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackAppHandler)
+    app_port = int(httpd.server_address[1])
+    app_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    app_thread.start()
+
+    proxy = LocalRecordingMITMProxy(
+        host="127.0.0.1",
+        port=0,
+        keys_dir=tmp_path / "ca",
+        authorized=True,
+    )
+    proxy.start()
+    llm_saw_redacted: List[bool] = []
+
+    def _har_factory(**kwargs: Any) -> HarThreatHunter:
+        def _fake_llm(redacted_bundle: Dict[str, Any]) -> Dict[str, Any]:
+            blob = json.dumps(redacted_bundle)
+            llm_saw_redacted.append("ghp_1234567890" not in blob)
+            return {
+                "model": "qwen2.5:14b",
+                "summary": "Detected admin export API route in proxied JS",
+                "correlations": [
+                    {
+                        "rule_id": "HAR-LLM-PROXY-ADMIN",
+                        "title": "Admin Export Route Lead via Proxy HAR",
+                        "severity": "HIGH",
+                        "cwe": "CWE-284",
+                        "url": f"http://127.0.0.1:{app_port}/api/admin/export",
+                        "evidence": "Observed in proxied JS bundle",
+                    }
+                ],
+            }
+
+        return HarThreatHunter(
+            reports_dir=kwargs["reports_dir"],
+            scan_profile=kwargs["scan_profile"],
+            program_meta=kwargs.get("program_meta"),
+            policy_text=kwargs.get("policy_text") or "",
+            enable_rea=True,
+            enable_llm=True,
+            llm_analyzer_fn=_fake_llm,
+        )
+
+    try:
+        # 1. Direct loopback --proxy HAR capture -> HarThreatHunter (REA + redacted LLM)
+        cfg_proxy = Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_proxy"),
+            hackerone_output_dir=str(tmp_path / "h1_proxy"),
+            programs=["acme"],
+            proxy_target=proxy.proxy_url,
+            target_urls=[f"http://127.0.0.1:{app_port}/app.js"],
+            authorized=True,
+            enable_rea=True,
+            enable_har_llm=True,
+            submission_mode="draft_only",
+        )
+        h_proxy = Autonomous24x7Hunter(
+            cfg_proxy,
+            memory_reclaimer=MemoryReclaimer(
+                memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+                rss_probe_fn=lambda: 180.0,
+                os_trim_fn=lambda: (True, "mock"),
+            ),
+            rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+            har_hunter_factory=_har_factory,
+        )
+        res1 = h_proxy.run_once()
+        assert res1["status"] == "completed"
+        assert res1["har_files_hunted"] == 1
+        assert res1["har_findings_count"] >= 1
+        assert res1["submitted_count"] == 0
+        assert llm_saw_redacted == [True]
+        assert len(proxy.traffic_session.list_exchanges()) >= 1
+        assert list((tmp_path / "auto_proxy" / "captured_hars").glob("proxy_c1_*.har"))
+
+        # 2. Kitesurf CDP unavailable/failing -> automatically falls back to proxy HAR capture!
+        def _failing_kitesurf(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            raise ConnectionRefusedError("Kitesurf CDP unavailable")
+
+        cfg_fb = Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_proxy_fb"),
+            hackerone_output_dir=str(tmp_path / "h1_proxy_fb"),
+            programs=["acme"],
+            kitesurf_cdp="ws://127.0.0.1:9222/devtools/browser/offline",
+            proxy_target=proxy.proxy_url,
+            target_urls=[f"http://127.0.0.1:{app_port}/fallback.js"],
+            authorized=True,
+            enable_rea=True,
+            enable_har_llm=True,
+        )
+        h_fb = Autonomous24x7Hunter(
+            cfg_fb,
+            memory_reclaimer=MemoryReclaimer(
+                memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+                rss_probe_fn=lambda: 180.0,
+                os_trim_fn=lambda: (True, "mock"),
+            ),
+            rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+            kitesurf_crawl_fn=_failing_kitesurf,
+            har_hunter_factory=_har_factory,
+        )
+        res_fb = h_fb.run_once()
+        assert res_fb["status"] == "completed"
+        assert res_fb["kitesurf_urls_crawled"] == 0
+        assert res_fb["har_files_hunted"] == 1
+        assert res_fb["har_findings_count"] >= 1
+        assert llm_saw_redacted == [True, True]
+    finally:
+        proxy.stop()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_non_exception_cool_off_and_antibot_submit_response_trips_breaker_and_cooldown(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    cases = [
+        (
+            "cooloff_resp",
+            {
+                "submitted": False,
+                "status": "blocked_cool_off",
+                "notice": "Your account is currently in a cool-off period due to submission limit.",
+            },
+        ),
+        (
+            "captcha_resp",
+            {
+                "submitted": False,
+                "status": "paused_antibot",
+                "detail": "Cloudflare Turnstile CAPTCHA verification required before continuing.",
+            },
+        ),
+    ]
+    for slug, fake_resp in cases:
+        porter = HackerOnePorter(output_dir=str(tmp_path / f"h1_{slug}"))
+        porter.submit_draft_if_clean = lambda d, **kw: dict(fake_resp, draft_id=d.draft_id)  # type: ignore[method-assign]
+        cfg = Autonomous24x7Config(
+            output_dir=str(tmp_path / f"auto_{slug}"),
+            hackerone_output_dir=str(tmp_path / f"h1_{slug}"),
+            programs=["acme"],
+            local_repos=[str(repo_dir)],
+            submission_mode="auto_submit_clean",
+            pre_authorized_submit=True,
+            delivery_mode="api",
+            submit_cooldown_sec=7200.0,
+        )
+        hunter = Autonomous24x7Hunter(
+            cfg,
+            porter=porter,
+            memory_reclaimer=MemoryReclaimer(
+                memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+                rss_probe_fn=lambda: 150.0,
+                os_trim_fn=lambda: (True, "mock"),
+            ),
+            rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+            repo_scan_fn=lambda **kw: {
+                "verified_exploits": [_make_clean_runtime_finding(f"RT-{slug}", "src/api.py", 15, "Critical Auth Bypass")]
+            },
+        )
+        res = hunter.run_once()
+        assert res["status"] == "completed"
+        assert res["submitted_count"] == 0
+        assert res["violation_breaker_tripped"] is True
+        assert res["violation_breaker_reason"] == "live_cool_off_or_antibot_detected_during_submit"
+        assert res["state"] == "PAUSED_COOL_OFF"
+        assert res["cooldown_active"] is True
+        assert res["cooldown_remaining_sec"] == 7200.0
+        assert hunter.check_cooldown_status()["cooldown_active"] is True
+
+
+def test_paused_memory_pressure_does_not_double_reclaim_and_prunes_cycle_dirs(tmp_path: Path) -> None:
+    out_dir = tmp_path / "auto_memp"
+    out_dir.mkdir()
+    for i in range(1, 6):
+        cdir = out_dir / f"cycle_{i}_acme"
+        cdir.mkdir()
+        os.utime(cdir, (1000 + i * 10, 1000 + i * 10))
+
+    trim_calls: List[int] = []
+    ollama_calls: List[int] = []
+    reclaimer = MemoryReclaimer(
+        tier_override="standard",
+        cycle_output_dir=out_dir,
+        memory_probe_fn=lambda: (16.0, 0.3, 0.0),
+        rss_probe_fn=lambda: 500.0,
+        os_trim_fn=lambda: (trim_calls.append(1) or True, "mock_trim"),
+        ollama_unload_fn=lambda ep: (ollama_calls.append(1) or {"status": "unloaded", "unloaded_models": ["m1"]}),
+    )
+    cfg = Autonomous24x7Config(
+        output_dir=str(out_dir),
+        hackerone_output_dir=str(tmp_path / "h1_memp"),
+        programs=["acme"],
+        max_retained_cycle_dirs=2,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=reclaimer,
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+    )
+    res = hunter.run_once()
+    assert res["status"] == "paused_memory_pressure"
+    assert res["state"] == "PAUSED_MEMORY_PRESSURE"
+    # Preflight reclaimed once; finally MUST NOT double-reclaim!
+    assert len(trim_calls) == 1
+    assert len(ollama_calls) == 1
+    # Returned outcome dict must include populated memory_reclaim telemetry & pruned cycle dirs
+    assert res["memory_reclaim"]["status"] == "reclaimed"
+    assert res["memory_reclaim"]["cycle_dirs_pruned"] == 3
+    remaining = sorted(p.name for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("cycle_"))
+    assert remaining == ["cycle_4_acme", "cycle_5_acme"]

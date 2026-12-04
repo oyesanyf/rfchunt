@@ -877,6 +877,7 @@ class HarThreatHunter:
         policy_text: str = "",
         enable_rea: bool = True,
         enable_llm: bool = False,
+        force_ollama: bool = False,
         llm_analyzer_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> None:
         self.db = db
@@ -886,6 +887,7 @@ class HarThreatHunter:
         self.policy_text = policy_text or ""
         self.enable_rea = bool(enable_rea)
         self.enable_llm = bool(enable_llm)
+        self.force_ollama = bool(force_ollama)
         self.llm_analyzer_fn = llm_analyzer_fn
 
     def analyze_har(
@@ -1653,7 +1655,7 @@ class HarThreatHunter:
             try:
                 from fusion_engine import FusionArbiter
 
-                arbiter = FusionArbiter()
+                arbiter = FusionArbiter(force_ollama=self.force_ollama)
                 sys_prompt = (
                     "You are a defensive HTTP security analyst reviewing secret-redacted HAR telemetry. "
                     "Return JSON with keys: 'summary' (string) and 'correlations' (list of objects with "

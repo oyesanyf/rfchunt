@@ -36,6 +36,8 @@ Design & Security Invariants:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
@@ -44,7 +46,7 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlparse
 import httpx
 
@@ -534,6 +536,40 @@ def _parse_csv_models(raw: str) -> List[str]:
     return out
 
 
+_FORCE_OLLAMA_CTX: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
+    "rfchunt_force_ollama_ctx",
+    default=None,
+)
+
+
+def is_force_ollama_active(*, force_ollama: bool = False) -> bool:
+    """
+    Returns True when zero-cost local Ollama routing is forced for the current
+    execution context (explicit flag, thread/task-scoped `force_ollama_context`,
+    or `RFCHUNT_FORCE_OLLAMA` env var). Never mutates process-global `os.environ`.
+    """
+    if force_ollama:
+        return True
+    ctx_val = _FORCE_OLLAMA_CTX.get()
+    if ctx_val is not None:
+        return bool(ctx_val)
+    return _truthy(os.environ.get("RFCHUNT_FORCE_OLLAMA"))
+
+
+@contextmanager
+def force_ollama_context(enabled: bool = True) -> Iterator[None]:
+    """
+    Thread-safe and async-context-safe context manager that forces (or unforces)
+    local Ollama routing strictly inside the current thread/context without
+    mutating process-global `os.environ`.
+    """
+    token = _FORCE_OLLAMA_CTX.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _FORCE_OLLAMA_CTX.reset(token)
+
+
 def load_paid_model_config(
     *,
     env_local_path: Optional[UnionPath] = None,
@@ -546,7 +582,7 @@ def load_paid_model_config(
     nor `RFCHUNT_USE_PAID_MODELS=0` is set), returns `PaidModelConfig(enabled=True, ...)`
     so all RFCHunt LLM components bypass Ollama and invoke paid models directly.
     """
-    if force_ollama or _truthy(os.environ.get("RFCHUNT_FORCE_OLLAMA")):
+    if is_force_ollama_active(force_ollama=force_ollama):
         return PaidModelConfig(enabled=False, reason="forced_ollama")
 
     if _falsy(os.environ.get("RFCHUNT_USE_PAID_MODELS")):

@@ -177,19 +177,36 @@ class MissionControlOrchestrator:
         daemon_factory: Optional[Callable[[Any], Any]] = None,
     ) -> Dict[str, Any]:
         from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+        from engine.hackerone_porter import is_cool_off_env_enabled
 
         body = dict(payload or {})
         sub_mode = str(body.get("submission_mode") or "draft_only").strip().lower()
         pre_auth = bool(body.get("pre_authorized_submit", False))
-        cool_off = bool(body.get("cool_off_mode", False))
+        dry_run = bool(body.get("dry_run", False))
+        cool_off = bool(body.get("cool_off_mode", False) or is_cool_off_env_enabled())
+        delivery_mode = str(body.get("delivery_mode") or "api").strip().lower()
         if sub_mode == "auto_submit_clean" and not pre_auth:
             raise PermissionError(
                 "Refusing to arm 24/7 auto_submit_clean without explicit pre_authorized_submit=True."
             )
         if sub_mode == "auto_submit_clean" and cool_off:
             raise PermissionError(
-                "Refusing to arm 24/7 auto_submit_clean while cool_off_mode=True."
+                "Refusing to arm 24/7 auto_submit_clean while cool-off lock "
+                "(cool_off_mode=True or RFCHUNT_HACKERONE_COOL_OFF=1) is active."
             )
+        if sub_mode == "auto_submit_clean" and delivery_mode == "browser" and not dry_run:
+            raise ValueError(
+                "Unattended 24/7 auto_submit_clean in Mission Control cannot use delivery_mode='browser' "
+                "(browser sessions block on input() and would deadlock the background thread); "
+                "use delivery_mode='api' instead."
+            )
+
+        raw_interval = body.get("cycle_interval_sec")
+        cycle_interval_sec = 300.0 if raw_interval is None else float(raw_interval)
+        raw_cooldown = body.get("submit_cooldown_sec")
+        submit_cooldown_sec = 86400.0 if raw_cooldown is None else float(raw_cooldown)
+        req_tier = str(body.get("memory_tier") or "auto").strip().lower() or "auto"
+        req_unload = str(body.get("ollama_unload_policy") or "auto").strip().lower() or "auto"
 
         cfg = Autonomous24x7Config(
             output_dir=str(self.reports_root / "autonomous_24x7"),
@@ -198,6 +215,7 @@ class MissionControlOrchestrator:
             local_repos=[str(r).strip() for r in (body.get("local_repos") or []) if str(r).strip()],
             har_watch_dir=(str(body.get("har_watch_dir") or "").strip() or None),
             kitesurf_cdp=(str(body.get("kitesurf_cdp") or "").strip() or None),
+            proxy_target=(str(body.get("proxy_target") or "").strip() or None),
             target_urls=[str(u).strip() for u in (body.get("target_urls") or []) if str(u).strip()],
             authorized=bool(body.get("authorized", False)),
             enable_rea=bool(body.get("enable_rea", True)),
@@ -206,21 +224,38 @@ class MissionControlOrchestrator:
             cool_off_mode=cool_off,
             submission_mode=sub_mode,
             pre_authorized_submit=pre_auth,
-            delivery_mode=str(body.get("delivery_mode") or "api"),
+            delivery_mode=delivery_mode,
             max_cycles=int(body.get("max_cycles") or 0),
-            cycle_interval_sec=float(body.get("cycle_interval_sec", 300.0)),
-            submit_cooldown_sec=float(body.get("submit_cooldown_sec", 86400.0)),
+            cycle_interval_sec=cycle_interval_sec,
+            submit_cooldown_sec=submit_cooldown_sec,
             max_submissions_per_24h=int(body.get("max_submissions_per_24h") or 1),
-            memory_tier=str(body.get("memory_tier") or "auto"),
-            ollama_unload_policy=str(body.get("ollama_unload_policy") or "auto"),
-            dry_run=bool(body.get("dry_run", False)),
+            memory_tier=req_tier,
+            ollama_unload_policy=req_unload,
+            dry_run=dry_run,
         )
+
+        if req_tier != "auto" or req_unload != "auto":
+            daemon_reclaimer = MemoryReclaimer(
+                tier_override=cfg.memory_tier,
+                ollama_unload_policy=cfg.ollama_unload_policy,
+                ollama_endpoint=cfg.ollama_endpoint,
+                sqlite_paths=(self.db_path,),
+                har_dir=Path(cfg.output_dir) / "captured_hars",
+                cycle_output_dir=Path(cfg.output_dir),
+            )
+            daemon_reclaimer.register_cache_clearer(
+                "mission_control_bounded_buffers",
+                self._trim_in_memory_buffers,
+            )
+        else:
+            daemon_reclaimer = self.memory_reclaimer
+
         with self._lock:
             if self._daemon_24x7 is not None and self._daemon_24x7.is_running():
                 return {"status": "already_running", **self._daemon_24x7.get_status()}
             daemon = daemon_factory(cfg) if daemon_factory is not None else Autonomous24x7Hunter(
                 cfg,
-                memory_reclaimer=self.memory_reclaimer,
+                memory_reclaimer=daemon_reclaimer,
             )
             self._daemon_24x7 = daemon
             res = daemon.build_dry_run_plan() if cfg.dry_run else daemon.start_background()

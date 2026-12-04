@@ -1763,6 +1763,7 @@ class TerminatorMCPServer:
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
+                        "proxy_target": {"type": "string", "description": "Optional HTTP/HTTPS MITM proxy URL for live HAR capture (e.g. http://127.0.0.1:8788)"},
                         "target_urls": {"type": "array", "items": {"type": "string"}, "description": "Authorized target URLs for Kitesurf/proxy HAR capture"},
                         "authorized": {"type": "boolean", "default": False},
                         "enable_rea": {"type": "boolean", "default": True},
@@ -4055,6 +4056,7 @@ class TerminatorMCPServer:
             har_watch_dir = self._parse_strict_str(args, "har_watch_dir", None, allow_empty=True) or None
             har_path = self._parse_strict_str(args, "har_path", None, allow_empty=True) or None
             kitesurf_cdp = self._parse_strict_str(args, "kitesurf_cdp", None, allow_empty=True) or None
+            proxy_target = self._parse_strict_str(args, "proxy_target", None, allow_empty=True) or None
             target_urls = self._parse_str_list(args, "target_urls", None) or []
             authorized = bool(self._parse_strict_bool(args, "authorized", False))
             enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
@@ -4076,6 +4078,11 @@ class TerminatorMCPServer:
                 raise PermissionError("Refusing auto_submit_clean without pre_authorized_submit=True.")
             if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
                 raise PermissionError("Refusing auto_submit_clean while cool-off lock is active.")
+            if sub_mode == "auto_submit_clean" and delivery_mode.strip().lower() == "browser" and not dry_run:
+                raise ValueError(
+                    "Unattended 24/7 auto_submit_clean does not support delivery_mode='browser' "
+                    "(interactive input() deadlocks non-interactive MCP callers); use delivery_mode='api'."
+                )
 
             out_base = _Path(out_dir)
             cfg = Autonomous24x7Config(
@@ -4086,6 +4093,7 @@ class TerminatorMCPServer:
                 har_watch_dir=har_watch_dir,
                 har_files=[har_path] if har_path else [],
                 kitesurf_cdp=kitesurf_cdp,
+                proxy_target=proxy_target,
                 target_urls=target_urls,
                 authorized=authorized,
                 enable_rea=enable_rea,
@@ -4146,6 +4154,7 @@ class TerminatorMCPServer:
                     out_base / "autonomous_24x7" / "autonomous_24x7.db",
                 ),
                 har_dir=(out_base / "autonomous_24x7" / "captured_hars"),
+                cycle_output_dir=(out_base / "autonomous_24x7"),
             )
             rep = reclaimer.reclaim(
                 reason=reason,

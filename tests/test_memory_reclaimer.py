@@ -19,6 +19,7 @@ from engine.memory_reclaimer import (
     MemoryReclaimer,
     ReclaimPolicy,
     get_process_rss_mb,
+    prune_cycle_directories,
     prune_ephemeral_artifacts,
     shrink_sqlite_db,
 )
@@ -317,3 +318,117 @@ def test_real_os_rss_and_trim_do_not_crash() -> None:
     assert rep.status == "reclaimed"
     assert rep.after.process_rss_mb >= 0.0
     assert rep.duration_ms >= 0.0
+
+
+def test_prune_cycle_directories_bounded_tier_retention_symlinks_and_dry_run(tmp_path: Path) -> None:
+    # 1. Verify tier-adaptive cycle dir retention scales up on high-memory workstations
+    assert compute_adaptive_memory_profile(total_ram_gb=8.0, free_ram_gb=3.0)["max_retained_cycle_dirs"] == 5
+    assert compute_adaptive_memory_profile(total_ram_gb=16.0, free_ram_gb=10.0)["max_retained_cycle_dirs"] == 12
+    assert compute_adaptive_memory_profile(total_ram_gb=32.0, free_ram_gb=24.0)["max_retained_cycle_dirs"] == 25
+    assert compute_adaptive_memory_profile(total_ram_gb=128.0, free_ram_gb=96.0)["max_retained_cycle_dirs"] == 40
+
+    out_dir = tmp_path / "auto24"
+    out_dir.mkdir()
+    same_ts = time.time() - 100.0
+    # Create cycle_1..cycle_12 with identical mtime to test numeric cycle index tie-breaking (cycle_12 > cycle_2)
+    for idx in range(1, 13):
+        cdir = out_dir / f"cycle_{idx}_acme"
+        cdir.mkdir()
+        (cdir / "report.json").write_text("{}", encoding="utf-8")
+        os.utime(cdir, (same_ts, same_ts))
+
+    # Non-cycle directories and matching-prefix regular files must never be touched
+    for keep_sub in ("captured_hars", "queued_drafts", "har_reports"):
+        d = out_dir / keep_sub
+        d.mkdir()
+        (d / "keep.txt").write_text("ok", encoding="utf-8")
+    cycle_file = out_dir / "cycle_99_not_a_dir.txt"
+    cycle_file.write_text("keep", encoding="utf-8")
+
+    # Symlink refusal test (best-effort on Windows without SeCreateSymbolicLinkPrivilege)
+    external_target = tmp_path / "external_secret_dir"
+    external_target.mkdir()
+    (external_target / "important.txt").write_text("do-not-delete", encoding="utf-8")
+    symlink_created = False
+    symlink_path = out_dir / "cycle_0_symlink"
+    try:
+        os.symlink(external_target, symlink_path, target_is_directory=True)
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        symlink_created = False
+
+    # Protected OS dirs & traversal prefixes always refused
+    sys_path = Path("C:/Windows") if os.name == "nt" else Path("/etc")
+    assert prune_cycle_directories(sys_path, max_retained_dirs=0, dry_run=False) == 0
+    assert prune_cycle_directories(out_dir, max_retained_dirs=0, prefix="../", dry_run=False) == 0
+
+    # Dry-run counts 9 excess dirs without deleting anything
+    pol = ReclaimPolicy.for_hardware(total_ram_gb=32.0, free_ram_gb=24.0, max_retained_cycle_dirs=3)
+    rec = MemoryReclaimer(
+        policy=pol,
+        cycle_output_dir=out_dir,
+        memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+        rss_probe_fn=lambda: 200.0,
+        os_trim_fn=lambda: (True, "mock"),
+    )
+    dry_rep = rec.reclaim(reason="test_cycle_dry", dry_run=True)
+    assert dry_rep.cycle_dirs_pruned == 9
+    assert len([p for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("cycle_") and not p.is_symlink()]) == 12
+
+    # Real reclaim prunes oldest 9 and retains cycle_10, cycle_11, cycle_12
+    real_rep = rec.reclaim(reason="test_cycle_real", dry_run=False)
+    assert real_rep.cycle_dirs_pruned == 9
+    remaining = sorted(p.name for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("cycle_") and not p.is_symlink())
+    assert remaining == ["cycle_10_acme", "cycle_11_acme", "cycle_12_acme"]
+    for keep_sub in ("captured_hars", "queued_drafts", "har_reports"):
+        assert (out_dir / keep_sub / "keep.txt").is_file()
+    assert cycle_file.is_file()
+    if symlink_created:
+        assert symlink_path.is_symlink()
+        assert (external_target / "important.txt").is_file()
+
+
+def test_preflight_check_forwards_sqlite_har_and_cycle_output_dir(tmp_path: Path) -> None:
+    db_file = tmp_path / "pf.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t (x TEXT)")
+    conn.execute("INSERT INTO t VALUES ('a')")
+    conn.commit()
+    conn.close()
+
+    har_dir = tmp_path / "hars"
+    har_dir.mkdir()
+    for i in range(4):
+        p = har_dir / f"h{i}.har"
+        p.write_text("{}", encoding="utf-8")
+        os.utime(p, (1000 + i * 10, 1000 + i * 10))
+
+    cycle_root = tmp_path / "cycles"
+    cycle_root.mkdir()
+    for i in range(1, 5):
+        d = cycle_root / f"cycle_{i}_prog"
+        d.mkdir()
+        os.utime(d, (1000 + i * 10, 1000 + i * 10))
+
+    pol = ReclaimPolicy.for_hardware(
+        total_ram_gb=16.0,
+        free_ram_gb=10.0,
+        max_retained_har_files=2,
+        max_retained_cycle_dirs=2,
+    )
+    ram_seq = iter([(16.0, 2.6, 0.0), (16.0, 2.6, 0.0), (16.0, 9.0, 0.0)])
+    rec = MemoryReclaimer(
+        policy=pol,
+        memory_probe_fn=lambda: next(ram_seq, (16.0, 9.0, 0.0)),
+        rss_probe_fn=lambda: 250.0,
+        os_trim_fn=lambda: (True, "mock"),
+        ollama_unload_fn=lambda ep: {"status": "unloaded", "unloaded_models": []},
+    )
+    pf = rec.preflight_check(sqlite_paths=(db_file,), har_dir=har_dir, cycle_output_dir=cycle_root)
+    assert pf["status"] == "reclaimed_ok"
+    assert pf["can_proceed"] is True
+    rep = pf["reclaim_report"]
+    assert str(db_file) in rep["sqlite_dbs_trimmed"]
+    assert rep["har_files_pruned"] == 2
+    assert rep["cycle_dirs_pruned"] == 2

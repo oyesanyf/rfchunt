@@ -322,6 +322,80 @@ def prune_ephemeral_artifacts(
     return temp_pruned, har_pruned
 
 
+_CYCLE_DIR_NUM_RX = re.compile(r"^cycle_(\d+)(?:_|$)")
+
+
+def _cycle_dir_sort_key(path: Path, mtime: float) -> Tuple[float, int, str]:
+    m = _CYCLE_DIR_NUM_RX.match(path.name)
+    cycle_idx = int(m.group(1)) if m else -1
+    return (float(mtime), cycle_idx, path.name)
+
+
+def prune_cycle_directories(
+    cycle_root: Optional[Union[str, Path]],
+    *,
+    max_retained_dirs: int = 12,
+    prefix: str = "cycle_",
+    dry_run: bool = False,
+) -> int:
+    """
+    Safely prunes excess rotated 24/7 per-cycle scan output directories (`cycle_*`)
+    inside `cycle_root` so continuous multi-day operation cannot exhaust disk space.
+
+    Safety invariants:
+      - Refuses OS critical system paths, symlinks, and invalid prefixes (`/` / `\\` / `..`).
+      - Only removes regular subdirectories directly inside `cycle_root` whose basename
+        starts with `prefix` (`cycle_`), leaving `captured_hars/`, `queued_drafts/`,
+        `har_reports/`, and SQLite state files untouched.
+      - Always retains the newest `max_retained_dirs` directories (ordered by mtime with
+        numeric cycle index tie-breaker).
+      - Respects `dry_run=True` (counts candidates without touching disk).
+    """
+    if cycle_root is None or int(max_retained_dirs) < 0:
+        return 0
+    if not prefix or "/" in prefix or "\\" in prefix or ".." in prefix:
+        return 0
+
+    root_raw = Path(cycle_root)
+    if root_raw.is_symlink():
+        return 0
+    c_root = root_raw.resolve(strict=False)
+    if not c_root.is_dir() or _is_protected_system_path(c_root):
+        return 0
+
+    candidates: List[Tuple[Tuple[float, int, str], Path]] = []
+    try:
+        for child in list(c_root.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if not child.name.startswith(prefix):
+                continue
+            try:
+                resolved_child = child.resolve(strict=False)
+                if resolved_child == c_root or not resolved_child.is_relative_to(c_root):
+                    continue
+                mtime = float(child.stat().st_mtime)
+                candidates.append((_cycle_dir_sort_key(child, mtime), child))
+            except OSError:
+                continue
+    except OSError:
+        return 0
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    keep_n = max(0, int(max_retained_dirs))
+    pruned = 0
+    for _, stale_dir in candidates[keep_n:]:
+        if not dry_run:
+            try:
+                shutil.rmtree(stale_dir, ignore_errors=True)
+                if stale_dir.exists():
+                    continue
+            except OSError:
+                continue
+        pruned += 1
+    return pruned
+
+
 @dataclass
 class MemorySnapshot:
     timestamp: str
@@ -352,6 +426,7 @@ class ReclaimPolicy:
     num_parallel: int = 2
     recommended_qwen_model: str = "qwen2.5:7b"
     max_retained_har_files: int = 15
+    max_retained_cycle_dirs: int = 12
     max_cycle_history: int = 100
     max_mc_findings_per_lane: int = 1000
     temp_max_age_sec: float = 3600.0
@@ -367,6 +442,7 @@ class ReclaimPolicy:
         tier_override: Optional[str] = None,
         ollama_unload_policy: str = "auto",
         max_retained_har_files: Optional[int] = None,
+        max_retained_cycle_dirs: Optional[int] = None,
         allow_in_tests: bool = False,
     ) -> "ReclaimPolicy":
         prof = compute_adaptive_memory_profile(
@@ -397,6 +473,11 @@ class ReclaimPolicy:
                 if max_retained_har_files is not None
                 else int(prof["max_retained_har_files"])
             ),
+            max_retained_cycle_dirs=(
+                int(max_retained_cycle_dirs)
+                if max_retained_cycle_dirs is not None
+                else int(prof.get("max_retained_cycle_dirs", 12))
+            ),
             max_cycle_history=int(prof["max_cycle_history"]),
             max_mc_findings_per_lane=int(prof["max_mc_findings_per_lane"]),
         )
@@ -424,6 +505,7 @@ class ReclaimReport:
     ollama_unload_result: Dict[str, Any] = field(default_factory=dict)
     temp_items_pruned: int = 0
     har_files_pruned: int = 0
+    cycle_dirs_pruned: int = 0
     duration_ms: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -451,6 +533,7 @@ class MemoryReclaimer:
         temp_root: Optional[Union[str, Path]] = None,
         sqlite_paths: Sequence[Union[str, Path]] = (),
         har_dir: Optional[Union[str, Path]] = None,
+        cycle_output_dir: Optional[Union[str, Path]] = None,
         memory_probe_fn: Optional[Callable[[], Tuple[float, float, float]]] = None,
         rss_probe_fn: Optional[Callable[[], float]] = None,
         os_trim_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
@@ -469,6 +552,7 @@ class MemoryReclaimer:
         self.temp_root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
         self._sqlite_paths: List[Path] = [Path(p) for p in sqlite_paths if p]
         self.har_dir = Path(har_dir) if har_dir is not None else None
+        self.cycle_output_dir = Path(cycle_output_dir) if cycle_output_dir is not None else None
         self._cache_clearers: Dict[str, Callable[[], Any]] = {}
         self._reclaim_count: int = 0
         self._last_report: Optional[ReclaimReport] = None
@@ -567,6 +651,7 @@ class MemoryReclaimer:
         force_unload_ollama: bool = False,
         sqlite_paths: Sequence[Union[str, Path]] = (),
         har_dir: Optional[Union[str, Path]] = None,
+        cycle_output_dir: Optional[Union[str, Path]] = None,
         dry_run: bool = False,
         allow_in_tests: bool = False,
     ) -> ReclaimReport:
@@ -580,6 +665,7 @@ class MemoryReclaimer:
                 force=force_unload_ollama,
             )
             eff_har_dir = Path(har_dir) if har_dir is not None else self.har_dir
+            eff_cycle_dir = Path(cycle_output_dir) if cycle_output_dir is not None else self.cycle_output_dir
             all_dbs: List[Path] = list(dict.fromkeys([*self._sqlite_paths, *(Path(p) for p in sqlite_paths if p)]))
             clearers_snapshot = list(self._cache_clearers.items())
 
@@ -589,6 +675,11 @@ class MemoryReclaimer:
                     temp_max_age_sec=self.policy.temp_max_age_sec,
                     har_dir=eff_har_dir,
                     max_retained_har=self.policy.max_retained_har_files,
+                    dry_run=True,
+                )
+                cycle_cnt = prune_cycle_directories(
+                    eff_cycle_dir,
+                    max_retained_dirs=self.policy.max_retained_cycle_dirs,
                     dry_run=True,
                 )
                 rep = ReclaimReport(
@@ -609,6 +700,7 @@ class MemoryReclaimer:
                     ollama_unload_result={"status": "dry_run_planned" if want_unload else "dry_run_not_needed"},
                     temp_items_pruned=temp_cnt,
                     har_files_pruned=har_cnt,
+                    cycle_dirs_pruned=cycle_cnt,
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
                 return rep
@@ -660,12 +752,17 @@ class MemoryReclaimer:
                 except Exception as exc:
                     ollama_res = {"status": "error", "error": str(exc), "unloaded_models": []}
 
-            # Stage 5: Ephemeral temp dirs & excess HAR archive pruning
+            # Stage 5: Ephemeral temp dirs, excess HAR archives & old 24/7 cycle_* scan dirs
             temp_cnt, har_cnt = prune_ephemeral_artifacts(
                 temp_root=self.temp_root,
                 temp_max_age_sec=self.policy.temp_max_age_sec,
                 har_dir=eff_har_dir,
                 max_retained_har=self.policy.max_retained_har_files,
+                dry_run=False,
+            )
+            cycle_cnt = prune_cycle_directories(
+                eff_cycle_dir,
+                max_retained_dirs=self.policy.max_retained_cycle_dirs,
                 dry_run=False,
             )
 
@@ -694,6 +791,7 @@ class MemoryReclaimer:
                 ollama_unload_result=ollama_res,
                 temp_items_pruned=temp_cnt,
                 har_files_pruned=har_cnt,
+                cycle_dirs_pruned=cycle_cnt,
                 duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
             self._reclaim_count += 1
@@ -703,6 +801,9 @@ class MemoryReclaimer:
     def preflight_check(
         self,
         *,
+        sqlite_paths: Sequence[Union[str, Path]] = (),
+        har_dir: Optional[Union[str, Path]] = None,
+        cycle_output_dir: Optional[Union[str, Path]] = None,
         dry_run: bool = False,
         allow_in_tests: bool = False,
     ) -> Dict[str, Any]:
@@ -724,6 +825,9 @@ class MemoryReclaimer:
         reclaim_rep = self.reclaim(
             reason=f"preflight_{snap.pressure_level}_pressure",
             force_unload_ollama=(snap.pressure_level == "critical"),
+            sqlite_paths=sqlite_paths,
+            har_dir=har_dir,
+            cycle_output_dir=cycle_output_dir,
             dry_run=dry_run,
             allow_in_tests=allow_in_tests,
         )
@@ -752,6 +856,7 @@ class MemoryReclaimer:
         entering_cooldown: bool = False,
         sqlite_paths: Sequence[Union[str, Path]] = (),
         har_dir: Optional[Union[str, Path]] = None,
+        cycle_output_dir: Optional[Union[str, Path]] = None,
         dry_run: bool = False,
     ) -> Iterator[MemorySnapshot]:
         """Context manager guaranteeing automatic post-cycle memory reclamation even on errors."""
@@ -765,6 +870,7 @@ class MemoryReclaimer:
                     entering_cooldown=entering_cooldown,
                     sqlite_paths=sqlite_paths,
                     har_dir=har_dir,
+                    cycle_output_dir=cycle_output_dir,
                     dry_run=dry_run,
                 )
             except Exception as exc:
@@ -790,6 +896,7 @@ __all__ = [
     "ReclaimPolicy",
     "ReclaimReport",
     "get_process_rss_mb",
+    "prune_cycle_directories",
     "prune_ephemeral_artifacts",
     "shrink_sqlite_db",
     "trim_process_memory",

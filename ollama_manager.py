@@ -329,6 +329,7 @@ def compute_adaptive_memory_profile(
         unload_on_pressure = True
         ollama_keep_alive = "30m"
         max_retained_har = 50
+        max_retained_cycle_dirs = 40
         max_cycle_history = 200
         max_mc_findings_per_lane = 5000
     elif tier == "high_memory":
@@ -341,6 +342,7 @@ def compute_adaptive_memory_profile(
         unload_on_pressure = True
         ollama_keep_alive = "15m"
         max_retained_har = 30
+        max_retained_cycle_dirs = 25
         max_cycle_history = 150
         max_mc_findings_per_lane = 2500
     elif tier == "standard":
@@ -353,6 +355,7 @@ def compute_adaptive_memory_profile(
         unload_on_pressure = True
         ollama_keep_alive = "5m"
         max_retained_har = 15
+        max_retained_cycle_dirs = 12
         max_cycle_history = 100
         max_mc_findings_per_lane = 1000
     else:
@@ -365,6 +368,7 @@ def compute_adaptive_memory_profile(
         unload_on_pressure = True
         ollama_keep_alive = "0"
         max_retained_har = 8
+        max_retained_cycle_dirs = 5
         max_cycle_history = 50
         max_mc_findings_per_lane = 400
 
@@ -384,6 +388,7 @@ def compute_adaptive_memory_profile(
         "unload_ollama_on_pressure": unload_on_pressure,
         "ollama_keep_alive": ollama_keep_alive,
         "max_retained_har_files": max_retained_har,
+        "max_retained_cycle_dirs": max_retained_cycle_dirs,
         "max_cycle_history": max_cycle_history,
         "max_mc_findings_per_lane": max_mc_findings_per_lane,
     }

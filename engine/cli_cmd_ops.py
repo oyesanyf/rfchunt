@@ -2269,6 +2269,7 @@ def cmd_reclaim_memory(args: Any, *, return_dict_only: bool = False) -> Dict[str
         ollama_unload_policy=unload_pol,
         sqlite_paths=db_candidates,
         har_dir=(out_root / "autonomous_24x7" / "captured_hars"),
+        cycle_output_dir=(out_root / "autonomous_24x7"),
     )
     report = reclaimer.reclaim(
         reason="cli_reclaim_memory",
@@ -2298,7 +2299,7 @@ def cmd_reclaim_memory(args: Any, *, return_dict_only: bool = False) -> Dict[str
     print(f"  Host RAM / VRAM   : free={after.get('free_ram_gb')} / {after.get('total_ram_gb')} GB | free_vram={after.get('free_vram_mb')} MB")
     print(f"  Process RSS       : {before.get('process_rss_mb')} MB -> {after.get('process_rss_mb')} MB (reclaimed={report.get('reclaimed_rss_mb')} MB)")
     print(f"  GC / OS Trim      : gc_objects={report.get('gc_collected_objects')} | os_trim={report.get('os_trim_applied')} ({report.get('os_trim_method')})")
-    print(f"  SQLite / Temp/HAR : dbs_trimmed={len(report.get('sqlite_dbs_trimmed') or [])} | temp_pruned={report.get('temp_items_pruned')} | har_pruned={report.get('har_files_pruned')}")
+    print(f"  SQLite / Pruned   : dbs_trimmed={len(report.get('sqlite_dbs_trimmed') or [])} | temp_pruned={report.get('temp_items_pruned')} | har_pruned={report.get('har_files_pruned')} | cycle_dirs_pruned={report.get('cycle_dirs_pruned', 0)}")
     print(f"  Ollama Unload     : triggered={report.get('ollama_unload_triggered')} | result={(report.get('ollama_unload_result') or {}).get('status')}")
     print("=" * 78 + "\n")
     return payload
@@ -2320,6 +2321,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     auto_submit = bool(getattr(args, "auto_submit_clean", False))
     pre_auth = bool(getattr(args, "pre_authorized_submit", False))
     sub_mode = "auto_submit_clean" if auto_submit else "draft_only"
+    delivery_mode = str(getattr(args, "submit_delivery", "api") or "api").strip().lower()
 
     if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
         raise PermissionError(
@@ -2329,19 +2331,40 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         raise PermissionError(
             "Refusing 24/7 --auto-submit-clean while cool-off lock (--hackerone-cool-off / RFCHUNT_HACKERONE_COOL_OFF=1) is active."
         )
+    if sub_mode == "auto_submit_clean" and delivery_mode == "browser" and not dry_run:
+        raise ValueError(
+            "Unattended 24/7 --auto-submit-clean does not support --submit-delivery browser "
+            "(interactive input() would deadlock the daemon); use --submit-delivery api."
+        )
 
     raw_prog = str(getattr(args, "hackerone_program", "") or "").strip()
     programs = [p.strip() for p in raw_prog.split(",") if p.strip()] if raw_prog else []
 
+    raw_target_arg = str(getattr(args, "target_arg", None) or "").strip()
     local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+    if not local_repo and raw_target_arg and not raw_target_arg.lower().startswith(("http://", "https://")) and Path(raw_target_arg).exists():
+        local_repo = raw_target_arg
     local_repos = [str(local_repo)] if local_repo else []
 
     har_files = [str(getattr(args, "har_path"))] if getattr(args, "har_path", None) else []
     target_urls: List[str] = []
-    if getattr(args, "kitesurf_url", None):
-        target_urls.append(str(args.kitesurf_url))
-    elif getattr(args, "targets", None):
-        target_urls.extend(str(t) for t in args.targets if str(t).strip())
+    seen_target_urls: set[str] = set()
+    ks_url = str(getattr(args, "kitesurf_url", None) or "").strip()
+    if ks_url:
+        target_urls.append(ks_url)
+        seen_target_urls.add(ks_url)
+    if raw_target_arg.lower().startswith(("http://", "https://")) and raw_target_arg not in seen_target_urls:
+        target_urls.append(raw_target_arg)
+        seen_target_urls.add(raw_target_arg)
+    raw_targets = getattr(args, "targets", None)
+    if isinstance(raw_targets, str):
+        parsed_targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
+    else:
+        parsed_targets = [str(t or "").strip() for t in (raw_targets or []) if str(t or "").strip()]
+    for clean_t in parsed_targets:
+        if clean_t and clean_t not in seen_target_urls:
+            target_urls.append(clean_t)
+            seen_target_urls.add(clean_t)
 
     policy_text = ""
     policy_file = getattr(args, "hackerone_policy_file", None)
@@ -2350,6 +2373,10 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
 
     raw_har_llm = getattr(args, "har_llm", None)
     eff_har_llm = bool(getattr(args, "fusion", True)) if raw_har_llm is None else bool(raw_har_llm)
+    raw_cycle_interval = getattr(args, "cycle_interval_sec", None)
+    cycle_interval_sec = 300.0 if raw_cycle_interval is None else float(raw_cycle_interval)
+    raw_submit_cooldown = getattr(args, "submit_cooldown_sec", None)
+    submit_cooldown_sec = 86400.0 if raw_submit_cooldown is None else float(raw_submit_cooldown)
 
     cfg = Autonomous24x7Config(
         output_dir=str(out_base / "autonomous_24x7"),
@@ -2379,10 +2406,10 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         save_draft_on_site=bool(getattr(args, "hackerone_save_site_draft", False)),
         submission_mode=sub_mode,
         pre_authorized_submit=pre_auth,
-        delivery_mode=str(getattr(args, "submit_delivery", "api") or "api"),
+        delivery_mode=delivery_mode,
         max_cycles=int(getattr(args, "max_cycles", 0) or 0),
-        cycle_interval_sec=float(getattr(args, "cycle_interval_sec", 300.0)),
-        submit_cooldown_sec=float(getattr(args, "submit_cooldown_sec", 86400.0)),
+        cycle_interval_sec=cycle_interval_sec,
+        submit_cooldown_sec=submit_cooldown_sec,
         max_submissions_per_24h=int(getattr(args, "max_submissions_24h", 1) or 1),
         memory_tier=str(getattr(args, "memory_tier", "auto") or "auto"),
         ollama_unload_policy=str(getattr(args, "ollama_unload_policy", "auto") or "auto"),
