@@ -2266,3 +2266,486 @@ def test_sqlite_connections_closed_processed_hars_bounded_and_har_arbiter_closed
         write_reports=False,
     )
     assert closed_flags == [True]
+
+
+def _init_git_repo(repo_dir: Path, filename: str = "app.py", content: str = "print('v1')\n") -> str:
+    import subprocess
+
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    kw: Dict[str, Any] = {
+        "cwd": str(repo_dir),
+        "capture_output": True,
+        "text": True,
+        "check": True,
+        "shell": False,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    subprocess.run(["git", "init"], **kw)
+    subprocess.run(["git", "config", "user.name", "RFCHunt Test"], **kw)
+    subprocess.run(["git", "config", "user.email", "test@rfchunt.local"], **kw)
+    target_file = repo_dir / filename
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "."], **kw)
+    subprocess.run(["git", "commit", "-m", f"add {filename}"], **kw)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], **kw).stdout.strip()
+    return sha
+
+
+def _commit_git_change(repo_dir: Path, filename: str, content: str) -> str:
+    import subprocess
+
+    kw: Dict[str, Any] = {
+        "cwd": str(repo_dir),
+        "capture_output": True,
+        "text": True,
+        "check": True,
+        "shell": False,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    target_file = repo_dir / filename
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "."], **kw)
+    subprocess.run(["git", "commit", "-m", f"update {filename}"], **kw)
+    return subprocess.run(["git", "rev-parse", "HEAD"], **kw).stdout.strip()
+
+
+def test_violation_cooldown_continues_hunting_stages_drafts_and_auto_resumes_submission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+    targets_dir = tmp_path / "targets"
+    repo_a = targets_dir / "repo_a"
+    repo_b = targets_dir / "repo_b"
+    _init_git_repo(repo_a, "a.py", "x = 1\n")
+    _init_git_repo(repo_b, "b.py", "y = 2\n")
+
+    now = [1_700_000_000.0]
+    rl_state = {"violation": True}
+    submitted_ids: List[str] = []
+
+    def _fake_rl_sync(**kw: Any) -> Dict[str, Any]:
+        if rl_state["violation"]:
+            return {
+                "status": "ok",
+                "outcomes": [
+                    {
+                        "outcome": "not_applicable",
+                        "report_id": "#4270000",
+                        "subject": "HackerOne submission limit cool-off active",
+                    }
+                ],
+                "priors": {},
+            }
+        return {"status": "ok", "outcomes": [], "priors": {}}
+
+    def _fake_scan(repo: str, **kw: Any) -> Dict[str, Any]:
+        rname = Path(repo).name
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    f"RT-{rname}",
+                    f"{rname}/auth.py",
+                    10,
+                    f"Critical Unauthenticated Auth Bypass in {rname}",
+                )
+            ]
+        }
+
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1"))
+
+    def _fake_submit(draft: Any, **kw: Any) -> Dict[str, Any]:
+        submitted_ids.append(draft.draft_id)
+        return {
+            "submitted": True,
+            "remote_id": f"H1-{len(submitted_ids)}",
+            "draft_id": draft.draft_id,
+            "program_handle": draft.program_handle,
+            "status": "submitted",
+        }
+
+    porter.submit_draft_if_clean = _fake_submit  # type: ignore[method-assign]
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto"),
+        hackerone_output_dir=str(tmp_path / "h1"),
+        programs=["acme"],
+        targets_dir=str(targets_dir),
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        cycle_interval_sec=300.0,
+        burst_interval_sec=5.0,
+        submit_cooldown_sec=86400.0,
+        violation_cooldown_sec=1800.0,
+        auto_resume_after_violation_cooldown=True,
+        intelligent_continuation=True,
+        unchanged_repo_cooldown_sec=3600.0,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=_fake_rl_sync,
+        repo_scan_fn=_fake_scan,
+        clock_fn=lambda: now[0],
+        sleep_fn=lambda s: None,
+    )
+
+    # Cycle 1: Violation breaker trips -> blocks submit, stages draft A in held_cool_off,
+    # and schedules immediate continuation onto remaining unscanned repo B.
+    c1 = hunter.run_once()
+    assert c1["status"] == "completed"
+    assert c1["state"] == "PAUSED_COOL_OFF"
+    assert c1["violation_breaker_tripped"] is True
+    assert c1["submitted_count"] == 0
+    assert c1["queued_cooldown_count"] == 1
+    assert c1["selection_reason"] == "unscanned_repo"
+    assert c1["continuation_decision"]["next_action"] == "continue_hunting_during_violation_cooldown"
+    assert c1["continuation_decision"]["next_sleep_sec"] == 5.0
+    assert c1["continuation_decision"]["violation_cooldown_remaining_sec"] == 1800.0
+
+    # Cycle 2 (t + 60s, still inside violation cooldown): RL sync clean, breaker MUST stay
+    # tripped, hunter still audits repo B and stages clean draft B in held_cool_off.
+    now[0] += 60.0
+    rl_state["violation"] = False
+    c2 = hunter.run_once()
+    assert c2["state"] == "PAUSED_COOL_OFF"
+    assert c2["violation_breaker_tripped"] is True
+    assert c2["submitted_count"] == 0
+    assert c2["selection_reason"] == "unscanned_repo"
+    assert Path(c2["local_repo"]).name != Path(c1["local_repo"]).name
+    assert c2["queued_cooldown_count"] == 1
+    assert c2["continuation_decision"]["next_action"] == "wait_violation_cooldown_and_continue"
+    assert len(list(hunter.queued_drafts_dir.glob("*.json"))) == 2
+
+    # Cycle 3 (t + 1900s, past violation cooldown, but RL sync STILL reports violation):
+    # Breaker must NOT auto-resume and must refresh violation cooldown.
+    now[0] += 1840.0
+    rl_state["violation"] = True
+    c3 = hunter.run_once()
+    assert c3["state"] == "PAUSED_COOL_OFF"
+    assert c3["violation_breaker_tripped"] is True
+    assert c3["submitted_count"] == 0
+    assert c3["continuation_decision"]["violation_breaker_auto_resumed"] is False
+    assert c3["continuation_decision"]["violation_cooldown_remaining_sec"] == 1800.0
+
+    # Cycle 4 (t + 3800s, past refreshed cooldown & RL sync clean, BUT operator env lock active):
+    # Must stay paused while RFCHUNT_HACKERONE_COOL_OFF=1 is set.
+    now[0] += 1900.0
+    rl_state["violation"] = False
+    monkeypatch.setenv("RFCHUNT_HACKERONE_COOL_OFF", "1")
+    c4 = hunter.run_once()
+    assert c4["state"] == "PAUSED_COOL_OFF"
+    assert c4["violation_breaker_tripped"] is True
+    assert c4["submitted_count"] == 0
+    assert c4["continuation_decision"]["violation_breaker_auto_resumed"] is False
+
+    # Cycle 5 (t + 3860s, operator env lock cleared, RL sync clean, past violation cooldown):
+    # Autonomously clears violation breaker, reloads held_cool_off drafts, submits 1 cleanly,
+    # and keeps the second held draft queued in cooldown!
+    now[0] += 60.0
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+    c5 = hunter.run_once()
+    assert c5["status"] == "completed"
+    assert c5["violation_breaker_tripped"] is False
+    assert c5["continuation_decision"]["violation_breaker_auto_resumed"] is True
+    assert c5["submitted_count"] == 1
+    assert c5["queued_cooldown_count"] == 1
+    assert c5["state"] == "COOLDOWN"
+    assert len(submitted_ids) == 1
+
+
+def test_antibot_captcha_breaker_never_auto_resumes_unattended(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    now = [1_700_100_000.0]
+    submit_mode = {"antibot": True}
+
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1"))
+
+    def _fake_submit(draft: Any, **kw: Any) -> Dict[str, Any]:
+        if submit_mode["antibot"]:
+            return {
+                "submitted": False,
+                "status": "paused_antibot",
+                "detail": "Cloudflare Turnstile CAPTCHA verification required before continuing.",
+                "draft_id": draft.draft_id,
+            }
+        return {
+            "submitted": True,
+            "remote_id": "H1-AFTER-HUMAN",
+            "draft_id": draft.draft_id,
+            "program_handle": draft.program_handle,
+            "status": "submitted",
+        }
+
+    porter.submit_draft_if_clean = _fake_submit  # type: ignore[method-assign]
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto"),
+        hackerone_output_dir=str(tmp_path / "h1"),
+        programs=["acme"],
+        local_repos=[str(repo_dir)],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        submit_cooldown_sec=3600.0,
+        violation_cooldown_sec=3600.0,
+        auto_resume_after_violation_cooldown=True,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=lambda **kw: {
+            "verified_exploits": [_make_clean_runtime_finding("RT-AB", "src/auth.py", 12, "Critical Auth Bypass")]
+        },
+        clock_fn=lambda: now[0],
+    )
+
+    c1 = hunter.run_once()
+    assert c1["violation_breaker_tripped"] is True
+    assert c1["submitted_count"] == 0
+    assert c1["state"] == "PAUSED_COOL_OFF"
+
+    # Even well past cooldown, an anti-bot/CAPTCHA challenge MUST NEVER auto-resume unattended
+    now[0] += 100_000.0
+    submit_mode["antibot"] = False
+    c2 = hunter.run_once()
+    assert c2["violation_breaker_tripped"] is True
+    assert c2["submitted_count"] == 0
+    assert c2["continuation_decision"]["violation_breaker_auto_resumed"] is False
+
+    # Manual operator reset clears the anti-bot lock and resumes cleanly
+    hunter.reset_violation_breaker("human_verified")
+    c3 = hunter.run_once()
+    assert c3["violation_breaker_tripped"] is False
+    assert c3["submitted_count"] == 1
+
+
+def test_intelligent_multi_repo_targets_dir_git_head_and_adaptive_pacing(tmp_path: Path) -> None:
+    targets_dir = tmp_path / "targets"
+    alpha = targets_dir / "alpha"
+    beta = targets_dir / "beta"
+    scratch = targets_dir / "notes"
+    scratch.mkdir(parents=True)
+    (scratch / "readme.txt").write_text("not a git repo", encoding="utf-8")
+
+    sha_a1 = _init_git_repo(alpha, "main.py", "print('a1')\n")
+    _init_git_repo(beta, "main.py", "print('b1')\n")
+
+    now = [1_700_200_000.0]
+    sleeps: List[float] = []
+    scanned_repos: List[str] = []
+
+    def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    def _fake_scan(repo: str, **kw: Any) -> Dict[str, Any]:
+        scanned_repos.append(Path(repo).name)
+        return {"verified_exploits": [], "findings": []}
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto"),
+        hackerone_output_dir=str(tmp_path / "h1"),
+        programs=["chia_network"],
+        targets_dir=str(targets_dir),
+        max_cycles=3,
+        cycle_interval_sec=120.0,
+        burst_interval_sec=5.0,
+        max_idle_interval_sec=600.0,
+        unchanged_repo_cooldown_sec=3600.0,
+        intelligent_continuation=True,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_fake_scan,
+        clock_fn=lambda: now[0],
+        sleep_fn=_fake_sleep,
+    )
+
+    discovered = hunter._discover_repos_for_hunt()
+    assert sorted(Path(p).name for p in discovered) == ["alpha", "beta"]
+
+    res = hunter.run_forever()
+    cycles = res["recent_cycles"]
+    assert len(cycles) == 3
+    assert scanned_repos == ["alpha", "beta"]
+    assert cycles[0]["selection_reason"] == "unscanned_repo"
+    assert cycles[1]["selection_reason"] == "unscanned_repo"
+    assert cycles[2]["selection_reason"] == "all_repos_unchanged_idle"
+    assert cycles[2]["local_repo"] == ""
+    assert cycles[2]["continuation_decision"]["next_action"] == "wait_for_changes"
+    # Cycle 1 burst-paced onto pending beta (5s); Cycle 2 normal interval (120s)
+    assert sleeps == [5.0, 120.0]
+
+    # Push a new commit to alpha -> Cycle 4 immediately detects new_commit_detected!
+    sha_a2 = _commit_git_change(alpha, "main.py", "print('a2')\n")
+    assert sha_a2 != sha_a1
+    c4 = hunter.run_once()
+    assert c4["selection_reason"] == "new_commit_detected"
+    assert Path(c4["local_repo"]).name == "alpha"
+    assert c4["repo_commit_sha"] == sha_a2
+
+
+def test_hackerone_test_fixture_phi_fp_filter_and_commit_finding_dedup_with_epistemic_upgrade(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "chia_like"
+    _init_git_repo(repo, "src/consensus.rs", "fn verify() {}\n")
+
+    phase = {"step": 1}
+
+    def _fake_scan(repo: str, **kw: Any) -> Dict[str, Any]:
+        phi_fp = {
+            "rule_id": "PHI-HIPAA-NPI",
+            "title": "PHI NPI match inside blockchain generator test fixture",
+            "severity": "CRITICAL",
+            "cwe": "CWE-359",
+            "file_path": "generator-tests/block-e5002df2.txt",
+            "line_number": 7,
+            "scanner": "PHIComplianceScanner",
+            "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+            "description": "10-digit mojo amount matched Luhn NPI regex in test fixture.",
+            "evidence": "1750000000",
+        }
+        if phase["step"] in (1, 2):
+            real_finding = _make_static_only_finding("REAL-CONSENSUS-1", "src/consensus.rs")
+            return {"findings": [phi_fp, real_finding], "verified_exploits": []}
+        # Step 3: exact same finding upgraded to PROVEN_RUNTIME -> must break through commit dedup!
+        upgraded = _make_clean_runtime_finding(
+            "REAL-CONSENSUS-1",
+            "src/consensus.rs",
+            18,
+            "Unverified static candidate without live runtime PoC",
+            severity="HIGH",
+            cwe="CWE-79",
+        )
+        return {"findings": [], "verified_exploits": [upgraded]}
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto"),
+        hackerone_output_dir=str(tmp_path / "h1"),
+        programs=["chia_network"],
+        local_repos=[str(repo)],
+        unchanged_repo_cooldown_sec=0.0,
+        dedup_seen_findings=True,
+        intelligent_continuation=True,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (32.0, 24.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **kw: {"status": "ok", "priors": {}},
+        repo_scan_fn=_fake_scan,
+    )
+
+    # Cycle 1: Lossless discovery (2 findings), PHI test-fixture suppressed from H1 drafting (1),
+    # only REAL-CONSENSUS-1 proceeds to HackerOne porting!
+    c1 = hunter.run_once()
+    assert c1["findings_discovered"] == 2
+    assert c1["suppressed_fp_count"] == 1
+    assert c1["repeat_findings_deduped"] == 0
+    assert c1["eligible_drafts_count"] == 1
+
+    # Cycle 2 (same git commit, same epistemic tier): REAL-CONSENSUS-1 is deduped cleanly!
+    phase["step"] = 2
+    c2 = hunter.run_once()
+    assert c2["findings_discovered"] == 2
+    assert c2["suppressed_fp_count"] == 1
+    assert c2["repeat_findings_deduped"] == 1
+    assert c2["eligible_drafts_count"] == 0
+
+    # Cycle 3 (same git commit, epistemic upgrade PROVEN_STATIC_INVARIANT -> PROVEN_RUNTIME):
+    # Breaks through dedup and produces a clean zero-violation draft!
+    phase["step"] = 3
+    c3 = hunter.run_once()
+    assert c3["repeat_findings_deduped"] == 0
+    assert c3["eligible_drafts_count"] == 1
+    assert c3["zero_violation_drafts_count"] == 1
+
+
+def test_cli_and_mcp_intelligent_continuation_and_violation_cooldown_parity(tmp_path: Path) -> None:
+    targets_dir = tmp_path / "targets"
+    _init_git_repo(targets_dir / "svc_a", "a.py", "a = 1\n")
+    _init_git_repo(targets_dir / "svc_b", "b.py", "b = 2\n")
+
+    # 1. CLI --autohunt parity
+    args = parse_swarm_arguments(
+        [
+            "--autohunt",
+            "--hackerone-program",
+            "chia_network",
+            "--targets-dir",
+            str(targets_dir),
+            "--violation-cooldown",
+            "1800",
+            "--burst-interval",
+            "3",
+            "--unchanged-repo-cooldown",
+            "900",
+            "--output-dir",
+            str(tmp_path / "cli_out"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    cli_res = cmd_hunt_24x7(args, return_dict_only=True)
+    assert isinstance(cli_res, dict)
+    assert cli_res["status"] == "dry_run_24x7_plan_ready"
+    ic_cli = cli_res["intelligent_continuation"]
+    assert ic_cli["enabled"] is True
+    assert ic_cli["auto_resume_after_violation_cooldown"] is True
+    assert ic_cli["violation_cooldown_sec"] == 1800.0
+    assert ic_cli["burst_interval_sec"] == 3.0
+    assert ic_cli["unchanged_repo_cooldown_sec"] == 900.0
+    assert sorted(Path(p).name for p in ic_cli["discovered_repos"]) == ["svc_a", "svc_b"]
+
+    # 2. MCP run_autonomous_24x7_cycle parity
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_parity.db")) as srv:
+        mcp_res = srv._execute_tool(
+            "run_autonomous_24x7_cycle",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(targets_dir),
+                "violation_cooldown_sec": 1800.0,
+                "auto_resume_after_violation_cooldown": True,
+                "intelligent_continuation": True,
+                "burst_interval_sec": 3.0,
+                "unchanged_repo_cooldown_sec": 900.0,
+                "output_dir": str(tmp_path / "mcp_out"),
+                "dry_run": True,
+            },
+        )
+    assert mcp_res["status"] == "dry_run_24x7_plan_ready"
+    ic_mcp = mcp_res["intelligent_continuation"]
+    assert ic_mcp["enabled"] is True
+    assert ic_mcp["auto_resume_after_violation_cooldown"] is True
+    assert ic_mcp["violation_cooldown_sec"] == 1800.0
+    assert sorted(Path(p).name for p in ic_mcp["discovered_repos"]) == ["svc_a", "svc_b"]

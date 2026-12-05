@@ -41,11 +41,14 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
@@ -86,6 +89,228 @@ _HTTP_429_RX = re.compile(
     r"(?:\bhttp\s*/?\s*(?:\d(?:\.\d)?\s+)?429\b|\"(?:http_)?status(?:_code)?\"\s*:\s*\"?429\"?|\bstatus[_\s]*code\s*[:=]\s*429\b)",
     re.IGNORECASE,
 )
+
+_PROJECT_ROOT_MARKERS: Tuple[str, ...] = (
+    ".git",
+    "pyproject.toml",
+    "setup.py",
+    "Cargo.toml",
+    "package.json",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "CMakeLists.txt",
+    "Makefile",
+)
+
+_SKIP_DISCOVERY_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "reports",
+        "logs",
+        ".pytest_cache",
+        ".mypy_cache",
+    }
+)
+
+_TEST_FIXTURE_PATH_RX = re.compile(
+    r"(?:^|[\\/])(?:tests?|__tests__|_tests|generator-tests|ff-tests|test-bundles|testdata|fixtures?|benchmarks?|corpus|mock_?data)(?:[\\/]|$)",
+    re.IGNORECASE,
+)
+
+_BLOCKCHAIN_NUMERIC_FP_RX = re.compile(
+    r"(?:CREATE_COIN|puzzle_hash|coin_id|spend_bundle|parent_coin|mojo|0x[0-9a-f]{16,}|\bph:\s*[0-9a-f]{32,})",
+    re.IGNORECASE,
+)
+
+_CLINICAL_PHI_CONTEXT_RX = re.compile(
+    r"(?:\bpatient\b|\bdiagnosis\b|\bicd-?10\b|\bmedical\s+record\b|\bhipaa\b|\bphysician\b|\bclinic\b|\bhospital\b|\bprescription\b)",
+    re.IGNORECASE,
+)
+
+_EPISTEMIC_ORDER: Dict[str, int] = {
+    "REFUTED": 0,
+    "UNRESOLVED": 1,
+    "LLM_HEURISTIC": 1,
+    "PROVEN_STATIC_INVARIANT": 2,
+    "PROVEN_RUNTIME": 3,
+}
+
+
+def _epistemic_rank(status: Any) -> int:
+    return int(_EPISTEMIC_ORDER.get(str(status or "UNRESOLVED").strip().upper(), 1))
+
+
+def _win_creation_flags() -> int:
+    if sys.platform == "win32":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
+def _get_git_head_sha(repo_path: Union[str, Path]) -> str:
+    """Safely returns the current git HEAD SHA for a git repository (empty string if non-git)."""
+    root = Path(repo_path)
+    if not root.is_dir() or not (root / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            shell=False,
+            creationflags=_win_creation_flags(),
+        )
+        if proc.returncode == 0:
+            sha = (proc.stdout or "").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
+                return sha.lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
+    """
+    Opt-in fast-forward-only git refresh for 24/7 target repos.
+    Skipped automatically when RFCHUNT_OFFLINE=1 or when repo_path is not a git repo.
+    Never uses shell=True.
+    """
+    root = Path(repo_path)
+    if not root.is_dir() or not (root / ".git").exists():
+        return False, ""
+    if str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() in ("1", "true", "yes"):
+        return False, _get_git_head_sha(root)
+    before = _get_git_head_sha(root)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "pull", "--ff-only", "--quiet"],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            shell=False,
+            creationflags=_win_creation_flags(),
+        )
+        after = _get_git_head_sha(root)
+        return (proc.returncode == 0 and bool(after) and after != before), after or before
+    except Exception:
+        return False, before
+
+
+def _is_repo_root_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    for marker in _PROJECT_ROOT_MARKERS:
+        if (path / marker).exists():
+            return True
+    return False
+
+
+def _discover_child_repos(parent: Path) -> List[str]:
+    if not parent.is_dir():
+        return []
+    found: List[str] = []
+    try:
+        for child in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if child.name.startswith(".") or child.name.lower() in _SKIP_DISCOVERY_DIRS:
+                continue
+            if _is_repo_root_dir(child):
+                found.append(str(child.resolve(strict=False)))
+    except OSError:
+        return []
+    return found
+
+
+def _discover_target_repos(
+    explicit_repos: Sequence[str],
+    targets_dir: Optional[str] = None,
+) -> List[str]:
+    """
+    Expands explicit comma-separated repos, auto-expands container directories holding 2+
+    child target repos (when the container itself is not a repo root), and discovers child
+    repositories inside `targets_dir`. Preserves deterministic order with deduplication.
+    """
+    raw_entries: List[str] = []
+    for item in explicit_repos or []:
+        for part in str(item or "").split(","):
+            clean = part.strip()
+            if clean:
+                raw_entries.append(clean)
+
+    discovered: List[str] = []
+    seen: set[str] = set()
+
+    def _add(path_str: str) -> None:
+        norm = str(Path(path_str).resolve(strict=False))
+        key = norm.lower() if sys.platform == "win32" else norm
+        if key not in seen:
+            seen.add(key)
+            discovered.append(norm)
+
+    for entry in raw_entries:
+        p = Path(entry)
+        if p.is_dir() and not _is_repo_root_dir(p):
+            children = _discover_child_repos(p)
+            if len(children) >= 2:
+                for c in children:
+                    _add(c)
+                continue
+        _add(entry)
+
+    if targets_dir and str(targets_dir).strip():
+        t_root = Path(str(targets_dir).strip())
+        if t_root.is_dir():
+            for child in _discover_child_repos(t_root):
+                _add(child)
+
+    return discovered
+
+
+def _is_hackerone_test_fixture_phi_fp(finding: Dict[str, Any], scan_profile: str) -> Optional[str]:
+    """
+    Under `scan_profile='hackerone'` ONLY, flags obvious numeric/blockchain test-fixture PHI
+    false positives (e.g., 10/16-digit coin amounts in `generator-tests/*.txt` triggering
+    Luhn NPI/PAN rules) so they are kept in lossless accounting (`dropped_count==0`) without
+    polluting HackerOne draft queues. Never runs under `scan_profile='general'`.
+    """
+    if str(scan_profile or "").strip().lower() != "hackerone":
+        return None
+    rule_id = str(finding.get("rule_id") or "").strip().upper()
+    if not (rule_id.startswith("PHI-HIPAA-") or rule_id.startswith("PHI-")):
+        return None
+    fpath = str(finding.get("file_path") or finding.get("file") or "").strip()
+    evidence = f"{finding.get('evidence', '')} {finding.get('title', '')} {finding.get('description', '')}"
+    if _TEST_FIXTURE_PATH_RX.search(fpath):
+        return "hackerone_test_fixture_phi_fp"
+    if _BLOCKCHAIN_NUMERIC_FP_RX.search(evidence) and not _CLINICAL_PHI_CONTEXT_RX.search(evidence):
+        return "hackerone_numeric_blockchain_phi_fp"
+    return None
+
+
+def _finding_dedup_key(program_handle: str, repo_key: str, finding: Dict[str, Any]) -> str:
+    """Stable cross-cycle finding fingerprint for intelligent continuation deduplication."""
+    raw_fp = str(finding.get("file_path") or finding.get("file") or "").replace("\\", "/").strip().lower()
+    if repo_key:
+        norm_repo = repo_key.replace("\\", "/").rstrip("/").lower()
+        if raw_fp.startswith(norm_repo + "/"):
+            raw_fp = raw_fp[len(norm_repo) + 1 :]
+    rule_id = str(finding.get("rule_id") or finding.get("rule") or "UNKNOWN").strip().upper()
+    cwe = str(finding.get("cwe") or "").strip().upper()
+    line_no = str(finding.get("line_number") or finding.get("line") or 0)
+    title_stub = re.sub(r"\s+", " ", str(finding.get("title") or "").strip().lower())[:80]
+    payload = f"{program_handle.lower()}|{repo_key.lower()}|{rule_id}|{cwe}|{raw_fp}|{line_no}|{title_stub}"
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:32]
 
 
 def _parse_duration_sec(raw: Any) -> float:
@@ -175,6 +400,7 @@ class Autonomous24x7Config:
     # Hunt targets & surfaces
     programs: List[str] = field(default_factory=list)
     local_repos: List[str] = field(default_factory=list)
+    targets_dir: Optional[str] = None
     har_watch_dir: Optional[str] = None
     har_files: List[str] = field(default_factory=list)
     kitesurf_cdp: Optional[str] = None
@@ -188,8 +414,20 @@ class Autonomous24x7Config:
     enable_har_llm: bool = True
     enable_phi_scan: bool = True
     enable_ensemble: bool = True
+    enable_deep_audit: bool = True
+    enable_poe_local_fallback: bool = True
     force_ollama: bool = True
     ollama_endpoint: str = OllamaLifecycleManager.DEFAULT_ENDPOINT
+
+    # Intelligent 24/7 continuation (git-HEAD freshness, UCB1 yield routing, dedup & adaptive pacing)
+    intelligent_continuation: bool = True
+    git_pull_targets: bool = False
+    unchanged_repo_cooldown_sec: float = 3600.0
+    burst_interval_sec: float = 5.0
+    max_idle_interval_sec: float = 1800.0
+    dedup_seen_findings: bool = True
+    violation_cooldown_sec: Optional[float] = None  # Defaults to submit_cooldown_sec when None
+    auto_resume_after_violation_cooldown: bool = True
 
     # HackerOne compliance & submission governance
     scan_profile: str = "hackerone"
@@ -250,6 +488,26 @@ class Autonomous24x7Config:
         self.max_consecutive_errors = max(0, int(self.max_consecutive_errors or 0))
         self.violation_breaker_threshold = max(1, int(self.violation_breaker_threshold or 1))
         self.memory_pressure_backoff_sec = max(0.0, float(self.memory_pressure_backoff_sec))
+        self.unchanged_repo_cooldown_sec = max(
+            0.0,
+            float(3600.0 if self.unchanged_repo_cooldown_sec is None else self.unchanged_repo_cooldown_sec),
+        )
+        self.burst_interval_sec = max(
+            0.0,
+            float(5.0 if self.burst_interval_sec is None else self.burst_interval_sec),
+        )
+        self.max_idle_interval_sec = max(
+            self.cycle_interval_sec,
+            float(1800.0 if self.max_idle_interval_sec is None else self.max_idle_interval_sec),
+        )
+        if self.violation_cooldown_sec is not None:
+            self.violation_cooldown_sec = max(0.0, float(self.violation_cooldown_sec))
+
+    @property
+    def effective_violation_cooldown_sec(self) -> float:
+        if self.violation_cooldown_sec is not None:
+            return max(0.0, float(self.violation_cooldown_sec))
+        return max(0.0, float(self.submit_cooldown_sec))
 
     def to_safe_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -267,7 +525,13 @@ class CycleOutcome:
     completed_at: str
     program_handle: str = ""
     local_repo: str = ""
+    repo_commit_sha: str = ""
+    selection_reason: str = ""
     findings_discovered: int = 0
+    deep_audit_findings_count: int = 0
+    poe_verified_count: int = 0
+    suppressed_fp_count: int = 0
+    repeat_findings_deduped: int = 0
     har_files_hunted: int = 0
     har_findings_count: int = 0
     kitesurf_urls_crawled: int = 0
@@ -283,6 +547,7 @@ class CycleOutcome:
     rl_sync_status: str = ""
     submissions: List[Dict[str, Any]] = field(default_factory=list)
     blocked_drafts: List[Dict[str, Any]] = field(default_factory=list)
+    continuation_decision: Dict[str, Any] = field(default_factory=dict)
     memory_preflight: Dict[str, Any] = field(default_factory=dict)
     memory_reclaim: Dict[str, Any] = field(default_factory=dict)
     error: str = ""
@@ -343,6 +608,7 @@ class Autonomous24x7StateStore:
                 last_error TEXT NOT NULL DEFAULT '',
                 last_submission_at TEXT NOT NULL DEFAULT '',
                 cooldown_until TEXT NOT NULL DEFAULT '',
+                violation_cooldown_until TEXT NOT NULL DEFAULT '',
                 violation_breaker_tripped INTEGER NOT NULL DEFAULT 0,
                 violation_breaker_reason TEXT NOT NULL DEFAULT '',
                 memory_tier TEXT NOT NULL DEFAULT 'standard',
@@ -382,8 +648,47 @@ class Autonomous24x7StateStore:
                 findings_count INTEGER NOT NULL DEFAULT 0,
                 processed_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS repo_hunt_memory (
+                repo_key TEXT PRIMARY KEY,
+                program_handle TEXT NOT NULL DEFAULT '',
+                repo_path TEXT NOT NULL,
+                last_commit_sha TEXT NOT NULL DEFAULT '',
+                last_scanned_at TEXT NOT NULL DEFAULT '',
+                last_scanned_epoch REAL NOT NULL DEFAULT 0.0,
+                scans_count INTEGER NOT NULL DEFAULT 0,
+                total_findings INTEGER NOT NULL DEFAULT 0,
+                actionable_findings INTEGER NOT NULL DEFAULT 0,
+                clean_drafts INTEGER NOT NULL DEFAULT 0,
+                zero_yield_streak INTEGER NOT NULL DEFAULT 0,
+                deep_audited_commit TEXT NOT NULL DEFAULT '',
+                next_eligible_epoch REAL NOT NULL DEFAULT 0.0
+            );
+
+            CREATE TABLE IF NOT EXISTS seen_findings (
+                dedup_key TEXT PRIMARY KEY,
+                program_handle TEXT NOT NULL DEFAULT '',
+                repo_key TEXT NOT NULL DEFAULT '',
+                rule_id TEXT NOT NULL DEFAULT '',
+                file_path TEXT NOT NULL DEFAULT '',
+                commit_sha TEXT NOT NULL DEFAULT '',
+                epistemic_status TEXT NOT NULL DEFAULT '',
+                first_seen_cycle INTEGER NOT NULL DEFAULT 0,
+                last_seen_cycle INTEGER NOT NULL DEFAULT 0,
+                seen_count INTEGER NOT NULL DEFAULT 1,
+                suppressed_reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_seen_findings_updated ON seen_findings(updated_at DESC);
             """
         )
+        # Safe schema migration for pre-existing 24/7 SQLite databases lacking violation_cooldown_until
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(daemon_state)").fetchall()
+        }
+        if "violation_cooldown_until" not in cols:
+            conn.execute("ALTER TABLE daemon_state ADD COLUMN violation_cooldown_until TEXT NOT NULL DEFAULT ''")
         row = conn.execute("SELECT id FROM daemon_state WHERE id = 1").fetchone()
         if row is None:
             now = _utc_iso()
@@ -409,6 +714,7 @@ class Autonomous24x7StateStore:
                 "last_error": "",
                 "last_submission_at": "",
                 "cooldown_until": "",
+                "violation_cooldown_until": "",
                 "violation_breaker_tripped": False,
                 "violation_breaker_reason": "",
                 "memory_tier": "auto",
@@ -450,6 +756,7 @@ class Autonomous24x7StateStore:
                     "last_error",
                     "last_submission_at",
                     "cooldown_until",
+                    "violation_cooldown_until",
                     "violation_breaker_tripped",
                     "violation_breaker_reason",
                     "memory_tier",
@@ -630,6 +937,210 @@ class Autonomous24x7StateStore:
                     """,
                     (max_hars,),
                 )
+
+    @staticmethod
+    def _normalize_repo_key(repo_path: str) -> str:
+        norm = str(Path(repo_path).resolve(strict=False))
+        return norm.lower() if sys.platform == "win32" else norm
+
+    def get_repo_memory(self, repo_path: str) -> Optional[Dict[str, Any]]:
+        if not self.db_path.is_file() or not str(repo_path or "").strip():
+            return None
+        key = self._normalize_repo_key(repo_path)
+        with self._lock:
+            with self._open_db() as conn:
+                row = conn.execute(
+                    "SELECT * FROM repo_hunt_memory WHERE repo_key = ?",
+                    (key,),
+                ).fetchone()
+                return dict(row) if row is not None else None
+
+    def list_repo_memory(self) -> List[Dict[str, Any]]:
+        if not self.db_path.is_file():
+            return []
+        with self._lock:
+            with self._open_db() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM repo_hunt_memory ORDER BY last_scanned_epoch DESC, repo_key ASC"
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+    def record_repo_scan(
+        self,
+        *,
+        repo_path: str,
+        program_handle: str,
+        commit_sha: str,
+        scanned_epoch: float,
+        findings_count: int,
+        actionable_count: int,
+        clean_drafts_count: int,
+        deep_audited: bool,
+        unchanged_cooldown_sec: float,
+    ) -> Dict[str, Any]:
+        key = self._normalize_repo_key(repo_path)
+        norm_path = str(Path(repo_path).resolve(strict=False))
+        scanned_iso = _utc_iso(scanned_epoch)
+        next_eligible = float(scanned_epoch) + max(0.0, float(unchanged_cooldown_sec)) if commit_sha else 0.0
+        with self._lock:
+            with self._open_db() as conn:
+                prev = conn.execute(
+                    "SELECT * FROM repo_hunt_memory WHERE repo_key = ?",
+                    (key,),
+                ).fetchone()
+                prev_scans = int(prev["scans_count"]) if prev else 0
+                prev_findings = int(prev["total_findings"]) if prev else 0
+                prev_actionable = int(prev["actionable_findings"]) if prev else 0
+                prev_clean = int(prev["clean_drafts"]) if prev else 0
+                prev_streak = int(prev["zero_yield_streak"]) if prev else 0
+                prev_deep_commit = str(prev["deep_audited_commit"] or "") if prev else ""
+
+                new_yield = int(actionable_count) + int(clean_drafts_count)
+                new_streak = 0 if new_yield > 0 else (prev_streak + 1)
+                deep_commit = commit_sha if (deep_audited and commit_sha) else (
+                    prev_deep_commit if (prev_deep_commit and prev_deep_commit == commit_sha) else ("done" if deep_audited else prev_deep_commit)
+                )
+                conn.execute(
+                    """
+                    INSERT INTO repo_hunt_memory (
+                        repo_key, program_handle, repo_path, last_commit_sha,
+                        last_scanned_at, last_scanned_epoch, scans_count,
+                        total_findings, actionable_findings, clean_drafts,
+                        zero_yield_streak, deep_audited_commit, next_eligible_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(repo_key) DO UPDATE SET
+                        program_handle = excluded.program_handle,
+                        repo_path = excluded.repo_path,
+                        last_commit_sha = excluded.last_commit_sha,
+                        last_scanned_at = excluded.last_scanned_at,
+                        last_scanned_epoch = excluded.last_scanned_epoch,
+                        scans_count = excluded.scans_count,
+                        total_findings = excluded.total_findings,
+                        actionable_findings = excluded.actionable_findings,
+                        clean_drafts = excluded.clean_drafts,
+                        zero_yield_streak = excluded.zero_yield_streak,
+                        deep_audited_commit = excluded.deep_audited_commit,
+                        next_eligible_epoch = excluded.next_eligible_epoch
+                    """,
+                    (
+                        key,
+                        str(program_handle or ""),
+                        norm_path,
+                        str(commit_sha or ""),
+                        scanned_iso,
+                        float(scanned_epoch),
+                        prev_scans + 1,
+                        prev_findings + max(0, int(findings_count)),
+                        prev_actionable + max(0, int(actionable_count)),
+                        prev_clean + max(0, int(clean_drafts_count)),
+                        new_streak,
+                        deep_commit,
+                        next_eligible,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM repo_hunt_memory WHERE repo_key = ?", (key,)).fetchone()
+                return dict(row) if row is not None else {}
+
+    def get_seen_finding(self, dedup_key: str) -> Optional[Dict[str, Any]]:
+        if not self.db_path.is_file() or not dedup_key:
+            return None
+        with self._lock:
+            with self._open_db() as conn:
+                row = conn.execute(
+                    "SELECT * FROM seen_findings WHERE dedup_key = ?",
+                    (str(dedup_key),),
+                ).fetchone()
+                return dict(row) if row is not None else None
+
+    def record_seen_findings_batch(self, records: Sequence[Dict[str, Any]]) -> None:
+        if not records:
+            return
+        max_seen = max(2000, self.max_cycle_history * 50)
+        now_iso = _utc_iso()
+        with self._lock:
+            with self._open_db() as conn:
+                for rec in records:
+                    dkey = str(rec.get("dedup_key") or "").strip()
+                    if not dkey:
+                        continue
+                    cycle_no = int(rec.get("cycle_number") or 0)
+                    new_ep = str(rec.get("epistemic_status") or "UNRESOLVED")
+                    new_commit = str(rec.get("commit_sha") or "")
+                    suppressed = str(rec.get("suppressed_reason") or "")
+                    prev = conn.execute(
+                        "SELECT first_seen_cycle, seen_count, epistemic_status, suppressed_reason FROM seen_findings WHERE dedup_key = ?",
+                        (dkey,),
+                    ).fetchone()
+                    if prev is None:
+                        conn.execute(
+                            """
+                            INSERT INTO seen_findings (
+                                dedup_key, program_handle, repo_key, rule_id, file_path,
+                                commit_sha, epistemic_status, first_seen_cycle, last_seen_cycle,
+                                seen_count, suppressed_reason, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                            """,
+                            (
+                                dkey,
+                                str(rec.get("program_handle") or ""),
+                                str(rec.get("repo_key") or ""),
+                                str(rec.get("rule_id") or ""),
+                                str(rec.get("file_path") or "")[:300],
+                                new_commit,
+                                new_ep,
+                                cycle_no,
+                                cycle_no,
+                                suppressed,
+                                now_iso,
+                            ),
+                        )
+                    else:
+                        best_ep = (
+                            new_ep
+                            if _epistemic_rank(new_ep) >= _epistemic_rank(prev["epistemic_status"])
+                            else str(prev["epistemic_status"] or new_ep)
+                        )
+                        eff_sup = suppressed or str(prev["suppressed_reason"] or "")
+                        conn.execute(
+                            """
+                            UPDATE seen_findings
+                            SET commit_sha = ?,
+                                epistemic_status = ?,
+                                last_seen_cycle = ?,
+                                seen_count = seen_count + 1,
+                                suppressed_reason = ?,
+                                updated_at = ?
+                            WHERE dedup_key = ?
+                            """,
+                            (new_commit, best_ep, cycle_no, eff_sup, now_iso, dkey),
+                        )
+                conn.execute(
+                    """
+                    DELETE FROM seen_findings
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM seen_findings ORDER BY updated_at DESC, rowid DESC LIMIT ?
+                    )
+                    """,
+                    (max_seen,),
+                )
+
+    def get_seen_findings_summary(self) -> Dict[str, Any]:
+        if not self.db_path.is_file():
+            return {"total_tracked": 0, "suppressed_fp": 0, "proven_runtime": 0}
+        with self._lock:
+            with self._open_db() as conn:
+                total = int(conn.execute("SELECT COUNT(*) FROM seen_findings").fetchone()[0])
+                sup = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM seen_findings WHERE suppressed_reason != ''"
+                    ).fetchone()[0]
+                )
+                rt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM seen_findings WHERE epistemic_status = 'PROVEN_RUNTIME'"
+                    ).fetchone()[0]
+                )
+                return {"total_tracked": total, "suppressed_fp": sup, "proven_runtime": rt}
 
 
 def inspect_rl_sync_for_violations(
@@ -834,6 +1345,7 @@ class Autonomous24x7Hunter:
         return self.state_store.update_state(
             violation_breaker_tripped=False,
             violation_breaker_reason=f"cleared:{reason}",
+            violation_cooldown_until="",
             state="IDLE",
         )
 
@@ -873,14 +1385,32 @@ class Autonomous24x7Hunter:
 
         remaining = max(0.0, effective_unlock - now)
         active = remaining > 0.0
+
+        v_unlock_iso = str(st.get("violation_cooldown_until") or "")
+        if v_unlock_iso == "MANUAL_RESET_REQUIRED":
+            v_unlock_ts = None
+        else:
+            v_unlock_ts = _parse_iso_ts(v_unlock_iso)
+            if v_unlock_ts is None and bool(st.get("violation_breaker_tripped")) and unlock_ts is not None:
+                v_unlock_ts = unlock_ts
+                v_unlock_iso = unlock_iso
+        v_remaining = max(0.0, (v_unlock_ts - now)) if v_unlock_ts is not None else 0.0
+        v_active = bool(st.get("violation_breaker_tripped")) and v_remaining > 0.0
+
         return {
             "cooldown_active": active,
             "cooldown_remaining_sec": round(remaining, 2),
             "cooldown_until": _utc_iso(effective_unlock) if effective_unlock > 0 else "",
+            "violation_cooldown_active": v_active,
+            "violation_cooldown_remaining_sec": round(v_remaining, 2),
+            "violation_cooldown_until": v_unlock_iso if v_unlock_ts is not None else "",
             "submissions_last_24h": slots_used,
             "max_submissions_per_24h": slots_limit,
             "slots_available_24h": max(0, slots_limit - slots_used),
         }
+
+    def _discover_repos_for_hunt(self) -> List[str]:
+        return _discover_target_repos(self.config.local_repos, self.config.targets_dir)
 
     def _select_cycle_targets(self, cycle_number: int) -> Tuple[str, Optional[str], Optional[str]]:
         """Rotates round-robin across configured programs, local repos, and authorized target URLs."""
@@ -893,12 +1423,180 @@ class Autonomous24x7Hunter:
                 programs = []
         selected_program = programs[(cycle_number - 1) % len(programs)] if programs else "autonomous-target"
 
-        repos = [str(r).strip() for r in self.config.local_repos if str(r or "").strip()]
+        repos = self._discover_repos_for_hunt()
         selected_repo = repos[(cycle_number - 1) % len(repos)] if repos else None
 
         urls = [str(u).strip() for u in self.config.target_urls if str(u or "").strip()]
         selected_url = urls[(cycle_number - 1) % len(urls)] if urls else None
         return selected_program, selected_repo, selected_url
+
+    def _select_cycle_targets_intelligent(
+        self,
+        cycle_number: int,
+        *,
+        rl_priors: Optional[Dict[str, Any]] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[str, Optional[str], Optional[str], Dict[str, Any]]:
+        """
+        Intelligent target selector for continuous 24/7 hunting:
+          1. Expands explicit repos + `--targets-dir` auto-discovered repositories.
+          2. Optionally refreshes git repos (`git pull --ff-only`, skipped offline).
+          3. Prioritizes:
+             - Tier 1 (`unscanned_repo`): repos never scanned yet
+             - Tier 2 (`new_commit_detected`): git repos whose HEAD changed since last scan
+             - Tier 3 (`escalation_deep_audit`): repos with actionable findings not yet deep-audited at current commit
+             - Tier 4 (`high_yield_ucb`): eligible repos ranked by UCB1 yield + RL prior bonus - zero-yield penalty
+             - Tier 5 (`all_repos_unchanged_idle`): all git repos unchanged & inside `unchanged_repo_cooldown_sec`
+        """
+        now = float(self._clock() if now_ts is None else now_ts)
+        programs = [p.strip() for p in self.config.programs if str(p or "").strip()]
+        if not programs:
+            try:
+                tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=True, limit=25)
+                programs = [str(p["handle"]) for p in tracked if p.get("handle")]
+            except Exception:
+                programs = []
+        selected_program = programs[(cycle_number - 1) % len(programs)] if programs else "autonomous-target"
+
+        urls = [str(u).strip() for u in self.config.target_urls if str(u or "").strip()]
+        selected_url = urls[(cycle_number - 1) % len(urls)] if urls else None
+
+        repos = self._discover_repos_for_hunt()
+        if not repos or not self.config.intelligent_continuation:
+            selected_repo = repos[(cycle_number - 1) % len(repos)] if repos else None
+            commit_sha = _get_git_head_sha(selected_repo) if selected_repo else ""
+            return (
+                selected_program,
+                selected_repo,
+                selected_url,
+                {
+                    "selection_reason": "round_robin",
+                    "commit_sha": commit_sha,
+                    "discovered_repos_count": len(repos),
+                    "pending_fresh_targets": max(0, len(repos) - 1),
+                    "skipped_unchanged_repos": [],
+                    "git_pulled_updates": [],
+                },
+            )
+
+        mem_map: Dict[str, Dict[str, Any]] = {
+            str(m["repo_key"]): m for m in self.state_store.list_repo_memory()
+        }
+        total_scans_all = sum(int(m.get("scans_count") or 0) for m in mem_map.values())
+
+        prog_rl_bonus = 0.0
+        if isinstance(rl_priors, dict):
+            prog_priors = rl_priors.get("program_priors") or rl_priors.get("programs") or {}
+            if isinstance(prog_priors, dict) and selected_program in prog_priors:
+                p_info = prog_priors.get(selected_program)
+                if isinstance(p_info, dict):
+                    prog_rl_bonus = float(p_info.get("triage_rate") or p_info.get("reward_mean") or 0.0) * 0.5
+
+        tier1_unscanned: List[Tuple[str, str]] = []
+        tier2_new_commit: List[Tuple[str, str]] = []
+        tier3_escalate: List[Tuple[float, str, str]] = []
+        tier4_eligible: List[Tuple[float, str, str]] = []
+        skipped_unchanged: List[Dict[str, Any]] = []
+        git_pulled_updates: List[str] = []
+
+        for repo in repos:
+            r_key = self.state_store._normalize_repo_key(repo)
+            mem = mem_map.get(r_key)
+            if self.config.git_pull_targets and not self.config.dry_run:
+                pulled, current_sha = _safe_git_pull_ff_only(repo)
+                if pulled:
+                    git_pulled_updates.append(repo)
+            else:
+                current_sha = _get_git_head_sha(repo)
+
+            if mem is None or int(mem.get("scans_count") or 0) == 0:
+                tier1_unscanned.append((repo, current_sha))
+                continue
+
+            last_sha = str(mem.get("last_commit_sha") or "")
+            if current_sha and last_sha and current_sha != last_sha:
+                tier2_new_commit.append((repo, current_sha))
+                continue
+
+            scans = max(1, int(mem.get("scans_count") or 1))
+            actionable = int(mem.get("actionable_findings") or 0)
+            clean = int(mem.get("clean_drafts") or 0)
+            streak = int(mem.get("zero_yield_streak") or 0)
+            deep_commit = str(mem.get("deep_audited_commit") or "")
+            next_elig = float(mem.get("next_eligible_epoch") or 0.0)
+
+            if (
+                self.config.enable_deep_audit
+                and self._repo_scan_fn is None
+                and actionable > 0
+                and current_sha
+                and deep_commit != current_sha
+            ):
+                tier3_escalate.append((float(actionable + 3 * clean), repo, current_sha))
+                continue
+
+            # If this is a real git repo whose commit hasn't moved and cooldown hasn't elapsed, defer it
+            if current_sha and last_sha == current_sha and self.config.unchanged_repo_cooldown_sec > 0.0 and now < next_elig:
+                skipped_unchanged.append(
+                    {
+                        "repo": repo,
+                        "commit_sha": current_sha[:12],
+                        "eligible_in_sec": round(max(0.0, next_elig - now), 1),
+                    }
+                )
+                continue
+
+            # UCB1 exploration + exploitation score with recency and zero-yield streak penalty
+            exploit = (3.0 * clean + float(actionable)) / float(1 + scans)
+            explore = 1.4 * math.sqrt(math.log(2.0 + float(total_scans_all)) / float(1 + scans))
+            age_hours = max(0.0, (now - float(mem.get("last_scanned_epoch") or 0.0)) / 3600.0)
+            recency_bonus = min(1.0, age_hours / 24.0)
+            score = exploit + explore + recency_bonus + prog_rl_bonus - (0.35 * streak)
+            tier4_eligible.append((score, repo, current_sha))
+
+        selected_repo: Optional[str] = None
+        selected_sha = ""
+        selection_reason = "round_robin"
+        pending_fresh = 0
+
+        if tier1_unscanned:
+            selected_repo, selected_sha = tier1_unscanned[0]
+            selection_reason = "unscanned_repo"
+            pending_fresh = (len(tier1_unscanned) - 1) + len(tier2_new_commit) + len(tier3_escalate)
+        elif tier2_new_commit:
+            selected_repo, selected_sha = tier2_new_commit[0]
+            selection_reason = "new_commit_detected"
+            pending_fresh = (len(tier2_new_commit) - 1) + len(tier3_escalate)
+        elif tier3_escalate:
+            tier3_escalate.sort(key=lambda x: -x[0])
+            _, selected_repo, selected_sha = tier3_escalate[0]
+            selection_reason = "escalation_deep_audit"
+            pending_fresh = len(tier3_escalate) - 1
+        elif tier4_eligible:
+            tier4_eligible.sort(key=lambda x: -x[0])
+            _, selected_repo, selected_sha = tier4_eligible[0]
+            selection_reason = "high_yield_ucb"
+            pending_fresh = 0
+        else:
+            # All discovered git repos are unchanged and within unchanged_repo_cooldown_sec
+            selected_repo = None
+            selected_sha = ""
+            selection_reason = "all_repos_unchanged_idle"
+            pending_fresh = 0
+
+        return (
+            selected_program,
+            selected_repo,
+            selected_url,
+            {
+                "selection_reason": selection_reason,
+                "commit_sha": selected_sha,
+                "discovered_repos_count": len(repos),
+                "pending_fresh_targets": pending_fresh,
+                "skipped_unchanged_repos": skipped_unchanged,
+                "git_pulled_updates": git_pulled_updates,
+            },
+        )
 
     def _collect_pending_har_files(self) -> List[Path]:
         candidates: List[Path] = []
@@ -1124,6 +1822,7 @@ class Autonomous24x7Hunter:
         *,
         unlock_at: str,
         reason: str,
+        target_state: str = "queued_cooldown",
     ) -> None:
         snap_path = self._queued_snapshot_path(draft.draft_id)
         try:
@@ -1133,6 +1832,7 @@ class Autonomous24x7Hunter:
                 "campaign": campaign.to_dict() if campaign is not None else {},
                 "policy_rules": policy_rules.to_dict() if policy_rules is not None else {},
                 "cooldown_unlock_at": unlock_at,
+                "target_state": target_state,
                 "saved_at": _utc_iso(),
             }
             snap_path.write_text(json.dumps(snap_payload, indent=2), encoding="utf-8")
@@ -1144,7 +1844,7 @@ class Autonomous24x7Hunter:
             preserved_bundle = str(existing_tk.get("bundle_path") or "") or str(snap_path)
             self.porter.ticket_store.upsert_draft(
                 draft,
-                state="queued_cooldown",
+                state=target_state,
                 bundle_path=preserved_bundle,
                 reason=reason,
                 actor="autonomous_24x7",
@@ -1164,6 +1864,7 @@ class Autonomous24x7Hunter:
         program_handle: Optional[str] = None,
         *,
         program_handles: Optional[Sequence[str]] = None,
+        include_held_cool_off: bool = False,
     ) -> List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]]:
         """
         Loads previously clean drafts waiting in `queued_cooldown` / `ready_to_submit` from
@@ -1199,8 +1900,13 @@ class Autonomous24x7Hunter:
         else:
             handles_to_query = [None]
 
+        states_to_load: Tuple[str, ...] = (
+            ("queued_cooldown", "ready_to_submit", "held_cool_off")
+            if include_held_cool_off
+            else ("queued_cooldown", "ready_to_submit")
+        )
         for handle_filter in handles_to_query:
-            for st_name in ("queued_cooldown", "ready_to_submit"):
+            for st_name in states_to_load:
                 try:
                     rows = self.porter.ticket_store.list_tickets(
                         program_handle=handle_filter,
@@ -1276,11 +1982,26 @@ class Autonomous24x7Hunter:
             and not eff_cool_off
             and not unattended_browser_blocked
         )
+        discovered_repos = self._discover_repos_for_hunt()
         return {
             "status": "dry_run_24x7_plan_ready",
             "mode": "autonomous_24x7_hunter",
             "dry_run": True,
             "zero_cost_local_modelfusion": bool(self.config.force_ollama),
+            "intelligent_continuation": {
+                "enabled": bool(self.config.intelligent_continuation),
+                "targets_dir": self.config.targets_dir,
+                "discovered_repos": discovered_repos,
+                "git_pull_targets": bool(self.config.git_pull_targets),
+                "unchanged_repo_cooldown_sec": float(self.config.unchanged_repo_cooldown_sec),
+                "burst_interval_sec": float(self.config.burst_interval_sec),
+                "max_idle_interval_sec": float(self.config.max_idle_interval_sec),
+                "violation_cooldown_sec": float(self.config.effective_violation_cooldown_sec),
+                "auto_resume_after_violation_cooldown": bool(self.config.auto_resume_after_violation_cooldown),
+                "dedup_seen_findings": bool(self.config.dedup_seen_findings),
+            },
+            "auto_resume_after_violation_cooldown": bool(self.config.auto_resume_after_violation_cooldown),
+            "violation_cooldown_sec": self.config.effective_violation_cooldown_sec,
             "adaptive_memory_profile": mem_status["policy"],
             "live_memory_snapshot": mem_status["snapshot"],
             "cooldown_status": cooldown,
@@ -1294,6 +2015,8 @@ class Autonomous24x7Hunter:
             "surfaces": {
                 "programs": list(self.config.programs),
                 "local_repos": list(self.config.local_repos),
+                "targets_dir": self.config.targets_dir,
+                "discovered_repos": discovered_repos,
                 "har_watch_dir": self.config.har_watch_dir,
                 "har_files": list(self.config.har_files),
                 "kitesurf_cdp_configured": bool(self.config.kitesurf_cdp),
@@ -1302,18 +2025,96 @@ class Autonomous24x7Hunter:
                 "authorized_live_targets": bool(self.config.authorized),
                 "rea_enabled": bool(self.config.enable_rea),
                 "har_llm_enabled": bool(self.config.enable_har_llm),
+                "deep_audit_enabled": bool(self.config.enable_deep_audit),
+                "poe_local_fallback_enabled": bool(self.config.enable_poe_local_fallback),
+                "git_pull_targets": bool(self.config.git_pull_targets),
             },
             "cycle_phases": [
                 "1. PREFLIGHT_MEMORY (adaptive hardware tier + self-healing auto-free-memory)",
-                "2. RL_FEEDBACK_SYNC (mandatory read-only pre-hunt Gmail HackerOne RL & violation sync)",
-                "3. HUNTING (round-robin HackerOne repo/campaign audit + Kitesurf/HAR watch + Module 21 REA + zero-cost ModelFusion)",
-                "4. EVALUATING_VIOLATIONS (4-state epistemic gate + HIGH/CRITICAL floor + 14-check Zero-Violation Gate)",
-                "5. SUBMITTING (fail-closed zero-violation submission ONLY if armed & cooldown clear, else queued_cooldown/draft_local)",
-                "6. COOLDOWN (persisted 24h submission slot timer + rolling 24h cap)",
+                "2. RL_FEEDBACK_SYNC (mandatory read-only pre-hunt Gmail HackerOne RL sync + violation cooldown auto-resume)",
+                "3. HUNTING (git-HEAD & UCB1 yield-ranked multi-repo audit + Deep Trust-Boundary Audit + Local PoE + Kitesurf/HAR + REA + ModelFusion)",
+                "4. EVALUATING_VIOLATIONS (4-state epistemic gate + HIGH/CRITICAL floor + test-fixture PHI FP filter + cross-cycle dedup + 14-check Zero-Violation Gate)",
+                "5. SUBMITTING (fail-closed zero-violation submission ONLY if armed & cooldown clear, else held_cool_off/queued_cooldown snapshot)",
+                "6. COOLDOWN (persisted submission & violation cooldown timers with autonomous wait-then-resume continuation)",
                 "7. MEMORY_RECLAIM (GC + OS heap trim + SQLite shrink + HAR/temp prune + adaptive Ollama keep_alive=0 unload)",
             ],
             "config": self.config.to_safe_dict(),
             "generated_at": _utc_iso(),
+        }
+
+    def _compute_continuation_decision(
+        self,
+        *,
+        outcome: CycleOutcome,
+        sel_meta: Dict[str, Any],
+        cooldown_info: Dict[str, Any],
+        eff_cool_off: bool,
+        violation_auto_resumed: bool,
+        idle_streak: int = 0,
+    ) -> Dict[str, Any]:
+        """Determines the next autonomous continuation action and adaptive inter-cycle delay."""
+        pending_fresh = int(sel_meta.get("pending_fresh_targets") or 0)
+        sel_reason = str(sel_meta.get("selection_reason") or outcome.selection_reason or "round_robin")
+        v_rem = float(cooldown_info.get("violation_cooldown_remaining_sec") or 0.0)
+        cd_rem = float(cooldown_info.get("cooldown_remaining_sec") or 0.0)
+        base_interval = float(self.config.cycle_interval_sec)
+
+        next_action = "continue_scheduled_cycle"
+        next_sleep_sec = base_interval
+
+        if outcome.status == "error":
+            next_action = "backoff_error"
+            next_sleep_sec = float(self.config.error_backoff_base_sec)
+        elif outcome.status == "paused_memory_pressure":
+            next_action = "backoff_memory_pressure"
+            next_sleep_sec = float(self.config.memory_pressure_backoff_sec)
+        elif self.config.intelligent_continuation and base_interval > 0.0:
+            if pending_fresh > 0:
+                # Immediately advance to remaining unscanned/updated/escalation repos (even while waiting
+                # out a submission/violation cooldown — hunt safely in non-submitting mode and stage clean drafts).
+                next_action = (
+                    "continue_hunting_during_violation_cooldown"
+                    if (outcome.violation_breaker_tripped or eff_cool_off)
+                    else "continue_next_target"
+                )
+                next_sleep_sec = min(float(self.config.burst_interval_sec), base_interval)
+            elif outcome.violation_breaker_tripped and self.config.auto_resume_after_violation_cooldown and v_rem > 0.0:
+                next_action = "wait_violation_cooldown_and_continue"
+                next_sleep_sec = min(float(self.config.max_idle_interval_sec), max(1.0, v_rem))
+            elif outcome.queued_cooldown_count > 0 and cd_rem > 0.0 and sel_reason == "all_repos_unchanged_idle":
+                next_action = "wait_cooldown_unlock"
+                next_sleep_sec = min(float(self.config.max_idle_interval_sec), max(1.0, cd_rem))
+            elif sel_reason == "all_repos_unchanged_idle":
+                next_action = "wait_for_changes"
+                exp_step = min(max(0, int(idle_streak)), 4)
+                next_sleep_sec = min(float(self.config.max_idle_interval_sec), base_interval * (2 ** exp_step))
+        elif base_interval <= 0.0:
+            next_sleep_sec = 0.0
+            if pending_fresh > 0:
+                next_action = (
+                    "continue_hunting_during_violation_cooldown"
+                    if (outcome.violation_breaker_tripped or eff_cool_off)
+                    else "continue_next_target"
+                )
+            elif outcome.violation_breaker_tripped and self.config.auto_resume_after_violation_cooldown:
+                next_action = "wait_violation_cooldown_and_continue"
+
+        return {
+            "intelligent_continuation": bool(self.config.intelligent_continuation),
+            "selection_reason": sel_reason,
+            "selected_repo": outcome.local_repo,
+            "selected_commit_sha": outcome.repo_commit_sha[:12] if outcome.repo_commit_sha else "",
+            "discovered_repos_count": int(sel_meta.get("discovered_repos_count") or 0),
+            "pending_fresh_targets": pending_fresh,
+            "skipped_unchanged_repos": list(sel_meta.get("skipped_unchanged_repos") or []),
+            "git_pulled_updates": list(sel_meta.get("git_pulled_updates") or []),
+            "violation_breaker_auto_resumed": bool(violation_auto_resumed),
+            "violation_cooldown_remaining_sec": round(v_rem, 2),
+            "submission_cooldown_remaining_sec": round(cd_rem, 2),
+            "suppressed_fp_count": int(outcome.suppressed_fp_count),
+            "repeat_findings_deduped": int(outcome.repeat_findings_deduped),
+            "next_action": next_action,
+            "next_sleep_sec": round(max(0.0, float(next_sleep_sec)), 2),
         }
 
     def run_once(self) -> Dict[str, Any]:
@@ -1326,6 +2127,15 @@ class Autonomous24x7Hunter:
         cycle_no = self._cycle_counter
         started_at = _utc_iso(self._clock())
         program_handle, local_repo, target_url = self._select_cycle_targets(cycle_no)
+        sel_meta: Dict[str, Any] = {
+            "selection_reason": "round_robin",
+            "commit_sha": "",
+            "discovered_repos_count": len(self._discover_repos_for_hunt()),
+            "pending_fresh_targets": 0,
+            "skipped_unchanged_repos": [],
+            "git_pulled_updates": [],
+        }
+        violation_auto_resumed = False
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
         # Respect the adaptive tier's keep-alive window: high-memory/workstation hosts
         # keep hot Ollama models warm across normal 5-minute cycles and only treat the
@@ -1375,9 +2185,17 @@ class Autonomous24x7Hunter:
                     entering_cooldown_reclaim = True
                     if isinstance(preflight.get("reclaim_report"), dict):
                         preflight_reclaim_report = dict(preflight["reclaim_report"])
+                    outcome.continuation_decision = self._compute_continuation_decision(
+                        outcome=outcome,
+                        sel_meta=sel_meta,
+                        cooldown_info=self.check_cooldown_status(now_ts=float(self._clock())),
+                        eff_cool_off=eff_cool_off,
+                        violation_auto_resumed=False,
+                    )
                 else:
                     # ------------------------------------------------------------------
                     # PHASE 2: Mandatory Read-Only Pre-Hunt Gmail HackerOne RL & Violation Sync
+                    #          + Autonomous Violation Cooldown Auto-Resume Check
                     # ------------------------------------------------------------------
                     self.state_store.update_state(state="RL_FEEDBACK_SYNC")
                     outcome.state = "RL_FEEDBACK_SYNC"
@@ -1394,31 +2212,87 @@ class Autonomous24x7Hunter:
                         rl_res,
                         na_spike_threshold=self.config.violation_breaker_threshold,
                     )
+                    now_sync = float(self._clock())
                     persisted_state = self.state_store.get_state()
                     if breaker_hit:
+                        v_cd_sec = self.config.effective_violation_cooldown_sec
+                        prev_raw_v = str(persisted_state.get("violation_cooldown_until") or "")
+                        prev_v_unlock = _parse_iso_ts(prev_raw_v) or 0.0
+                        prev_cd_unlock = _parse_iso_ts(str(persisted_state.get("cooldown_until") or "")) or 0.0
+                        new_v_unlock = max(prev_v_unlock, now_sync + v_cd_sec)
+                        new_cd_unlock = max(prev_cd_unlock, new_v_unlock)
                         self.state_store.update_state(
                             violation_breaker_tripped=True,
                             violation_breaker_reason=breaker_reason,
+                            violation_cooldown_until=(
+                                "MANUAL_RESET_REQUIRED"
+                                if prev_raw_v == "MANUAL_RESET_REQUIRED"
+                                else (_utc_iso(new_v_unlock) if v_cd_sec > 0.0 else "")
+                            ),
+                            cooldown_until=_utc_iso(new_cd_unlock) if new_cd_unlock > 0.0 else "",
                             state="PAUSED_COOL_OFF",
                         )
                         outcome.violation_breaker_tripped = True
                         outcome.violation_breaker_reason = breaker_reason
                     elif persisted_state.get("violation_breaker_tripped"):
-                        outcome.violation_breaker_tripped = True
-                        outcome.violation_breaker_reason = str(
+                        prev_reason = str(
                             persisted_state.get("violation_breaker_reason") or "persisted_violation_breaker"
                         )
+                        raw_v_unlock = str(persisted_state.get("violation_cooldown_until") or "")
+                        blocked_unattended_antibot = bool(raw_v_unlock == "MANUAL_RESET_REQUIRED")
+                        v_unlock_iso = (
+                            ""
+                            if blocked_unattended_antibot
+                            else (raw_v_unlock or str(persisted_state.get("cooldown_until") or ""))
+                        )
+                        v_unlock_ts = _parse_iso_ts(v_unlock_iso)
+                        if (
+                            self.config.auto_resume_after_violation_cooldown
+                            and not eff_cool_off
+                            and not blocked_unattended_antibot
+                            and v_unlock_ts is not None
+                            and now_sync >= v_unlock_ts
+                        ):
+                            # Violation cooldown elapsed AND fresh pre-hunt RL sync is clean -> auto-resume!
+                            self.state_store.update_state(
+                                violation_breaker_tripped=False,
+                                violation_breaker_reason="auto_resumed_after_violation_cooldown",
+                                violation_cooldown_until="",
+                                state="HUNTING",
+                            )
+                            outcome.violation_breaker_tripped = False
+                            outcome.violation_breaker_reason = ""
+                            violation_auto_resumed = True
+                            logger.info(
+                                "Autonomous 24/7 hunter auto-resumed after violation cooldown elapsed (prior=%s).",
+                                prev_reason,
+                            )
+                        else:
+                            outcome.violation_breaker_tripped = True
+                            outcome.violation_breaker_reason = prev_reason
 
                     # ------------------------------------------------------------------
-                    # PHASE 3: Multi-Surface Autonomous Hunting (Repo/Campaign + HAR/Kitesurf + REA + Local ModelFusion)
+                    # PHASE 3: Intelligent Target Selection & Multi-Surface Autonomous Hunting
                     # ------------------------------------------------------------------
+                    program_handle, local_repo, target_url, sel_meta = self._select_cycle_targets_intelligent(
+                        cycle_no,
+                        rl_priors=rl_priors,
+                        now_ts=float(self._clock()),
+                    )
+                    outcome.program_handle = program_handle
+                    outcome.local_repo = str(local_repo or "")
+                    outcome.repo_commit_sha = str(sel_meta.get("commit_sha") or "")
+                    outcome.selection_reason = str(sel_meta.get("selection_reason") or "round_robin")
+
                     self.state_store.update_state(state="HUNTING")
                     outcome.state = "HUNTING"
 
+                    did_deep_audit = False
                     if local_repo and Path(local_repo).exists():
+                        resolved_repo = str(Path(local_repo).resolve())
                         if self._repo_scan_fn is not None:
                             scan_res = self._repo_scan_fn(
-                                repo=str(Path(local_repo).resolve()),
+                                repo=resolved_repo,
                                 program_handle=program_handle,
                                 scan_profile=self.config.scan_profile,
                                 force_ollama=self.config.force_ollama,
@@ -1429,7 +2303,7 @@ class Autonomous24x7Hunter:
                             safe_prog = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(program_handle or "target").strip())[:64] or "target"
                             scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
                             scan_res = run_unified_all_scans(
-                                repo=str(Path(local_repo).resolve()),
+                                repo=resolved_repo,
                                 depth=30,
                                 reports_dir=str(scan_out),
                                 enable_external_scanners=False,
@@ -1448,6 +2322,62 @@ class Autonomous24x7Hunter:
                             if not raw_findings and isinstance(scan_res.get("findings"), list):
                                 raw_findings.extend(list(scan_res.get("findings") or []))
 
+                        # Intelligent Escalation: Deep Trust-Boundary Review + Local Sandbox PoE on real scans
+                        if self._repo_scan_fn is None and self.config.enable_deep_audit:
+                            try:
+                                from engine.deep_repo_audit import run_trust_boundary_review
+
+                                is_constrained = self.memory_reclaimer.policy.tier == "constrained"
+                                da_res = run_trust_boundary_review(
+                                    resolved_repo,
+                                    max_files=40 if is_constrained else 80,
+                                    max_workers=1 if is_constrained else 4,
+                                    scan_profile=self.config.scan_profile,
+                                )
+                                did_deep_audit = True
+                                da_items = list(
+                                    da_res.get("trust_boundary_findings")
+                                    or da_res.get("findings")
+                                    or []
+                                )
+                                outcome.deep_audit_findings_count = len(da_items)
+                                for item in da_items:
+                                    if isinstance(item, dict):
+                                        raw_findings.append(item)
+                            except Exception as da_exc:
+                                logger.debug("Deep trust-boundary review skipped on %s: %s", resolved_repo, da_exc)
+
+                        if self._repo_scan_fn is None and self.config.enable_poe_local_fallback and raw_findings:
+                            try:
+                                from engine.poe_container_verifier import PoEContainerVerifier
+
+                                hi_candidates = [
+                                    f
+                                    for f in raw_findings
+                                    if isinstance(f, dict)
+                                    and str(f.get("calibrated_severity") or f.get("severity") or "").strip().upper()
+                                    in ("HIGH", "CRITICAL")
+                                    and not bool(f.get("poc_verified_runtime"))
+                                    and _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is None
+                                ]
+                                if hi_candidates:
+                                    is_constrained = self.memory_reclaimer.policy.tier == "constrained"
+                                    verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
+                                    poe_rep = verifier.verify_findings(
+                                        hi_candidates,
+                                        repo_path=resolved_repo,
+                                        max_workers=1 if is_constrained else 2,
+                                        max_candidates=5,
+                                        scan_profile=self.config.scan_profile,
+                                    )
+                                    promoted = 0
+                                    for p_res in getattr(poe_rep, "results", None) or []:
+                                        if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
+                                            promoted += 1
+                                    outcome.poe_verified_count = promoted
+                            except Exception as poe_exc:
+                                logger.debug("Local sandbox PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
+
                     har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
                         cycle_number=cycle_no,
                         program_handle=program_handle,
@@ -1460,20 +2390,96 @@ class Autonomous24x7Hunter:
                     outcome.findings_discovered = len(raw_findings)
 
                     # ------------------------------------------------------------------
-                    # PHASE 4: Zero-Violation Check & Draft Creation (Lossless)
+                    # PHASE 4: FP Guard, Cross-Cycle Dedup & Zero-Violation Gate (Lossless)
                     # ------------------------------------------------------------------
                     self.state_store.update_state(state="EVALUATING_VIOLATIONS")
                     outcome.state = "EVALUATING_VIOLATIONS"
 
+                    porting_findings: List[Dict[str, Any]] = []
+                    seen_batch: List[Dict[str, Any]] = []
+                    repo_key_cur = (
+                        self.state_store._normalize_repo_key(local_repo)
+                        if local_repo
+                        else ""
+                    )
+                    for f in raw_findings:
+                        if not isinstance(f, dict):
+                            continue
+                        dkey = _finding_dedup_key(program_handle, repo_key_cur, f)
+                        cur_ep = str(
+                            f.get("epistemic_status")
+                            or ("PROVEN_RUNTIME" if f.get("poc_verified_runtime") else "UNRESOLVED")
+                        )
+                        fp_reason = _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile)
+                        if fp_reason:
+                            outcome.suppressed_fp_count += 1
+                            seen_batch.append(
+                                {
+                                    "dedup_key": dkey,
+                                    "program_handle": program_handle,
+                                    "repo_key": repo_key_cur,
+                                    "rule_id": str(f.get("rule_id") or ""),
+                                    "file_path": str(f.get("file_path") or f.get("file") or ""),
+                                    "commit_sha": outcome.repo_commit_sha,
+                                    "epistemic_status": cur_ep,
+                                    "cycle_number": cycle_no,
+                                    "suppressed_reason": fp_reason,
+                                }
+                            )
+                            continue
+
+                        if self.config.intelligent_continuation and self.config.dedup_seen_findings:
+                            prev_seen = self.state_store.get_seen_finding(dkey)
+                            if prev_seen is not None:
+                                prev_sup = str(prev_seen.get("suppressed_reason") or "")
+                                prev_sha = str(prev_seen.get("commit_sha") or "")
+                                prev_ep = str(prev_seen.get("epistemic_status") or "UNRESOLVED")
+                                same_git_commit = bool(outcome.repo_commit_sha and prev_sha == outcome.repo_commit_sha)
+                                upgraded = _epistemic_rank(cur_ep) > _epistemic_rank(prev_ep)
+                                if prev_sup or (same_git_commit and not upgraded):
+                                    outcome.repeat_findings_deduped += 1
+                                    seen_batch.append(
+                                        {
+                                            "dedup_key": dkey,
+                                            "program_handle": program_handle,
+                                            "repo_key": repo_key_cur,
+                                            "rule_id": str(f.get("rule_id") or ""),
+                                            "file_path": str(f.get("file_path") or f.get("file") or ""),
+                                            "commit_sha": outcome.repo_commit_sha,
+                                            "epistemic_status": cur_ep,
+                                            "cycle_number": cycle_no,
+                                            "suppressed_reason": prev_sup,
+                                        }
+                                    )
+                                    continue
+
+                        porting_findings.append(f)
+                        seen_batch.append(
+                            {
+                                "dedup_key": dkey,
+                                "program_handle": program_handle,
+                                "repo_key": repo_key_cur,
+                                "rule_id": str(f.get("rule_id") or ""),
+                                "file_path": str(f.get("file_path") or f.get("file") or ""),
+                                "commit_sha": outcome.repo_commit_sha,
+                                "epistemic_status": cur_ep,
+                                "cycle_number": cycle_no,
+                                "suppressed_reason": "",
+                            }
+                        )
+
+                    if seen_batch:
+                        self.state_store.record_seen_findings_batch(seen_batch)
+
                     candidate_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     seen_draft_ids: set[str] = set()
 
-                    if raw_findings:
+                    if porting_findings:
                         eff_save_site_draft = bool(
                             self.config.save_draft_on_site and self._wait_for_human_fn is not None
                         )
                         port_res = self.porter.port_findings(
-                            raw_findings,
+                            porting_findings,
                             program_handle=program_handle,
                             min_severity=self.config.min_severity,
                             max_reports=self.config.max_reports_per_cycle,
@@ -1517,8 +2523,8 @@ class Autonomous24x7Hunter:
                             candidate_drafts.append((d_obj, camp_obj, rules_obj))
 
                     # Also pull previously clean drafts waiting in `queued_cooldown` / `ready_to_submit`
-                    # across ALL configured programs (or all programs when `config.programs` is empty)
-                    # so multi-program rotation never strands unlocked cooldown drafts.
+                    # (plus `held_cool_off` once violation/cool-off locks have cleared!) across ALL configured
+                    # programs so multi-program rotation and violation-cooldown recovery never strand drafts.
                     configured_programs = [p.strip() for p in self.config.programs if str(p or "").strip()]
                     queued_handles: Optional[List[str]] = (
                         list(dict.fromkeys([*configured_programs, program_handle]))
@@ -1526,7 +2532,11 @@ class Autonomous24x7Hunter:
                         else None
                     )
                     queued_draft_ids: set[str] = set()
-                    for queued_tuple in self._load_queued_cooldown_drafts(program_handles=queued_handles):
+                    include_held_now = bool(not eff_cool_off and not outcome.violation_breaker_tripped)
+                    for queued_tuple in self._load_queued_cooldown_drafts(
+                        program_handles=queued_handles,
+                        include_held_cool_off=include_held_now,
+                    ):
                         if queued_tuple[0].draft_id not in seen_draft_ids:
                             seen_draft_ids.add(queued_tuple[0].draft_id)
                             queued_draft_ids.add(queued_tuple[0].draft_id)
@@ -1538,7 +2548,7 @@ class Autonomous24x7Hunter:
                     ledger = self.porter._load_ledger()
                     submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
                     clean_candidates: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
-                    cool_off_only_drafts: List[HackerOneReportDraft] = []
+                    cool_off_only_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     for d_obj, camp_obj, rules_obj in candidate_drafts:
                         gate = evaluate_hackerone_submission_violations(
                             d_obj,
@@ -1572,7 +2582,7 @@ class Autonomous24x7Hunter:
                                 if isinstance(v, dict)
                             }
                             if eff_cool_off and v_codes == {"cool_off_active"}:
-                                cool_off_only_drafts.append(d_obj)
+                                cool_off_only_drafts.append((d_obj, camp_obj, rules_obj))
                             elif (
                                 d_obj.draft_id in queued_draft_ids
                                 and "already_submitted_fingerprint" in v_codes
@@ -1588,6 +2598,20 @@ class Autonomous24x7Hunter:
 
                     clean_candidates.sort(key=lambda tup: -float(tup[0].cash_ev_usd or 0.0))
                     outcome.zero_violation_drafts_count = len(clean_candidates)
+
+                    # Persist per-repo yield/freshness memory so subsequent cycles continue intelligently
+                    if local_repo and Path(local_repo).exists():
+                        self.state_store.record_repo_scan(
+                            repo_path=local_repo,
+                            program_handle=program_handle,
+                            commit_sha=outcome.repo_commit_sha,
+                            scanned_epoch=float(self._clock()),
+                            findings_count=len(porting_findings),
+                            actionable_count=len(candidate_drafts),
+                            clean_drafts_count=len(clean_candidates),
+                            deep_audited=did_deep_audit,
+                            unchanged_cooldown_sec=self.config.unchanged_repo_cooldown_sec,
+                        )
 
                     # ------------------------------------------------------------------
                     # PHASE 5 & 6: Policy-Gated Submission + Crash-Proof Cooldown Enforcement
@@ -1606,24 +2630,32 @@ class Autonomous24x7Hunter:
 
                     if eff_cool_off or outcome.violation_breaker_tripped:
                         outcome.state = "PAUSED_COOL_OFF"
-                        hold_targets: List[HackerOneReportDraft] = [d_obj for d_obj, _, _ in clean_candidates]
-                        seen_hold_ids = {d.draft_id for d in hold_targets}
-                        for d_obj in cool_off_only_drafts:
-                            if d_obj.draft_id not in seen_hold_ids:
-                                hold_targets.append(d_obj)
-                                seen_hold_ids.add(d_obj.draft_id)
-                        for d_obj in hold_targets:
-                            if self.porter.ticket_store.get_ticket(d_obj.draft_id) is not None:
-                                self.porter.ticket_store.transition_state(
-                                    d_obj.draft_id,
-                                    "held_cool_off",
-                                    reason=(
-                                        f"violation_breaker:{outcome.violation_breaker_reason}"
-                                        if outcome.violation_breaker_tripped
-                                        else "cool_off_lock_active"
-                                    ),
-                                    actor="autonomous_24x7",
-                                )
+                        hold_tuples: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = list(clean_candidates)
+                        seen_hold_ids = {d.draft_id for d, _, _ in hold_tuples}
+                        for tup in cool_off_only_drafts:
+                            if tup[0].draft_id not in seen_hold_ids:
+                                hold_tuples.append(tup)
+                                seen_hold_ids.add(tup[0].draft_id)
+                        hold_unlock = str(
+                            cooldown_info.get("violation_cooldown_until")
+                            or cooldown_info.get("cooldown_until")
+                            or ""
+                        )
+                        hold_reason = (
+                            f"violation_breaker:{outcome.violation_breaker_reason}"
+                            if outcome.violation_breaker_tripped
+                            else "cool_off_lock_active"
+                        )
+                        for d_obj, camp_obj, rules_obj in hold_tuples:
+                            outcome.queued_cooldown_count += 1
+                            self._persist_queued_cooldown_draft(
+                                d_obj,
+                                camp_obj,
+                                rules_obj,
+                                unlock_at=hold_unlock,
+                                reason=hold_reason,
+                                target_state="held_cool_off",
+                            )
                         entering_cooldown_reclaim = True
                     elif auto_submit_armed and clean_candidates:
                         if cooldown_info["cooldown_active"]:
@@ -1647,7 +2679,7 @@ class Autonomous24x7Hunter:
                                 int(cooldown_info["slots_available_24h"]),
                             )
                             submitted_this_cycle = 0
-                            for d_obj, camp_obj, rules_obj in clean_candidates:
+                            for idx_c, (d_obj, camp_obj, rules_obj) in enumerate(clean_candidates):
                                 live_cd = (
                                     self.check_cooldown_status(now_ts=float(self._clock()))
                                     if submitted_this_cycle > 0
@@ -1723,19 +2755,38 @@ class Autonomous24x7Hunter:
                                         resp_blob = json.dumps(sub_res, default=str)
                                         resp_low = resp_blob.lower()
                                         is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
-                                        if detect_cool_off_notice(resp_blob) or detect_antibot_challenge(resp_blob) or is_rate_limited:
+                                        is_antibot = detect_antibot_challenge(resp_blob)
+                                        if detect_cool_off_notice(resp_blob) or is_antibot or is_rate_limited:
                                             reason_tag = "live_cool_off_or_antibot_detected_during_submit"
-                                            self.state_store.update_state(
-                                                violation_breaker_tripped=True,
-                                                violation_breaker_reason=reason_tag,
-                                                cooldown_until=_utc_iso(float(self._clock()) + self.config.submit_cooldown_sec),
-                                                state="PAUSED_COOL_OFF",
-                                            )
+                                            v_cd_sec = self.config.effective_violation_cooldown_sec
+                                            unlock_iso = _utc_iso(float(self._clock()) + v_cd_sec)
+                                            state_updates: Dict[str, Any] = {
+                                                "violation_breaker_tripped": True,
+                                                "violation_breaker_reason": reason_tag,
+                                                "violation_cooldown_until": (
+                                                    "MANUAL_RESET_REQUIRED"
+                                                    if is_antibot
+                                                    else (unlock_iso if v_cd_sec > 0.0 else "")
+                                                ),
+                                                "cooldown_until": unlock_iso if v_cd_sec > 0.0 else "",
+                                                "state": "PAUSED_COOL_OFF",
+                                            }
+                                            self.state_store.update_state(**state_updates)
                                             outcome.violation_breaker_tripped = True
                                             outcome.violation_breaker_reason = reason_tag
-                                            outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
-                                            outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
+                                            outcome.cooldown_active = v_cd_sec > 0.0
+                                            outcome.cooldown_remaining_sec = float(v_cd_sec)
                                             outcome.state = "PAUSED_COOL_OFF"
+                                            for rem_d, rem_c, rem_r in clean_candidates[idx_c:]:
+                                                outcome.queued_cooldown_count += 1
+                                                self._persist_queued_cooldown_draft(
+                                                    rem_d,
+                                                    rem_c,
+                                                    rem_r,
+                                                    unlock_at=unlock_iso,
+                                                    reason=f"violation_breaker:{reason_tag}",
+                                                    target_state="held_cool_off",
+                                                )
                                             entering_cooldown_reclaim = True
                                             break
                                 except Exception as sub_exc:
@@ -1750,23 +2801,49 @@ class Autonomous24x7Hunter:
                                         }
                                     )
                                     # Fail closed: engage cooldown on HTTP 429 / cool-off / permission errors
+                                    v_cd_sec = self.config.effective_violation_cooldown_sec
+                                    sub_cd_iso = _utc_iso(float(self._clock()) + self.config.submit_cooldown_sec)
+                                    v_cd_iso = _utc_iso(float(self._clock()) + v_cd_sec)
                                     self.state_store.update_state(
-                                        cooldown_until=_utc_iso(float(self._clock()) + self.config.submit_cooldown_sec),
+                                        cooldown_until=sub_cd_iso,
                                         last_error=err_txt[:500],
                                     )
                                     outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
                                     outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
                                     if detect_cool_off_notice(err_txt) or "429" in err_txt or "rate limit" in err_txt.lower():
+                                        v_reason = f"submit_rate_limit_or_cooloff:{err_txt[:160]}"
                                         self.state_store.update_state(
                                             violation_breaker_tripped=True,
-                                            violation_breaker_reason=f"submit_rate_limit_or_cooloff:{err_txt[:160]}",
+                                            violation_breaker_reason=v_reason,
+                                            violation_cooldown_until=v_cd_iso if v_cd_sec > 0.0 else "",
+                                            cooldown_until=v_cd_iso if v_cd_sec > 0.0 else sub_cd_iso,
                                             state="PAUSED_COOL_OFF",
                                         )
                                         outcome.violation_breaker_tripped = True
-                                        outcome.violation_breaker_reason = f"submit_rate_limit_or_cooloff:{err_txt[:160]}"
+                                        outcome.violation_breaker_reason = v_reason
                                         outcome.state = "PAUSED_COOL_OFF"
+                                        for rem_d, rem_c, rem_r in clean_candidates[idx_c:]:
+                                            outcome.queued_cooldown_count += 1
+                                            self._persist_queued_cooldown_draft(
+                                                rem_d,
+                                                rem_c,
+                                                rem_r,
+                                                unlock_at=v_cd_iso,
+                                                reason=f"violation_breaker:{v_reason}",
+                                                target_state="held_cool_off",
+                                            )
                                     else:
                                         outcome.state = "COOLDOWN"
+                                        for rem_d, rem_c, rem_r in clean_candidates[idx_c:]:
+                                            outcome.queued_cooldown_count += 1
+                                            self._persist_queued_cooldown_draft(
+                                                rem_d,
+                                                rem_c,
+                                                rem_r,
+                                                unlock_at=sub_cd_iso,
+                                                reason="queued_after_submission_error",
+                                                target_state="queued_cooldown",
+                                            )
                                     entering_cooldown_reclaim = True
                                     break
                     else:
@@ -1775,12 +2852,27 @@ class Autonomous24x7Hunter:
 
                     outcome.status = "completed"
                     outcome.completed_at = _utc_iso(self._clock())
+                    post_cd_final = self.check_cooldown_status(now_ts=float(self._clock()))
+                    outcome.continuation_decision = self._compute_continuation_decision(
+                        outcome=outcome,
+                        sel_meta=sel_meta,
+                        cooldown_info=post_cd_final,
+                        eff_cool_off=eff_cool_off,
+                        violation_auto_resumed=violation_auto_resumed,
+                    )
             except Exception as exc:
                 outcome.status = "error"
                 outcome.state = "ERROR_BACKOFF"
                 outcome.error = f"{type(exc).__name__}: {exc}"
                 outcome.completed_at = _utc_iso(self._clock())
                 entering_cooldown_reclaim = True
+                outcome.continuation_decision = self._compute_continuation_decision(
+                    outcome=outcome,
+                    sel_meta=sel_meta,
+                    cooldown_info=self.check_cooldown_status(now_ts=float(self._clock())),
+                    eff_cool_off=eff_cool_off,
+                    violation_auto_resumed=violation_auto_resumed,
+                )
             finally:
                 # ------------------------------------------------------------------
                 # PHASE 7: Guaranteed Auto-Free-Memory Reclamation (Leak-Proof 24/7)
@@ -1826,6 +2918,7 @@ class Autonomous24x7Hunter:
         cycle_results: List[Dict[str, Any]] = []
         cycles_this_run = 0
         consecutive_errors = 0
+        idle_streak = 0
         stop_reason = "completed_max_cycles"
 
         try:
@@ -1838,6 +2931,7 @@ class Autonomous24x7Hunter:
 
                 if res.get("status") == "error":
                     consecutive_errors += 1
+                    idle_streak = 0
                     if self.config.max_consecutive_errors > 0 and consecutive_errors >= self.config.max_consecutive_errors:
                         stop_reason = "stopped_max_consecutive_errors"
                         break
@@ -1849,9 +2943,35 @@ class Autonomous24x7Hunter:
                 else:
                     consecutive_errors = 0
                     if res.get("status") == "paused_memory_pressure":
+                        idle_streak = 0
                         sleep_sec = self.config.memory_pressure_backoff_sec
                     else:
-                        sleep_sec = self.config.cycle_interval_sec
+                        sel_reason = str(res.get("selection_reason") or "")
+                        did_work = bool(
+                            res.get("local_repo")
+                            or int(res.get("har_files_hunted") or 0) > 0
+                            or int(res.get("submitted_count") or 0) > 0
+                        )
+                        if sel_reason == "all_repos_unchanged_idle" and not did_work:
+                            idle_streak += 1
+                        else:
+                            idle_streak = 0
+
+                        cont = res.get("continuation_decision") if isinstance(res.get("continuation_decision"), dict) else {}
+                        if self.config.intelligent_continuation and "next_sleep_sec" in cont:
+                            sleep_sec = float(cont["next_sleep_sec"])
+                            if sel_reason == "all_repos_unchanged_idle" and idle_streak > 1 and self.config.cycle_interval_sec > 0.0:
+                                exp_sleep = min(
+                                    float(self.config.max_idle_interval_sec),
+                                    float(self.config.cycle_interval_sec) * (2 ** min(idle_streak - 1, 4)),
+                                )
+                                # If waiting on violation or submission cooldown unlock, never oversleep past unlock!
+                                v_rem = float(cont.get("violation_cooldown_remaining_sec") or 0.0)
+                                cd_rem = float(cont.get("submission_cooldown_remaining_sec") or 0.0)
+                                cap_rem = v_rem if v_rem > 0.0 else (cd_rem if (int(res.get("queued_cooldown_count") or 0) > 0 and cd_rem > 0.0) else 0.0)
+                                sleep_sec = min(exp_sleep, max(1.0, cap_rem)) if cap_rem > 0.0 else exp_sleep
+                        else:
+                            sleep_sec = self.config.cycle_interval_sec
 
                 if self.config.max_cycles > 0 and cycles_this_run >= self.config.max_cycles:
                     stop_reason = "completed_max_cycles"
@@ -1916,6 +3036,15 @@ class Autonomous24x7Hunter:
             "violation_breaker": {
                 "tripped": bool(st.get("violation_breaker_tripped", False)),
                 "reason": str(st.get("violation_breaker_reason", "")),
+                "cooldown_until": str(st.get("violation_cooldown_until", "") or cooldown.get("violation_cooldown_until") or ""),
+                "cooldown_remaining_sec": float(cooldown.get("violation_cooldown_remaining_sec", 0.0)),
+                "auto_resume_enabled": bool(self.config.auto_resume_after_violation_cooldown),
+            },
+            "intelligent_continuation": {
+                "enabled": bool(self.config.intelligent_continuation),
+                "discovered_repos": self._discover_repos_for_hunt(),
+                "repo_memory": self.state_store.list_repo_memory(),
+                "seen_findings": self.state_store.get_seen_findings_summary(),
             },
             "submission_mode": self.config.submission_mode,
             "pre_authorized_submit": bool(self.config.pre_authorized_submit),

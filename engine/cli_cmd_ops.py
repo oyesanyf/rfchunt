@@ -2354,7 +2354,14 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
     if not local_repo and raw_target_arg and not raw_target_arg.lower().startswith(("http://", "https://")) and Path(raw_target_arg).exists():
         local_repo = raw_target_arg
-    local_repos = [str(local_repo)] if local_repo else []
+    local_repos: List[str] = []
+    if local_repo:
+        raw_lr = str(local_repo).strip()
+        if raw_lr:
+            if "," in raw_lr and not Path(raw_lr).exists():
+                local_repos = [part.strip() for part in raw_lr.split(",") if part.strip()]
+            else:
+                local_repos = [raw_lr]
 
     har_files = [str(getattr(args, "har_path"))] if getattr(args, "har_path", None) else []
     target_urls: List[str] = []
@@ -2392,12 +2399,23 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     cycle_interval_sec = 300.0 if raw_cycle_interval is None else float(raw_cycle_interval)
     raw_submit_cooldown = getattr(args, "submit_cooldown_sec", None)
     submit_cooldown_sec = 86400.0 if raw_submit_cooldown is None else float(raw_submit_cooldown)
+    raw_violation_cooldown = getattr(args, "violation_cooldown_sec", None)
+    violation_cooldown_sec = None if raw_violation_cooldown is None else float(raw_violation_cooldown)
+    raw_unchanged_cd = getattr(args, "unchanged_repo_cooldown_sec", None)
+    unchanged_repo_cooldown_sec = 3600.0 if raw_unchanged_cd is None else float(raw_unchanged_cd)
+    raw_burst_interval = getattr(args, "burst_interval_sec", None)
+    burst_interval_sec = 5.0 if raw_burst_interval is None else float(raw_burst_interval)
+    raw_max_idle = getattr(args, "max_idle_interval_sec", None)
+    max_idle_interval_sec = 1800.0 if raw_max_idle is None else float(raw_max_idle)
+    raw_poe_fallback = getattr(args, "poe_local_fallback", None)
+    enable_poe_local_fallback = True if raw_poe_fallback is None else bool(raw_poe_fallback)
 
     cfg = Autonomous24x7Config(
         output_dir=str(out_base / "autonomous_24x7"),
         hackerone_output_dir=str(out_base / "hackerone"),
         programs=programs,
         local_repos=local_repos,
+        targets_dir=getattr(args, "targets_dir", None),
         har_watch_dir=getattr(args, "har_watch_dir", None),
         har_files=har_files,
         kitesurf_cdp=getattr(args, "kitesurf_cdp", None),
@@ -2409,6 +2427,13 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         enable_har_llm=eff_har_llm,
         enable_phi_scan=not bool(getattr(args, "no_phi", False)),
         enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
+        enable_deep_audit=not bool(getattr(args, "no_deep_audit", False)),
+        enable_poe_local_fallback=enable_poe_local_fallback,
+        intelligent_continuation=not bool(getattr(args, "no_intelligent_continuation", False)),
+        git_pull_targets=bool(getattr(args, "git_pull_targets", False)),
+        unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
+        burst_interval_sec=burst_interval_sec,
+        max_idle_interval_sec=max_idle_interval_sec,
         force_ollama=True,
         researcher_username=str(getattr(args, "hackerone_username", "") or ""),
         policy_text_override=policy_text,
@@ -2425,6 +2450,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         max_cycles=int(getattr(args, "max_cycles", 0) or 0),
         cycle_interval_sec=cycle_interval_sec,
         submit_cooldown_sec=submit_cooldown_sec,
+        violation_cooldown_sec=violation_cooldown_sec,
+        auto_resume_after_violation_cooldown=not bool(getattr(args, "no_auto_resume_violations", False)),
         max_submissions_per_24h=int(getattr(args, "max_submissions_24h", 1) or 1),
         memory_tier=str(getattr(args, "memory_tier", "auto") or "auto"),
         ollama_unload_policy=str(getattr(args, "ollama_unload_policy", "auto") or "auto"),
@@ -2449,14 +2476,29 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         print(f"  Adaptive Memory    : tier={prof.get('tier')} | free={snap.get('free_ram_gb')}/{snap.get('total_ram_gb')} GB | unload={prof.get('ollama_unload_policy')} | keep_alive={prof.get('ollama_keep_alive')}")
         print(f"  Zero-Cost AI       : Local ModelFusion (recommended={prof.get('recommended_qwen_model')}, parallel={prof.get('num_parallel')})")
         print(f"  Submission Mode    : {result.get('submission_mode')} (auto_submit_armed={result.get('auto_submit_armed')}, cool_off={result.get('cool_off_lock_active')})")
+        ic = result.get("intelligent_continuation") or {}
+        print(
+            f"  Continuation       : enabled={ic.get('enabled')} | discovered_repos={len(ic.get('discovered_repos') or [])} "
+            f"| violation_auto_resume={ic.get('auto_resume_after_violation_cooldown')} ({ic.get('violation_cooldown_sec')}s)"
+        )
         print(f"  Surfaces           : {result.get('surfaces')}")
     else:
         st = result.get("state") or {}
         cd = result.get("cooldown") or {}
         mem = (result.get("memory") or {}).get("snapshot") or {}
+        recent = result.get("recent_cycles") or []
+        last_cont = (recent[-1].get("continuation_decision") or {}) if recent and isinstance(recent[-1], dict) else {}
         print(f"  Cycles Executed    : {result.get('cycles_executed', 0)} (lifetime={st.get('cycles_completed', 0)})")
         print(f"  Totals             : findings={st.get('total_findings', 0)} | clean={st.get('total_clean_drafts', 0)} | submitted={st.get('total_submitted', 0)} | blocked={st.get('total_blocked_violations', 0)}")
-        print(f"  Cooldown / Breaker : cooldown_active={cd.get('cooldown_active')} ({cd.get('cooldown_remaining_sec', 0)}s) | violation_breaker={st.get('violation_breaker_tripped')}")
+        print(
+            f"  Cooldown / Breaker : cooldown_active={cd.get('cooldown_active')} ({cd.get('cooldown_remaining_sec', 0)}s) "
+            f"| violation_breaker={st.get('violation_breaker_tripped')} (rem={cd.get('violation_cooldown_remaining_sec', 0)}s)"
+        )
+        if last_cont:
+            print(
+                f"  Continuation       : selection={last_cont.get('selection_reason')} | next={last_cont.get('next_action')} "
+                f"(sleep={last_cont.get('next_sleep_sec')}s) | pending_fresh={last_cont.get('pending_fresh_targets', 0)}"
+            )
         print(f"  Live Memory        : tier={mem.get('memory_tier')} | free={mem.get('free_ram_gb')}/{mem.get('total_ram_gb')} GB | RSS={mem.get('process_rss_mb')} MB")
     print("=" * 78 + "\n")
     return result

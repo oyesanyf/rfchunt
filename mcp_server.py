@@ -1757,8 +1757,9 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "folder": {"type": "string", "description": "Local repository folder to audit (alias for repo)"},
+                        "folder": {"type": "string", "description": "Local repository folder to audit (alias for repo; supports comma-separated paths or a container directory of git repos)"},
                         "repo": {"type": "string", "description": "Local repository path to audit"},
+                        "targets_dir": {"type": "string", "description": "Parent directory containing cloned target repositories to auto-discover and rotate intelligently"},
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
@@ -1768,6 +1769,14 @@ class TerminatorMCPServer:
                         "authorized": {"type": "boolean", "default": False},
                         "enable_rea": {"type": "boolean", "default": True},
                         "enable_har_llm": {"type": "boolean", "default": True},
+                        "enable_deep_audit": {"type": "boolean", "default": True},
+                        "enable_poe_local_fallback": {"type": "boolean", "default": True},
+                        "intelligent_continuation": {"type": "boolean", "default": True},
+                        "git_pull_targets": {"type": "boolean", "default": False},
+                        "unchanged_repo_cooldown_sec": {"type": "number", "default": 3600.0},
+                        "burst_interval_sec": {"type": "number", "default": 5.0},
+                        "violation_cooldown_sec": {"type": "number", "description": "Seconds to wait before autonomously re-checking RL sync and auto-resuming after a violation/cool-off breaker trip (defaults to submit_cooldown_sec)"},
+                        "auto_resume_after_violation_cooldown": {"type": "boolean", "default": True},
                         "submission_mode": {"type": "string", "enum": ["draft_only", "auto_submit_clean"], "default": "draft_only"},
                         "pre_authorized_submit": {"type": "boolean", "default": False},
                         "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
@@ -4051,7 +4060,14 @@ class TerminatorMCPServer:
 
             folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
             repo_arg = self._parse_strict_str(args, "repo", None, allow_empty=True) or folder_arg
-            local_repos = [os.path.abspath(repo_arg)] if repo_arg else []
+            local_repos: List[str] = []
+            if repo_arg:
+                if "," in repo_arg and not os.path.exists(repo_arg):
+                    local_repos = [os.path.abspath(p.strip()) for p in repo_arg.split(",") if p.strip()]
+                else:
+                    local_repos = [os.path.abspath(repo_arg)]
+            targets_dir_arg = self._parse_strict_str(args, "targets_dir", None, allow_empty=True) or None
+            targets_dir = os.path.abspath(targets_dir_arg) if targets_dir_arg else None
             programs = self._parse_str_list(args, "programs", None) or []
             har_watch_dir = self._parse_strict_str(args, "har_watch_dir", None, allow_empty=True) or None
             har_path = self._parse_strict_str(args, "har_path", None, allow_empty=True) or None
@@ -4061,6 +4077,22 @@ class TerminatorMCPServer:
             authorized = bool(self._parse_strict_bool(args, "authorized", False))
             enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
             enable_har_llm = bool(self._parse_strict_bool(args, "enable_har_llm", True))
+            enable_deep_audit = bool(self._parse_strict_bool(args, "enable_deep_audit", True))
+            enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
+            intelligent_continuation = bool(self._parse_strict_bool(args, "intelligent_continuation", True))
+            git_pull_targets = bool(self._parse_strict_bool(args, "git_pull_targets", False))
+            raw_unchanged_cd = self._parse_strict_float(args, "unchanged_repo_cooldown_sec", 3600.0, min_val=0.0)
+            unchanged_repo_cooldown_sec = 3600.0 if raw_unchanged_cd is None else float(raw_unchanged_cd)
+            raw_burst_sec = self._parse_strict_float(args, "burst_interval_sec", 5.0, min_val=0.0)
+            burst_interval_sec = 5.0 if raw_burst_sec is None else float(raw_burst_sec)
+            violation_cooldown_sec = (
+                None
+                if args.get("violation_cooldown_sec") is None
+                else float(self._parse_strict_float(args, "violation_cooldown_sec", 0.0, min_val=0.0) or 0.0)
+            )
+            auto_resume_after_violation_cooldown = bool(
+                self._parse_strict_bool(args, "auto_resume_after_violation_cooldown", True)
+            )
             sub_mode = (self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only").strip().lower()
             pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
             delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api") or "api").strip().lower()
@@ -4090,6 +4122,7 @@ class TerminatorMCPServer:
                 hackerone_output_dir=str(out_base / "hackerone"),
                 programs=programs,
                 local_repos=local_repos,
+                targets_dir=targets_dir,
                 har_watch_dir=har_watch_dir,
                 har_files=[har_path] if har_path else [],
                 kitesurf_cdp=kitesurf_cdp,
@@ -4098,6 +4131,12 @@ class TerminatorMCPServer:
                 authorized=authorized,
                 enable_rea=enable_rea,
                 enable_har_llm=enable_har_llm,
+                enable_deep_audit=enable_deep_audit,
+                enable_poe_local_fallback=enable_poe_local_fallback,
+                intelligent_continuation=intelligent_continuation,
+                git_pull_targets=git_pull_targets,
+                unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
+                burst_interval_sec=burst_interval_sec,
                 force_ollama=True,
                 cool_off_mode=cool_off,
                 submission_mode=sub_mode,
@@ -4106,6 +4145,8 @@ class TerminatorMCPServer:
                 max_cycles=max_cycles,
                 cycle_interval_sec=0.0,
                 submit_cooldown_sec=submit_cooldown_sec,
+                violation_cooldown_sec=violation_cooldown_sec,
+                auto_resume_after_violation_cooldown=auto_resume_after_violation_cooldown,
                 max_submissions_per_24h=max_sub_24h,
                 memory_tier=mem_tier,
                 ollama_unload_policy=unload_pol,

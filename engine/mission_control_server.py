@@ -280,6 +280,17 @@ class MissionControlOrchestrator:
 
         cycle_interval_sec = _parse_float_field(body.get("cycle_interval_sec"), 300.0, field_name="cycle_interval_sec")
         submit_cooldown_sec = _parse_float_field(body.get("submit_cooldown_sec"), 86400.0, field_name="submit_cooldown_sec")
+        raw_v_cd = body.get("violation_cooldown_sec")
+        violation_cooldown_sec = (
+            None
+            if raw_v_cd is None
+            else _parse_float_field(raw_v_cd, submit_cooldown_sec, field_name="violation_cooldown_sec")
+        )
+        unchanged_repo_cooldown_sec = _parse_float_field(
+            body.get("unchanged_repo_cooldown_sec"), 3600.0, field_name="unchanged_repo_cooldown_sec"
+        )
+        burst_interval_sec = _parse_float_field(body.get("burst_interval_sec"), 5.0, field_name="burst_interval_sec")
+        max_idle_interval_sec = _parse_float_field(body.get("max_idle_interval_sec"), 1800.0, field_name="max_idle_interval_sec")
         req_tier = str(body.get("memory_tier") or "auto").strip().lower() or "auto"
         req_unload = str(body.get("ollama_unload_policy") or "auto").strip().lower() or "auto"
         raw_max_har = body.get("max_retained_har_files")
@@ -300,6 +311,7 @@ class MissionControlOrchestrator:
             hackerone_output_dir=str(self.reports_root / "hackerone"),
             programs=_parse_str_list_field(body.get("programs"), field_name="programs"),
             local_repos=_parse_str_list_field(body.get("local_repos"), field_name="local_repos"),
+            targets_dir=(str(body.get("targets_dir") or "").strip() or None),
             har_watch_dir=(str(body.get("har_watch_dir") or "").strip() or None),
             kitesurf_cdp=(str(body.get("kitesurf_cdp") or "").strip() or None),
             proxy_target=(str(body.get("proxy_target") or "").strip() or None),
@@ -307,6 +319,17 @@ class MissionControlOrchestrator:
             authorized=_parse_bool_flag(body.get("authorized"), False, field_name="authorized"),
             enable_rea=_parse_bool_flag(body.get("enable_rea"), True, field_name="enable_rea"),
             enable_har_llm=_parse_bool_flag(body.get("enable_har_llm"), True, field_name="enable_har_llm"),
+            enable_deep_audit=_parse_bool_flag(body.get("enable_deep_audit"), True, field_name="enable_deep_audit"),
+            enable_poe_local_fallback=_parse_bool_flag(
+                body.get("enable_poe_local_fallback"), True, field_name="enable_poe_local_fallback"
+            ),
+            intelligent_continuation=_parse_bool_flag(
+                body.get("intelligent_continuation"), True, field_name="intelligent_continuation"
+            ),
+            git_pull_targets=_parse_bool_flag(body.get("git_pull_targets"), False, field_name="git_pull_targets"),
+            unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
+            burst_interval_sec=burst_interval_sec,
+            max_idle_interval_sec=max_idle_interval_sec,
             force_ollama=_parse_bool_flag(body.get("force_ollama"), True, field_name="force_ollama"),
             use_browser=use_browser,
             save_draft_on_site=save_draft_on_site,
@@ -317,6 +340,12 @@ class MissionControlOrchestrator:
             max_cycles=_parse_int_field(body.get("max_cycles"), 0, field_name="max_cycles"),
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,
+            violation_cooldown_sec=violation_cooldown_sec,
+            auto_resume_after_violation_cooldown=_parse_bool_flag(
+                body.get("auto_resume_after_violation_cooldown"),
+                True,
+                field_name="auto_resume_after_violation_cooldown",
+            ),
             max_submissions_per_24h=_parse_int_field(
                 body.get("max_submissions_per_24h"), 1, field_name="max_submissions_per_24h"
             ),
