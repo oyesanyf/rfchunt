@@ -293,26 +293,52 @@ class EvidenceVerificationResult:
         if self.fault_injection_failed_error_path:
             out["fault_injection_verified"] = True
 
+        from engine.epistemic_state import is_correlated_oracle_name
+
+        prior_ep = str(finding.get("epistemic_status") or "").strip().upper()
+        prior_j = finding.get("status_justification") if isinstance(finding.get("status_justification"), dict) else {}
+        prior_indep = [
+            str(o)
+            for o in (prior_j.get("independent_oracles") or finding.get("independent_oracles") or [])
+            if str(o).strip() and not is_correlated_oracle_name(str(o))
+        ]
+        has_prior_runtime = prior_ep == EpistemicStatus.PROVEN_RUNTIME.value and bool(prior_indep)
+        has_prior_proven = prior_ep in (
+            EpistemicStatus.PROVEN_RUNTIME.value,
+            EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        ) and bool(prior_indep)
+
         if self.epistemic_status == EpistemicStatus.PROVEN_RUNTIME.value:
             out["poe_level"] = max(int(out.get("poe_level") or 0), 3)
             out["runtime_poe_verified"] = True
             out["poc_verified_runtime"] = 1
             out["poc_output"] = self.evidence or json.dumps(self.counterexample, ensure_ascii=True)
             out["false_positive"] = False
+            out["verified"] = True
+            out["reproduced"] = True
+            out["verification_status"] = "VERIFIED"
+            out["evidence_lane"] = "VERIFIED_EXPLOIT"
+            out["finding_tier"] = "VERIFIED_EXPLOIT"
             attach_epistemic_metadata(out, runtime_poe_verified=True)
         elif self.epistemic_status == EpistemicStatus.PROVEN_STATIC_INVARIANT.value:
             cur_poe = int(out.get("poe_level") or 1)
             if not bool(out.get("poc_verified_runtime")) and cur_poe < 2:
                 out["poe_level"] = 2
-            attach_epistemic_metadata(out, static_invariant_verified=True)
+            if not has_prior_runtime:
+                attach_epistemic_metadata(out, static_invariant_verified=True)
         elif self.epistemic_status == EpistemicStatus.REFUTED.value:
             out["false_positive"] = True
+            out["verification_status"] = "REFUTED"
+            out["evidence_lane"] = "REFUTED"
+            out["finding_tier"] = "REFUTED"
             attach_epistemic_metadata(out, refuted=True)
         else:
-            # UNRESOLVED — explicitly never mark false_positive on non-reproduction
+            # UNRESOLVED — explicitly never mark false_positive on non-reproduction,
+            # and never demote an already-certified independent PROVEN_STATIC_INVARIANT / PROVEN_RUNTIME finding.
             if out.get("false_positive") is None:
                 out["false_positive"] = False
-            attach_epistemic_metadata(out)
+            if not has_prior_proven:
+                attach_epistemic_metadata(out)
         return out
 
 
@@ -2515,6 +2541,166 @@ def run_evidence_verifier(
     )
 
 
+_UNIT_TEST_ONLY_SEGMENTS = frozenset(
+    {
+        "test",
+        "tests",
+        "__tests__",
+        "unit_tests",
+        "integration_tests",
+        "e2e",
+        "spec",
+        "specs",
+        "fixture",
+        "fixtures",
+        "__fixtures__",
+        "testdata",
+        "mock",
+        "mocks",
+        "__mocks__",
+    }
+)
+_H1_SIMULATOR_AND_NON_PROD_SEGMENTS = frozenset(
+    {
+        "example",
+        "examples",
+        "docs",
+        "benchmarks",
+        "benchmark",
+        "simulator",
+        "simulators",
+        "testnet",
+        "devnet",
+        "regtest",
+        "emulator",
+        "emulators",
+        "demo",
+        "demos",
+        "sample",
+        "samples",
+    }
+)
+_UNIT_TEST_FILENAME_RX = re.compile(
+    r"^(?:test_.+\.py|.+_test\.(?:py|go|rs|ts|js|php)|.+\.(?:spec|test)\.(?:ts|tsx|js|jsx))$",
+    re.IGNORECASE,
+)
+_H1_SIMULATOR_CERT_FILENAME_RX = re.compile(
+    r"^(?:ssl_certs_.*|(?:dummy|test|mock|sample|snakeoil|dev|simulator)_certs?\.[A-Za-z0-9]+|"
+    r".+_(?:fixture|mock)\.[A-Za-z0-9]+)$",
+    re.IGNORECASE,
+)
+_RANK_SEVERITY_ORDER: Dict[str, int] = {
+    "CRITICAL": 0,
+    "HIGH": 1,
+    "MEDIUM": 2,
+    "LOW": 3,
+    "INFO": 4,
+    "NONE": 5,
+}
+
+
+def is_non_production_or_simulator_path(
+    file_path: str,
+    *,
+    scan_profile: str = "hackerone",
+) -> bool:
+    """
+    Returns True if `file_path` belongs to a non-production path.
+      - Under `scan_profile="general"` (regular pentest): ONLY flags genuine unit-test/mock
+        paths so simulator, devnet, demo, sample, and certificate directories remain full-priority
+        pentest targets.
+      - Under `scan_profile="hackerone"` (bug-bounty): ALSO flags simulator/devnet/testnet/demo/
+        sample directories and simulator test-cert files (`chia/simulator/ssl_certs_*.py`).
+    Used strictly for verification prioritization and HackerOne gating — never for dropping rows.
+    """
+    norm = str(file_path or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return False
+    is_h1 = str(scan_profile or "hackerone").strip().lower() == "hackerone"
+    fname = parts[-1]
+    if _UNIT_TEST_FILENAME_RX.match(fname):
+        return True
+    if is_h1 and _H1_SIMULATOR_CERT_FILENAME_RX.match(fname):
+        return True
+    segs = _UNIT_TEST_ONLY_SEGMENTS | _H1_SIMULATOR_AND_NON_PROD_SEGMENTS if is_h1 else _UNIT_TEST_ONLY_SEGMENTS
+    for seg in parts[:-1]:
+        if seg.startswith("pytest-"):
+            continue
+        if seg in segs:
+            return True
+    return False
+
+
+def _effective_candidate_severity(finding: Dict[str, Any], *, include_escalated_chains: bool = True) -> str:
+    sev = str(finding.get("calibrated_severity") or finding.get("severity") or "MEDIUM").strip().upper()
+    if include_escalated_chains:
+        pot = str(finding.get("potential_impact") or finding.get("chain_impact") or "").strip().upper()
+        is_chain = bool(
+            finding.get("chain_steps")
+            or finding.get("low_medium_chain_escalation")
+            or int(finding.get("hop_count") or 1) >= 2
+            or str(finding.get("rule_id") or "").upper().startswith("ARTEX-")
+        )
+        if is_chain and pot in ("CRITICAL", "HIGH"):
+            if _RANK_SEVERITY_ORDER.get(pot, 5) < _RANK_SEVERITY_ORDER.get(sev, 5):
+                return pot
+    return sev
+
+
+def rank_candidates_for_runtime_verification(
+    findings: Sequence[Dict[str, Any]],
+    *,
+    include_escalated_chains: bool = True,
+    scan_profile: str = "general",
+) -> List[int]:
+    """
+    Returns finding indices sorted by verification priority, respecting regular pentest
+    (`scan_profile="general"`) vs HackerOne bug-bounty (`scan_profile="hackerone"`) profiles:
+      - In `hackerone` mode: production paths strictly precede simulator/devnet/demo/test-cert fixtures.
+      - In `general` pentest mode: only unit-test/mock fixtures are de-prioritized; simulator/devnet/
+        demo paths compete directly by severity and trust-boundary signal.
+    """
+    eff_profile = str(scan_profile or "general").strip().lower()
+
+    def _score(idx: int) -> Tuple[int, int, int, int, int]:
+        f = findings[idx] if isinstance(findings[idx], dict) else {}
+        fp = str(f.get("file_path") or f.get("file") or "")
+        is_non_prod = 1 if is_non_production_or_simulator_path(fp, scan_profile=eff_profile) else 0
+        ep = str(f.get("epistemic_status") or "").strip().upper()
+        is_ref = 1 if (ep == EpistemicStatus.REFUTED.value or bool(f.get("false_positive") is True)) else 0
+        eff_sev = _effective_candidate_severity(f, include_escalated_chains=include_escalated_chains)
+        sev_rank = _RANK_SEVERITY_ORDER.get(eff_sev, 5)
+
+        scanner = str(f.get("scanner") or "").lower()
+        corrob = int(f.get("corroborating_scanners_count") or f.get("consensus_count") or 0)
+        is_tb = (
+            "trustboundary" in scanner
+            or "deeprepoaudit" in scanner
+            or bool(f.get("trust_category"))
+            or bool(f.get("is_cross_file"))
+            or corrob >= 2
+        )
+        is_chain = bool(
+            f.get("chain_steps")
+            or f.get("low_medium_chain_escalation")
+            or int(f.get("hop_count") or 1) >= 2
+        )
+        if is_tb:
+            signal_rank = 0
+        elif is_chain:
+            signal_rank = 1
+        elif str(f.get("evidence_lane") or "").upper() == "DETERMINISTIC_STATIC":
+            signal_rank = 2
+        else:
+            signal_rank = 3
+        return (is_non_prod, is_ref, sev_rank, signal_rank, idx)
+
+    return sorted(range(len(findings)), key=_score)
+
+
 def verify_findings_with_evidence_ladder(
     findings: Sequence[Dict[str, Any]],
     *,
@@ -2523,29 +2709,49 @@ def verify_findings_with_evidence_ladder(
     min_severities: Iterable[str] = ("HIGH", "CRITICAL"),
     resources: Optional[Dict[str, Any]] = None,
     subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    max_candidates: Optional[int] = None,
+    include_escalated_chains: bool = True,
+    scan_profile: str = "general",
 ) -> Dict[str, Any]:
     """
     Sequentially runs the appropriate language/bug-class verification ladder across
-    non-refuted candidate findings (lossless: dropped_count == 0; <=8 GB RAM safe).
+    prioritized non-refuted candidate findings (lossless: dropped_count == 0; <=8 GB RAM safe).
     """
     t0 = time.monotonic()
     allowed_sevs = {str(s).strip().upper() for s in min_severities}
-    updated_findings: List[Dict[str, Any]] = []
+    updated_findings: List[Dict[str, Any]] = [dict(f) for f in findings]
     results: List[Dict[str, Any]] = []
     reproduced_cnt = 0
     static_ce_cnt = 0
     unconfirmed_cnt = 0
     skipped_cnt = 0
+    budget_capped_cnt = 0
+    evaluated_cnt = 0
 
-    for finding in findings:
-        item = dict(finding)
-        sev = str(item.get("calibrated_severity") or item.get("severity") or "MEDIUM").strip().upper()
+    ranked_indices = rank_candidates_for_runtime_verification(
+        updated_findings,
+        include_escalated_chains=include_escalated_chains,
+        scan_profile=scan_profile,
+    )
+    cap = int(max_candidates) if (max_candidates is not None and int(max_candidates) > 0) else None
+
+    for idx in ranked_indices:
+        item = updated_findings[idx]
+        sev = _effective_candidate_severity(item, include_escalated_chains=include_escalated_chains)
         ep_cur = str(item.get("epistemic_status") or "").strip().upper()
-        if sev not in allowed_sevs or ep_cur == EpistemicStatus.REFUTED.value:
+        if (
+            sev not in allowed_sevs
+            or ep_cur in (EpistemicStatus.REFUTED.value, EpistemicStatus.PROVEN_RUNTIME.value)
+        ):
             skipped_cnt += 1
-            updated_findings.append(item)
             continue
 
+        if cap is not None and evaluated_cnt >= cap:
+            budget_capped_cnt += 1
+            skipped_cnt += 1
+            continue
+
+        evaluated_cnt += 1
         plan = plan_verification_ladder(item, repo_path=repo_path, resources=resources)
         chosen_tools = [t.strip().lower() for t in (tools_override or plan["recommended_tools"][:1]) if t.strip()]
         best_res: Optional[EvidenceVerificationResult] = None
@@ -2563,7 +2769,7 @@ def verify_findings_with_evidence_ladder(
                 break
 
         if best_res is not None:
-            item = best_res.apply_to_finding(item)
+            updated_findings[idx] = best_res.apply_to_finding(item)
             if best_res.status == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value:
                 reproduced_cnt += 1
             elif best_res.status == VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value:
@@ -2575,11 +2781,12 @@ def verify_findings_with_evidence_ladder(
                 skipped_cnt += 1
             else:
                 unconfirmed_cnt += 1
-        updated_findings.append(item)
 
     return {
         "status": "completed",
         "total_candidates": len(findings),
+        "candidates_evaluated": evaluated_cnt,
+        "budget_capped_count": budget_capped_cnt,
         "dropped_count": 0,
         "reproduced_runtime_count": reproduced_cnt,
         "static_counterexample_count": static_ce_cnt,
@@ -2613,12 +2820,14 @@ __all__ = [
     "derive_verifier_epistemic_status",
     "detect_bug_class",
     "detect_finding_language",
+    "is_non_production_or_simulator_path",
     "is_patch_delta_certified",
     "parse_cbmc_output",
     "parse_kasan_syzkaller_trace",
     "parse_psalm_json_output",
     "parse_smatch_output",
     "plan_verification_ladder",
+    "rank_candidates_for_runtime_verification",
     "run_evidence_verifier",
     "verify_findings_with_evidence_ladder",
 ]

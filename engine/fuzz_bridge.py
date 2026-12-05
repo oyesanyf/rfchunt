@@ -2567,6 +2567,14 @@ class LLMFuzzBridge:
             if bname not in ("docker", "docker.exe"):
                 raise ValueError(f"Configured docker_binary must be docker/docker.exe, got {raw!r}")
             return raw
+        try:
+            from engine.docker_wsl_doctor import find_docker_binary
+
+            found = find_docker_binary()
+            if found:
+                return found
+        except Exception:
+            pass
         return shutil.which("docker")
 
     def detect_languages(

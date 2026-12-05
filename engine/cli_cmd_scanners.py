@@ -695,6 +695,128 @@ def cmd_mantis(args):
         db.close()
 
 
+def _resync_unified_result_buckets(res: Dict[str, Any]) -> None:
+    """
+    Re-synchronizes `verified_exploits`, `deterministic_static_findings`, `refuted_findings`,
+    `all_findings`, severity counts, `epistemic_summary`, and lossless `accounting_proof`
+    directly from the canonical `res["findings"]` list after deep-audit or dynamic verification
+    stages (`poe_verifier`, `evidence_verifiers`). Preserves `dropped_count == 0`.
+    """
+    raw_findings = res.get("findings")
+    if not isinstance(raw_findings, list):
+        raw_findings = res.get("all_findings") if isinstance(res.get("all_findings"), list) else []
+    canonical: List[Dict[str, Any]] = [f for f in raw_findings if isinstance(f, dict)]
+
+    verified_exploits: List[Dict[str, Any]] = []
+    deterministic_static_findings: List[Dict[str, Any]] = []
+    active_indicators: List[Dict[str, Any]] = []
+    llm_heuristic_findings: List[Dict[str, Any]] = []
+    speculative_hypotheses: List[Dict[str, Any]] = []
+    refuted_findings: List[Dict[str, Any]] = []
+
+    all_sev: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+    primary_sev: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+    per_scanner: Dict[str, int] = {}
+    per_lane: Dict[str, int] = {}
+    ep_counts: Dict[str, int] = {
+        "PROVEN_RUNTIME": 0,
+        "PROVEN_STATIC_INVARIANT": 0,
+        "UNRESOLVED": 0,
+        "REFUTED": 0,
+    }
+    chains_cnt = 0
+    low_med_chains_cnt = 0
+
+    for item in canonical:
+        ep = str(item.get("epistemic_status") or "").strip().upper()
+        poe = int(item.get("poe_level") or 0)
+        lane = str(item.get("evidence_lane") or "DETERMINISTIC_STATIC").strip().upper()
+        if ep == "PROVEN_RUNTIME" and poe >= 3 and not bool(item.get("false_positive")):
+            lane = "VERIFIED_EXPLOIT"
+            item["evidence_lane"] = "VERIFIED_EXPLOIT"
+            item["finding_tier"] = "VERIFIED_EXPLOIT"
+        elif ep == "REFUTED" or bool(item.get("false_positive") is True):
+            lane = "REFUTED"
+            item["evidence_lane"] = "REFUTED"
+            item["finding_tier"] = "REFUTED"
+
+        if lane == "VERIFIED_EXPLOIT":
+            verified_exploits.append(item)
+        elif lane == "DETERMINISTIC_STATIC":
+            deterministic_static_findings.append(item)
+        elif lane == "ACTIVE_INDICATOR":
+            active_indicators.append(item)
+        elif lane == "LLM_HEURISTIC":
+            llm_heuristic_findings.append(item)
+        elif lane == "SPECULATIVE_HYPOTHESIS":
+            speculative_hypotheses.append(item)
+        elif lane == "REFUTED":
+            refuted_findings.append(item)
+        else:
+            lane = "DETERMINISTIC_STATIC"
+            deterministic_static_findings.append(item)
+
+        sev = str(item.get("calibrated_severity") or item.get("severity") or "INFO").strip().upper()
+        all_sev[sev] = all_sev.get(sev, 0) + 1
+        if lane in ("VERIFIED_EXPLOIT", "DETERMINISTIC_STATIC"):
+            primary_sev[sev] = primary_sev.get(sev, 0) + 1
+        sc = str(item.get("scanner") or "RFCHunt")
+        per_scanner[sc] = per_scanner.get(sc, 0) + 1
+        per_lane[lane] = per_lane.get(lane, 0) + 1
+        if ep in ep_counts:
+            ep_counts[ep] += 1
+        else:
+            ep_counts["UNRESOLVED"] += 1
+
+        if item.get("chain_steps") or str(item.get("rule_id") or "").upper().startswith("ARTEX-"):
+            chains_cnt += 1
+            if item.get("low_medium_chain_escalation") or (
+                int(item.get("hop_count") or 1) >= 2 and item.get("includes_low_or_medium")
+            ):
+                low_med_chains_cnt += 1
+
+    primary_findings = verified_exploits + deterministic_static_findings
+    manual_review_leads = [f for f in canonical if int(f.get("poe_level") or 0) < 3]
+
+    res["findings"] = canonical
+    res["all_findings"] = list(canonical)
+    res["verified_exploits"] = verified_exploits
+    res["deterministic_static_findings"] = deterministic_static_findings
+    res["active_indicators"] = active_indicators
+    res["llm_heuristic_findings"] = llm_heuristic_findings
+    res["speculative_hypotheses"] = speculative_hypotheses
+    res["refuted_findings"] = refuted_findings
+    res["manual_review_leads"] = manual_review_leads
+
+    res["total_aggregated_findings"] = len(canonical)
+    res["primary_findings_count"] = len(primary_findings)
+    res["verified_exploits_count"] = len(verified_exploits)
+    res["deterministic_static_count"] = len(deterministic_static_findings)
+    res["active_indicators_count"] = len(active_indicators)
+    res["llm_heuristic_findings_count"] = len(llm_heuristic_findings)
+    res["speculative_hypotheses_count"] = len(speculative_hypotheses)
+    res["refuted_findings_count"] = len(refuted_findings)
+    res["manual_review_leads_count"] = len(manual_review_leads)
+    res["severity_counts"] = primary_sev
+    res["all_severity_counts"] = all_sev
+    res["epistemic_summary"] = ep_counts
+    res["zero_findings_dropped"] = True
+
+    prev_proof = res.get("accounting_proof") if isinstance(res.get("accounting_proof"), dict) else {}
+    res["accounting_proof"] = {
+        **prev_proof,
+        "input_findings_count": len(canonical),
+        "preserved_findings_count": len(canonical),
+        "dropped_count": 0,
+        "zero_findings_skipped": True,
+        "per_severity_counts": all_sev,
+        "per_lane_counts": per_lane,
+        "per_scanner_counts": per_scanner,
+        "chains_count": chains_cnt,
+        "low_medium_chains_count": low_med_chains_cnt,
+    }
+
+
 def _run_all_aixcc_extensions(
     args: Any,
     res: Dict[str, Any],
@@ -709,21 +831,29 @@ def _run_all_aixcc_extensions(
     task_id: str,
     approval_mode: str,
     as_json: bool,
+    run_hackerone: bool = True,
+    scan_profile: str = "general",
 ) -> None:
     """
     Runs AIxCC upgrade engines cleanly inside `--all` (`cmd_all`) without ever
     writing inside target `--repo`/`--path` directories or crashing `--all` when
     Docker or optional toolchains are absent.
+
+    Separates `in_pytest_or_deny` (test/deny guard) from `is_offline` (`RFCHUNT_OFFLINE=1`)
+    so local zero-network verifiers (`poe_verifier` with local OS sandbox fallback,
+    `evidence_verifiers`, and offline `fuzz_bridge` harness synthesis) run even offline.
     """
     engines = res.setdefault("engines", {})
     local_target = repo or path
     local_target_exists = bool(local_target and os.path.exists(str(local_target)))
-    in_offline_or_pytest = bool(
+    in_pytest_or_deny = bool(
         os.environ.get("PYTEST_CURRENT_TEST")
-        or os.environ.get("RFCHUNT_OFFLINE") == "1"
         or str(approval_mode or "").strip().lower() == "deny"
     )
+    is_offline = bool(os.environ.get("RFCHUNT_OFFLINE") == "1")
     out_root = Path(str(reports_dir or "reports"))
+    max_verify_candidates = max(1, int(getattr(args, "max_verify_candidates", 25) or 25))
+    poe_local_fallback = True if getattr(args, "poe_local_fallback", None) is None else bool(args.poe_local_fallback)
 
     # 1. Whole-Repo Multi-Language Call-Graph & Taint Slicer + Tiered Model Escalation (AIxCC #2)
     run_slicer = not bool(getattr(args, "no_call_graph_slice", False))
@@ -803,12 +933,14 @@ def _run_all_aixcc_extensions(
     explicit_fuzz = bool(getattr(args, "fuzz_bridge", False))
     disable_fuzz = bool(getattr(args, "no_fuzz_bridge", False))
     if local_target_exists and not disable_fuzz:
-        if explicit_fuzz or not in_offline_or_pytest:
+        if explicit_fuzz or not in_pytest_or_deny:
             try:
                 from engine.fuzz_bridge import run_fuzz_bridge_scan
 
-                exec_containers = (not bool(getattr(args, "fuzz_dry_run", False))) and (
-                    str(approval_mode or "").strip().lower() != "deny"
+                exec_containers = (
+                    (not bool(getattr(args, "fuzz_dry_run", False)))
+                    and (str(approval_mode or "").strip().lower() != "deny")
+                    and (explicit_fuzz or not is_offline)
                 )
                 fuzz_langs = _parse_csv_list(getattr(args, "fuzz_languages", None))
                 fuzz_out = out_root / "fuzz_bridge"
@@ -829,7 +961,7 @@ def _run_all_aixcc_extensions(
         else:
             engines["fuzz_bridge"] = {
                 "status": "skipped_offline_or_test_guard",
-                "reason": "Skipped automatic container fuzzing under offline/test/deny guard; pass --fuzz-bridge explicitly to run.",
+                "reason": "Skipped automatic container fuzzing under test/deny guard; pass --fuzz-bridge explicitly to run.",
                 "detected_languages": [],
                 "crashes": [],
                 "plateaus": [],
@@ -840,7 +972,7 @@ def _run_all_aixcc_extensions(
     # 3. Real Differential Docker Parser Matrix (AIxCC #1a)
     explicit_dpm = bool(getattr(args, "docker_parser_matrix", False))
     disable_dpm = bool(getattr(args, "no_docker_parser_matrix", False))
-    if not disable_dpm and (explicit_dpm or (bool(host) and not in_offline_or_pytest)):
+    if not disable_dpm and (explicit_dpm or (bool(host) and not in_pytest_or_deny and not is_offline)):
         try:
             from engine.differential_oracle import MultiImplementationDifferentialOracle
 
@@ -859,7 +991,7 @@ def _run_all_aixcc_extensions(
     explicit_inv = bool(getattr(args, "sandbox_invariants", False))
     disable_inv = bool(getattr(args, "no_sandbox_invariants", False))
     if local_target_exists and not disable_inv:
-        if explicit_inv or not in_offline_or_pytest:
+        if explicit_inv or not in_pytest_or_deny:
             try:
                 from engine.sandbox_invariant_runner import SandboxInvariantRunner
 
@@ -877,28 +1009,32 @@ def _run_all_aixcc_extensions(
         else:
             engines["sandbox_invariants"] = {
                 "status": "skipped_offline_or_test_guard",
-                "reason": "Skipped automatic container invariant check under offline/test/deny guard; pass --sandbox-invariants explicitly to run.",
+                "reason": "Skipped automatic container invariant check under test/deny guard; pass --sandbox-invariants explicitly to run.",
                 "invariants_checked": 0,
                 "failures_count": 0,
             }
     elif disable_inv:
         engines["sandbox_invariants"] = {"status": "disabled"}
 
-    # 5. Containerized Non-Destructive POE==3 Verifier (AIxCC #5a)
+    # 5. Containerized / Local OS-Sandboxed Non-Destructive POE==3 Verifier (AIxCC #5a)
     explicit_poe = bool(getattr(args, "poe_verify", False))
     disable_poe = bool(getattr(args, "no_poe_verify", False))
     if not disable_poe:
-        if explicit_poe or not in_offline_or_pytest:
+        if explicit_poe or not in_pytest_or_deny:
             try:
                 from engine.poe_container_verifier import ContainerPOEVerifier
 
                 all_findings = res.get("findings") if isinstance(res.get("findings"), list) else []
-                poe_verifier = ContainerPOEVerifier()
+                poe_verifier = ContainerPOEVerifier(
+                    allow_local_sandbox_fallback=poe_local_fallback,
+                )
                 poe_batch = poe_verifier.verify_findings(
                     all_findings,
                     repo_path=str(local_target) if local_target_exists else None,
                     db=db,
                     task_id=task_id,
+                    max_candidates=max_verify_candidates,
+                    scan_profile=scan_profile,
                 )
                 if poe_batch.results:
                     res["findings"] = ContainerPOEVerifier.apply_verifications_to_findings(
@@ -906,13 +1042,14 @@ def _run_all_aixcc_extensions(
                         poe_batch.results,
                         drop_false_positives=bool(getattr(args, "drop_unverified_fp", False)),
                     )
+                    _resync_unified_result_buckets(res)
                 engines["poe_verifier"] = poe_batch.to_dict()
             except Exception as exc:
                 engines["poe_verifier"] = {"status": "error", "error": str(exc)}
         else:
             engines["poe_verifier"] = {
                 "status": "skipped_offline_or_test_guard",
-                "reason": "Skipped automatic container POE==3 verification under offline/test/deny guard; pass --poe-verify explicitly to run.",
+                "reason": "Skipped automatic POE==3 verification under test/deny guard; pass --poe-verify explicitly to run.",
                 "verified_count": 0,
                 "downgraded_count": 0,
             }
@@ -923,7 +1060,7 @@ def _run_all_aixcc_extensions(
     explicit_ev = bool(getattr(args, "verify_evidence", False))
     disable_ev = bool(getattr(args, "no_verify_evidence", False))
     if not disable_ev:
-        if explicit_ev or not in_offline_or_pytest:
+        if explicit_ev or not in_pytest_or_deny:
             try:
                 from engine.evidence_verifiers import verify_findings_with_evidence_ladder
 
@@ -934,15 +1071,18 @@ def _run_all_aixcc_extensions(
                     all_findings,
                     repo_path=str(local_target) if local_target_exists else None,
                     tools_override=tools_list,
+                    max_candidates=max_verify_candidates,
+                    scan_profile=scan_profile,
                 )
                 res["findings"] = ev_batch["findings"]
+                _resync_unified_result_buckets(res)
                 engines["evidence_verifiers"] = {k: v for k, v in ev_batch.items() if k != "findings"}
             except Exception as exc:
                 engines["evidence_verifiers"] = {"status": "error", "error": str(exc)}
         else:
             engines["evidence_verifiers"] = {
                 "status": "skipped_offline_or_test_guard",
-                "reason": "Skipped automatic multi-language evidence verification under offline/test/deny guard; pass --verify-evidence explicitly to run.",
+                "reason": "Skipped automatic multi-language evidence verification under test/deny guard; pass --verify-evidence explicitly to run.",
                 "reproduced_runtime_count": 0,
                 "unconfirmed_count": 0,
             }
@@ -985,8 +1125,9 @@ def _run_all_aixcc_extensions(
         engines["novelty_corpus"] = {"status": "error", "error": str(exc)}
 
     # 7. Optional HackerOne Campaign Discovery & HITL Findings Porter (--hackerone / --hackone)
-    if getattr(args, "enable_hackerone", False):
+    if run_hackerone and getattr(args, "enable_hackerone", False):
         try:
+            _resync_unified_result_buckets(res)
             h1_findings = list(res.get("verified_exploits") or []) + list(res.get("deterministic_static_findings") or [])
             engines["hackerone_porter"] = _resolve_swarm_attr("cmd_hackerone", cmd_hackerone)(
                 args,
@@ -1086,12 +1227,15 @@ def cmd_poe_verify(args):
             if hasattr(db, "get_attack_chains"):
                 findings.extend(db.get_attack_chains(limit=100, task_id=getattr(args, "task_id", None)) or [])
 
-        verifier = ContainerPOEVerifier()
+        verifier = ContainerPOEVerifier(
+            allow_local_sandbox_fallback=bool(getattr(args, "poe_local_fallback", None) is True),
+        )
         batch = verifier.verify_findings(
             findings,
             repo_path=str(repo_path) if repo_path and os.path.exists(str(repo_path)) else None,
             db=db,
             task_id=task_id,
+            max_candidates=int(getattr(args, "max_verify_candidates", 25) or 25),
         )
         payload = batch.to_dict()
     finally:
@@ -2397,41 +2541,9 @@ def cmd_all(args):
             _stdout_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
             with _stdout_ctx:
                 res = run_unified_all_scans(**unified_kwargs)
-                _run_all_aixcc_extensions(
-                    args,
-                    res,
-                    repo=repo,
-                    path=path,
-                    host=host,
-                    port=port_arg,
-                    use_tls=getattr(args, "tls", None),
-                    reports_dir=reports_dir,
-                    db=db,
-                    task_id=all_task_id,
-                    approval_mode=approval_mode_val,
-                    as_json=as_json,
-                )
         except (PermissionError, ValueError) as exc:
             print(f"[!] Target authorization or scanner configuration error for {host or targets or repo or path}: {exc}", file=(sys.stderr if as_json else sys.stdout))
             sys.exit(1)
-
-        export_sarif_arg = getattr(args, "export_sarif", None)
-        if export_sarif_arg:
-            import shutil as _shutil
-            src_sarif = (res.get("report_files") or {}).get("combined_sarif")
-            if src_sarif and os.path.isfile(str(src_sarif)):
-                sarif_req = Path(str(export_sarif_arg))
-                out_dir_resolved = Path(str(reports_dir)).resolve()
-                if sarif_req.is_absolute():
-                    dst_sarif = sarif_req
-                else:
-                    dst_sarif = (out_dir_resolved / sarif_req).resolve()
-                    if not dst_sarif.is_relative_to(out_dir_resolved):
-                        raise ValueError(f"--export-sarif path escapes output directory: {export_sarif_arg}")
-                dst_sarif.parent.mkdir(parents=True, exist_ok=True)
-                if Path(str(src_sarif)).resolve() != dst_sarif.resolve():
-                    _shutil.copyfile(str(src_sarif), str(dst_sarif))
-                res.setdefault("report_files", {})["exported_sarif"] = str(dst_sarif)
 
         from engine.proxy_auto_switcher import evaluate_proxy_switch
 
@@ -2461,28 +2573,18 @@ def cmd_all(args):
         )
         res["proxy_switch_decision"] = all_proxy_decision.to_dict()
 
-        if getattr(args, "art_log_trajectories", False):
-            try:
-                from engine.openpipe_art_bridge import ArtTrajectoryStore
-
-                art_store = ArtTrajectoryStore(output_dir=Path(str(reports_dir)) / "art_trajectories")
-                for idx_f, f_item in enumerate((res.get("findings") or [])[:200]):
-                    if isinstance(f_item, dict):
-                        art_store.record_candidate_rollout(
-                            scenario_id=f"all_scan:{f_item.get('rule_id', f'F{idx_f}')}",
-                            system_prompt="RFCHunt unified security verification agent (verifiable deterministic rewards only).",
-                            user_prompt=f"Verify candidate finding: {f_item.get('title', '')} @ {f_item.get('file_path', '')}:{f_item.get('line_number', 1)}",
-                            candidates_with_outcomes=[(str(f_item.get("description") or f_item.get("title") or ""), f_item)],
-                        )
-                res["openpipe_art"] = art_store.summary()
-            except Exception as art_exc:
-                res["openpipe_art"] = {"status": "error", "error": str(art_exc)}
-
+        # Stage 2: Deep Repo Audit & Trust-Boundary Review runs BEFORE dynamic verification and HackerOne porting
         explicit_deep_flags = any(
             bool(getattr(args, flag, False))
             for flag in ("deep_audit", "live_proxy_fuzz", "trust_boundary_review", "coverage_fuzz")
         ) or (bool(getattr(args, "proxy_target", None)) and not is_case_c_live_proxy)
-        if (explicit_deep_flags or all_proxy_decision.activate_loopback_proxy_fuzz) and not is_case_c_live_proxy:
+        h1_auto_deep = bool(
+            getattr(args, "enable_hackerone", False)
+            and deep_repo_cand
+            and os.path.isdir(str(deep_repo_cand))
+            and not bool(getattr(args, "no_trust_boundary_review", False))
+        )
+        if (explicit_deep_flags or all_proxy_decision.activate_loopback_proxy_fuzz or h1_auto_deep) and not is_case_c_live_proxy:
             deep_repo = deep_repo_cand
             if deep_repo and os.path.isdir(str(deep_repo)):
                 try:
@@ -2494,10 +2596,11 @@ def cmd_all(args):
                     ) or bool(p_target)
                     en_live = (
                         True
-                        if (getattr(args, "deep_audit", False) or not any_p or all_proxy_decision.activate_loopback_proxy_fuzz)
+                        if (getattr(args, "deep_audit", False) or (explicit_deep_flags and not any_p) or all_proxy_decision.activate_loopback_proxy_fuzz)
                         else (bool(getattr(args, "live_proxy_fuzz", False)) or bool(p_target))
                     )
-                    en_tb = True if (getattr(args, "deep_audit", False) or (explicit_deep_flags and not any_p)) else bool(getattr(args, "trust_boundary_review", False))
+                    # Always enable trust-boundary review when deep_repo_audit runs (including auto-proxy & --hackerone) unless explicitly disabled
+                    en_tb = not bool(getattr(args, "no_trust_boundary_review", False))
                     en_cov = True if (getattr(args, "deep_audit", False) or (explicit_deep_flags and not any_p)) else bool(getattr(args, "coverage_fuzz", False))
                     allow_repo_exec_flag = bool(getattr(args, "allow_repo_exec", False))
                     if (
@@ -2515,28 +2618,30 @@ def cmd_all(args):
                         )
                     fl_raw = getattr(args, "fuzz_languages", None)
                     fl_list = [x.strip() for x in str(fl_raw).split(",") if x.strip()] if fl_raw else None
-                    deep_rep = run_deep_repo_audit(
-                        deep_repo,
-                        output_dir=reports_dir,
-                        enable_live_proxy_fuzz=en_live,
-                        enable_trust_boundary_review=en_tb,
-                        enable_coverage_fuzz=en_cov,
-                        proxy_target=p_target,
-                        proxy_host=str(getattr(args, "proxy_host", "127.0.0.1") or "127.0.0.1"),
-                        proxy_port=getattr(args, "proxy_port", None),
-                        proxy_cmd=getattr(args, "proxy_cmd", None),
-                        allow_repo_exec=allow_repo_exec_flag,
-                        run_docker_matrix=bool(getattr(args, "docker_parser_matrix", False)),
-                        max_trust_files=int(getattr(args, "trust_max_files", 80) or 80),
-                        fuzz_dry_run=bool(getattr(args, "fuzz_dry_run", False)),
-                        fuzz_max_time=int(getattr(args, "fuzz_max_time", 30) or 30),
-                        fuzz_timeout=int(getattr(args, "fuzz_timeout", 60) or 60),
-                        fuzz_languages=fl_list,
-                        approval_mode=approval_mode_val,
-                        db=db,
-                        task_id=all_task_id,
-                        har_output_path=getattr(args, "har_out", None),
-                    )
+                    with _stdout_ctx:
+                        deep_rep = run_deep_repo_audit(
+                            deep_repo,
+                            output_dir=reports_dir,
+                            enable_live_proxy_fuzz=en_live,
+                            enable_trust_boundary_review=en_tb,
+                            enable_coverage_fuzz=en_cov,
+                            proxy_target=p_target,
+                            proxy_host=str(getattr(args, "proxy_host", "127.0.0.1") or "127.0.0.1"),
+                            proxy_port=getattr(args, "proxy_port", None),
+                            proxy_cmd=getattr(args, "proxy_cmd", None),
+                            allow_repo_exec=allow_repo_exec_flag,
+                            run_docker_matrix=bool(getattr(args, "docker_parser_matrix", False)),
+                            max_trust_files=int(getattr(args, "trust_max_files", 80) or 80),
+                            fuzz_dry_run=bool(getattr(args, "fuzz_dry_run", False)),
+                            fuzz_max_time=int(getattr(args, "fuzz_max_time", 30) or 30),
+                            fuzz_timeout=int(getattr(args, "fuzz_timeout", 60) or 60),
+                            fuzz_languages=fl_list,
+                            approval_mode=approval_mode_val,
+                            db=db,
+                            task_id=all_task_id,
+                            har_output_path=getattr(args, "har_out", None),
+                            scan_profile=_all_scan_profile,
+                        )
                     deep_dict = deep_rep.to_dict()
                     res["deep_audit"] = deep_dict
                     res.setdefault("engines", {})["deep_audit"] = deep_dict
@@ -2544,6 +2649,7 @@ def cmd_all(args):
                     res.setdefault("report_files", {})["deep_audit_json"] = deep_rep.summary_json_path
                     if deep_rep.findings:
                         res.setdefault("findings", []).extend(deep_rep.findings)
+                        _resync_unified_result_buckets(res)
                 except PermissionError:
                     raise
                 except Exception as da_exc:
@@ -2554,6 +2660,64 @@ def cmd_all(args):
                 f"[*] [AUTO-PROXY ADVISORY] Mode={all_proxy_decision.proxy_mode} | "
                 f"Recommended: `{flags_str}` | {all_proxy_decision.evidence_upgrade_rationale}"
             )
+
+        # Stage 3: AIxCC dynamic verification (Call-Graph Slicer, Fuzz Bridge, POE==3 Verifier, Evidence Verifiers)
+        try:
+            with _stdout_ctx:
+                _run_all_aixcc_extensions(
+                    args,
+                    res,
+                    repo=repo,
+                    path=path,
+                    host=host,
+                    port=port_arg,
+                    use_tls=getattr(args, "tls", None),
+                    reports_dir=reports_dir,
+                    db=db,
+                    task_id=all_task_id,
+                    approval_mode=approval_mode_val,
+                    as_json=as_json,
+                    run_hackerone=False,
+                    scan_profile=_all_scan_profile,
+                )
+        except (PermissionError, ValueError) as exc:
+            print(f"[!] Target authorization or scanner configuration error for {host or targets or repo or path}: {exc}", file=(sys.stderr if as_json else sys.stdout))
+            sys.exit(1)
+
+        export_sarif_arg = getattr(args, "export_sarif", None)
+        if export_sarif_arg:
+            import shutil as _shutil
+            src_sarif = (res.get("report_files") or {}).get("combined_sarif")
+            if src_sarif and os.path.isfile(str(src_sarif)):
+                sarif_req = Path(str(export_sarif_arg))
+                out_dir_resolved = Path(str(reports_dir)).resolve()
+                if sarif_req.is_absolute():
+                    dst_sarif = sarif_req
+                else:
+                    dst_sarif = (out_dir_resolved / sarif_req).resolve()
+                    if not dst_sarif.is_relative_to(out_dir_resolved):
+                        raise ValueError(f"--export-sarif path escapes output directory: {export_sarif_arg}")
+                dst_sarif.parent.mkdir(parents=True, exist_ok=True)
+                if Path(str(src_sarif)).resolve() != dst_sarif.resolve():
+                    _shutil.copyfile(str(src_sarif), str(dst_sarif))
+                res.setdefault("report_files", {})["exported_sarif"] = str(dst_sarif)
+
+        if getattr(args, "art_log_trajectories", False):
+            try:
+                from engine.openpipe_art_bridge import ArtTrajectoryStore
+
+                art_store = ArtTrajectoryStore(output_dir=Path(str(reports_dir)) / "art_trajectories")
+                for idx_f, f_item in enumerate((res.get("findings") or [])[:200]):
+                    if isinstance(f_item, dict):
+                        art_store.record_candidate_rollout(
+                            scenario_id=f"all_scan:{f_item.get('rule_id', f'F{idx_f}')}",
+                            system_prompt="RFCHunt unified security verification agent (verifiable deterministic rewards only).",
+                            user_prompt=f"Verify candidate finding: {f_item.get('title', '')} @ {f_item.get('file_path', '')}:{f_item.get('line_number', 1)}",
+                            candidates_with_outcomes=[(str(f_item.get("description") or f_item.get("title") or ""), f_item)],
+                        )
+                res["openpipe_art"] = art_store.summary()
+            except Exception as art_exc:
+                res["openpipe_art"] = {"status": "error", "error": str(art_exc)}
 
         if getattr(args, "enable_poc", False):
             try:
@@ -2580,6 +2744,7 @@ def cmd_all(args):
                     max_scripts=int(getattr(args, "poc_max", 50) or 50),
                     db=db,
                     task_id=all_task_id,
+                    scan_profile=_all_scan_profile,
                 )
                 poc_dict = poc_report.to_dict()
                 res["poc_verification"] = poc_dict
@@ -2590,6 +2755,23 @@ def cmd_all(args):
                 raise
             except Exception as poc_exc:
                 res.setdefault("engines", {})["poc_verification"] = {"status": "error", "error": str(poc_exc)}
+
+        # Stage 4 (FINAL): HackerOne porter runs LAST after Deep Repo Audit, POE==3, Evidence Verifiers, and PoC bundle
+        if getattr(args, "enable_hackerone", False):
+            try:
+                _resync_unified_result_buckets(res)
+                h1_findings = list(res.get("verified_exploits") or []) + list(res.get("deterministic_static_findings") or [])
+                with _stdout_ctx:
+                    res.setdefault("engines", {})["hackerone_porter"] = _resolve_swarm_attr("cmd_hackerone", cmd_hackerone)(
+                        args,
+                        findings_override=h1_findings,
+                        return_dict_only=True,
+                    )
+            except (PermissionError, ValueError) as exc:
+                print(f"[!] HackerOne porter configuration error: {exc}", file=(sys.stderr if as_json else sys.stdout))
+                sys.exit(1)
+            except Exception as h1_exc:
+                res.setdefault("engines", {})["hackerone_porter"] = {"status": "error", "error": str(h1_exc)}
 
         if hasattr(db, "add_fact"):
             try:

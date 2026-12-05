@@ -54,11 +54,40 @@ ALL_VERDICTS = (
 
 _DESTRUCTIVE_HTTP_VERBS = frozenset({"DELETE", "PUT", "PATCH", "MKCOL", "PROPPATCH", "MOVE"})
 
+# Standard unit-test/fixture directories across all scan profiles
 _TEST_DIR_SEGMENTS = frozenset(
     {"test", "tests", "__tests__", "spec", "specs", "fixture", "fixtures", "testdata", "mocks"}
 )
 _TEST_FILE_RE = re.compile(
     r"(^test_.*|\.(test|spec)\.[A-Za-z0-9]+$|_test\.[A-Za-z0-9]+$|Test\.[A-Za-z0-9]+$)",
+    re.IGNORECASE,
+)
+# Simulator/devnet/sample/cert fixtures classified as non-production ONLY under `scan_profile="hackerone"`
+# (Regular pentests under `scan_profile="general"` keep simulator/devnet/sample findings active!)
+_H1_EXTRA_TEST_DIR_SEGMENTS = frozenset(
+    {
+        "unit_tests",
+        "integration_tests",
+        "e2e",
+        "__fixtures__",
+        "mock",
+        "__mocks__",
+        "simulator",
+        "simulators",
+        "testnet",
+        "devnet",
+        "regtest",
+        "emulator",
+        "emulators",
+        "demo",
+        "demos",
+        "sample",
+        "samples",
+    }
+)
+_H1_EXTRA_TEST_FILE_RE = re.compile(
+    r"(^ssl_certs_.*|^(?:dummy|test|mock|sample|snakeoil|dev|simulator)_certs?\.[A-Za-z0-9]+$|"
+    r"_(?:fixture|mock)\.[A-Za-z0-9]+$)",
     re.IGNORECASE,
 )
 
@@ -240,14 +269,18 @@ def _redact_secrets(text: str) -> str:
     return redacted
 
 
-def _is_test_fixture_path(file_path: str) -> bool:
+def _is_test_fixture_path(file_path: str, *, scan_profile: str = "general") -> bool:
     if not file_path:
         return False
+    is_h1 = str(scan_profile or "general").strip().lower() == "hackerone"
+    dir_segs = (_TEST_DIR_SEGMENTS | _H1_EXTRA_TEST_DIR_SEGMENTS) if is_h1 else _TEST_DIR_SEGMENTS
     norm = file_path.replace("\\", "/")
     parts = [p.lower() for p in norm.split("/") if p]
-    if any(seg in _TEST_DIR_SEGMENTS for seg in parts[:-1]):
+    if any(seg in dir_segs for seg in parts[:-1]):
         return True
     if parts and _TEST_FILE_RE.search(parts[-1]):
+        return True
+    if is_h1 and parts and _H1_EXTRA_TEST_FILE_RE.search(parts[-1]):
         return True
     return False
 
@@ -375,6 +408,7 @@ def _triage_single_finding(
     finding: Dict[str, Any],
     *,
     repo_path: Optional[Union[str, Path]] = None,
+    scan_profile: str = "general",
 ) -> PoCTriageRecord:
     """Performs source-aware, strictly non-destructive triage on a single non-chain finding."""
     rule_id = str(finding.get("rule_id") or finding.get("id") or f"FINDING-{idx + 1}").strip()
@@ -450,7 +484,7 @@ def _triage_single_finding(
         )
 
     # 2. Test-fixture gate
-    if _is_test_fixture_path(file_path):
+    if _is_test_fixture_path(file_path, scan_profile=scan_profile):
         return PoCTriageRecord(
             finding_id=finding_id,
             rule_id=rule_id,
@@ -1236,6 +1270,7 @@ class PoCVerificationGenerator:
         run_container_verify: bool = False,
         db: Any = None,
         task_id: str = "default",
+        scan_profile: str = "general",
     ) -> PoCBundleReport:
         t0 = time.perf_counter()
         out_path = Path(output_dir).resolve(strict=False)
@@ -1256,7 +1291,7 @@ class PoCVerificationGenerator:
             worker_count = min(self.max_workers, len(concrete_pairs))
             with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
                 fut_map = {
-                    pool.submit(_triage_single_finding, idx, item, repo_path=repo_path): idx
+                    pool.submit(_triage_single_finding, idx, item, repo_path=repo_path, scan_profile=scan_profile): idx
                     for idx, item in concrete_pairs
                 }
                 for fut in concurrent.futures.as_completed(fut_map):
@@ -1421,6 +1456,7 @@ def generate_poc_bundle(
     max_scripts: int = DEFAULT_MAX_POCS,
     db: Any = None,
     task_id: str = "default",
+    scan_profile: str = "general",
 ) -> PoCBundleReport:
     """Convenience entry point for CLI `--poc` and `--all --poc`."""
     gen = PoCVerificationGenerator(max_scripts=max_scripts)
@@ -1432,4 +1468,5 @@ def generate_poc_bundle(
         run_container_verify=run_container_verify,
         db=db,
         task_id=task_id,
+        scan_profile=scan_profile,
     )

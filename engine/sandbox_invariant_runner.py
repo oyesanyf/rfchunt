@@ -1180,6 +1180,14 @@ class SandboxInvariantRunner:
     def resolve_docker_bin(self) -> Optional[str]:
         if self._docker_bin_override:
             return self._docker_bin_override
+        try:
+            from engine.docker_wsl_doctor import find_docker_binary
+
+            found = find_docker_binary()
+            if found:
+                return found
+        except Exception:
+            pass
         return shutil.which("docker")
 
     def _run_docker(self, args: List[str], *, timeout: Optional[float] = None) -> subprocess.CompletedProcess:

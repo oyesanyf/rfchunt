@@ -81,12 +81,66 @@ _EXCLUDED_DIRS = frozenset(
     }
 )
 
+# Unit-test directories excluded across all scan profiles
 _TEST_DIR_NAMES = frozenset({"test", "tests", "__tests__", "spec", "specs", "fixtures", "testdata", "mocks"})
 _TEST_FILE_RE = re.compile(
     r"(^test_.*|\.(test|spec)\.[A-Za-z0-9]+$|_test\.[A-Za-z0-9]+$|Test\.[A-Za-z0-9]+$)",
     re.IGNORECASE,
 )
-_SOURCE_EXTS = frozenset({".ts", ".tsx", ".js", ".mjs", ".cjs", ".rs", ".py", ".go", ".c", ".cc", ".cpp", ".h", ".java"})
+# Additional non-production simulator/devnet/sample/cert fixtures excluded ONLY in `scan_profile="hackerone"`
+# (Regular pentests under `scan_profile="general"` still inspect simulator/devnet/sample code!)
+_H1_EXTRA_NON_PROD_DIRS = frozenset(
+    {
+        "unit_tests",
+        "integration_tests",
+        "e2e",
+        "fixture",
+        "__fixtures__",
+        "mock",
+        "__mocks__",
+        "simulator",
+        "simulators",
+        "testnet",
+        "devnet",
+        "regtest",
+        "emulator",
+        "emulators",
+        "demo",
+        "demos",
+        "sample",
+        "samples",
+    }
+)
+_H1_EXTRA_NON_PROD_FILE_RE = re.compile(
+    r"(^ssl_certs_.*|^(?:dummy|test|mock|sample|snakeoil|dev|simulator)_certs?\.[A-Za-z0-9]+$|"
+    r"_(?:fixture|mock)\.[A-Za-z0-9]+$)",
+    re.IGNORECASE,
+)
+_SOURCE_EXTS = frozenset(
+    {
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".rs",
+        ".py",
+        ".go",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".java",
+        ".kt",
+        ".kts",
+        ".php",
+        ".phtml",
+        ".rb",
+        ".cs",
+        ".swift",
+    }
+)
 
 _TRUST_CATEGORIES: Tuple[Tuple[str, int, re.Pattern], ...] = (
     (
@@ -103,6 +157,16 @@ _TRUST_CATEGORIES: Tuple[Tuple[str, int, re.Pattern], ...] = (
         "path_confinement",
         9,
         re.compile(r"(sandbox|path|jail|chroot|mount|symlink|fs|file|resolve|canonical|glob|pattern|seatbelt)", re.IGNORECASE),
+    ),
+    (
+        "electron_ipc_boundary",
+        9,
+        re.compile(r"(electron|preload|ipc|contextbridge|browserwindow|webview|deeplink|renderer|csp|main\.ts|main\.js)", re.IGNORECASE),
+    ),
+    (
+        "web_rpc_controller_boundary",
+        9,
+        re.compile(r"(controller|router|rpc|wallet|daemon|session|cookie|sql|query|template|upload|archive|plugin|api|endpoint|handler)", re.IGNORECASE),
     ),
     (
         "credential_crypto_boundary",
@@ -182,6 +246,25 @@ _BWRAP_SHELL_C_RE = re.compile(
 _BWRAP_CLEARENV_RE = re.compile(r"--clearenv\b")
 _BWRAP_BASH_ENV_RE = re.compile(r"""['"]BASH_ENV['"]""")
 _BWRAP_ZDOTDIR_RE = re.compile(r"""['"]ZDOTDIR['"]""")
+
+_ELECTRON_WEAK_PREFS_RE = re.compile(
+    r"\b(?:nodeIntegration\s*:\s*true|contextIsolation\s*:\s*false|webSecurity\s*:\s*false|"
+    r"allowRunningInsecureContent\s*:\s*true|sandbox\s*:\s*false)\b"
+)
+_ELECTRON_OPEN_EXTERNAL_RE = re.compile(r"\bshell\.openExternal\s*\(\s*([^,\)\n]+)")
+_ELECTRON_SCHEME_GUARD_RE = re.compile(
+    r"(?:protocol\s*===|startsWith\s*\(\s*['\"]https?:|new\s+URL\s*\(|allowedProtocols|isSafeUrl)",
+    re.IGNORECASE,
+)
+_PHP_SUPERGLOBAL_RE = re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\s*\[")
+_PHP_DANGEROUS_SINK_RE = re.compile(
+    r"\b(?:unserialize|eval|assert|exec|shell_exec|system|passthru|popen|proc_open|include|include_once|require|require_once)\s*\(",
+    re.IGNORECASE,
+)
+_PHP_SQL_CONCAT_RE = re.compile(
+    r"(?:SELECT|INSERT|UPDATE|DELETE)\b[^;\n]{0,120}\.\s*\$_(?:GET|POST|REQUEST|COOKIE)\s*\[",
+    re.IGNORECASE,
+)
 
 _BRACKET_REPLACE_CALL_RE = re.compile(
     r"""(?:\[\s*\$\{[^}\n]*\.replace\s*\(|['"]\[['"]\s*\+[^;\n]*\.replace\s*\(|f['"]\[\{re\.sub\s*\()"""
@@ -405,33 +488,45 @@ def _validate_safe_proxy_cmd(cmd_str: str, *, allow_repo_exec: bool = False) -> 
     return argv
 
 
-def _is_test_path(rel_path: Path) -> bool:
+def _is_test_path(rel_path: Path, *, scan_profile: str = "general") -> bool:
+    is_h1 = str(scan_profile or "general").strip().lower() == "hackerone"
+    dir_set = (_TEST_DIR_NAMES | _H1_EXTRA_NON_PROD_DIRS) if is_h1 else _TEST_DIR_NAMES
     parts = [p.lower() for p in rel_path.parts]
-    if any(seg in _TEST_DIR_NAMES for seg in parts[:-1]):
+    if any(seg in dir_set for seg in parts[:-1]):
         return True
-    return bool(_TEST_FILE_RE.search(rel_path.name))
+    if _TEST_FILE_RE.search(rel_path.name):
+        return True
+    if is_h1 and _H1_EXTRA_NON_PROD_FILE_RE.search(rel_path.name):
+        return True
+    return False
 
 
 def discover_trust_boundary_files(
     repo_path: Union[str, Path],
     *,
     max_files: int = DEFAULT_MAX_TRUST_FILES,
+    scan_profile: str = "general",
 ) -> List[Tuple[Path, str, int]]:
     """
-    Discovers and ranks production trust-boundary source files in `repo_path`.
+    Discovers and ranks trust-boundary source files in `repo_path`.
     Includes first-party nested crates (e.g., `vendor/srt-win-src/src/*.rs`) while
-    strictly excluding tests, `node_modules`, `dist`, `target`, and `.git`.
+    excluding unit tests, `node_modules`, `dist`, `target`, and `.git`.
+    Under `scan_profile="hackerone"`, also filters simulator/devnet/sample/test-cert fixtures
+    so bug-bounty hunts focus on production attack surface; under `scan_profile="general"`
+    (regular pentest), simulator/devnet/sample files remain auditable.
     """
     root = Path(repo_path).resolve(strict=False)
     if not root.is_dir():
         return []
+    is_h1 = str(scan_profile or "general").strip().lower() == "hackerone"
+    skip_dirs = (_TEST_DIR_NAMES | _H1_EXTRA_NON_PROD_DIRS) if is_h1 else _TEST_DIR_NAMES
 
     ranked: List[Tuple[int, str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d
             for d in dirnames
-            if d.lower() not in _EXCLUDED_DIRS and d.lower() not in _TEST_DIR_NAMES
+            if d.lower() not in _EXCLUDED_DIRS and d.lower() not in skip_dirs
         ]
         cur = Path(dirpath)
         for fname in filenames:
@@ -442,7 +537,7 @@ def discover_trust_boundary_files(
                 rel = fpath.relative_to(root)
             except Exception:
                 continue
-            if _is_test_path(rel):
+            if _is_test_path(rel, scan_profile=scan_profile):
                 continue
             rel_posix = rel.as_posix()
             best_score = 0
@@ -972,6 +1067,95 @@ def _audit_single_trust_file(
                         )
                     )
 
+        # 14. Electron BrowserWindow / WebView weak renderer isolation or unvalidated shell.openExternal
+        if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+            m_elec = _ELECTRON_WEAK_PREFS_RE.search(code_line)
+            if m_elec:
+                findings.append(
+                    TrustBoundaryFinding(
+                        rule_id="TB-ELECTRON-WEAK-ISOLATION",
+                        severity="HIGH",
+                        category="electron_ipc_boundary",
+                        file_path=str(file_path),
+                        line_number=idx,
+                        title=f"Weak Electron renderer isolation setting ({m_elec.group(0)}) in {rel}:{idx}",
+                        description=(
+                            f"Electron renderer configuration sets `{m_elec.group(0)}`, weakening process/DOM "
+                            "isolation between untrusted web content and Node.js/IPC host capabilities."
+                        ),
+                        evidence=code_line.strip()[:200],
+                        remediation=(
+                            "Enforce `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, "
+                            "and `webSecurity: true`, exposing only strict allowlisted IPC methods via `contextBridge`."
+                        ),
+                    )
+                )
+            m_open = _ELECTRON_OPEN_EXTERNAL_RE.search(code_line)
+            if m_open:
+                arg_expr = m_open.group(1).strip()
+                if not re.match(r"""^['"]https?://""", arg_expr):
+                    win_open = "\n".join(lines[max(0, idx - 6) : min(len(lines), idx + 3)])
+                    if not _ELECTRON_SCHEME_GUARD_RE.search(win_open):
+                        findings.append(
+                            TrustBoundaryFinding(
+                                rule_id="TB-ELECTRON-OPEN-EXTERNAL-SCHEME",
+                                severity="HIGH",
+                                category="electron_ipc_boundary",
+                                file_path=str(file_path),
+                                line_number=idx,
+                                title=f"Unvalidated URL passed to Electron shell.openExternal in {rel}:{idx}",
+                                description=(
+                                    "Dynamic URL argument reaches `shell.openExternal(...)` without an explicit "
+                                    "`https:`/`http:` protocol allowlist check, risking dangerous OS protocol handler invocation."
+                                ),
+                                evidence=code_line.strip()[:200],
+                                remediation=(
+                                    "Parse with `new URL(target)` and allowlist strictly `url.protocol === 'https:'` "
+                                    "(or `'http:'`) before calling `shell.openExternal`."
+                                ),
+                            )
+                        )
+
+        # 15. PHP superglobal flowing directly into dangerous deserialization / execution / include / SQL sink
+        if ext in (".php", ".phtml"):
+            if _PHP_SUPERGLOBAL_RE.search(code_line) and _PHP_DANGEROUS_SINK_RE.search(code_line):
+                findings.append(
+                    TrustBoundaryFinding(
+                        rule_id="TB-PHP-SUPERGLOBAL-DANGEROUS-SINK",
+                        severity="HIGH",
+                        category="web_rpc_controller_boundary",
+                        file_path=str(file_path),
+                        line_number=idx,
+                        title=f"PHP superglobal flows directly into dangerous sink in {rel}:{idx}",
+                        description=(
+                            "Untrusted HTTP input (`$_GET`/`$_POST`/`$_REQUEST`/`$_COOKIE`) reaches a sensitive "
+                            "PHP execution, deserialization, or dynamic file-include sink on the same line."
+                        ),
+                        evidence=code_line.strip()[:200],
+                        remediation=(
+                            "Replace `unserialize` with `json_decode`, use `['allowed_classes' => false]`, avoid dynamic "
+                            "include/exec sinks, and validate inputs against strict allowlists."
+                        ),
+                    )
+                )
+            elif _PHP_SQL_CONCAT_RE.search(code_line):
+                findings.append(
+                    TrustBoundaryFinding(
+                        rule_id="TB-PHP-SUPERGLOBAL-SQL-CONCAT",
+                        severity="HIGH",
+                        category="web_rpc_controller_boundary",
+                        file_path=str(file_path),
+                        line_number=idx,
+                        title=f"PHP superglobal concatenated directly into SQL query in {rel}:{idx}",
+                        description=(
+                            "Untrusted PHP superglobal is concatenated directly into a SQL statement instead of "
+                            "using parameterized prepared statements."
+                        ),
+                        evidence=code_line.strip()[:200],
+                        remediation="Use PDO/DBAL parameterized prepared statements (`?` or named placeholders).",
+                    )
+                )
+
     if ext in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
         for ts_hit in audit_ts_auth_edge_file(file_path, repo_root, text=text):
             findings.append(
@@ -998,11 +1182,12 @@ def run_trust_boundary_review(
     max_workers: Optional[int] = None,
     db: Any = None,
     task_id: str = "default",
+    scan_profile: str = "general",
 ) -> Dict[str, Any]:
     """Runs Pillar 2: parallel line-by-line targeted trust-boundary review + CallGraphSlicer."""
     t0 = time.perf_counter()
     root = Path(repo_path).resolve(strict=False)
-    ranked = discover_trust_boundary_files(root, max_files=max_files)
+    ranked = discover_trust_boundary_files(root, max_files=max_files, scan_profile=scan_profile)
 
     all_findings: List[TrustBoundaryFinding] = []
     if ranked:
@@ -1575,6 +1760,7 @@ def run_live_proxy_fuzz(
     db: Any = None,
     task_id: str = "default",
     har_output_path: Optional[Union[str, Path]] = None,
+    scan_profile: str = "general",
 ) -> Dict[str, Any]:
     """
     Runs Pillar 1: Live loopback-only proxy fuzzing + 3-trial RFC 9112 differential verification.
@@ -1608,7 +1794,7 @@ def run_live_proxy_fuzz(
     root = Path(repo_path).resolve(strict=False)
     discovered_proxies = [
         fp.relative_to(root).as_posix()
-        for fp, cat, _ in discover_trust_boundary_files(root, max_files=25)
+        for fp, cat, _ in discover_trust_boundary_files(root, max_files=25, scan_profile=scan_profile)
         if cat == "http_proxy_parser"
     ][:10]
 
@@ -1776,12 +1962,21 @@ def run_live_proxy_fuzz(
                 }
 
         if not active_port:
+            if discovered_proxies:
+                skip_reason = (
+                    f"Proxy surface files detected ({', '.join(discovered_proxies[:3])}), but no live loopback proxy port "
+                    "or --proxy-cmd was supplied. Pass `--proxy-port <port>`, `--proxy-cmd \"...\"`, or `--allow-repo-exec`."
+                )
+            else:
+                skip_reason = (
+                    "No HTTP proxy surface detected in repository (non-proxy repo — live loopback proxy fuzzing "
+                    "not applicable unless `--proxy-port` or `--proxy-cmd` is supplied explicitly)."
+                )
             return {
                 "status": "skipped_no_live_proxy",
-                "reason": (
-                    "No live loopback proxy port or --proxy-cmd supplied. Pass `--proxy-port <port>` "
-                    "for a running 127.0.0.1 proxy or `--proxy-cmd \"...\"` to spawn one automatically."
-                ),
+                "proxy_surface_detected": bool(discovered_proxies),
+                "applicability": "proxy_repo_needs_target" if discovered_proxies else "not_applicable_non_proxy_repo",
+                "reason": skip_reason,
                 "discovered_proxy_files": discovered_proxies,
                 "probes_sent": 0,
                 "confirmed_divergences": [],
@@ -2120,6 +2315,7 @@ def run_deep_repo_audit(
     db: Any = None,
     task_id: str = "default",
     har_output_path: Optional[Union[str, Path]] = None,
+    scan_profile: str = "general",
 ) -> DeepRepoAuditReport:
     """Executes the unified `--deep-audit` 3-pillar real-bug discovery pipeline on `repo_path`."""
     t0 = time.perf_counter()
@@ -2138,6 +2334,7 @@ def run_deep_repo_audit(
             max_files=max_trust_files,
             db=db,
             task_id=task_id,
+            scan_profile=scan_profile,
         )
         aggregated.extend(tb_res.get("findings") or [])
 
@@ -2154,6 +2351,7 @@ def run_deep_repo_audit(
             db=db,
             task_id=task_id,
             har_output_path=har_output_path,
+            scan_profile=scan_profile,
         )
         aggregated.extend(live_res.get("confirmed_divergences") or [])
 

@@ -731,6 +731,10 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--invariant-image", dest="invariant_image", type=str, default=None, help="Optional explicit OCI image for sandbox invariant runner")
     parser.add_argument("--poe-verify", dest="poe_verify", action="store_true", default=False, help="Explicitly run containerized non-destructive POE==3 verification on HIGH/CRITICAL findings in --all")
     parser.add_argument("--no-poe-verify", dest="no_poe_verify", action="store_true", default=False, help="Disable containerized POE==3 verification during --all")
+    parser.add_argument("--poe-local-fallback", dest="poe_local_fallback", action="store_true", default=None, help="Enable non-destructive local OS-sandboxed POE==3 fallback when Docker is unavailable (default-ON in --all / --hackerone-auto; explicit opt-in for standalone poe-verify)")
+    parser.add_argument("--no-poe-local-fallback", dest="poe_local_fallback", action="store_false", help="Disable local OS-sandboxed POE==3 fallback when Docker is unavailable")
+    parser.add_argument("--max-verify-candidates", dest="max_verify_candidates", type=int, default=25, help="Maximum prioritized production candidates to dynamically verify per run (default: 25, lossless)")
+    parser.add_argument("--no-trust-boundary-review", dest="no_trust_boundary_review", action="store_true", default=False, help="Disable targeted trust-boundary review when deep repo audit runs")
     parser.add_argument("--drop-unverified-fp", dest="drop_unverified_fp", action="store_true", default=False, help="Drop unverified false positives downgraded by POE==3 verifier from final findings list")
     parser.add_argument("--findings-json", dest="findings_json", type=str, default=None, help="Optional JSON findings file path for standalone `poe-verify` mode")
 

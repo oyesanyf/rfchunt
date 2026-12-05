@@ -1057,6 +1057,9 @@ def cmd_hackerone(
             strict_epistemic=True,
             enforce_signal_filter=enforce_signal_filter,
             dry_run=dry_run,
+            scan_depth=int(getattr(args, "depth", 100) or 100),
+            max_verify_candidates=int(getattr(args, "max_verify_candidates", 25) or 25),
+            poe_local_fallback=(True if getattr(args, "poe_local_fallback", None) is None else bool(args.poe_local_fallback)),
         )
         if return_dict_only:
             return result

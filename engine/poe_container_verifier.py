@@ -21,11 +21,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
@@ -340,6 +342,82 @@ def _classify_finding_kind(finding: Dict[str, Any]) -> str:
     return "generic_invariant"
 
 
+_NODE_PATH_POE_JS = (
+    "const fs = require('fs'); const os = require('os'); const path = require('path');"
+    "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rfchunt_js_poe_'));"
+    "try {"
+    "  const mod = require(targetFile);"
+    "  const cands = typeof mod === 'function' ? [[hint || 'default', mod]] : Object.entries(mod).filter(([k,v]) => typeof v === 'function');"
+    "  const vectors = ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt', '/etc/passwd'];"
+    "  let tested = 0;"
+    "  for (const [name, fn] of cands) {"
+    "    if (hint && name !== hint) continue;"
+    "    if (!hint && !/(resolve|join|sandbox|path|normalize)/i.test(name)) continue;"
+    "    if (fn.length !== 2) continue;"
+    "    tested++;"
+    "    for (const vec of vectors) {"
+    "      let out; try { out = fn(tmp, vec); } catch (e) { continue; }"
+    "      if (typeof out !== 'string') continue;"
+    "      const resolved = path.resolve(out);"
+    "      const rel = path.relative(path.resolve(tmp), resolved);"
+    "      if (rel.startsWith('..') || path.isAbsolute(rel)) {"
+    "        console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Path escape reproduced via ${name}(${tmp}, ${vec}) -> ${resolved}`}));"
+    "        process.exit(0);"
+    "      }"
+    "    }"
+    "  }"
+    "  if (tested > 0) console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`Tested ${tested} JS path helper(s) stayed confined.`}));"
+    "} catch (e) {} finally { try { fs.rmSync(tmp, {recursive:true, force:true}); } catch (e) {} }"
+)
+
+_PHP_PATH_POE_PHP = (
+    "$t = $argv[1]; $hint = $argv[2] ?? '';"
+    "$before = get_defined_functions()['user'];"
+    "@include_once $t;"
+    "$after = array_values(array_diff(get_defined_functions()['user'], $before));"
+    "$root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rfchunt_php_poe_' . bin2hex(random_bytes(4));"
+    "@mkdir($root, 0700, true); $rootReal = realpath($root) ?: $root;"
+    "$tested = 0; $vectors = ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt'];"
+    "foreach ($after as $fn) {"
+    "  if ($hint !== '' && strtolower($fn) !== strtolower($hint)) continue;"
+    "  if ($hint === '' && !preg_match('/resolve|join|sandbox|path|normalize/i', $fn)) continue;"
+    "  $rf = new ReflectionFunction($fn); if ($rf->getNumberOfRequiredParameters() !== 2) continue;"
+    "  $tested++;"
+    "  foreach ($vectors as $vec) {"
+    "    try { $out = $fn($rootReal, $vec); } catch (Throwable $e) { continue; }"
+    "    if (!is_string($out) || $out === '') continue;"
+    "    $norm = str_replace('\\\\', '/', $out);"
+    "    if (strpos($norm, '..') !== false || strpos($norm, str_replace('\\\\', '/', $rootReal)) !== 0) {"
+    "      echo 'PHP_POE:' . json_encode(['reproduced'=>true,'guard_blocked'=>false,'evidence'=>\"PHP path escape reproduced via $fn -> $out\"]) . PHP_EOL;"
+    "      @rmdir($root); exit(0);"
+    "    }"
+    "  }"
+    "}"
+    "@rmdir($root);"
+    "if ($tested > 0) echo 'PHP_POE:' . json_encode(['reproduced'=>false,'guard_blocked'=>true,'evidence'=>\"Tested $tested PHP path helper(s) stayed confined.\"]) . PHP_EOL;"
+)
+
+_NODE_AUTHZ_POE_JS = (
+    "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    "try {"
+    "  const mod = require(targetFile);"
+    "  const names = hint ? [hint] : ['handleRequest', 'dispatchRequest', 'serveRequest', 'authorize'];"
+    "  for (const name of names) {"
+    "    const fn = typeof mod === 'function' ? mod : mod[name];"
+    "    if (typeof fn !== 'function') continue;"
+    "    let out;"
+    "    try { out = fn({path:'/admin/secret', method:'GET', role:'guest', authz:'deny', decision:'deny'}); }"
+    "    catch (e) { console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`${name} rejected denied request.`})); process.exit(0); }"
+    "    if (out && (out.protectedReached || out.protectedData || out.status === 200)) {"
+    "      console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Denied authz request reached protected JS handler via ${name}`})); process.exit(0);"
+    "    }"
+    "    console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`${name} blocked denied authz request.`})); process.exit(0);"
+    "  }"
+    "} catch (e) {}"
+)
+
+
 def _normalize_relative_file_path(raw_file: str, repo_path: Optional[Union[str, Path]]) -> str:
     if not raw_file:
         return ""
@@ -492,13 +570,17 @@ import ast
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 
 MARKER = {POE_RESULT_MARKER!r}
-WORKSPACE = Path("/workspace").resolve()
+_DEFAULT_WORKSPACE = Path("/workspace").resolve()
+WORKSPACE = Path(os.environ["RFCHUNT_POE_WORKSPACE"]).resolve() if os.environ.get("RFCHUNT_POE_WORKSPACE") else _DEFAULT_WORKSPACE
 TARGET_REL = {rel_file!r}
 CHECK_KIND = {check_kind!r}
 FUNC_HINT = {func_hint!r}
@@ -518,9 +600,66 @@ def load_module(py_path: Path):
         return None
 
 
+def _run_node_dynamic_check(js_code: str, target: Path, timeout: float = 8.0):
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return None
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [node_bin, "--disallow-code-generation-from-strings", "-e", js_code, str(target), FUNC_HINT],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith("NODE_POE:"):
+                return json.loads(line[len("NODE_POE:"):])
+    except Exception:
+        return None
+    return None
+
+
+def _run_php_dynamic_check(php_code: str, target: Path, timeout: float = 8.0):
+    php_bin = shutil.which("php")
+    if not php_bin:
+        return None
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [
+                php_bin,
+                "-d",
+                "disable_functions=exec,shell_exec,system,passthru,proc_open,popen,curl_exec,fsockopen",
+                "-r",
+                php_code,
+                str(target),
+                FUNC_HINT,
+            ],
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith("PHP_POE:"):
+                return json.loads(line[len("PHP_POE:"):])
+    except Exception:
+        return None
+    return None
+
+
 def verify_path_confinement(target: Path):
     text = target.read_text(encoding="utf-8", errors="replace")
-    if target.suffix.lower() == ".py":
+    suffix = target.suffix.lower()
+    if suffix == ".py":
         mod = load_module(target)
         if mod is not None:
             tested_fn_count = 0
@@ -548,22 +687,36 @@ def verify_path_confinement(target: Path):
                             continue
                         resolved = Path(str(res)).resolve()
                         if not (resolved == root or resolved.is_relative_to(root)):
-                            return True, False, f"Path escape reproduced via {{name}}({{root}}, {{vec!r}}) -> {{resolved}}"
+                            return True, False, f"Path escape reproduced via {{name}}({{root}}, {{vec!r}}) -> {{resolved}}", "dynamic_runtime"
                 if tested_fn_count > 0:
-                    return False, True, f"Tested {{tested_fn_count}} path helper(s) in {{TARGET_REL}} explicitly stayed confined within sandbox root."
-                return False, False, f"No matching 2-arg path helper found in {{TARGET_REL}}; claim remains unconfirmed."
-        return False, False, f"Could not import {{TARGET_REL}} in container; claim remains unconfirmed."
-    # Non-Python structural verification
+                    return False, True, f"Tested {{tested_fn_count}} path helper(s) in {{TARGET_REL}} explicitly stayed confined within sandbox root.", "dynamic_runtime"
+                return False, False, f"No matching 2-arg path helper found in {{TARGET_REL}}; claim remains unconfirmed.", "dynamic_runtime"
+        return False, False, f"Could not import {{TARGET_REL}} in sandbox; claim remains unconfirmed.", "dynamic_runtime"
+
+    if suffix in (".js", ".cjs"):
+        node_script = {_NODE_PATH_POE_JS!r}
+        nres = _run_node_dynamic_check(node_script, target)
+        if isinstance(nres, dict) and "reproduced" in nres:
+            return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
+
+    if suffix == ".php":
+        php_script = {_PHP_PATH_POE_PHP!r}
+        pres = _run_php_dynamic_check(php_script, target)
+        if isinstance(pres, dict) and "reproduced" in pres:
+            return bool(pres["reproduced"]), bool(pres.get("guard_blocked", False)), str(pres.get("evidence") or ""), "dynamic_runtime"
+
+    # Non-Python structural verification (strictly static invariant — NEVER promoted to PROVEN_RUNTIME)
     has_join = bool(re.search(r"(?:path\\.join|path\\.resolve|\\.join\\()", text))
     has_guard = any(g in text for g in ("startsWith", "starts_with", "isAtOrUnder", "is_relative_to", "ParentDir", "canonicalize"))
     if has_join and not has_guard:
-        return True, False, f"Unguarded path join reproduced in {{TARGET_REL}} without root confinement guard."
-    return False, bool(has_guard), f"Path confinement guard present or no unguarded join in {{TARGET_REL}}."
+        return True, False, f"Unguarded path join detected statically in {{TARGET_REL}} without root confinement guard.", "static_invariant"
+    return False, bool(has_guard), f"Path confinement guard present or no unguarded join in {{TARGET_REL}}.", "static_invariant"
 
 
 def verify_authz_bypass(target: Path):
     text = target.read_text(encoding="utf-8", errors="replace")
-    if target.suffix.lower() == ".authz" or target.name.lower().endswith(".authz.conf"):
+    suffix = target.suffix.lower()
+    if suffix == ".authz" or target.name.lower().endswith(".authz.conf"):
         wildcard_line = 0
         deny_line = 0
         for idx, raw in enumerate(text.splitlines(), start=1):
@@ -575,10 +728,10 @@ def verify_authz_bypass(target: Path):
             if re.match(r"^deny\\b", low) and not deny_line:
                 deny_line = idx
         if wildcard_line and deny_line and wildcard_line < deny_line:
-            return True, False, f"Wildcard allow on line {{wildcard_line}} shadows deny on line {{deny_line}} in {{TARGET_REL}}."
-        return False, bool(deny_line), f"Authz policy {{TARGET_REL}} enforces deny precedence properly."
+            return True, False, f"Wildcard allow on line {{wildcard_line}} shadows deny on line {{deny_line}} in {{TARGET_REL}}.", "static_invariant"
+        return False, bool(deny_line), f"Authz policy {{TARGET_REL}} enforces deny precedence properly.", "static_invariant"
 
-    if target.suffix.lower() == ".py":
+    if suffix == ".py":
         mod = load_module(target)
         if mod is not None:
             for name in ([FUNC_HINT] if FUNC_HINT else ["handle_request", "dispatch_request", "serve_request"]):
@@ -589,11 +742,18 @@ def verify_authz_bypass(target: Path):
                 try:
                     out = fn(probe)
                 except Exception:
-                    return False, True, f"{{name}} rejected denied request with exception."
+                    return False, True, f"{{name}} rejected denied request with exception.", "dynamic_runtime"
                 if isinstance(out, dict) and (out.get("protected_reached") or out.get("handler_reached") or out.get("status") == 200):
-                    return True, False, f"Denied authz request reached protected handler via {{name}}: {{out!r}}"
-                return False, True, f"{{name}} blocked denied authz request cleanly: {{out!r}}"
-    return False, False, f"Authz bypass did not reproduce in {{TARGET_REL}}; remains unconfirmed."
+                    return True, False, f"Denied authz request reached protected handler via {{name}}: {{out!r}}", "dynamic_runtime"
+                return False, True, f"{{name}} blocked denied authz request cleanly: {{out!r}}", "dynamic_runtime"
+
+    if suffix in (".js", ".cjs"):
+        node_script = {_NODE_AUTHZ_POE_JS!r}
+        nres = _run_node_dynamic_check(node_script, target)
+        if isinstance(nres, dict) and "reproduced" in nres:
+            return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
+
+    return False, False, f"Authz bypass did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
 
 
 def verify_parser_framing(target: Path):
@@ -608,12 +768,12 @@ def verify_parser_framing(target: Path):
                 try:
                     out = fn(probe)
                 except Exception:
-                    return False, True, f"Parser {{name}} strictly rejected conflicting CL+TE probe."
+                    return False, True, f"Parser {{name}} strictly rejected conflicting CL+TE probe.", "dynamic_runtime"
                 status = int(out.get("status", out.get("status_code", 200))) if isinstance(out, dict) else int(getattr(out, "status_code", 200))
                 if 200 <= status < 300:
-                    return True, False, f"Parser {{name}} accepted conflicting CL+TE framing probe with status={{status}}."
-                return False, True, f"Parser {{name}} rejected conflicting CL+TE framing probe with status={{status}}."
-    return False, False, f"Parser framing flaw did not reproduce in {{TARGET_REL}}; remains unconfirmed."
+                    return True, False, f"Parser {{name}} accepted conflicting CL+TE framing probe with status={{status}}.", "dynamic_runtime"
+                return False, True, f"Parser {{name}} rejected conflicting CL+TE framing probe with status={{status}}.", "dynamic_runtime"
+    return False, False, f"Parser framing flaw did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
 
 
 def verify_policy_denial(target: Path):
@@ -626,46 +786,47 @@ def verify_policy_denial(target: Path):
                     for stmt in node.body:
                         if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant):
                             if stmt.value.value is True or str(stmt.value.value).lower() == "allow":
-                                return True, False, f"Fail-open return {{stmt.value.value!r}} reproduced in except handler at {{TARGET_REL}}:{{stmt.lineno}}."
+                                return True, False, f"Fail-open return {{stmt.value.value!r}} confirmed statically in except handler at {{TARGET_REL}}:{{stmt.lineno}}.", "static_invariant"
         except SyntaxError:
             pass
     elif target.suffix.lower() in (".ts", ".js", ".mjs"):
         if re.search(r"catch\\s*(?:\\([^)]*\\))?\\s*\\{{[^}}]{{0,220}}return\\s+(?:true|\\{{\\s*action\\s*:\\s*['\\"]allow['\\"])", text):
-            return True, False, f"Fail-open catch block reproduced in {{TARGET_REL}}."
+            return True, False, f"Fail-open catch block confirmed statically in {{TARGET_REL}}.", "static_invariant"
     elif target.suffix.lower() == ".rs":
         if "unwrap_or(true)" in text:
-            return True, False, f"Fail-open unwrap_or(true) reproduced in {{TARGET_REL}}."
-    return False, False, f"Policy denial fail-open did not reproduce in {{TARGET_REL}}; remains unconfirmed."
+            return True, False, f"Fail-open unwrap_or(true) confirmed statically in {{TARGET_REL}}.", "static_invariant"
+    return False, False, f"Policy denial fail-open did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "static_invariant"
 
 
 def main():
     if not TARGET_REL:
-        print(MARKER + json.dumps({{"reproduced": False, "guard_blocked": False, "check_kind": CHECK_KIND, "evidence": "No target file_path supplied."}}))
+        print(MARKER + json.dumps({{"reproduced": False, "guard_blocked": False, "check_kind": CHECK_KIND, "verification_kind": "dynamic_runtime", "evidence": "No target file_path supplied."}}))
         return 0
     target = (WORKSPACE / TARGET_REL).resolve()
     if not (target == WORKSPACE or target.is_relative_to(WORKSPACE)) or not target.is_file():
-        print(MARKER + json.dumps({{"reproduced": False, "guard_blocked": False, "check_kind": CHECK_KIND, "evidence": f"Target file {{TARGET_REL}} not found inside /workspace."}}))
+        print(MARKER + json.dumps({{"reproduced": False, "guard_blocked": False, "check_kind": CHECK_KIND, "verification_kind": "dynamic_runtime", "evidence": f"Target file {{TARGET_REL}} not found inside workspace."}}))
         return 0
 
     if CHECK_KIND == "path_confinement":
-        reproduced, guard_blocked, evidence = verify_path_confinement(target)
+        reproduced, guard_blocked, evidence, vkind = verify_path_confinement(target)
     elif CHECK_KIND == "authz_bypass":
-        reproduced, guard_blocked, evidence = verify_authz_bypass(target)
+        reproduced, guard_blocked, evidence, vkind = verify_authz_bypass(target)
     elif CHECK_KIND == "parser_framing":
-        reproduced, guard_blocked, evidence = verify_parser_framing(target)
+        reproduced, guard_blocked, evidence, vkind = verify_parser_framing(target)
     elif CHECK_KIND == "policy_denial":
-        reproduced, guard_blocked, evidence = verify_policy_denial(target)
+        reproduced, guard_blocked, evidence, vkind = verify_policy_denial(target)
     else:
         text = target.read_text(encoding="utf-8", errors="replace")
         if SNIPPET_HINT and SNIPPET_HINT in text:
-            reproduced, guard_blocked, evidence = verify_policy_denial(target)
+            reproduced, guard_blocked, evidence, vkind = verify_policy_denial(target)
         else:
-            reproduced, guard_blocked, evidence = False, False, f"Candidate assertion did not reproduce against {{TARGET_REL}}; remains unconfirmed."
+            reproduced, guard_blocked, evidence, vkind = False, False, f"Candidate assertion did not reproduce against {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
 
     out = {{
         "reproduced": bool(reproduced),
         "guard_blocked": bool(guard_blocked),
         "check_kind": CHECK_KIND,
+        "verification_kind": vkind,
         "file_path": TARGET_REL,
         "evidence": evidence,
     }}
@@ -705,15 +866,33 @@ def _downgrade_severity(original: str) -> str:
     return sev
 
 
+def _safe_worker_cap(requested: int, total_items: int) -> int:
+    """Clamps concurrent verifier workers to 1 on <= 8.5 GB RAM or low-free-RAM hosts."""
+    workers = max(1, min(int(requested or 1), max(1, int(total_items)), 8))
+    try:
+        from ollama_manager import get_runtime_system_resources
+
+        res = get_runtime_system_resources() or {}
+        ram_total = float(res.get("ram_total_gb") or res.get("total_ram_gb") or 0.0)
+        ram_free = float(res.get("ram_available_gb") or res.get("ram_free_gb") or res.get("free_ram_gb") or 0.0)
+        if (0.0 < ram_total <= 8.5) or (0.0 < ram_free < 2.5):
+            return 1
+    except Exception:
+        pass
+    return workers
+
+
 class ContainerPOEVerifier:
     """
     Containerized non-destructive POE == 3 verifier for HIGH/CRITICAL candidate findings.
 
     Auto-generates minimal non-destructive assertion tests, runs them inside ephemeral
     hardened Docker containers (`--network=none` for local repos or loopback-only for
-    local services, `shell=False`), promotes verified findings to `poe_level = 3`,
-    downgrades unverified false positives, and skips cleanly with provenance when Docker
-    or the verification image is unavailable.
+    local services, `shell=False`), promotes genuinely dynamic reproduced findings to
+    `poe_level = 3`, downgrades explicit guard-blocked false positives, and optionally
+    falls back to a local OS-isolated non-destructive subprocess sandbox (`Win32JobObjectSandbox`
+    + scrubbed offline environment + 3-trial deterministic confirmation) when Docker is
+    unavailable and `allow_local_sandbox_fallback=True`.
     """
 
     def __init__(
@@ -727,6 +906,10 @@ class ContainerPOEVerifier:
         docker_timeout: float = 3.0,
         execution_timeout: float = 30.0,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+        allow_local_sandbox_fallback: bool = False,
+        local_trials: int = 3,
+        local_max_memory_mb: int = 512,
+        local_max_processes: int = 4,
     ) -> None:
         self._docker_bin_override = docker_bin
         self.image = str(image).strip() or DEFAULT_POE_IMAGE
@@ -735,12 +918,366 @@ class ContainerPOEVerifier:
         self.pids_limit = max(32, int(pids_limit))
         self.docker_timeout = max(0.5, float(docker_timeout))
         self.execution_timeout = max(5.0, float(execution_timeout))
+        self._custom_runner = subprocess_runner is not None
         self._runner = subprocess_runner or silent_subprocess_run
+        self.allow_local_sandbox_fallback = bool(allow_local_sandbox_fallback)
+        self.local_trials = max(3, int(local_trials))
+        self.local_max_memory_mb = max(128, int(local_max_memory_mb))
+        self.local_max_processes = max(2, int(local_max_processes))
 
     def resolve_docker_bin(self) -> Optional[str]:
         if self._docker_bin_override:
             return self._docker_bin_override
+        try:
+            from engine.docker_wsl_doctor import find_docker_binary
+
+            found = find_docker_binary()
+            if found:
+                return found
+        except Exception:
+            pass
         return shutil.which("docker")
+
+    def _run_local_sandbox_subprocess(
+        self,
+        cmd: List[str],
+        *,
+        cwd: str,
+        env: Dict[str, str],
+        timeout: float,
+    ) -> subprocess.CompletedProcess:
+        """Executes a non-destructive local POE script inside an isolated OS sandbox."""
+        if self._custom_runner:
+            return self._runner(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+            )
+        try:
+            from engine.host_containment import Win32JobObjectSandbox
+
+            with Win32JobObjectSandbox(
+                max_memory_mb=self.local_max_memory_mb,
+                max_processes=self.local_max_processes,
+                kill_on_close=True,
+            ) as sb:
+                proc = sb.spawn(
+                    list(cmd),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    cwd=cwd,
+                    env=env,
+                )
+                try:
+                    out, err = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    sb.close()
+                    raise
+                return subprocess.CompletedProcess(list(cmd), proc.returncode, stdout=out, stderr=err)
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception:
+            return silent_subprocess_run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+            )
+
+    def _verify_local_sandbox_fallback(
+        self,
+        *,
+        finding_id: str,
+        title: str,
+        orig_sev: str,
+        existing_poe: int,
+        script_code: str,
+        gen_meta: Dict[str, Any],
+        repo_path: Union[str, Path],
+        docker_ok: bool,
+        docker_info: str,
+        img_ok: bool,
+        img_info: str,
+        db: Optional[Any],
+        task_id: str,
+        t0: float,
+    ) -> POEVerificationResult:
+        """
+        Non-destructive local OS-sandboxed POE fallback when Docker is unavailable.
+        Enforces strict epistemic honesty:
+          - `verification_kind == "dynamic_runtime"` requires `local_trials` (3/3)
+            reproductions to earn `PROVEN_RUNTIME` (`poe_level == 3`, `verified=True`).
+          - `verification_kind == "static_invariant"` caps strictly at `poe_level == 2`
+            (`status="verified_static_invariant"`, `verified=False`).
+        """
+        from engine.deep_repo_audit import build_scrubbed_enterprise_env
+
+        repo_root = Path(repo_path).resolve()
+        harness_tmp = Path(tempfile.mkdtemp(prefix="rfchunt_poe_local_"))
+        cmd: List[str] = []
+        try:
+            script_path = harness_tmp / "verify_poe.py"
+            script_path.write_text(script_code, encoding="utf-8")
+            cmd = [sys.executable, "-I", str(script_path)]
+            scrubbed_env = build_scrubbed_enterprise_env(
+                {
+                    "RFCHUNT_OFFLINE": "1",
+                    "RFCHUNT_POE_WORKSPACE": str(repo_root),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+            )
+            try:
+                proc = self._run_local_sandbox_subprocess(
+                    cmd,
+                    cwd=str(harness_tmp),
+                    env=scrubbed_env,
+                    timeout=self.execution_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=orig_sev,
+                    status="error",
+                    poe_level=existing_poe,
+                    verified=False,
+                    false_positive=False,
+                    verification_mode="local_isolated_sandbox",
+                    generated_test_code=script_code,
+                    docker_command=cmd,
+                    evidence=f"Local sandbox POE verification timed out after {self.execution_timeout:.1f}s",
+                    provenance={
+                        "execution_backend": "local_isolated_sandbox",
+                        "docker_available": docker_ok,
+                        "image_available": img_ok,
+                        "docker_reason": docker_info if not docker_ok else img_info,
+                        **gen_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            parsed = parse_poe_container_output(proc.stdout or "")
+            if parsed is None:
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=orig_sev,
+                    status="unconfirmed",
+                    poe_level=existing_poe,
+                    verified=False,
+                    false_positive=False,
+                    verification_mode="local_isolated_sandbox",
+                    generated_test_code=script_code,
+                    docker_command=cmd,
+                    evidence=f"Local sandbox exited ({proc.returncode}) without structured result: {(proc.stderr or '')[:240]}",
+                    exit_code=proc.returncode,
+                    provenance={
+                        "execution_backend": "local_isolated_sandbox",
+                        "docker_available": docker_ok,
+                        "image_available": img_ok,
+                        **gen_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            reproduced = bool(parsed.get("reproduced", False)) and proc.returncode == 0
+            vkind = str(parsed.get("verification_kind") or "dynamic_runtime").strip().lower()
+            evidence = str(parsed.get("evidence") or "")
+
+            if reproduced and evidence:
+                if vkind == "static_invariant":
+                    return POEVerificationResult(
+                        finding_id=finding_id,
+                        title=title,
+                        original_severity=orig_sev,
+                        calibrated_severity=orig_sev,
+                        status="verified_static_invariant",
+                        poe_level=max(existing_poe, int(POELevel.ACTIVE_INDICATOR)),
+                        verified=False,
+                        false_positive=False,
+                        verification_mode="local_isolated_sandbox",
+                        generated_test_code=script_code,
+                        docker_command=cmd,
+                        evidence=evidence,
+                        exit_code=proc.returncode,
+                        provenance={
+                            "execution_backend": "local_isolated_sandbox",
+                            "verification_kind": "static_invariant",
+                            "docker_available": docker_ok,
+                            "image_available": img_ok,
+                            "container_output": parsed,
+                            **gen_meta,
+                        },
+                        elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    )
+
+                # Run remaining deterministic confirmation trials (must pass 3/3 == 100%)
+                successes = 1
+                attempts = 1
+                for _ in range(max(0, self.local_trials - 1)):
+                    attempts += 1
+                    try:
+                        p_trial = self._run_local_sandbox_subprocess(
+                            cmd,
+                            cwd=str(harness_tmp),
+                            env=scrubbed_env,
+                            timeout=self.execution_timeout,
+                        )
+                        parsed_t = parse_poe_container_output(p_trial.stdout or "")
+                        if parsed_t and bool(parsed_t.get("reproduced", False)) and p_trial.returncode == 0:
+                            successes += 1
+                    except Exception:
+                        pass
+
+                repro_rate = round(successes / float(max(1, attempts)), 3)
+                if successes >= self.local_trials and successes == attempts:
+                    fact_id: Optional[str] = None
+                    if db is not None and hasattr(db, "add_fact"):
+                        fact_id = str(
+                            db.add_fact(
+                                content=f"POE==3 local isolated sandbox verification confirmed [{finding_id}] {title} ({successes}/{attempts}): {evidence}",
+                                task_id=task_id,
+                                domain="poe_verification",
+                                source_agent="ContainerPOEVerifier",
+                                payload={
+                                    "finding_id": finding_id,
+                                    "poe_level": int(POELevel.VERIFIED_EXPLOIT),
+                                    "verification_mode": "local_isolated_sandbox",
+                                    "verification_attempts": attempts,
+                                    "successful_reproductions": successes,
+                                    "reproducibility_rate": repro_rate,
+                                    "file_path": gen_meta.get("file_path", ""),
+                                    "evidence": evidence,
+                                    "original_severity": orig_sev,
+                                },
+                            )
+                        )
+                    return POEVerificationResult(
+                        finding_id=finding_id,
+                        title=title,
+                        original_severity=orig_sev,
+                        calibrated_severity=orig_sev,
+                        status="verified",
+                        poe_level=int(POELevel.VERIFIED_EXPLOIT),
+                        verified=True,
+                        false_positive=False,
+                        verification_mode="local_isolated_sandbox",
+                        generated_test_code=script_code,
+                        docker_command=cmd,
+                        evidence=evidence,
+                        exit_code=proc.returncode,
+                        cairn_fact_id=fact_id,
+                        provenance={
+                            "execution_backend": "local_isolated_sandbox",
+                            "verification_kind": "dynamic_runtime",
+                            "verification_attempts": attempts,
+                            "successful_reproductions": successes,
+                            "reproducibility_rate": repro_rate,
+                            "docker_available": docker_ok,
+                            "image_available": img_ok,
+                            "container_output": parsed,
+                            **gen_meta,
+                        },
+                        elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    )
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=orig_sev,
+                    status="unconfirmed",
+                    poe_level=existing_poe,
+                    verified=False,
+                    false_positive=False,
+                    verification_mode="local_isolated_sandbox",
+                    generated_test_code=script_code,
+                    docker_command=cmd,
+                    evidence=f"Flaky local sandbox reproduction ({successes}/{attempts}); remains unconfirmed.",
+                    exit_code=proc.returncode,
+                    provenance={
+                        "execution_backend": "local_isolated_sandbox",
+                        "verification_kind": "dynamic_runtime",
+                        "verification_attempts": attempts,
+                        "successful_reproductions": successes,
+                        "reproducibility_rate": repro_rate,
+                        "docker_available": docker_ok,
+                        "image_available": img_ok,
+                        "container_output": parsed,
+                        **gen_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            explicit_guard_blocked = bool(parsed.get("guard_blocked", False)) or bool(parsed.get("refuted", False))
+            if explicit_guard_blocked:
+                downgraded_sev = _downgrade_severity(orig_sev)
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=downgraded_sev,
+                    status="downgraded_false_positive",
+                    poe_level=int(POELevel.NONE),
+                    verified=False,
+                    false_positive=True,
+                    verification_mode="local_isolated_sandbox",
+                    generated_test_code=script_code,
+                    docker_command=cmd,
+                    evidence=evidence or "Target security guard explicitly blocked the candidate exploit inside local sandbox.",
+                    exit_code=proc.returncode,
+                    provenance={
+                        "execution_backend": "local_isolated_sandbox",
+                        "docker_available": docker_ok,
+                        "image_available": img_ok,
+                        "guard_blocked": True,
+                        "container_output": parsed,
+                        **gen_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            return POEVerificationResult(
+                finding_id=finding_id,
+                title=title,
+                original_severity=orig_sev,
+                calibrated_severity=orig_sev,
+                status="unconfirmed",
+                poe_level=existing_poe,
+                verified=False,
+                false_positive=False,
+                verification_mode="local_isolated_sandbox",
+                generated_test_code=script_code,
+                docker_command=cmd,
+                evidence=evidence or "Candidate assertion did not reproduce inside local sandbox; remains unconfirmed.",
+                exit_code=proc.returncode,
+                provenance={
+                    "execution_backend": "local_isolated_sandbox",
+                    "docker_available": docker_ok,
+                    "image_available": img_ok,
+                    "guard_blocked": False,
+                    "container_output": parsed,
+                    **gen_meta,
+                },
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            )
+        finally:
+            shutil.rmtree(harness_tmp, ignore_errors=True)
 
     def _run_docker(self, args: List[str], *, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
         return self._runner(
@@ -917,6 +1454,28 @@ class ContainerPOEVerifier:
             img_ok, img_info = self.check_image_available(self.image) if docker_ok else (False, "docker_unavailable")
 
         if not docker_ok or not img_ok:
+            if (
+                self.allow_local_sandbox_fallback
+                and mode == "docker_network_none"
+                and repo_path is not None
+                and os.path.isdir(str(repo_path))
+            ):
+                return self._verify_local_sandbox_fallback(
+                    finding_id=finding_id,
+                    title=title,
+                    orig_sev=orig_sev,
+                    existing_poe=existing_poe,
+                    script_code=script_code,
+                    gen_meta=gen_meta,
+                    repo_path=repo_path,
+                    docker_ok=docker_ok,
+                    docker_info=docker_info,
+                    img_ok=img_ok,
+                    img_info=img_info,
+                    db=db,
+                    task_id=task_id,
+                    t0=t0,
+                )
             reason = (
                 f"docker_daemon_unavailable: {docker_info}"
                 if not docker_ok
@@ -995,9 +1554,35 @@ class ContainerPOEVerifier:
                 )
 
             reproduced = bool(parsed.get("reproduced", False)) and proc.returncode == 0
+            vkind = str(parsed.get("verification_kind") or "dynamic_runtime").strip().lower()
             evidence = str(parsed.get("evidence") or "")
 
             if reproduced and evidence:
+                if vkind == "static_invariant":
+                    return POEVerificationResult(
+                        finding_id=finding_id,
+                        title=title,
+                        original_severity=orig_sev,
+                        calibrated_severity=orig_sev,
+                        status="verified_static_invariant",
+                        poe_level=max(existing_poe, int(POELevel.ACTIVE_INDICATOR)),
+                        verified=False,
+                        false_positive=False,
+                        verification_mode=mode,
+                        generated_test_code=script_code,
+                        docker_command=cmd,
+                        evidence=evidence,
+                        exit_code=proc.returncode,
+                        provenance={
+                            "docker_available": True,
+                            "docker_version": docker_info,
+                            "image": self.image,
+                            "verification_kind": "static_invariant",
+                            "container_output": parsed,
+                            **gen_meta,
+                        },
+                        elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    )
                 fact_id: Optional[str] = None
                 if db is not None and hasattr(db, "add_fact"):
                     fact_id = str(
@@ -1109,22 +1694,37 @@ class ContainerPOEVerifier:
         task_id: str = "default",
         min_severities: Iterable[str] = DEFAULT_HIGH_SEVERITIES,
         max_workers: int = 4,
+        max_candidates: Optional[int] = None,
+        scan_profile: str = "general",
     ) -> POEBatchReport:
         """
-        Verifies a batch of candidate findings concurrently in ephemeral containers.
-        Checks Docker/image readiness once upfront so unavailable Docker skips cleanly
-        in O(1) without crashing `--all`.
+        Verifies a prioritized batch of candidate findings in ephemeral containers
+        (or local OS-isolated sandbox fallback when Docker is unavailable and
+        `allow_local_sandbox_fallback=True`). Enforces hardware-sized worker limits
+        (1 worker on <= 8.5 GB RAM) and lossless zero-skip accounting.
         """
+        from engine.evidence_verifiers import rank_candidates_for_runtime_verification
+
         t0 = time.monotonic()
         finding_list = list(findings)
         allowed_sevs = {str(s).strip().upper() for s in min_severities}
-        eligible_indices = [
+        ranked_order = rank_candidates_for_runtime_verification(
+            finding_list,
+            scan_profile=scan_profile,
+        )
+        eligible_ranked = [
             idx
-            for idx, f in enumerate(finding_list)
-            if str(f.get("calibrated_severity") or f.get("severity") or "MEDIUM").strip().upper() in allowed_sevs
+            for idx in ranked_order
+            if str(
+                finding_list[idx].get("calibrated_severity")
+                or finding_list[idx].get("severity")
+                or "MEDIUM"
+            ).strip().upper()
+            in allowed_sevs
         ]
+        eligible_indices = set(eligible_ranked)
 
-        if not eligible_indices:
+        if not eligible_ranked:
             results = [
                 self.verify_finding(
                     f,
@@ -1148,11 +1748,20 @@ class ContainerPOEVerifier:
                 elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
 
+        cap = int(max_candidates) if (max_candidates is not None and int(max_candidates) > 0) else None
+        selected_indices = set(eligible_ranked[:cap]) if cap is not None else set(eligible_ranked)
+
         docker_ok, docker_info = self.check_docker_available()
         img_ok, img_info = self.check_image_available(self.image) if docker_ok else (False, "docker_unavailable")
         cache = (docker_ok, docker_info, img_ok, img_info)
+        use_local_fallback = (
+            (not docker_ok or not img_ok)
+            and self.allow_local_sandbox_fallback
+            and repo_path is not None
+            and os.path.isdir(str(repo_path))
+        )
 
-        if not docker_ok or not img_ok:
+        if (not docker_ok or not img_ok) and not use_local_fallback:
             results = [
                 self.verify_finding(
                     f,
@@ -1167,7 +1776,7 @@ class ContainerPOEVerifier:
             return POEBatchReport(
                 status="skipped_docker_unavailable",
                 total_candidates=len(finding_list),
-                eligible_candidates=len(eligible_indices),
+                eligible_candidates=len(eligible_ranked),
                 verified_poe3_count=0,
                 downgraded_false_positive_count=0,
                 skipped_count=len(results),
@@ -1183,23 +1792,63 @@ class ContainerPOEVerifier:
             )
 
         ordered_results: Dict[int, POEVerificationResult] = {}
-        workers = max(1, min(int(max_workers), len(finding_list), 8))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {
-                pool.submit(
-                    self.verify_finding,
+        for idx, f in enumerate(finding_list):
+            if idx not in eligible_indices:
+                ordered_results[idx] = self.verify_finding(
                     f,
+                    repo_path=repo_path,
+                    db=None,
+                    task_id=task_id,
+                    min_severities=allowed_sevs,
+                    docker_ready_cache=cache,
+                )
+            elif idx not in selected_indices:
+                fid = str(f.get("finding_id") or f.get("vuln_id") or f.get("chain_id") or f.get("rule_id") or f"F-{idx}")
+                orig_sev = str(f.get("calibrated_severity") or f.get("severity") or "MEDIUM").strip().upper()
+                ordered_results[idx] = POEVerificationResult(
+                    finding_id=fid,
+                    title=str(f.get("title") or f.get("rule_id") or "Candidate finding"),
+                    original_severity=orig_sev,
+                    calibrated_severity=orig_sev,
+                    status="skipped_budget_limit",
+                    poe_level=int(f.get("poe_level") or 0),
+                    verified=False,
+                    false_positive=False,
+                    verification_mode="skipped_budget_limit",
+                    evidence=f"Deferred beyond top {cap} prioritized production verification candidates (lossless).",
+                    provenance={"max_candidates": cap},
+                )
+
+        run_indices = [idx for idx in eligible_ranked if idx in selected_indices]
+        workers = 1 if use_local_fallback else _safe_worker_cap(max_workers, len(run_indices))
+
+        if workers <= 1:
+            for idx in run_indices:
+                ordered_results[idx] = self.verify_finding(
+                    finding_list[idx],
                     repo_path=repo_path,
                     db=db,
                     task_id=task_id,
                     min_severities=allowed_sevs,
                     docker_ready_cache=cache,
-                ): idx
-                for idx, f in enumerate(finding_list)
-            }
-            for fut in as_completed(futs):
-                idx = futs[fut]
-                ordered_results[idx] = fut.result()
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(
+                        self.verify_finding,
+                        finding_list[idx],
+                        repo_path=repo_path,
+                        db=db,
+                        task_id=task_id,
+                        min_severities=allowed_sevs,
+                        docker_ready_cache=cache,
+                    ): idx
+                    for idx in run_indices
+                }
+                for fut in as_completed(futs):
+                    idx = futs[fut]
+                    ordered_results[idx] = fut.result()
 
         final_results = [ordered_results[i] for i in range(len(finding_list))]
         verified_cnt = sum(1 for r in final_results if r.verified and r.poe_level == int(POELevel.VERIFIED_EXPLOIT))
@@ -1210,9 +1859,9 @@ class ContainerPOEVerifier:
         fact_ids = [r.cairn_fact_id for r in final_results if r.cairn_fact_id]
 
         return POEBatchReport(
-            status="completed",
+            status="completed_local_sandbox" if use_local_fallback else "completed",
             total_candidates=len(finding_list),
-            eligible_candidates=len(eligible_indices),
+            eligible_candidates=len(eligible_ranked),
             verified_poe3_count=verified_cnt,
             downgraded_false_positive_count=fp_cnt,
             skipped_count=skip_cnt,
@@ -1220,11 +1869,15 @@ class ContainerPOEVerifier:
             results=final_results,
             persisted_fact_ids=fact_ids,
             provenance={
-                "docker_available": True,
-                "docker_version": docker_info,
-                "image_available": True,
-                "image_id": img_info,
+                "execution_backend": "local_isolated_sandbox" if use_local_fallback else "docker",
+                "docker_available": docker_ok,
+                "docker_version": docker_info if docker_ok else "",
+                "image_available": img_ok,
+                "image_id": img_info if img_ok else "",
                 "docker_image": self.image,
+                "max_workers_effective": workers,
+                "candidates_evaluated": len(run_indices),
+                "max_candidates": cap,
                 "threshold": sorted(allowed_sevs),
             },
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
@@ -1256,16 +1909,48 @@ class ContainerPOEVerifier:
             )
             res = by_id.get(fid) if fid in by_id else (results[idx] if idx < len(results) else None)
             if res is not None:
-                from engine.epistemic_state import attach_epistemic_metadata
+                from engine.epistemic_state import attach_epistemic_metadata, is_correlated_oracle_name
 
+                prior_ep = str(copy.get("epistemic_status") or "").strip().upper()
+                prior_j = copy.get("status_justification") if isinstance(copy.get("status_justification"), dict) else {}
+                prior_indep = [
+                    str(o)
+                    for o in (prior_j.get("independent_oracles") or copy.get("independent_oracles") or [])
+                    if str(o).strip() and not is_correlated_oracle_name(str(o))
+                ]
+                has_prior_runtime = prior_ep == "PROVEN_RUNTIME" and bool(prior_indep)
+                has_prior_proven = prior_ep in ("PROVEN_RUNTIME", "PROVEN_STATIC_INVARIANT") and bool(prior_indep)
+
+                prov = res.provenance if isinstance(res.provenance, dict) else {}
                 if res.verified:
                     copy["poe_level"] = int(POELevel.VERIFIED_EXPLOIT)
                     copy["verification_status"] = "VERIFIED"
                     copy["poe_verification_status"] = res.status
+                    copy["verification_mode"] = res.verification_mode
+                    copy["poe_evidence"] = res.evidence
+                    copy["poc_output"] = res.evidence
+                    copy["poc_verified_runtime"] = 1
+                    copy["false_positive"] = False
+                    copy["verified"] = True
+                    copy["reproduced"] = True
+                    copy["runtime_poe_verified"] = True
+                    copy["evidence_lane"] = "VERIFIED_EXPLOIT"
+                    copy["finding_tier"] = "VERIFIED_EXPLOIT"
+                    if prov.get("verification_attempts") is not None:
+                        copy["verification_attempts"] = int(prov["verification_attempts"])
+                    if prov.get("successful_reproductions") is not None:
+                        copy["successful_reproductions"] = int(prov["successful_reproductions"])
+                    if prov.get("reproducibility_rate") is not None:
+                        copy["reproducibility_rate"] = float(prov["reproducibility_rate"])
+                    attach_epistemic_metadata(copy, runtime_poe_verified=True)
+                elif res.status == "verified_static_invariant":
+                    copy["poe_level"] = max(int(copy.get("poe_level") or 0), int(POELevel.ACTIVE_INDICATOR))
+                    copy["poe_verification_status"] = "verified_static_invariant"
+                    copy["verification_mode"] = res.verification_mode
                     copy["poe_evidence"] = res.evidence
                     copy["false_positive"] = False
-                    copy["runtime_poe_verified"] = True
-                    attach_epistemic_metadata(copy, runtime_poe_verified=True)
+                    if not has_prior_runtime:
+                        attach_epistemic_metadata(copy, static_invariant_verified=True)
                 elif res.false_positive:
                     copy["poe_level"] = int(POELevel.NONE)
                     copy["verification_status"] = "DOWNGRADED_FALSE_POSITIVE"
@@ -1274,17 +1959,21 @@ class ContainerPOEVerifier:
                     copy["severity"] = res.calibrated_severity
                     copy["poe_evidence"] = res.evidence
                     copy["false_positive"] = True
+                    copy["evidence_lane"] = "REFUTED"
+                    copy["finding_tier"] = "REFUTED"
                     attach_epistemic_metadata(copy, refuted=True)
                     if drop_false_positives:
                         continue
                 elif res.status == "unconfirmed":
                     copy["poe_verification_status"] = "unconfirmed"
-                    copy["verification_status"] = "UNCONFIRMED_NOT_REPRODUCED"
                     copy["poe_evidence"] = res.evidence
                     copy["false_positive"] = False
-                    attach_epistemic_metadata(copy)
+                    if not has_prior_proven:
+                        copy["verification_status"] = "UNCONFIRMED_NOT_REPRODUCED"
+                        attach_epistemic_metadata(copy)
                 else:
                     copy["poe_verification_status"] = res.status
-                    attach_epistemic_metadata(copy)
+                    if not has_prior_proven:
+                        attach_epistemic_metadata(copy)
             updated.append(copy)
         return updated

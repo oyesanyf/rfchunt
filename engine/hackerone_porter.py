@@ -274,25 +274,44 @@ _H1_STANDARD_NON_QUALIFYING_CLASSES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Exact path segments / filenames that represent non-production tests, fixtures, mocks, docs, or examples
+# Exact path segments / filenames that represent non-production tests, fixtures, mocks, simulators, docs, or examples
 _H1_TEST_OR_FIXTURE_SEGMENTS = frozenset(
     {
         "tests",
         "test",
         "__tests__",
+        "unit_tests",
+        "integration_tests",
+        "e2e",
         "fixtures",
         "fixture",
+        "__fixtures__",
         "mocks",
         "mock",
+        "__mocks__",
         "examples",
         "example",
         "docs",
         "benchmarks",
+        "benchmark",
         "testdata",
+        "simulator",
+        "simulators",
+        "testnet",
+        "devnet",
+        "regtest",
+        "emulator",
+        "emulators",
+        "demo",
+        "demos",
+        "sample",
+        "samples",
     }
 )
 _H1_TEST_FILENAME_RX = re.compile(
-    r"^(?:test_.+\.py|.+_test\.(?:py|go|rs|ts|js)|.+\.(?:spec|test)\.(?:ts|tsx|js|jsx))$",
+    r"^(?:test_.+\.py|.+_test\.(?:py|go|rs|ts|js|php)|.+\.(?:spec|test)\.(?:ts|tsx|js|jsx)|"
+    r"ssl_certs_.*|(?:dummy|test|mock|sample|snakeoil|dev|simulator)_certs?\.[A-Za-z0-9]+|"
+    r".+_(?:fixture|mock)\.[A-Za-z0-9]+)$",
     re.IGNORECASE,
 )
 
@@ -3858,6 +3877,143 @@ class HackerOneAutonomousRunner:
             raise RuntimeError(f"git clone failed for {safe_url}: {(proc.stderr or proc.stdout)[:300]}")
         return clone_dir
 
+    def _audit_and_verify_repo(
+        self,
+        repo_dir: Path,
+        *,
+        camp: HackerOneCampaign,
+        rules: HackerOnePolicyRules,
+        enable_phi_scan: bool,
+        enable_ensemble: bool,
+        scan_depth: int = 100,
+        max_verify_candidates: int = 25,
+        poe_local_fallback: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        Runs full-depth unified static/ensemble scanning, Deep Repo Audit
+        trust-boundary review, Container/Local-Sandbox POE==3 verification, and
+        multi-language evidence verification against an in-scope local repository
+        before HackerOne eligibility filtering.
+        """
+        from engine.mantis_integrator import run_unified_all_scans
+
+        scan_out_dir = self.output_dir / f"auto_audit_{camp.handle}"
+        h1_program_meta = {
+            "handle": camp.handle,
+            "name": camp.name,
+            "offers_bounties": camp.offers_bounties,
+            "policy_text": camp.policy_text,
+            "in_scope_repos": list(rules.in_scope_repos),
+        }
+        scan_res = run_unified_all_scans(
+            repo=str(repo_dir),
+            depth=max(1, min(100, int(scan_depth or 100))),
+            reports_dir=str(scan_out_dir),
+            enable_external_scanners=False,
+            enable_phi_scan=enable_phi_scan,
+            enable_ensemble=enable_ensemble,
+            auto_install_tools=False,
+            include_models=False,
+            custom_headers=list(rules.required_headers),
+            user_agent=rules.required_user_agent,
+            max_rps=rules.max_rps,
+            scan_profile="hackerone",
+            program_meta=h1_program_meta,
+            policy_text=camp.policy_text,
+            _skip_pre_hunt_rl_sync=True,
+        )
+        primary: List[Dict[str, Any]] = list(scan_res.get("verified_exploits") or []) + list(
+            scan_res.get("deterministic_static_findings") or []
+        )
+        # Also include any escalated multi-hop ARTEX chains with HIGH/CRITICAL potential impact
+        seen_ids = {id(x) for x in primary}
+        for item in (scan_res.get("findings") or []):
+            if not isinstance(item, dict) or id(item) in seen_ids:
+                continue
+            pot = str(item.get("potential_impact") or "").strip().upper()
+            if (item.get("chain_steps") or item.get("low_medium_chain_escalation")) and pot in ("HIGH", "CRITICAL"):
+                primary.append(item)
+                seen_ids.add(id(item))
+
+        telemetry: Dict[str, Any] = {
+            "scan_depth": max(1, min(100, int(scan_depth or 100))),
+            "phi_findings": int((scan_res.get("engines") or {}).get("phi_scanner", {}).get("total_findings", 0)),
+            "deep_audit_trust_files": 0,
+            "deep_audit_findings": 0,
+            "poe_status": "skipped",
+            "poe_verified_count": 0,
+            "evidence_reproduced_count": 0,
+        }
+
+        # Stage 2: Deep Repo Audit Trust-Boundary Review
+        try:
+            from engine.deep_repo_audit import run_deep_repo_audit
+
+            deep_rep = run_deep_repo_audit(
+                repo_dir,
+                output_dir=scan_out_dir,
+                enable_live_proxy_fuzz=False,
+                enable_trust_boundary_review=True,
+                enable_coverage_fuzz=False,
+                approval_mode="policy",
+                scan_profile="hackerone",
+            )
+            tb_dict = deep_rep.trust_boundary_review if isinstance(deep_rep.trust_boundary_review, dict) else {}
+            telemetry["deep_audit_trust_files"] = int(tb_dict.get("files_reviewed", 0) or 0)
+            if deep_rep.findings:
+                telemetry["deep_audit_findings"] = len(deep_rep.findings)
+                primary.extend(deep_rep.findings)
+        except Exception as da_exc:
+            telemetry["deep_audit_error"] = str(da_exc)
+
+        # Stage 3: Container / Local OS-Sandboxed POE==3 Verification on prioritized production candidates
+        if primary:
+            try:
+                from engine.poe_container_verifier import ContainerPOEVerifier
+
+                poe_verifier = ContainerPOEVerifier(
+                    allow_local_sandbox_fallback=bool(poe_local_fallback),
+                )
+                poe_batch = poe_verifier.verify_findings(
+                    primary,
+                    repo_path=str(repo_dir),
+                    max_candidates=max(1, int(max_verify_candidates or 25)),
+                    scan_profile="hackerone",
+                )
+                telemetry["poe_status"] = poe_batch.status
+                telemetry["poe_verified_count"] = int(poe_batch.verified_poe3_count)
+                if poe_batch.results:
+                    primary = ContainerPOEVerifier.apply_verifications_to_findings(
+                        primary,
+                        poe_batch.results,
+                        drop_false_positives=False,
+                    )
+            except Exception as poe_exc:
+                telemetry["poe_error"] = str(poe_exc)
+
+            # Stage 4: Multi-Language Evidence-Producing Verification Ladder (Hypothesis, fast-check, etc.)
+            try:
+                from engine.evidence_verifiers import verify_findings_with_evidence_ladder
+
+                ev_batch = verify_findings_with_evidence_ladder(
+                    primary,
+                    repo_path=str(repo_dir),
+                    max_candidates=max(1, int(max_verify_candidates or 25)),
+                    scan_profile="hackerone",
+                )
+                primary = list(ev_batch.get("findings") or primary)
+                telemetry["evidence_reproduced_count"] = int(ev_batch.get("reproduced_runtime_count", 0) or 0)
+            except Exception as ev_exc:
+                telemetry["evidence_verifier_error"] = str(ev_exc)
+
+        telemetry["primary_findings"] = len(primary)
+        telemetry["proven_runtime_count"] = sum(
+            1
+            for f in primary
+            if str(f.get("epistemic_status") or "").strip().upper() == EpistemicStatus.PROVEN_RUNTIME.value
+        )
+        return primary, telemetry
+
     def run_campaign_workflow(
         self,
         *,
@@ -3883,6 +4039,9 @@ class HackerOneAutonomousRunner:
         strict_epistemic: bool = True,
         enforce_signal_filter: bool = True,
         dry_run: bool = False,
+        scan_depth: int = 100,
+        max_verify_candidates: int = 25,
+        poe_local_fallback: bool = True,
         wait_for_human_fn: Optional[Callable[[str], str]] = None,
     ) -> Dict[str, Any]:
         """Executes the full policy-aware autonomous HackerOne workflow (or safe `--dry-run` plan)."""
@@ -3996,43 +4155,23 @@ class HackerOneAutonomousRunner:
                         }
                     )
                 else:
-                    from engine.mantis_integrator import run_unified_all_scans
-
-                    scan_out_dir = self.output_dir / f"auto_audit_{camp.handle}"
-                    h1_program_meta = {
-                        "handle": camp.handle,
-                        "name": camp.name,
-                        "offers_bounties": camp.offers_bounties,
-                        "policy_text": camp.policy_text,
-                        "in_scope_repos": list(rules.in_scope_repos),
-                    }
-                    scan_res = run_unified_all_scans(
-                        repo=str(Path(local_repo_path).resolve()),
-                        depth=30,
-                        reports_dir=str(scan_out_dir),
-                        enable_external_scanners=False,
+                    resolved_local = Path(local_repo_path).resolve()
+                    primary, tel = self._audit_and_verify_repo(
+                        resolved_local,
+                        camp=camp,
+                        rules=rules,
                         enable_phi_scan=enable_phi_scan,
                         enable_ensemble=enable_ensemble,
-                        auto_install_tools=False,
-                        include_models=False,
-                        custom_headers=list(rules.required_headers),
-                        user_agent=rules.required_user_agent,
-                        max_rps=rules.max_rps,
-                        scan_profile="hackerone",
-                        program_meta=h1_program_meta,
-                        policy_text=camp.policy_text,
-                        _skip_pre_hunt_rl_sync=True,
-                    )
-                    primary = list(scan_res.get("verified_exploits") or []) + list(
-                        scan_res.get("deterministic_static_findings") or []
+                        scan_depth=scan_depth,
+                        max_verify_candidates=max_verify_candidates,
+                        poe_local_fallback=poe_local_fallback,
                     )
                     audit_findings.extend(primary)
                     audit_actions.append(
                         {
                             "action": "audited_local_repo_readonly",
-                            "repo_path": str(Path(local_repo_path).resolve()),
-                            "primary_findings": len(primary),
-                            "phi_findings": int((scan_res.get("engines") or {}).get("phi_scanner", {}).get("total_findings", 0)),
+                            "repo_path": str(resolved_local),
+                            **tel,
                         }
                     )
             elif rules.in_scope_repos:
@@ -4042,49 +4181,29 @@ class HackerOneAutonomousRunner:
                             {
                                 "action": "dry_run_would_clone_and_audit_in_scope_repo",
                                 "repo_url": repo_url,
-                                "engines": ["unified_all_scans", "phi_scanner"] if enable_phi_scan else ["unified_all_scans"],
+                                "engines": ["unified_all_scans", "deep_repo_audit", "poe_verifier", "evidence_verifiers", "phi_scanner"] if enable_phi_scan else ["unified_all_scans", "deep_repo_audit", "poe_verifier", "evidence_verifiers"],
                             }
                         )
                     else:
                         tmp_dir = Path(tempfile.mkdtemp(prefix=f"rfchunt_h1_{camp.handle}_"))
                         try:
                             cloned = self._shallow_clone_repo(repo_url, tmp_dir)
-                            from engine.mantis_integrator import run_unified_all_scans
-
-                            scan_out_dir = self.output_dir / f"auto_audit_{camp.handle}"
-                            h1_program_meta = {
-                                "handle": camp.handle,
-                                "name": camp.name,
-                                "offers_bounties": camp.offers_bounties,
-                                "policy_text": camp.policy_text,
-                                "in_scope_repos": list(rules.in_scope_repos),
-                            }
-                            scan_res = run_unified_all_scans(
-                                repo=str(cloned),
-                                depth=30,
-                                reports_dir=str(scan_out_dir),
-                                enable_external_scanners=False,
+                            primary, tel = self._audit_and_verify_repo(
+                                cloned,
+                                camp=camp,
+                                rules=rules,
                                 enable_phi_scan=enable_phi_scan,
                                 enable_ensemble=enable_ensemble,
-                                auto_install_tools=False,
-                                include_models=False,
-                                custom_headers=list(rules.required_headers),
-                                user_agent=rules.required_user_agent,
-                                max_rps=rules.max_rps,
-                                scan_profile="hackerone",
-                                program_meta=h1_program_meta,
-                                policy_text=camp.policy_text,
-                                _skip_pre_hunt_rl_sync=True,
-                            )
-                            primary = list(scan_res.get("verified_exploits") or []) + list(
-                                scan_res.get("deterministic_static_findings") or []
+                                scan_depth=scan_depth,
+                                max_verify_candidates=max_verify_candidates,
+                                poe_local_fallback=poe_local_fallback,
                             )
                             audit_findings.extend(primary)
                             audit_actions.append(
                                 {
                                     "action": "cloned_and_audited_in_scope_repo_readonly",
                                     "repo_url": repo_url,
-                                    "primary_findings": len(primary),
+                                    **tel,
                                 }
                             )
                         except Exception as clone_exc:

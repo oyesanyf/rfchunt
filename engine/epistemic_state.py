@@ -61,6 +61,7 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "z3_dolev_yao",
     "lean4_kernel",
     "runtime_poe_container",
+    "runtime_poe_local_sandbox",
     "runtime_3trial_wire",
     "runtime_http_traffic_bound",
     "differential_oracle",
@@ -73,6 +74,7 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "raptor_native",
     "codeql_native",
     "dlh_sast_android",
+    "redactx_phi_validator",
     "deterministic_static",
     # Multi-language evidence-producing verifiers (`engine/evidence_verifiers.py`)
     "hypothesis_pbt",
@@ -433,11 +435,15 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
             indep.append(po_oid)
     if finding.get("lean4_verified") or "lean4" in scanner_l:
         indep.append("lean4_kernel")
+    _v_mode = str(finding.get("verification_mode") or "").strip().lower()
     if str(finding.get("poe_verification_status") or "").lower() == "verified" or (
         int(finding.get("poe_level") or 0) >= 3
         and str(finding.get("reproduction_tier") or "") in ("TIER_3_CONTAINER_POE", "TIER_3_RUNTIME_REPLAY")
     ):
-        indep.append("runtime_poe_container")
+        if _v_mode == "local_isolated_sandbox":
+            indep.append("runtime_poe_local_sandbox")
+        else:
+            indep.append("runtime_poe_container")
     _live_wire_scanners = (
         "LiveH2DesyncProber",
         "TwoAccountAuthzDiffer",
@@ -449,8 +455,11 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
     if not _is_flaky:
         if scanner in _live_wire_scanners and int(finding.get("poe_level") or 0) >= 3:
             indep.append("runtime_3trial_wire")
-        if finding.get("runtime_poe_verified") is True or (_safe_int_opt(finding.get("differential_trials_passed")) or 0) >= 3:
+        if (_safe_int_opt(finding.get("differential_trials_passed")) or 0) >= 3:
             indep.append("runtime_3trial_wire")
+        elif finding.get("runtime_poe_verified") is True and _v_mode != "local_isolated_sandbox":
+            if "runtime_poe_container" not in indep and "runtime_poe_local_sandbox" not in indep:
+                indep.append("runtime_3trial_wire")
         if (
             int(finding.get("poe_level") or 0) >= 3
             and bool(str(finding.get("traffic_id") or "").strip())
@@ -550,10 +559,6 @@ def derive_epistemic_status(
     if ev_oracle_id and not is_correlated_oracle_name(ev_oracle_id):
         indep.append(ev_oracle_id)
     ev_refuted = ev_status == "refuted_explicit_guard"
-    ev_unconfirmed = (
-        ev_status in _UNCONFIRMED_NON_REPRO_STATUSES
-        or poe_status_str in _UNCONFIRMED_NON_REPRO_STATUSES
-    )
     ev_static_triage = ev_status == "static_suspicious_path"
     ev_large_alloc_unverified = bool(ev_meta.get("large_allocation_only_unverified", False))
     ev_preconds_ok = bool(ev_meta.get("preconditions_validated", True))
@@ -567,6 +572,12 @@ def derive_epistemic_status(
         ev_status == "static_counterexample"
         and ev_preconds_ok
         and ev_oracle_id not in _STATIC_TRIAGE_ONLY_ORACLES
+    )
+    ev_unconfirmed = (
+        (ev_status in _UNCONFIRMED_NON_REPRO_STATUSES or poe_status_str in _UNCONFIRMED_NON_REPRO_STATUSES)
+        and not ev_rt_reproduced
+        and not runtime_poe_verified
+        and poe_status_str != "verified"
     )
 
     is_refuted = bool(refuted) or claim_refuted or po_refuted or ev_refuted or bool(finding.get("false_positive") is True) or (
@@ -649,9 +660,19 @@ def derive_epistemic_status(
         poe_level = max(poe_level, 3)
         if ev_rt_reproduced:
             satisfied.append("evidence_verifier_runtime_counterexample")
-        elif "runtime_poe_container" not in indep and "runtime_3trial_wire" not in indep:
-            indep.append("runtime_poe_container")
-            satisfied.append("runtime_poe_verified")
+        else:
+            v_mode = str(finding.get("verification_mode") or "").strip().lower()
+            if v_mode == "local_isolated_sandbox":
+                if "runtime_poe_local_sandbox" not in indep:
+                    indep.append("runtime_poe_local_sandbox")
+                satisfied.append("runtime_poe_verified")
+            elif (
+                "runtime_poe_container" not in indep
+                and "runtime_poe_local_sandbox" not in indep
+                and "runtime_3trial_wire" not in indep
+            ):
+                indep.append("runtime_poe_container")
+                satisfied.append("runtime_poe_verified")
 
     # Determine independent static/formal invariant witness
     has_concrete_witness = (not ev_static_triage) and bool(
@@ -689,18 +710,34 @@ def derive_epistemic_status(
     satisfied_clean = _dedupe_str_list(satisfied)
     failed_clean = _dedupe_str_list(failed)
     missing_clean = _dedupe_str_list(missing)
+    if indep_clean:
+        missing_clean = [
+            m for m in missing_clean
+            if m not in ("independent_oracle_missing", "correlated_llm_agreement_cannot_promote")
+        ]
 
-    # Clear runtime_poe_not_executed if we HAVE a verified static/formal witness with no unresolved obligations
-    if has_concrete_witness and not claim_unresolved and not is_refuted and not dominating_sanitizer and indep_clean:
-        missing_for_gate = [
-            m for m in missing_clean
-            if m not in ("runtime_poe_not_executed", "docker_unavailable")
-        ]
-    elif rt_executed and rt_passed and poe_level >= 3 and not is_refuted and indep_clean:
-        missing_for_gate = [
-            m for m in missing_clean
-            if m not in ("runtime_poe_not_executed", "docker_unavailable")
-        ]
+    # Clear prior pre-verification obligations once discharged by runtime proof or concrete formal witness.
+    # Never clear flaky-reproduction, missing-oracle, or explicit-fault-injection obligations.
+    _resolved_by_runtime = frozenset({
+        "runtime_poe_not_executed",
+        "docker_unavailable",
+        "reproduction_not_achieved_remains_unconfirmed",
+        "proof_obligations_incomplete",
+        "static_or_runtime_proof_missing",
+        "requires_runtime_validation",
+        "caller_sanitization_unproven",
+    })
+    _resolved_by_static = frozenset({
+        "runtime_poe_not_executed",
+        "docker_unavailable",
+        "proof_obligations_incomplete",
+        "static_or_runtime_proof_missing",
+    })
+    if rt_executed and rt_passed and poe_level >= 3 and not is_refuted and indep_clean:
+        missing_clean = [m for m in missing_clean if m not in _resolved_by_runtime]
+        missing_for_gate = list(missing_clean)
+    elif has_concrete_witness and not claim_unresolved and not is_refuted and not dominating_sanitizer and indep_clean:
+        missing_for_gate = [m for m in missing_clean if m not in _resolved_by_static]
     else:
         missing_for_gate = list(missing_clean)
 
