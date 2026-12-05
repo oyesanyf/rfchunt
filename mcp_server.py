@@ -4259,7 +4259,8 @@ class TerminatorMCPServer:
             reason = self._parse_strict_str(args, "reason", "mcp_operator_manual_reset") or "mcp_operator_manual_reset"
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
-            norm_out = str(_Path(out_dir).resolve(strict=False))
+            out_base = self._resolve_reports_base(out_dir)
+            norm_out = str(out_base.resolve(strict=False))
             norm_key = norm_out.lower() if sys.platform == "win32" else norm_out
 
             with self._autohunt_lock:
@@ -4276,11 +4277,11 @@ class TerminatorMCPServer:
                     "live_status": daemon.get_status(),
                 }
 
-            out_base = _Path(out_dir)
             cfg = Autonomous24x7Config(
                 output_dir=str(out_base / "autonomous_24x7"),
                 hackerone_output_dir=str(out_base / "hackerone"),
                 memory_tier=mem_tier,
+                progress_to_stderr=True,
             )
             hunter = Autonomous24x7Hunter(cfg)
             reset_state = hunter.reset_violation_breaker(reason=reason)
@@ -4294,13 +4295,13 @@ class TerminatorMCPServer:
 
         elif name == "autonomous_24x7_status":
             self._reject_shell_execution(args)
-            from pathlib import Path as _Path
             from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
 
             explicit_out = args.get("output_dir") is not None
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
-            norm_out = str(_Path(out_dir).resolve(strict=False))
+            out_base = self._resolve_reports_base(out_dir)
+            norm_out = str(out_base.resolve(strict=False))
             norm_key = norm_out.lower() if sys.platform == "win32" else norm_out
 
             with self._autohunt_lock:
@@ -4310,17 +4311,16 @@ class TerminatorMCPServer:
             if daemon is not None and (not explicit_out or d_key == norm_key):
                 return {"daemon_managed_by_mcp": True, **daemon.get_status()}
 
-            out_base = _Path(out_dir)
             cfg = Autonomous24x7Config(
                 output_dir=str(out_base / "autonomous_24x7"),
                 hackerone_output_dir=str(out_base / "hackerone"),
                 memory_tier=mem_tier,
+                progress_to_stderr=True,
             )
             return {"daemon_managed_by_mcp": False, **Autonomous24x7Hunter(cfg).get_status()}
 
         elif name == "reclaim_runtime_memory":
             self._reject_shell_execution(args)
-            from pathlib import Path as _Path
             from engine.memory_reclaimer import MemoryReclaimer
 
             reason = self._parse_strict_str(args, "reason", "mcp_manual_reclaim") or "mcp_manual_reclaim"
@@ -4330,7 +4330,7 @@ class TerminatorMCPServer:
             force_unload = bool(self._parse_strict_bool(args, "force_unload_ollama", False))
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
-            out_base = _Path(out_dir)
+            out_base = self._resolve_reports_base(out_dir)
             reclaimer = MemoryReclaimer(
                 tier_override=mem_tier,
                 ollama_unload_policy=unload_pol,
@@ -4446,7 +4446,7 @@ class TerminatorMCPServer:
                 "(interactive input() deadlocks non-interactive MCP callers); use delivery_mode='api'."
             )
 
-        out_base = _Path(out_dir)
+        out_base = self._resolve_reports_base(out_dir)
         norm_out = str(out_base.resolve(strict=False))
         cfg = Autonomous24x7Config(
             output_dir=str(out_base / "autonomous_24x7"),
@@ -4483,9 +4483,22 @@ class TerminatorMCPServer:
             max_submissions_per_24h=max_sub_24h,
             memory_tier=mem_tier,
             ollama_unload_policy=unload_pol,
+            verbose_progress=True,
+            progress_to_stderr=True,
             dry_run=dry_run,
         )
         return cfg, norm_out
+
+    @staticmethod
+    def _resolve_reports_base(out_dir: str) -> Any:
+        """Anchors relative `output_dir` (e.g. 'reports') to the RFCHunt repo root instead of the IDE host CWD."""
+        from pathlib import Path as _Path
+
+        raw_p = _Path(str(out_dir or "reports"))
+        if raw_p.is_absolute():
+            return raw_p
+        repo_root = _Path(__file__).resolve().parent
+        return (repo_root / raw_p).resolve(strict=False)
 
     def run_stdio(self) -> None:
         """Runs the JSON-RPC stdio event loop."""

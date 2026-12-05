@@ -18,10 +18,17 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+
+_GIT_COMMIT_TS_LOCK = threading.Lock()
+_GIT_COMMIT_TS_CACHE: Dict[str, Tuple[float, Optional[int]]] = {}
+_GIT_COMMIT_TS_TTL_SEC = 60.0
 
 
 _DEPRECATION_ARCHIVE_RX = re.compile(
@@ -262,27 +269,43 @@ class AssetScopeGate:
                 except OSError:
                     continue
 
-        # 3. Commit Recency Check (via git log if available)
+        # 3. Commit Recency Check (via git log if available, cached 60s per repo with bounded timeout)
         last_commit_iso: Optional[str] = None
         age_days: Optional[float] = None
         if (root / ".git").exists():
-            try:
-                res = subprocess.run(
-                    ["git", "log", "-1", "--format=%ct"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    shell=False,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-                )
-                if res.returncode == 0 and res.stdout.strip().isdigit():
-                    ts = int(res.stdout.strip())
-                    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
-                    last_commit_iso = dt.isoformat()
-                    age_days = (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
-            except Exception:
-                pass
+            cache_key = str(root.resolve(strict=False)).lower() if os.name == "nt" else str(root.resolve(strict=False))
+            now_mono = time.monotonic()
+            ts: Optional[int] = None
+            cache_hit = False
+            with _GIT_COMMIT_TS_LOCK:
+                cached = _GIT_COMMIT_TS_CACHE.get(cache_key)
+                if cached is not None and (now_mono - cached[0]) < _GIT_COMMIT_TS_TTL_SEC:
+                    ts = cached[1]
+                    cache_hit = True
+            if not cache_hit:
+                try:
+                    res = subprocess.run(
+                        ["git", "log", "-1", "--format=%ct"],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                        shell=False,
+                        check=False,
+                        timeout=15.0,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                    )
+                    if res.returncode == 0 and res.stdout.strip().isdigit():
+                        ts = int(res.stdout.strip())
+                except Exception:
+                    ts = None
+                with _GIT_COMMIT_TS_LOCK:
+                    if len(_GIT_COMMIT_TS_CACHE) > 256:
+                        _GIT_COMMIT_TS_CACHE.clear()
+                    _GIT_COMMIT_TS_CACHE[cache_key] = (now_mono, ts)
+            if ts is not None:
+                dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+                last_commit_iso = dt.isoformat()
+                age_days = (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
 
         # Evaluate vitality
         actively_maintained = True

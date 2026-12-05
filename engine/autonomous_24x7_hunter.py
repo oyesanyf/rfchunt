@@ -464,6 +464,10 @@ class Autonomous24x7Config:
     max_retained_har_files: Optional[int] = None
     max_retained_cycle_dirs: Optional[int] = None
 
+    # Live terminal / IDE progress reporting
+    verbose_progress: bool = True
+    progress_to_stderr: bool = False
+
     dry_run: bool = False
 
     def __post_init__(self) -> None:
@@ -1223,6 +1227,7 @@ class Autonomous24x7Hunter:
         wait_for_human_fn: Optional[Callable[[str], str]] = None,
         clock_fn: Optional[Callable[[], float]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
+        progress_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.config = config or Autonomous24x7Config()
         self.output_dir = Path(self.config.output_dir)
@@ -1230,6 +1235,7 @@ class Autonomous24x7Hunter:
         self.captured_har_dir = self.output_dir / "captured_hars"
         self.queued_drafts_dir = self.output_dir / "queued_drafts"
         self.status_json_path = self.output_dir / "autonomous_24x7_status.json"
+        self.activity_log_path = self.output_dir / "autohunt_activity.log"
 
         self.porter = porter or HackerOnePorter(output_dir=str(self.h1_output_dir))
         self.autonomous_runner = autonomous_runner or HackerOneAutonomousRunner(
@@ -1267,9 +1273,22 @@ class Autonomous24x7Hunter:
         self._wait_for_human_fn = wait_for_human_fn
         self._clock = clock_fn or time.time
         self._sleep_fn = sleep_fn
+        self._progress_fn = progress_fn
 
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
+        self._activity_lock = threading.Lock()
+        self._activity_ring: List[Dict[str, Any]] = []
+        now_init = time.time()
+        self._current_activity: Dict[str, Any] = {
+            "cycle": 0,
+            "phase": "IDLE",
+            "program": "",
+            "repo": "",
+            "detail": "Initialized; waiting to start",
+            "phase_started_epoch": now_init,
+            "updated_at": _utc_iso(self._clock()),
+        }
         self._bg_thread: Optional[threading.Thread] = None
         # Resume monotonic cycle numbering from persisted SQLite history without touching disk when DB does not exist
         self._cycle_counter: int = int(self.state_store.get_state().get("cycles_completed") or 0)
@@ -1303,6 +1322,107 @@ class Autonomous24x7Hunter:
 
     def _clear_cycle_cache(self) -> None:
         self._ephemeral_cycle_cache.clear()
+
+    def _emit_progress(
+        self,
+        phase: str,
+        detail: str,
+        *,
+        cycle: Optional[int] = None,
+        program: Optional[str] = None,
+        repo: Optional[str] = None,
+    ) -> str:
+        """
+        Emits a live, single-line timestamped progress update to screen (stdout in CLI,
+        stderr in --json / MCP mode), bounded in-memory ring buffer, and `autohunt_activity.log`.
+        """
+        clean_phase = str(phase or "INFO").strip().upper()[:32]
+        clean_detail = " ".join(str(detail or "").split())[:420]
+        now_real = time.time()
+        try:
+            ts_val = float(self._clock())
+        except Exception:
+            ts_val = now_real
+        ts_iso = _utc_iso(ts_val)
+        ts_short = _utc_now_dt(ts_val).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        with self._activity_lock:
+            eff_cycle = int(self._current_activity.get("cycle", 0) if cycle is None else cycle)
+            eff_prog = str(self._current_activity.get("program", "") if program is None else program)
+            eff_repo = str(self._current_activity.get("repo", "") if repo is None else repo)
+            prev_phase = str(self._current_activity.get("phase", ""))
+            phase_started = (
+                float(self._current_activity.get("phase_started_epoch", now_real))
+                if prev_phase == clean_phase
+                else now_real
+            )
+            self._current_activity = {
+                "cycle": eff_cycle,
+                "phase": clean_phase,
+                "program": eff_prog,
+                "repo": eff_repo,
+                "detail": clean_detail,
+                "phase_started_epoch": phase_started,
+                "updated_at": ts_iso,
+            }
+            entry = {
+                "timestamp": ts_iso,
+                "cycle": eff_cycle,
+                "phase": clean_phase,
+                "program": eff_prog,
+                "repo": Path(eff_repo).name if eff_repo else "",
+                "detail": clean_detail,
+            }
+            self._activity_ring.append(entry)
+            if len(self._activity_ring) > 200:
+                self._activity_ring = self._activity_ring[-200:]
+
+        c_tag = f"C#{eff_cycle}" if eff_cycle > 0 else "DAEMON"
+        line = f"[{ts_short}] [AUTOHUNT {c_tag} | {clean_phase}] {clean_detail}"
+
+        if self.config.verbose_progress:
+            try:
+                if self._progress_fn is not None:
+                    self._progress_fn(line)
+                else:
+                    target_stream = sys.stderr if self.config.progress_to_stderr else sys.stdout
+                    print(line, file=target_stream, flush=True)
+            except Exception:
+                pass
+
+        if not self.config.dry_run:
+            try:
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                if self.activity_log_path.exists() and self.activity_log_path.stat().st_size > 524_288:
+                    raw_tail = self.activity_log_path.read_bytes()[-262_144:]
+                    nl = raw_tail.find(b"\n")
+                    self.activity_log_path.write_bytes(raw_tail[nl + 1 :] if nl >= 0 else raw_tail)
+                with open(self.activity_log_path, "a", encoding="utf-8", errors="replace") as af:
+                    af.write(line + "\n")
+            except Exception:
+                pass
+
+        return line
+
+    def _get_current_activity_snapshot(self) -> Dict[str, Any]:
+        with self._activity_lock:
+            snap = dict(self._current_activity)
+        started = float(snap.pop("phase_started_epoch", time.time()) or time.time())
+        snap["elapsed_sec"] = round(max(0.0, time.time() - started), 1)
+        return snap
+
+    def _read_recent_activity(self, limit: int = 30) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit or 30)))
+        with self._activity_lock:
+            if self._activity_ring:
+                return [dict(item) for item in self._activity_ring[-safe_limit:]]
+        if not self.activity_log_path.is_file():
+            return []
+        try:
+            lines = self.activity_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return [{"line": ln} for ln in lines[-safe_limit:] if ln.strip()]
+        except OSError:
+            return []
 
     def _interruptible_sleep(self, seconds: float) -> None:
         secs = max(0.0, float(seconds))
@@ -2172,6 +2292,13 @@ class Autonomous24x7Hunter:
                 # ------------------------------------------------------------------
                 # PHASE 1: Adaptive Memory Preflight (self-heals elevated/critical)
                 # ------------------------------------------------------------------
+                self._emit_progress(
+                    "PREFLIGHT_MEMORY",
+                    f"Starting cycle #{cycle_no} memory preflight (tier={self.memory_reclaimer.policy.tier})...",
+                    cycle=cycle_no,
+                    program=program_handle,
+                    repo=str(local_repo or ""),
+                )
                 preflight = self.memory_reclaimer.preflight_check(
                     sqlite_paths=sqlite_targets,
                     har_dir=self.captured_har_dir,
@@ -2179,7 +2306,16 @@ class Autonomous24x7Hunter:
                     dry_run=False,
                 )
                 outcome.memory_preflight = preflight
+                snap_pre = (preflight.get("snapshot") or {}) if isinstance(preflight, dict) else {}
                 if not preflight.get("can_proceed", True):
+                    self._emit_progress(
+                        "PAUSED_MEMORY_PRESSURE",
+                        (
+                            f"Paused cycle #{cycle_no} due to memory pressure "
+                            f"(free_ram={snap_pre.get('free_ram_gb', '?')}GB, rss={snap_pre.get('process_rss_mb', '?')}MB)"
+                        ),
+                        cycle=cycle_no,
+                    )
                     outcome.status = "paused_memory_pressure"
                     outcome.state = "PAUSED_MEMORY_PRESSURE"
                     outcome.completed_at = _utc_iso(self._clock())
@@ -2194,12 +2330,25 @@ class Autonomous24x7Hunter:
                         violation_auto_resumed=False,
                     )
                 else:
+                    self._emit_progress(
+                        "PREFLIGHT_MEMORY",
+                        (
+                            f"RAM preflight OK (free_ram={snap_pre.get('free_ram_gb', '?')}GB, "
+                            f"rss={snap_pre.get('process_rss_mb', '?')}MB, tier={self.memory_reclaimer.policy.tier})"
+                        ),
+                        cycle=cycle_no,
+                    )
                     # ------------------------------------------------------------------
                     # PHASE 2: Mandatory Read-Only Pre-Hunt Gmail HackerOne RL & Violation Sync
                     #          + Autonomous Violation Cooldown Auto-Resume Check
                     # ------------------------------------------------------------------
                     self.state_store.update_state(state="RL_FEEDBACK_SYNC")
                     outcome.state = "RL_FEEDBACK_SYNC"
+                    self._emit_progress(
+                        "RL_FEEDBACK_SYNC",
+                        "Running read-only pre-hunt Gmail HackerOne RL & violation sync...",
+                        cycle=cycle_no,
+                    )
                     reports_root = (
                         self.h1_output_dir.parent
                         if self.h1_output_dir.name.lower() == "hackerone"
@@ -2246,6 +2395,15 @@ class Autonomous24x7Hunter:
                         )
                         outcome.violation_breaker_tripped = True
                         outcome.violation_breaker_reason = breaker_reason
+                        self._emit_progress(
+                            "PAUSED_COOL_OFF",
+                            (
+                                f"Violation breaker TRIPPED ({breaker_reason}); cooldown until "
+                                f"{'MANUAL_RESET_REQUIRED' if prev_raw_v == 'MANUAL_RESET_REQUIRED' else _utc_iso(new_v_unlock)} "
+                                f"(continuing read-only hunt across fresh repos)"
+                            ),
+                            cycle=cycle_no,
+                        )
                     elif persisted_state.get("violation_breaker_tripped"):
                         prev_reason = str(
                             persisted_state.get("violation_breaker_reason") or "persisted_violation_breaker"
@@ -2275,6 +2433,11 @@ class Autonomous24x7Hunter:
                             outcome.violation_breaker_tripped = False
                             outcome.violation_breaker_reason = ""
                             violation_auto_resumed = True
+                            self._emit_progress(
+                                "RL_FEEDBACK_SYNC",
+                                f"Violation cooldown expired and RL sync clean -> AUTO-RESUMED (prior={prev_reason})",
+                                cycle=cycle_no,
+                            )
                             logger.info(
                                 "Autonomous 24/7 hunter auto-resumed after violation cooldown elapsed (prior=%s).",
                                 prev_reason,
@@ -2282,6 +2445,21 @@ class Autonomous24x7Hunter:
                         else:
                             outcome.violation_breaker_tripped = True
                             outcome.violation_breaker_reason = prev_reason
+                            rem_v = max(0.0, (v_unlock_ts - now_sync)) if v_unlock_ts is not None else 0.0
+                            self._emit_progress(
+                                "PAUSED_COOL_OFF",
+                                (
+                                    f"Violation cooldown still active ({prev_reason}; "
+                                    f"{'MANUAL_RESET_REQUIRED' if blocked_unattended_antibot else f'{rem_v:.0f}s remaining'})"
+                                ),
+                                cycle=cycle_no,
+                            )
+                    else:
+                        self._emit_progress(
+                            "RL_FEEDBACK_SYNC",
+                            f"Pre-hunt RL sync clean (status={outcome.rl_sync_status}, violation_breaker=clear)",
+                            cycle=cycle_no,
+                        )
 
                     # ------------------------------------------------------------------
                     # PHASE 3: Intelligent Target Selection & Multi-Surface Autonomous Hunting
@@ -2298,10 +2476,30 @@ class Autonomous24x7Hunter:
 
                     self.state_store.update_state(state="HUNTING")
                     outcome.state = "HUNTING"
+                    repo_label = Path(local_repo).name if local_repo else "none"
+                    sha_short = outcome.repo_commit_sha[:10] if outcome.repo_commit_sha else "no-git"
+                    self._emit_progress(
+                        "HUNTING",
+                        (
+                            f"Selected target program={program_handle} repo={repo_label} ({sha_short}) "
+                            f"reason={outcome.selection_reason} pending_fresh={sel_meta.get('pending_fresh_targets', 0)}"
+                        ),
+                        cycle=cycle_no,
+                        program=program_handle,
+                        repo=str(local_repo or ""),
+                    )
 
                     did_deep_audit = False
                     if local_repo and Path(local_repo).exists():
                         resolved_repo = str(Path(local_repo).resolve())
+                        t_scan0 = time.monotonic()
+                        self._emit_progress(
+                            "HUNTING",
+                            f"Scanning repository {Path(resolved_repo).name} (unified multi-engine audit)...",
+                            cycle=cycle_no,
+                            program=program_handle,
+                            repo=resolved_repo,
+                        )
                         if self._repo_scan_fn is not None:
                             scan_res = self._repo_scan_fn(
                                 repo=resolved_repo,
@@ -2323,6 +2521,14 @@ class Autonomous24x7Hunter:
                                 enable_ensemble=self.config.enable_ensemble,
                                 auto_install_tools=False,
                                 include_models=False,
+                                quiet=bool(self.config.progress_to_stderr),
+                                on_trace=lambda msg: self._emit_progress(
+                                    "HUNTING",
+                                    f"[{Path(resolved_repo).name}] {msg}",
+                                    cycle=cycle_no,
+                                    program=program_handle,
+                                    repo=resolved_repo,
+                                ),
                                 scan_profile=self.config.scan_profile,
                                 program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
                                 policy_text=self.config.policy_text_override,
@@ -2333,12 +2539,30 @@ class Autonomous24x7Hunter:
                             raw_findings.extend(list(scan_res.get("deterministic_static_findings") or []))
                             if not raw_findings and isinstance(scan_res.get("findings"), list):
                                 raw_findings.extend(list(scan_res.get("findings") or []))
+                        self._emit_progress(
+                            "HUNTING",
+                            (
+                                f"Unified scan finished on {Path(resolved_repo).name}: "
+                                f"{len(raw_findings)} raw findings in {time.monotonic() - t_scan0:.1f}s"
+                            ),
+                            cycle=cycle_no,
+                            program=program_handle,
+                            repo=resolved_repo,
+                        )
 
                         # Intelligent Escalation: Deep Trust-Boundary Review + Local Sandbox PoE on real scans
                         if self._repo_scan_fn is None and self.config.enable_deep_audit:
                             try:
                                 from engine.deep_repo_audit import run_trust_boundary_review
 
+                                t_da0 = time.monotonic()
+                                self._emit_progress(
+                                    "HUNTING",
+                                    f"Running Deep Trust-Boundary Audit on {Path(resolved_repo).name}...",
+                                    cycle=cycle_no,
+                                    program=program_handle,
+                                    repo=resolved_repo,
+                                )
                                 is_constrained = self.memory_reclaimer.policy.tier == "constrained"
                                 da_res = run_trust_boundary_review(
                                     resolved_repo,
@@ -2356,6 +2580,16 @@ class Autonomous24x7Hunter:
                                 for item in da_items:
                                     if isinstance(item, dict):
                                         raw_findings.append(item)
+                                self._emit_progress(
+                                    "HUNTING",
+                                    (
+                                        f"Deep Trust-Boundary Audit finished on {Path(resolved_repo).name}: "
+                                        f"{len(da_items)} findings in {time.monotonic() - t_da0:.1f}s"
+                                    ),
+                                    cycle=cycle_no,
+                                    program=program_handle,
+                                    repo=resolved_repo,
+                                )
                             except Exception as da_exc:
                                 logger.debug("Deep trust-boundary review skipped on %s: %s", resolved_repo, da_exc)
 
@@ -2373,6 +2607,17 @@ class Autonomous24x7Hunter:
                                     and _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is None
                                 ]
                                 if hi_candidates:
+                                    t_poe0 = time.monotonic()
+                                    self._emit_progress(
+                                        "HUNTING",
+                                        (
+                                            f"Running local non-destructive PoE check on "
+                                            f"{min(5, len(hi_candidates))}/{len(hi_candidates)} HIGH/CRITICAL candidates..."
+                                        ),
+                                        cycle=cycle_no,
+                                        program=program_handle,
+                                        repo=resolved_repo,
+                                    )
                                     is_constrained = self.memory_reclaimer.policy.tier == "constrained"
                                     verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
                                     poe_rep = verifier.verify_findings(
@@ -2387,8 +2632,25 @@ class Autonomous24x7Hunter:
                                         if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
                                             promoted += 1
                                     outcome.poe_verified_count = promoted
+                                    self._emit_progress(
+                                        "HUNTING",
+                                        f"Local PoE check finished: {promoted} promoted in {time.monotonic() - t_poe0:.1f}s",
+                                        cycle=cycle_no,
+                                        program=program_handle,
+                                        repo=resolved_repo,
+                                    )
                             except Exception as poe_exc:
                                 logger.debug("Local sandbox PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
+                    elif outcome.selection_reason == "all_repos_unchanged_idle":
+                        self._emit_progress(
+                            "HUNTING",
+                            (
+                                f"All {sel_meta.get('discovered_repos_count', 0)} discovered repos unchanged "
+                                f"inside cooldown window; skipping redundant rescan."
+                            ),
+                            cycle=cycle_no,
+                            program=program_handle,
+                        )
 
                     har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
                         cycle_number=cycle_no,
@@ -2921,12 +3183,31 @@ class Autonomous24x7Hunter:
                         eff_cool_off=eff_cool_off,
                         violation_auto_resumed=violation_auto_resumed,
                     )
+                    self._emit_progress(
+                        outcome.state,
+                        (
+                            f"Cycle #{cycle_no} evaluated: findings={outcome.findings_discovered}, "
+                            f"fp_suppressed={outcome.suppressed_fp_count}, deduped={outcome.repeat_findings_deduped}, "
+                            f"clean_drafts={outcome.zero_violation_drafts_count}, "
+                            f"blocked_violations={outcome.blocked_violations_count}, "
+                            f"submitted={outcome.submitted_count}, queued={outcome.queued_cooldown_count}, "
+                            f"next={outcome.continuation_decision.get('next_action', 'continue')}"
+                        ),
+                        cycle=cycle_no,
+                        program=program_handle,
+                    )
             except Exception as exc:
                 outcome.status = "error"
                 outcome.state = "ERROR_BACKOFF"
                 outcome.error = f"{type(exc).__name__}: {exc}"
                 outcome.completed_at = _utc_iso(self._clock())
                 entering_cooldown_reclaim = True
+                self._emit_progress(
+                    "ERROR_BACKOFF",
+                    f"Cycle #{cycle_no} error: {outcome.error[:240]}",
+                    cycle=cycle_no,
+                    program=program_handle,
+                )
                 outcome.continuation_decision = self._compute_continuation_decision(
                     outcome=outcome,
                     sel_meta=sel_meta,
@@ -2955,6 +3236,16 @@ class Autonomous24x7Hunter:
                         dry_run=False,
                     )
                     outcome.memory_reclaim = reclaim_rep.to_dict()
+                post_mem = (outcome.memory_reclaim.get("after") or {}) if isinstance(outcome.memory_reclaim, dict) else {}
+                self._emit_progress(
+                    "MEMORY_RECLAIM",
+                    (
+                        f"Cycle #{cycle_no} reclaim complete "
+                        f"(free_ram={post_mem.get('free_ram_gb', '?')}GB, rss={post_mem.get('process_rss_mb', '?')}MB, "
+                        f"ollama_unloaded={bool((outcome.memory_reclaim or {}).get('ollama_unload_triggered'))})"
+                    ),
+                    cycle=cycle_no,
+                )
                 self.state_store.record_cycle(outcome, reclaim_dict=outcome.memory_reclaim)
                 self._write_status_snapshot(extra=outcome.to_dict())
 
@@ -2975,6 +3266,18 @@ class Autonomous24x7Hunter:
             started_at=_utc_iso(self._clock()),
             memory_tier=self.memory_reclaimer.policy.tier,
             config=self.config.to_safe_dict(),
+        )
+        discovered_start = self._discover_repos_for_hunt()
+        self._emit_progress(
+            "RUNNING",
+            (
+                f"Autohunt loop started | programs={self.config.programs or ['auto']} "
+                f"repos={[Path(r).name for r in discovered_start]} "
+                f"mode={self.config.submission_mode} "
+                f"violation_cooldown={self.config.effective_violation_cooldown_sec:.0f}s "
+                f"tier={self.memory_reclaimer.policy.tier}"
+            ),
+            cycle=0,
         )
         cycle_results: List[Dict[str, Any]] = []
         cycles_this_run = 0
@@ -3040,12 +3343,29 @@ class Autonomous24x7Hunter:
                 if self._stop_event.is_set():
                     stop_reason = "stopped"
                     break
+                if sleep_sec > 0.0:
+                    cont_cur = res.get("continuation_decision") if isinstance(res.get("continuation_decision"), dict) else {}
+                    self._emit_progress(
+                        "SLEEPING",
+                        (
+                            f"Sleeping {sleep_sec:.1f}s before next cycle "
+                            f"(next_action={cont_cur.get('next_action', 'continue')}, "
+                            f"pending_fresh={cont_cur.get('pending_fresh_targets', 0)}, "
+                            f"violation_cd_rem={cont_cur.get('violation_cooldown_remaining_sec', 0.0)}s)"
+                        ),
+                        cycle=int(res.get("cycle_number") or cycles_this_run),
+                    )
                 self._interruptible_sleep(sleep_sec)
         except KeyboardInterrupt:
             self._stop_event.set()
             stop_reason = "stopped"
         finally:
             self.state_store.update_state(state="STOPPED")
+            self._emit_progress(
+                "STOPPED",
+                f"Autohunt loop exited (reason={stop_reason}, cycles_executed={cycles_this_run})",
+                cycle=self._cycle_counter,
+            )
             self._write_status_snapshot()
 
         if self._stop_event.is_set():
@@ -3112,6 +3432,9 @@ class Autonomous24x7Hunter:
             "cool_off_lock_active": bool(self.config.cool_off_mode or is_cool_off_env_enabled()),
             "zero_cost_local_modelfusion": bool(self.config.force_ollama),
             "memory": mem,
+            "current_activity": self._get_current_activity_snapshot(),
+            "recent_activity": self._read_recent_activity(limit=30),
+            "activity_log_path": str(self.activity_log_path),
             "recent_cycles": self.state_store.list_recent_cycles(limit=10),
             "state_db_path": str(self.state_store.db_path),
             "updated_at": str(st.get("updated_at") or _utc_iso()),

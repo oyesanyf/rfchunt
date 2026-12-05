@@ -3120,3 +3120,94 @@ def test_mcp_autohunt_daemon_lifecycle_start_status_reset_stop_and_safety(
 
     # Outside `with TerminatorMCPServer(...) as srv:` -> `close()` must have stopped the daemon thread
     assert live_ref.is_running() is False
+
+
+def test_autohunt_live_screen_progress_activity_log_and_mcp_reports_root_anchoring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    Verifies live screen progress visibility and MCP workspace path anchoring:
+      1. `Autonomous24x7Hunter` prints live timestamped step-by-step progress to stdout by default
+         (and to stderr when `progress_to_stderr=True`), persists `autohunt_activity.log`, and
+         exposes `current_activity`, `recent_activity`, and `activity_log_path` in `get_status()`.
+      2. Relative `output_dir="reports"` in `TerminatorMCPServer` resolves against the RFCHunt
+         repository root rather than an arbitrary IDE host CWD.
+    """
+    repo_dir = tmp_path / "live_prog_repo"
+    _init_git_repo(repo_dir, "src/main.py", "def main(): return 42\n")
+    out_dir = tmp_path / "live_prog_out"
+
+    captured_lines: List[str] = []
+    cfg = Autonomous24x7Config(
+        output_dir=str(out_dir / "autonomous_24x7"),
+        hackerone_output_dir=str(out_dir / "hackerone"),
+        programs=["chia_network"],
+        local_repos=[str(repo_dir)],
+        submission_mode="draft_only",
+        max_cycles=1,
+        cycle_interval_sec=0.0,
+        verbose_progress=True,
+        progress_to_stderr=False,
+        dry_run=False,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=lambda repo, **_kw: {"verified_exploits": [], "deterministic_static_findings": []},
+        sleep_fn=lambda _s: None,
+    )
+    hunter.run_forever()
+    std = capsys.readouterr()
+    assert "[AUTOHUNT DAEMON | RUNNING]" in std.out
+    assert "[AUTOHUNT C#1 | PREFLIGHT_MEMORY]" in std.out
+    assert "[AUTOHUNT C#1 | RL_FEEDBACK_SYNC]" in std.out
+    assert "[AUTOHUNT C#1 | HUNTING]" in std.out
+    assert "[AUTOHUNT C#1 | MEMORY_RECLAIM]" in std.out
+    assert "[AUTOHUNT C#1 | STOPPED]" in std.out
+
+    # Status snapshot includes live current_activity, recent_activity, and persisted activity_log_path
+    st = hunter.get_status()
+    assert st["current_activity"]["phase"] == "STOPPED"
+    assert isinstance(st["current_activity"]["elapsed_sec"], float)
+    assert len(st["recent_activity"]) >= 5
+    log_path = Path(st["activity_log_path"])
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "[AUTOHUNT C#1 | HUNTING]" in log_text
+
+    # progress_to_stderr=True routes live prints to stderr so --json / MCP stdout stays clean
+    cfg_err = Autonomous24x7Config(
+        output_dir=str(out_dir / "stderr_24x7"),
+        hackerone_output_dir=str(out_dir / "stderr_h1"),
+        programs=["chia_network"],
+        local_repos=[str(repo_dir)],
+        max_cycles=1,
+        cycle_interval_sec=0.0,
+        verbose_progress=True,
+        progress_to_stderr=True,
+        dry_run=False,
+    )
+    hunter_err = Autonomous24x7Hunter(
+        cfg_err,
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=lambda repo, **_kw: {"verified_exploits": [], "deterministic_static_findings": []},
+        sleep_fn=lambda _s: None,
+    )
+    hunter_err.run_forever()
+    std2 = capsys.readouterr()
+    assert std2.out == ""
+    assert "[AUTOHUNT C#1 | HUNTING]" in std2.err
+
+    # Relative `output_dir="reports"` in MCP anchors to RFCHunt repo root even from another CWD
+    other_cwd = tmp_path / "ide_install_dir"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    import mcp_server as _mcp_mod
+
+    expected_reports = (Path(_mcp_mod.__file__).resolve().parent / "reports").resolve(strict=False)
+    resolved_base = TerminatorMCPServer._resolve_reports_base("reports")
+    assert resolved_base == expected_reports
+    assert str(other_cwd) not in str(resolved_base)
+    assert captured_lines == []

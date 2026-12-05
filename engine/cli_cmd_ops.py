@@ -2455,9 +2455,16 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         max_submissions_per_24h=int(getattr(args, "max_submissions_24h", 1) or 1),
         memory_tier=str(getattr(args, "memory_tier", "auto") or "auto"),
         ollama_unload_policy=str(getattr(args, "ollama_unload_policy", "auto") or "auto"),
+        verbose_progress=not bool(return_dict_only),
+        progress_to_stderr=as_json,
         dry_run=dry_run,
     )
     hunter = Autonomous24x7Hunter(cfg)
+    if not dry_run and not return_dict_only and not as_json:
+        print(
+            f"[AUTOHUNT] Live progress output enabled -> {hunter.activity_log_path}",
+            flush=True,
+        )
     result = hunter.build_dry_run_plan() if dry_run else hunter.run_forever()
     if return_dict_only:
         return result
