@@ -100,7 +100,7 @@ ALL_MODES = [
     "rogue-ai-eval", "rogue_ai_eval", "rogue-ai-replay", "rogue_ai_replay", "rogue-ai-live-sim", "rogue_ai_live_sim",
     "doctor", "standalone-doctor", "standalone_doctor",
     "kitesurf", "har-hunt", "har_hunt",
-    "hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7",
+    "autohunt", "auto-hunt", "auto_hunt", "hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7",
     "reclaim-memory", "reclaim_memory",
 ]
 
@@ -576,7 +576,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--capture-har", dest="capture_har", action="store_true", default=False, help="Capture observed HTTP/CDP traffic to a HAR 1.2 archive")
     parser.add_argument("--har-hunt", dest="har_hunt", action="store_true", default=False, help="Threat-hunt captured or supplied HAR archive through RFCHunt detectors, Module 21 REA & optional redacted LLM")
     parser.add_argument("--no-har-hunt", dest="no_har_hunt", action="store_true", default=False, help="Skip automatic HarThreatHunter analysis after CDP / --proxy HAR capture")
-    parser.add_argument("--har-llm", dest="har_llm", action="store_true", default=None, help="Enable secret-redacted LLM-assisted correlation during HAR Threat Hunting (strictly UNRESOLVED / LLM_HEURISTIC capped; default False for single-shot har-hunt, True for hunt-24x7 unless --no-har-llm)")
+    parser.add_argument("--har-llm", dest="har_llm", action="store_true", default=None, help="Enable secret-redacted LLM-assisted correlation during HAR Threat Hunting (strictly UNRESOLVED / LLM_HEURISTIC capped; default False for single-shot har-hunt, True for --autohunt / hunt-24x7 unless --no-har-llm)")
     parser.add_argument("--no-har-llm", dest="har_llm", action="store_false", help="Disable LLM-assisted correlation during HAR Threat Hunting")
     parser.add_argument("--import-openapi", dest="import_openapi", type=str, default=None, help="Import OpenAPI/Swagger spec into AssetGraph")
     parser.add_argument("--scope-file", dest="scope_file", type=str, default=None, help="Path to YAML/JSON allow/deny scope rules")
@@ -818,7 +818,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--hackerone-max-reports", dest="hackerone_max_reports", type=int, default=5, help="Maximum eligible drafts to generate per run (default: 5)")
 
     # 24/7 Autonomous Hunt -> Zero-Violation Check -> Submit -> Cooldown -> Auto-Free-Memory Flags
-    parser.add_argument("--hunt-24x7", "--daemon-24x7", dest="hunt_24x7", action="store_true", default=False, help="Run the 24/7 autonomous Hunt -> Violation Check -> Submit -> Cooldown -> Auto-Free-Memory daemon using zero-cost local ModelFusion, Module 21 REA, and Kitesurf/HAR threat hunting")
+    parser.add_argument("--autohunt", "--auto-hunt", "--hunt-24x7", "--daemon-24x7", dest="hunt_24x7", action="store_true", default=False, help="Run the 24/7 autonomous Hunt -> Violation Check -> Submit -> Cooldown -> Auto-Free-Memory daemon using zero-cost local ModelFusion, Module 21 REA, and Kitesurf/HAR threat hunting (aliases: --auto-hunt, --hunt-24x7, --daemon-24x7)")
     parser.add_argument("--max-cycles", dest="max_cycles", type=int, default=0, help="Max 24/7 cycles to run before stopping (0 = continuous 24/7 until interrupted; default: 0)")
     parser.add_argument("--cycle-interval", dest="cycle_interval_sec", type=float, default=300.0, help="Seconds to wait between 24/7 hunting cycles (default: 300.0)")
     parser.add_argument("--submit-cooldown", dest="submit_cooldown_sec", type=float, default=86400.0, help="Seconds of persisted cooldown after a HackerOne submission (default: 86400.0 = 24h)")

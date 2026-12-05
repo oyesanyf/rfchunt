@@ -711,7 +711,7 @@ def cmd_dry_run_plan(
             if getattr(args, "hackerone_auto", False)
             else "HackerOnePorter(HITL)"
         )
-    if getattr(args, "hunt_24x7", False) or active_mode in ("hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7"):
+    if getattr(args, "hunt_24x7", False) or active_mode in ("autohunt", "auto-hunt", "auto_hunt", "hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7"):
         planned_modules.append(
             "Autonomous24x7Hunter(ZeroCostModelFusion+REA+HAR+ZeroViolationGate+24hCooldown+AutoMemoryReclaimer)"
         )
@@ -2313,7 +2313,7 @@ def cmd_reclaim_memory(args: Any, *, return_dict_only: bool = False) -> Dict[str
 def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any]:
     """
     Runs the 24/7 Autonomous Hunt -> Verify -> Zero-Violation Check -> Submit -> Cooldown ->
-    Auto-Free-Memory engine (`hunt-24x7` / `--hunt-24x7`) using zero-cost local ModelFusion,
+    Auto-Free-Memory engine (`--autohunt` / `autohunt` / `hunt-24x7`) using zero-cost local ModelFusion,
     Module 21 REA, Kitesurf/HAR threat hunting, and HackerOne 3-Tier RoE compliance.
     """
     from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
@@ -2440,7 +2440,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         render_json(result)
         return result
     print("\n" + "=" * 78)
-    print("  RFCHUNT 24/7 AUTONOMOUS HUNTER & AUTO-MEMORY GUARD (hunt-24x7)")
+    print("  RFCHUNT 24/7 AUTONOMOUS HUNTER & AUTO-MEMORY GUARD (--autohunt)")
     print("=" * 78)
     print(f"  Status             : {result.get('status')} (dry_run={dry_run})")
     if dry_run:

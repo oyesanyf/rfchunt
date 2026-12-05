@@ -688,6 +688,23 @@ def test_cli_and_mcp_24x7_and_memory_reclaim_integration(tmp_path: Path, capsys:
     out_nollm = json.loads(capsys.readouterr().out)
     assert out_nollm["surfaces"]["har_llm_enabled"] is False
 
+    # 2b. Primary `--autohunt` flag, `--auto-hunt` alias, and `autohunt` subcommand dispatch
+    args_auto = parse_swarm_arguments(["--autohunt", "--hackerone-program", "acme", "--max-cycles", "1", "--dry-run"])
+    assert args_auto.hunt_24x7 is True
+    assert args_auto.max_cycles == 1
+    args_auto_dash = parse_swarm_arguments(["--auto-hunt", "--dry-run"])
+    assert args_auto_dash.hunt_24x7 is True
+
+    main_swarm(["--autohunt", "--hackerone-program", "acme", "--output-dir", str(tmp_path / "cli_autohunt"), "--dry-run", "--json"])
+    out_auto = json.loads(capsys.readouterr().out)
+    assert out_auto["status"] == "dry_run_24x7_plan_ready"
+    assert out_auto["surfaces"]["programs"] == ["acme"]
+
+    main_swarm(["autohunt", "--hackerone-program", "beta", "--output-dir", str(tmp_path / "cli_autohunt_sub"), "--dry-run", "--json"])
+    out_auto_sub = json.loads(capsys.readouterr().out)
+    assert out_auto_sub["status"] == "dry_run_24x7_plan_ready"
+    assert out_auto_sub["surfaces"]["programs"] == ["beta"]
+
     # 3. Live CLI dispatch `reclaim-memory --dry-run --json`
     main_swarm(["reclaim-memory", "--memory-tier", "high_memory", "--dry-run", "--json"])
     mem_out = json.loads(capsys.readouterr().out)
