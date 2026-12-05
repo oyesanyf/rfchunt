@@ -2409,6 +2409,16 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     max_idle_interval_sec = 1800.0 if raw_max_idle is None else float(raw_max_idle)
     raw_poe_fallback = getattr(args, "poe_local_fallback", None)
     enable_poe_local_fallback = True if raw_poe_fallback is None else bool(raw_poe_fallback)
+    raw_hb = getattr(args, "heartbeat_interval_sec", None)
+    heartbeat_interval_sec = 30.0 if raw_hb is None else max(0.0, float(raw_hb))
+    swarm_mode = bool(
+        getattr(args, "autohunt_swarm", False)
+        or getattr(args, "swarm_board", False)
+        or getattr(args, "swarm_dispatch_config", None)
+        or int(getattr(args, "swarm_workers", 0) or 0) > 0
+    )
+    swarm_workers = max(0, int(getattr(args, "swarm_workers", 0) or 0))
+    swarm_dispatch_config = getattr(args, "swarm_dispatch_config", None)
 
     cfg = Autonomous24x7Config(
         output_dir=str(out_base / "autonomous_24x7"),
@@ -2457,6 +2467,11 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         ollama_unload_policy=str(getattr(args, "ollama_unload_policy", "auto") or "auto"),
         verbose_progress=not bool(return_dict_only),
         progress_to_stderr=as_json,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+        swarm_mode=swarm_mode,
+        swarm_workers=swarm_workers,
+        swarm_dispatch_config=swarm_dispatch_config,
+        swarm_board_enabled=True,
         dry_run=dry_run,
     )
     hunter = Autonomous24x7Hunter(cfg)
@@ -2484,9 +2499,15 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         print(f"  Zero-Cost AI       : Local ModelFusion (recommended={prof.get('recommended_qwen_model')}, parallel={prof.get('num_parallel')})")
         print(f"  Submission Mode    : {result.get('submission_mode')} (auto_submit_armed={result.get('auto_submit_armed')}, cool_off={result.get('cool_off_lock_active')})")
         ic = result.get("intelligent_continuation") or {}
+        sw = result.get("swarm") or {}
         print(
             f"  Continuation       : enabled={ic.get('enabled')} | discovered_repos={len(ic.get('discovered_repos') or [])} "
             f"| violation_auto_resume={ic.get('auto_resume_after_violation_cooldown')} ({ic.get('violation_cooldown_sec')}s)"
+        )
+        print(
+            f"  Swarm / Heartbeat  : enabled={sw.get('enabled')} ({sw.get('execution_mode')}, "
+            f"workers={sw.get('effective_workers')}/{sw.get('tier_cap')}, capped_by_ram={sw.get('capped_by_ram')}) "
+            f"| heartbeat={result.get('heartbeat_interval_sec', 30.0)}s"
         )
         print(f"  Surfaces           : {result.get('surfaces')}")
     else:

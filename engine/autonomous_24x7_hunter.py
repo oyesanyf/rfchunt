@@ -35,6 +35,7 @@ Safety & Epistemic Invariants:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -464,9 +465,14 @@ class Autonomous24x7Config:
     max_retained_har_files: Optional[int] = None
     max_retained_cycle_dirs: Optional[int] = None
 
-    # Live terminal / IDE progress reporting
+    # Live terminal / IDE progress reporting & Swarm coordination
     verbose_progress: bool = True
     progress_to_stderr: bool = False
+    heartbeat_interval_sec: float = 30.0
+    swarm_mode: bool = False
+    swarm_workers: int = 0  # 0 = auto-size by adaptive memory tier (1 on constrained <=12 GB RAM, up to 4 on workstation)
+    swarm_dispatch_config: Optional[str] = None
+    swarm_board_enabled: bool = True
 
     dry_run: bool = False
 
@@ -553,6 +559,7 @@ class CycleOutcome:
     submissions: List[Dict[str, Any]] = field(default_factory=list)
     blocked_drafts: List[Dict[str, Any]] = field(default_factory=list)
     continuation_decision: Dict[str, Any] = field(default_factory=dict)
+    swarm_summary: Dict[str, Any] = field(default_factory=dict)
     memory_preflight: Dict[str, Any] = field(default_factory=dict)
     memory_reclaim: Dict[str, Any] = field(default_factory=dict)
     error: str = ""
@@ -1290,6 +1297,9 @@ class Autonomous24x7Hunter:
             "updated_at": _utc_iso(self._clock()),
         }
         self._bg_thread: Optional[threading.Thread] = None
+        self._swarm_board: Optional[Any] = None
+        if self.config.swarm_mode and self.config.swarm_board_enabled:
+            self._init_swarm_board()
         # Resume monotonic cycle numbering from persisted SQLite history without touching disk when DB does not exist
         self._cycle_counter: int = int(self.state_store.get_state().get("cycles_completed") or 0)
         self._ephemeral_cycle_cache: List[Any] = []
@@ -1432,11 +1442,183 @@ class Autonomous24x7Hunter:
             self._sleep_fn(secs)
             return
         deadline = time.monotonic() + secs
+        hb_interval = max(0.0, float(self.config.heartbeat_interval_sec or 0.0))
+        next_hb = (time.monotonic() + hb_interval) if hb_interval > 0.0 else float("inf")
         while not self._stop_event.is_set():
-            rem = deadline - time.monotonic()
+            now_m = time.monotonic()
+            rem = deadline - now_m
             if rem <= 0.0:
                 break
+            if hb_interval > 0.0 and now_m >= next_hb:
+                snap_mem = self.memory_reclaimer.inspect_memory()
+                self._emit_progress(
+                    "HEARTBEAT",
+                    (
+                        f"Waiting/cooldown countdown: {rem:.0f}s remaining until next cycle "
+                        f"| free_ram={snap_mem.free_ram_gb:.2f}GB rss={snap_mem.process_rss_mb:.1f}MB"
+                    ),
+                )
+                self._write_status_snapshot()
+                next_hb = now_m + hb_interval
             self._stop_event.wait(timeout=min(1.0, rem))
+
+    @contextmanager
+    def _heartbeat_scope(self, cycle_no: int) -> Iterator[None]:
+        """Emits periodic live heartbeats during long-running phases so screen & IDE status never go dark."""
+        hb_sec = max(0.0, float(self.config.heartbeat_interval_sec or 0.0))
+        if hb_sec <= 0.0 or self.config.dry_run or self._sleep_fn is not None:
+            yield
+            return
+        stop_hb = threading.Event()
+
+        def _hb_loop() -> None:
+            while not stop_hb.wait(timeout=hb_sec):
+                if self._stop_event.is_set():
+                    break
+                try:
+                    act = self._get_current_activity_snapshot()
+                    snap_mem = self.memory_reclaimer.inspect_memory()
+                    self._emit_progress(
+                        "HEARTBEAT",
+                        (
+                            f"Active phase={act.get('phase', 'RUNNING')} ({act.get('elapsed_sec', 0.0)}s) "
+                            f"| {str(act.get('detail', ''))[:160]} "
+                            f"| free_ram={snap_mem.free_ram_gb:.2f}GB rss={snap_mem.process_rss_mb:.1f}MB"
+                        ),
+                        cycle=cycle_no,
+                    )
+                    self._write_status_snapshot()
+                except Exception:
+                    pass
+
+        t_hb = threading.Thread(target=_hb_loop, name=f"rfchunt-autohunt-hb-{cycle_no}", daemon=True)
+        t_hb.start()
+        try:
+            yield
+        finally:
+            stop_hb.set()
+            t_hb.join(timeout=1.5)
+
+    def _resolve_swarm_worker_plan(self) -> Dict[str, Any]:
+        """
+        Hardware-adaptive swarm concurrency plan:
+          - constrained (<=12 GB RAM): strictly 1 worker (sequential multi-agent role swarm; zero OOM stacking)
+          - standard (12-28 GB RAM): up to 2 parallel repo workers
+          - high_memory (28-64 GB RAM): up to 3 parallel repo workers
+          - workstation (64+ GB RAM): up to 4 parallel repo workers
+        """
+        tier_caps = {
+            "constrained": 1,
+            "standard": 2,
+            "high_memory": 3,
+            "workstation": 4,
+        }
+        tier = str(self.memory_reclaimer.policy.tier or "constrained")
+        tier_cap = int(tier_caps.get(tier, 1))
+        requested = max(0, int(self.config.swarm_workers or 0))
+        if not self.config.swarm_mode:
+            effective = 1
+            capped_by_ram = False
+            exec_mode = "single_worker"
+        else:
+            effective = tier_cap if requested == 0 else max(1, min(requested, tier_cap))
+            capped_by_ram = bool(requested > tier_cap)
+            exec_mode = "parallel_swarm" if effective > 1 else "sequential_role_swarm"
+        return {
+            "enabled": bool(self.config.swarm_mode),
+            "memory_tier": tier,
+            "tier_cap": tier_cap,
+            "requested_workers": requested,
+            "effective_workers": effective,
+            "capped_by_ram": capped_by_ram,
+            "execution_mode": exec_mode,
+            "dispatch_config": self.config.swarm_dispatch_config,
+        }
+
+    def _init_swarm_board(self) -> None:
+        """Initializes RFCHunt's pure-CLI SwarmCLIBoard tracking role-specialized autohunt agents."""
+        try:
+            from engine.swarm_cli_board import SwarmCLIBoard
+
+            plan = self._resolve_swarm_worker_plan()
+            board = SwarmCLIBoard(
+                title="RFCHunt 24/7 Autonomous Swarm (--autohunt --swarm)",
+                goal=(
+                    f"Autonomous {plan['execution_mode']} across {self.config.programs or ['auto']} "
+                    f"(workers={plan['effective_workers']}/{plan['tier_cap']}, tier={plan['memory_tier']})"
+                ),
+                task_id="autohunt-swarm",
+                coordinator="Coordinator",
+                team=["rl-guard", "scout-1", "deep-auditor", "poe-verifier", "violation-gate", "submitter", "memory-guard"],
+                plain=True,
+                json_mode=True,
+            )
+            board.add_thread("intake", "Preflight & HackerOne RL Guard", "Check host RAM, sync Gmail H1 RL rules, enforce violation cooldowns.")
+            board.add_thread("hunting", "Swarm Target Discovery & Audits", "Audit target repos via unified scanners, Deep Trust-Boundary Audit, and PoE.")
+            board.add_thread("governance", "Zero-Violation Gate, Cooldown & Reclaim", "Filter FPs, run 14-check gate, stage/submit safely, reclaim RAM.")
+            board.add_task("PreflightRAM", "Adaptive host RAM & pressure check", worker="memory-guard", thread_id="intake")
+            board.add_task("RLSyncGuard", "Read-only pre-hunt Gmail HackerOne RL & violation cooldown check", worker="rl-guard", thread_id="intake")
+            for idx in range(1, max(1, int(plan["effective_workers"])) + 1):
+                board.add_task(
+                    f"Scout-{idx}",
+                    f"Swarm repo scout worker #{idx}",
+                    worker=f"scout-{idx}",
+                    thread_id="hunting",
+                )
+            board.add_task("DeepAudit", "Deep Trust-Boundary AST audit", worker="deep-auditor", thread_id="hunting")
+            board.add_task("PoEVerify", "Local non-destructive PoE invariant verifier", worker="poe-verifier", thread_id="hunting")
+            board.add_task("ViolationGate", "Lossless dedup + 14-check Zero-Violation Gate", worker="violation-gate", thread_id="governance")
+            board.add_task("Submitter", "Policy-gated submission / held_cool_off staging", worker="submitter", thread_id="governance")
+            board.add_task("MemoryReclaim", "Post-cycle GC, OS trim & Ollama unload", worker="memory-guard", thread_id="governance")
+            self._swarm_board = board
+        except Exception as exc:
+            logger.debug("SwarmCLIBoard initialization skipped: %s", exc)
+            self._swarm_board = None
+
+    def _update_swarm_task(
+        self,
+        task_name: str,
+        state: str,
+        action: str = "",
+        note: str = "",
+        *,
+        worker: Optional[str] = None,
+        thread_id: Optional[str] = None,
+    ) -> None:
+        if self._swarm_board is None:
+            return
+        try:
+            self._swarm_board.set_task_state(
+                task_name,
+                state,
+                action=action,
+                note=note,
+                worker=worker,
+                thread_id=thread_id,
+            )
+        except Exception:
+            pass
+
+    def _get_swarm_status_payload(self) -> Dict[str, Any]:
+        plan = self._resolve_swarm_worker_plan()
+        snap_dict: Optional[Dict[str, Any]] = None
+        board_ascii = ""
+        if self._swarm_board is not None:
+            try:
+                from engine.swarm_cli_board import render_swarm_cli_board
+
+                snap = self._swarm_board.snapshot()
+                snap_dict = snap.to_dict() if hasattr(snap, "to_dict") else None
+                board_ascii = render_swarm_cli_board(snap, plain=True, width=96)
+            except Exception:
+                snap_dict = None
+                board_ascii = ""
+        return {
+            **plan,
+            "board_enabled": bool(self._swarm_board is not None),
+            "board_snapshot": snap_dict,
+            "board_ascii": board_ascii,
+        }
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -1531,7 +1713,19 @@ class Autonomous24x7Hunter:
         }
 
     def _discover_repos_for_hunt(self) -> List[str]:
-        return _discover_target_repos(self.config.local_repos, self.config.targets_dir)
+        extra_repos: List[str] = list(self.config.local_repos or [])
+        if self.config.swarm_dispatch_config and Path(str(self.config.swarm_dispatch_config)).is_file():
+            try:
+                from engine.swarm_dispatcher import load_dispatch_config
+
+                dcfg = load_dispatch_config(self.config.swarm_dispatch_config)
+                for tgt in getattr(dcfg, "targets", None) or []:
+                    r_path = str(getattr(tgt, "repo", None) or getattr(tgt, "path", None) or "").strip()
+                    if r_path:
+                        extra_repos.append(r_path)
+            except Exception as exc:
+                logger.debug("Swarm dispatch YAML target import skipped: %s", exc)
+        return _discover_target_repos(extra_repos, self.config.targets_dir)
 
     def _select_cycle_targets(self, cycle_number: int) -> Tuple[str, Optional[str], Optional[str]]:
         """Rotates round-robin across configured programs, local repos, and authorized target URLs."""
@@ -1705,6 +1899,13 @@ class Autonomous24x7Hunter:
             selection_reason = "all_repos_unchanged_idle"
             pending_fresh = 0
 
+        ranked_candidates: List[Tuple[str, str]] = (
+            list(tier1_unscanned)
+            + list(tier2_new_commit)
+            + [(r, s) for _, r, s in sorted(tier3_escalate, key=lambda x: -x[0])]
+            + [(r, s) for _, r, s in sorted(tier4_eligible, key=lambda x: -x[0])]
+        )
+
         return (
             selected_program,
             selected_repo,
@@ -1716,6 +1917,7 @@ class Autonomous24x7Hunter:
                 "pending_fresh_targets": pending_fresh,
                 "skipped_unchanged_repos": skipped_unchanged,
                 "git_pulled_updates": git_pulled_updates,
+                "ranked_candidates": ranked_candidates,
             },
         )
 
@@ -2123,6 +2325,8 @@ class Autonomous24x7Hunter:
             },
             "auto_resume_after_violation_cooldown": bool(self.config.auto_resume_after_violation_cooldown),
             "violation_cooldown_sec": self.config.effective_violation_cooldown_sec,
+            "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
+            "swarm": self._get_swarm_status_payload(),
             "adaptive_memory_profile": mem_status["policy"],
             "live_memory_snapshot": mem_status["snapshot"],
             "cooldown_status": cooldown,
@@ -2238,6 +2442,225 @@ class Autonomous24x7Hunter:
             "next_sleep_sec": round(max(0.0, float(next_sleep_sec)), 2),
         }
 
+    def _scan_single_repo_worker(
+        self,
+        *,
+        worker_label: str,
+        task_name: str,
+        cycle_no: int,
+        program_handle: str,
+        repo_path: str,
+        commit_sha: str,
+        include_repo_suffix: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Executes one Swarm scout worker pass (unified multi-engine scan + optional Deep
+        Trust-Boundary Audit + optional local non-destructive PoE check) for a single repository.
+        """
+        resolved_repo = str(Path(repo_path).resolve())
+        repo_name = Path(resolved_repo).name
+        worker_findings: List[Dict[str, Any]] = []
+        deep_audit_count = 0
+        poe_verified_count = 0
+        did_deep_audit = False
+
+        t_scan0 = time.monotonic()
+        self._update_swarm_task(
+            task_name,
+            "Running",
+            action=f"Scanning {repo_name} ({commit_sha[:10] if commit_sha else 'no-git'})",
+            worker=worker_label,
+            thread_id="hunting",
+        )
+        self._emit_progress(
+            "HUNTING",
+            f"[{worker_label}] Scanning repository {repo_name} (unified multi-engine audit)...",
+            cycle=cycle_no,
+            program=program_handle,
+            repo=resolved_repo,
+        )
+        if self._repo_scan_fn is not None:
+            scan_res = self._repo_scan_fn(
+                repo=resolved_repo,
+                program_handle=program_handle,
+                scan_profile=self.config.scan_profile,
+                force_ollama=self.config.force_ollama,
+            )
+        else:
+            from engine.mantis_integrator import run_unified_all_scans
+
+            safe_prog = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(program_handle or "target").strip())[:64] or "target"
+            if include_repo_suffix:
+                safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo_name)[:40] or "repo"
+                scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}_{safe_repo}"
+            else:
+                scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
+            scan_res = run_unified_all_scans(
+                repo=resolved_repo,
+                depth=30,
+                reports_dir=str(scan_out),
+                enable_external_scanners=False,
+                enable_phi_scan=self.config.enable_phi_scan,
+                enable_ensemble=self.config.enable_ensemble,
+                auto_install_tools=False,
+                include_models=False,
+                quiet=bool(self.config.progress_to_stderr),
+                on_trace=lambda msg: self._emit_progress(
+                    "HUNTING",
+                    f"[{worker_label}:{repo_name}] {msg}",
+                    cycle=cycle_no,
+                    program=program_handle,
+                    repo=resolved_repo,
+                ),
+                scan_profile=self.config.scan_profile,
+                program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
+                policy_text=self.config.policy_text_override,
+                _skip_pre_hunt_rl_sync=True,
+            )
+        if isinstance(scan_res, dict):
+            worker_findings.extend(list(scan_res.get("verified_exploits") or []))
+            worker_findings.extend(list(scan_res.get("deterministic_static_findings") or []))
+            if not worker_findings and isinstance(scan_res.get("findings"), list):
+                worker_findings.extend(list(scan_res.get("findings") or []))
+        self._emit_progress(
+            "HUNTING",
+            (
+                f"[{worker_label}] Unified scan finished on {repo_name}: "
+                f"{len(worker_findings)} raw findings in {time.monotonic() - t_scan0:.1f}s"
+            ),
+            cycle=cycle_no,
+            program=program_handle,
+            repo=resolved_repo,
+        )
+
+        # Intelligent Escalation: Deep Trust-Boundary Review + Local Sandbox PoE on real scans
+        if self._repo_scan_fn is None and self.config.enable_deep_audit:
+            try:
+                from engine.deep_repo_audit import run_trust_boundary_review
+
+                t_da0 = time.monotonic()
+                self._update_swarm_task("DeepAudit", "Running", action=f"Auditing {repo_name}")
+                self._emit_progress(
+                    "HUNTING",
+                    f"[{worker_label}] Running Deep Trust-Boundary Audit on {repo_name}...",
+                    cycle=cycle_no,
+                    program=program_handle,
+                    repo=resolved_repo,
+                )
+                is_constrained = self.memory_reclaimer.policy.tier == "constrained"
+                da_res = run_trust_boundary_review(
+                    resolved_repo,
+                    max_files=40 if is_constrained else 80,
+                    max_workers=1 if is_constrained else 4,
+                    scan_profile=self.config.scan_profile,
+                )
+                did_deep_audit = True
+                da_items = list(
+                    da_res.get("trust_boundary_findings")
+                    or da_res.get("findings")
+                    or []
+                )
+                deep_audit_count = len(da_items)
+                for item in da_items:
+                    if isinstance(item, dict):
+                        worker_findings.append(item)
+                self._update_swarm_task("DeepAudit", "Done", note=f"{repo_name}: {deep_audit_count} findings")
+                self._emit_progress(
+                    "HUNTING",
+                    (
+                        f"[{worker_label}] Deep Trust-Boundary Audit finished on {repo_name}: "
+                        f"{deep_audit_count} findings in {time.monotonic() - t_da0:.1f}s"
+                    ),
+                    cycle=cycle_no,
+                    program=program_handle,
+                    repo=resolved_repo,
+                )
+            except Exception as da_exc:
+                self._update_swarm_task("DeepAudit", "Skipped", note=str(da_exc)[:120])
+                logger.debug("Deep trust-boundary review skipped on %s: %s", resolved_repo, da_exc)
+
+        if self._repo_scan_fn is None and self.config.enable_poe_local_fallback and worker_findings:
+            try:
+                from engine.poe_container_verifier import PoEContainerVerifier
+
+                hi_candidates = [
+                    f
+                    for f in worker_findings
+                    if isinstance(f, dict)
+                    and str(f.get("calibrated_severity") or f.get("severity") or "").strip().upper()
+                    in ("HIGH", "CRITICAL")
+                    and not bool(f.get("poc_verified_runtime"))
+                    and _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is None
+                ]
+                if hi_candidates:
+                    t_poe0 = time.monotonic()
+                    self._update_swarm_task(
+                        "PoEVerify",
+                        "Running",
+                        action=f"Checking {min(5, len(hi_candidates))} HIGH/CRITICAL in {repo_name}",
+                    )
+                    self._emit_progress(
+                        "HUNTING",
+                        (
+                            f"[{worker_label}] Running local non-destructive PoE check on "
+                            f"{min(5, len(hi_candidates))}/{len(hi_candidates)} HIGH/CRITICAL candidates..."
+                        ),
+                        cycle=cycle_no,
+                        program=program_handle,
+                        repo=resolved_repo,
+                    )
+                    is_constrained = self.memory_reclaimer.policy.tier == "constrained"
+                    verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
+                    poe_rep = verifier.verify_findings(
+                        hi_candidates,
+                        repo_path=resolved_repo,
+                        max_workers=1 if is_constrained else 2,
+                        max_candidates=5,
+                        scan_profile=self.config.scan_profile,
+                    )
+                    promoted = 0
+                    for p_res in getattr(poe_rep, "results", None) or []:
+                        if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
+                            promoted += 1
+                    poe_verified_count = promoted
+                    self._update_swarm_task("PoEVerify", "Done", note=f"{repo_name}: {promoted} promoted")
+                    self._emit_progress(
+                        "HUNTING",
+                        f"[{worker_label}] Local PoE check finished: {promoted} promoted in {time.monotonic() - t_poe0:.1f}s",
+                        cycle=cycle_no,
+                        program=program_handle,
+                        repo=resolved_repo,
+                    )
+            except Exception as poe_exc:
+                self._update_swarm_task("PoEVerify", "Skipped", note=str(poe_exc)[:120])
+                logger.debug("Local sandbox PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
+
+        # Tag findings with source repo/commit metadata for multi-repo swarm dedup & memory accounting
+        tagged_findings: List[Dict[str, Any]] = []
+        for item in worker_findings:
+            if isinstance(item, dict):
+                cp = dict(item)
+                cp.setdefault("_autohunt_repo", resolved_repo)
+                cp.setdefault("_autohunt_commit_sha", commit_sha)
+                tagged_findings.append(cp)
+
+        self._update_swarm_task(
+            task_name,
+            "Done",
+            note=f"{repo_name}: {len(tagged_findings)} findings",
+            worker=worker_label,
+            thread_id="hunting",
+        )
+        return {
+            "worker": worker_label,
+            "repo": resolved_repo,
+            "commit_sha": commit_sha,
+            "findings": tagged_findings,
+            "deep_audit_findings_count": deep_audit_count,
+            "poe_verified_count": poe_verified_count,
+            "did_deep_audit": did_deep_audit,
+        }
+
     def run_once(self) -> Dict[str, Any]:
         """Executes a single full 24/7 cycle with guaranteed post-cycle memory reclamation."""
         if self.config.dry_run:
@@ -2255,13 +2678,10 @@ class Autonomous24x7Hunter:
             "pending_fresh_targets": 0,
             "skipped_unchanged_repos": [],
             "git_pulled_updates": [],
+            "ranked_candidates": [],
         }
         violation_auto_resumed = False
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
-        # Respect the adaptive tier's keep-alive window: high-memory/workstation hosts
-        # keep hot Ollama models warm across normal 5-minute cycles and only treat the
-        # inter-cycle sleep as a cooldown unload when it meets/exceeds ollama_keep_alive
-        # (or when an actual submission cooldown / cool-off / pressure / error occurs).
         keep_alive_sec = _parse_duration_sec(self.memory_reclaimer.policy.ollama_keep_alive)
         entering_cooldown_reclaim = bool(
             keep_alive_sec > 0.0 and self.config.cycle_interval_sec >= keep_alive_sec
@@ -2285,13 +2705,15 @@ class Autonomous24x7Hunter:
         )
 
         raw_findings: List[Dict[str, Any]] = []
+        scanned_repo_records: List[Dict[str, Any]] = []
         preflight_reclaim_report: Optional[Dict[str, Any]] = None
         ollama_scope = force_ollama_context(True) if self.config.force_ollama else nullcontext()
-        with ollama_scope:
+        with ollama_scope, self._heartbeat_scope(cycle_no):
             try:
                 # ------------------------------------------------------------------
                 # PHASE 1: Adaptive Memory Preflight (self-heals elevated/critical)
                 # ------------------------------------------------------------------
+                self._update_swarm_task("PreflightRAM", "Running", action=f"Cycle #{cycle_no} RAM preflight")
                 self._emit_progress(
                     "PREFLIGHT_MEMORY",
                     f"Starting cycle #{cycle_no} memory preflight (tier={self.memory_reclaimer.policy.tier})...",
@@ -2308,6 +2730,7 @@ class Autonomous24x7Hunter:
                 outcome.memory_preflight = preflight
                 snap_pre = (preflight.get("snapshot") or {}) if isinstance(preflight, dict) else {}
                 if not preflight.get("can_proceed", True):
+                    self._update_swarm_task("PreflightRAM", "Waiting", note="Paused on RAM pressure")
                     self._emit_progress(
                         "PAUSED_MEMORY_PRESSURE",
                         (
@@ -2330,6 +2753,7 @@ class Autonomous24x7Hunter:
                         violation_auto_resumed=False,
                     )
                 else:
+                    self._update_swarm_task("PreflightRAM", "Done", note=f"free={snap_pre.get('free_ram_gb', '?')}GB")
                     self._emit_progress(
                         "PREFLIGHT_MEMORY",
                         (
@@ -2344,6 +2768,7 @@ class Autonomous24x7Hunter:
                     # ------------------------------------------------------------------
                     self.state_store.update_state(state="RL_FEEDBACK_SYNC")
                     outcome.state = "RL_FEEDBACK_SYNC"
+                    self._update_swarm_task("RLSyncGuard", "Running", action="Pre-hunt Gmail H1 RL sync")
                     self._emit_progress(
                         "RL_FEEDBACK_SYNC",
                         "Running read-only pre-hunt Gmail HackerOne RL & violation sync...",
@@ -2476,13 +2901,24 @@ class Autonomous24x7Hunter:
 
                     self.state_store.update_state(state="HUNTING")
                     outcome.state = "HUNTING"
+                    self._update_swarm_task(
+                        "RLSyncGuard",
+                        "Done",
+                        note=(
+                            f"breaker_tripped:{outcome.violation_breaker_reason[:60]}"
+                            if outcome.violation_breaker_tripped
+                            else f"clean ({outcome.rl_sync_status})"
+                        ),
+                    )
                     repo_label = Path(local_repo).name if local_repo else "none"
                     sha_short = outcome.repo_commit_sha[:10] if outcome.repo_commit_sha else "no-git"
+                    swarm_plan = self._resolve_swarm_worker_plan()
                     self._emit_progress(
                         "HUNTING",
                         (
                             f"Selected target program={program_handle} repo={repo_label} ({sha_short}) "
-                            f"reason={outcome.selection_reason} pending_fresh={sel_meta.get('pending_fresh_targets', 0)}"
+                            f"reason={outcome.selection_reason} pending_fresh={sel_meta.get('pending_fresh_targets', 0)} "
+                            f"swarm={swarm_plan['execution_mode']}({swarm_plan['effective_workers']})"
                         ),
                         cycle=cycle_no,
                         program=program_handle,
@@ -2490,158 +2926,109 @@ class Autonomous24x7Hunter:
                     )
 
                     did_deep_audit = False
-                    if local_repo and Path(local_repo).exists():
-                        resolved_repo = str(Path(local_repo).resolve())
-                        t_scan0 = time.monotonic()
-                        self._emit_progress(
-                            "HUNTING",
-                            f"Scanning repository {Path(resolved_repo).name} (unified multi-engine audit)...",
-                            cycle=cycle_no,
-                            program=program_handle,
-                            repo=resolved_repo,
-                        )
-                        if self._repo_scan_fn is not None:
-                            scan_res = self._repo_scan_fn(
-                                repo=resolved_repo,
-                                program_handle=program_handle,
-                                scan_profile=self.config.scan_profile,
-                                force_ollama=self.config.force_ollama,
-                            )
-                        else:
-                            from engine.mantis_integrator import run_unified_all_scans
+                    # Determine batch of repos to hunt this cycle:
+                    # - Single worker (or constrained <=12 GB laptop): strictly 1 repo at a time
+                    # - Swarm mode on standard/high_memory/workstation: up to `effective_workers` top-ranked repos concurrently
+                    batch_targets: List[Tuple[str, str]] = []
+                    if self.config.swarm_mode and swarm_plan["effective_workers"] > 1:
+                        ranked_all = list(sel_meta.get("ranked_candidates") or [])
+                        seen_b: set[str] = set()
+                        for r_p, r_sha in ranked_all:
+                            if r_p and Path(r_p).exists():
+                                rk = self.state_store._normalize_repo_key(r_p)
+                                if rk not in seen_b:
+                                    seen_b.add(rk)
+                                    batch_targets.append((r_p, r_sha))
+                            if len(batch_targets) >= int(swarm_plan["effective_workers"]):
+                                break
+                    if not batch_targets and local_repo and Path(local_repo).exists():
+                        batch_targets = [(local_repo, outcome.repo_commit_sha)]
 
-                            safe_prog = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(program_handle or "target").strip())[:64] or "target"
-                            scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
-                            scan_res = run_unified_all_scans(
-                                repo=resolved_repo,
-                                depth=30,
-                                reports_dir=str(scan_out),
-                                enable_external_scanners=False,
-                                enable_phi_scan=self.config.enable_phi_scan,
-                                enable_ensemble=self.config.enable_ensemble,
-                                auto_install_tools=False,
-                                include_models=False,
-                                quiet=bool(self.config.progress_to_stderr),
-                                on_trace=lambda msg: self._emit_progress(
-                                    "HUNTING",
-                                    f"[{Path(resolved_repo).name}] {msg}",
-                                    cycle=cycle_no,
-                                    program=program_handle,
-                                    repo=resolved_repo,
-                                ),
-                                scan_profile=self.config.scan_profile,
-                                program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
-                                policy_text=self.config.policy_text_override,
-                                _skip_pre_hunt_rl_sync=True,
-                            )
-                        if isinstance(scan_res, dict):
-                            raw_findings.extend(list(scan_res.get("verified_exploits") or []))
-                            raw_findings.extend(list(scan_res.get("deterministic_static_findings") or []))
-                            if not raw_findings and isinstance(scan_res.get("findings"), list):
-                                raw_findings.extend(list(scan_res.get("findings") or []))
+                    workers_dispatched: List[Dict[str, Any]] = []
+                    if len(batch_targets) > 1:
                         self._emit_progress(
                             "HUNTING",
                             (
-                                f"Unified scan finished on {Path(resolved_repo).name}: "
-                                f"{len(raw_findings)} raw findings in {time.monotonic() - t_scan0:.1f}s"
+                                f"Dispatching parallel swarm ({len(batch_targets)} workers, "
+                                f"tier={swarm_plan['memory_tier']}): "
+                                f"{[Path(r).name for r, _ in batch_targets]}"
                             ),
                             cycle=cycle_no,
                             program=program_handle,
-                            repo=resolved_repo,
                         )
-
-                        # Intelligent Escalation: Deep Trust-Boundary Review + Local Sandbox PoE on real scans
-                        if self._repo_scan_fn is None and self.config.enable_deep_audit:
-                            try:
-                                from engine.deep_repo_audit import run_trust_boundary_review
-
-                                t_da0 = time.monotonic()
-                                self._emit_progress(
-                                    "HUNTING",
-                                    f"Running Deep Trust-Boundary Audit on {Path(resolved_repo).name}...",
-                                    cycle=cycle_no,
-                                    program=program_handle,
-                                    repo=resolved_repo,
-                                )
-                                is_constrained = self.memory_reclaimer.policy.tier == "constrained"
-                                da_res = run_trust_boundary_review(
-                                    resolved_repo,
-                                    max_files=40 if is_constrained else 80,
-                                    max_workers=1 if is_constrained else 4,
-                                    scan_profile=self.config.scan_profile,
-                                )
-                                did_deep_audit = True
-                                da_items = list(
-                                    da_res.get("trust_boundary_findings")
-                                    or da_res.get("findings")
-                                    or []
-                                )
-                                outcome.deep_audit_findings_count = len(da_items)
-                                for item in da_items:
-                                    if isinstance(item, dict):
-                                        raw_findings.append(item)
-                                self._emit_progress(
-                                    "HUNTING",
-                                    (
-                                        f"Deep Trust-Boundary Audit finished on {Path(resolved_repo).name}: "
-                                        f"{len(da_items)} findings in {time.monotonic() - t_da0:.1f}s"
-                                    ),
-                                    cycle=cycle_no,
-                                    program=program_handle,
-                                    repo=resolved_repo,
-                                )
-                            except Exception as da_exc:
-                                logger.debug("Deep trust-boundary review skipped on %s: %s", resolved_repo, da_exc)
-
-                        if self._repo_scan_fn is None and self.config.enable_poe_local_fallback and raw_findings:
-                            try:
-                                from engine.poe_container_verifier import PoEContainerVerifier
-
-                                hi_candidates = [
-                                    f
-                                    for f in raw_findings
-                                    if isinstance(f, dict)
-                                    and str(f.get("calibrated_severity") or f.get("severity") or "").strip().upper()
-                                    in ("HIGH", "CRITICAL")
-                                    and not bool(f.get("poc_verified_runtime"))
-                                    and _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is None
-                                ]
-                                if hi_candidates:
-                                    t_poe0 = time.monotonic()
-                                    self._emit_progress(
-                                        "HUNTING",
-                                        (
-                                            f"Running local non-destructive PoE check on "
-                                            f"{min(5, len(hi_candidates))}/{len(hi_candidates)} HIGH/CRITICAL candidates..."
-                                        ),
-                                        cycle=cycle_no,
-                                        program=program_handle,
-                                        repo=resolved_repo,
+                        with ThreadPoolExecutor(max_workers=len(batch_targets)) as pool:
+                            fut_map = {
+                                pool.submit(
+                                    self._scan_single_repo_worker,
+                                    worker_label=f"scout-{idx}",
+                                    task_name=f"Scout-{idx}",
+                                    cycle_no=cycle_no,
+                                    program_handle=program_handle,
+                                    repo_path=r_p,
+                                    commit_sha=r_sha,
+                                    include_repo_suffix=True,
+                                ): (idx, r_p, r_sha)
+                                for idx, (r_p, r_sha) in enumerate(batch_targets, start=1)
+                            }
+                            for fut in as_completed(fut_map):
+                                idx, r_p, r_sha = fut_map[fut]
+                                try:
+                                    w_res = fut.result()
+                                    raw_findings.extend(w_res["findings"])
+                                    outcome.deep_audit_findings_count += int(w_res["deep_audit_findings_count"])
+                                    outcome.poe_verified_count += int(w_res["poe_verified_count"])
+                                    did_deep_audit = did_deep_audit or bool(w_res["did_deep_audit"])
+                                    scanned_repo_records.append(w_res)
+                                    workers_dispatched.append(
+                                        {
+                                            "worker": w_res["worker"],
+                                            "repo": w_res["repo"],
+                                            "commit_sha": w_res["commit_sha"][:12] if w_res["commit_sha"] else "",
+                                            "findings": len(w_res["findings"]),
+                                            "status": "done",
+                                        }
                                     )
-                                    is_constrained = self.memory_reclaimer.policy.tier == "constrained"
-                                    verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
-                                    poe_rep = verifier.verify_findings(
-                                        hi_candidates,
-                                        repo_path=resolved_repo,
-                                        max_workers=1 if is_constrained else 2,
-                                        max_candidates=5,
-                                        scan_profile=self.config.scan_profile,
+                                except Exception as w_exc:
+                                    self._update_swarm_task(f"Scout-{idx}", "Failed", note=str(w_exc)[:120])
+                                    workers_dispatched.append(
+                                        {
+                                            "worker": f"scout-{idx}",
+                                            "repo": r_p,
+                                            "status": "error",
+                                            "error": str(w_exc)[:200],
+                                        }
                                     )
-                                    promoted = 0
-                                    for p_res in getattr(poe_rep, "results", None) or []:
-                                        if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
-                                            promoted += 1
-                                    outcome.poe_verified_count = promoted
-                                    self._emit_progress(
-                                        "HUNTING",
-                                        f"Local PoE check finished: {promoted} promoted in {time.monotonic() - t_poe0:.1f}s",
-                                        cycle=cycle_no,
-                                        program=program_handle,
-                                        repo=resolved_repo,
-                                    )
-                            except Exception as poe_exc:
-                                logger.debug("Local sandbox PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
+                        # Adjust pending fresh targets count for extra repos scanned in this parallel batch
+                        if int(sel_meta.get("pending_fresh_targets") or 0) > 0:
+                            sel_meta["pending_fresh_targets"] = max(
+                                0, int(sel_meta["pending_fresh_targets"]) - max(0, len(batch_targets) - 1)
+                            )
+                    elif len(batch_targets) == 1:
+                        r_p, r_sha = batch_targets[0]
+                        w_res = self._scan_single_repo_worker(
+                            worker_label="scout-1",
+                            task_name="Scout-1",
+                            cycle_no=cycle_no,
+                            program_handle=program_handle,
+                            repo_path=r_p,
+                            commit_sha=r_sha,
+                        )
+                        raw_findings.extend(w_res["findings"])
+                        outcome.deep_audit_findings_count = int(w_res["deep_audit_findings_count"])
+                        outcome.poe_verified_count = int(w_res["poe_verified_count"])
+                        did_deep_audit = bool(w_res["did_deep_audit"])
+                        scanned_repo_records.append(w_res)
+                        workers_dispatched.append(
+                            {
+                                "worker": w_res["worker"],
+                                "repo": w_res["repo"],
+                                "commit_sha": w_res["commit_sha"][:12] if w_res["commit_sha"] else "",
+                                "findings": len(w_res["findings"]),
+                                "status": "done",
+                            }
+                        )
                     elif outcome.selection_reason == "all_repos_unchanged_idle":
+                        self._update_swarm_task("Scout-1", "Skipped", note="All repos unchanged in cooldown")
                         self._emit_progress(
                             "HUNTING",
                             (
@@ -2651,6 +3038,12 @@ class Autonomous24x7Hunter:
                             cycle=cycle_no,
                             program=program_handle,
                         )
+
+                    outcome.swarm_summary = {
+                        **swarm_plan,
+                        "workers_dispatched": workers_dispatched,
+                        "repos_scanned": [r["repo"] for r in scanned_repo_records],
+                    }
 
                     har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
                         cycle_number=cycle_no,
@@ -2668,10 +3061,15 @@ class Autonomous24x7Hunter:
                     # ------------------------------------------------------------------
                     self.state_store.update_state(state="EVALUATING_VIOLATIONS")
                     outcome.state = "EVALUATING_VIOLATIONS"
+                    self._update_swarm_task(
+                        "ViolationGate",
+                        "Running",
+                        action=f"Evaluating {len(raw_findings)} findings",
+                    )
 
                     porting_findings: List[Dict[str, Any]] = []
                     seen_batch: List[Dict[str, Any]] = []
-                    repo_key_cur = (
+                    default_repo_key = (
                         self.state_store._normalize_repo_key(local_repo)
                         if local_repo
                         else ""
@@ -2679,6 +3077,13 @@ class Autonomous24x7Hunter:
                     for f in raw_findings:
                         if not isinstance(f, dict):
                             continue
+                        f_repo = str(f.get("_autohunt_repo") or "")
+                        repo_key_cur = (
+                            self.state_store._normalize_repo_key(f_repo)
+                            if f_repo
+                            else default_repo_key
+                        )
+                        commit_sha_cur = str(f.get("_autohunt_commit_sha") or outcome.repo_commit_sha)
                         dkey = _finding_dedup_key(program_handle, repo_key_cur, f)
                         cur_ep = str(
                             f.get("epistemic_status")
@@ -2694,7 +3099,7 @@ class Autonomous24x7Hunter:
                                     "repo_key": repo_key_cur,
                                     "rule_id": str(f.get("rule_id") or ""),
                                     "file_path": str(f.get("file_path") or f.get("file") or ""),
-                                    "commit_sha": outcome.repo_commit_sha,
+                                    "commit_sha": commit_sha_cur,
                                     "epistemic_status": cur_ep,
                                     "cycle_number": cycle_no,
                                     "suppressed_reason": fp_reason,
@@ -2708,7 +3113,7 @@ class Autonomous24x7Hunter:
                                 prev_sup = str(prev_seen.get("suppressed_reason") or "")
                                 prev_sha = str(prev_seen.get("commit_sha") or "")
                                 prev_ep = str(prev_seen.get("epistemic_status") or "UNRESOLVED")
-                                same_git_commit = bool(outcome.repo_commit_sha and prev_sha == outcome.repo_commit_sha)
+                                same_git_commit = bool(commit_sha_cur and prev_sha == commit_sha_cur)
                                 upgraded = _epistemic_rank(cur_ep) > _epistemic_rank(prev_ep)
                                 if prev_sup or (same_git_commit and not upgraded):
                                     outcome.repeat_findings_deduped += 1
@@ -2719,7 +3124,7 @@ class Autonomous24x7Hunter:
                                             "repo_key": repo_key_cur,
                                             "rule_id": str(f.get("rule_id") or ""),
                                             "file_path": str(f.get("file_path") or f.get("file") or ""),
-                                            "commit_sha": outcome.repo_commit_sha,
+                                            "commit_sha": commit_sha_cur,
                                             "epistemic_status": cur_ep,
                                             "cycle_number": cycle_no,
                                             "suppressed_reason": prev_sup,
@@ -2735,7 +3140,7 @@ class Autonomous24x7Hunter:
                                 "repo_key": repo_key_cur,
                                 "rule_id": str(f.get("rule_id") or ""),
                                 "file_path": str(f.get("file_path") or f.get("file") or ""),
-                                "commit_sha": outcome.repo_commit_sha,
+                                "commit_sha": commit_sha_cur,
                                 "epistemic_status": cur_ep,
                                 "cycle_number": cycle_no,
                                 "suppressed_reason": "",
@@ -2906,19 +3311,42 @@ class Autonomous24x7Hunter:
                     clean_candidates.sort(key=lambda tup: -float(tup[0].cash_ev_usd or 0.0))
                     outcome.zero_violation_drafts_count = len(clean_candidates)
 
-                    # Persist per-repo yield/freshness memory so subsequent cycles continue intelligently
-                    if local_repo and Path(local_repo).exists():
+                    # Persist per-repo yield/freshness memory for EVERY repo scanned (including multi-worker swarm batches)
+                    scan_ep = float(self._clock())
+                    if scanned_repo_records:
+                        for rec in scanned_repo_records:
+                            r_path = str(rec.get("repo") or "")
+                            if not r_path or not Path(r_path).exists():
+                                continue
+                            self.state_store.record_repo_scan(
+                                repo_path=r_path,
+                                program_handle=program_handle,
+                                commit_sha=str(rec.get("commit_sha") or ""),
+                                scanned_epoch=scan_ep,
+                                findings_count=len(rec.get("findings") or []),
+                                actionable_count=len(candidate_drafts) if len(scanned_repo_records) == 1 else (1 if rec.get("findings") else 0),
+                                clean_drafts_count=len(clean_candidates) if len(scanned_repo_records) == 1 else 0,
+                                deep_audited=bool(rec.get("did_deep_audit")),
+                                unchanged_cooldown_sec=self.config.unchanged_repo_cooldown_sec,
+                            )
+                    elif local_repo and Path(local_repo).exists():
                         self.state_store.record_repo_scan(
                             repo_path=local_repo,
                             program_handle=program_handle,
                             commit_sha=outcome.repo_commit_sha,
-                            scanned_epoch=float(self._clock()),
+                            scanned_epoch=scan_ep,
                             findings_count=len(porting_findings),
                             actionable_count=len(candidate_drafts),
                             clean_drafts_count=len(clean_candidates),
                             deep_audited=did_deep_audit,
                             unchanged_cooldown_sec=self.config.unchanged_repo_cooldown_sec,
                         )
+                    self._update_swarm_task(
+                        "ViolationGate",
+                        "Done",
+                        note=f"clean={len(clean_candidates)}, blocked={outcome.blocked_violations_count}",
+                    )
+                    self._update_swarm_task("Submitter", "Running", action=f"mode={self.config.submission_mode}")
 
                     # ------------------------------------------------------------------
                     # PHASE 5 & 6: Policy-Gated Submission + Crash-Proof Cooldown Enforcement
@@ -3175,6 +3603,12 @@ class Autonomous24x7Hunter:
 
                     outcome.status = "completed"
                     outcome.completed_at = _utc_iso(self._clock())
+                    self._update_swarm_task(
+                        "Submitter",
+                        "Done",
+                        note=f"state={outcome.state}, submitted={outcome.submitted_count}, queued={outcome.queued_cooldown_count}",
+                    )
+                    self._update_swarm_task("MemoryReclaim", "Running", action="Post-cycle reclaim")
                     post_cd_final = self.check_cooldown_status(now_ts=float(self._clock()))
                     outcome.continuation_decision = self._compute_continuation_decision(
                         outcome=outcome,
@@ -3237,6 +3671,11 @@ class Autonomous24x7Hunter:
                     )
                     outcome.memory_reclaim = reclaim_rep.to_dict()
                 post_mem = (outcome.memory_reclaim.get("after") or {}) if isinstance(outcome.memory_reclaim, dict) else {}
+                self._update_swarm_task(
+                    "MemoryReclaim",
+                    "Done",
+                    note=f"free={post_mem.get('free_ram_gb', '?')}GB, rss={post_mem.get('process_rss_mb', '?')}MB",
+                )
                 self._emit_progress(
                     "MEMORY_RECLAIM",
                     (
@@ -3432,6 +3871,8 @@ class Autonomous24x7Hunter:
             "cool_off_lock_active": bool(self.config.cool_off_mode or is_cool_off_env_enabled()),
             "zero_cost_local_modelfusion": bool(self.config.force_ollama),
             "memory": mem,
+            "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
+            "swarm": self._get_swarm_status_payload(),
             "current_activity": self._get_current_activity_snapshot(),
             "recent_activity": self._read_recent_activity(limit=30),
             "activity_log_path": str(self.activity_log_path),

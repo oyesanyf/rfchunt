@@ -1804,6 +1804,11 @@ class TerminatorMCPServer:
                         "max_submissions_per_24h": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
                         "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
                         "ollama_unload_policy": {"type": "string", "enum": ["auto", "always", "on_pressure", "never"], "default": "auto"},
+                        "swarm_mode": {"type": "boolean", "default": False, "description": "Enable RFCHunt Swarm mode with SwarmCLIBoard role tracking and hardware-adaptive worker scaling (capped at 1 on constrained <=12 GB RAM hosts)"},
+                        "swarm_workers": {"type": "integer", "default": 0, "minimum": 0, "maximum": 8, "description": "Requested swarm workers (0 = auto-size by adaptive RAM tier)"},
+                        "swarm_dispatch_config": {"type": "string", "description": "Optional path to a validated swarm_dispatch.yaml target config"},
+                        "swarm_board_enabled": {"type": "boolean", "default": True},
+                        "heartbeat_interval_sec": {"type": "number", "default": 30.0, "description": "Periodic live status heartbeat interval in seconds (0 disables)"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
                     },
@@ -1815,8 +1820,9 @@ class TerminatorMCPServer:
                     "[IDE 24/7 Autonomous Hunter Daemon — Start] Launches RFCHunt's continuous non-blocking "
                     "`--autohunt` daemon inside the MCP server with intelligent multi-repo continuation "
                     "(git-HEAD tracking, UCB1 yield scheduling, Deep Trust-Boundary Audit + local PoE fallback), "
-                    "automatic violation cooldown + wait-then-auto-resume (strictly fail-closed on anti-bot/CAPTCHA "
-                    "and explicit cool-off locks), zero-cost local ModelFusion, and adaptive Auto-Free-Memory."
+                    "RFCHunt Swarm mode + live SwarmCLIBoard, periodic status heartbeats, automatic violation "
+                    "cooldown + wait-then-auto-resume (strictly fail-closed on anti-bot/CAPTCHA and explicit "
+                    "cool-off locks), zero-cost local ModelFusion, and adaptive Auto-Free-Memory."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1853,6 +1859,11 @@ class TerminatorMCPServer:
                         "max_submissions_per_24h": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
                         "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
                         "ollama_unload_policy": {"type": "string", "enum": ["auto", "always", "on_pressure", "never"], "default": "auto"},
+                        "swarm_mode": {"type": "boolean", "default": False, "description": "Enable RFCHunt Swarm mode with SwarmCLIBoard role tracking and hardware-adaptive worker scaling (capped at 1 on constrained <=12 GB RAM hosts)"},
+                        "swarm_workers": {"type": "integer", "default": 0, "minimum": 0, "maximum": 8, "description": "Requested swarm workers (0 = auto-size by adaptive RAM tier)"},
+                        "swarm_dispatch_config": {"type": "string", "description": "Optional path to a validated swarm_dispatch.yaml target config"},
+                        "swarm_board_enabled": {"type": "boolean", "default": True},
+                        "heartbeat_interval_sec": {"type": "number", "default": 30.0, "description": "Periodic live status heartbeat interval in seconds (0 disables)"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": False},
                     },
@@ -4434,6 +4445,16 @@ class TerminatorMCPServer:
         max_sub_24h = int(self._parse_strict_int(args, "max_submissions_per_24h", 1, min_val=1, max_val=20) or 1)
         mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
         unload_pol = self._parse_strict_str(args, "ollama_unload_policy", "auto") or "auto"
+        swarm_mode = bool(self._parse_strict_bool(args, "swarm_mode", False))
+        raw_sw = self._parse_strict_int(args, "swarm_workers", 0, min_val=0, max_val=8)
+        swarm_workers = 0 if raw_sw is None else int(raw_sw)
+        swarm_cfg_arg = self._parse_strict_str(args, "swarm_dispatch_config", None, allow_empty=True) or None
+        swarm_dispatch_config = os.path.abspath(swarm_cfg_arg) if swarm_cfg_arg else None
+        if swarm_workers > 0 or swarm_dispatch_config:
+            swarm_mode = True
+        swarm_board_enabled = bool(self._parse_strict_bool(args, "swarm_board_enabled", True))
+        raw_hb = self._parse_strict_float(args, "heartbeat_interval_sec", 30.0, min_val=0.0)
+        heartbeat_interval_sec = 30.0 if raw_hb is None else float(raw_hb)
         out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
 
         if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
@@ -4485,6 +4506,11 @@ class TerminatorMCPServer:
             ollama_unload_policy=unload_pol,
             verbose_progress=True,
             progress_to_stderr=True,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            swarm_mode=swarm_mode,
+            swarm_workers=swarm_workers,
+            swarm_dispatch_config=swarm_dispatch_config,
+            swarm_board_enabled=swarm_board_enabled,
             dry_run=dry_run,
         )
         return cfg, norm_out

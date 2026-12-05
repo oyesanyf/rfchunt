@@ -3211,3 +3211,146 @@ def test_autohunt_live_screen_progress_activity_log_and_mcp_reports_root_anchori
     assert resolved_base == expected_reports
     assert str(other_cwd) not in str(resolved_base)
     assert captured_lines == []
+
+
+def test_autohunt_swarm_mode_adaptive_ram_cap_parallel_dispatch_board_and_periodic_heartbeat(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies full Swarm support and periodic live status heartbeats in `--autohunt`:
+      1. On `constrained` (<=12 GB RAM), requesting `swarm_workers=4` dynamically caps to
+         `effective_workers=1` (`sequential_role_swarm`, `capped_by_ram=True`) with live `SwarmCLIBoard`.
+      2. On `standard` tier with `swarm_workers=2`, dispatches 2 target repos concurrently in a single
+         cycle, aggregates findings losslessly, records both repos in `repo_hunt_memory`, and marks
+         `Scout-1` & `Scout-2` Done on `SwarmCLIBoard`.
+      3. Periodic `heartbeat_interval_sec` emits live `[AUTOHUNT C#1 | HEARTBEAT]` lines during active scans.
+      4. CLI (`--autohunt --swarm --swarm-workers 2 --heartbeat-interval 15`) and MCP (`start_autohunt_daemon`)
+         expose matching `swarm` and `heartbeat_interval_sec` plans.
+    """
+    targets_dir = tmp_path / "swarm_targets"
+    repo_alpha = targets_dir / "svc_alpha"
+    repo_beta = targets_dir / "svc_beta"
+    _init_git_repo(repo_alpha, "src/alpha.py", "def alpha(): return 1\n")
+    _init_git_repo(repo_beta, "src/beta.py", "def beta(): return 2\n")
+
+    # 1. Constrained tier MUST enforce strict single-worker cap (8 GB laptop safety)
+    cfg_low = Autonomous24x7Config(
+        output_dir=str(tmp_path / "low_24x7"),
+        hackerone_output_dir=str(tmp_path / "low_h1"),
+        programs=["chia_network"],
+        targets_dir=str(targets_dir),
+        memory_tier="constrained",
+        swarm_mode=True,
+        swarm_workers=4,
+        heartbeat_interval_sec=0.0,
+        dry_run=True,
+    )
+    plan_low = Autonomous24x7Hunter(cfg_low).build_dry_run_plan()
+    assert plan_low["swarm"]["enabled"] is True
+    assert plan_low["swarm"]["tier_cap"] == 1
+    assert plan_low["swarm"]["effective_workers"] == 1
+    assert plan_low["swarm"]["capped_by_ram"] is True
+    assert plan_low["swarm"]["execution_mode"] == "sequential_role_swarm"
+    assert plan_low["swarm"]["board_enabled"] is True
+    assert "RFCHunt 24/7 Autonomous Swarm" in plan_low["swarm"]["board_ascii"]
+
+    # 2. Standard tier parallel 2-worker swarm + live periodic heartbeat during scan
+    hb_lines: List[str] = []
+    scanned_repos: List[str] = []
+    scan_lock = threading.Lock()
+
+    def _slow_swarm_scan(repo: str, **_kw: Any) -> Dict[str, Any]:
+        time.sleep(0.28)
+        with scan_lock:
+            scanned_repos.append(Path(repo).name)
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    f"SWARM-{Path(repo).name.upper()}-1",
+                    str(Path(repo) / "src" / f"{Path(repo).name.split('_')[-1]}.py"),
+                    1,
+                    f"Verified swarm finding in {Path(repo).name}",
+                )
+            ],
+            "deterministic_static_findings": [],
+        }
+
+    cfg_par = Autonomous24x7Config(
+        output_dir=str(tmp_path / "par_24x7"),
+        hackerone_output_dir=str(tmp_path / "par_h1"),
+        programs=["chia_network"],
+        targets_dir=str(targets_dir),
+        memory_tier="standard",
+        swarm_mode=True,
+        swarm_workers=2,
+        heartbeat_interval_sec=0.1,
+        max_cycles=1,
+        cycle_interval_sec=0.0,
+        dry_run=False,
+    )
+    hunter_par = Autonomous24x7Hunter(
+        cfg_par,
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=_slow_swarm_scan,
+        progress_fn=hb_lines.append,
+    )
+    c1 = hunter_par.run_once()
+    assert c1["status"] == "completed"
+    assert sorted(scanned_repos) == ["svc_alpha", "svc_beta"]
+    assert c1["findings_discovered"] == 2
+    assert c1["swarm_summary"]["execution_mode"] == "parallel_swarm"
+    assert c1["swarm_summary"]["effective_workers"] == 2
+    assert len(c1["swarm_summary"]["workers_dispatched"]) == 2
+    assert any("| HEARTBEAT]" in ln for ln in hb_lines)
+
+    st_par = hunter_par.get_status()
+    assert len(st_par["intelligent_continuation"]["repo_memory"]) == 2
+    assert st_par["swarm"]["board_enabled"] is True
+    assert "Scout-1" in st_par["swarm"]["board_ascii"]
+    assert "Scout-2" in st_par["swarm"]["board_ascii"]
+
+    # 3. CLI & MCP swarm + heartbeat parity
+    args = parse_swarm_arguments(
+        [
+            "--autohunt",
+            "--swarm",
+            "--swarm-workers",
+            "2",
+            "--heartbeat-interval",
+            "15",
+            "--hackerone-program",
+            "chia_network",
+            "--targets-dir",
+            str(targets_dir),
+            "--memory-tier",
+            "standard",
+            "--output-dir",
+            str(tmp_path / "cli_sw"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    cli_plan = cmd_hunt_24x7(args, return_dict_only=True)
+    assert cli_plan["swarm"]["enabled"] is True
+    assert cli_plan["swarm"]["effective_workers"] == 2
+    assert cli_plan["heartbeat_interval_sec"] == 15.0
+
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_sw.db")) as srv:
+        mcp_plan = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(targets_dir),
+                "memory_tier": "standard",
+                "swarm_mode": True,
+                "swarm_workers": 2,
+                "heartbeat_interval_sec": 15.0,
+                "output_dir": str(tmp_path / "mcp_sw_out"),
+                "dry_run": True,
+            },
+        )
+    assert mcp_plan["swarm"]["enabled"] is True
+    assert mcp_plan["swarm"]["effective_workers"] == 2
+    assert mcp_plan["heartbeat_interval_sec"] == 15.0

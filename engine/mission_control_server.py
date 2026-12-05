@@ -291,6 +291,13 @@ class MissionControlOrchestrator:
         )
         burst_interval_sec = _parse_float_field(body.get("burst_interval_sec"), 5.0, field_name="burst_interval_sec")
         max_idle_interval_sec = _parse_float_field(body.get("max_idle_interval_sec"), 1800.0, field_name="max_idle_interval_sec")
+        heartbeat_interval_sec = _parse_float_field(body.get("heartbeat_interval_sec"), 30.0, field_name="heartbeat_interval_sec")
+        swarm_mode = _parse_bool_flag(body.get("swarm_mode"), False, field_name="swarm_mode")
+        swarm_workers = max(0, _parse_int_field(body.get("swarm_workers"), 0, field_name="swarm_workers"))
+        swarm_dispatch_config = str(body.get("swarm_dispatch_config") or "").strip() or None
+        if swarm_workers > 0 or swarm_dispatch_config:
+            swarm_mode = True
+        swarm_board_enabled = _parse_bool_flag(body.get("swarm_board_enabled"), True, field_name="swarm_board_enabled")
         req_tier = str(body.get("memory_tier") or "auto").strip().lower() or "auto"
         req_unload = str(body.get("ollama_unload_policy") or "auto").strip().lower() or "auto"
         raw_max_har = body.get("max_retained_har_files")
@@ -353,6 +360,11 @@ class MissionControlOrchestrator:
             ollama_unload_policy=req_unload,
             max_retained_har_files=max_retained_har,
             max_retained_cycle_dirs=max_retained_cdirs,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            swarm_mode=swarm_mode,
+            swarm_workers=swarm_workers,
+            swarm_dispatch_config=swarm_dispatch_config,
+            swarm_board_enabled=swarm_board_enabled,
             dry_run=dry_run,
         )
 

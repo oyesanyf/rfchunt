@@ -48,6 +48,7 @@ import shutil
 import ssl
 import subprocess
 import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.parse
@@ -474,13 +475,22 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
 
 def find_gmail_cli_executable() -> str:
     """Finds the connected Antigravity `gmail` plugin CLI binary without mutating PATH."""
-    for cand in ("gmail", "gmail.cmd", "gmail.exe", "gmail_go", "gmail_go.exe"):
+    user_home = Path.home()
+    # Prefer direct native .exe binaries first on Windows so subprocess timeouts terminate
+    # cleanly without leaving a cmd.exe batch wrapper grandchild holding stdout pipes open.
+    plugin_bin_dir = user_home / ".gemini" / "antigravity" / "plugin_data" / "gmail" / "bin"
+    if plugin_bin_dir.is_dir():
+        native_exes = sorted(plugin_bin_dir.glob("gmail*.exe"), reverse=True)
+        for p in native_exes:
+            if p.is_file():
+                return str(p)
+
+    for cand in ("gmail.exe", "gmail_go.exe", "gmail", "gmail.cmd", "gmail_go"):
         found = shutil.which(cand)
         if found:
             return found
 
     # Fallback to standard Antigravity plugin paths
-    user_home = Path.home()
     standard_paths = [
         user_home / ".gemini" / "antigravity" / "bin" / "gmail.cmd",
         user_home / ".gemini" / "config" / "plugins" / "gmail" / "skills" / "gmail" / "scripts" / "gmail.cmd",
@@ -497,12 +507,12 @@ def fetch_hackerone_emails_via_gmail_cli(
     *,
     query: str = "from:hackerone.com",
     max_messages: int = 30,
-    timeout_sec: float = 120.0,
+    timeout_sec: float = 25.0,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Strictly READ-ONLY fetch of HackerOne notification emails via the connected `gmail` plugin CLI:
       `gmail readonly read <query> --max <N> --json`
-    Falls back to `search` + `get` if batch read exceeds timeout.
+    Falls back to `search` + `get` within a bounded total wall-clock budget.
     Never invokes any mutating subcommand (`send`, `trash`, `archive`, `mark-read`, etc.).
     """
     gmail_bin = find_gmail_cli_executable()
@@ -515,6 +525,8 @@ def fetch_hackerone_emails_via_gmail_cli(
         safe_query = f"from:hackerone.com ({safe_query})"
 
     cf = CREATE_NO_WINDOW if os.name == "nt" else 0
+    total_budget = max(5.0, float(timeout_sec or 25.0))
+    deadline = time.monotonic() + total_budget
 
     # Fast path: search for message IDs first to minimize latency
     search_argv = [gmail_bin, "readonly", "search", safe_query, "--max", str(safe_max), "--json"]
@@ -526,16 +538,26 @@ def fetch_hackerone_emails_via_gmail_cli(
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            timeout=30.0,
+            timeout=min(15.0, total_budget),
             shell=False,
             creationflags=cf,
             check=False,
         )
+        if s_proc.returncode != 0:
+            err_s = (s_proc.stderr or s_proc.stdout or "").strip()[:300]
+            low_s = err_s.lower()
+            if any(tok in low_s for tok in ("no credentials", "auth login", "not authenticated", "unauthorized", "invalid_grant")):
+                return [], f"Gmail plugin CLI exited {s_proc.returncode}: {err_s}"
         if s_proc.returncode == 0 and s_proc.stdout.strip().startswith("["):
             search_items = json.loads(s_proc.stdout)
+            if isinstance(search_items, list) and not search_items:
+                return [], None
             if isinstance(search_items, list) and search_items:
                 messages: List[Dict[str, Any]] = []
                 for item in search_items[:safe_max]:
+                    rem_t = deadline - time.monotonic()
+                    if rem_t <= 1.0:
+                        break
                     msg_id = item.get("id") if isinstance(item, dict) else None
                     if not msg_id:
                         continue
@@ -547,7 +569,7 @@ def fetch_hackerone_emails_via_gmail_cli(
                         encoding="utf-8",
                         errors="replace",
                         stdin=subprocess.DEVNULL,
-                        timeout=15.0,
+                        timeout=min(8.0, rem_t),
                         shell=False,
                         creationflags=cf,
                         check=False,
@@ -561,10 +583,16 @@ def fetch_hackerone_emails_via_gmail_cli(
                             continue
                 if messages:
                     return messages, None
+    except subprocess.TimeoutExpired:
+        return [], "Timed out querying Gmail plugin CLI (search phase)."
     except Exception:
         pass
 
-    # Standard batch read fallback
+    rem_fallback = deadline - time.monotonic()
+    if rem_fallback <= 1.5:
+        return [], "Timed out querying Gmail plugin CLI."
+
+    # Standard batch read fallback within remaining wall-clock budget
     argv = [gmail_bin, "readonly", "read", safe_query, "--max", str(safe_max), "--json"]
     try:
         proc = subprocess.run(
@@ -574,7 +602,7 @@ def fetch_hackerone_emails_via_gmail_cli(
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            timeout=timeout_sec,
+            timeout=rem_fallback,
             shell=False,
             creationflags=cf,
             check=False,
