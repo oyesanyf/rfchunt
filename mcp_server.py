@@ -274,9 +274,24 @@ class TerminatorMCPServer:
         self.fetcher = RFCFetcher(db=self.db)
         self.permutator = VectorPermutator(db=self.db)
         self.raptor = RaptorIntegrator(db=self.db)
+        self._autohunt_lock = threading.RLock()
+        self._autohunt_daemon: Optional[Any] = None
+        self._autohunt_output_dir: str = ""
+        self._autohunt_factory: Optional[Any] = None
 
     def close(self) -> None:
-        """Closes internal HTTP client and database handle cleanly."""
+        """Closes managed background autohunt daemon, internal HTTP client, and database handle cleanly."""
+        daemon = None
+        if hasattr(self, "_autohunt_lock"):
+            with self._autohunt_lock:
+                daemon = getattr(self, "_autohunt_daemon", None)
+                self._autohunt_daemon = None
+                self._autohunt_output_dir = ""
+        if daemon is not None:
+            try:
+                daemon.stop(timeout=3.0)
+            except Exception:
+                pass
         if hasattr(self, "fetcher") and self.fetcher is not None and hasattr(self.fetcher, "client"):
             try:
                 self.fetcher.client.close()
@@ -1775,8 +1790,11 @@ class TerminatorMCPServer:
                         "git_pull_targets": {"type": "boolean", "default": False},
                         "unchanged_repo_cooldown_sec": {"type": "number", "default": 3600.0},
                         "burst_interval_sec": {"type": "number", "default": 5.0},
+                        "max_idle_interval_sec": {"type": "number", "default": 1800.0},
+                        "cycle_interval_sec": {"type": "number", "default": 0.0},
                         "violation_cooldown_sec": {"type": "number", "description": "Seconds to wait before autonomously re-checking RL sync and auto-resuming after a violation/cool-off breaker trip (defaults to submit_cooldown_sec)"},
                         "auto_resume_after_violation_cooldown": {"type": "boolean", "default": True},
+                        "violation_breaker_threshold": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
                         "submission_mode": {"type": "string", "enum": ["draft_only", "auto_submit_clean"], "default": "draft_only"},
                         "pre_authorized_submit": {"type": "boolean", "default": False},
                         "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
@@ -1792,10 +1810,96 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "start_autohunt_daemon",
+                "description": (
+                    "[IDE 24/7 Autonomous Hunter Daemon — Start] Launches RFCHunt's continuous non-blocking "
+                    "`--autohunt` daemon inside the MCP server with intelligent multi-repo continuation "
+                    "(git-HEAD tracking, UCB1 yield scheduling, Deep Trust-Boundary Audit + local PoE fallback), "
+                    "automatic violation cooldown + wait-then-auto-resume (strictly fail-closed on anti-bot/CAPTCHA "
+                    "and explicit cool-off locks), zero-cost local ModelFusion, and adaptive Auto-Free-Memory."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository folder to audit (alias for repo; supports comma-separated paths or a container directory of git repos)"},
+                        "repo": {"type": "string", "description": "Local repository path to audit"},
+                        "targets_dir": {"type": "string", "description": "Parent directory containing cloned target repositories to auto-discover and rotate intelligently"},
+                        "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
+                        "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
+                        "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
+                        "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
+                        "proxy_target": {"type": "string", "description": "Optional HTTP/HTTPS MITM proxy URL for live HAR capture"},
+                        "target_urls": {"type": "array", "items": {"type": "string"}, "description": "Authorized target URLs for Kitesurf/proxy HAR capture"},
+                        "authorized": {"type": "boolean", "default": False},
+                        "enable_rea": {"type": "boolean", "default": True},
+                        "enable_har_llm": {"type": "boolean", "default": True},
+                        "enable_deep_audit": {"type": "boolean", "default": True},
+                        "enable_poe_local_fallback": {"type": "boolean", "default": True},
+                        "intelligent_continuation": {"type": "boolean", "default": True},
+                        "git_pull_targets": {"type": "boolean", "default": False},
+                        "unchanged_repo_cooldown_sec": {"type": "number", "default": 3600.0},
+                        "burst_interval_sec": {"type": "number", "default": 5.0},
+                        "max_idle_interval_sec": {"type": "number", "default": 1800.0},
+                        "cycle_interval_sec": {"type": "number", "default": 300.0},
+                        "violation_cooldown_sec": {"type": "number", "description": "Seconds to cool down after a violation/cool-off/rate-limit breaker trip before auto-resuming once RL sync is clean (defaults to submit_cooldown_sec)"},
+                        "auto_resume_after_violation_cooldown": {"type": "boolean", "default": True},
+                        "violation_breaker_threshold": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "submission_mode": {"type": "string", "enum": ["draft_only", "auto_submit_clean"], "default": "draft_only"},
+                        "pre_authorized_submit": {"type": "boolean", "default": False},
+                        "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
+                        "cool_off_mode": {"type": "boolean", "default": False},
+                        "max_cycles": {"type": "integer", "default": 0, "minimum": 0, "description": "0 = run continuously 24/7 until stop_autohunt_daemon is called"},
+                        "submit_cooldown_sec": {"type": "number", "default": 86400.0},
+                        "max_submissions_per_24h": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
+                        "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
+                        "ollama_unload_policy": {"type": "string", "enum": ["auto", "always", "on_pressure", "never"], "default": "auto"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+            {
+                "name": "stop_autohunt_daemon",
+                "description": (
+                    "[IDE 24/7 Autonomous Hunter Daemon — Stop] Gracefully stops the running MCP-managed "
+                    "`--autohunt` background daemon, triggers adaptive memory reclamation (GC/heap/Ollama unload), "
+                    "and returns final persisted status."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_sec": {"type": "number", "default": 5.0, "minimum": 0.1, "maximum": 30.0},
+                        "reclaim_memory": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "reset_autohunt_breaker",
+                "description": (
+                    "[IDE 24/7 Autonomous Hunter — Explicit Operator Breaker Reset] Clears a tripped "
+                    "violation circuit breaker (including MANUAL_RESET_REQUIRED anti-bot locks) ONLY after "
+                    "explicit human operator verification (`confirm_operator_review=True`)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm_operator_review": {
+                            "type": "boolean",
+                            "description": "MUST be True to confirm human review before clearing the fail-closed violation breaker.",
+                        },
+                        "reason": {"type": "string", "default": "mcp_operator_manual_reset"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
+                    },
+                    "required": ["confirm_operator_review"],
+                },
+            },
+            {
                 "name": "autonomous_24x7_status",
                 "description": (
-                    "[24/7 Autonomous Hunter Status] Returns persisted 24/7 daemon state, rolling 24h submission "
-                    "cooldown countdown, violation circuit breaker status, and adaptive host memory tier."
+                    "[24/7 Autonomous Hunter Status] Returns live MCP-managed daemon state (when running) "
+                    "or persisted 24/7 daemon state, rolling 24h submission & violation cooldown countdowns, "
+                    "violation circuit breaker status, intelligent continuation repo memory, and adaptive host memory tier."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -4054,124 +4158,165 @@ class TerminatorMCPServer:
         elif name == "run_autonomous_24x7_cycle":
             self._reject_shell_execution(args)
             TargetAuthorizationGate.check_rate_limit()
+            from engine.autonomous_24x7_hunter import Autonomous24x7Hunter
+
+            cfg, _ = self._build_autohunt_config(args, daemon_mode=False)
+            with _suppress_stdout_to_stderr():
+                hunter = (
+                    self._autohunt_factory(cfg)
+                    if self._autohunt_factory is not None
+                    else Autonomous24x7Hunter(cfg)
+                )
+                if cfg.dry_run:
+                    return hunter.build_dry_run_plan()
+                return hunter.run_forever()
+
+        elif name == "start_autohunt_daemon":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.autonomous_24x7_hunter import Autonomous24x7Hunter
+
+            cfg, norm_out = self._build_autohunt_config(args, daemon_mode=True)
+            if cfg.dry_run:
+                with _suppress_stdout_to_stderr():
+                    dry_hunter = (
+                        self._autohunt_factory(cfg)
+                        if self._autohunt_factory is not None
+                        else Autonomous24x7Hunter(cfg)
+                    )
+                    plan = dry_hunter.build_dry_run_plan()
+                plan["daemon_managed_by_mcp"] = False
+                return plan
+
+            with self._autohunt_lock:
+                if self._autohunt_daemon is not None and self._autohunt_daemon.is_running():
+                    return {
+                        "status": "already_running",
+                        "daemon_managed_by_mcp": True,
+                        **self._autohunt_daemon.get_status(),
+                    }
+                with _suppress_stdout_to_stderr():
+                    hunter = (
+                        self._autohunt_factory(cfg)
+                        if self._autohunt_factory is not None
+                        else Autonomous24x7Hunter(cfg)
+                    )
+                    res = hunter.start_background()
+                self._autohunt_daemon = hunter
+                self._autohunt_output_dir = norm_out
+                return {"daemon_managed_by_mcp": True, **res}
+
+        elif name == "stop_autohunt_daemon":
+            self._reject_shell_execution(args)
+            raw_to = self._parse_strict_float(args, "timeout_sec", 5.0, min_val=0.1, max_val=30.0)
+            timeout_sec = 5.0 if raw_to is None else float(raw_to)
+            reclaim_mem = bool(self._parse_strict_bool(args, "reclaim_memory", True))
+
+            with self._autohunt_lock:
+                daemon = self._autohunt_daemon
+            if daemon is None:
+                return {"status": "not_running", "running": False, "daemon_managed_by_mcp": False}
+
+            with _suppress_stdout_to_stderr():
+                daemon.stop(timeout=timeout_sec)
+                reclaim_rep = None
+                if reclaim_mem and getattr(daemon, "memory_reclaimer", None) is not None:
+                    try:
+                        reclaim_rep = daemon.memory_reclaimer.reclaim(
+                            reason="mcp_stop_autohunt_daemon",
+                            entering_cooldown=True,
+                        ).to_dict()
+                    except Exception:
+                        reclaim_rep = None
+                still_running = bool(daemon.is_running())
+                st = daemon.get_status()
+
+            with self._autohunt_lock:
+                if self._autohunt_daemon is daemon and not still_running:
+                    self._autohunt_daemon = None
+                    self._autohunt_output_dir = ""
+
+            out_payload: Dict[str, Any] = {
+                "status": "stop_requested_still_exiting" if still_running else "stopped",
+                "daemon_managed_by_mcp": still_running,
+                **st,
+            }
+            if reclaim_rep is not None:
+                out_payload["memory_reclaim"] = reclaim_rep
+            return out_payload
+
+        elif name == "reset_autohunt_breaker":
+            self._reject_shell_execution(args)
             from pathlib import Path as _Path
             from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
-            from engine.hackerone_porter import is_cool_off_env_enabled
 
-            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
-            repo_arg = self._parse_strict_str(args, "repo", None, allow_empty=True) or folder_arg
-            local_repos: List[str] = []
-            if repo_arg:
-                if "," in repo_arg and not os.path.exists(repo_arg):
-                    local_repos = [os.path.abspath(p.strip()) for p in repo_arg.split(",") if p.strip()]
-                else:
-                    local_repos = [os.path.abspath(repo_arg)]
-            targets_dir_arg = self._parse_strict_str(args, "targets_dir", None, allow_empty=True) or None
-            targets_dir = os.path.abspath(targets_dir_arg) if targets_dir_arg else None
-            programs = self._parse_str_list(args, "programs", None) or []
-            har_watch_dir = self._parse_strict_str(args, "har_watch_dir", None, allow_empty=True) or None
-            har_path = self._parse_strict_str(args, "har_path", None, allow_empty=True) or None
-            kitesurf_cdp = self._parse_strict_str(args, "kitesurf_cdp", None, allow_empty=True) or None
-            proxy_target = self._parse_strict_str(args, "proxy_target", None, allow_empty=True) or None
-            target_urls = self._parse_str_list(args, "target_urls", None) or []
-            authorized = bool(self._parse_strict_bool(args, "authorized", False))
-            enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
-            enable_har_llm = bool(self._parse_strict_bool(args, "enable_har_llm", True))
-            enable_deep_audit = bool(self._parse_strict_bool(args, "enable_deep_audit", True))
-            enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
-            intelligent_continuation = bool(self._parse_strict_bool(args, "intelligent_continuation", True))
-            git_pull_targets = bool(self._parse_strict_bool(args, "git_pull_targets", False))
-            raw_unchanged_cd = self._parse_strict_float(args, "unchanged_repo_cooldown_sec", 3600.0, min_val=0.0)
-            unchanged_repo_cooldown_sec = 3600.0 if raw_unchanged_cd is None else float(raw_unchanged_cd)
-            raw_burst_sec = self._parse_strict_float(args, "burst_interval_sec", 5.0, min_val=0.0)
-            burst_interval_sec = 5.0 if raw_burst_sec is None else float(raw_burst_sec)
-            violation_cooldown_sec = (
-                None
-                if args.get("violation_cooldown_sec") is None
-                else float(self._parse_strict_float(args, "violation_cooldown_sec", 0.0, min_val=0.0) or 0.0)
-            )
-            auto_resume_after_violation_cooldown = bool(
-                self._parse_strict_bool(args, "auto_resume_after_violation_cooldown", True)
-            )
-            sub_mode = (self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only").strip().lower()
-            pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
-            delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api") or "api").strip().lower()
-            cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False)) or is_cool_off_env_enabled()
-            max_cycles = int(self._parse_strict_int(args, "max_cycles", 1, min_val=1, max_val=10) or 1)
-            raw_cd = self._parse_strict_float(args, "submit_cooldown_sec", 86400.0, min_val=0.0)
-            submit_cooldown_sec = 86400.0 if raw_cd is None else float(raw_cd)
-            max_sub_24h = int(self._parse_strict_int(args, "max_submissions_per_24h", 1, min_val=1, max_val=20) or 1)
-            mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
-            unload_pol = self._parse_strict_str(args, "ollama_unload_policy", "auto") or "auto"
-            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
-            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
-
-            if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
-                raise PermissionError("Refusing auto_submit_clean without pre_authorized_submit=True.")
-            if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
-                raise PermissionError("Refusing auto_submit_clean while cool-off lock is active.")
-            if sub_mode == "auto_submit_clean" and delivery_mode.strip().lower() == "browser" and not dry_run:
-                raise ValueError(
-                    "Unattended 24/7 auto_submit_clean does not support delivery_mode='browser' "
-                    "(interactive input() deadlocks non-interactive MCP callers); use delivery_mode='api'."
+            confirm = bool(self._parse_strict_bool(args, "confirm_operator_review", False))
+            if not confirm:
+                raise PermissionError(
+                    "Refusing reset_autohunt_breaker without explicit confirm_operator_review=True "
+                    "after human verification of HackerOne account / anti-bot status."
                 )
+            reason = self._parse_strict_str(args, "reason", "mcp_operator_manual_reset") or "mcp_operator_manual_reset"
+            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
+            norm_out = str(_Path(out_dir).resolve(strict=False))
+            norm_key = norm_out.lower() if sys.platform == "win32" else norm_out
+
+            with self._autohunt_lock:
+                daemon = self._autohunt_daemon
+                d_key = self._autohunt_output_dir.lower() if sys.platform == "win32" else self._autohunt_output_dir
+
+            if daemon is not None and (args.get("output_dir") is None or d_key == norm_key):
+                reset_state = daemon.reset_violation_breaker(reason=reason)
+                return {
+                    "status": "violation_breaker_reset",
+                    "reason": reason,
+                    "daemon_managed_by_mcp": True,
+                    "state": reset_state,
+                    "live_status": daemon.get_status(),
+                }
 
             out_base = _Path(out_dir)
             cfg = Autonomous24x7Config(
                 output_dir=str(out_base / "autonomous_24x7"),
                 hackerone_output_dir=str(out_base / "hackerone"),
-                programs=programs,
-                local_repos=local_repos,
-                targets_dir=targets_dir,
-                har_watch_dir=har_watch_dir,
-                har_files=[har_path] if har_path else [],
-                kitesurf_cdp=kitesurf_cdp,
-                proxy_target=proxy_target,
-                target_urls=target_urls,
-                authorized=authorized,
-                enable_rea=enable_rea,
-                enable_har_llm=enable_har_llm,
-                enable_deep_audit=enable_deep_audit,
-                enable_poe_local_fallback=enable_poe_local_fallback,
-                intelligent_continuation=intelligent_continuation,
-                git_pull_targets=git_pull_targets,
-                unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
-                burst_interval_sec=burst_interval_sec,
-                force_ollama=True,
-                cool_off_mode=cool_off,
-                submission_mode=sub_mode,
-                pre_authorized_submit=pre_auth,
-                delivery_mode=delivery_mode,
-                max_cycles=max_cycles,
-                cycle_interval_sec=0.0,
-                submit_cooldown_sec=submit_cooldown_sec,
-                violation_cooldown_sec=violation_cooldown_sec,
-                auto_resume_after_violation_cooldown=auto_resume_after_violation_cooldown,
-                max_submissions_per_24h=max_sub_24h,
                 memory_tier=mem_tier,
-                ollama_unload_policy=unload_pol,
-                dry_run=dry_run,
             )
-            with _suppress_stdout_to_stderr():
-                hunter = Autonomous24x7Hunter(cfg)
-                if dry_run:
-                    return hunter.build_dry_run_plan()
-                return hunter.run_forever()
+            hunter = Autonomous24x7Hunter(cfg)
+            reset_state = hunter.reset_violation_breaker(reason=reason)
+            return {
+                "status": "violation_breaker_reset",
+                "reason": reason,
+                "daemon_managed_by_mcp": False,
+                "state": reset_state,
+                "live_status": hunter.get_status(),
+            }
 
         elif name == "autonomous_24x7_status":
             self._reject_shell_execution(args)
             from pathlib import Path as _Path
             from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
 
+            explicit_out = args.get("output_dir") is not None
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
+            norm_out = str(_Path(out_dir).resolve(strict=False))
+            norm_key = norm_out.lower() if sys.platform == "win32" else norm_out
+
+            with self._autohunt_lock:
+                daemon = self._autohunt_daemon
+                d_key = self._autohunt_output_dir.lower() if sys.platform == "win32" else self._autohunt_output_dir
+
+            if daemon is not None and (not explicit_out or d_key == norm_key):
+                return {"daemon_managed_by_mcp": True, **daemon.get_status()}
+
             out_base = _Path(out_dir)
             cfg = Autonomous24x7Config(
                 output_dir=str(out_base / "autonomous_24x7"),
                 hackerone_output_dir=str(out_base / "hackerone"),
                 memory_tier=mem_tier,
             )
-            return Autonomous24x7Hunter(cfg).get_status()
+            return {"daemon_managed_by_mcp": False, **Autonomous24x7Hunter(cfg).get_status()}
 
         elif name == "reclaim_runtime_memory":
             self._reject_shell_execution(args)
@@ -4211,30 +4356,164 @@ class TerminatorMCPServer:
 
         raise ValueError(f"Unknown tool: {name}")
 
+    def _build_autohunt_config(
+        self,
+        args: Dict[str, Any],
+        *,
+        daemon_mode: bool = False,
+    ) -> Tuple[Any, str]:
+        """Builds a validated Autonomous24x7Config shared by sync cycle & background daemon MCP tools."""
+        from pathlib import Path as _Path
+        from engine.autonomous_24x7_hunter import (
+            Autonomous24x7Config,
+            VALID_DELIVERY_MODES,
+            VALID_SUBMISSION_MODES,
+        )
+        from engine.hackerone_porter import is_cool_off_env_enabled
+
+        folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+        repo_arg = self._parse_strict_str(args, "repo", None, allow_empty=True) or folder_arg
+        local_repos: List[str] = []
+        if repo_arg:
+            if "," in repo_arg and not os.path.exists(repo_arg):
+                local_repos = [os.path.abspath(p.strip()) for p in repo_arg.split(",") if p.strip()]
+            else:
+                local_repos = [os.path.abspath(repo_arg)]
+        targets_dir_arg = self._parse_strict_str(args, "targets_dir", None, allow_empty=True) or None
+        targets_dir = os.path.abspath(targets_dir_arg) if targets_dir_arg else None
+        programs = self._parse_str_list(args, "programs", None) or []
+        har_watch_dir = self._parse_strict_str(args, "har_watch_dir", None, allow_empty=True) or None
+        har_path = self._parse_strict_str(args, "har_path", None, allow_empty=True) or None
+        kitesurf_cdp = self._parse_strict_str(args, "kitesurf_cdp", None, allow_empty=True) or None
+        proxy_target = self._parse_strict_str(args, "proxy_target", None, allow_empty=True) or None
+        target_urls = self._parse_str_list(args, "target_urls", None) or []
+        authorized = bool(self._parse_strict_bool(args, "authorized", False))
+        enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
+        enable_har_llm = bool(self._parse_strict_bool(args, "enable_har_llm", True))
+        enable_deep_audit = bool(self._parse_strict_bool(args, "enable_deep_audit", True))
+        enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
+        intelligent_continuation = bool(self._parse_strict_bool(args, "intelligent_continuation", True))
+        git_pull_targets = bool(self._parse_strict_bool(args, "git_pull_targets", False))
+        raw_unchanged_cd = self._parse_strict_float(args, "unchanged_repo_cooldown_sec", 3600.0, min_val=0.0)
+        unchanged_repo_cooldown_sec = 3600.0 if raw_unchanged_cd is None else float(raw_unchanged_cd)
+        raw_burst_sec = self._parse_strict_float(args, "burst_interval_sec", 5.0, min_val=0.0)
+        burst_interval_sec = 5.0 if raw_burst_sec is None else float(raw_burst_sec)
+        raw_max_idle = self._parse_strict_float(args, "max_idle_interval_sec", 1800.0, min_val=0.0)
+        max_idle_interval_sec = 1800.0 if raw_max_idle is None else float(raw_max_idle)
+        default_interval = 300.0 if daemon_mode else 0.0
+        raw_cycle_int = self._parse_strict_float(args, "cycle_interval_sec", default_interval, min_val=0.0)
+        cycle_interval_sec = default_interval if raw_cycle_int is None else float(raw_cycle_int)
+        violation_cooldown_sec = (
+            None
+            if args.get("violation_cooldown_sec") is None
+            else float(self._parse_strict_float(args, "violation_cooldown_sec", 0.0, min_val=0.0) or 0.0)
+        )
+        auto_resume_after_violation_cooldown = bool(
+            self._parse_strict_bool(args, "auto_resume_after_violation_cooldown", True)
+        )
+        violation_breaker_threshold = int(
+            self._parse_strict_int(args, "violation_breaker_threshold", 3, min_val=1, max_val=20) or 3
+        )
+        sub_mode = (self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only").strip().lower()
+        if sub_mode not in VALID_SUBMISSION_MODES:
+            raise ValueError(f"Parameter 'submission_mode' must be one of {list(VALID_SUBMISSION_MODES)}.")
+        pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
+        delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api") or "api").strip().lower()
+        if delivery_mode not in VALID_DELIVERY_MODES:
+            raise ValueError(f"Parameter 'delivery_mode' must be one of {list(VALID_DELIVERY_MODES)}.")
+        cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False)) or is_cool_off_env_enabled()
+        if daemon_mode:
+            raw_mc = self._parse_strict_int(args, "max_cycles", 0, min_val=0)
+            max_cycles = 0 if raw_mc is None else int(raw_mc)
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
+        else:
+            max_cycles = int(self._parse_strict_int(args, "max_cycles", 1, min_val=1, max_val=10) or 1)
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+        raw_cd = self._parse_strict_float(args, "submit_cooldown_sec", 86400.0, min_val=0.0)
+        submit_cooldown_sec = 86400.0 if raw_cd is None else float(raw_cd)
+        max_sub_24h = int(self._parse_strict_int(args, "max_submissions_per_24h", 1, min_val=1, max_val=20) or 1)
+        mem_tier = self._parse_strict_str(args, "memory_tier", "auto") or "auto"
+        unload_pol = self._parse_strict_str(args, "ollama_unload_policy", "auto") or "auto"
+        out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+
+        if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
+            raise PermissionError("Refusing auto_submit_clean without pre_authorized_submit=True.")
+        if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
+            raise PermissionError("Refusing auto_submit_clean while cool-off lock is active.")
+        if sub_mode == "auto_submit_clean" and delivery_mode == "browser" and not dry_run:
+            raise ValueError(
+                "Unattended 24/7 auto_submit_clean does not support delivery_mode='browser' "
+                "(interactive input() deadlocks non-interactive MCP callers); use delivery_mode='api'."
+            )
+
+        out_base = _Path(out_dir)
+        norm_out = str(out_base.resolve(strict=False))
+        cfg = Autonomous24x7Config(
+            output_dir=str(out_base / "autonomous_24x7"),
+            hackerone_output_dir=str(out_base / "hackerone"),
+            programs=programs,
+            local_repos=local_repos,
+            targets_dir=targets_dir,
+            har_watch_dir=har_watch_dir,
+            har_files=[har_path] if har_path else [],
+            kitesurf_cdp=kitesurf_cdp,
+            proxy_target=proxy_target,
+            target_urls=target_urls,
+            authorized=authorized,
+            enable_rea=enable_rea,
+            enable_har_llm=enable_har_llm,
+            enable_deep_audit=enable_deep_audit,
+            enable_poe_local_fallback=enable_poe_local_fallback,
+            intelligent_continuation=intelligent_continuation,
+            git_pull_targets=git_pull_targets,
+            unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
+            burst_interval_sec=burst_interval_sec,
+            max_idle_interval_sec=max_idle_interval_sec,
+            force_ollama=True,
+            cool_off_mode=cool_off,
+            submission_mode=sub_mode,
+            pre_authorized_submit=pre_auth,
+            delivery_mode=delivery_mode,
+            max_cycles=max_cycles,
+            cycle_interval_sec=cycle_interval_sec,
+            submit_cooldown_sec=submit_cooldown_sec,
+            violation_cooldown_sec=violation_cooldown_sec,
+            auto_resume_after_violation_cooldown=auto_resume_after_violation_cooldown,
+            violation_breaker_threshold=violation_breaker_threshold,
+            max_submissions_per_24h=max_sub_24h,
+            memory_tier=mem_tier,
+            ollama_unload_policy=unload_pol,
+            dry_run=dry_run,
+        )
+        return cfg, norm_out
+
     def run_stdio(self) -> None:
         """Runs the JSON-RPC stdio event loop."""
         real_stdout = sys.stdout
         sys.stderr.write("[+] HTTP Terminator MCP Server listening on stdio...\n")
         sys.stderr.flush()
 
-        for line in sys.stdin:
-            line_str = line.strip()
-            if not line_str:
-                continue
-            try:
-                request = json.loads(line_str)
-                response = self.handle_request(request)
-                if response:
-                    real_stdout.write(json.dumps(response) + "\n")
+        # Route any stray print() output (including background --autohunt daemon threads)
+        # to stderr while JSON-RPC frames write exclusively to real_stdout.
+        with _suppress_stdout_to_stderr():
+            for line in sys.stdin:
+                line_str = line.strip()
+                if not line_str:
+                    continue
+                try:
+                    request = json.loads(line_str)
+                    response = self.handle_request(request)
+                    if response:
+                        real_stdout.write(json.dumps(response) + "\n")
+                        real_stdout.flush()
+                except Exception as e:
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {e}"},
+                    }
+                    real_stdout.write(json.dumps(err_resp) + "\n")
                     real_stdout.flush()
-            except Exception as e:
-                err_resp = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {e}"},
-                }
-                real_stdout.write(json.dumps(err_resp) + "\n")
-                real_stdout.flush()
 
 
 class MCPHttpServer:

@@ -80,7 +80,8 @@ VALID_DELIVERY_MODES: Tuple[str, ...] = ("api", "browser")
 
 _RL_VIOLATION_NOTICE_RX = re.compile(
     r"(?:cool[- ]?off|submission\s+limit|rate[- ]?limit|temporar(?:ily|y)\s+(?:suspended|restricted|blocked)|"
-    r"signal\s+(?:requirement|restriction)|code\s+of\s+conduct\s+violation)",
+    r"signal\s+(?:requirement|restriction)|code\s+of\s+conduct\s+violation|policy\s+violation|"
+    r"account\s+(?:suspended|restricted|banned|jailed|cool[- ]?off)|violation\s+(?:detected|warning|notice))",
     re.IGNORECASE,
 )
 
@@ -2217,9 +2218,20 @@ class Autonomous24x7Hunter:
                     if breaker_hit:
                         v_cd_sec = self.config.effective_violation_cooldown_sec
                         prev_raw_v = str(persisted_state.get("violation_cooldown_until") or "")
+                        prev_reason_stored = str(persisted_state.get("violation_breaker_reason") or "")
                         prev_v_unlock = _parse_iso_ts(prev_raw_v) or 0.0
                         prev_cd_unlock = _parse_iso_ts(str(persisted_state.get("cooldown_until") or "")) or 0.0
-                        new_v_unlock = max(prev_v_unlock, now_sync + v_cd_sec)
+                        # Keep the existing countdown ticking when the exact same violation notice is
+                        # still present in Gmail so continuous hunting never livelocks the cooldown timer.
+                        same_active_violation = bool(
+                            persisted_state.get("violation_breaker_tripped")
+                            and prev_reason_stored == breaker_reason
+                            and prev_v_unlock > now_sync
+                        )
+                        if same_active_violation:
+                            new_v_unlock = prev_v_unlock
+                        else:
+                            new_v_unlock = max(prev_v_unlock, now_sync + v_cd_sec)
                         new_cd_unlock = max(prev_cd_unlock, new_v_unlock)
                         self.state_store.update_state(
                             violation_breaker_tripped=True,
@@ -2549,6 +2561,7 @@ class Autonomous24x7Hunter:
                     submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
                     clean_candidates: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     cool_off_only_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
+                    actionable_gate_violations = 0
                     for d_obj, camp_obj, rules_obj in candidate_drafts:
                         gate = evaluate_hackerone_submission_violations(
                             d_obj,
@@ -2595,6 +2608,38 @@ class Autonomous24x7Hunter:
                                         reason="queued_draft_fingerprint_already_submitted",
                                         actor="autonomous_24x7",
                                     )
+                            else:
+                                actionable_gate_violations += 1
+
+                    if (
+                        not outcome.violation_breaker_tripped
+                        and not clean_candidates
+                        and actionable_gate_violations >= max(1, int(self.config.violation_breaker_threshold))
+                    ):
+                        v_cd_sec = self.config.effective_violation_cooldown_sec
+                        now_v = float(self._clock())
+                        prev_st_v = self.state_store.get_state()
+                        prev_raw_v = str(prev_st_v.get("violation_cooldown_until") or "")
+                        prev_cd_u = _parse_iso_ts(str(prev_st_v.get("cooldown_until") or "")) or 0.0
+                        v_unlock = now_v + v_cd_sec
+                        cd_unlock = max(prev_cd_u, v_unlock)
+                        v_reason = (
+                            f"local_zero_violation_gate_spike "
+                            f"(blocked={actionable_gate_violations} >= {self.config.violation_breaker_threshold})"
+                        )
+                        self.state_store.update_state(
+                            violation_breaker_tripped=True,
+                            violation_breaker_reason=v_reason,
+                            violation_cooldown_until=(
+                                "MANUAL_RESET_REQUIRED"
+                                if prev_raw_v == "MANUAL_RESET_REQUIRED"
+                                else (_utc_iso(v_unlock) if v_cd_sec > 0.0 else "")
+                            ),
+                            cooldown_until=_utc_iso(cd_unlock) if cd_unlock > 0.0 else "",
+                            state="PAUSED_COOL_OFF",
+                        )
+                        outcome.violation_breaker_tripped = True
+                        outcome.violation_breaker_reason = v_reason
 
                     clean_candidates.sort(key=lambda tup: -float(tup[0].cash_ev_usd or 0.0))
                     outcome.zero_violation_drafts_count = len(clean_candidates)
@@ -2751,13 +2796,23 @@ class Autonomous24x7Hunter:
                                             post_cd.get("cooldown_until") or unlock_iso,
                                         )
                                     else:
-                                        # Inspect browser/API response for cool-off / antibot / rate-limit notices -> trip breaker
+                                        # Inspect browser/API response for cool-off / antibot / rate-limit / violation notices -> trip breaker & cooldown
                                         resp_blob = json.dumps(sub_res, default=str)
                                         resp_low = resp_blob.lower()
                                         is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
                                         is_antibot = detect_antibot_challenge(resp_blob)
-                                        if detect_cool_off_notice(resp_blob) or is_antibot or is_rate_limited:
-                                            reason_tag = "live_cool_off_or_antibot_detected_during_submit"
+                                        is_cool_off_hit = detect_cool_off_notice(resp_blob)
+                                        is_live_violation = bool(
+                                            _RL_VIOLATION_NOTICE_RX.search(resp_blob)
+                                            or int(sub_res.get("violation_count") or 0) > 0
+                                            or "violation" in str(sub_res.get("status") or "").lower()
+                                        )
+                                        if is_cool_off_hit or is_antibot or is_rate_limited or is_live_violation:
+                                            reason_tag = (
+                                                "live_cool_off_or_antibot_detected_during_submit"
+                                                if (is_cool_off_hit or is_antibot or is_rate_limited)
+                                                else "live_submission_violation_detected_during_submit"
+                                            )
                                             v_cd_sec = self.config.effective_violation_cooldown_sec
                                             unlock_iso = _utc_iso(float(self._clock()) + v_cd_sec)
                                             state_updates: Dict[str, Any] = {
@@ -2810,7 +2865,13 @@ class Autonomous24x7Hunter:
                                     )
                                     outcome.cooldown_active = self.config.submit_cooldown_sec > 0.0
                                     outcome.cooldown_remaining_sec = float(self.config.submit_cooldown_sec)
-                                    if detect_cool_off_notice(err_txt) or "429" in err_txt or "rate limit" in err_txt.lower():
+                                    if (
+                                        detect_cool_off_notice(err_txt)
+                                        or _RL_VIOLATION_NOTICE_RX.search(err_txt)
+                                        or "429" in err_txt
+                                        or "rate limit" in err_txt.lower()
+                                        or "violation" in err_txt.lower()
+                                    ):
                                         v_reason = f"submit_rate_limit_or_cooloff:{err_txt[:160]}"
                                         self.state_store.update_state(
                                             violation_breaker_tripped=True,

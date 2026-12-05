@@ -2749,3 +2749,374 @@ def test_cli_and_mcp_intelligent_continuation_and_violation_cooldown_parity(tmp_
     assert ic_mcp["auto_resume_after_violation_cooldown"] is True
     assert ic_mcp["violation_cooldown_sec"] == 1800.0
     assert sorted(Path(p).name for p in ic_mcp["discovered_repos"]) == ["svc_a", "svc_b"]
+
+
+def test_violation_cooldown_livelock_prevention_and_local_gate_plus_submit_violation_cooldown(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies all violation-driven cooldown guarantees:
+      1. Repeated identical Gmail RL violation notice during active cooldown does NOT slide/reset
+         `violation_cooldown_until` forward while continuing to hunt other repos; once the original
+         timer expires and RL sync is clean, submission auto-resumes.
+      2. A Phase 4 local Zero-Violation Gate spike (>= violation_breaker_threshold blocked drafts,
+         0 clean drafts) engages violation cooldown (`PAUSED_COOL_OFF` + `violation_cooldown_until`)
+         and auto-resumes after cooldown elapses.
+      3. A Phase 5 live submission policy violation response (`status='blocked_policy_violation'`,
+         `violation_count=1`) engages violation cooldown and holds clean drafts in `held_cool_off`.
+    """
+    # --- PART 1: Sliding-window livelock prevention on repeated same Gmail violation ---
+    targets_dir = tmp_path / "t_livelock"
+    repo_a = targets_dir / "repo_a"
+    repo_b = targets_dir / "repo_b"
+    _init_git_repo(repo_a, "src/a.py", "def a(): return 1\n")
+    _init_git_repo(repo_b, "src/b.py", "def b(): return 2\n")
+
+    now = [1_770_000_000.0]
+    rl_violation_active = [True]
+
+    def _rl_fn(**_kw: Any) -> Dict[str, Any]:
+        if rl_violation_active[0]:
+            return {
+                "status": "ok",
+                "outcomes": [
+                    {
+                        "report_id": "4272892",
+                        "outcome": "informative",
+                        "subject": "Account temporary cool-off policy violation notice",
+                        "snippet": "Temporary cool-off restriction active.",
+                    }
+                ],
+            }
+        return {"status": "ok", "outcomes": []}
+
+    def _scan_fn(repo: str, **_kw: Any) -> Dict[str, Any]:
+        return {"verified_exploits": [], "deterministic_static_findings": []}
+
+    porter1 = HackerOnePorter(output_dir=str(tmp_path / "h1_p1"))
+    cfg1 = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_p1"),
+        hackerone_output_dir=str(tmp_path / "h1_p1"),
+        programs=["chia_network"],
+        targets_dir=str(targets_dir),
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        submit_cooldown_sec=3600.0,
+        violation_cooldown_sec=3600.0,
+        auto_resume_after_violation_cooldown=True,
+        intelligent_continuation=True,
+        dry_run=False,
+    )
+    hunter1 = Autonomous24x7Hunter(
+        cfg1,
+        porter=porter1,
+        rl_sync_fn=_rl_fn,
+        repo_scan_fn=_scan_fn,
+        clock_fn=lambda: now[0],
+        sleep_fn=lambda _s: None,
+    )
+
+    c1 = hunter1.run_once()
+    assert c1["violation_breaker_tripped"] is True
+    assert c1["state"] == "PAUSED_COOL_OFF"
+    cd1 = hunter1.check_cooldown_status(now_ts=now[0])
+    assert cd1["violation_cooldown_active"] is True
+    first_unlock_iso = cd1["violation_cooldown_until"]
+    assert cd1["violation_cooldown_remaining_sec"] == 3600.0
+
+    # Advance 300s (still inside cooldown) and hunt repo_b while the SAME email is still in Gmail
+    now[0] += 300.0
+    c2 = hunter1.run_once()
+    assert c2["violation_breaker_tripped"] is True
+    cd2 = hunter1.check_cooldown_status(now_ts=now[0])
+    assert cd2["violation_cooldown_until"] == first_unlock_iso  # Did NOT slide forward!
+    assert cd2["violation_cooldown_remaining_sec"] == 3300.0
+
+    # Advance past original 3600s timer with clean RL sync -> auto-resumes!
+    now[0] += 3305.0
+    rl_violation_active[0] = False
+    c3 = hunter1.run_once()
+    assert c3["violation_breaker_tripped"] is False
+    assert c3["continuation_decision"]["violation_breaker_auto_resumed"] is True
+
+    # --- PART 2: Phase 4 Local Zero-Violation Gate spike engages violation cooldown ---
+    repo_gate = tmp_path / "repo_gate"
+    _init_git_repo(repo_gate, "src/app.py", "x = 1\n")
+    now2 = [1_770_100_000.0]
+
+    def _scan_gate(repo: str, **_kw: Any) -> Dict[str, Any]:
+        return {
+            "verified_exploits": [],
+            "deterministic_static_findings": [
+                _make_static_only_finding("STATIC-GATE-1", str(Path(repo) / "src" / "app.py")),
+                _make_static_only_finding("STATIC-GATE-2", str(Path(repo) / "src" / "app.py")),
+                _make_static_only_finding("STATIC-GATE-3", str(Path(repo) / "src" / "app.py")),
+            ],
+        }
+
+    porter2 = HackerOnePorter(output_dir=str(tmp_path / "h1_p2"))
+    cfg2 = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_p2"),
+        hackerone_output_dir=str(tmp_path / "h1_p2"),
+        programs=["chia_network"],
+        local_repos=[str(repo_gate)],
+        submission_mode="draft_only",
+        violation_breaker_threshold=3,
+        violation_cooldown_sec=1800.0,
+        auto_resume_after_violation_cooldown=True,
+        dry_run=False,
+    )
+    hunter2 = Autonomous24x7Hunter(
+        cfg2,
+        porter=porter2,
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=_scan_gate,
+        clock_fn=lambda: now2[0],
+        sleep_fn=lambda _s: None,
+    )
+    g1 = hunter2.run_once()
+    assert g1["blocked_violations_count"] >= 3
+    assert g1["zero_violation_drafts_count"] == 0
+    assert g1["violation_breaker_tripped"] is True
+    assert "local_zero_violation_gate_spike" in g1["violation_breaker_reason"]
+    assert g1["state"] == "PAUSED_COOL_OFF"
+    assert g1["cooldown_active"] is True
+    assert hunter2.check_cooldown_status(now_ts=now2[0])["violation_cooldown_remaining_sec"] == 1800.0
+
+    # --- PART 3: Phase 5 Live submission policy violation response engages cooldown ---
+    repo_sub = tmp_path / "repo_sub"
+    _init_git_repo(repo_sub, "src/api.py", "y = 1\n")
+    now3 = [1_770_200_000.0]
+
+    porter3 = HackerOnePorter(output_dir=str(tmp_path / "h1_p3"))
+    porter3.submit_draft_if_clean = lambda *a, **kw: {  # type: ignore[method-assign]
+        "submitted": False,
+        "status": "blocked_policy_violation",
+        "violation_count": 1,
+        "error": "HackerOne rejected submission due to policy violation",
+    }
+    cfg3 = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_p3"),
+        hackerone_output_dir=str(tmp_path / "h1_p3"),
+        programs=["chia_network"],
+        local_repos=[str(repo_sub)],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        violation_cooldown_sec=2400.0,
+        auto_resume_after_violation_cooldown=True,
+        dry_run=False,
+    )
+    hunter3 = Autonomous24x7Hunter(
+        cfg3,
+        porter=porter3,
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=lambda repo, **_kw: {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    "LIVE-SUB-VIOL-1",
+                    str(Path(repo) / "src" / "api.py"),
+                    12,
+                    "Verified auth bypass",
+                )
+            ],
+            "deterministic_static_findings": [],
+        },
+        clock_fn=lambda: now3[0],
+        sleep_fn=lambda _s: None,
+    )
+    s1 = hunter3.run_once()
+    assert s1["submitted_count"] == 0
+    assert s1["violation_breaker_tripped"] is True
+    assert s1["violation_breaker_reason"] == "live_submission_violation_detected_during_submit"
+    assert s1["state"] == "PAUSED_COOL_OFF"
+    assert s1["cooldown_active"] is True
+    assert s1["queued_cooldown_count"] == 1
+    assert hunter3.check_cooldown_status(now_ts=now3[0])["violation_cooldown_remaining_sec"] == 2400.0
+
+
+def test_mcp_autohunt_daemon_lifecycle_start_status_reset_stop_and_safety(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies full IDE MCP integration for continuous `--autohunt`:
+      1. `tools/list` exposes `start_autohunt_daemon`, `stop_autohunt_daemon`,
+         `reset_autohunt_breaker`, and `autonomous_24x7_status`.
+      2. Dry-run and fail-closed safety guards (`shell=True`, missing `pre_authorized_submit`,
+         browser auto-submit block, `reset_autohunt_breaker` without `confirm_operator_review=True`).
+      3. Live non-blocking background start -> single-worker `already_running` cap -> live
+         `autonomous_24x7_status` (`running=True`, `daemon_managed_by_mcp=True`) -> explicit
+         `reset_autohunt_breaker` -> clean `stop_autohunt_daemon` + auto-cleanup on `close()`.
+    """
+    targets_dir = tmp_path / "mcp_targets"
+    _init_git_repo(targets_dir / "alpha", "src/a.py", "print('a')\n")
+    _init_git_repo(targets_dir / "beta", "src/b.py", "print('b')\n")
+    out_dir = tmp_path / "mcp_daemon_out"
+
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_daemon.db")) as srv:
+        # 1. tools/list advertises all autohunt daemon lifecycle tools
+        tlist = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        tool_names = {t["name"] for t in tlist["result"]["tools"]}
+        assert "start_autohunt_daemon" in tool_names
+        assert "stop_autohunt_daemon" in tool_names
+        assert "reset_autohunt_breaker" in tool_names
+        assert "autonomous_24x7_status" in tool_names
+        assert "run_autonomous_24x7_cycle" in tool_names
+
+        # 2. Pure dry_run plan leaves daemon untouched
+        dry_plan = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(targets_dir),
+                "violation_cooldown_sec": 7200.0,
+                "auto_resume_after_violation_cooldown": True,
+                "output_dir": str(out_dir),
+                "dry_run": True,
+            },
+        )
+        assert dry_plan["status"] == "dry_run_24x7_plan_ready"
+        assert dry_plan["daemon_managed_by_mcp"] is False
+        assert dry_plan["intelligent_continuation"]["violation_cooldown_sec"] == 7200.0
+        assert sorted(Path(p).name for p in dry_plan["intelligent_continuation"]["discovered_repos"]) == [
+            "alpha",
+            "beta",
+        ]
+
+        # 3. Fail-closed safety checks
+        with pytest.raises(PermissionError):
+            srv._execute_tool("start_autohunt_daemon", {"shell": True})
+        with pytest.raises(PermissionError):
+            srv._execute_tool(
+                "start_autohunt_daemon",
+                {
+                    "programs": ["chia_network"],
+                    "submission_mode": "auto_submit_clean",
+                    "pre_authorized_submit": False,
+                    "output_dir": str(out_dir),
+                    "dry_run": False,
+                },
+            )
+        with pytest.raises(ValueError):
+            srv._execute_tool(
+                "start_autohunt_daemon",
+                {
+                    "programs": ["chia_network"],
+                    "submission_mode": "auto_submit_clean",
+                    "pre_authorized_submit": True,
+                    "delivery_mode": "browser",
+                    "output_dir": str(out_dir),
+                    "dry_run": False,
+                },
+            )
+        with pytest.raises(PermissionError):
+            srv._execute_tool(
+                "reset_autohunt_breaker",
+                {"confirm_operator_review": False, "output_dir": str(out_dir)},
+            )
+
+        # 4. Live non-blocking background daemon lifecycle via deterministic injected factory
+        first_cycle_done = threading.Event()
+
+        def _factory(cfg: Autonomous24x7Config) -> Autonomous24x7Hunter:
+            def _scan_mock(repo: str, **_kw: Any) -> Dict[str, Any]:
+                first_cycle_done.set()
+                return {"verified_exploits": [], "deterministic_static_findings": []}
+
+            return Autonomous24x7Hunter(
+                cfg,
+                rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+                repo_scan_fn=_scan_mock,
+            )
+
+        srv._autohunt_factory = _factory
+
+        started = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(targets_dir),
+                "cycle_interval_sec": 30.0,
+                "burst_interval_sec": 30.0,
+                "violation_cooldown_sec": 3600.0,
+                "auto_resume_after_violation_cooldown": True,
+                "output_dir": str(out_dir),
+                "dry_run": False,
+            },
+        )
+        assert started["status"] == "started"
+        assert started["daemon_managed_by_mcp"] is True
+        assert first_cycle_done.wait(timeout=5.0) is True
+
+        # Single-worker cap: second start returns already_running instead of spawning overlapping daemon
+        second = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(targets_dir),
+                "output_dir": str(out_dir),
+                "dry_run": False,
+            },
+        )
+        assert second["status"] == "already_running"
+        assert second["daemon_managed_by_mcp"] is True
+
+        # Live status reflects running MCP-managed daemon
+        live_st = srv._execute_tool("autonomous_24x7_status", {"output_dir": str(out_dir)})
+        assert live_st["daemon_managed_by_mcp"] is True
+        assert live_st["running"] is True
+        assert live_st["intelligent_continuation"]["enabled"] is True
+
+        # Simulate fail-closed MANUAL_RESET_REQUIRED breaker -> clear via reset_autohunt_breaker
+        assert srv._autohunt_daemon is not None
+        srv._autohunt_daemon.state_store.update_state(
+            violation_breaker_tripped=True,
+            violation_breaker_reason="live_cool_off_or_antibot_detected_during_submit",
+            violation_cooldown_until="MANUAL_RESET_REQUIRED",
+            state="PAUSED_COOL_OFF",
+        )
+        reset_res = srv._execute_tool(
+            "reset_autohunt_breaker",
+            {
+                "confirm_operator_review": True,
+                "reason": "operator_verified_h1_clean",
+                "output_dir": str(out_dir),
+            },
+        )
+        assert reset_res["status"] == "violation_breaker_reset"
+        assert reset_res["daemon_managed_by_mcp"] is True
+        assert reset_res["state"]["violation_breaker_tripped"] is False
+        assert reset_res["state"]["violation_cooldown_until"] == ""
+
+        # Graceful stop + memory reclamation
+        stopped = srv._execute_tool("stop_autohunt_daemon", {"timeout_sec": 5.0, "reclaim_memory": True})
+        assert stopped["status"] == "stopped"
+        assert stopped["running"] is False
+        assert stopped["daemon_managed_by_mcp"] is False
+        assert "memory_reclaim" in stopped
+
+        # Stopping when not running is clean & idempotent
+        stopped_again = srv._execute_tool("stop_autohunt_daemon", {})
+        assert stopped_again["status"] == "not_running"
+        assert stopped_again["running"] is False
+
+        # Start once more and verify context-manager `close()` cleanly terminates it (zero orphans)
+        first_cycle_done.clear()
+        restarted = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(targets_dir),
+                "cycle_interval_sec": 30.0,
+                "burst_interval_sec": 30.0,
+                "output_dir": str(out_dir),
+                "dry_run": False,
+            },
+        )
+        assert restarted["status"] == "started"
+        live_ref = srv._autohunt_daemon
+        assert live_ref is not None and live_ref.is_running() is True
+
+    # Outside `with TerminatorMCPServer(...) as srv:` -> `close()` must have stopped the daemon thread
+    assert live_ref.is_running() is False
