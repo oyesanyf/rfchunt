@@ -3301,7 +3301,13 @@ def test_autohunt_swarm_mode_adaptive_ram_cap_parallel_dispatch_board_and_period
     assert c1["swarm_summary"]["execution_mode"] == "parallel_swarm"
     assert c1["swarm_summary"]["effective_workers"] == 2
     assert len(c1["swarm_summary"]["workers_dispatched"]) == 2
-    assert any("| HEARTBEAT]" in ln for ln in hb_lines)
+    hb_only = [ln for ln in hb_lines if "| HEARTBEAT]" in ln]
+    assert len(hb_only) >= 1
+    assert all("Active phase=HEARTBEAT" not in ln for ln in hb_only)
+    # Decorative divider lines must not clobber real active phase detail
+    hunter_par._emit_progress("HUNTING", "[scout-1:svc_alpha] [*] Running RAPTOR", cycle=1)
+    hunter_par._emit_progress("HUNTING", "[scout-1:svc_alpha] ===================================", cycle=1)
+    assert "Running RAPTOR" in hunter_par._get_current_activity_snapshot()["detail"]
 
     st_par = hunter_par.get_status()
     assert len(st_par["intelligent_continuation"]["repo_memory"]) == 2

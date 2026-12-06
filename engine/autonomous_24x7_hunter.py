@@ -1297,6 +1297,7 @@ class Autonomous24x7Hunter:
             "updated_at": _utc_iso(self._clock()),
         }
         self._bg_thread: Optional[threading.Thread] = None
+        self._loop_active: bool = False
         self._swarm_board: Optional[Any] = None
         if self.config.swarm_mode and self.config.swarm_board_enabled:
             self._init_swarm_board()
@@ -1361,20 +1362,32 @@ class Autonomous24x7Hunter:
             eff_prog = str(self._current_activity.get("program", "") if program is None else program)
             eff_repo = str(self._current_activity.get("repo", "") if repo is None else repo)
             prev_phase = str(self._current_activity.get("phase", ""))
-            phase_started = (
-                float(self._current_activity.get("phase_started_epoch", now_real))
-                if prev_phase == clean_phase
-                else now_real
-            )
-            self._current_activity = {
-                "cycle": eff_cycle,
-                "phase": clean_phase,
-                "program": eff_prog,
-                "repo": eff_repo,
-                "detail": clean_detail,
-                "phase_started_epoch": phase_started,
-                "updated_at": ts_iso,
-            }
+            # Heartbeats observe `_current_activity` without overwriting it, preventing recursive
+            # "Active phase=HEARTBEAT | Active phase=HEARTBEAT" nesting on consecutive ticks.
+            # Also ignore decorative banner dividers (e.g. "==========") when updating detail.
+            is_heartbeat = clean_phase == "HEARTBEAT"
+            stripped_detail = re.sub(r"^\[[^\]]+\]\s*", "", clean_detail).strip()
+            is_divider = bool(stripped_detail) and all(ch in "=-_*#~+| " for ch in stripped_detail)
+            if not is_heartbeat:
+                phase_started = (
+                    float(self._current_activity.get("phase_started_epoch", now_real))
+                    if prev_phase == clean_phase
+                    else now_real
+                )
+                prev_detail = str(self._current_activity.get("detail", ""))
+                self._current_activity = {
+                    "cycle": eff_cycle,
+                    "phase": clean_phase,
+                    "program": eff_prog,
+                    "repo": eff_repo,
+                    "detail": (
+                        prev_detail
+                        if is_divider and prev_phase == clean_phase and prev_detail
+                        else clean_detail
+                    ),
+                    "phase_started_epoch": phase_started,
+                    "updated_at": ts_iso,
+                }
             entry = {
                 "timestamp": ts_iso,
                 "cycle": eff_cycle,
@@ -1639,7 +1652,8 @@ class Autonomous24x7Hunter:
     def is_running(self) -> bool:
         with self._lock:
             t = self._bg_thread
-        return bool(t is not None and t.is_alive())
+            loop_on = bool(getattr(self, "_loop_active", False))
+        return bool(loop_on or (t is not None and t.is_alive()))
 
     def reset_violation_breaker(self, reason: str = "operator_manual_reset") -> Dict[str, Any]:
         """Explicitly clears a tripped violation circuit breaker after human review."""
@@ -3700,6 +3714,8 @@ class Autonomous24x7Hunter:
         self._validate_unattended_delivery_mode()
 
         self._stop_event.clear()
+        with self._lock:
+            self._loop_active = True
         self.state_store.update_state(
             state="RUNNING",
             started_at=_utc_iso(self._clock()),
@@ -3799,6 +3815,8 @@ class Autonomous24x7Hunter:
             self._stop_event.set()
             stop_reason = "stopped"
         finally:
+            with self._lock:
+                self._loop_active = False
             self.state_store.update_state(state="STOPPED")
             self._emit_progress(
                 "STOPPED",
