@@ -3933,10 +3933,16 @@ def test_fast_race_mode_skips_llm_scan_and_posts_completed_draft_mid_cycle(
     c1 = hunter.run_once()
     assert c1["status"] == "completed"
     assert c1["fast_race_mode"] is True
-    # Unified scan MUST have been invoked in deterministic fast mode (no 8B CPU LLM!)
+    # Unified scan MUST have been invoked in lean deterministic fast mode (no 8B CPU LLM or non-bounty heavy passes!)
     assert observed_unified_kwargs["use_fusion"] is False
     assert observed_unified_kwargs["mantis_mode"] == "fast"
     assert observed_unified_kwargs["depth"] == 15
+    assert observed_unified_kwargs["enable_phi_scan"] is False
+    assert observed_unified_kwargs["enable_ensemble"] is False
+    assert observed_unified_kwargs["enable_pqc_cbom"] is False
+    assert observed_unified_kwargs["enable_arxiv_detect"] is False
+    assert observed_unified_kwargs["enable_last30days_skills"] is False
+    assert observed_unified_kwargs["enable_preflight"] is False
     # Completed PROVEN_RUNTIME draft MUST have been posted MID-CYCLE before unified scan ran!
     assert len(posted_before_unified) == 1
     # And Phase 5 MUST NOT double-post it!
