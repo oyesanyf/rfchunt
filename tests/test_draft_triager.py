@@ -11,9 +11,10 @@ from engine.draft_triager import (
     TRIAGE_VERDICT_REFUTED_FP,
     triage_draft_candidate,
     triage_existing_markdown_drafts,
+    triage_stale_sql_tickets,
 )
 from engine.epistemic_state import EpistemicStatus
-from engine.hackerone_porter import HackerOnePorter
+from engine.hackerone_porter import HackerOneCampaign, HackerOnePorter, build_hackerone_report_draft
 
 
 def test_draft_triager_refutes_false_positives_and_keeps_true_vulnerabilities(tmp_path: Path) -> None:
@@ -349,3 +350,114 @@ def test_triage_existing_markdown_drafts_losslessly_archives_fps(tmp_path: Path)
     assert len(archived_mds) == 1
     assert "AISCAN-001" in archived_mds[0].name
     assert "[AUTO-TRIAGED OUT — DO NOT SUBMIT TO HACKERONE]" in archived_mds[0].read_text(encoding="utf-8")
+
+
+def test_draft_triager_refutes_crypto_hex_and_cfg_test_phi_fps_but_preserves_real_phi(tmp_path: Path) -> None:
+    repo = tmp_path / "chia_rs"
+    (repo / "crates" / "chia-bls" / "src").mkdir(parents=True)
+    # Build a large #[cfg(test)] mod tests (> 5000 chars before the assertion) like real signature.rs
+    padding = "\n".join(f"    // padding line {i}: " + ("x" * 60) for i in range(90))
+    sig_src = (
+        "pub fn verify() -> bool { true }\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        f"{padding}\n"
+        "    #[test]\n"
+        "    fn test_aggregate_duplicate_signature() {\n"
+        '        assert_eq!(agg.to_bytes(), <[u8; 96]>::from_hex("a1cca6540a4a06d096cb5b5fc76af5fd099476e70b623b8c6e4cf02ffde94fc0f75f4e17c67a9e350940893306798a3519368b02dc3464b7270ea4ca233cfa85a38da9e25c9314e81270b54d1e773a2ec5c3e14c62dac7abdebe52f4688310d3").unwrap());\n'
+        "    }\n"
+        "}\n"
+    )
+    sig_file = repo / "crates" / "chia-bls" / "src" / "signature.rs"
+    sig_file.write_text(sig_src, encoding="utf-8")
+    assert_line = next(i for i, l in enumerate(sig_src.splitlines(), 1) if "from_hex" in l)
+
+    # 1. BLS test hex assertion -> REFUTED_FP
+    r_sig = triage_draft_candidate(
+        draft_id="H1-CHIA_NETWORK-0CC45DC5",
+        program_handle="chia_network",
+        rule_id="PHI-HIPAA-PAN",
+        title="Exposed HIPAA PHI (PAN) in signature.rs",
+        cwe="CWE-359",
+        scanner="Module-22-PhiScanner",
+        file_path="crates/chia-bls/src/signature.rs",
+        line_number=assert_line,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_sig.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert r_sig.reason_code == "phi_crypto_hex_or_test_vector_fp"
+    assert r_sig.source_verified is True
+
+    # 2. Blockchain generator test fixture -> REFUTED_FP
+    r_fix = triage_draft_candidate(
+        draft_id="H1-CHIA_NETWORK-FIX01",
+        program_handle="chia_network",
+        rule_id="PHI-HIPAA-PAN",
+        title="Exposed HIPAA PHI (PAN) in pool-2-1-0.txt",
+        cwe="CWE-359",
+        scanner="Module-22-PhiScanner",
+        file_path="generator-tests/pool-2-1-0.txt",
+        line_number=12,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_fix.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert r_fix.reason_code == "phi_blockchain_test_fixture_fp"
+
+    # 3. Real production file leaking customer record (non-hex, non-test) -> PRESERVED
+    (repo / "src" / "billing").mkdir(parents=True)
+    (repo / "src" / "billing" / "export.py").write_text(
+        'PATIENT_RECORD = {"name": "Jane Doe", "ssn": "123-45-6789"}\n',
+        encoding="utf-8",
+    )
+    r_real_phi = triage_draft_candidate(
+        draft_id="H1-ACME-REALPHI",
+        program_handle="acme",
+        rule_id="PHI-HIPAA-SSN",
+        title="Exposed HIPAA PHI (SSN) in export.py",
+        cwe="CWE-359",
+        scanner="Module-22-PhiScanner",
+        file_path="src/billing/export.py",
+        line_number=1,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_real_phi.verdict == TRIAGE_VERDICT_PASSED_NEEDS_LIVE_POC
+
+    # 4. Stale SQLite ticket with trailing `:line` suffix (`signature.rs:819`) -> cleanly transitioned
+    h1_dir = tmp_path / "h1_sql"
+    porter = HackerOnePorter(output_dir=str(h1_dir))
+    camp = HackerOneCampaign(
+        handle="chia_network",
+        name="Chia Network",
+        url="https://hackerone.com/chia_network",
+        submit_url="https://hackerone.com/chia_network/reports/new",
+    )
+    sig_draft = build_hackerone_report_draft(
+        {
+            "rule_id": "PHI-HIPAA-PAN",
+            "title": "Exposed HIPAA PHI (PAN) in signature.rs",
+            "severity": "HIGH",
+            "cwe": "CWE-359",
+            "scanner": "Module-22-PhiScanner",
+            "epistemic_status": EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "poe_level": 2,
+            "file_path": "signature.rs",
+            "line_number": 819,
+            "evidence": "a1cca6540a4a06d096cb5b5fc76af5fd",
+        },
+        camp,
+        enable_intelligent_llm=False,
+    )
+    sig_draft.asset_identifier = "signature.rs:819"
+    porter.ticket_store.upsert_draft(sig_draft, state="needs_live_poc")
+    res_sql = triage_stale_sql_tickets(
+        porter.ticket_store,
+        program_handle="chia_network",
+        search_repos=[repo],
+    )
+    assert res_sql["transitioned"] == 1
+    row = porter.ticket_store.get_ticket(sig_draft.draft_id)
+    assert row is not None and row["state"] == "informative_prevented"

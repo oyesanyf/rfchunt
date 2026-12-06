@@ -125,6 +125,63 @@ _ENOENT_DEFAULT_CATCH_RX = re.compile(
 )
 
 
+# Crypto-hex & test-vector PHI false-positive patterns (e.g. 96-byte BLS signatures / hashes triggering Luhn PAN checks)
+_PHI_CRYPTO_HEX_LITERAL_RX = re.compile(
+    r'(?:\bfrom_hex\s*\(\s*"[0-9a-fA-F]{32,}"|\bhex!\s*\(\s*"[0-9a-fA-F]{32,}"|["\'][0-9a-fA-F]{64,}["\']|0x[0-9a-fA-F]{32,})',
+)
+_PHI_BLOCKCHAIN_FIXTURE_PATH_RX = re.compile(
+    r"(?:^|/)(?:generator[-_]tests?|pool-\d|block-[0-9a-f]{6,})|\.clsp$",
+    re.IGNORECASE,
+)
+_PHI_CRYPTO_RUST_BASENAME_RX = re.compile(
+    r"(?:^|/)(?:signature|pubkey|public_key|secret_key|bls|hash|tree_hash|merkle|spend|coin|program|allocator|serde)[^/]*\.rs$",
+    re.IGNORECASE,
+)
+_RUST_TEST_ATTR_RX = re.compile(
+    r"^\s*#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test|rstest)\b",
+)
+
+
+def _is_inside_rust_test(lines: List[str], line_number: int) -> bool:
+    """Returns True if 1-indexed `line_number` lies inside a Rust `#[cfg(test)]`, `#[test]`, or `#[rstest]` block."""
+    if not lines:
+        return False
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+
+    # 1. Nearby #[test] / #[rstest] / #[cfg(test)] attribute on enclosing test function (within 60 lines above)
+    for back in range(idx, max(-1, idx - 60), -1):
+        if _RUST_TEST_ATTR_RX.search(lines[back]):
+            return True
+
+    # 2. Enclosing `#[cfg(test)] mod ... { ... }` module tracking brace nesting from top of file
+    in_cfg_test_pending = False
+    test_mod_depth: Optional[int] = None
+    brace_depth = 0
+    for i in range(idx + 1):
+        ln = lines[i]
+        stripped = ln.strip()
+        if re.match(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\]", stripped):
+            in_cfg_test_pending = True
+        opens = ln.count("{")
+        closes = ln.count("}")
+        if in_cfg_test_pending and ("mod " in stripped or "fn " in stripped) and opens > 0:
+            test_mod_depth = brace_depth + 1
+            in_cfg_test_pending = False
+        brace_depth = max(0, brace_depth + opens - closes)
+        if test_mod_depth is not None and brace_depth < test_mod_depth:
+            test_mod_depth = None
+    return test_mod_depth is not None
+
+
+def _split_asset_path_and_line(asset: str) -> Tuple[str, int]:
+    """Splits `<path>:<line>` into `(path, line_number)` without corrupting Windows drive letters."""
+    raw = str(asset or "").strip()
+    m = re.match(r"^(.+?):(\d+)$", raw)
+    if m:
+        return m.group(1).strip(), max(1, int(m.group(2)))
+    return raw, 1
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -344,15 +401,13 @@ def _analyze_rust_panic(lines: List[str], line_number: int) -> Tuple[bool, str, 
             f"Line {line_number} (`{target_line.strip()[:120]}`) is idiomatic Rust Mutex/RwLock poison propagation, not an attacker-triggerable panic.",
         )
 
-    # Check if inside #[cfg(test)] module
-    if re.search(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", prefix_text):
-        last_cfg = max(m.start() for m in re.finditer(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", prefix_text))
-        if len(prefix_text) - last_cfg < 4000:
-            return (
-                True,
-                "rust_test_only_panic",
-                f"Line {line_number} resides inside a `#[cfg(test)]` test module, not production code.",
-            )
+    # Check if inside #[cfg(test)] module or #[test] / #[rstest] function
+    if _is_inside_rust_test(lines, int(line_number or 1)):
+        return (
+            True,
+            "rust_test_only_panic",
+            f"Line {line_number} resides inside a Rust `#[cfg(test)]`/`#[test]` test block, not production code.",
+        )
 
     # Structurally balanced ParseOp stack invariant (e.g. clvm_rs src/serde/de.rs):
     # ops initialized with 1 SExp; Cons branch pushes Cons + 2 SExps; each SExp pushes 1 value;
@@ -638,6 +693,44 @@ def triage_draft_candidate(
             excerpt=excerpt,
             src_verified=src_verified,
         )
+
+    # 10. Crypto hex test vectors / Rust #[cfg(test)] assertions / blockchain fixtures triggering PHI-HIPAA-* rules
+    checks_run.append("phi_crypto_hex_or_test_fixture_check")
+    is_phi_claim = bool(
+        rule_up.startswith("PHI-")
+        or cwe_up == "CWE-359"
+        or "phiscanner" in scanner_low
+        or "phi" in scanner_low
+        or "hipaa phi" in title_low
+    )
+    if not is_runtime_proven and is_phi_claim:
+        if _PHI_BLOCKCHAIN_FIXTURE_PATH_RX.search(low_path):
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                "phi_blockchain_test_fixture_fp",
+                f"`{norm_path}:{line_number}` is a blockchain/generator test fixture whose numeric amounts/hashes falsely match PHI/PAN regexes.",
+                excerpt=excerpt,
+                src_verified=src_verified,
+            )
+        if src_lines is not None:
+            l_idx = max(0, min(len(src_lines) - 1, int(line_number or 1) - 1))
+            target_ln = src_lines[l_idx]
+            win_txt = "\n".join(src_lines[max(0, l_idx - 3) : min(len(src_lines), l_idx + 4)])
+            in_rust_test = low_path.endswith(".rs") and _is_inside_rust_test(src_lines, int(line_number or 1))
+            has_crypto_hex = bool(_PHI_CRYPTO_HEX_LITERAL_RX.search(target_ln) or _PHI_CRYPTO_HEX_LITERAL_RX.search(win_txt))
+            if in_rust_test or has_crypto_hex:
+                return _reject(
+                    TRIAGE_VERDICT_REFUTED_FP,
+                    "informative_prevented",
+                    "phi_crypto_hex_or_test_vector_fp",
+                    (
+                        f"Source inspection of `{norm_path}:{line_number}` confirmed a cryptographic hex literal "
+                        f"or Rust test assertion (`in_rust_test={in_rust_test}`, `crypto_hex={has_crypto_hex}`), not real HIPAA PHI."
+                    ),
+                    excerpt=excerpt,
+                    src_verified=True,
+                )
 
     # Passed all deterministic refutation checks!
     if is_runtime_proven and bool(submission_eligible):
@@ -926,14 +1019,30 @@ def triage_stale_sql_tickets(
             evaluated += 1
             title = str(row.get("title") or "")
             asset = str(row.get("asset_identifier") or "")
+            asset_path, asset_line = _split_asset_path_and_line(asset)
+            md_path = str(row.get("local_markdown_path") or "")
+            if md_path and Path(md_path).is_file():
+                try:
+                    md_meta = parse_markdown_draft_metadata(md_path)
+                    if md_meta.get("file_path"):
+                        asset_path = str(md_meta["file_path"])
+                        asset_line = int(md_meta.get("line_number") or asset_line)
+                except Exception:
+                    pass
+            asset_norm = asset_path.replace("\\", "/")
             rule_id = str(row.get("source_rule_id") or "")
             cwe = str(row.get("weakness_cwe") or "")
             scanner = str(row.get("source_scanner") or "")
             ep = str(row.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value)
-            # 1. Catch legacy test-fixture / blockchain-hash PHI false-positive tickets
-            if phi_fixture_rx.search(title) and (
-                fixture_file_rx.search(asset.replace("\\", "/"))
-                or asset.lower().endswith((".rs", ".txt", ".hex", ".clsp"))
+            # 1. Catch legacy test-fixture / blockchain-hash / crypto-hex PHI false-positive tickets
+            if (
+                str(ep).strip().upper() != EpistemicStatus.PROVEN_RUNTIME.value
+                and phi_fixture_rx.search(title)
+                and (
+                    fixture_file_rx.search(asset_norm)
+                    or asset_norm.lower().endswith((".txt", ".hex", ".clsp"))
+                    or _PHI_CRYPTO_RUST_BASENAME_RX.search(asset_norm)
+                )
             ):
                 try:
                     ticket_store.transition_state(
@@ -955,8 +1064,8 @@ def triage_stale_sql_tickets(
                 title=title,
                 cwe=cwe,
                 scanner=scanner,
-                file_path=asset,
-                line_number=1,
+                file_path=asset_path,
+                line_number=asset_line,
                 epistemic_status=ep,
                 submission_eligible=False,
                 search_repos=search_repos,
