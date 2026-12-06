@@ -842,6 +842,8 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--swarm-workers", dest="swarm_workers", type=int, default=0, help="Requested Swarm worker concurrency for --autohunt --swarm (0 = auto-size by adaptive RAM tier; dynamically capped at 1 on constrained <=12 GB hosts)")
     parser.add_argument("--swarm-config", dest="swarm_dispatch_config", type=str, default=None, help="Optional Cairn-style swarm_dispatch.yaml file whose validated target repositories are imported into --autohunt --swarm")
     parser.add_argument("--heartbeat-interval", dest="heartbeat_interval_sec", type=float, default=30.0, help="Seconds between periodic live status heartbeat prints & status snapshot refreshes during --autohunt (default: 30.0; 0 disables)")
+    parser.add_argument("--no-eager-drafts", dest="no_eager_drafts", action="store_true", default=False, help="Disable fast-first DeepAudit+PoE ordering and immediate per-stage local Markdown draft creation during --autohunt")
+    parser.add_argument("--strict-draft-epistemic", dest="strict_draft_epistemic", action="store_true", default=False, help="Only write local HackerOne drafts for PROVEN_RUNTIME / PROVEN_STATIC_INVARIANT findings (disables staging HIGH/CRITICAL independent-oracle UNRESOLVED static findings as local `needs_live_poc` review drafts)")
     parser.add_argument("--reclaim-memory", dest="reclaim_memory", action="store_true", default=False, help="Inspect adaptive host RAM/VRAM tier and run multi-stage auto-free-memory reclamation (GC + OS trim + SQLite shrink + optional Ollama keep_alive=0 unload)")
 
     # Intelligent Native-First Zero-Skip Ensemble (--ensemble) & N-Model Hybrid ModelFusion Flags

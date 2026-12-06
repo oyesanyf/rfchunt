@@ -344,6 +344,12 @@ class MissionControlOrchestrator:
             submission_mode=sub_mode,
             pre_authorized_submit=pre_auth,
             delivery_mode=delivery_mode,
+            eager_drafts=_parse_bool_flag(body.get("eager_drafts"), True, field_name="eager_drafts"),
+            stage_unresolved_local_drafts=_parse_bool_flag(
+                body.get("stage_unresolved_local_drafts"),
+                True,
+                field_name="stage_unresolved_local_drafts",
+            ),
             max_cycles=_parse_int_field(body.get("max_cycles"), 0, field_name="max_cycles"),
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,

@@ -1278,12 +1278,18 @@ def filter_eligible_findings(
     policy_rules: Optional[HackerOnePolicyRules] = None,
     strict_epistemic: bool = True,
     enforce_signal_filter: bool = True,
+    allow_unresolved_local_drafts: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Strict HackerOne Code-of-Conduct Anti-Slop, 4-State Epistemic & Signal Protection Gate:
       - Enforces the 4-state Epistemic Lattice (`engine/epistemic_state.py`): rejects `REFUTED`,
-        `UNRESOLVED`, `LLM_HEURISTIC`, multi-LLM correlated-only claims lacking an independent
-        oracle, and spoofed `PROVEN_*` labels without independent oracles.
+        `LLM_HEURISTIC`, multi-LLM correlated-only claims lacking an independent oracle, and
+        spoofed `PROVEN_*` labels without independent oracles.
+      - Rejects `UNRESOLVED` findings by default (`allow_unresolved_local_drafts=False`).
+        When `allow_unresolved_local_drafts=True`, `HIGH`/`CRITICAL` `DETERMINISTIC_STATIC`
+        findings backed by `>= 1` non-LLM independent oracle may be staged as local
+        `needs_live_poc` review drafts while preserving honest `epistemic_status="UNRESOLVED"`
+        (and remaining strictly blocked from submission by `evaluate_hackerone_submission_violations`).
       - Rejects Lane 3 `SPECULATIVE_HYPOTHESIS` findings (unverified ARTEX/PromptSmuggler leads).
       - Rejects HackerOne Safe Harbor exclusions (DoS/DDoS/ReDoS, social engineering) and
         standard non-qualifying low-signal categories (missing headers, self-XSS, SPF/DMARC,
@@ -1318,7 +1324,8 @@ def filter_eligible_findings(
             rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_speculative_hypothesis_lane3"})
             continue
 
-        # 1. Strict 4-State Epistemic Lattice Gate (blocks REFUTED, UNRESOLVED, flaky <100% repro, LLM-only consensus)
+        # 1. Strict 4-State Epistemic Lattice Gate (blocks REFUTED, flaky <100% repro, LLM-only consensus,
+        #    and UNRESOLVED unless explicitly staging local `needs_live_poc` review drafts with >=1 independent oracle)
         resolved_epistemic = ""
         if strict_epistemic:
             existing_j = raw.get("status_justification") if isinstance(raw.get("status_justification"), dict) else {}
@@ -1326,7 +1333,7 @@ def filter_eligible_findings(
             ver_status = str(raw.get("verification_status") or raw.get("verdict") or "").strip().upper()
             z3_status = str(raw.get("z3_status") or "").strip().lower()
             poe_ver_status = str(raw.get("poe_verification_status") or "").strip().lower()
-            indep_oracles, corr_oracles = _extract_oracles_from_finding(raw)
+            indep_oracles, corr_oracles = _extract_oracles_from_finding({**raw, "evidence_lane": lane})
 
             if (
                 raw_ep == EpistemicStatus.REFUTED.value
@@ -1342,17 +1349,21 @@ def filter_eligible_findings(
                 rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_flaky_reproduction"})
                 continue
 
-            if raw_ep == EpistemicStatus.UNRESOLVED.value or ver_status in _UNRESOLVED_VERIFICATION_STATUSES:
-                rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_unresolved"})
-                continue
-
             if lane == "LLM_HEURISTIC" or raw.get("llm_only") is True or (corr_oracles and not indep_oracles):
                 rejected.append(
                     {"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_llm_only_no_independent_oracle"}
                 )
                 continue
 
-            if raw_ep in (EpistemicStatus.PROVEN_RUNTIME.value, EpistemicStatus.PROVEN_STATIC_INVARIANT.value):
+            if raw_ep == EpistemicStatus.UNRESOLVED.value or ver_status in _UNRESOLVED_VERIFICATION_STATUSES:
+                if allow_unresolved_local_drafts and lane == "DETERMINISTIC_STATIC" and bool(indep_oracles):
+                    # Preserve honest UNRESOLVED epistemic label for local `needs_live_poc` review drafts;
+                    # submission gate still strictly blocks submission until Level 3 runtime PoC is proven.
+                    resolved_epistemic = EpistemicStatus.UNRESOLVED.value
+                else:
+                    rejected.append({"rule_id": raw.get("rule_id"), "reason": "rejected_epistemic_unresolved"})
+                    continue
+            elif raw_ep in (EpistemicStatus.PROVEN_RUNTIME.value, EpistemicStatus.PROVEN_STATIC_INVARIANT.value):
                 # Enforce the Lean 4 hard cap + strict 100% reproducibility: PROVEN_* MUST have >=1 non-LLM independent oracle
                 checked = attach_epistemic_metadata(
                     dict(raw),
@@ -1441,11 +1452,32 @@ def filter_eligible_findings(
             }
         )
 
+    _ep_sort_rank = {
+        EpistemicStatus.PROVEN_RUNTIME.value: 0,
+        EpistemicStatus.PROVEN_STATIC_INVARIANT.value: 1,
+        EpistemicStatus.UNRESOLVED.value: 2,
+    }
+    _high_signal_code_scanners = (
+        "verificationinversion",
+        "deeprepoaudit",
+        "semgrep",
+        "mantis",
+        "aiscan",
+        "arxiv",
+        "last30days",
+        "codeql",
+    )
     eligible.sort(
         key=lambda f: (
-            0 if f.get("epistemic_status") == EpistemicStatus.PROVEN_RUNTIME.value else 1,
+            _ep_sort_rank.get(str(f.get("epistemic_status") or "").upper(), 3),
             0 if f.get("evidence_lane") == "VERIFIED_EXPLOIT" else 1,
             -_SEVERITY_RANK.get(str(f.get("severity") or "low").lower(), 0),
+            0
+            if (
+                bool(f.get("z3_witness"))
+                or any(tok in str(f.get("scanner") or "").lower() for tok in _high_signal_code_scanners)
+            )
+            else 1,
             str(f.get("rule_id") or ""),
         )
     )
@@ -3282,6 +3314,7 @@ class HackerOnePorter:
         save_draft_on_site: bool = False,
         strict_epistemic: bool = True,
         enforce_signal_filter: bool = True,
+        allow_unresolved_local_drafts: bool = False,
         cash_tune: bool = True,
         stride_model: Optional[Dict[str, Any]] = None,
         allow_network_dup_check: bool = False,
@@ -3342,15 +3375,18 @@ class HackerOnePorter:
         ledger = self._load_ledger()
         submitted_fps = set(ledger.get("submitted_fingerprints") or [])
         submitted_fps.update(self.ticket_store.get_tracked_fingerprints())
+        final_report_cap = max(1, int(max_reports or 5))
+        filter_pool_cap = max(final_report_cap * 6, 25) if cash_tune else final_report_cap
         eligible, rejected = filter_eligible_findings(
             findings,
             min_severity=effective_min_sev,
-            max_reports=max_reports,
+            max_reports=filter_pool_cap,
             submitted_fingerprints=sorted(submitted_fps),
             program_handle=campaign.handle,
             policy_rules=rules_obj,
             strict_epistemic=strict_epistemic,
             enforce_signal_filter=enforce_signal_filter,
+            allow_unresolved_local_drafts=allow_unresolved_local_drafts,
         )
 
         # Precision STRIDE + Cash EV calibration pass
@@ -3426,13 +3462,14 @@ class HackerOnePorter:
                         )
                     continue
                 cash_filtered.append((f_item, ev_dict))
-            # Rank remaining drafts strictly by Cash EV descending
+            # Rank remaining drafts strictly by Cash EV descending and enforce requested max_reports cap
             cash_filtered.sort(
                 key=lambda pair: (
                     0 if bool(((pair[1] or {}).get("runtime_poc") or {}).get("poc_verified_runtime")) else 1,
                     -float((pair[1] or {}).get("cash_ev_usd") or 0.0),
                 )
             )
+            cash_filtered = cash_filtered[:final_report_cap]
         else:
             cash_filtered = [(f_item, None) for f_item in eligible]
 
@@ -3474,12 +3511,14 @@ class HackerOnePorter:
                 target_boundary = str(sv.get("target_boundary") or "")
                 dup_status = str(dr.get("status") or "")
                 poc_cmd = str(rp.get("recommended_command") or "")
-                if not draft.poc_verified_runtime:
+                if draft.epistemic_status == EpistemicStatus.UNRESOLVED.value or not draft.poc_verified_runtime:
                     ticket_state = "needs_live_poc"
                 elif eff_cool_off:
                     ticket_state = "held_cool_off"
                 else:
                     ticket_state = "ready_to_submit"
+            elif draft.epistemic_status == EpistemicStatus.UNRESOLVED.value:
+                ticket_state = "needs_live_poc"
 
             # Evaluate zero-violation pre-submit gate on every created draft
             raw_ps_verdict = str(
@@ -3512,6 +3551,13 @@ class HackerOnePorter:
                     if eff_cool_off
                     else ""
                 )
+                unresolved_banner = (
+                    "> **[LOCAL REVIEW DRAFT — NEEDS LIVE RUNTIME PoC]**: Static independent-oracle candidate "
+                    "(`epistemic_status=UNRESOLVED`). Blocked from automated HackerOne submission by the "
+                    "14-check Zero-Violation Gate until a deterministic Level 3 live runtime PoC is attached.\n\n"
+                    if draft.epistemic_status == EpistemicStatus.UNRESOLVED.value
+                    else ""
+                )
                 cash_meta_lines = (
                     f"- **Cash EV / Expected Payout**: `${draft.cash_ev_usd:.2f}` (gross `${draft.expected_payout_usd:.2f}`, "
                     f"`p_valid={draft.p_valid:.2f}`, `p_dup={draft.p_duplicate:.2f}`, route=`{draft.recommended_route}`)\n"
@@ -3527,6 +3573,7 @@ class HackerOnePorter:
                 md_doc = (
                     f"# {draft.title}\n\n"
                     f"{cool_off_banner}"
+                    f"{unresolved_banner}"
                     f"- **HackerOne Program**: `{draft.program_handle}` ({draft.submit_url})\n"
                     f"- **Severity**: `{draft.severity_rating.upper()}`\n"
                     f"- **Weakness**: `{draft.weakness_cwe}`\n"

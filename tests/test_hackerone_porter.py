@@ -1603,5 +1603,80 @@ def test_intelligent_draft_runtime_proven_summary_when_poe_level_3(tmp_path: Pat
     assert gate.violation_count == 0
 
 
+def test_allow_unresolved_local_drafts_opt_in_keeps_submission_gate_fail_closed(tmp_path: Path) -> None:
+    findings = [
+        {
+            "rule_id": "UNRES-DET-01",
+            "title": "Unauthenticated remote command sink in RPC handler",
+            "severity": "HIGH",
+            "cwe": "CWE-78",
+            "scanner": "DeepRepoAudit-TrustBoundary",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "epistemic_status": "UNRESOLVED",
+            "file_path": "src/rpc/handler.py",
+            "line_number": 42,
+            "description": "Remote request parameter reaches subprocess shell sink across network trust boundary.",
+            "evidence": "subprocess.run(req_cmd, shell=True)",
+        },
+        {
+            "rule_id": "UNRES-LLM-01",
+            "title": "LLM hunch without independent oracle",
+            "severity": "CRITICAL",
+            "cwe": "CWE-287",
+            "scanner": "ModelFusion",
+            "evidence_lane": "LLM_HEURISTIC",
+            "epistemic_status": "UNRESOLVED",
+            "correlated_oracles": ["llm_qwen2.5"],
+            "file_path": "src/rpc/handler.py",
+            "line_number": 50,
+            "evidence": "llm guess",
+        },
+        {
+            "rule_id": "REFUTED-DET-01",
+            "title": "Refuted finding",
+            "severity": "CRITICAL",
+            "cwe": "CWE-89",
+            "scanner": "SemgrepOSS",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "epistemic_status": "REFUTED",
+            "file_path": "src/rpc/handler.py",
+            "line_number": 60,
+            "evidence": "sanitized",
+        },
+    ]
+
+    # Default (allow_unresolved_local_drafts=False): strictly rejects UNRESOLVED
+    el_def, rej_def = filter_eligible_findings(findings, program_handle="example-bounty")
+    assert el_def == []
+    assert {r["rule_id"]: r["reason"] for r in rej_def}["UNRES-DET-01"] == "rejected_epistemic_unresolved"
+
+    # Opt-in (allow_unresolved_local_drafts=True): stages deterministic independent-oracle UNRESOLVED only
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_unres"))
+    res = porter.port_findings(
+        findings,
+        program_handle="example-bounty",
+        allow_unresolved_local_drafts=True,
+        enable_intelligent_llm=False,
+        dry_run=False,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert res["eligible_drafts_count"] == 1
+    assert res["zero_violation_drafts_count"] == 0
+    draft = res["drafts"][0]
+    assert draft["source_rule_id"] == "UNRES-DET-01"
+    assert draft["epistemic_status"] == "UNRESOLVED"
+    assert draft["submission_eligible"] is False
+    v_codes = {v["code"] for v in draft["submission_violations"]}
+    assert "epistemic_not_proven" in v_codes
+    assert "missing_live_runtime_poc" in v_codes
+    md_path = Path(draft["markdown_path"])
+    assert md_path.is_file()
+    md_txt = md_path.read_text(encoding="utf-8")
+    assert "[LOCAL REVIEW DRAFT — NEEDS LIVE RUNTIME PoC]" in md_txt
+    tk = porter.ticket_store.get_ticket(draft["draft_id"])
+    assert tk is not None and tk["state"] == "needs_live_poc"
+
+
+
 
 

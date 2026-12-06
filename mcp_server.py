@@ -1809,6 +1809,8 @@ class TerminatorMCPServer:
                         "swarm_dispatch_config": {"type": "string", "description": "Optional path to a validated swarm_dispatch.yaml target config"},
                         "swarm_board_enabled": {"type": "boolean", "default": True},
                         "heartbeat_interval_sec": {"type": "number", "default": 30.0, "description": "Periodic live status heartbeat interval in seconds (0 disables)"},
+                        "eager_drafts": {"type": "boolean", "default": True, "description": "Run fast DeepAudit+PoE first and flush local Markdown drafts immediately after each scan stage"},
+                        "stage_unresolved_local_drafts": {"type": "boolean", "default": True, "description": "Stage HIGH/CRITICAL deterministic independent-oracle UNRESOLVED findings as local `needs_live_poc` review drafts (submission gate remains fail-closed)"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
                     },
@@ -1864,6 +1866,8 @@ class TerminatorMCPServer:
                         "swarm_dispatch_config": {"type": "string", "description": "Optional path to a validated swarm_dispatch.yaml target config"},
                         "swarm_board_enabled": {"type": "boolean", "default": True},
                         "heartbeat_interval_sec": {"type": "number", "default": 30.0, "description": "Periodic live status heartbeat interval in seconds (0 disables)"},
+                        "eager_drafts": {"type": "boolean", "default": True, "description": "Run fast DeepAudit+PoE first and flush local Markdown drafts immediately after each scan stage"},
+                        "stage_unresolved_local_drafts": {"type": "boolean", "default": True, "description": "Stage HIGH/CRITICAL deterministic independent-oracle UNRESOLVED findings as local `needs_live_poc` review drafts (submission gate remains fail-closed)"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": False},
                     },
@@ -4455,6 +4459,8 @@ class TerminatorMCPServer:
         swarm_board_enabled = bool(self._parse_strict_bool(args, "swarm_board_enabled", True))
         raw_hb = self._parse_strict_float(args, "heartbeat_interval_sec", 30.0, min_val=0.0)
         heartbeat_interval_sec = 30.0 if raw_hb is None else float(raw_hb)
+        eager_drafts = bool(self._parse_strict_bool(args, "eager_drafts", True))
+        stage_unresolved_local_drafts = bool(self._parse_strict_bool(args, "stage_unresolved_local_drafts", True))
         out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
 
         if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
@@ -4495,6 +4501,8 @@ class TerminatorMCPServer:
             submission_mode=sub_mode,
             pre_authorized_submit=pre_auth,
             delivery_mode=delivery_mode,
+            eager_drafts=eager_drafts,
+            stage_unresolved_local_drafts=stage_unresolved_local_drafts,
             max_cycles=max_cycles,
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,

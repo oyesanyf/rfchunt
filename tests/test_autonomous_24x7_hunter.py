@@ -3360,3 +3360,286 @@ def test_autohunt_swarm_mode_adaptive_ram_cap_parallel_dispatch_board_and_period
     assert mcp_plan["swarm"]["enabled"] is True
     assert mcp_plan["swarm"]["effective_workers"] == 2
     assert mcp_plan["heartbeat_interval_sec"] == 15.0
+
+
+def test_eager_drafts_created_before_unified_scan_and_unresolved_safety_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies all eager-draft guarantees & epistemic fail-closed invariants:
+      1. On real repo scans with `eager_drafts=True`, fast Deep Trust-Boundary Audit runs FIRST
+         and flushes local Markdown drafts (`reports/hackerone/*.md`) BEFORE `run_unified_all_scans`
+         even starts, emitting `[AUTOHUNT C#1 | DRAFT_CREATED]` live progress lines.
+      2. Earlier `UNRESOLVED` local review drafts never starve a later `PROVEN_RUNTIME` exploit.
+      3. `stage_unresolved_local_drafts=True` stages `HIGH`/`CRITICAL` deterministic independent-oracle
+         `UNRESOLVED` findings as local `needs_live_poc` drafts with explicit banner, while:
+           - NEVER spoofing `PROVEN_*`,
+           - NEVER passing `evaluate_hackerone_submission_violations` or auto-submitting even under
+             `auto_submit_clean` + `pre_authorized_submit=True`,
+           - NEVER falsely tripping `local_zero_violation_gate_spike` on expected missing-PoC drafts,
+           - STILL hard-rejecting `REFUTED`, `LLM_HEURISTIC`, correlated-only multi-LLM claims,
+             and `< HIGH` findings.
+      4. CLI (`--no-eager-drafts`, `--strict-draft-epistemic`) and MCP (`eager_drafts`,
+         `stage_unresolved_local_drafts`) parity.
+    """
+    import engine.deep_repo_audit as deep_audit_mod
+    import engine.mantis_integrator as mantis_mod
+
+    repo_fast = tmp_path / "fast_repo"
+    _init_git_repo(repo_fast, "src/wallet_rpc.py", "def handle_rpc(req):\n    return req\n")
+    h1_dir = tmp_path / "h1_eager"
+
+    call_order: List[str] = []
+    drafts_on_disk_when_unified_started: List[str] = []
+    progress_lines: List[str] = []
+
+    def _fake_deep_audit(repo_path: str, **_kw: Any) -> Dict[str, Any]:
+        call_order.append("deep_audit")
+        return {
+            "status": "completed",
+            "findings": [
+                {
+                    "rule_id": "TB-FAST-AUTH-BYPASS",
+                    "severity": "HIGH",
+                    "cwe": "CWE-287",
+                    "category": "web_rpc_controller_boundary",
+                    "file_path": str(Path(repo_path) / "src" / "wallet_rpc.py"),
+                    "line_number": 1,
+                    "title": "Unauthenticated RPC handler allows remote state mutation",
+                    "description": "Remote HTTP RPC endpoint mutates wallet state without validating caller token across network boundary.",
+                    "evidence": "def handle_rpc(req): return req",
+                    "remediation": "Enforce constant-time bearer token check before dispatching RPC.",
+                    "scanner": "DeepRepoAudit-TrustBoundary",
+                }
+            ],
+        }
+
+    def _fake_unified_scan(**kw: Any) -> Dict[str, Any]:
+        call_order.append("unified_scan")
+        if h1_dir.exists():
+            drafts_on_disk_when_unified_started.extend(sorted(p.name for p in h1_dir.glob("*.md")))
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    "RUNTIME-LATE-001",
+                    str(Path(kw["repo"]) / "src" / "wallet_rpc.py"),
+                    2,
+                    "Verified Remote Auth Bypass in Wallet RPC",
+                    severity="CRITICAL",
+                    cwe="CWE-287",
+                )
+            ],
+            "deterministic_static_findings": [],
+        }
+
+    monkeypatch.setattr(deep_audit_mod, "run_trust_boundary_review", _fake_deep_audit)
+    monkeypatch.setattr(mantis_mod, "run_unified_all_scans", _fake_unified_scan)
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_eager"),
+        hackerone_output_dir=str(h1_dir),
+        programs=["chia_network"],
+        local_repos=[str(repo_fast)],
+        max_reports_per_cycle=1,  # Tight cap proves late PROVEN_RUNTIME is not starved by earlier UNRESOLVED draft
+        enable_deep_audit=True,
+        enable_poe_local_fallback=False,
+        eager_drafts=True,
+        stage_unresolved_local_drafts=True,
+        submission_mode="draft_only",
+        heartbeat_interval_sec=0.0,
+        dry_run=False,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        progress_fn=progress_lines.append,
+    )
+    c1 = hunter.run_once()
+    assert c1["status"] == "completed"
+    # Fast Deep Trust-Boundary Audit MUST run BEFORE slow unified scan!
+    assert call_order == ["deep_audit", "unified_scan"]
+    # Local Markdown draft MUST ALREADY exist on disk BEFORE unified scan even began!
+    assert len(drafts_on_disk_when_unified_started) == 1
+    assert "TB-FAST-AUTH-BYPASS" in drafts_on_disk_when_unified_started[0]
+    first_md_text = (h1_dir / drafts_on_disk_when_unified_started[0]).read_text(encoding="utf-8")
+    assert "[LOCAL REVIEW DRAFT — NEEDS LIVE RUNTIME PoC]" in first_md_text
+    assert "`UNRESOLVED`" in first_md_text
+    assert "can_submit=False" in first_md_text
+
+    # Late PROVEN_RUNTIME finding ALSO got drafted (not starved by the earlier UNRESOLVED draft!)
+    assert c1["eager_drafts_created"] == 2
+    assert c1["eligible_drafts_count"] == 2
+    assert c1["zero_violation_drafts_count"] == 1
+    assert len(c1["draft_files_created"]) == 2
+    assert any("| DRAFT_CREATED]" in ln for ln in progress_lines)
+    st = hunter.get_status()
+    assert st["eager_drafts"] is True
+    assert st["stage_unresolved_local_drafts"] is True
+    assert len(st["recent_drafts"]) >= 2
+
+    # --- PART 2: UNRESOLVED local drafts NEVER submit & NEVER trip breaker; LLM/REFUTED still hard-rejected ---
+    repo_gate = tmp_path / "unresolved_gate_repo"
+    _init_git_repo(repo_gate, "src/auth.py", "def check(u):\n    return True\n")
+    submitted_calls: List[str] = []
+    porter2 = HackerOnePorter(output_dir=str(tmp_path / "h1_unresolved"))
+    porter2.api_client.submit_report_api = lambda draft, **kw: submitted_calls.append(draft.draft_id)  # type: ignore[method-assign]
+
+    def _unresolved_and_bad_scan(repo: str, **_kw: Any) -> Dict[str, Any]:
+        src_p = str(Path(repo) / "src" / "auth.py")
+        return {
+            "verified_exploits": [],
+            "deterministic_static_findings": [
+                {
+                    "rule_id": f"UNRES-AST-{idx}",
+                    "title": f"Unauthenticated SQL/Command Injection Sink #{idx} on External API",
+                    "severity": "HIGH",
+                    "cwe": "CWE-89",
+                    "file_path": src_p,
+                    "line_number": idx,
+                    "scanner": "SemgrepOSS",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "poe_level": 1,
+                    "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+                    "independent_oracles": ["semgrep_native"],
+                    "description": "Untrusted remote HTTP input reaches SQL sink without parameterization across trust boundary.",
+                    "evidence": f"cursor.execute(f'SELECT * FROM users WHERE id={{req_{idx}}}')",
+                    "remediation": "Use parameterized SQL queries.",
+                }
+                for idx in (1, 2, 3)
+            ]
+            + [
+                # MUST STILL BE REJECTED: REFUTED
+                {
+                    "rule_id": "BAD-REFUTED-1",
+                    "title": "Refuted SQLi",
+                    "severity": "CRITICAL",
+                    "cwe": "CWE-89",
+                    "file_path": src_p,
+                    "line_number": 10,
+                    "scanner": "SemgrepOSS",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "epistemic_status": EpistemicStatus.REFUTED.value,
+                    "independent_oracles": ["semgrep_native"],
+                    "evidence": "refuted",
+                },
+                # MUST STILL BE REJECTED: LLM_HEURISTIC / multi-LLM correlated-only without independent oracle
+                {
+                    "rule_id": "BAD-LLM-ONLY-1",
+                    "title": "LLM Guessed Auth Bypass",
+                    "severity": "CRITICAL",
+                    "cwe": "CWE-287",
+                    "file_path": src_p,
+                    "line_number": 11,
+                    "scanner": "ModelFusion",
+                    "evidence_lane": "LLM_HEURISTIC",
+                    "llm_only": True,
+                    "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+                    "correlated_oracles": ["llm_qwen2.5", "llm_deepseek"],
+                    "evidence": "llm hunch",
+                },
+                # MUST STILL BE REJECTED: MEDIUM severity (< HIGH floor)
+                {
+                    "rule_id": "BAD-MED-1",
+                    "title": "Medium Severity Static Note",
+                    "severity": "MEDIUM",
+                    "cwe": "CWE-200",
+                    "file_path": src_p,
+                    "line_number": 12,
+                    "scanner": "SemgrepOSS",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+                    "independent_oracles": ["semgrep_native"],
+                    "evidence": "medium note",
+                },
+            ],
+        }
+
+    cfg2 = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_unresolved"),
+        hackerone_output_dir=str(tmp_path / "h1_unresolved"),
+        programs=["chia_network"],
+        local_repos=[str(repo_gate)],
+        max_reports_per_cycle=5,
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        violation_breaker_threshold=3,
+        eager_drafts=True,
+        stage_unresolved_local_drafts=True,
+        heartbeat_interval_sec=0.0,
+        dry_run=False,
+    )
+    hunter2 = Autonomous24x7Hunter(
+        cfg2,
+        porter=porter2,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=_unresolved_and_bad_scan,
+    )
+    c2 = hunter2.run_once()
+    assert c2["status"] == "completed"
+    # Only the 3 HIGH independent-oracle UNRESOLVED findings become local review drafts
+    assert c2["eligible_drafts_count"] == 3
+    assert len(c2["draft_files_created"]) == 3
+    assert all("BAD-" not in p for p in c2["draft_files_created"])
+    # STRICT ZERO-VIOLATION SUBMISSION GUARANTEE: 0 clean, 0 submitted, never auto-submitted!
+    assert c2["zero_violation_drafts_count"] == 0
+    assert c2["submitted_count"] == 0
+    assert submitted_calls == []
+    assert c2["blocked_violations_count"] == 3
+    # Expected missing-PoC local review drafts do NOT falsely trip 24h breaker!
+    assert c2["violation_breaker_tripped"] is False
+    for bd in c2["blocked_drafts"]:
+        codes = {v["code"] for v in bd["violations"]}
+        assert "epistemic_not_proven" in codes
+        assert "missing_live_runtime_poc" in codes
+
+    # --- PART 3: CLI & MCP parity for eager_drafts & stage_unresolved_local_drafts ---
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    args_off = parse_swarm_arguments(
+        [
+            "--autohunt",
+            "--no-eager-drafts",
+            "--strict-draft-epistemic",
+            "--hackerone-program",
+            "chia_network",
+            "--output-dir",
+            str(tmp_path / "cli_off"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    plan_off = cmd_hunt_24x7(args_off, return_dict_only=True)
+    assert plan_off["eager_drafts"] is False
+    assert plan_off["stage_unresolved_local_drafts"] is False
+
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_eager.db")) as srv:
+        mcp_def = srv._execute_tool(
+            "run_autonomous_24x7_cycle",
+            {"programs": ["chia_network"], "output_dir": str(tmp_path / "mcp_e1"), "dry_run": True},
+        )
+        mcp_off = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "eager_drafts": False,
+                "stage_unresolved_local_drafts": False,
+                "output_dir": str(tmp_path / "mcp_e2"),
+                "dry_run": True,
+            },
+        )
+    assert mcp_def["eager_drafts"] is True
+    assert mcp_def["stage_unresolved_local_drafts"] is True
+    assert mcp_off["eager_drafts"] is False
+    assert mcp_off["stage_unresolved_local_drafts"] is False

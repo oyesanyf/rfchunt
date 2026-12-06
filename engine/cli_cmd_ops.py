@@ -2457,6 +2457,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         submission_mode=sub_mode,
         pre_authorized_submit=pre_auth,
         delivery_mode=delivery_mode,
+        eager_drafts=not bool(getattr(args, "no_eager_drafts", False)),
+        stage_unresolved_local_drafts=not bool(getattr(args, "strict_draft_epistemic", False)),
         max_cycles=int(getattr(args, "max_cycles", 0) or 0),
         cycle_interval_sec=cycle_interval_sec,
         submit_cooldown_sec=submit_cooldown_sec,
@@ -2507,7 +2509,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         print(
             f"  Swarm / Heartbeat  : enabled={sw.get('enabled')} ({sw.get('execution_mode')}, "
             f"workers={sw.get('effective_workers')}/{sw.get('tier_cap')}, capped_by_ram={sw.get('capped_by_ram')}) "
-            f"| heartbeat={result.get('heartbeat_interval_sec', 30.0)}s"
+            f"| heartbeat={result.get('heartbeat_interval_sec', 30.0)}s "
+            f"| eager_drafts={result.get('eager_drafts', True)} (unresolved_local={result.get('stage_unresolved_local_drafts', True)})"
         )
         print(f"  Surfaces           : {result.get('surfaces')}")
     else:
@@ -2517,7 +2520,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         recent = result.get("recent_cycles") or []
         last_cont = (recent[-1].get("continuation_decision") or {}) if recent and isinstance(recent[-1], dict) else {}
         print(f"  Cycles Executed    : {result.get('cycles_executed', 0)} (lifetime={st.get('cycles_completed', 0)})")
-        print(f"  Totals             : findings={st.get('total_findings', 0)} | clean={st.get('total_clean_drafts', 0)} | submitted={st.get('total_submitted', 0)} | blocked={st.get('total_blocked_violations', 0)}")
+        print(f"  Totals             : findings={st.get('total_findings', 0)} | drafts={st.get('total_drafts', 0)} | clean={st.get('total_clean_drafts', 0)} | submitted={st.get('total_submitted', 0)} | blocked={st.get('total_blocked_violations', 0)}")
         print(
             f"  Cooldown / Breaker : cooldown_active={cd.get('cooldown_active')} ({cd.get('cooldown_remaining_sec', 0)}s) "
             f"| violation_breaker={st.get('violation_breaker_tripped')} (rem={cd.get('violation_cooldown_remaining_sec', 0)}s)"

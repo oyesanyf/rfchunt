@@ -54,6 +54,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+from engine.epistemic_state import EpistemicStatus
 from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 from engine.hackerone_porter import (
     HackerOneAutonomousRunner,
@@ -446,6 +447,8 @@ class Autonomous24x7Config:
     pre_authorized_submit: bool = False
     delivery_mode: str = "api"  # api | browser
     require_runtime_poc: bool = True
+    eager_drafts: bool = True  # Run fast DeepAudit+PoE first and flush local Markdown drafts immediately after each stage
+    stage_unresolved_local_drafts: bool = True  # Stage HIGH/CRITICAL independent-oracle UNRESOLVED static leads as local `needs_live_poc` drafts (NEVER passes Zero-Violation submission gate)
 
     # 24/7 loop timing, cooldown & circuit breakers
     max_cycles: int = 0  # 0 = run continuously 24/7 until stop()
@@ -547,6 +550,8 @@ class CycleOutcome:
     har_findings_count: int = 0
     kitesurf_urls_crawled: int = 0
     eligible_drafts_count: int = 0
+    eager_drafts_created: int = 0
+    draft_files_created: List[str] = field(default_factory=list)
     zero_violation_drafts_count: int = 0
     submitted_count: int = 0
     queued_cooldown_count: int = 0
@@ -1286,6 +1291,7 @@ class Autonomous24x7Hunter:
         self._lock = threading.RLock()
         self._activity_lock = threading.Lock()
         self._activity_ring: List[Dict[str, Any]] = []
+        self._recent_draft_files: List[Dict[str, Any]] = []
         now_init = time.time()
         self._current_activity: Dict[str, Any] = {
             "cycle": 0,
@@ -1446,6 +1452,11 @@ class Autonomous24x7Hunter:
             return [{"line": ln} for ln in lines[-safe_limit:] if ln.strip()]
         except OSError:
             return []
+
+    def _get_recent_drafts(self, limit: int = 20) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(50, int(limit or 20)))
+        with self._activity_lock:
+            return [dict(item) for item in self._recent_draft_files[-safe_limit:]]
 
     def _interruptible_sleep(self, seconds: float) -> None:
         secs = max(0.0, float(seconds))
@@ -2340,6 +2351,8 @@ class Autonomous24x7Hunter:
             "auto_resume_after_violation_cooldown": bool(self.config.auto_resume_after_violation_cooldown),
             "violation_cooldown_sec": self.config.effective_violation_cooldown_sec,
             "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
+            "eager_drafts": bool(self.config.eager_drafts),
+            "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
             "swarm": self._get_swarm_status_payload(),
             "adaptive_memory_profile": mem_status["policy"],
             "live_memory_snapshot": mem_status["snapshot"],
@@ -2456,6 +2469,222 @@ class Autonomous24x7Hunter:
             "next_sleep_sec": round(max(0.0, float(next_sleep_sec)), 2),
         }
 
+    def _flush_eager_drafts(
+        self,
+        findings: Sequence[Dict[str, Any]],
+        *,
+        cycle_no: int,
+        program_handle: str,
+        repo_path: str,
+        commit_sha: str,
+        stage_label: str,
+        eager_ctx: Optional[Dict[str, Any]],
+    ) -> List[str]:
+        """
+        Eagerly converts high-signal findings from a completed scan stage into local Markdown
+        drafts (`reports/hackerone/*.md`) immediately — instead of waiting hours for every
+        heavy scanner in the cycle to finish.
+
+        Preserves all epistemic & submission safety invariants:
+          - Never mutates `seen_findings` SQLite rows prematurely (Phase 4 still owns lossless
+            cross-cycle accounting).
+          - Still filters HackerOne test-fixture PHI FPs and cross-cycle already-seen findings.
+          - Keeps `UNRESOLVED` local review drafts honestly labeled `UNRESOLVED` / `needs_live_poc`
+            so `evaluate_hackerone_submission_violations` continues to block automated submission
+            until Level 3 live runtime proof is attached.
+        """
+        if (
+            not self.config.eager_drafts
+            or self.config.dry_run
+            or not findings
+            or eager_ctx is None
+        ):
+            return []
+
+        lock = eager_ctx.get("lock")
+        if lock is None:
+            return []
+
+        created_paths: List[str] = []
+        created_records: List[Dict[str, Any]] = []
+
+        with lock:
+            default_repo_key = (
+                self.state_store._normalize_repo_key(repo_path) if repo_path else ""
+            )
+            flushed_map: Dict[str, str] = eager_ctx["flushed_dkey_ep"]
+            staged_map: Dict[
+                str,
+                Tuple[
+                    HackerOneReportDraft,
+                    Optional[HackerOneCampaign],
+                    Optional[HackerOnePolicyRules],
+                ],
+            ] = eager_ctx["staged_drafts"]
+
+            batch_items: List[Tuple[Dict[str, Any], str, str]] = []
+            for f in findings:
+                if not isinstance(f, dict):
+                    continue
+                if _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is not None:
+                    continue
+                f_repo = str(f.get("_autohunt_repo") or repo_path or "")
+                repo_key_cur = (
+                    self.state_store._normalize_repo_key(f_repo)
+                    if f_repo
+                    else default_repo_key
+                )
+                commit_sha_cur = str(f.get("_autohunt_commit_sha") or commit_sha or "")
+                dkey = _finding_dedup_key(program_handle, repo_key_cur, f)
+                cur_ep = str(
+                    f.get("epistemic_status")
+                    or ("PROVEN_RUNTIME" if f.get("poc_verified_runtime") else "UNRESOLVED")
+                )
+
+                if self.config.intelligent_continuation and self.config.dedup_seen_findings:
+                    prev_seen = self.state_store.get_seen_finding(dkey)
+                    if prev_seen is not None:
+                        prev_sup = str(prev_seen.get("suppressed_reason") or "")
+                        prev_sha = str(prev_seen.get("commit_sha") or "")
+                        prev_ep = str(prev_seen.get("epistemic_status") or "UNRESOLVED")
+                        same_git_commit = bool(commit_sha_cur and prev_sha == commit_sha_cur)
+                        upgraded = _epistemic_rank(cur_ep) > _epistemic_rank(prev_ep)
+                        if prev_sup or (same_git_commit and not upgraded):
+                            continue
+
+                prev_cycle_ep = flushed_map.get(dkey)
+                if prev_cycle_ep is not None and _epistemic_rank(cur_ep) <= _epistemic_rank(prev_cycle_ep):
+                    continue
+
+                batch_items.append((f, dkey, cur_ep))
+
+            if not batch_items:
+                return []
+
+            def _is_runtime_proven(item: Dict[str, Any]) -> bool:
+                return bool(
+                    str(item.get("epistemic_status") or "").strip().upper()
+                    == EpistemicStatus.PROVEN_RUNTIME.value
+                    or bool(item.get("poc_verified_runtime"))
+                    or (
+                        str(item.get("evidence_lane") or "").strip().upper() == "VERIFIED_EXPLOIT"
+                        and int(item.get("poe_level", 1) or 1) >= 3
+                    )
+                )
+
+            remaining_slots = max(0, int(self.config.max_reports_per_cycle) - len(staged_map))
+            if remaining_slots <= 0:
+                # Never allow earlier UNRESOLVED static drafts to starve a newly discovered PROVEN_RUNTIME exploit!
+                batch_items = [tup for tup in batch_items if _is_runtime_proven(tup[0])]
+                if not batch_items:
+                    return []
+                eff_max_reports = max(1, int(self.config.max_reports_per_cycle))
+            else:
+                eff_max_reports = remaining_slots
+
+            for _f_item, dk, ep in batch_items:
+                prev_ep = flushed_map.get(dk)
+                if prev_ep is None or _epistemic_rank(ep) > _epistemic_rank(prev_ep):
+                    flushed_map[dk] = ep
+
+            eff_cool_off = bool(eager_ctx.get("eff_cool_off", False))
+            eff_save_site_draft = bool(
+                self.config.save_draft_on_site and self._wait_for_human_fn is not None
+            )
+            try:
+                port_res = self.porter.port_findings(
+                    [tup[0] for tup in batch_items],
+                    program_handle=program_handle,
+                    min_severity=self.config.min_severity,
+                    max_reports=eff_max_reports,
+                    use_api=bool(self.config.use_api),
+                    use_browser=bool(eff_save_site_draft and self.config.use_browser),
+                    submit_api=False,
+                    submit_if_no_violations=False,
+                    hitl_approved=False,
+                    researcher_username=self.config.researcher_username,
+                    include_ai_disclosure=self.config.include_ai_disclosure,
+                    policy_text_override=self.config.policy_text_override,
+                    cool_off_mode=eff_cool_off,
+                    draft_only=eff_cool_off,
+                    save_draft_on_site=eff_save_site_draft,
+                    strict_epistemic=True,
+                    enforce_signal_filter=True,
+                    allow_unresolved_local_drafts=bool(self.config.stage_unresolved_local_drafts),
+                    cash_tune=True,
+                    dry_run=False,
+                    wait_for_human_fn=self._wait_for_human_fn,
+                    rl_priors=eager_ctx.get("rl_priors"),
+                    repo_path=repo_path or None,
+                    enable_intelligent_llm=False,
+                    _skip_pre_hunt_rl_sync=True,
+                )
+            except Exception as exc:
+                logger.debug("Eager draft flush skipped on %s (%s): %s", stage_label, repo_path, exc)
+                return []
+
+            allowed_d = set(HackerOneReportDraft.__dataclass_fields__.keys())
+            allowed_c = set(HackerOneCampaign.__dataclass_fields__.keys())
+            allowed_r = set(HackerOnePolicyRules.__dataclass_fields__.keys())
+            raw_camp = port_res.get("campaign") if isinstance(port_res.get("campaign"), dict) else {}
+            camp_obj = (
+                HackerOneCampaign(**{k: v for k, v in raw_camp.items() if k in allowed_c})
+                if raw_camp
+                else None
+            )
+            raw_rules = port_res.get("policy_rules") if isinstance(port_res.get("policy_rules"), dict) else {}
+            rules_obj = None
+            if raw_rules:
+                try:
+                    rules_obj = HackerOnePolicyRules(**{k: v for k, v in raw_rules.items() if k in allowed_r})
+                except TypeError:
+                    rules_obj = None
+
+            for raw_d in port_res.get("drafts") or []:
+                if not isinstance(raw_d, dict):
+                    continue
+                d_obj = HackerOneReportDraft(**{k: v for k, v in raw_d.items() if k in allowed_d})
+                staged_map[d_obj.draft_id] = (d_obj, camp_obj, rules_obj)
+                md_p = str(d_obj.markdown_path or "").strip()
+                if md_p:
+                    created_paths.append(md_p)
+                    if md_p not in eager_ctx["draft_files"]:
+                        eager_ctx["draft_files"].append(md_p)
+                created_records.append(
+                    {
+                        "draft_id": d_obj.draft_id,
+                        "program_handle": d_obj.program_handle,
+                        "title": d_obj.title,
+                        "severity": d_obj.severity_rating,
+                        "epistemic_status": d_obj.epistemic_status,
+                        "submission_eligible": bool(d_obj.submission_eligible),
+                        "markdown_path": md_p,
+                        "stage": stage_label,
+                        "cycle": cycle_no,
+                        "created_at": _utc_iso(self._clock()),
+                    }
+                )
+
+        if created_records:
+            with self._activity_lock:
+                self._recent_draft_files.extend(created_records)
+                if len(self._recent_draft_files) > 50:
+                    self._recent_draft_files = self._recent_draft_files[-50:]
+            names = [Path(p).name for p in created_paths[:5]] if created_paths else [r["draft_id"] for r in created_records[:5]]
+            self._emit_progress(
+                "DRAFT_CREATED",
+                (
+                    f"[{stage_label}] Created {len(created_records)} local draft(s) immediately -> "
+                    + ", ".join(names)
+                ),
+                cycle=cycle_no,
+                program=program_handle,
+                repo=repo_path,
+            )
+            self._write_status_snapshot()
+
+        return created_paths
+
     def _scan_single_repo_worker(
         self,
         *,
@@ -2466,10 +2695,15 @@ class Autonomous24x7Hunter:
         repo_path: str,
         commit_sha: str,
         include_repo_suffix: bool = False,
+        eager_ctx: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Executes one Swarm scout worker pass (unified multi-engine scan + optional Deep
-        Trust-Boundary Audit + optional local non-destructive PoE check) for a single repository.
+        Executes one Swarm scout worker pass for a single repository.
+
+        When `config.eager_drafts` is enabled on real scans (`_repo_scan_fn is None`), runs the
+        fast (~15-45s) Deep Trust-Boundary Audit + local PoE verification FIRST and immediately
+        flushes high-signal local Markdown drafts before starting the slower unified multi-engine
+        scan (which also flushes any newly discovered findings as soon as it completes).
         """
         resolved_repo = str(Path(repo_path).resolve())
         repo_name = Path(resolved_repo).name
@@ -2477,78 +2711,22 @@ class Autonomous24x7Hunter:
         deep_audit_count = 0
         poe_verified_count = 0
         did_deep_audit = False
+        poe_checked_keys: set[str] = set()
 
-        t_scan0 = time.monotonic()
-        self._update_swarm_task(
-            task_name,
-            "Running",
-            action=f"Scanning {repo_name} ({commit_sha[:10] if commit_sha else 'no-git'})",
-            worker=worker_label,
-            thread_id="hunting",
-        )
-        self._emit_progress(
-            "HUNTING",
-            f"[{worker_label}] Scanning repository {repo_name} (unified multi-engine audit)...",
-            cycle=cycle_no,
-            program=program_handle,
-            repo=resolved_repo,
-        )
-        if self._repo_scan_fn is not None:
-            scan_res = self._repo_scan_fn(
-                repo=resolved_repo,
-                program_handle=program_handle,
-                scan_profile=self.config.scan_profile,
-                force_ollama=self.config.force_ollama,
-            )
-        else:
-            from engine.mantis_integrator import run_unified_all_scans
+        def _tag_items(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
+            for item in items:
+                if isinstance(item, dict):
+                    cp = dict(item)
+                    cp.setdefault("_autohunt_repo", resolved_repo)
+                    cp.setdefault("_autohunt_commit_sha", commit_sha)
+                    out.append(cp)
+            return out
 
-            safe_prog = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(program_handle or "target").strip())[:64] or "target"
-            if include_repo_suffix:
-                safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo_name)[:40] or "repo"
-                scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}_{safe_repo}"
-            else:
-                scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
-            scan_res = run_unified_all_scans(
-                repo=resolved_repo,
-                depth=30,
-                reports_dir=str(scan_out),
-                enable_external_scanners=False,
-                enable_phi_scan=self.config.enable_phi_scan,
-                enable_ensemble=self.config.enable_ensemble,
-                auto_install_tools=False,
-                include_models=False,
-                quiet=bool(self.config.progress_to_stderr),
-                on_trace=lambda msg: self._emit_progress(
-                    "HUNTING",
-                    f"[{worker_label}:{repo_name}] {msg}",
-                    cycle=cycle_no,
-                    program=program_handle,
-                    repo=resolved_repo,
-                ),
-                scan_profile=self.config.scan_profile,
-                program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
-                policy_text=self.config.policy_text_override,
-                _skip_pre_hunt_rl_sync=True,
-            )
-        if isinstance(scan_res, dict):
-            worker_findings.extend(list(scan_res.get("verified_exploits") or []))
-            worker_findings.extend(list(scan_res.get("deterministic_static_findings") or []))
-            if not worker_findings and isinstance(scan_res.get("findings"), list):
-                worker_findings.extend(list(scan_res.get("findings") or []))
-        self._emit_progress(
-            "HUNTING",
-            (
-                f"[{worker_label}] Unified scan finished on {repo_name}: "
-                f"{len(worker_findings)} raw findings in {time.monotonic() - t_scan0:.1f}s"
-            ),
-            cycle=cycle_no,
-            program=program_handle,
-            repo=resolved_repo,
-        )
-
-        # Intelligent Escalation: Deep Trust-Boundary Review + Local Sandbox PoE on real scans
-        if self._repo_scan_fn is None and self.config.enable_deep_audit:
+        def _run_deep_audit_stage() -> List[Dict[str, Any]]:
+            nonlocal deep_audit_count, did_deep_audit
+            if self._repo_scan_fn is not None or not self.config.enable_deep_audit:
+                return []
             try:
                 from engine.deep_repo_audit import run_trust_boundary_review
 
@@ -2556,7 +2734,7 @@ class Autonomous24x7Hunter:
                 self._update_swarm_task("DeepAudit", "Running", action=f"Auditing {repo_name}")
                 self._emit_progress(
                     "HUNTING",
-                    f"[{worker_label}] Running Deep Trust-Boundary Audit on {repo_name}...",
+                    f"[{worker_label}] Running fast Deep Trust-Boundary Audit on {repo_name}...",
                     cycle=cycle_no,
                     program=program_handle,
                     repo=resolved_repo,
@@ -2575,9 +2753,11 @@ class Autonomous24x7Hunter:
                     or []
                 )
                 deep_audit_count = len(da_items)
-                for item in da_items:
-                    if isinstance(item, dict):
-                        worker_findings.append(item)
+                tagged_da = _tag_items(da_items)
+                for td in tagged_da:
+                    td.setdefault("evidence_lane", "DETERMINISTIC_STATIC")
+                    if not td.get("epistemic_status") and not td.get("poc_verified_runtime"):
+                        td["epistemic_status"] = EpistemicStatus.UNRESOLVED.value
                 self._update_swarm_task("DeepAudit", "Done", note=f"{repo_name}: {deep_audit_count} findings")
                 self._emit_progress(
                     "HUNTING",
@@ -2589,79 +2769,210 @@ class Autonomous24x7Hunter:
                     program=program_handle,
                     repo=resolved_repo,
                 )
+                return tagged_da
             except Exception as da_exc:
                 self._update_swarm_task("DeepAudit", "Skipped", note=str(da_exc)[:120])
                 logger.debug("Deep trust-boundary review skipped on %s: %s", resolved_repo, da_exc)
+                return []
 
-        if self._repo_scan_fn is None and self.config.enable_poe_local_fallback and worker_findings:
+        def _run_local_poe_stage(candidates: Sequence[Dict[str, Any]], *, stage_tag: str) -> int:
+            nonlocal poe_verified_count
+            if self._repo_scan_fn is not None or not self.config.enable_poe_local_fallback or not candidates:
+                return 0
             try:
                 from engine.poe_container_verifier import PoEContainerVerifier
 
-                hi_candidates = [
-                    f
-                    for f in worker_findings
-                    if isinstance(f, dict)
-                    and str(f.get("calibrated_severity") or f.get("severity") or "").strip().upper()
-                    in ("HIGH", "CRITICAL")
-                    and not bool(f.get("poc_verified_runtime"))
-                    and _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is None
-                ]
-                if hi_candidates:
-                    t_poe0 = time.monotonic()
-                    self._update_swarm_task(
-                        "PoEVerify",
-                        "Running",
-                        action=f"Checking {min(5, len(hi_candidates))} HIGH/CRITICAL in {repo_name}",
-                    )
-                    self._emit_progress(
-                        "HUNTING",
-                        (
-                            f"[{worker_label}] Running local non-destructive PoE check on "
-                            f"{min(5, len(hi_candidates))}/{len(hi_candidates)} HIGH/CRITICAL candidates..."
-                        ),
-                        cycle=cycle_no,
-                        program=program_handle,
-                        repo=resolved_repo,
-                    )
-                    is_constrained = self.memory_reclaimer.policy.tier == "constrained"
-                    verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
-                    poe_rep = verifier.verify_findings(
-                        hi_candidates,
-                        repo_path=resolved_repo,
-                        max_workers=1 if is_constrained else 2,
-                        max_candidates=5,
-                        scan_profile=self.config.scan_profile,
-                    )
-                    promoted = 0
-                    for p_res in getattr(poe_rep, "results", None) or []:
-                        if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
-                            promoted += 1
-                    poe_verified_count = promoted
-                    self._update_swarm_task("PoEVerify", "Done", note=f"{repo_name}: {promoted} promoted")
-                    self._emit_progress(
-                        "HUNTING",
-                        f"[{worker_label}] Local PoE check finished: {promoted} promoted in {time.monotonic() - t_poe0:.1f}s",
-                        cycle=cycle_no,
-                        program=program_handle,
-                        repo=resolved_repo,
-                    )
+                hi_candidates: List[Dict[str, Any]] = []
+                for f in candidates:
+                    if not isinstance(f, dict):
+                        continue
+                    if (
+                        str(f.get("calibrated_severity") or f.get("severity") or "").strip().upper()
+                        not in ("HIGH", "CRITICAL")
+                    ):
+                        continue
+                    if bool(f.get("poc_verified_runtime")):
+                        continue
+                    if _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is not None:
+                        continue
+                    pk = _finding_dedup_key(program_handle, resolved_repo, f)
+                    if pk in poe_checked_keys:
+                        continue
+                    poe_checked_keys.add(pk)
+                    hi_candidates.append(f)
+                if not hi_candidates:
+                    return 0
+
+                t_poe0 = time.monotonic()
+                self._update_swarm_task(
+                    "PoEVerify",
+                    "Running",
+                    action=f"[{stage_tag}] Checking {min(5, len(hi_candidates))} HIGH/CRITICAL in {repo_name}",
+                )
+                self._emit_progress(
+                    "HUNTING",
+                    (
+                        f"[{worker_label}] Running local non-destructive PoE check ({stage_tag}) on "
+                        f"{min(5, len(hi_candidates))}/{len(hi_candidates)} HIGH/CRITICAL candidates..."
+                    ),
+                    cycle=cycle_no,
+                    program=program_handle,
+                    repo=resolved_repo,
+                )
+                is_constrained = self.memory_reclaimer.policy.tier == "constrained"
+                verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
+                poe_rep = verifier.verify_findings(
+                    hi_candidates,
+                    repo_path=resolved_repo,
+                    max_workers=1 if is_constrained else 2,
+                    max_candidates=5,
+                    scan_profile=self.config.scan_profile,
+                )
+                promoted = 0
+                for p_res in getattr(poe_rep, "results", None) or []:
+                    if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
+                        promoted += 1
+                poe_verified_count += promoted
+                self._update_swarm_task("PoEVerify", "Done", note=f"{repo_name}: {poe_verified_count} promoted")
+                self._emit_progress(
+                    "HUNTING",
+                    f"[{worker_label}] Local PoE check ({stage_tag}) finished: {promoted} promoted in {time.monotonic() - t_poe0:.1f}s",
+                    cycle=cycle_no,
+                    program=program_handle,
+                    repo=resolved_repo,
+                )
+                return promoted
             except Exception as poe_exc:
                 self._update_swarm_task("PoEVerify", "Skipped", note=str(poe_exc)[:120])
                 logger.debug("Local sandbox PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
+                return 0
 
-        # Tag findings with source repo/commit metadata for multi-repo swarm dedup & memory accounting
-        tagged_findings: List[Dict[str, Any]] = []
-        for item in worker_findings:
-            if isinstance(item, dict):
-                cp = dict(item)
-                cp.setdefault("_autohunt_repo", resolved_repo)
-                cp.setdefault("_autohunt_commit_sha", commit_sha)
-                tagged_findings.append(cp)
+        def _run_unified_scan_stage() -> List[Dict[str, Any]]:
+            t_scan0 = time.monotonic()
+            self._emit_progress(
+                "HUNTING",
+                f"[{worker_label}] Scanning repository {repo_name} (unified multi-engine audit)...",
+                cycle=cycle_no,
+                program=program_handle,
+                repo=resolved_repo,
+            )
+            if self._repo_scan_fn is not None:
+                scan_res = self._repo_scan_fn(
+                    repo=resolved_repo,
+                    program_handle=program_handle,
+                    scan_profile=self.config.scan_profile,
+                    force_ollama=self.config.force_ollama,
+                )
+            else:
+                from engine.mantis_integrator import run_unified_all_scans
+
+                safe_prog = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(program_handle or "target").strip())[:64] or "target"
+                if include_repo_suffix:
+                    safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo_name)[:40] or "repo"
+                    scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}_{safe_repo}"
+                else:
+                    scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
+                scan_res = run_unified_all_scans(
+                    repo=resolved_repo,
+                    depth=30,
+                    reports_dir=str(scan_out),
+                    enable_external_scanners=False,
+                    enable_phi_scan=self.config.enable_phi_scan,
+                    enable_ensemble=self.config.enable_ensemble,
+                    auto_install_tools=False,
+                    include_models=False,
+                    quiet=bool(self.config.progress_to_stderr),
+                    on_trace=lambda msg: self._emit_progress(
+                        "HUNTING",
+                        f"[{worker_label}:{repo_name}] {msg}",
+                        cycle=cycle_no,
+                        program=program_handle,
+                        repo=resolved_repo,
+                    ),
+                    scan_profile=self.config.scan_profile,
+                    program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
+                    policy_text=self.config.policy_text_override,
+                    _skip_pre_hunt_rl_sync=True,
+                )
+            stage_raw: List[Dict[str, Any]] = []
+            if isinstance(scan_res, dict):
+                stage_raw.extend(list(scan_res.get("verified_exploits") or []))
+                stage_raw.extend(list(scan_res.get("deterministic_static_findings") or []))
+                if not stage_raw and isinstance(scan_res.get("findings"), list):
+                    stage_raw.extend(list(scan_res.get("findings") or []))
+            tagged_u = _tag_items(stage_raw)
+            self._emit_progress(
+                "HUNTING",
+                (
+                    f"[{worker_label}] Unified scan finished on {repo_name}: "
+                    f"{len(tagged_u)} raw findings in {time.monotonic() - t_scan0:.1f}s"
+                ),
+                cycle=cycle_no,
+                program=program_handle,
+                repo=resolved_repo,
+            )
+            return tagged_u
+
+        self._update_swarm_task(
+            task_name,
+            "Running",
+            action=f"Scanning {repo_name} ({commit_sha[:10] if commit_sha else 'no-git'})",
+            worker=worker_label,
+            thread_id="hunting",
+        )
+
+        if self._repo_scan_fn is None and self.config.eager_drafts:
+            # Stage A (Fast ~15-45s): Deep Trust-Boundary Audit + local PoE -> flush drafts IMMEDIATELY!
+            da_findings = _run_deep_audit_stage()
+            if da_findings:
+                _run_local_poe_stage(da_findings, stage_tag="fast-deep-audit")
+                worker_findings.extend(da_findings)
+                self._flush_eager_drafts(
+                    da_findings,
+                    cycle_no=cycle_no,
+                    program_handle=program_handle,
+                    repo_path=resolved_repo,
+                    commit_sha=commit_sha,
+                    stage_label=f"{worker_label}:DeepAudit+PoE",
+                    eager_ctx=eager_ctx,
+                )
+
+            # Stage B (Comprehensive): Unified multi-engine audit + local PoE -> flush any new drafts immediately!
+            unified_findings = _run_unified_scan_stage()
+            if unified_findings:
+                _run_local_poe_stage(unified_findings, stage_tag="unified-scan")
+                worker_findings.extend(unified_findings)
+                self._flush_eager_drafts(
+                    unified_findings,
+                    cycle_no=cycle_no,
+                    program_handle=program_handle,
+                    repo_path=resolved_repo,
+                    commit_sha=commit_sha,
+                    stage_label=f"{worker_label}:UnifiedScan+PoE",
+                    eager_ctx=eager_ctx,
+                )
+        else:
+            unified_findings = _run_unified_scan_stage()
+            worker_findings.extend(unified_findings)
+            if self._repo_scan_fn is None:
+                da_findings = _run_deep_audit_stage()
+                worker_findings.extend(da_findings)
+                _run_local_poe_stage(worker_findings, stage_tag="post-scan")
+            if self.config.eager_drafts and worker_findings:
+                self._flush_eager_drafts(
+                    worker_findings,
+                    cycle_no=cycle_no,
+                    program_handle=program_handle,
+                    repo_path=resolved_repo,
+                    commit_sha=commit_sha,
+                    stage_label=f"{worker_label}:RepoScan",
+                    eager_ctx=eager_ctx,
+                )
 
         self._update_swarm_task(
             task_name,
             "Done",
-            note=f"{repo_name}: {len(tagged_findings)} findings",
+            note=f"{repo_name}: {len(worker_findings)} findings",
             worker=worker_label,
             thread_id="hunting",
         )
@@ -2669,7 +2980,7 @@ class Autonomous24x7Hunter:
             "worker": worker_label,
             "repo": resolved_repo,
             "commit_sha": commit_sha,
-            "findings": tagged_findings,
+            "findings": worker_findings,
             "deep_audit_findings_count": deep_audit_count,
             "poe_verified_count": poe_verified_count,
             "did_deep_audit": did_deep_audit,
@@ -2940,6 +3251,14 @@ class Autonomous24x7Hunter:
                     )
 
                     did_deep_audit = False
+                    eager_ctx: Dict[str, Any] = {
+                        "lock": threading.Lock(),
+                        "eff_cool_off": eff_cool_off,
+                        "rl_priors": rl_priors,
+                        "flushed_dkey_ep": {},
+                        "staged_drafts": {},
+                        "draft_files": [],
+                    }
                     # Determine batch of repos to hunt this cycle:
                     # - Single worker (or constrained <=12 GB laptop): strictly 1 repo at a time
                     # - Swarm mode on standard/high_memory/workstation: up to `effective_workers` top-ranked repos concurrently
@@ -2981,6 +3300,7 @@ class Autonomous24x7Hunter:
                                     repo_path=r_p,
                                     commit_sha=r_sha,
                                     include_repo_suffix=True,
+                                    eager_ctx=eager_ctx,
                                 ): (idx, r_p, r_sha)
                                 for idx, (r_p, r_sha) in enumerate(batch_targets, start=1)
                             }
@@ -3026,6 +3346,7 @@ class Autonomous24x7Hunter:
                             program_handle=program_handle,
                             repo_path=r_p,
                             commit_sha=r_sha,
+                            eager_ctx=eager_ctx,
                         )
                         raw_findings.extend(w_res["findings"])
                         outcome.deep_audit_findings_count = int(w_res["deep_audit_findings_count"])
@@ -3068,6 +3389,16 @@ class Autonomous24x7Hunter:
                     outcome.har_findings_count = len(har_findings)
                     outcome.kitesurf_urls_crawled = kitesurf_crawled
                     raw_findings.extend(har_findings)
+                    if har_findings and self.config.eager_drafts:
+                        self._flush_eager_drafts(
+                            har_findings,
+                            cycle_no=cycle_no,
+                            program_handle=program_handle,
+                            repo_path=str(local_repo or ""),
+                            commit_sha=outcome.repo_commit_sha,
+                            stage_label="HAR/Kitesurf",
+                            eager_ctx=eager_ctx,
+                        )
                     outcome.findings_discovered = len(raw_findings)
 
                     # ------------------------------------------------------------------
@@ -3082,6 +3413,7 @@ class Autonomous24x7Hunter:
                     )
 
                     porting_findings: List[Dict[str, Any]] = []
+                    porting_meta: List[Tuple[Dict[str, Any], str, str]] = []
                     seen_batch: List[Dict[str, Any]] = []
                     default_repo_key = (
                         self.state_store._normalize_repo_key(local_repo)
@@ -3147,6 +3479,7 @@ class Autonomous24x7Hunter:
                                     continue
 
                         porting_findings.append(f)
+                        porting_meta.append((f, dkey, cur_ep))
                         seen_batch.append(
                             {
                                 "dedup_key": dkey,
@@ -3166,16 +3499,54 @@ class Autonomous24x7Hunter:
 
                     candidate_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     seen_draft_ids: set[str] = set()
+                    draft_index_by_id: Dict[str, int] = {}
 
-                    if porting_findings:
+                    # Merge any drafts already eagerly written during Phase 3 stages
+                    with eager_ctx["lock"]:
+                        staged_values = list(eager_ctx["staged_drafts"].values())
+                        flushed_dkey_ep: Dict[str, str] = dict(eager_ctx["flushed_dkey_ep"])
+                        eager_files = list(dict.fromkeys(eager_ctx["draft_files"]))
+                    for tup_staged in staged_values:
+                        d_s = tup_staged[0]
+                        seen_draft_ids.add(d_s.draft_id)
+                        draft_index_by_id[d_s.draft_id] = len(candidate_drafts)
+                        candidate_drafts.append(tup_staged)
+                    outcome.eager_drafts_created = len(staged_values)
+                    outcome.draft_files_created = list(eager_files)
+
+                    remaining_porting: List[Dict[str, Any]] = []
+                    for f_cand, dk_cand, ep_cand in porting_meta:
+                        prev_flushed_ep = flushed_dkey_ep.get(dk_cand)
+                        if prev_flushed_ep is None or _epistemic_rank(ep_cand) > _epistemic_rank(prev_flushed_ep):
+                            remaining_porting.append(f_cand)
+
+                    if remaining_porting:
+                        rem_slots = max(0, int(self.config.max_reports_per_cycle) - len(candidate_drafts))
+                        if rem_slots <= 0:
+                            remaining_porting = [
+                                item
+                                for item in remaining_porting
+                                if (
+                                    str(item.get("epistemic_status") or "").strip().upper()
+                                    == EpistemicStatus.PROVEN_RUNTIME.value
+                                    or bool(item.get("poc_verified_runtime"))
+                                    or (
+                                        str(item.get("evidence_lane") or "").strip().upper() == "VERIFIED_EXPLOIT"
+                                        and int(item.get("poe_level", 1) or 1) >= 3
+                                    )
+                                )
+                            ]
+                        eff_phase4_max = rem_slots if rem_slots > 0 else max(1, int(self.config.max_reports_per_cycle))
+
+                    if remaining_porting:
                         eff_save_site_draft = bool(
                             self.config.save_draft_on_site and self._wait_for_human_fn is not None
                         )
                         port_res = self.porter.port_findings(
-                            porting_findings,
+                            remaining_porting,
                             program_handle=program_handle,
                             min_severity=self.config.min_severity,
-                            max_reports=self.config.max_reports_per_cycle,
+                            max_reports=eff_phase4_max,
                             use_api=bool(self.config.use_api),
                             use_browser=bool(eff_save_site_draft and self.config.use_browser),
                             submit_api=False,
@@ -3189,6 +3560,7 @@ class Autonomous24x7Hunter:
                             save_draft_on_site=eff_save_site_draft,
                             strict_epistemic=True,
                             enforce_signal_filter=True,
+                            allow_unresolved_local_drafts=bool(self.config.stage_unresolved_local_drafts),
                             cash_tune=True,
                             dry_run=False,
                             wait_for_human_fn=self._wait_for_human_fn,
@@ -3208,12 +3580,53 @@ class Autonomous24x7Hunter:
                                 rules_obj = HackerOnePolicyRules(**{k: v for k, v in raw_rules.items() if k in allowed_r})
                             except TypeError:
                                 rules_obj = None
+                        phase4_new_records: List[Dict[str, Any]] = []
+                        phase4_new_paths: List[str] = []
                         for raw_d in port_res.get("drafts") or []:
                             if not isinstance(raw_d, dict):
                                 continue
                             d_obj = HackerOneReportDraft(**{k: v for k, v in raw_d.items() if k in allowed_d})
-                            seen_draft_ids.add(d_obj.draft_id)
-                            candidate_drafts.append((d_obj, camp_obj, rules_obj))
+                            if d_obj.draft_id in draft_index_by_id:
+                                candidate_drafts[draft_index_by_id[d_obj.draft_id]] = (d_obj, camp_obj, rules_obj)
+                            else:
+                                seen_draft_ids.add(d_obj.draft_id)
+                                draft_index_by_id[d_obj.draft_id] = len(candidate_drafts)
+                                candidate_drafts.append((d_obj, camp_obj, rules_obj))
+                            md_p = str(d_obj.markdown_path or "").strip()
+                            if md_p and md_p not in outcome.draft_files_created:
+                                outcome.draft_files_created.append(md_p)
+                                phase4_new_paths.append(md_p)
+                            phase4_new_records.append(
+                                {
+                                    "draft_id": d_obj.draft_id,
+                                    "program_handle": d_obj.program_handle,
+                                    "title": d_obj.title,
+                                    "severity": d_obj.severity_rating,
+                                    "epistemic_status": d_obj.epistemic_status,
+                                    "submission_eligible": bool(d_obj.submission_eligible),
+                                    "markdown_path": md_p,
+                                    "stage": "Phase4:Porting",
+                                    "cycle": cycle_no,
+                                    "created_at": _utc_iso(self._clock()),
+                                }
+                            )
+                        if phase4_new_records:
+                            with self._activity_lock:
+                                self._recent_draft_files.extend(phase4_new_records)
+                                if len(self._recent_draft_files) > 50:
+                                    self._recent_draft_files = self._recent_draft_files[-50:]
+                            p4_names = (
+                                [Path(p).name for p in phase4_new_paths[:5]]
+                                if phase4_new_paths
+                                else [r["draft_id"] for r in phase4_new_records[:5]]
+                            )
+                            self._emit_progress(
+                                "DRAFT_CREATED",
+                                f"[Phase4] Created {len(phase4_new_records)} local draft(s) -> " + ", ".join(p4_names),
+                                cycle=cycle_no,
+                                program=program_handle,
+                                repo=str(local_repo or ""),
+                            )
 
                     # Also pull previously clean drafts waiting in `queued_cooldown` / `ready_to_submit`
                     # (plus `held_cool_off` once violation/cool-off locks have cleared!) across ALL configured
@@ -3289,6 +3702,17 @@ class Autonomous24x7Hunter:
                                         reason="queued_draft_fingerprint_already_submitted",
                                         actor="autonomous_24x7",
                                     )
+                            elif (
+                                self.config.stage_unresolved_local_drafts
+                                and d_obj.epistemic_status == EpistemicStatus.UNRESOLVED.value
+                                and bool(v_codes)
+                                and v_codes <= {"epistemic_not_proven", "missing_live_runtime_poc", "cool_off_active"}
+                            ):
+                                # Intentionally staged local `needs_live_poc` review draft:
+                                # strictly blocked from submission (`can_submit=False`), never enters `clean_candidates`,
+                                # and does not falsely trip the 24h `local_zero_violation_gate_spike` breaker
+                                # unless an actual policy/scope/RL/duplicate violation is present.
+                                pass
                             else:
                                 actionable_gate_violations += 1
 
@@ -3890,9 +4314,13 @@ class Autonomous24x7Hunter:
             "zero_cost_local_modelfusion": bool(self.config.force_ollama),
             "memory": mem,
             "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
+            "eager_drafts": bool(self.config.eager_drafts),
+            "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
             "swarm": self._get_swarm_status_payload(),
             "current_activity": self._get_current_activity_snapshot(),
             "recent_activity": self._read_recent_activity(limit=30),
+            "recent_drafts": self._get_recent_drafts(limit=20),
+            "hackerone_drafts_dir": str(self.h1_output_dir),
             "activity_log_path": str(self.activity_log_path),
             "recent_cycles": self.state_store.list_recent_cycles(limit=10),
             "state_db_path": str(self.state_store.db_path),
