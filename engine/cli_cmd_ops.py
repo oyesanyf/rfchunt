@@ -2461,6 +2461,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         stage_unresolved_local_drafts=not bool(getattr(args, "strict_draft_epistemic", False)),
         enable_auto_triage=not bool(getattr(args, "no_auto_triage", False)),
         archive_triaged_fp_drafts=not bool(getattr(args, "no_archive_triaged_fps", False)),
+        fast_race_mode=not bool(getattr(args, "full_llm_scan", False)),
+        post_immediately_mid_cycle=not bool(getattr(args, "no_mid_cycle_post", False)),
         max_cycles=int(getattr(args, "max_cycles", 0) or 0),
         cycle_interval_sec=cycle_interval_sec,
         submit_cooldown_sec=submit_cooldown_sec,
@@ -2478,6 +2480,33 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         swarm_board_enabled=True,
         dry_run=dry_run,
     )
+    post_ready_mode = bool(
+        getattr(args, "post_ready", False)
+        or str(getattr(args, "mode", "") or "").strip().lower() in ("post-ready", "post_ready")
+    )
+    if post_ready_mode:
+        cfg.submission_mode = "auto_submit_clean"
+        cfg.pre_authorized_submit = True
+        wait_fn = input if (delivery_mode == "browser" and not dry_run and not return_dict_only) else None
+        hunter = Autonomous24x7Hunter(cfg, wait_for_human_fn=wait_fn)
+        result = hunter.post_ready_drafts(delivery_mode=delivery_mode, dry_run=dry_run)
+        if return_dict_only:
+            return result
+        if as_json:
+            from engine.cli_render import render_json
+
+            render_json(result)
+            return result
+        pr = result.get("post_readiness") or {}
+        print("\n" + "=" * 78)
+        print("  RFCHUNT INSTANT POST-READY FAST-TRACK (--post-ready)")
+        print("=" * 78)
+        print(f"  Status             : {result.get('status')} (dry_run={dry_run}, delivery={delivery_mode})")
+        print(f"  Post Readiness     : can_post_now={pr.get('can_post_now')} | blockers={pr.get('blockers') or ['none']}")
+        print(f"  Drafts Evaluated   : loaded={result.get('loaded_count', 0)} | posted={result.get('posted_count', 0)} | blocked={result.get('blocked_count', 0)}")
+        print("=" * 78 + "\n")
+        return result
+
     hunter = Autonomous24x7Hunter(cfg)
     if not dry_run and not return_dict_only and not as_json:
         print(
@@ -2513,6 +2542,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             f"workers={sw.get('effective_workers')}/{sw.get('tier_cap')}, capped_by_ram={sw.get('capped_by_ram')}) "
             f"| heartbeat={result.get('heartbeat_interval_sec', 30.0)}s "
             f"| eager_drafts={result.get('eager_drafts', True)} (unresolved_local={result.get('stage_unresolved_local_drafts', True)}) "
+            f"| fast_race={result.get('fast_race_mode', True)} | mid_cycle_post={result.get('post_immediately_mid_cycle', True)} "
             f"| auto_triage={result.get('enable_auto_triage', True)} | h1_api_creds={result.get('hackerone_api_credentials_configured', False)}"
         )
         print(f"  Surfaces           : {result.get('surfaces')}")

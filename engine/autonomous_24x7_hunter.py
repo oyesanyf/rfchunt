@@ -63,8 +63,10 @@ from engine.draft_triager import (
     triage_draft_candidate,
     triage_existing_markdown_drafts,
     triage_hackerone_draft,
+    triage_stale_sql_tickets,
 )
 from engine.epistemic_state import EpistemicStatus
+from engine.fast_poe_escalator import escalate_candidates_fast
 from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 from engine.hackerone_porter import (
     HackerOneAutonomousRunner,
@@ -217,6 +219,44 @@ def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
         return (proc.returncode == 0 and bool(after) and after != before), after or before
     except Exception:
         return False, before
+
+
+def _get_git_changed_files(
+    repo_path: Union[str, Path],
+    prev_sha: str,
+    curr_sha: str,
+    *,
+    max_files: int = 80,
+) -> List[str]:
+    """Safely lists relative file paths modified/added between two validated git SHAs (zero shell=True)."""
+    root = Path(repo_path)
+    if not root.is_dir() or not (root / ".git").exists():
+        return []
+    if not (prev_sha and curr_sha and prev_sha != curr_sha):
+        return []
+    if not (re.fullmatch(r"[0-9a-fA-F]{7,64}", prev_sha) and re.fullmatch(r"[0-9a-fA-F]{7,64}", curr_sha)):
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", f"{prev_sha}..{curr_sha}"],
+            capture_output=True,
+            text=True,
+            timeout=12.0,
+            shell=False,
+            creationflags=_win_creation_flags(),
+        )
+        if proc.returncode != 0:
+            return []
+        out: List[str] = []
+        for ln in (proc.stdout or "").splitlines():
+            clean = ln.strip().replace("\\", "/")
+            if clean and clean not in out:
+                out.append(clean)
+            if len(out) >= max(1, int(max_files or 80)):
+                break
+        return out
+    except Exception:
+        return []
 
 
 def _is_repo_root_dir(path: Path) -> bool:
@@ -461,6 +501,9 @@ class Autonomous24x7Config:
     stage_unresolved_local_drafts: bool = True  # Stage HIGH/CRITICAL independent-oracle UNRESOLVED static leads as local `needs_live_poc` drafts (NEVER passes Zero-Violation submission gate)
     enable_auto_triage: bool = True  # Automatically triage candidates & drafts against real target source code (refutes FPs -> informative_prevented / triaged_out/)
     archive_triaged_fp_drafts: bool = True  # Losslessly move refuted FP Markdown drafts into reports/hackerone/triaged_out/
+    fast_race_mode: bool = True  # Deterministic-first fast mode (<2 min/repo): skips slow 8B CPU LLM scan passes, runs diff-first audit & fast PoE escalator
+    post_immediately_mid_cycle: bool = True  # Immediately post completed (triaged + PROVEN_RUNTIME + 0-violation) drafts mid-cycle without waiting for full scan end
+    verify_triaged_candidates_fast: bool = True  # Escalate pre-triaged HIGH/CRITICAL candidates via FastPoEEscalator (Z3 + PoE write-back + EvidenceVerifier ladder)
 
     # 24/7 loop timing, cooldown & circuit breakers
     max_cycles: int = 0  # 0 = run continuously 24/7 until stop()
@@ -569,6 +612,9 @@ class CycleOutcome:
     triaged_refuted_fp_count: int = 0
     triaged_hardening_count: int = 0
     triage_results: List[Dict[str, Any]] = field(default_factory=list)
+    fast_race_mode: bool = True
+    diff_files_audited: int = 0
+    mid_cycle_posted_count: int = 0
     zero_violation_drafts_count: int = 0
     submitted_count: int = 0
     queued_cooldown_count: int = 0
@@ -1856,6 +1902,7 @@ class Autonomous24x7Hunter:
         tier4_eligible: List[Tuple[float, str, str]] = []
         skipped_unchanged: List[Dict[str, Any]] = []
         git_pulled_updates: List[str] = []
+        changed_files_by_repo: Dict[str, List[str]] = {}
 
         for repo in repos:
             r_key = self.state_store._normalize_repo_key(repo)
@@ -1874,6 +1921,9 @@ class Autonomous24x7Hunter:
             last_sha = str(mem.get("last_commit_sha") or "")
             if current_sha and last_sha and current_sha != last_sha:
                 tier2_new_commit.append((repo, current_sha))
+                diff_files = _get_git_changed_files(repo, last_sha, current_sha)
+                if diff_files:
+                    changed_files_by_repo[r_key] = diff_files
                 continue
 
             scans = max(1, int(mem.get("scans_count") or 1))
@@ -1960,6 +2010,7 @@ class Autonomous24x7Hunter:
                 "pending_fresh_targets": pending_fresh,
                 "skipped_unchanged_repos": skipped_unchanged,
                 "git_pulled_updates": git_pulled_updates,
+                "changed_files_by_repo": changed_files_by_repo,
                 "ranked_candidates": ranked_candidates,
             },
         )
@@ -2373,7 +2424,10 @@ class Autonomous24x7Hunter:
             "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
             "enable_auto_triage": bool(self.config.enable_auto_triage),
             "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
+            "fast_race_mode": bool(self.config.fast_race_mode),
+            "post_immediately_mid_cycle": bool(self.config.post_immediately_mid_cycle),
             "hackerone_api_credentials_configured": bool(self.porter.api_client.has_credentials),
+            "post_readiness": self.check_post_readiness(),
             "swarm": self._get_swarm_status_payload(),
             "adaptive_memory_profile": mem_status["policy"],
             "live_memory_snapshot": mem_status["snapshot"],
@@ -2490,11 +2544,203 @@ class Autonomous24x7Hunter:
             "next_sleep_sec": round(max(0.0, float(next_sleep_sec)), 2),
         }
 
+    def check_post_readiness(self, *, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Sub-second readiness check answering whether `--autohunt` can immediately post a
+        completed (`triage=PASSED` + `PROVEN_RUNTIME` + 0-violation) draft to HackerOne.
+        """
+        st = self.state_store.get_state()
+        cd = self.check_cooldown_status(now_ts=now_ts)
+        eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
+        has_creds = bool(self.porter.api_client.has_credentials)
+        v_tripped = bool(st.get("violation_breaker_tripped", False))
+
+        configured_progs = [p.strip() for p in self.config.programs if str(p or "").strip()]
+        ready_completed = 0
+        needs_poc = 0
+        try:
+            handles: List[Optional[str]] = configured_progs if configured_progs else [None]
+            seen_r: set[str] = set()
+            for h in handles:
+                for st_name in ("ready_to_submit", "queued_cooldown", "held_cool_off"):
+                    for row in self.porter.ticket_store.list_tickets(program_handle=h, state=st_name, limit=50):
+                        did = str(row.get("draft_id") or "")
+                        if did and did not in seen_r:
+                            seen_r.add(did)
+                            if (
+                                str(row.get("epistemic_status") or "").upper() == EpistemicStatus.PROVEN_RUNTIME.value
+                                or bool(row.get("poc_verified_runtime"))
+                            ):
+                                ready_completed += 1
+                for row in self.porter.ticket_store.list_tickets(program_handle=h, state="needs_live_poc", limit=50):
+                    did = str(row.get("draft_id") or "")
+                    if did and did not in seen_r:
+                        seen_r.add(did)
+                        needs_poc += 1
+        except Exception:
+            pass
+
+        blockers: List[str] = []
+        if self.config.submission_mode != "auto_submit_clean":
+            blockers.append("submission_mode_is_draft_only")
+        if not self.config.pre_authorized_submit:
+            blockers.append("missing_pre_authorized_submit")
+        if self.config.delivery_mode == "api" and not has_creds:
+            blockers.append("missing_hackerone_api_credentials")
+        if self.config.delivery_mode == "browser" and self._wait_for_human_fn is None:
+            blockers.append("browser_delivery_requires_interactive_hitl")
+        if eff_cool_off:
+            blockers.append("cool_off_lock_active")
+        if v_tripped:
+            blockers.append("violation_breaker_tripped")
+        if bool(cd.get("cooldown_active")):
+            blockers.append("submission_cooldown_active")
+        if int(cd.get("slots_available_24h") or 0) <= 0:
+            blockers.append("daily_submission_slots_exhausted")
+
+        return {
+            "can_post_now": len(blockers) == 0,
+            "submission_mode": self.config.submission_mode,
+            "pre_authorized_submit": bool(self.config.pre_authorized_submit),
+            "delivery_mode": self.config.delivery_mode,
+            "hackerone_api_credentials_configured": has_creds,
+            "cool_off_lock_active": eff_cool_off,
+            "violation_breaker_tripped": v_tripped,
+            "cooldown_active": bool(cd.get("cooldown_active")),
+            "slots_available_24h": int(cd.get("slots_available_24h") or 0),
+            "ready_completed_drafts_count": ready_completed,
+            "actionable_needs_poc_count": needs_poc,
+            "blockers": blockers,
+        }
+
+    def post_ready_drafts(
+        self,
+        *,
+        program_handles: Optional[Sequence[str]] = None,
+        delivery_mode: Optional[str] = None,
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """
+        Instant `READY -> TRIAGE -> ZERO-VIOLATION GATE -> POST` fast-track command over all
+        currently completed (`PROVEN_RUNTIME`) drafts waiting in `ready_to_submit`,
+        `queued_cooldown`, or (when cool-off is clear) `held_cool_off`.
+        """
+        eff_dry = bool(self.config.dry_run if dry_run is None else dry_run)
+        eff_delivery = str(delivery_mode or self.config.delivery_mode or "api").strip().lower()
+        eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
+        readiness = self.check_post_readiness()
+        handles: Optional[List[str]] = (
+            [str(h).strip() for h in program_handles if str(h or "").strip()]
+            if program_handles is not None
+            else ([p.strip() for p in self.config.programs if str(p or "").strip()] or None)
+        )
+        discovered = self._discover_repos_for_hunt()
+        loaded = self._load_queued_cooldown_drafts(
+            program_handles=handles,
+            include_held_cool_off=not eff_cool_off,
+        )
+        ledger = self.porter._load_ledger()
+        submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
+
+        evaluated: List[Dict[str, Any]] = []
+        posted: List[Dict[str, Any]] = []
+        blocked: List[Dict[str, Any]] = []
+        for d_obj, camp_obj, rules_obj in loaded:
+            if self.config.enable_auto_triage:
+                tr = triage_hackerone_draft(
+                    d_obj,
+                    search_repos=discovered,
+                    ticket_store=self.porter.ticket_store,
+                    archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts and not eff_dry),
+                )
+                if tr.is_rejected:
+                    blocked.append({"draft_id": d_obj.draft_id, "reason": f"auto_triage:{tr.reason_code}"})
+                    continue
+
+            gate = evaluate_hackerone_submission_violations(
+                d_obj,
+                cool_off_mode=eff_cool_off,
+                draft_only=eff_cool_off,
+                policy_rules=rules_obj,
+                submitted_fingerprints=submitted_fps,
+                require_runtime_poc=self.config.require_runtime_poc,
+            )
+            evaluated.append(
+                {
+                    "draft_id": d_obj.draft_id,
+                    "program_handle": d_obj.program_handle,
+                    "title": d_obj.title,
+                    "epistemic_status": d_obj.epistemic_status,
+                    "can_submit": gate.can_submit,
+                    "violation_count": gate.violation_count,
+                    "summary": gate.summary,
+                }
+            )
+            if not (gate.can_submit and gate.violation_count == 0):
+                blocked.append({"draft_id": d_obj.draft_id, "reason": gate.summary})
+                continue
+
+            if eff_dry:
+                posted.append(
+                    {
+                        "draft_id": d_obj.draft_id,
+                        "program_handle": d_obj.program_handle,
+                        "status": "dry_run_ready_to_post",
+                        "delivery_mode": eff_delivery,
+                        "submitted": False,
+                    }
+                )
+                continue
+
+            if eff_delivery == "browser" and self._wait_for_human_fn is None:
+                blocked.append({"draft_id": d_obj.draft_id, "reason": "browser_delivery_requires_interactive_hitl"})
+                continue
+
+            try:
+                sub_res = self.porter.submit_draft_if_clean(
+                    d_obj,
+                    campaign=camp_obj,
+                    delivery_mode=eff_delivery,
+                    hitl_approved=True,
+                    cool_off_mode=eff_cool_off,
+                    policy_rules=rules_obj,
+                    require_runtime_poc=self.config.require_runtime_poc,
+                    dry_run=False,
+                    wait_for_human_fn=self._wait_for_human_fn,
+                )
+                posted.append(sub_res)
+                if sub_res.get("submitted"):
+                    self._remove_queued_draft_snapshot(d_obj.draft_id)
+                    self.state_store.record_submission_event(
+                        draft_id=d_obj.draft_id,
+                        program_handle=d_obj.program_handle,
+                        delivery_mode=eff_delivery,
+                        remote_id=str(sub_res.get("remote_id") or ""),
+                        submitted_epoch=float(self._clock()),
+                        cooldown_sec=self.config.submit_cooldown_sec,
+                    )
+            except Exception as exc:
+                blocked.append({"draft_id": d_obj.draft_id, "reason": str(exc)})
+
+        return {
+            "status": "dry_run_post_ready_checked" if eff_dry else "completed",
+            "dry_run": eff_dry,
+            "delivery_mode": eff_delivery,
+            "post_readiness": readiness,
+            "loaded_count": len(loaded),
+            "evaluated": evaluated,
+            "posted_count": sum(1 for r in posted if r.get("submitted")),
+            "posted": posted,
+            "blocked_count": len(blocked),
+            "blocked": blocked,
+        }
+
     def triage_backlog_drafts(self) -> Dict[str, Any]:
         """
         Runs autonomous source-grounded triage over any existing local RFCHunt Markdown drafts
-        in `self.h1_output_dir`, losslessly archiving confirmed false positives to `triaged_out/`
-        and transitioning their SQLite tickets to `informative_prevented` / `hardening_pr_only`.
+        in `self.h1_output_dir` AND stale SQLite `needs_live_poc` / `draft_local` tickets,
+        losslessly archiving confirmed false positives to `triaged_out/` and transitioning
+        tickets to `informative_prevented` / `hardening_pr_only`.
         """
         if not self.config.enable_auto_triage or self.config.dry_run:
             return {"status": "disabled_or_dry_run", "total_evaluated": 0}
@@ -2506,18 +2752,190 @@ class Autonomous24x7Hunter:
             archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
             autohunt_generated_only=True,
         )
-        if int(res.get("total_evaluated") or 0) > 0:
+        sql_res = triage_stale_sql_tickets(
+            self.porter.ticket_store,
+            search_repos=discovered,
+        )
+        res["stale_sql_triage"] = sql_res
+        if int(res.get("total_evaluated") or 0) > 0 or int(sql_res.get("transitioned") or 0) > 0:
             self._emit_progress(
                 "TRIAGE",
                 (
-                    f"[Backlog] Auto-triaged {res['total_evaluated']} existing draft(s): "
-                    f"completed={res['passed_completed']}, needs_poc={res['passed_needs_live_poc']}, "
-                    f"refuted_fp={res['refuted_fp']}, hardening_only={res['hardening_only']}"
+                    f"[Backlog] Auto-triaged {res['total_evaluated']} existing draft(s) "
+                    f"(completed={res['passed_completed']}, needs_poc={res['passed_needs_live_poc']}, "
+                    f"refuted_fp={res['refuted_fp']}, hardening_only={res['hardening_only']}) "
+                    f"| stale_sql_cleaned={sql_res.get('transitioned', 0)}"
                 ),
                 cycle=self._cycle_counter,
             )
             self._write_status_snapshot()
         return res
+
+    def _try_post_completed_draft_immediately(
+        self,
+        d_obj: HackerOneReportDraft,
+        camp_obj: Optional[HackerOneCampaign],
+        rules_obj: Optional[HackerOnePolicyRules],
+        *,
+        cycle_no: int,
+        stage_label: str,
+        repo_path: str,
+        eager_ctx: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Immediately posts a newly created, triaged, `PROVEN_RUNTIME` zero-violation draft
+        mid-cycle (before waiting for slower scans to finish) when `post_immediately_mid_cycle`
+        and `auto_submit_clean` + `pre_authorized_submit` are armed and cooldown is clear.
+        """
+        if (
+            not self.config.post_immediately_mid_cycle
+            or self.config.dry_run
+            or self.config.submission_mode != "auto_submit_clean"
+            or not self.config.pre_authorized_submit
+            or bool(eager_ctx.get("eff_cool_off"))
+            or bool(eager_ctx.get("violation_breaker_tripped"))
+            or bool(eager_ctx.get("mid_cycle_violation_tripped"))
+        ):
+            return None
+        if self.config.delivery_mode == "browser" and self._wait_for_human_fn is None:
+            return None
+        if str(d_obj.epistemic_status or "").strip().upper() != EpistemicStatus.PROVEN_RUNTIME.value:
+            return None
+        posted_ids: set[str] = eager_ctx.setdefault("mid_cycle_posted_ids", set())
+        if d_obj.draft_id in posted_ids:
+            return None
+
+        # Respect per-cycle & rolling 24h cooldown limits strictly
+        live_cd = self.check_cooldown_status(now_ts=float(self._clock()))
+        max_now = min(int(self.config.max_submissions_per_cycle), int(live_cd.get("slots_available_24h") or 0))
+        if live_cd.get("cooldown_active") or len(posted_ids) >= max_now:
+            return None
+
+        # Mandatory source-grounded triage BEFORE mid-cycle posting
+        if self.config.enable_auto_triage:
+            tr = triage_hackerone_draft(
+                d_obj,
+                repo_path=repo_path or None,
+                search_repos=eager_ctx.get("search_repos") or (),
+                ticket_store=self.porter.ticket_store,
+                archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
+            )
+            if tr.is_rejected:
+                return None
+
+        # Authoritative 14-check Zero-Violation Submission Gate
+        ledger = self.porter._load_ledger()
+        submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
+        gate = evaluate_hackerone_submission_violations(
+            d_obj,
+            cool_off_mode=False,
+            draft_only=False,
+            policy_rules=rules_obj,
+            submitted_fingerprints=submitted_fps,
+            rl_priors=eager_ctx.get("rl_priors"),
+            require_runtime_poc=self.config.require_runtime_poc,
+        )
+        d_obj.submission_eligible = gate.can_submit
+        d_obj.submission_violation_count = gate.violation_count
+        d_obj.submission_violations = list(gate.violations)
+        d_obj.submission_gate = gate.to_dict()
+        if not (gate.can_submit and gate.violation_count == 0):
+            return None
+
+        try:
+            sub_res = self.porter.submit_draft_if_clean(
+                d_obj,
+                campaign=camp_obj,
+                delivery_mode=self.config.delivery_mode,
+                hitl_approved=True,
+                cool_off_mode=False,
+                policy_rules=rules_obj,
+                rl_priors=eager_ctx.get("rl_priors"),
+                require_runtime_poc=self.config.require_runtime_poc,
+                dry_run=False,
+                wait_for_human_fn=self._wait_for_human_fn,
+            )
+            eager_ctx.setdefault("mid_cycle_submissions", []).append(sub_res)
+            if sub_res.get("submitted"):
+                posted_ids.add(d_obj.draft_id)
+                self._remove_queued_draft_snapshot(d_obj.draft_id)
+                sub_ts = float(self._clock())
+                unlock_iso = self.state_store.record_submission_event(
+                    draft_id=d_obj.draft_id,
+                    program_handle=d_obj.program_handle,
+                    delivery_mode=self.config.delivery_mode,
+                    remote_id=str(sub_res.get("remote_id") or ""),
+                    submitted_epoch=sub_ts,
+                    cooldown_sec=self.config.submit_cooldown_sec,
+                )
+                self._emit_progress(
+                    "POSTED_HACKERONE",
+                    (
+                        f"[{stage_label}] Posted completed draft {d_obj.draft_id} -> {d_obj.program_handle} "
+                        f"(remote_id={sub_res.get('remote_id') or 'pending'}, cooldown_until={unlock_iso})"
+                    ),
+                    cycle=cycle_no,
+                    program=d_obj.program_handle,
+                    repo=repo_path,
+                )
+                self._write_status_snapshot()
+                return sub_res
+
+            resp_blob = json.dumps(sub_res, default=str)
+            resp_low = resp_blob.lower()
+            is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
+            is_antibot = detect_antibot_challenge(resp_blob)
+            is_cool_off_hit = detect_cool_off_notice(resp_blob)
+            is_live_violation = bool(
+                _RL_VIOLATION_NOTICE_RX.search(resp_blob)
+                or int(sub_res.get("violation_count") or 0) > 0
+                or "violation" in str(sub_res.get("status") or "").lower()
+            )
+            if is_cool_off_hit or is_antibot or is_rate_limited or is_live_violation:
+                reason_tag = (
+                    "live_cool_off_or_antibot_detected_during_submit"
+                    if (is_cool_off_hit or is_antibot or is_rate_limited)
+                    else "live_submission_violation_detected_during_submit"
+                )
+                v_cd_sec = self.config.effective_violation_cooldown_sec
+                unlock_iso = _utc_iso(float(self._clock()) + v_cd_sec)
+                self.state_store.update_state(
+                    violation_breaker_tripped=True,
+                    violation_breaker_reason=reason_tag,
+                    violation_cooldown_until=(
+                        "MANUAL_RESET_REQUIRED"
+                        if is_antibot
+                        else (unlock_iso if v_cd_sec > 0.0 else "")
+                    ),
+                    cooldown_until=unlock_iso if v_cd_sec > 0.0 else "",
+                    state="PAUSED_COOL_OFF",
+                )
+                eager_ctx["mid_cycle_violation_tripped"] = True
+                eager_ctx["mid_cycle_violation_reason"] = reason_tag
+                eager_ctx["mid_cycle_violation_cooldown_sec"] = float(v_cd_sec)
+            return sub_res
+        except Exception as exc:
+            err_txt = str(exc)
+            if "credentials not configured" in err_txt.lower():
+                self._emit_progress(
+                    "CREDENTIALS_MISSING",
+                    (
+                        f"[{stage_label}] Completed draft {d_obj.draft_id} passed 0-violation gate "
+                        "but HACKERONE_API_USERNAME / HACKERONE_API_TOKEN are not configured; holding locally."
+                    ),
+                    cycle=cycle_no,
+                    program=d_obj.program_handle,
+                    repo=repo_path,
+                )
+                return {
+                    "draft_id": d_obj.draft_id,
+                    "program_handle": d_obj.program_handle,
+                    "submitted": False,
+                    "status": "blocked_missing_h1_api_credentials",
+                    "error": err_txt,
+                }
+            # Defer non-credential submission errors to Phase 5's authoritative cooldown/breaker handler
+            return None
 
     def _flush_eager_drafts(
         self,
@@ -2737,6 +3155,17 @@ class Autonomous24x7Hunter:
                         "created_at": _utc_iso(self._clock()),
                     }
                 )
+                # Fast-Track POST: if this draft is already completed (PROVEN_RUNTIME + 0 violations)
+                # and auto_submit_clean is armed, post to HackerOne immediately mid-cycle!
+                self._try_post_completed_draft_immediately(
+                    d_obj,
+                    camp_obj,
+                    rules_obj,
+                    cycle_no=cycle_no,
+                    stage_label=stage_label,
+                    repo_path=repo_path,
+                    eager_ctx=eager_ctx,
+                )
 
         if created_records:
             with self._activity_lock:
@@ -2769,20 +3198,26 @@ class Autonomous24x7Hunter:
         commit_sha: str,
         include_repo_suffix: bool = False,
         eager_ctx: Optional[Dict[str, Any]] = None,
+        changed_files: Sequence[str] = (),
     ) -> Dict[str, Any]:
         """
         Executes one Swarm scout worker pass for a single repository.
 
-        When `config.eager_drafts` is enabled on real scans (`_repo_scan_fn is None`), runs the
-        fast (~15-45s) Deep Trust-Boundary Audit + local PoE verification FIRST and immediately
-        flushes high-signal local Markdown drafts before starting the slower unified multi-engine
-        scan (which also flushes any newly discovered findings as soon as it completes).
+        In `fast_race_mode=True` (default) on real scans (`_repo_scan_fn is None`):
+          - Pass 0 (<10s): If fresh git-diff `changed_files` exist, audits ONLY changed files first,
+            pre-triages, escalates via `FastPoEEscalator`, drafts, and immediately posts if completed.
+          - Pass 1 (15-45s): Runs fast Deep Trust-Boundary Audit -> pre-triage -> `FastPoEEscalator`
+            (writing promoted `PROVEN_RUNTIME` metadata back!) -> eager draft & mid-cycle post.
+          - Pass 2 (30-90s vs ~57m full LLM): Runs deterministic `run_unified_all_scans` with
+            `use_fusion=False`, `mantis_mode='fast'`, `depth=15` -> pre-triage -> `FastPoEEscalator`
+            -> eager draft & mid-cycle post.
         """
         resolved_repo = str(Path(repo_path).resolve())
         repo_name = Path(resolved_repo).name
         worker_findings: List[Dict[str, Any]] = []
         deep_audit_count = 0
         poe_verified_count = 0
+        diff_files_audited = 0
         did_deep_audit = False
         poe_checked_keys: set[str] = set()
 
@@ -2796,36 +3231,45 @@ class Autonomous24x7Hunter:
                     out.append(cp)
             return out
 
-        def _run_deep_audit_stage() -> List[Dict[str, Any]]:
-            nonlocal deep_audit_count, did_deep_audit
+        def _run_deep_audit_stage(
+            *,
+            target_files_override: Optional[Sequence[str]] = None,
+            stage_desc: str = "fast Deep Trust-Boundary Audit",
+        ) -> List[Dict[str, Any]]:
+            nonlocal deep_audit_count, did_deep_audit, diff_files_audited
             if self._repo_scan_fn is not None or not self.config.enable_deep_audit:
                 return []
             try:
                 from engine.deep_repo_audit import run_trust_boundary_review
 
                 t_da0 = time.monotonic()
-                self._update_swarm_task("DeepAudit", "Running", action=f"Auditing {repo_name}")
+                self._update_swarm_task("DeepAudit", "Running", action=f"{stage_desc}: {repo_name}")
                 self._emit_progress(
                     "HUNTING",
-                    f"[{worker_label}] Running fast Deep Trust-Boundary Audit on {repo_name}...",
+                    f"[{worker_label}] Running {stage_desc} on {repo_name}...",
                     cycle=cycle_no,
                     program=program_handle,
                     repo=resolved_repo,
                 )
                 is_constrained = self.memory_reclaimer.policy.tier == "constrained"
-                da_res = run_trust_boundary_review(
-                    resolved_repo,
-                    max_files=40 if is_constrained else 80,
-                    max_workers=1 if is_constrained else 4,
-                    scan_profile=self.config.scan_profile,
-                )
-                did_deep_audit = True
+                da_kwargs: Dict[str, Any] = {
+                    "max_files": 40 if is_constrained else 80,
+                    "max_workers": 1 if is_constrained else 4,
+                    "scan_profile": self.config.scan_profile,
+                }
+                if target_files_override is not None:
+                    da_kwargs["target_files"] = list(target_files_override)
+                da_res = run_trust_boundary_review(resolved_repo, **da_kwargs)
+                if target_files_override is not None:
+                    diff_files_audited = int(da_res.get("files_reviewed") or len(target_files_override))
+                else:
+                    did_deep_audit = True
                 da_items = list(
                     da_res.get("trust_boundary_findings")
                     or da_res.get("findings")
                     or []
                 )
-                deep_audit_count = len(da_items)
+                deep_audit_count += len(da_items)
                 tagged_da = _tag_items(da_items)
                 for td in tagged_da:
                     td.setdefault("evidence_lane", "DETERMINISTIC_STATIC")
@@ -2835,8 +3279,8 @@ class Autonomous24x7Hunter:
                 self._emit_progress(
                     "HUNTING",
                     (
-                        f"[{worker_label}] Deep Trust-Boundary Audit finished on {repo_name}: "
-                        f"{deep_audit_count} findings in {time.monotonic() - t_da0:.1f}s"
+                        f"[{worker_label}] {stage_desc} finished on {repo_name}: "
+                        f"{len(tagged_da)} findings in {time.monotonic() - t_da0:.1f}s"
                     ),
                     cycle=cycle_no,
                     program=program_handle,
@@ -2853,9 +3297,8 @@ class Autonomous24x7Hunter:
             if self._repo_scan_fn is not None or not self.config.enable_poe_local_fallback or not candidates:
                 return 0
             try:
-                from engine.poe_container_verifier import PoEContainerVerifier
-
                 hi_candidates: List[Dict[str, Any]] = []
+                search_repos_ctx = (eager_ctx or {}).get("search_repos") or (resolved_repo,)
                 for f in candidates:
                     if not isinstance(f, dict):
                         continue
@@ -2868,6 +3311,24 @@ class Autonomous24x7Hunter:
                         continue
                     if _is_hackerone_test_fixture_phi_fp(f, self.config.scan_profile) is not None:
                         continue
+                    # Pre-triage BEFORE consuming PoE verification budget so FPs never starve real bugs!
+                    if self.config.enable_auto_triage:
+                        pre_tr = triage_draft_candidate(
+                            draft_id=f"POE-PRE-{str(f.get('rule_id') or '')[:16]}",
+                            program_handle=program_handle,
+                            rule_id=str(f.get("rule_id") or ""),
+                            title=str(f.get("title") or ""),
+                            cwe=str(f.get("cwe") or f.get("cwe_id") or ""),
+                            scanner=str(f.get("scanner") or ""),
+                            file_path=str(f.get("file_path") or f.get("file") or ""),
+                            line_number=int(f.get("line_number") or f.get("line") or 1),
+                            epistemic_status=str(f.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value),
+                            submission_eligible=False,
+                            repo_path=resolved_repo,
+                            search_repos=search_repos_ctx,
+                        )
+                        if pre_tr.is_rejected:
+                            continue
                     pk = _finding_dedup_key(program_handle, resolved_repo, f)
                     if pk in poe_checked_keys:
                         continue
@@ -2877,39 +3338,46 @@ class Autonomous24x7Hunter:
                     return 0
 
                 t_poe0 = time.monotonic()
+                max_poe = 6 if self.config.fast_race_mode else 5
                 self._update_swarm_task(
                     "PoEVerify",
                     "Running",
-                    action=f"[{stage_tag}] Checking {min(5, len(hi_candidates))} HIGH/CRITICAL in {repo_name}",
+                    action=f"[{stage_tag}] Escalating {min(max_poe, len(hi_candidates))} triaged HIGH/CRITICAL in {repo_name}",
                 )
                 self._emit_progress(
                     "HUNTING",
                     (
-                        f"[{worker_label}] Running local non-destructive PoE check ({stage_tag}) on "
-                        f"{min(5, len(hi_candidates))}/{len(hi_candidates)} HIGH/CRITICAL candidates..."
+                        f"[{worker_label}] Running FastPoEEscalator ({stage_tag}) on "
+                        f"{min(max_poe, len(hi_candidates))}/{len(hi_candidates)} triaged HIGH/CRITICAL candidates..."
                     ),
                     cycle=cycle_no,
                     program=program_handle,
                     repo=resolved_repo,
                 )
                 is_constrained = self.memory_reclaimer.policy.tier == "constrained"
-                verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
-                poe_rep = verifier.verify_findings(
+                esc_rep = escalate_candidates_fast(
                     hi_candidates,
                     repo_path=resolved_repo,
-                    max_workers=1 if is_constrained else 2,
-                    max_candidates=5,
                     scan_profile=self.config.scan_profile,
+                    max_candidates=max_poe,
+                    max_workers=1 if is_constrained else 2,
+                    time_budget_sec=35.0 if is_constrained else 45.0,
+                    enable_evidence_ladder=bool(self.config.verify_triaged_candidates_fast),
                 )
-                promoted = 0
-                for p_res in getattr(poe_rep, "results", None) or []:
-                    if getattr(p_res, "verified", False) or getattr(p_res, "passed", False):
-                        promoted += 1
+                promoted = int(esc_rep.promoted_runtime_count)
                 poe_verified_count += promoted
-                self._update_swarm_task("PoEVerify", "Done", note=f"{repo_name}: {poe_verified_count} promoted")
+                self._update_swarm_task(
+                    "PoEVerify",
+                    "Done",
+                    note=f"{repo_name}: promoted={poe_verified_count}, refuted={esc_rep.refuted_fp_count}",
+                )
                 self._emit_progress(
                     "HUNTING",
-                    f"[{worker_label}] Local PoE check ({stage_tag}) finished: {promoted} promoted in {time.monotonic() - t_poe0:.1f}s",
+                    (
+                        f"[{worker_label}] FastPoEEscalator ({stage_tag}) finished in {time.monotonic() - t_poe0:.1f}s: "
+                        f"promoted_runtime={promoted}, refuted_fp={esc_rep.refuted_fp_count}, "
+                        f"unconfirmed={esc_rep.unconfirmed_count}"
+                    ),
                     cycle=cycle_no,
                     program=program_handle,
                     repo=resolved_repo,
@@ -2917,14 +3385,15 @@ class Autonomous24x7Hunter:
                 return promoted
             except Exception as poe_exc:
                 self._update_swarm_task("PoEVerify", "Skipped", note=str(poe_exc)[:120])
-                logger.debug("Local sandbox PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
+                logger.debug("Fast PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
                 return 0
 
         def _run_unified_scan_stage() -> List[Dict[str, Any]]:
             t_scan0 = time.monotonic()
+            mode_label = "fast deterministic audit" if self.config.fast_race_mode else "full LLM+multi-engine audit"
             self._emit_progress(
                 "HUNTING",
-                f"[{worker_label}] Scanning repository {repo_name} (unified multi-engine audit)...",
+                f"[{worker_label}] Scanning repository {repo_name} ({mode_label})...",
                 cycle=cycle_no,
                 program=program_handle,
                 repo=resolved_repo,
@@ -2947,7 +3416,9 @@ class Autonomous24x7Hunter:
                     scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
                 scan_res = run_unified_all_scans(
                     repo=resolved_repo,
-                    depth=30,
+                    depth=15 if self.config.fast_race_mode else 30,
+                    mantis_mode="fast" if self.config.fast_race_mode else "full",
+                    use_fusion=not bool(self.config.fast_race_mode),
                     reports_dir=str(scan_out),
                     enable_external_scanners=False,
                     enable_phi_scan=self.config.enable_phi_scan,
@@ -2977,7 +3448,7 @@ class Autonomous24x7Hunter:
             self._emit_progress(
                 "HUNTING",
                 (
-                    f"[{worker_label}] Unified scan finished on {repo_name}: "
+                    f"[{worker_label}] Unified scan ({mode_label}) finished on {repo_name}: "
                     f"{len(tagged_u)} raw findings in {time.monotonic() - t_scan0:.1f}s"
                 ),
                 cycle=cycle_no,
@@ -2995,7 +3466,26 @@ class Autonomous24x7Hunter:
         )
 
         if self._repo_scan_fn is None and self.config.eager_drafts:
-            # Stage A (Fast ~15-45s): Deep Trust-Boundary Audit + local PoE -> flush drafts IMMEDIATELY!
+            # Pass 0 (<10s): Git-Diff Incremental Audit when new upstream commit landed!
+            if self.config.fast_race_mode and changed_files:
+                diff_findings = _run_deep_audit_stage(
+                    target_files_override=changed_files,
+                    stage_desc=f"git-diff fast audit ({len(changed_files)} changed files)",
+                )
+                if diff_findings:
+                    _run_local_poe_stage(diff_findings, stage_tag="git-diff-fast")
+                    worker_findings.extend(diff_findings)
+                    self._flush_eager_drafts(
+                        diff_findings,
+                        cycle_no=cycle_no,
+                        program_handle=program_handle,
+                        repo_path=resolved_repo,
+                        commit_sha=commit_sha,
+                        stage_label=f"{worker_label}:GitDiff+PoE",
+                        eager_ctx=eager_ctx,
+                    )
+
+            # Pass 1 (15-45s): Deep Trust-Boundary Audit + FastPoEEscalator -> flush drafts & post completed IMMEDIATELY!
             da_findings = _run_deep_audit_stage()
             if da_findings:
                 _run_local_poe_stage(da_findings, stage_tag="fast-deep-audit")
@@ -3010,7 +3500,7 @@ class Autonomous24x7Hunter:
                     eager_ctx=eager_ctx,
                 )
 
-            # Stage B (Comprehensive): Unified multi-engine audit + local PoE -> flush any new drafts immediately!
+            # Pass 2 (30-90s fast deterministic): Unified multi-engine audit + FastPoEEscalator -> flush & post!
             unified_findings = _run_unified_scan_stage()
             if unified_findings:
                 _run_local_poe_stage(unified_findings, stage_tag="unified-scan")
@@ -3056,6 +3546,7 @@ class Autonomous24x7Hunter:
             "findings": worker_findings,
             "deep_audit_findings_count": deep_audit_count,
             "poe_verified_count": poe_verified_count,
+            "diff_files_audited": diff_files_audited,
             "did_deep_audit": did_deep_audit,
         }
 
@@ -3324,16 +3815,23 @@ class Autonomous24x7Hunter:
                     )
 
                     did_deep_audit = False
+                    outcome.fast_race_mode = bool(self.config.fast_race_mode)
                     discovered_repos_cycle = self._discover_repos_for_hunt()
+                    changed_files_map: Dict[str, List[str]] = dict(sel_meta.get("changed_files_by_repo") or {})
                     eager_ctx: Dict[str, Any] = {
                         "lock": threading.Lock(),
                         "eff_cool_off": eff_cool_off,
+                        "violation_breaker_tripped": bool(outcome.violation_breaker_tripped),
                         "rl_priors": rl_priors,
                         "flushed_dkey_ep": {},
                         "staged_drafts": {},
                         "draft_files": [],
                         "pre_triaged_rejected": {},
                         "search_repos": discovered_repos_cycle,
+                        "mid_cycle_posted_ids": set(),
+                        "mid_cycle_submissions": [],
+                        "mid_cycle_violation_tripped": False,
+                        "mid_cycle_violation_reason": "",
                     }
                     # Determine batch of repos to hunt this cycle:
                     # - Single worker (or constrained <=12 GB laptop): strictly 1 repo at a time
@@ -3377,6 +3875,7 @@ class Autonomous24x7Hunter:
                                     commit_sha=r_sha,
                                     include_repo_suffix=True,
                                     eager_ctx=eager_ctx,
+                                    changed_files=changed_files_map.get(self.state_store._normalize_repo_key(r_p), ()),
                                 ): (idx, r_p, r_sha)
                                 for idx, (r_p, r_sha) in enumerate(batch_targets, start=1)
                             }
@@ -3387,6 +3886,7 @@ class Autonomous24x7Hunter:
                                     raw_findings.extend(w_res["findings"])
                                     outcome.deep_audit_findings_count += int(w_res["deep_audit_findings_count"])
                                     outcome.poe_verified_count += int(w_res["poe_verified_count"])
+                                    outcome.diff_files_audited += int(w_res.get("diff_files_audited") or 0)
                                     did_deep_audit = did_deep_audit or bool(w_res["did_deep_audit"])
                                     scanned_repo_records.append(w_res)
                                     workers_dispatched.append(
@@ -3423,10 +3923,12 @@ class Autonomous24x7Hunter:
                             repo_path=r_p,
                             commit_sha=r_sha,
                             eager_ctx=eager_ctx,
+                            changed_files=changed_files_map.get(self.state_store._normalize_repo_key(r_p), ()),
                         )
                         raw_findings.extend(w_res["findings"])
                         outcome.deep_audit_findings_count = int(w_res["deep_audit_findings_count"])
                         outcome.poe_verified_count = int(w_res["poe_verified_count"])
+                        outcome.diff_files_audited = int(w_res.get("diff_files_audited") or 0)
                         did_deep_audit = bool(w_res["did_deep_audit"])
                         scanned_repo_records.append(w_res)
                         workers_dispatched.append(
@@ -3847,12 +4349,27 @@ class Autonomous24x7Hunter:
                         )
 
                     # Evaluate authoritative 14-check Zero-Violation Gate on every candidate draft
+                    with eager_ctx["lock"]:
+                        mid_cycle_posted_ids: set[str] = set(eager_ctx.get("mid_cycle_posted_ids") or ())
+                        mid_cycle_subs: List[Dict[str, Any]] = list(eager_ctx.get("mid_cycle_submissions") or [])
+                        if eager_ctx.get("mid_cycle_violation_tripped") and not outcome.violation_breaker_tripped:
+                            outcome.violation_breaker_tripped = True
+                            outcome.violation_breaker_reason = str(eager_ctx.get("mid_cycle_violation_reason") or "mid_cycle_violation")
+                    if mid_cycle_subs:
+                        outcome.submissions.extend(mid_cycle_subs)
+                        outcome.mid_cycle_posted_count = len(mid_cycle_posted_ids)
+                        outcome.submitted_count += len(mid_cycle_posted_ids)
+
                     ledger = self.porter._load_ledger()
                     submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
                     clean_candidates: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     cool_off_only_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     actionable_gate_violations = 0
                     for d_obj, camp_obj, rules_obj in candidate_drafts:
+                        if d_obj.draft_id in mid_cycle_posted_ids:
+                            # Already verified (triage=PASSED + 0-violation gate) and posted mid-cycle!
+                            clean_candidates.append((d_obj, camp_obj, rules_obj))
+                            continue
                         if d_obj.draft_id in triaged_rejected_ids:
                             outcome.blocked_violations_count += 1
                             outcome.blocked_drafts.append(
@@ -4007,6 +4524,10 @@ class Autonomous24x7Hunter:
                     cooldown_info = self.check_cooldown_status(now_ts=now_ts)
                     outcome.cooldown_active = bool(cooldown_info["cooldown_active"])
                     outcome.cooldown_remaining_sec = float(cooldown_info["cooldown_remaining_sec"])
+                    if eager_ctx.get("mid_cycle_violation_tripped"):
+                        mid_v_cd = float(eager_ctx.get("mid_cycle_violation_cooldown_sec") or 0.0)
+                        outcome.cooldown_active = mid_v_cd > 0.0
+                        outcome.cooldown_remaining_sec = mid_v_cd
 
                     auto_submit_armed = bool(
                         self.config.submission_mode == "auto_submit_clean"
@@ -4015,9 +4536,13 @@ class Autonomous24x7Hunter:
                         and not outcome.violation_breaker_tripped
                     )
 
+                    remaining_clean_for_phase5 = [
+                        tup for tup in clean_candidates if tup[0].draft_id not in mid_cycle_posted_ids
+                    ]
+
                     if eff_cool_off or outcome.violation_breaker_tripped:
                         outcome.state = "PAUSED_COOL_OFF"
-                        hold_tuples: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = list(clean_candidates)
+                        hold_tuples: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = list(remaining_clean_for_phase5)
                         seen_hold_ids = {d.draft_id for d, _, _ in hold_tuples}
                         for tup in cool_off_only_drafts:
                             if tup[0].draft_id not in seen_hold_ids:
@@ -4044,12 +4569,15 @@ class Autonomous24x7Hunter:
                                 target_state="held_cool_off",
                             )
                         entering_cooldown_reclaim = True
-                    elif auto_submit_armed and clean_candidates:
-                        if cooldown_info["cooldown_active"]:
+                    elif auto_submit_armed and (remaining_clean_for_phase5 or mid_cycle_posted_ids):
+                        if not remaining_clean_for_phase5 and mid_cycle_posted_ids:
+                            outcome.state = "COOLDOWN" if cooldown_info["cooldown_active"] else "IDLE"
+                            entering_cooldown_reclaim = True
+                        elif cooldown_info["cooldown_active"]:
                             outcome.state = "COOLDOWN"
                             entering_cooldown_reclaim = True
                             unlock_at = str(cooldown_info["cooldown_until"] or "")
-                            for d_obj, camp_obj, rules_obj in clean_candidates:
+                            for d_obj, camp_obj, rules_obj in remaining_clean_for_phase5:
                                 outcome.queued_cooldown_count += 1
                                 self._persist_queued_cooldown_draft(
                                     d_obj,
@@ -4062,11 +4590,11 @@ class Autonomous24x7Hunter:
                             self.state_store.update_state(state="SUBMITTING")
                             outcome.state = "SUBMITTING"
                             max_allowed_now = min(
-                                int(self.config.max_submissions_per_cycle),
+                                max(0, int(self.config.max_submissions_per_cycle) - len(mid_cycle_posted_ids)),
                                 int(cooldown_info["slots_available_24h"]),
                             )
                             submitted_this_cycle = 0
-                            for idx_c, (d_obj, camp_obj, rules_obj) in enumerate(clean_candidates):
+                            for idx_c, (d_obj, camp_obj, rules_obj) in enumerate(remaining_clean_for_phase5):
                                 live_cd = (
                                     self.check_cooldown_status(now_ts=float(self._clock()))
                                     if submitted_this_cycle > 0
@@ -4361,16 +4889,25 @@ class Autonomous24x7Hunter:
             config=self.config.to_safe_dict(),
         )
         discovered_start = self._discover_repos_for_hunt()
+        readiness_start = self.check_post_readiness()
         self._emit_progress(
             "RUNNING",
             (
                 f"Autohunt loop started | programs={self.config.programs or ['auto']} "
                 f"repos={[Path(r).name for r in discovered_start]} "
                 f"mode={self.config.submission_mode} "
-                f"auto_triage={self.config.enable_auto_triage} "
-                f"h1_api_creds={self.porter.api_client.has_credentials} "
-                f"violation_cooldown={self.config.effective_violation_cooldown_sec:.0f}s "
                 f"tier={self.memory_reclaimer.policy.tier}"
+            ),
+            cycle=0,
+        )
+        self._emit_progress(
+            "READY",
+            (
+                f"Autohunt loop ready | fast_race={self.config.fast_race_mode} "
+                f"mid_cycle_post={self.config.post_immediately_mid_cycle} "
+                f"auto_triage={self.config.enable_auto_triage} "
+                f"can_post_now={readiness_start['can_post_now']} "
+                f"blockers={readiness_start['blockers'] or ['none']}"
             ),
             cycle=0,
         )
@@ -4554,7 +5091,10 @@ class Autonomous24x7Hunter:
             "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
             "enable_auto_triage": bool(self.config.enable_auto_triage),
             "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
+            "fast_race_mode": bool(self.config.fast_race_mode),
+            "post_immediately_mid_cycle": bool(self.config.post_immediately_mid_cycle),
             "hackerone_api_credentials_configured": bool(self.porter.api_client.has_credentials),
+            "post_readiness": self.check_post_readiness(),
             "swarm": self._get_swarm_status_payload(),
             "current_activity": self._get_current_activity_snapshot(),
             "recent_activity": self._read_recent_activity(limit=30),

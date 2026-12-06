@@ -356,6 +356,12 @@ class MissionControlOrchestrator:
                 True,
                 field_name="archive_triaged_fp_drafts",
             ),
+            fast_race_mode=_parse_bool_flag(body.get("fast_race_mode"), True, field_name="fast_race_mode"),
+            post_immediately_mid_cycle=_parse_bool_flag(
+                body.get("post_immediately_mid_cycle"),
+                True,
+                field_name="post_immediately_mid_cycle",
+            ),
             max_cycles=_parse_int_field(body.get("max_cycles"), 0, field_name="max_cycles"),
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,

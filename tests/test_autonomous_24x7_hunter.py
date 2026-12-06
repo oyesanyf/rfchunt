@@ -3846,3 +3846,153 @@ def test_autonomous_triage_filters_fps_and_posts_only_completed_runtime_drafts_t
     assert mcp_tr["enable_auto_triage"] is False
     assert mcp_tr["archive_triaged_fp_drafts"] is False
     assert "hackerone_api_credentials_configured" in mcp_tr
+
+
+def test_fast_race_mode_skips_llm_scan_and_posts_completed_draft_mid_cycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies the sub-2-minute READY -> ASSESS -> VERIFY & DRAFT -> POST race pipeline:
+      1. `fast_race_mode=True` calls `run_unified_all_scans` with `use_fusion=False`,
+         `mantis_mode='fast'`, and `depth=15` (skipping slow 8B CPU LLM scan passes).
+      2. When Stage A (Deep Audit + FastPoEEscalator) yields a `PROVEN_RUNTIME` zero-violation
+         draft, `post_immediately_mid_cycle=True` posts it to HackerOne BEFORE `run_unified_all_scans`
+         even starts — and Phase 5 does NOT double-post it!
+      3. `check_post_readiness()` accurately reports blockers (`missing_hackerone_api_credentials`, etc.).
+      4. CLI (`--full-llm-scan`, `--no-mid-cycle-post`, `--post-ready --dry-run`) and MCP
+         (`post_ready_drafts`, `fast_race_mode`) parity.
+    """
+    import engine.deep_repo_audit as deep_audit_mod
+    import engine.mantis_integrator as mantis_mod
+
+    repo = tmp_path / "race_repo"
+    _init_git_repo(repo, "src/api/auth.py", "def login(u): return u\n")
+
+    posted_before_unified: List[str] = []
+    submitted_api_ids: List[str] = []
+    observed_unified_kwargs: Dict[str, Any] = {}
+
+    h1_dir = tmp_path / "h1_race"
+    porter = HackerOnePorter(output_dir=str(h1_dir))
+
+    def _fake_submit(draft: Any, **_kw: Any) -> Dict[str, Any]:
+        submitted_api_ids.append(draft.draft_id)
+        return {"status": "submitted", "report_id": "777001", "draft_id": draft.draft_id}
+
+    porter.api_client.submit_report_api = _fake_submit  # type: ignore[method-assign]
+
+    def _fake_deep_audit(repo_path: str, **_kw: Any) -> Dict[str, Any]:
+        return {
+            "status": "completed",
+            "findings": [
+                _make_clean_runtime_finding(
+                    "FAST-MIDCYCLE-001",
+                    str(Path(repo_path) / "src" / "api" / "auth.py"),
+                    1,
+                    "Verified Remote Auth Bypass Found in Fast Stage A",
+                    severity="CRITICAL",
+                    cwe="CWE-287",
+                )
+            ],
+        }
+
+    def _fake_unified(**kw: Any) -> Dict[str, Any]:
+        observed_unified_kwargs.update(kw)
+        # Snapshot already-posted IDs BEFORE unified scan finishes!
+        posted_before_unified.extend(submitted_api_ids)
+        return {"verified_exploits": [], "deterministic_static_findings": []}
+
+    monkeypatch.setattr(deep_audit_mod, "run_trust_boundary_review", _fake_deep_audit)
+    monkeypatch.setattr(mantis_mod, "run_unified_all_scans", _fake_unified)
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_race"),
+        hackerone_output_dir=str(h1_dir),
+        programs=["chia_network"],
+        local_repos=[str(repo)],
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        fast_race_mode=True,
+        post_immediately_mid_cycle=True,
+        enable_poe_local_fallback=False,
+        heartbeat_interval_sec=0.0,
+        dry_run=False,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+    )
+    c1 = hunter.run_once()
+    assert c1["status"] == "completed"
+    assert c1["fast_race_mode"] is True
+    # Unified scan MUST have been invoked in deterministic fast mode (no 8B CPU LLM!)
+    assert observed_unified_kwargs["use_fusion"] is False
+    assert observed_unified_kwargs["mantis_mode"] == "fast"
+    assert observed_unified_kwargs["depth"] == 15
+    # Completed PROVEN_RUNTIME draft MUST have been posted MID-CYCLE before unified scan ran!
+    assert len(posted_before_unified) == 1
+    # And Phase 5 MUST NOT double-post it!
+    assert len(submitted_api_ids) == 1
+    assert c1["mid_cycle_posted_count"] == 1
+    assert c1["submitted_count"] == 1
+    assert c1["zero_violation_drafts_count"] == 1
+
+    # Readiness check + CLI --post-ready --dry-run + MCP post_ready_drafts parity
+    pr = hunter.check_post_readiness()
+    assert "blockers" in pr
+    assert pr["submission_mode"] == "auto_submit_clean"
+
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    args_post_dry = parse_swarm_arguments(
+        [
+            "--post-ready",
+            "--hackerone-program",
+            "chia_network",
+            "--output-dir",
+            str(tmp_path / "cli_pr"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    pr_cli = cmd_hunt_24x7(args_post_dry, return_dict_only=True)
+    assert pr_cli["status"] == "dry_run_post_ready_checked"
+    assert "post_readiness" in pr_cli
+
+    args_full = parse_swarm_arguments(
+        [
+            "--autohunt",
+            "--full-llm-scan",
+            "--no-mid-cycle-post",
+            "--hackerone-program",
+            "chia_network",
+            "--output-dir",
+            str(tmp_path / "cli_full"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    plan_full = cmd_hunt_24x7(args_full, return_dict_only=True)
+    assert plan_full["fast_race_mode"] is False
+    assert plan_full["post_immediately_mid_cycle"] is False
+
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_race.db")) as srv:
+        mcp_pr = srv._execute_tool(
+            "post_ready_drafts",
+            {"programs": ["chia_network"], "output_dir": str(tmp_path / "mcp_pr_out"), "dry_run": True},
+        )
+        mcp_st = srv._execute_tool(
+            "autonomous_24x7_status",
+            {"output_dir": str(tmp_path / "mcp_pr_out")},
+        )
+    assert mcp_pr["status"] == "dry_run_post_ready_checked"
+    assert "post_readiness" in mcp_st
+    assert mcp_st["fast_race_mode"] is True

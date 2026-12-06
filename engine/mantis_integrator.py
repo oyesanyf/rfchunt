@@ -2841,7 +2841,7 @@ class MantisIntegrator:
                     preferred_model=self.preferred_model,
                     sec_model=self.sec_model,
                 )
-                if FusionArbiter is not None
+                if (self.use_fusion and FusionArbiter is not None)
                 else None
             )
         )
@@ -2851,7 +2851,7 @@ class MantisIntegrator:
                 use_fusion=self.use_fusion,
                 sec_model=self.sec_model,
             )
-            if ModelFusionAdapter is not None
+            if (self.use_fusion and ModelFusionAdapter is not None)
             else None
         )
         self.fusion_models: List[str] = [
@@ -4322,8 +4322,9 @@ def run_unified_all_scans(
         except Exception as prov_exc:
             tools_provisioned = {"error": str(prov_exc)}
 
-    # Shared FusionArbiter instance wired across all modules (created AFTER provisioning)
-    if arbiter is None:
+    # Shared FusionArbiter instance wired across all modules (created AFTER provisioning;
+    # skipped in fast deterministic race mode when `use_fusion=False`)
+    if arbiter is None and enforced_fusion:
         arbiter = (
             FusionArbiter(
                 db=db,
@@ -4697,7 +4698,10 @@ def run_unified_all_scans(
 
     def _run_raptor_local_task(scan_root: str, files: List[Path]) -> Dict[str, Any]:
         fallback_res = _run_cross_platform_raptor_fallback(scan_root, files)
-        if offline_or_ci:
+        # In fast deterministic race mode (`use_fusion=False` + `mantis_mode="fast"`),
+        # return native cross-platform SAST/PQC/SCA/Policy/Workflow rules (<2s) instead of
+        # launching the heavy LLM-backed external RAPTOR pass (which takes 40-60 min on CPU).
+        if offline_or_ci or (not enforced_fusion and str(mantis_mode or "").strip().lower() == "fast"):
             return fallback_res
         try:
             from engine.raptor_integrator import RaptorIntegrator

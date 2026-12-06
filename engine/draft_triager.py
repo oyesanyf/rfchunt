@@ -888,6 +888,99 @@ def triage_existing_markdown_drafts(
     }
 
 
+def triage_stale_sql_tickets(
+    ticket_store: Any,
+    *,
+    program_handle: Optional[str] = None,
+    search_repos: Sequence[Union[str, Path]] = (),
+    states: Sequence[str] = ("needs_live_poc", "draft_local"),
+    limit: int = 100,
+) -> Dict[str, Any]:
+    """
+    Audits existing SQLite tickets in `states` against deterministic source/path triage rules
+    (including test-fixture PHI false positives like `pool-2-1-0.txt` / `block-e5002df2.txt`)
+    and transitions confirmed false positives to `informative_prevented` / `hardening_pr_only`.
+    """
+    if ticket_store is None:
+        return {"status": "no_ticket_store", "evaluated": 0, "transitioned": 0}
+    evaluated = 0
+    transitioned = 0
+    details: List[Dict[str, Any]] = []
+    phi_fixture_rx = re.compile(
+        r"(?:exposed\s+hipaa\s+phi|phi\s*\((?:pan|npi|ssn)\))",
+        re.IGNORECASE,
+    )
+    fixture_file_rx = re.compile(
+        r"(?:^|/)(?:generator[-_]tests?|tests?|fixtures?|testdata|pool-\d|block-[0-9a-f]{6,})",
+        re.IGNORECASE,
+    )
+    for st in states:
+        try:
+            rows = ticket_store.list_tickets(program_handle=program_handle, state=st, limit=limit)
+        except Exception:
+            continue
+        for row in rows:
+            did = str(row.get("draft_id") or "").strip()
+            if not did:
+                continue
+            evaluated += 1
+            title = str(row.get("title") or "")
+            asset = str(row.get("asset_identifier") or "")
+            rule_id = str(row.get("source_rule_id") or "")
+            cwe = str(row.get("weakness_cwe") or "")
+            scanner = str(row.get("source_scanner") or "")
+            ep = str(row.get("epistemic_status") or EpistemicStatus.UNRESOLVED.value)
+            # 1. Catch legacy test-fixture / blockchain-hash PHI false-positive tickets
+            if phi_fixture_rx.search(title) and (
+                fixture_file_rx.search(asset.replace("\\", "/"))
+                or asset.lower().endswith((".rs", ".txt", ".hex", ".clsp"))
+            ):
+                try:
+                    ticket_store.transition_state(
+                        did,
+                        "informative_prevented",
+                        reason="auto_triage:legacy_test_fixture_phi_fp",
+                        actor="autonomous_triage",
+                    )
+                    transitioned += 1
+                    details.append({"draft_id": did, "reason_code": "legacy_test_fixture_phi_fp"})
+                except Exception:
+                    pass
+                continue
+            # 2. Run standard source-grounded candidate triage
+            res = triage_draft_candidate(
+                draft_id=did,
+                program_handle=str(row.get("program_handle") or ""),
+                rule_id=rule_id,
+                title=title,
+                cwe=cwe,
+                scanner=scanner,
+                file_path=asset,
+                line_number=1,
+                epistemic_status=ep,
+                submission_eligible=False,
+                search_repos=search_repos,
+            )
+            if res.is_rejected:
+                try:
+                    ticket_store.transition_state(
+                        did,
+                        res.target_ticket_state,
+                        reason=f"auto_triage:{res.reason_code}",
+                        actor="autonomous_triage",
+                    )
+                    transitioned += 1
+                    details.append({"draft_id": did, "reason_code": res.reason_code})
+                except Exception:
+                    pass
+    return {
+        "status": "completed",
+        "evaluated": evaluated,
+        "transitioned": transitioned,
+        "details": details,
+    }
+
+
 __all__ = [
     "DraftTriageResult",
     "TRIAGE_VERDICT_HARDENING_ONLY",
@@ -898,4 +991,5 @@ __all__ = [
     "triage_draft_candidate",
     "triage_existing_markdown_drafts",
     "triage_hackerone_draft",
+    "triage_stale_sql_tickets",
 ]

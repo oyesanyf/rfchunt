@@ -101,6 +101,7 @@ ALL_MODES = [
     "doctor", "standalone-doctor", "standalone_doctor",
     "kitesurf", "har-hunt", "har_hunt",
     "autohunt", "auto-hunt", "auto_hunt", "hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7",
+    "post-ready", "post_ready",
     "reclaim-memory", "reclaim_memory",
 ]
 
@@ -846,6 +847,10 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--strict-draft-epistemic", dest="strict_draft_epistemic", action="store_true", default=False, help="Only write local HackerOne drafts for PROVEN_RUNTIME / PROVEN_STATIC_INVARIANT findings (disables staging HIGH/CRITICAL independent-oracle UNRESOLVED static findings as local `needs_live_poc` review drafts)")
     parser.add_argument("--no-auto-triage", dest="no_auto_triage", action="store_true", default=False, help="Disable source-grounded autonomous false-positive triage of candidates and local drafts during --autohunt")
     parser.add_argument("--no-archive-triaged-fps", dest="no_archive_triaged_fps", action="store_true", default=False, help="Keep refuted FP Markdown drafts in reports/hackerone/ instead of losslessly archiving them into reports/hackerone/triaged_out/")
+    parser.add_argument("--fast", dest="fast_race_mode", action="store_true", default=True, help="Fast deterministic race mode for --autohunt (default ON: skips 8B CPU LLM scan passes, runs diff-first audit, FastPoEEscalator, and immediate mid-cycle posting)")
+    parser.add_argument("--full-llm-scan", dest="full_llm_scan", action="store_true", default=False, help="Opt out of --fast deterministic race mode and run the full CPU/GPU LLM ModelFusion + external RAPTOR scan passes during --autohunt")
+    parser.add_argument("--no-mid-cycle-post", dest="no_mid_cycle_post", action="store_true", default=False, help="Defer posting completed zero-violation drafts until end-of-cycle Phase 5 instead of posting immediately mid-cycle")
+    parser.add_argument("--post-ready", dest="post_ready", action="store_true", default=False, help="Run instant READY -> TRIAGE -> ZERO-VIOLATION GATE -> POST pass over all completed PROVEN_RUNTIME drafts (supports --dry-run and --hackerone-browser HITL mode)")
     parser.add_argument("--reclaim-memory", dest="reclaim_memory", action="store_true", default=False, help="Inspect adaptive host RAM/VRAM tier and run multi-stage auto-free-memory reclamation (GC + OS trim + SQLite shrink + optional Ollama keep_alive=0 unload)")
 
     # Intelligent Native-First Zero-Skip Ensemble (--ensemble) & N-Model Hybrid ModelFusion Flags

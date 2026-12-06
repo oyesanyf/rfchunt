@@ -1183,11 +1183,36 @@ def run_trust_boundary_review(
     db: Any = None,
     task_id: str = "default",
     scan_profile: str = "general",
+    target_files: Optional[Sequence[Union[str, Path]]] = None,
 ) -> Dict[str, Any]:
-    """Runs Pillar 2: parallel line-by-line targeted trust-boundary review + CallGraphSlicer."""
+    """Runs Pillar 2: parallel line-by-line targeted trust-boundary review + CallGraphSlicer.
+
+    When `target_files` is provided (e.g. git-diff changed files in fast race mode), audits only
+    those resolved production source files in < 5s instead of walking the full repository.
+    """
     t0 = time.perf_counter()
     root = Path(repo_path).resolve(strict=False)
-    ranked = discover_trust_boundary_files(root, max_files=max_files, scan_profile=scan_profile)
+    diff_scoped = target_files is not None
+    if target_files is not None:
+        ranked: List[Tuple[Path, str, int]] = []
+        seen_tf: set[str] = set()
+        for raw_tf in target_files:
+            tf_s = str(raw_tf or "").strip()
+            if not tf_s:
+                continue
+            cand = Path(tf_s) if Path(tf_s).is_absolute() else (root / tf_s)
+            cand = cand.resolve(strict=False)
+            if not cand.is_file() or cand.suffix.lower() not in _SOURCE_EXTS:
+                continue
+            key_tf = str(cand).lower()
+            if key_tf in seen_tf:
+                continue
+            seen_tf.add(key_tf)
+            ranked.append((cand, "git_diff_changed_file", 10))
+            if len(ranked) >= max(1, int(max_files or DEFAULT_MAX_TRUST_FILES)):
+                break
+    else:
+        ranked = discover_trust_boundary_files(root, max_files=max_files, scan_profile=scan_profile)
 
     all_findings: List[TrustBoundaryFinding] = []
     if ranked:
@@ -1201,99 +1226,101 @@ def run_trust_boundary_review(
     all_findings.sort(key=lambda f: (sev_rank.get(f.severity, 9), f.file_path.lower(), f.line_number))
 
     # Pair with whole-repo CallGraphSlicer and 5-pass Static Verification-Inversion Auditor
+    # (skipped in ultra-fast git-diff Pass 0 so changed-file triage finishes in < 5s)
     slicer_summary: Dict[str, Any] = {}
-    vi_summary: Dict[str, Any] = {"status": "disabled", "findings_count": 0}
+    vi_summary: Dict[str, Any] = {"status": "skipped_diff_fast_pass" if diff_scoped else "disabled", "findings_count": 0}
     vi_findings: List[Dict[str, Any]] = []
-    arxiv_summary: Dict[str, Any] = {"status": "disabled", "findings_count": 0}
+    arxiv_summary: Dict[str, Any] = {"status": "skipped_diff_fast_pass" if diff_scoped else "disabled", "findings_count": 0}
     arxiv_findings: List[Dict[str, Any]] = []
-    l30d_summary: Dict[str, Any] = {"status": "disabled", "findings_count": 0}
+    l30d_summary: Dict[str, Any] = {"status": "skipped_diff_fast_pass" if diff_scoped else "disabled", "findings_count": 0}
     l30d_findings: List[Dict[str, Any]] = []
-    try:
-        cg_slicer = CallGraphSlicer(max_depth=6, max_slices=20)
-        cg_context = cg_slicer.build_graph_context(root)
-        cg_report = cg_context.report
-        cg_dict = cg_report.to_dict() if hasattr(cg_report, "to_dict") else dict(cg_report)
-        slicer_summary = {
-            "status": cg_dict.get("status", "completed"),
-            "total_slices": cg_dict.get("total_slices", 0),
-            "cross_file_slices_count": cg_dict.get("cross_file_slices_count", 0),
-        }
-        vi_res = run_verification_inversion_audit(root, cg_context=cg_context)
-        vi_findings = list(vi_res.get("findings") or [])
-        vi_summary = {
-            "status": vi_res.get("status", "completed"),
-            "files_scanned": vi_res.get("files_scanned", 0),
-            "symbols_analyzed": vi_res.get("symbols_analyzed", 0),
-            "security_gates_audited": vi_res.get("security_gates_audited", 0),
-            "findings_count": vi_res.get("findings_count", len(vi_findings)),
-            "pass_counts": vi_res.get("pass_counts", {}),
-        }
-    except Exception as exc:
-        slicer_summary = {"status": "error", "error": str(exc)}
-        vi_summary = {"status": "error", "error": str(exc), "findings_count": 0}
+    if not diff_scoped:
+        try:
+            cg_slicer = CallGraphSlicer(max_depth=6, max_slices=20)
+            cg_context = cg_slicer.build_graph_context(root)
+            cg_report = cg_context.report
+            cg_dict = cg_report.to_dict() if hasattr(cg_report, "to_dict") else dict(cg_report)
+            slicer_summary = {
+                "status": cg_dict.get("status", "completed"),
+                "total_slices": cg_dict.get("total_slices", 0),
+                "cross_file_slices_count": cg_dict.get("cross_file_slices_count", 0),
+            }
+            vi_res = run_verification_inversion_audit(root, cg_context=cg_context)
+            vi_findings = list(vi_res.get("findings") or [])
+            vi_summary = {
+                "status": vi_res.get("status", "completed"),
+                "files_scanned": vi_res.get("files_scanned", 0),
+                "symbols_analyzed": vi_res.get("symbols_analyzed", 0),
+                "security_gates_audited": vi_res.get("security_gates_audited", 0),
+                "findings_count": vi_res.get("findings_count", len(vi_findings)),
+                "pass_counts": vi_res.get("pass_counts", {}),
+            }
+        except Exception as exc:
+            slicer_summary = {"status": "error", "error": str(exc)}
+            vi_summary = {"status": "error", "error": str(exc), "findings_count": 0}
 
-    try:
-        from engine.arxiv_security_bridge import ArxivSecurityBridge
+        try:
+            from engine.arxiv_security_bridge import ArxivSecurityBridge
 
-        ax_res = ArxivSecurityBridge().scan_repository(root)
-        for axf in ax_res.get("findings") or []:
-            arxiv_findings.append(
-                {
-                    "rule_id": axf.get("rule_id"),
-                    "severity": axf.get("severity", "HIGH"),
-                    "title": axf.get("title", ""),
-                    "file_path": axf.get("file", ""),
-                    "line_number": axf.get("line", 1),
-                    "cwe": axf.get("cwe_id", "CWE-20"),
-                    "category": axf.get("domain", "ARXIV_RESEARCH"),
-                    "description": axf.get("mathematical_invariant_violated", ""),
-                    "remediation": axf.get("remediation", ""),
-                    "evidence": axf.get("evidence_snippet", ""),
-                    "poe_level": int(axf.get("poe_level", 2) or 2),
-                    "verified": False,
-                    "scanner": "ArxivSecurityBridge",
-                }
-            )
-        arxiv_summary = {
-            "status": ax_res.get("status", "completed"),
-            "active_detectors_count": ax_res.get("active_detectors_count", 10),
-            "findings_count": len(arxiv_findings),
-            "findings_by_domain": ax_res.get("findings_by_domain", {}),
-        }
-    except Exception as exc:
-        arxiv_summary = {"status": "error", "error": str(exc), "findings_count": 0}
+            ax_res = ArxivSecurityBridge().scan_repository(root)
+            for axf in ax_res.get("findings") or []:
+                arxiv_findings.append(
+                    {
+                        "rule_id": axf.get("rule_id"),
+                        "severity": axf.get("severity", "HIGH"),
+                        "title": axf.get("title", ""),
+                        "file_path": axf.get("file", ""),
+                        "line_number": axf.get("line", 1),
+                        "cwe": axf.get("cwe_id", "CWE-20"),
+                        "category": axf.get("domain", "ARXIV_RESEARCH"),
+                        "description": axf.get("mathematical_invariant_violated", ""),
+                        "remediation": axf.get("remediation", ""),
+                        "evidence": axf.get("evidence_snippet", ""),
+                        "poe_level": int(axf.get("poe_level", 2) or 2),
+                        "verified": False,
+                        "scanner": "ArxivSecurityBridge",
+                    }
+                )
+            arxiv_summary = {
+                "status": ax_res.get("status", "completed"),
+                "active_detectors_count": ax_res.get("active_detectors_count", 10),
+                "findings_count": len(arxiv_findings),
+                "findings_by_domain": ax_res.get("findings_by_domain", {}),
+            }
+        except Exception as exc:
+            arxiv_summary = {"status": "error", "error": str(exc), "findings_count": 0}
 
-    try:
-        from engine.last30days_security_skills import Last30DaysSecuritySkillsEngine
+        try:
+            from engine.last30days_security_skills import Last30DaysSecuritySkillsEngine
 
-        l30_res = Last30DaysSecuritySkillsEngine().scan_repository(root)
-        for skf in l30_res.get("findings") or []:
-            l30d_findings.append(
-                {
-                    "rule_id": skf.get("rule_id"),
-                    "severity": skf.get("severity", "HIGH"),
-                    "title": skf.get("title", ""),
-                    "file_path": skf.get("file", ""),
-                    "line_number": skf.get("line", 1),
-                    "cwe": skf.get("cwe_id", "CWE-20"),
-                    "category": skf.get("domain", "LAST30DAYS_SKILL"),
-                    "description": f"Source lane: {skf.get('source_lane', '')} ({skf.get('source_url', '')})",
-                    "remediation": skf.get("remediation", ""),
-                    "evidence": skf.get("evidence_snippet", ""),
-                    "poe_level": int(skf.get("poe_level", 2) or 2),
-                    "verified": False,
-                    "scanner": "Last30DaysSecuritySkills",
-                }
-            )
-        l30d_summary = {
-            "status": l30_res.get("status", "completed"),
-            "zero_api_key_invariant_enforced": True,
-            "active_skills_count": l30_res.get("active_skills_count", 10),
-            "findings_count": len(l30d_findings),
-            "findings_by_domain": l30_res.get("findings_by_domain", {}),
-        }
-    except Exception as exc:
-        l30d_summary = {"status": "error", "error": str(exc), "findings_count": 0}
+            l30_res = Last30DaysSecuritySkillsEngine().scan_repository(root)
+            for skf in l30_res.get("findings") or []:
+                l30d_findings.append(
+                    {
+                        "rule_id": skf.get("rule_id"),
+                        "severity": skf.get("severity", "HIGH"),
+                        "title": skf.get("title", ""),
+                        "file_path": skf.get("file", ""),
+                        "line_number": skf.get("line", 1),
+                        "cwe": skf.get("cwe_id", "CWE-20"),
+                        "category": skf.get("domain", "LAST30DAYS_SKILL"),
+                        "description": f"Source lane: {skf.get('source_lane', '')} ({skf.get('source_url', '')})",
+                        "remediation": skf.get("remediation", ""),
+                        "evidence": skf.get("evidence_snippet", ""),
+                        "poe_level": int(skf.get("poe_level", 2) or 2),
+                        "verified": False,
+                        "scanner": "Last30DaysSecuritySkills",
+                    }
+                )
+            l30d_summary = {
+                "status": l30_res.get("status", "completed"),
+                "zero_api_key_invariant_enforced": True,
+                "active_skills_count": l30_res.get("active_skills_count", 10),
+                "findings_count": len(l30d_findings),
+                "findings_by_domain": l30_res.get("findings_by_domain", {}),
+            }
+        except Exception as exc:
+            l30d_summary = {"status": "error", "error": str(exc), "findings_count": 0}
 
     serialized_findings: List[Dict[str, Any]] = [f.to_dict() for f in all_findings]
     seen_tb_keys = {

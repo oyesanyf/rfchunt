@@ -1813,6 +1813,8 @@ class TerminatorMCPServer:
                         "stage_unresolved_local_drafts": {"type": "boolean", "default": True, "description": "Stage HIGH/CRITICAL deterministic independent-oracle UNRESOLVED findings as local `needs_live_poc` review drafts (submission gate remains fail-closed)"},
                         "enable_auto_triage": {"type": "boolean", "default": True, "description": "Automatically triage candidates and drafts against real target source code (refutes FPs -> informative_prevented / triaged_out/)"},
                         "archive_triaged_fp_drafts": {"type": "boolean", "default": True, "description": "Losslessly archive refuted FP Markdown drafts into reports/hackerone/triaged_out/"},
+                        "fast_race_mode": {"type": "boolean", "default": True, "description": "Fast deterministic race mode (<2 min/repo): skips slow 8B CPU LLM scan passes, runs diff-first audit & FastPoEEscalator"},
+                        "post_immediately_mid_cycle": {"type": "boolean", "default": True, "description": "Immediately post completed (triaged + PROVEN_RUNTIME + 0-violation) drafts mid-cycle"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
                     },
@@ -1872,6 +1874,8 @@ class TerminatorMCPServer:
                         "stage_unresolved_local_drafts": {"type": "boolean", "default": True, "description": "Stage HIGH/CRITICAL deterministic independent-oracle UNRESOLVED findings as local `needs_live_poc` review drafts (submission gate remains fail-closed)"},
                         "enable_auto_triage": {"type": "boolean", "default": True, "description": "Automatically triage candidates and drafts against real target source code (refutes FPs -> informative_prevented / triaged_out/)"},
                         "archive_triaged_fp_drafts": {"type": "boolean", "default": True, "description": "Losslessly archive refuted FP Markdown drafts into reports/hackerone/triaged_out/"},
+                        "fast_race_mode": {"type": "boolean", "default": True, "description": "Fast deterministic race mode (<2 min/repo): skips slow 8B CPU LLM scan passes, runs diff-first audit & FastPoEEscalator"},
+                        "post_immediately_mid_cycle": {"type": "boolean", "default": True, "description": "Immediately post completed (triaged + PROVEN_RUNTIME + 0-violation) drafts mid-cycle"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": False},
                     },
@@ -1911,6 +1915,25 @@ class TerminatorMCPServer:
                         "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
                     },
                     "required": ["confirm_operator_review"],
+                },
+            },
+            {
+                "name": "post_ready_drafts",
+                "description": (
+                    "[IDE Instant Post-Ready Fast-Track] Runs READY -> TRIAGE -> 14-Check Zero-Violation Gate -> POST "
+                    "over all completed PROVEN_RUNTIME drafts waiting in ready_to_submit/queued_cooldown/held_cool_off. "
+                    "Strictly fail-closed on UNRESOLVED drafts, cool-off locks, and missing credentials (dry_run=True default)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to include (omit to inspect all tracked programs)"},
+                        "targets_dir": {"type": "string", "description": "Optional target repos root for source-grounded triage verification"},
+                        "delivery_mode": {"type": "string", "enum": ["api"], "default": "api"},
+                        "cool_off_mode": {"type": "boolean", "default": False},
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "dry_run": {"type": "boolean", "default": True},
+                    },
                 },
             },
             {
@@ -4312,6 +4335,40 @@ class TerminatorMCPServer:
                 "live_status": hunter.get_status(),
             }
 
+        elif name == "post_ready_drafts":
+            self._reject_shell_execution(args)
+            from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+
+            programs = self._parse_str_list(args, "programs", None) or []
+            targets_arg = self._parse_strict_str(args, "targets_dir", None, allow_empty=True) or None
+            targets_dir = os.path.abspath(targets_arg) if targets_arg else None
+            delivery_mode = self._parse_strict_str(args, "delivery_mode", "api") or "api"
+            if delivery_mode != "api":
+                raise ValueError("MCP post_ready_drafts supports delivery_mode='api' only (browser mode requires interactive CLI).")
+            cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False))
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            out_base = self._resolve_reports_base(out_dir)
+            cfg = Autonomous24x7Config(
+                output_dir=str(out_base / "autonomous_24x7"),
+                hackerone_output_dir=str(out_base / "hackerone"),
+                programs=programs,
+                targets_dir=targets_dir,
+                cool_off_mode=cool_off,
+                submission_mode="auto_submit_clean",
+                pre_authorized_submit=not dry_run,
+                delivery_mode="api",
+                progress_to_stderr=True,
+                dry_run=dry_run,
+            )
+            with _suppress_stdout_to_stderr():
+                hunter = Autonomous24x7Hunter(cfg)
+                return hunter.post_ready_drafts(
+                    program_handles=programs if programs else None,
+                    delivery_mode="api",
+                    dry_run=dry_run,
+                )
+
         elif name == "autonomous_24x7_status":
             self._reject_shell_execution(args)
             from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
@@ -4467,6 +4524,8 @@ class TerminatorMCPServer:
         stage_unresolved_local_drafts = bool(self._parse_strict_bool(args, "stage_unresolved_local_drafts", True))
         enable_auto_triage = bool(self._parse_strict_bool(args, "enable_auto_triage", True))
         archive_triaged_fp_drafts = bool(self._parse_strict_bool(args, "archive_triaged_fp_drafts", True))
+        fast_race_mode = bool(self._parse_strict_bool(args, "fast_race_mode", True))
+        post_immediately_mid_cycle = bool(self._parse_strict_bool(args, "post_immediately_mid_cycle", True))
         out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
 
         if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
@@ -4511,6 +4570,8 @@ class TerminatorMCPServer:
             stage_unresolved_local_drafts=stage_unresolved_local_drafts,
             enable_auto_triage=enable_auto_triage,
             archive_triaged_fp_drafts=archive_triaged_fp_drafts,
+            fast_race_mode=fast_race_mode,
+            post_immediately_mid_cycle=post_immediately_mid_cycle,
             max_cycles=max_cycles,
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,
