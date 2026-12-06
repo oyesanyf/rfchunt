@@ -54,6 +54,16 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+from engine.draft_triager import (
+    DraftTriageResult,
+    TRIAGE_VERDICT_HARDENING_ONLY,
+    TRIAGE_VERDICT_PASSED_COMPLETED,
+    TRIAGE_VERDICT_PASSED_NEEDS_LIVE_POC,
+    TRIAGE_VERDICT_REFUTED_FP,
+    triage_draft_candidate,
+    triage_existing_markdown_drafts,
+    triage_hackerone_draft,
+)
 from engine.epistemic_state import EpistemicStatus
 from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 from engine.hackerone_porter import (
@@ -449,6 +459,8 @@ class Autonomous24x7Config:
     require_runtime_poc: bool = True
     eager_drafts: bool = True  # Run fast DeepAudit+PoE first and flush local Markdown drafts immediately after each stage
     stage_unresolved_local_drafts: bool = True  # Stage HIGH/CRITICAL independent-oracle UNRESOLVED static leads as local `needs_live_poc` drafts (NEVER passes Zero-Violation submission gate)
+    enable_auto_triage: bool = True  # Automatically triage candidates & drafts against real target source code (refutes FPs -> informative_prevented / triaged_out/)
+    archive_triaged_fp_drafts: bool = True  # Losslessly move refuted FP Markdown drafts into reports/hackerone/triaged_out/
 
     # 24/7 loop timing, cooldown & circuit breakers
     max_cycles: int = 0  # 0 = run continuously 24/7 until stop()
@@ -552,6 +564,11 @@ class CycleOutcome:
     eligible_drafts_count: int = 0
     eager_drafts_created: int = 0
     draft_files_created: List[str] = field(default_factory=list)
+    triaged_drafts_count: int = 0
+    triaged_passed_count: int = 0
+    triaged_refuted_fp_count: int = 0
+    triaged_hardening_count: int = 0
+    triage_results: List[Dict[str, Any]] = field(default_factory=list)
     zero_violation_drafts_count: int = 0
     submitted_count: int = 0
     queued_cooldown_count: int = 0
@@ -1573,7 +1590,7 @@ class Autonomous24x7Hunter:
                 ),
                 task_id="autohunt-swarm",
                 coordinator="Coordinator",
-                team=["rl-guard", "scout-1", "deep-auditor", "poe-verifier", "violation-gate", "submitter", "memory-guard"],
+                team=["rl-guard", "scout-1", "deep-auditor", "poe-verifier", "draft-triager", "violation-gate", "submitter", "memory-guard"],
                 plain=True,
                 json_mode=True,
             )
@@ -1591,6 +1608,7 @@ class Autonomous24x7Hunter:
                 )
             board.add_task("DeepAudit", "Deep Trust-Boundary AST audit", worker="deep-auditor", thread_id="hunting")
             board.add_task("PoEVerify", "Local non-destructive PoE invariant verifier", worker="poe-verifier", thread_id="hunting")
+            board.add_task("DraftTriager", "Source-grounded autonomous draft FP triage", worker="draft-triager", thread_id="governance")
             board.add_task("ViolationGate", "Lossless dedup + 14-check Zero-Violation Gate", worker="violation-gate", thread_id="governance")
             board.add_task("Submitter", "Policy-gated submission / held_cool_off staging", worker="submitter", thread_id="governance")
             board.add_task("MemoryReclaim", "Post-cycle GC, OS trim & Ollama unload", worker="memory-guard", thread_id="governance")
@@ -2353,6 +2371,9 @@ class Autonomous24x7Hunter:
             "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
             "eager_drafts": bool(self.config.eager_drafts),
             "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
+            "enable_auto_triage": bool(self.config.enable_auto_triage),
+            "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
+            "hackerone_api_credentials_configured": bool(self.porter.api_client.has_credentials),
             "swarm": self._get_swarm_status_payload(),
             "adaptive_memory_profile": mem_status["policy"],
             "live_memory_snapshot": mem_status["snapshot"],
@@ -2469,6 +2490,35 @@ class Autonomous24x7Hunter:
             "next_sleep_sec": round(max(0.0, float(next_sleep_sec)), 2),
         }
 
+    def triage_backlog_drafts(self) -> Dict[str, Any]:
+        """
+        Runs autonomous source-grounded triage over any existing local RFCHunt Markdown drafts
+        in `self.h1_output_dir`, losslessly archiving confirmed false positives to `triaged_out/`
+        and transitioning their SQLite tickets to `informative_prevented` / `hardening_pr_only`.
+        """
+        if not self.config.enable_auto_triage or self.config.dry_run:
+            return {"status": "disabled_or_dry_run", "total_evaluated": 0}
+        discovered = self._discover_repos_for_hunt()
+        res = triage_existing_markdown_drafts(
+            self.h1_output_dir,
+            search_repos=discovered,
+            ticket_store=self.porter.ticket_store,
+            archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
+            autohunt_generated_only=True,
+        )
+        if int(res.get("total_evaluated") or 0) > 0:
+            self._emit_progress(
+                "TRIAGE",
+                (
+                    f"[Backlog] Auto-triaged {res['total_evaluated']} existing draft(s): "
+                    f"completed={res['passed_completed']}, needs_poc={res['passed_needs_live_poc']}, "
+                    f"refuted_fp={res['refuted_fp']}, hardening_only={res['hardening_only']}"
+                ),
+                cycle=self._cycle_counter,
+            )
+            self._write_status_snapshot()
+        return res
+
     def _flush_eager_drafts(
         self,
         findings: Sequence[Dict[str, Any]],
@@ -2555,6 +2605,29 @@ class Autonomous24x7Hunter:
                 prev_cycle_ep = flushed_map.get(dkey)
                 if prev_cycle_ep is not None and _epistemic_rank(cur_ep) <= _epistemic_rank(prev_cycle_ep):
                     continue
+
+                # Pre-draft autonomous source-grounded triage so confirmed FPs never waste draft slots!
+                if self.config.enable_auto_triage:
+                    pre_triage = triage_draft_candidate(
+                        draft_id=f"PRE-{dkey[:8].upper()}",
+                        program_handle=program_handle,
+                        rule_id=str(f.get("rule_id") or ""),
+                        title=str(f.get("title") or ""),
+                        cwe=str(f.get("cwe") or f.get("cwe_id") or ""),
+                        scanner=str(f.get("scanner") or ""),
+                        file_path=str(f.get("file_path") or f.get("file") or ""),
+                        line_number=int(f.get("line_number") or f.get("line") or 1),
+                        epistemic_status=cur_ep,
+                        submission_eligible=False,
+                        evidence=str(f.get("evidence") or "")[:600],
+                        description=str(f.get("description") or "")[:600],
+                        repo_path=f_repo or repo_path or None,
+                        search_repos=eager_ctx.get("search_repos") or (),
+                    )
+                    if pre_triage.is_rejected:
+                        eager_ctx.setdefault("pre_triaged_rejected", {})[dkey] = pre_triage
+                        flushed_map[dkey] = cur_ep
+                        continue
 
                 batch_items.append((f, dkey, cur_ep))
 
@@ -3251,6 +3324,7 @@ class Autonomous24x7Hunter:
                     )
 
                     did_deep_audit = False
+                    discovered_repos_cycle = self._discover_repos_for_hunt()
                     eager_ctx: Dict[str, Any] = {
                         "lock": threading.Lock(),
                         "eff_cool_off": eff_cool_off,
@@ -3258,6 +3332,8 @@ class Autonomous24x7Hunter:
                         "flushed_dkey_ep": {},
                         "staged_drafts": {},
                         "draft_files": [],
+                        "pre_triaged_rejected": {},
+                        "search_repos": discovered_repos_cycle,
                     }
                     # Determine batch of repos to hunt this cycle:
                     # - Single worker (or constrained <=12 GB laptop): strictly 1 repo at a time
@@ -3452,6 +3528,52 @@ class Autonomous24x7Hunter:
                                 }
                             )
                             continue
+
+                        if self.config.enable_auto_triage:
+                            pre_rej = eager_ctx.get("pre_triaged_rejected", {}).get(dkey)
+                            if pre_rej is None:
+                                _cand_tr = triage_draft_candidate(
+                                    draft_id=f"PRE-{dkey[:8].upper()}",
+                                    program_handle=program_handle,
+                                    rule_id=str(f.get("rule_id") or ""),
+                                    title=str(f.get("title") or ""),
+                                    cwe=str(f.get("cwe") or f.get("cwe_id") or ""),
+                                    scanner=str(f.get("scanner") or ""),
+                                    file_path=str(f.get("file_path") or f.get("file") or ""),
+                                    line_number=int(f.get("line_number") or f.get("line") or 1),
+                                    epistemic_status=cur_ep,
+                                    submission_eligible=False,
+                                    evidence=str(f.get("evidence") or "")[:600],
+                                    description=str(f.get("description") or "")[:600],
+                                    repo_path=f_repo or local_repo or None,
+                                    search_repos=discovered_repos_cycle,
+                                )
+                                if _cand_tr.is_rejected:
+                                    pre_rej = _cand_tr
+                            if pre_rej is not None and pre_rej.is_rejected:
+                                outcome.triaged_drafts_count += 1
+                                if pre_rej.verdict == TRIAGE_VERDICT_HARDENING_ONLY:
+                                    outcome.triaged_hardening_count += 1
+                                else:
+                                    outcome.triaged_refuted_fp_count += 1
+                                if len(outcome.triage_results) < 50:
+                                    outcome.triage_results.append(pre_rej.to_dict())
+                                seen_batch.append(
+                                    {
+                                        "dedup_key": dkey,
+                                        "program_handle": program_handle,
+                                        "repo_key": repo_key_cur,
+                                        "rule_id": str(f.get("rule_id") or ""),
+                                        "file_path": str(f.get("file_path") or f.get("file") or ""),
+                                        "commit_sha": commit_sha_cur,
+                                        "epistemic_status": EpistemicStatus.REFUTED.value
+                                        if pre_rej.verdict == TRIAGE_VERDICT_REFUTED_FP
+                                        else cur_ep,
+                                        "cycle_number": cycle_no,
+                                        "suppressed_reason": f"auto_triage:{pre_rej.reason_code}",
+                                    }
+                                )
+                                continue
 
                         if self.config.intelligent_continuation and self.config.dedup_seen_findings:
                             prev_seen = self.state_store.get_seen_finding(dkey)
@@ -3650,6 +3772,80 @@ class Autonomous24x7Hunter:
 
                     outcome.eligible_drafts_count = len(candidate_drafts)
 
+                    # Autonomous Source-Grounded Draft Triage Gate (runs BEFORE Zero-Violation Gate & Submission!)
+                    triaged_rejected_ids: set[str] = set()
+                    if self.config.enable_auto_triage and candidate_drafts:
+                        self._update_swarm_task(
+                            "DraftTriager",
+                            "Running",
+                            action=f"Triaging {len(candidate_drafts)} draft(s)",
+                        )
+                        for d_obj, _camp_obj, _rules_obj in candidate_drafts:
+                            t_res = triage_hackerone_draft(
+                                d_obj,
+                                repo_path=local_repo,
+                                search_repos=discovered_repos_cycle,
+                                ticket_store=self.porter.ticket_store,
+                                archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
+                            )
+                            outcome.triaged_drafts_count += 1
+                            if len(outcome.triage_results) < 50:
+                                outcome.triage_results.append(t_res.to_dict())
+                            if t_res.is_rejected:
+                                triaged_rejected_ids.add(d_obj.draft_id)
+                                if t_res.verdict == TRIAGE_VERDICT_HARDENING_ONLY:
+                                    outcome.triaged_hardening_count += 1
+                                else:
+                                    outcome.triaged_refuted_fp_count += 1
+                                    d_obj.epistemic_status = EpistemicStatus.REFUTED.value
+                                d_obj.submission_eligible = False
+                                md_p = str(d_obj.markdown_path or "").strip()
+                                if md_p and md_p in outcome.draft_files_created:
+                                    outcome.draft_files_created.remove(md_p)
+                                if d_obj.draft_id in queued_draft_ids:
+                                    self._remove_queued_draft_snapshot(d_obj.draft_id)
+                            else:
+                                outcome.triaged_passed_count += 1
+                        self._update_swarm_task(
+                            "DraftTriager",
+                            "Done",
+                            note=(
+                                f"passed={outcome.triaged_passed_count}, "
+                                f"refuted_fp={outcome.triaged_refuted_fp_count}, "
+                                f"hardening={outcome.triaged_hardening_count}"
+                            ),
+                        )
+                        self._emit_progress(
+                            "TRIAGE",
+                            (
+                                f"Cycle #{cycle_no} draft triage: evaluated={outcome.triaged_drafts_count}, "
+                                f"passed={outcome.triaged_passed_count}, "
+                                f"refuted_fp={outcome.triaged_refuted_fp_count}, "
+                                f"hardening_only={outcome.triaged_hardening_count}"
+                            ),
+                            cycle=cycle_no,
+                            program=program_handle,
+                        )
+                    elif self.config.enable_auto_triage and outcome.triaged_drafts_count > 0:
+                        self._update_swarm_task(
+                            "DraftTriager",
+                            "Done",
+                            note=(
+                                f"pre_refuted_fp={outcome.triaged_refuted_fp_count}, "
+                                f"hardening={outcome.triaged_hardening_count}"
+                            ),
+                        )
+                        self._emit_progress(
+                            "TRIAGE",
+                            (
+                                f"Cycle #{cycle_no} pre-draft triage filtered "
+                                f"refuted_fp={outcome.triaged_refuted_fp_count}, "
+                                f"hardening_only={outcome.triaged_hardening_count}"
+                            ),
+                            cycle=cycle_no,
+                            program=program_handle,
+                        )
+
                     # Evaluate authoritative 14-check Zero-Violation Gate on every candidate draft
                     ledger = self.porter._load_ledger()
                     submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
@@ -3657,6 +3853,24 @@ class Autonomous24x7Hunter:
                     cool_off_only_drafts: List[Tuple[HackerOneReportDraft, Optional[HackerOneCampaign], Optional[HackerOnePolicyRules]]] = []
                     actionable_gate_violations = 0
                     for d_obj, camp_obj, rules_obj in candidate_drafts:
+                        if d_obj.draft_id in triaged_rejected_ids:
+                            outcome.blocked_violations_count += 1
+                            outcome.blocked_drafts.append(
+                                {
+                                    "draft_id": d_obj.draft_id,
+                                    "program_handle": d_obj.program_handle,
+                                    "violation_count": 1,
+                                    "violations": [
+                                        {
+                                            "code": "auto_triage_refuted",
+                                            "category": "autonomous_triage",
+                                            "message": "Draft refuted by source-grounded autonomous triage; hard-blocked from HackerOne submission.",
+                                        }
+                                    ],
+                                    "summary": "BLOCKED (1 violation): auto_triage_refuted",
+                                }
+                            )
+                            continue
                         gate = evaluate_hackerone_submission_violations(
                             d_obj,
                             cool_off_mode=eff_cool_off,
@@ -4153,11 +4367,33 @@ class Autonomous24x7Hunter:
                 f"Autohunt loop started | programs={self.config.programs or ['auto']} "
                 f"repos={[Path(r).name for r in discovered_start]} "
                 f"mode={self.config.submission_mode} "
+                f"auto_triage={self.config.enable_auto_triage} "
+                f"h1_api_creds={self.porter.api_client.has_credentials} "
                 f"violation_cooldown={self.config.effective_violation_cooldown_sec:.0f}s "
                 f"tier={self.memory_reclaimer.policy.tier}"
             ),
             cycle=0,
         )
+        if (
+            self.config.submission_mode == "auto_submit_clean"
+            and self.config.pre_authorized_submit
+            and self.config.delivery_mode == "api"
+            and not self.porter.api_client.has_credentials
+        ):
+            self._emit_progress(
+                "CREDENTIALS_MISSING",
+                (
+                    "submission_mode=auto_submit_clean (api) is armed, but HACKERONE_API_USERNAME / "
+                    "HACKERONE_API_TOKEN are not configured; completed clean drafts will be staged locally "
+                    "until HackerOne API credentials are set."
+                ),
+                cycle=0,
+            )
+        if self.config.enable_auto_triage:
+            try:
+                self.triage_backlog_drafts()
+            except Exception as bt_exc:
+                logger.debug("Startup backlog draft triage skipped: %s", bt_exc)
         cycle_results: List[Dict[str, Any]] = []
         cycles_this_run = 0
         consecutive_errors = 0
@@ -4316,6 +4552,9 @@ class Autonomous24x7Hunter:
             "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
             "eager_drafts": bool(self.config.eager_drafts),
             "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
+            "enable_auto_triage": bool(self.config.enable_auto_triage),
+            "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
+            "hackerone_api_credentials_configured": bool(self.porter.api_client.has_credentials),
             "swarm": self._get_swarm_status_payload(),
             "current_activity": self._get_current_activity_snapshot(),
             "recent_activity": self._read_recent_activity(limit=30),

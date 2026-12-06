@@ -2459,6 +2459,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         delivery_mode=delivery_mode,
         eager_drafts=not bool(getattr(args, "no_eager_drafts", False)),
         stage_unresolved_local_drafts=not bool(getattr(args, "strict_draft_epistemic", False)),
+        enable_auto_triage=not bool(getattr(args, "no_auto_triage", False)),
+        archive_triaged_fp_drafts=not bool(getattr(args, "no_archive_triaged_fps", False)),
         max_cycles=int(getattr(args, "max_cycles", 0) or 0),
         cycle_interval_sec=cycle_interval_sec,
         submit_cooldown_sec=submit_cooldown_sec,
@@ -2510,7 +2512,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             f"  Swarm / Heartbeat  : enabled={sw.get('enabled')} ({sw.get('execution_mode')}, "
             f"workers={sw.get('effective_workers')}/{sw.get('tier_cap')}, capped_by_ram={sw.get('capped_by_ram')}) "
             f"| heartbeat={result.get('heartbeat_interval_sec', 30.0)}s "
-            f"| eager_drafts={result.get('eager_drafts', True)} (unresolved_local={result.get('stage_unresolved_local_drafts', True)})"
+            f"| eager_drafts={result.get('eager_drafts', True)} (unresolved_local={result.get('stage_unresolved_local_drafts', True)}) "
+            f"| auto_triage={result.get('enable_auto_triage', True)} | h1_api_creds={result.get('hackerone_api_credentials_configured', False)}"
         )
         print(f"  Surfaces           : {result.get('surfaces')}")
     else:

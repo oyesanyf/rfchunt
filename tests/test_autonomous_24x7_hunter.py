@@ -3643,3 +3643,206 @@ def test_eager_drafts_created_before_unified_scan_and_unresolved_safety_gates(
     assert mcp_def["stage_unresolved_local_drafts"] is True
     assert mcp_off["eager_drafts"] is False
     assert mcp_off["stage_unresolved_local_drafts"] is False
+
+
+def test_autonomous_triage_filters_fps_and_posts_only_completed_runtime_drafts_to_hackerone(
+    tmp_path: Path,
+) -> None:
+    """
+    End-to-end verification of integrated autonomous triage + completed-draft HackerOne posting:
+      1. Static FPs (public CA key, safe GHA `with:` input, Rust Mutex poison unwrap) are
+         automatically refuted during `--autohunt` BEFORE consuming draft slots or reaching
+         HackerOne submission, and persisted in `seen_findings` as `auto_triage:*`.
+      2. Genuine `UNRESOLVED` static findings pass triage (`PASSED_NEEDS_LIVE_POC`), create a
+         local Markdown draft, and remain strictly blocked from HackerOne submission.
+      3. Only triaged, completed (`PROVEN_RUNTIME`, 0 violations) drafts are automatically posted
+         to HackerOne when `submission_mode='auto_submit_clean'` + `pre_authorized_submit=True`.
+      4. `run_forever()` automatically triages and archives pre-existing backlog FP drafts into
+         `reports/hackerone/triaged_out/`.
+      5. CLI (`--no-auto-triage`, `--no-archive-triaged-fps`) and MCP parity.
+    """
+    repo = tmp_path / "chia_like_triage"
+    _init_git_repo(repo, "src/api/handler.py", "def handle(req):\n    return req\n")
+    (repo / "chia" / "ssl").mkdir(parents=True)
+    (repo / "chia" / "ssl" / "chia_ca.key").write_text("-----BEGIN PRIVATE KEY-----\nPUBLIC\n", encoding="utf-8")
+    (repo / "chia" / "ssl" / "create_ssl.py").write_text("# public ca helper\n", encoding="utf-8")
+    (repo / "crates" / "bls").mkdir(parents=True)
+    (repo / "crates" / "bls" / "cache.rs").write_text("fn len(&self) { self.cache.lock().expect(\"cache\"); }\n", encoding="utf-8")
+
+    h1_dir = tmp_path / "h1_triage"
+    porter = HackerOnePorter(output_dir=str(h1_dir))
+    submitted_ids: List[str] = []
+
+    def _fake_submit_api(draft: Any, **_kw: Any) -> Dict[str, Any]:
+        submitted_ids.append(draft.draft_id)
+        return {"status": "submitted", "report_id": "999001", "draft_id": draft.draft_id}
+
+    porter.api_client.submit_report_api = _fake_submit_api  # type: ignore[method-assign]
+
+    # Pre-seed an old backlog FP Markdown draft (locale bundle) to verify startup backlog triage archives it!
+    porter.port_findings(
+        [
+            {
+                "rule_id": "AISCAN-001",
+                "title": "AI Risk Finding",
+                "severity": "CRITICAL",
+                "cwe": "CWE-77",
+                "scanner": "Module-18-aiscan",
+                "evidence_lane": "DETERMINISTIC_STATIC",
+                "epistemic_status": "UNRESOLVED",
+                "file_path": "packages/core/src/locales/fa-IR/messages.js",
+                "line_number": 1,
+                "description": "Remote untrusted input in locale file.",
+                "evidence": "rtl text",
+            }
+        ],
+        program_handle="chia_network",
+        allow_unresolved_local_drafts=True,
+        enable_intelligent_llm=False,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert len(list(h1_dir.glob("*.md"))) == 1
+
+    def _mixed_scan(repo: str, **_kw: Any) -> Dict[str, Any]:
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    "COMPLETED-RT-001",
+                    str(Path(repo) / "src" / "api" / "handler.py"),
+                    2,
+                    "Verified Unauthenticated Remote SQL Injection in API Handler",
+                    severity="CRITICAL",
+                    cwe="CWE-89",
+                )
+            ],
+            "deterministic_static_findings": [
+                # FP 1: Public shared CA key
+                {
+                    "rule_id": "TRUFFLEHOG-PRIVATEKEY",
+                    "title": "TruffleHog Secret Exposure: PrivateKey",
+                    "severity": "CRITICAL",
+                    "cwe": "CWE-798",
+                    "scanner": "TruffleHog",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "epistemic_status": "UNRESOLVED",
+                    "file_path": "chia/ssl/chia_ca.key",
+                    "line_number": 1,
+                    "description": "Private key found in repository.",
+                    "evidence": "BEGIN PRIVATE KEY",
+                },
+                # FP 2: Idiomatic Rust Mutex poison unwrap
+                {
+                    "rule_id": "INV-DEV-REACHABLE-PANIC",
+                    "title": "Entry-reachable Rust panic",
+                    "severity": "HIGH",
+                    "cwe": "CWE-248",
+                    "scanner": "VerificationInversionHunter",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "epistemic_status": "UNRESOLVED",
+                    "file_path": "crates/bls/cache.rs",
+                    "line_number": 1,
+                    "description": "Mutex unwrap.",
+                    "evidence": "self.cache.lock().expect(\"cache\")",
+                },
+                # Genuine UNRESOLVED static candidate -> passes triage, drafts locally, NEVER submits!
+                {
+                    "rule_id": "REAL-STATIC-AUTHZ-002",
+                    "title": "Missing Authorization Guard in Remote API Handler",
+                    "severity": "HIGH",
+                    "cwe": "CWE-863",
+                    "scanner": "SemgrepOSS",
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "epistemic_status": "UNRESOLVED",
+                    "independent_oracles": ["semgrep_native"],
+                    "file_path": str(Path(repo) / "src" / "api" / "handler.py"),
+                    "line_number": 1,
+                    "description": "Remote endpoint handles request across trust boundary without authorization check.",
+                    "evidence": "def handle(req): return req",
+                },
+            ],
+        }
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_triage"),
+        hackerone_output_dir=str(h1_dir),
+        programs=["chia_network"],
+        local_repos=[str(repo)],
+        max_reports_per_cycle=2,  # Tight cap proves the 2 FPs were refuted BEFORE consuming draft slots!
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        max_cycles=1,
+        cycle_interval_sec=0.0,
+        heartbeat_interval_sec=0.0,
+        enable_auto_triage=True,
+        archive_triaged_fp_drafts=True,
+        dry_run=False,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": []},
+        repo_scan_fn=_mixed_scan,
+        sleep_fn=lambda _s: None,
+    )
+    run_res = hunter.run_forever()
+    assert run_res["cycles_executed"] == 1
+    c1 = run_res["recent_cycles"][-1]
+    assert c1["status"] == "completed"
+    # Backlog locale FP was automatically archived into triaged_out/ on startup!
+    archived_names = [p.name for p in (h1_dir / "triaged_out").glob("*.md")]
+    assert any("AISCAN-001" in n for n in archived_names)
+    # The 2 in-cycle FPs (chia_ca.key & Mutex unwrap) were refuted before taking draft slots!
+    assert c1["triaged_refuted_fp_count"] == 2
+    assert c1["triaged_passed_count"] == 2
+    # Active drafts contain ONLY COMPLETED-RT-001 and REAL-STATIC-AUTHZ-002 (zero FPs!)
+    active_names = [p.name for p in h1_dir.glob("*.md")]
+    assert len(active_names) == 2
+    assert any("COMPLETED-RT-001" in n for n in active_names)
+    assert any("REAL-STATIC-AUTHZ-002" in n for n in active_names)
+    assert all("TRUFFLEHOG" not in n and "PANIC" not in n and "AISCAN" not in n for n in active_names)
+    # ONLY the completed PROVEN_RUNTIME draft was posted to HackerOne!
+    assert c1["zero_violation_drafts_count"] == 1
+    assert c1["submitted_count"] == 1
+    assert len(submitted_ids) == 1
+
+    # CLI & MCP parity
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+
+    args_tr_off = parse_swarm_arguments(
+        [
+            "--autohunt",
+            "--no-auto-triage",
+            "--no-archive-triaged-fps",
+            "--hackerone-program",
+            "chia_network",
+            "--output-dir",
+            str(tmp_path / "cli_tr_off"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    plan_tr_off = cmd_hunt_24x7(args_tr_off, return_dict_only=True)
+    assert plan_tr_off["enable_auto_triage"] is False
+    assert plan_tr_off["archive_triaged_fp_drafts"] is False
+    assert "hackerone_api_credentials_configured" in plan_tr_off
+
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_tr.db")) as srv:
+        mcp_tr = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "enable_auto_triage": False,
+                "archive_triaged_fp_drafts": False,
+                "output_dir": str(tmp_path / "mcp_tr_out"),
+                "dry_run": True,
+            },
+        )
+    assert mcp_tr["enable_auto_triage"] is False
+    assert mcp_tr["archive_triaged_fp_drafts"] is False
+    assert "hackerone_api_credentials_configured" in mcp_tr

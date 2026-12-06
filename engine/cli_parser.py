@@ -844,6 +844,8 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--heartbeat-interval", dest="heartbeat_interval_sec", type=float, default=30.0, help="Seconds between periodic live status heartbeat prints & status snapshot refreshes during --autohunt (default: 30.0; 0 disables)")
     parser.add_argument("--no-eager-drafts", dest="no_eager_drafts", action="store_true", default=False, help="Disable fast-first DeepAudit+PoE ordering and immediate per-stage local Markdown draft creation during --autohunt")
     parser.add_argument("--strict-draft-epistemic", dest="strict_draft_epistemic", action="store_true", default=False, help="Only write local HackerOne drafts for PROVEN_RUNTIME / PROVEN_STATIC_INVARIANT findings (disables staging HIGH/CRITICAL independent-oracle UNRESOLVED static findings as local `needs_live_poc` review drafts)")
+    parser.add_argument("--no-auto-triage", dest="no_auto_triage", action="store_true", default=False, help="Disable source-grounded autonomous false-positive triage of candidates and local drafts during --autohunt")
+    parser.add_argument("--no-archive-triaged-fps", dest="no_archive_triaged_fps", action="store_true", default=False, help="Keep refuted FP Markdown drafts in reports/hackerone/ instead of losslessly archiving them into reports/hackerone/triaged_out/")
     parser.add_argument("--reclaim-memory", dest="reclaim_memory", action="store_true", default=False, help="Inspect adaptive host RAM/VRAM tier and run multi-stage auto-free-memory reclamation (GC + OS trim + SQLite shrink + optional Ollama keep_alive=0 unload)")
 
     # Intelligent Native-First Zero-Skip Ensemble (--ensemble) & N-Model Hybrid ModelFusion Flags

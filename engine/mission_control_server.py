@@ -350,6 +350,12 @@ class MissionControlOrchestrator:
                 True,
                 field_name="stage_unresolved_local_drafts",
             ),
+            enable_auto_triage=_parse_bool_flag(body.get("enable_auto_triage"), True, field_name="enable_auto_triage"),
+            archive_triaged_fp_drafts=_parse_bool_flag(
+                body.get("archive_triaged_fp_drafts"),
+                True,
+                field_name="archive_triaged_fp_drafts",
+            ),
             max_cycles=_parse_int_field(body.get("max_cycles"), 0, field_name="max_cycles"),
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,
