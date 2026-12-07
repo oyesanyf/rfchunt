@@ -177,6 +177,17 @@ _RAW_SQL_OR_TEXT_RX = re.compile(
     r"|['\"]\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^'\"]*['\"]\s*(?:%|\+|\.format\s*\())",
     re.IGNORECASE,
 )
+_JWT_TWO_PASS_VERIFY_DELEGATE_RX = re.compile(
+    r"\b(?:verify_oauth_access_token|verify_jwt_token_cached|verify_jwt_token"
+    r"|verify_credentials_cached|_verify_session_token|verify_id_token)\s*\(",
+)
+_JWT_MUTATING_SINK_RX = re.compile(
+    r"\b(?:revoke_token|set_auth_cookie|db\.add|db\.commit|db\.delete|grant_permission|promote_user)\s*\(",
+)
+_CONTENT_LEN_VAR_RX = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*int\s*\(\s*([^)]*content[-_]?length[^)]*)\s*\)",
+    re.IGNORECASE,
+)
 
 
 def _extract_enclosing_python_function(
@@ -367,6 +378,110 @@ def _analyze_jwt_unverified_decode(
             ),
         )
 
+    # 3. Two-pass OIDC / JWKS issuer-peek decode followed by full signature verification or verified delegation
+    #    (e.g., `verify_oauth_access_token`, `verify_external_idp_token`, `_try_oauth_access_token`).
+    #    Strictly requires:
+    #      - unverified decode is assigned to an `unverified`-style variable used only to peek `iss`/pre-filter,
+    #      - zero state-mutating / revocation sinks in the enclosing function (`revoke_token`, `db.add`, etc.),
+    #      - downstream lines perform explicit `verify_signature: True` (with JWKS/signing key) OR delegate
+    #        `token_arg` to a verified JWT/OAuth validator, and never return the unverified dict directly.
+    end_line = int(func_info["end_line"])
+    downstream_text = "\n".join(lines[min(len(lines), line_number) : end_line])
+    decode_line_window = "\n".join(lines[max(0, line_number - 2) : min(len(lines), line_number + 2)])
+    m_unver_var = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*jwt\.decode\s*\(", decode_line_window)
+    unver_var = m_unver_var.group(1) if m_unver_var else ""
+    peeks_issuer = bool(
+        re.search(r"""(?:\.get\s*\(\s*['"]iss['"]|\[\s*['"]iss['"]\s*\])""", downstream_text)
+    )
+    returns_unverified = bool(
+        unver_var and re.search(rf"\breturn\s+{re.escape(unver_var)}\b", downstream_text)
+    )
+    has_mutating_sink = bool(_JWT_MUTATING_SINK_RX.search(func_text))
+    has_downstream_sig_verify = bool(
+        re.search(r"verify_signature['\"]?\s*:\s*True", downstream_text)
+        and re.search(r"\b(?:jwks|signing_key|public_key|get_signing_key_from_jwt)\b", downstream_text, re.IGNORECASE)
+    )
+    has_downstream_delegate = bool(
+        token_arg
+        and _JWT_TWO_PASS_VERIFY_DELEGATE_RX.search(downstream_text)
+        and re.search(
+            rf"\b(?:verify_oauth_access_token|verify_jwt_token_cached|verify_jwt_token"
+            rf"|verify_credentials_cached|_verify_session_token|verify_id_token)\s*\(\s*{re.escape(token_arg)}\b",
+            downstream_text,
+        )
+    )
+    if (
+        peeks_issuer
+        and not returns_unverified
+        and not has_mutating_sink
+        and (has_downstream_sig_verify or has_downstream_delegate)
+    ):
+        verify_kind = "JWKS cryptographic `verify_signature=True`" if has_downstream_sig_verify else "verified OAuth/JWT delegation"
+        return (
+            True,
+            "two_pass_oidc_iss_peek_before_jwks_verify",
+            (
+                f"`{norm_path}:{line_number}` (`{func_name}`) performs a two-pass OIDC `iss` peek before "
+                f"{verify_kind} on `{token_arg}` with zero state-mutating sinks using unverified claims."
+            ),
+        )
+
+    return False, "", ""
+
+
+def _analyze_content_length_skip_guard(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """
+    Refutes `INV-Z3-UNBOUNDED-NUMERIC` / `Z3-UNBOUNDED-NUMERIC-PARAM` false positives where
+    `content_length = int(content_length_header)` is ONLY compared against an upper threshold
+    (`> self.max_body_size` / `> max_...`) to skip reading/logging oversized bodies, with
+    `ValueError` caught and zero allocation/read/slice/query-limit sinks consuming the integer.
+    """
+    if not lines:
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    target_ln = lines[idx]
+    m = _CONTENT_LEN_VAR_RX.search(target_ln)
+    if not m:
+        return False, "", ""
+    var_name = m.group(1)
+
+    func_info = _extract_enclosing_python_function(lines, line_number)
+    if func_info is None:
+        return False, "", ""
+    end_line = int(func_info["end_line"])
+    downstream_text = "\n".join(lines[min(len(lines), line_number) : min(end_line, line_number + 90)])
+
+    # Negative guard: reject if var_name is ever used in an allocation, read, slice, loop, multiply, or DB limit sink
+    alloc_or_sink_rx = re.compile(
+        rf"(?:\b(?:read|recv|bytearray|bytes|range|malloc|calloc|realloc|alloc|seek|truncate|limit|offset)\s*\([^)]*\b{re.escape(var_name)}\b"
+        rf"|\[\s*[^]]*\b{re.escape(var_name)}\b"
+        rf"|(?:b?['\"][^'\"]*['\"]|\[[^\]]+\])\s*\*\s*{re.escape(var_name)}\b"
+        rf"|\b{re.escape(var_name)}\s*\*\s*(?:b?['\"][^'\"]*['\"]|\[[^\]]+\]))",
+        re.IGNORECASE,
+    )
+    if alloc_or_sink_rx.search(downstream_text):
+        return False, "", ""
+
+    has_upper_skip_guard = bool(
+        re.search(
+            rf"\bif\s+{re.escape(var_name)}\s*>=?\s*[^\n]*(?:max_|limit|threshold|size)",
+            downstream_text,
+            re.IGNORECASE,
+        )
+    )
+    has_skip_action = bool(
+        re.search(r"\b(?:return\s+response|return\s+await\s+call_next|too\s+large|skip|placeholder)\b", downstream_text, re.IGNORECASE)
+    )
+    has_value_error_catch = bool(re.search(r"\bexcept\b[^\n]*\bValueError\b", downstream_text))
+    if has_upper_skip_guard and has_skip_action and has_value_error_catch:
+        return (
+            True,
+            "content_length_skip_guard_not_alloc",
+            (
+                f"`{norm_path}:{line_number}` (`{func_info['name']}`) parses `{var_name}` solely as a fast-path "
+                "upper-bound skip guard (`ValueError` caught) with zero allocation, read, or slice sinks."
+            ),
+        )
     return False, "", ""
 
 
@@ -1062,6 +1177,24 @@ def triage_draft_candidate(
         and src_lines is not None
     ):
         is_fp, r_code, r_expl = _analyze_parameterized_orm_select(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 14. Fast-path `content_length` skip guard in logging middleware (zero allocation/read sinks)
+    checks_run.append("content_length_skip_guard_check")
+    if (
+        not is_runtime_proven
+        and ("UNBOUNDED-NUMERIC" in rule_up or "BOUNDS" in rule_up or cwe_up in ("CWE-1284", "CWE-400", "CWE-770"))
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_content_length_skip_guard(src_lines, int(line_number or 1), norm_path)
         if is_fp:
             return _reject(
                 TRIAGE_VERDICT_REFUTED_FP,

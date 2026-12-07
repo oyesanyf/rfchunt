@@ -780,3 +780,177 @@ def test_draft_triager_ibm_fp_rules_and_logout_preservation(tmp_path: Path) -> N
     row_fb = porter.ticket_store.get_ticket(sso_draft.draft_id)
     assert row_fb is not None and row_fb["state"] == "informative_prevented"
 
+
+def test_triage_two_pass_oidc_iss_peek_and_content_length_skip_guard(tmp_path: Path):
+    """Covers two-pass OIDC iss-peek before JWKS verification and content_length skip-guard FP refutation."""
+    repo = tmp_path / "ibm_oidc_mw_repo"
+    (repo / "mcpgateway" / "utils").mkdir(parents=True)
+    (repo / "mcpgateway" / "transports").mkdir(parents=True)
+    (repo / "mcpgateway" / "middleware").mkdir(parents=True)
+
+    (repo / "mcpgateway" / "utils" / "verify_credentials.py").write_text(
+        "async def verify_oauth_access_token(token: str, authorization_servers):\n"
+        '    unverified = jwt.decode(token, options={"verify_signature": False})\n'
+        '    issuer = unverified.get("iss")\n'
+        "    if issuer not in authorization_servers:\n"
+        "        return None\n"
+        "    signing_key = jwks_client.get_signing_key_from_jwt(token)\n"
+        '    return jwt.decode(token, key=signing_key.key, algorithms=["RS256"], options={"verify_signature": True, "verify_exp": True})\n\n'
+        "async def verify_external_idp_token(token: str, db):\n"
+        '    unverified = jwt.decode(token, options={"verify_signature": False})\n'
+        '    issuer = unverified.get("iss")\n'
+        "    provider = resolve_trusted_provider_by_issuer(issuer, db)\n"
+        "    return await verify_oauth_access_token(token, [provider.issuer])\n\n"
+        "async def unsafe_return_unverified(token: str):\n"
+        '    unverified = jwt.decode(token, options={"verify_signature": False})\n'
+        '    if unverified.get("iss"):\n'
+        "        return unverified\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+
+    (repo / "mcpgateway" / "transports" / "streamablehttp_transport.py").write_text(
+        "class Transport:\n"
+        "    async def _try_oauth_access_token(self, token: str, unverified=None):\n"
+        "        if unverified is None:\n"
+        '            unverified = jwt.decode(token, options={"verify_signature": False})\n'
+        '        if unverified.get("iss") not in self.allowed:\n'
+        "            return None\n"
+        "        return await verify_oauth_access_token(token, self.allowed)\n",
+        encoding="utf-8",
+    )
+
+    # Positive: JWKS verify_signature=True downstream
+    r_jwks = triage_draft_candidate(
+        draft_id="H1-IBM-8C010E73",
+        program_handle="ibm",
+        rule_id="INV-COMP-MISSING-CLAIM",
+        title="JWT/OIDC handler `verify_oauth_access_token` omits required contract claims",
+        cwe="CWE-345",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/utils/verify_credentials.py",
+        line_number=2,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_jwks.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert r_jwks.reason_code == "two_pass_oidc_iss_peek_before_jwks_verify"
+
+    # Positive: verified OAuth delegation downstream
+    r_ext = triage_draft_candidate(
+        draft_id="H1-IBM-36F41AFE",
+        program_handle="ibm",
+        rule_id="INV-COMP-MISSING-CLAIM",
+        title="JWT/OIDC handler `verify_external_idp_token` omits required contract claims",
+        cwe="CWE-345",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/utils/verify_credentials.py",
+        line_number=10,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_ext.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert r_ext.reason_code == "two_pass_oidc_iss_peek_before_jwks_verify"
+
+    r_tr = triage_draft_candidate(
+        draft_id="H1-IBM-EDA0D20C",
+        program_handle="ibm",
+        rule_id="INV-COMP-MISSING-CLAIM",
+        title="JWT/OIDC handler `_try_oauth_access_token` omits required contract claims",
+        cwe="CWE-345",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/transports/streamablehttp_transport.py",
+        line_number=4,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_tr.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert r_tr.reason_code == "two_pass_oidc_iss_peek_before_jwks_verify"
+
+    # Negative: returning unverified claims MUST NOT be refuted
+    r_unsafe_jwt = triage_draft_candidate(
+        draft_id="H1-IBM-UNSAFE-JWT",
+        program_handle="ibm",
+        rule_id="INV-COMP-MISSING-CLAIM",
+        title="JWT/OIDC handler `unsafe_return_unverified` omits required contract claims",
+        cwe="CWE-345",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/utils/verify_credentials.py",
+        line_number=16,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_unsafe_jwt.verdict == TRIAGE_VERDICT_PASSED_NEEDS_LIVE_POC
+
+    # Fast-path content_length skip guard vs real unbounded buffer allocation
+    (repo / "mcpgateway" / "middleware" / "request_logging_middleware.py").write_text(
+        "async def dispatch(self, request, call_next):\n"
+        '    content_length_header = request.headers.get("content-length")\n'
+        "    if content_length_header:\n"
+        "        try:\n"
+        "            content_length = int(content_length_header)\n"
+        "            if content_length > self.max_body_size * 4:\n"
+        '                logger.info(f"Body: <body too large: {content_length} bytes>")\n'
+        "                response = await call_next(request)\n"
+        "                return response\n"
+        "        except ValueError:\n"
+        "            pass\n\n"
+        "def unsafe_alloc(request):\n"
+        '    content_length_header = request.headers.get("content-length")\n'
+        "    try:\n"
+        "        content_length = int(content_length_header)\n"
+        "        if content_length > self.max_body_size * 4:\n"
+        "            return None\n"
+        "        return bytearray(content_length)\n"
+        "    except ValueError:\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+
+    r_cl_fp = triage_draft_candidate(
+        draft_id="H1-IBM-4F555C5C",
+        program_handle="ibm",
+        rule_id="INV-Z3-UNBOUNDED-NUMERIC",
+        title="Z3 SMT Counterexample: Unbounded numeric/header length `content_length`",
+        cwe="CWE-1284",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/middleware/request_logging_middleware.py",
+        line_number=5,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_cl_fp.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert r_cl_fp.reason_code == "content_length_skip_guard_not_alloc"
+
+    # Negative: bytearray(content_length) MUST NOT be refuted
+    r_cl_real = triage_draft_candidate(
+        draft_id="H1-IBM-CL-REAL",
+        program_handle="ibm",
+        rule_id="INV-Z3-UNBOUNDED-NUMERIC",
+        title="Z3 SMT Counterexample: Unbounded numeric/header length `content_length`",
+        cwe="CWE-1284",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/middleware/request_logging_middleware.py",
+        line_number=16,
+        epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+        repo_path=repo,
+    )
+    assert r_cl_real.verdict == TRIAGE_VERDICT_PASSED_NEEDS_LIVE_POC
+
+    # Negative: PROVEN_RUNTIME MUST NEVER be refuted
+    r_cl_rt = triage_draft_candidate(
+        draft_id="H1-IBM-CL-RUNTIME",
+        program_handle="ibm",
+        rule_id="INV-Z3-UNBOUNDED-NUMERIC",
+        title="Z3 SMT Counterexample: Unbounded numeric/header length `content_length`",
+        cwe="CWE-1284",
+        scanner="VerificationInversionHunter",
+        file_path="mcpgateway/middleware/request_logging_middleware.py",
+        line_number=5,
+        epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+        submission_eligible=True,
+        repo_path=repo,
+    )
+    assert r_cl_rt.verdict == TRIAGE_VERDICT_PASSED_COMPLETED
+
+
