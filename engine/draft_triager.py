@@ -178,15 +178,32 @@ _RAW_SQL_OR_TEXT_RX = re.compile(
     re.IGNORECASE,
 )
 _JWT_TWO_PASS_VERIFY_DELEGATE_RX = re.compile(
-    r"\b(?:verify_oauth_access_token|verify_jwt_token_cached|verify_jwt_token"
+    r"\b(?:verify_oauth_access_token|verify_external_idp_token|_try_oauth_access_token"
+    r"|verify_jwt_token_cached|verify_jwt_token"
     r"|verify_credentials_cached|_verify_session_token|verify_id_token)\s*\(",
 )
 _JWT_MUTATING_SINK_RX = re.compile(
-    r"\b(?:revoke_token|set_auth_cookie|db\.add|db\.commit|db\.delete|grant_permission|promote_user)\s*\(",
+    r"(?:\b(?:revoke_token|set_auth_cookie|db\.add|db\.commit|db\.delete|grant_permission|promote_user)\s*\("
+    r"|global_context\.state\s*\[)",
+)
+_JWT_CLI_INSPECT_DOC_RX = re.compile(
+    r"(?:inspect-only|inspection\s+tool|--decode|non-verifying\)\s*-\s*used\s+by\s+the\s+CLI)",
+    re.IGNORECASE,
 )
 _CONTENT_LEN_VAR_RX = re.compile(
     r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*int\s*\(\s*([^)]*content[-_]?length[^)]*)\s*\)",
     re.IGNORECASE,
+)
+_LLM_OR_TEMPLATE_SINK_RX = re.compile(
+    r"(?:\b(?:openai|anthropic|ollama|langchain|litellm|jinja2|Template|render_template|render_template_string)\b"
+    r"|\b(?:eval|exec|subprocess|os\.system)\s*\(|\bsystem_prompt\b|\bprompt_template\b)",
+    re.IGNORECASE,
+)
+_GO_LOG_ERROR_LINE_RX = re.compile(
+    r"^\s*(?:logger|log|klog|zap|slog)\.(?:Error|Errorf|Warn|Warnf|Warning|Warningf|Info|Infof|Debug|Debugf|Print|Printf)\s*\(",
+)
+_PROTOCOL_OPCODE_APIKEY_RX = re.compile(
+    r"\b(?:k|req|hdr|header|frame|msg)?\.?ApiKey\s*==\s*apiKey[A-Z][A-Za-z0-9_]*\b",
 )
 
 
@@ -233,19 +250,27 @@ def _find_jwt_decode_token_arg(lines: List[str], line_number: int) -> Tuple[bool
     Returns `(found_jwt_decode, token_arg_name, has_verify_signature_false)`.
     """
     idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
-    win_start = max(0, idx - 2)
+    win_start = max(0, idx - 4)
+    # Never scan backwards across a function definition boundary into a preceding function
+    for back in range(idx, win_start - 1, -1):
+        if re.match(r"^\s*(?:async\s+)?def\s+", lines[back]):
+            win_start = back
+            break
     win_end = min(len(lines), idx + 5)
     win_txt = "\n".join(lines[win_start:win_end])
-    m = re.search(r"\bjwt\.decode\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)", win_txt)
-    if not m:
+    matches = list(re.finditer(r"\bjwt\.decode\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)", win_txt))
+    if not matches:
         return False, "", False
-    # Ensure `jwt.decode(` actually covers `line_number` (either on line_number or within the call's args)
-    call_rel_line = win_txt[: m.start()].count("\n")
-    call_start_line = win_start + 1 + call_rel_line
-    if abs(call_start_line - line_number) > 3:
+    best_m = min(
+        matches,
+        key=lambda cand: abs((win_start + 1 + win_txt[: cand.start()].count("\n")) - line_number),
+    )
+    call_start_line = win_start + 1 + win_txt[: best_m.start()].count("\n")
+    if abs(call_start_line - line_number) > 4:
         return False, "", False
-    has_unverified = bool(re.search(r"verify_signature['\"]?\s*:\s*False", win_txt))
-    return True, m.group(1).strip(), has_unverified
+    call_tail = win_txt[best_m.start() :]
+    has_unverified = bool(re.search(r"verify_signature['\"]?\s*:\s*False", call_tail))
+    return True, best_m.group(1).strip(), has_unverified
 
 
 def _is_token_minted_upstream(upstream_text: str, token_var: str) -> bool:
@@ -360,13 +385,19 @@ def _analyze_jwt_unverified_decode(
 
     low_norm = norm_path.lower()
     is_client_ttl_mgr = (
-        ("token_managers/" in low_norm or "jwt_token_manager" in low_norm or func_name == "_save_token_info")
+        (
+            "token_managers/" in low_norm
+            or "jwt_token_manager" in low_norm
+            or func_name in ("_save_token_info", "_decode_jwt_expiry", "_get_jwt_expiry", "_extract_jwt_expiry")
+        )
         and bool(re.search(r"\b(?:exp|iat)\b", func_text))
-        and bool(re.search(r"\b(?:expire_time|refresh_time|ttl)\b", func_text, re.IGNORECASE))
+        and bool(re.search(r"\b(?:expire_time|refresh_time|expiry_time|buffered_expiry|EXPIRY_BUFFER|ttl)\b", func_text, re.IGNORECASE))
+        and not bool(_JWT_MUTATING_SINK_RX.search(func_text))
     )
     is_informational_idp = (
         bool(_JWT_INFORMATIONAL_DOC_RX.search(func_text))
         and not bool(re.search(r"\bHTTPException\b|status\.HTTP_40[13]", func_text))
+        and not bool(_JWT_MUTATING_SINK_RX.search(func_text))
     )
     if is_client_ttl_mgr or is_informational_idp:
         return (
@@ -378,11 +409,29 @@ def _analyze_jwt_unverified_decode(
             ),
         )
 
+    # 2B. Local CLI `--decode` inspection utility (not an HTTP/auth handler)
+    file_text = "\n".join(lines)
+    if (
+        _JWT_CLI_INSPECT_DOC_RX.search(func_text + "\n" + docstring)
+        and "argparse.ArgumentParser" in file_text
+        and not bool(_JWT_MUTATING_SINK_RX.search(func_text))
+        and not bool(re.search(r"\b(?:Depends|HTTPException|FastAPI|APIRouter)\b", func_text))
+    ):
+        return (
+            True,
+            "cli_inspect_only_jwt_decode",
+            (
+                f"`{norm_path}:{line_number}` (`{func_name}`) is an explicit local CLI `--decode` inspection "
+                "helper (`argparse.ArgumentParser`), not a server authentication/authorization path."
+            ),
+        )
+
     # 3. Two-pass OIDC / JWKS issuer-peek decode followed by full signature verification or verified delegation
-    #    (e.g., `verify_oauth_access_token`, `verify_external_idp_token`, `_try_oauth_access_token`).
+    #    (e.g., `verify_oauth_access_token`, `verify_external_idp_token`, `_try_oauth_access_token`,
+    #    `_maybe_verify_external`, `_route_idp_issued_token`).
     #    Strictly requires:
     #      - unverified decode is assigned to an `unverified`-style variable used only to peek `iss`/pre-filter,
-    #      - zero state-mutating / revocation sinks in the enclosing function (`revoke_token`, `db.add`, etc.),
+    #      - zero state-mutating / revocation / plugin-state sinks in the enclosing function (`revoke_token`, `global_context.state[...]`),
     #      - downstream lines perform explicit `verify_signature: True` (with JWKS/signing key) OR delegate
     #        `token_arg` to a verified JWT/OAuth validator, and never return the unverified dict directly.
     end_line = int(func_info["end_line"])
@@ -405,7 +454,8 @@ def _analyze_jwt_unverified_decode(
         token_arg
         and _JWT_TWO_PASS_VERIFY_DELEGATE_RX.search(downstream_text)
         and re.search(
-            rf"\b(?:verify_oauth_access_token|verify_jwt_token_cached|verify_jwt_token"
+            rf"\b(?:verify_oauth_access_token|verify_external_idp_token|_try_oauth_access_token"
+            rf"|verify_jwt_token_cached|verify_jwt_token"
             rf"|verify_credentials_cached|_verify_session_token|verify_id_token)\s*\(\s*{re.escape(token_arg)}\b",
             downstream_text,
         )
@@ -486,15 +536,13 @@ def _analyze_content_length_skip_guard(lines: List[str], line_number: int, norm_
 
 
 def _analyze_non_path_startswith(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
-    """Refutes CWE-22 / uncanonical-path FPs where `.startswith(...)` checks a config/key/service string with zero FS sinks."""
+    """Refutes CWE-22 / uncanonical-path FPs where `.startswith(...)` checks a config/key/service or data-model property string with zero FS sinks."""
     idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
     win_txt = "\n".join(lines[max(0, idx - 1) : min(len(lines), idx + 2)])
-    m = re.search(r"\b([A-Za-z_][A-Za-z0-9_.]*)\.startswith\s*\(\s*([A-Za-z_][A-Za-z0-9_.'\"]*)", win_txt)
+    m = re.search(r"\b([A-Za-z_][A-Za-z0-9_.]*)\.startswith\s*\(\s*([^)\n]+)\)", win_txt)
     if not m:
         return False, "", ""
     recv, arg = m.group(1).lower(), m.group(2).lower()
-    if any(tok in recv or tok in arg for tok in ("path", "file", "dir", "root", "folder", "uri", "url")):
-        return False, "", ""
 
     func_info = _extract_enclosing_python_function(lines, line_number)
     if func_info is None:
@@ -502,13 +550,124 @@ def _analyze_non_path_startswith(lines: List[str], line_number: int, norm_path: 
     func_text = str(func_info["func_text"])
     if _NON_PATH_FS_SINK_RX.search(func_text):
         return False, "", ""
+
+    # Case A: dot-separated JSON/data-model property path (e.g., `valid_properties` + `startswith(f"{property_path}.")`)
+    is_dot_model_prop = (
+        bool(re.search(r"""f?['"][^'"/\\]*\.['"]""", m.group(2)))
+        and ("/" not in m.group(2) and "\\" not in m.group(2))
+        and bool(re.search(r"\b(?:valid_properties|searchable_properties|property_path|valid_prop|attributes|schema)\b", func_text))
+    )
+    if is_dot_model_prop:
+        return (
+            True,
+            "non_path_string_startswith",
+            (
+                f"`{norm_path}:{line_number}` (`{func_info['name']}`) evaluates dot-separated data-model "
+                f"property prefix `{m.group(1)}.startswith({m.group(2).strip()})` with zero filesystem sinks."
+            ),
+        )
+
+    if any(tok in recv or tok in arg for tok in ("path", "file", "dir", "root", "folder", "uri", "url")):
+        return False, "", ""
+
     if any(tok in recv or tok in arg or tok in str(func_info["name"]).lower() for tok in ("key", "service", "config", "header", "prefix", "scheme", "scope", "name", "tag", "env")):
         return (
             True,
             "non_path_string_startswith",
             (
-                f"`{norm_path}:{line_number}` (`{func_info['name']}`) evaluates `{m.group(1)}.startswith({m.group(2)})` "
+                f"`{norm_path}:{line_number}` (`{func_info['name']}`) evaluates `{m.group(1)}.startswith({m.group(2).strip()})` "
                 "on a non-filesystem config/service/key string with zero filesystem sinks in the enclosing function."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_pydantic_extra_allow_fp(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes structured-output grammar injection FPs on pure Pydantic API response models with `extra = 'allow'` and zero LLM/template sinks."""
+    if not lines:
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    win_txt = "\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 3)])
+    if not re.search(r"""extra\s*=\s*['"]allow['"]""", win_txt):
+        return False, "", ""
+    file_text = "\n".join(lines)
+    if "BaseModel" not in file_text or _LLM_OR_TEMPLATE_SINK_RX.search(file_text):
+        return False, "", ""
+    return (
+        True,
+        "pydantic_response_model_extra_allow_fp",
+        (
+            f"`{norm_path}:{line_number}` sets Pydantic `extra = 'allow'` on a data/response schema model "
+            "with zero LLM client calls, prompt templates, or code-execution sinks in the file."
+        ),
+    )
+
+
+def _analyze_csi_cap_sys_admin_log_fp(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes container sandbox-escape FPs triggered by Go error logs mentioning `missing CAP_SYS_ADMIN` on storage ioctl EPERM/EACCES."""
+    if not lines or not norm_path.lower().endswith(".go"):
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    target_ln = lines[idx]
+    win_txt = "\n".join(lines[max(0, idx - 12) : min(len(lines), idx + 5)])
+    if (
+        _GO_LOG_ERROR_LINE_RX.search(target_ln)
+        and "CAP_SYS_ADMIN" in target_ln
+        and bool(re.search(r"\b(?:EPERM|EACCES|Ioctl|BLKFLSBUF)\b", win_txt))
+    ):
+        return (
+            True,
+            "csi_driver_cap_sys_admin_error_log_fp",
+            (
+                f"`{norm_path}:{line_number}` is an error log message reporting missing `CAP_SYS_ADMIN` "
+                "after a storage ioctl `EPERM`/`EACCES` failure, not a sandbox-escape or privilege grant."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_protocol_opcode_apikey_fp(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes non-constant-time secret comparison FPs on 16-bit protocol RPC opcode enums (e.g., Kafka `k.ApiKey == apiKeyApiVersions`)."""
+    if not lines:
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    target_ln = lines[idx]
+    win_txt = "\n".join(lines[max(0, idx - 8) : min(len(lines), idx + 6)])
+    if _PROTOCOL_OPCODE_APIKEY_RX.search(target_ln) and bool(
+        re.search(r"\b(?:ApiVersions|int16|brokerAPIVersions|MaxVersion|MinVersion)\b", win_txt)
+    ):
+        return (
+            True,
+            "protocol_opcode_apikey_enum_fp",
+            (
+                f"`{norm_path}:{line_number}` compares a Kafka/RPC numeric protocol opcode enum "
+                f"(`{target_ln.strip()[:100]}`), not a cryptographic secret or API credential."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_static_mcp_resource_doc_fp(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes `MANTIS-0DAY-DESYNC-002` FPs on read-only `@mcp.resource(...)` reference documentation handlers."""
+    if not lines:
+        return False, "", ""
+    func_info = _extract_enclosing_python_function(lines, line_number)
+    if func_info is None:
+        return False, "", ""
+    start_idx = max(0, int(func_info["start_line"]) - 3)
+    header_win = "\n".join(lines[start_idx : int(func_info["start_line"])])
+    func_text = str(func_info["func_text"])
+    if (
+        "@mcp.resource(" in header_win
+        and ".read()" in func_text
+        and not bool(re.search(r"\b(?:subprocess|os\.system|eval|exec|requests\.|httpx\.|urllib|open\s*\(|db\.execute)\b", func_text))
+    ):
+        return (
+            True,
+            "static_mcp_resource_doc_fp",
+            (
+                f"`{norm_path}:{line_number}` (`{func_info['name']}`) is a read-only `@mcp.resource` "
+                "documentation handler returning static syntax/reference content with zero execution sinks."
             ),
         )
     return False, "", ""
@@ -1195,6 +1354,78 @@ def triage_draft_candidate(
         and src_lines is not None
     ):
         is_fp, r_code, r_expl = _analyze_content_length_skip_guard(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 15. Pydantic response model `extra = "allow"` with zero LLM/template sinks
+    checks_run.append("pydantic_extra_allow_check")
+    if (
+        not is_runtime_proven
+        and ("STRUCTURED-OUTPUT" in rule_up or "GRAMMAR-INJECTION" in rule_up)
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_pydantic_extra_allow_fp(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 16. Kubernetes CSI Go driver error log mentioning missing `CAP_SYS_ADMIN` on storage ioctl EPERM/EACCES
+    checks_run.append("csi_cap_sys_admin_log_check")
+    if (
+        not is_runtime_proven
+        and ("SANDBOX-ESCAPE" in rule_up or "CAP_SYS_ADMIN" in title_low.upper())
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_csi_cap_sys_admin_log_fp(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 17. Protocol RPC numeric opcode enum (`ApiKey == apiKeyApiVersions`) flagged as non-constant-time secret
+    checks_run.append("protocol_opcode_apikey_check")
+    if (
+        not is_runtime_proven
+        and ("NON-CT-SECRET" in rule_up or cwe_up == "CWE-208")
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_protocol_opcode_apikey_fp(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 18. Read-only `@mcp.resource(...)` static documentation handler flagged by MANTIS desync heuristic
+    checks_run.append("static_mcp_resource_doc_check")
+    if (
+        not is_runtime_proven
+        and ("MANTIS-0DAY-DESYNC" in rule_up or "DESYNC" in rule_up)
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_static_mcp_resource_doc_fp(src_lines, int(line_number or 1), norm_path)
         if is_fp:
             return _reject(
                 TRIAGE_VERDICT_REFUTED_FP,

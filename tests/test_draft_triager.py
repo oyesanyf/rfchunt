@@ -954,3 +954,186 @@ def test_triage_two_pass_oidc_iss_peek_and_content_length_skip_guard(tmp_path: P
     assert r_cl_rt.verdict == TRIAGE_VERDICT_PASSED_COMPLETED
 
 
+def test_triage_extended_ibm_multirepo_fps_and_jwt_plugin_negative_guard(tmp_path: Path):
+    """Covers the 9 audited multi-repo IBM FPs while preserving JwtClaimsExtractionPlugin."""
+    repo = tmp_path / "ibm_multi_repo"
+    (repo / "mcpgateway" / "utils").mkdir(parents=True)
+    (repo / "mcpgateway" / "transports").mkdir(parents=True)
+    (repo / "plugins" / "jwt_claims_extraction").mkdir(parents=True)
+    (repo / "src" / "common" / "auth").mkdir(parents=True)
+    (repo / "src" / "data_ms" / "search").mkdir(parents=True)
+    (repo / "src" / "matching_ms" / "data_quality").mkdir(parents=True)
+    (repo / "node" / "pkg" / "driver").mkdir(parents=True)
+
+    # 1. _maybe_verify_external & _route_idp_issued_token (FPs) vs JwtClaimsExtractionPlugin (MUST PRESERVE)
+    (repo / "mcpgateway" / "utils" / "verify_credentials.py").write_text(
+        "async def _maybe_verify_external(token: str, request):\n"
+        '    unverified = jwt.decode(token, options={"verify_signature": False})\n'
+        '    iss = unverified.get("iss")\n'
+        "    if not iss:\n"
+        "        return None\n"
+        "    claims, provider = await verify_external_idp_token(token, db)\n"
+        "    return claims\n",
+        encoding="utf-8",
+    )
+    (repo / "mcpgateway" / "transports" / "streamablehttp_transport.py").write_text(
+        "class Transport:\n"
+        "    async def _route_idp_issued_token(self, token: str):\n"
+        '        unverified = jwt.decode(token, options={"verify_signature": False})\n'
+        '        if unverified.get("iss", "") == settings.jwt_issuer:\n'
+        "            return None\n"
+        "        return await self._try_oauth_access_token(token, unverified)\n",
+        encoding="utf-8",
+    )
+    (repo / "plugins" / "jwt_claims_extraction" / "jwt_claims_extraction.py").write_text(
+        "class JwtClaimsExtractionPlugin:\n"
+        "    async def http_auth_resolve_user(self, payload, context):\n"
+        "        token = self._extract_token(payload)\n"
+        '        claims = jwt.decode(token, options={"verify_signature": False})\n'
+        '        context.global_context.state[self._cfg.context_key] = claims\n'
+        "        return PluginResult(continue_processing=True)\n",
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-A4DE002A", program_handle="ibm", rule_id="INV-COMP-MISSING-CLAIM",
+        title="Missing JWT claim", cwe="CWE-345", scanner="VerificationInversionHunter",
+        file_path="mcpgateway/utils/verify_credentials.py", line_number=2, repo_path=repo,
+    ).reason_code == "two_pass_oidc_iss_peek_before_jwks_verify"
+
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-531314AB", program_handle="ibm", rule_id="INV-COMP-MISSING-CLAIM",
+        title="Missing JWT claim", cwe="CWE-345", scanner="VerificationInversionHunter",
+        file_path="mcpgateway/transports/streamablehttp_transport.py", line_number=3, repo_path=repo,
+    ).reason_code == "two_pass_oidc_iss_peek_before_jwks_verify"
+
+    # Negative guard: JwtClaimsExtractionPlugin MUST NOT be refuted!
+    r_plugin = triage_draft_candidate(
+        draft_id="H1-IBM-FB6811D7", program_handle="ibm", rule_id="INV-COMP-MISSING-CLAIM",
+        title="JWT/OIDC handler `http_auth_resolve_user` omits required contract claims", cwe="CWE-345",
+        scanner="VerificationInversionHunter",
+        file_path="plugins/jwt_claims_extraction/jwt_claims_extraction.py", line_number=4, repo_path=repo,
+    )
+    assert r_plugin.verdict == TRIAGE_VERDICT_PASSED_NEEDS_LIVE_POC
+
+    # 2. CLI --decode inspect-only helper & client-side _decode_jwt_expiry
+    (repo / "mcpgateway" / "utils" / "create_jwt_token.py").write_text(
+        "import argparse\n"
+        "def _decode_jwt_token(token: str):\n"
+        '    """Decode without signature verification (inspect-only; matches --decode CLI help)."""\n'
+        '    return jwt.decode(token, options={"verify_signature": False})\n'
+        "def _parse_args():\n"
+        "    return argparse.ArgumentParser()\n",
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-3956C1C7", program_handle="ibm", rule_id="INV-COMP-MISSING-CLAIM",
+        title="Missing JWT claim", cwe="CWE-345", scanner="VerificationInversionHunter",
+        file_path="mcpgateway/utils/create_jwt_token.py", line_number=4, repo_path=repo,
+    ).reason_code == "cli_inspect_only_jwt_decode"
+
+    (repo / "src" / "common" / "auth" / "authentication_manager.py").write_text(
+        "class AuthenticationManager:\n"
+        "    def _decode_jwt_expiry(self, token: str):\n"
+        "        decoded = jwt.decode(\n"
+        "            token,\n"
+        "            options={\n"
+        '                "verify_signature": False,\n'
+        '                "verify_exp": False,\n'
+        "            },\n"
+        "        )\n"
+        '        exp_timestamp = decoded.get("exp")\n'
+        "        expiry_time = datetime.fromtimestamp(exp_timestamp)\n"
+        "        buffered_expiry = expiry_time - timedelta(seconds=TokenCache.EXPIRY_BUFFER_SECONDS)\n"
+        "        return buffered_expiry\n",
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-25AC11FF", program_handle="ibm", rule_id="INV-COMP-MISSING-CLAIM",
+        title="Missing JWT claim", cwe="CWE-345", scanner="VerificationInversionHunter",
+        file_path="src/common/auth/authentication_manager.py", line_number=3, repo_path=repo,
+    ).reason_code == "client_side_token_metadata_decode"
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-C7F041BD", program_handle="ibm", rule_id="SKILL-L30D-APP-02-JWT-JKU-KID-CONFUSION",
+        title="JWT signature verification disabled", cwe="CWE-347", scanner="Last30DaysSecuritySkills",
+        file_path="src/common/auth/authentication_manager.py", line_number=6, repo_path=repo,
+    ).reason_code == "client_side_token_metadata_decode"
+
+    # 3. Dot-separated data-model property path startswith & Pydantic PageLink extra="allow"
+    (repo / "src" / "data_ms" / "search" / "validators.py").write_text(
+        "class Validator:\n"
+        "    def validate_property_path(self, property_path: str):\n"
+        '        nested = [p for p in self.valid_properties.keys() if p.startswith(f"{property_path}.")]\n'
+        "        return not nested\n",
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-46DB0621", program_handle="ibm", rule_id="INV-RULE5-UNCANONICAL-PATH",
+        title="Uncanonical path prefix", cwe="CWE-22", scanner="VerificationInversionHunter",
+        file_path="src/data_ms/search/validators.py", line_number=3, repo_path=repo,
+    ).reason_code == "non_path_string_startswith"
+
+    (repo / "src" / "matching_ms" / "data_quality" / "tool_models.py").write_text(
+        "from pydantic import BaseModel\n"
+        "class PageLink(BaseModel):\n"
+        "    href: str = ''\n"
+        "    class Config:\n"
+        '        extra = "allow"\n',
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-5F90A442", program_handle="ibm",
+        rule_id="SKILL-L30D-AI-05-STRUCTURED-OUTPUT-GRAMMAR-INJECTION",
+        title="Structured output extra fields", cwe="CWE-74", scanner="Last30DaysSecuritySkills",
+        file_path="src/matching_ms/data_quality/tool_models.py", line_number=5, repo_path=repo,
+    ).reason_code == "pydantic_response_model_extra_allow_fp"
+
+    # 4. CSI Go error log for CAP_SYS_ADMIN & Kafka int16 ApiKey opcode enum & static @mcp.resource doc
+    (repo / "node" / "pkg" / "driver" / "scsi.go").write_text(
+        "func flush() error {\n"
+        "    errIoctl := unix.IoctlSetInt(fd, unix.BLKFLSBUF, 0)\n"
+        "    if errIoctl == syscall.EPERM {\n"
+        '        logger.Errorf("Insufficient privilege capabilities (missing CAP_SYS_ADMIN) executing BLKFLSBUF")\n'
+        "    }\n"
+        "    return errIoctl\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-A4094363", program_handle="ibm", rule_id="ARXIV-AI-02-SANDBOX-ESCAPE-BENCH",
+        title="Container/agent sandbox breakout vector exposed (CAP_SYS_ADMIN)", cwe="CWE-250",
+        scanner="ArxivAiSecurity", file_path="node/pkg/driver/scsi.go", line_number=4, repo_path=repo,
+    ).reason_code == "csi_driver_cap_sys_admin_error_log_fp"
+
+    (repo / "broker.go").write_text(
+        "func open() {\n"
+        "    maxVersion := int16(0)\n"
+        "    for _, k := range apiVersionsResponse.ApiKeys {\n"
+        "        if k.ApiKey == apiKeyApiVersions {\n"
+        "            maxVersion = k.MaxVersion\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-D6DB3F7B", program_handle="ibm", rule_id="INV-ELISION-NON-CT-SECRET",
+        title="Non-constant-time secret comparison (`ApiKey` vs `apiKeyApiVersions`)", cwe="CWE-208",
+        scanner="VerificationInversionHunter", file_path="broker.go", line_number=4, repo_path=repo,
+    ).reason_code == "protocol_opcode_apikey_enum_fp"
+
+    (repo / "server.py").write_text(
+        '@mcp.resource("qradar://api/query_syntax")\n'
+        "async def api_query_syntax() -> str:\n"
+        "    resource = APIQuerySyntaxResource()\n"
+        "    result = await resource.read()\n"
+        '    return result["contents"][0]["text"]\n',
+        encoding="utf-8",
+    )
+    assert triage_draft_candidate(
+        draft_id="H1-IBM-6D7CD4FE", program_handle="ibm", rule_id="MANTIS-0DAY-DESYNC-002",
+        title="Zero-Day Protocol Desynchronization in 'api_query_syntax'", cwe="CWE-444",
+        scanner="Module-20-Google-Mantis", file_path="server.py", line_number=2, repo_path=repo,
+    ).reason_code == "static_mcp_resource_doc_fp"
+
+
+
