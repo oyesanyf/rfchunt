@@ -651,7 +651,7 @@ class AiscanIntegrator:
         report_files = self.generate_reports(tp, findings, endpoints, engine_used)
         ai_bom = self.python_scanner.build_ai_bom(tp, findings, endpoints)
 
-        return {
+        res = {
             "target_path": str(tp),
             "engine": engine_used,
             "native_binary": str(self.binary_path) if self.binary_path else None,
@@ -664,6 +664,18 @@ class AiscanIntegrator:
             "ai_bom": ai_bom,
             "report_files": report_files,
         }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                target_root=str(tp),
+                reports_dir=self.reports_dir,
+                tool_name="aiscan",
+            )
+        except Exception:
+            pass
+        return res
 
     def generate_reports(
         self,

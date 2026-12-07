@@ -92,7 +92,7 @@ ALL_MODES = [
     "poc", "poc-verify", "poc_verify", "docker-doctor", "docker_doctor", "doctor-docker",
     "deep-audit", "deep_audit",
     "novelty", "novelty-refresh", "novelty_refresh", "swarm-board", "swarm_board", "board",
-    "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "lean", "lean4", "z3", "stride", "threat-model",
+    "phi", "preflight", "hackerone", "hackone", "ensemble", "esemble", "essmble", "essamble", "formal", "formal-verify", "lean", "lean4", "z3", "stride", "threat-model",
     "pqc-cbom", "pqc_cbom", "cbom", "quantum", "quantum-scan",
     "replicator-shield", "replicator_shield",
     "replicator-harness", "replicator_harness",
@@ -891,7 +891,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--no-replicator-shield", dest="no_replicator_shield", action="store_true", default=False, help="Disable Module 25 AI Replicator Shield scanner during --all / --ensemble")
     parser.add_argument("--replicator-harness", dest="enable_replicator_harness_flag", action="store_true", default=False, help="Run offline 3-suite 4-Stage AI Replicator Threat-Exposure, Runtime Containment, Lean 4 1,024-State Parity & Workspace Skill Grounding Harness")
     parser.add_argument("--no-live-job-object", dest="no_live_job_object", action="store_true", default=False, help="Skip live Win32 JobObject child-process termination test during `replicator-harness`")
-    parser.add_argument("--formal", "--lean", "--lean4", "--z3", dest="enable_formal_flag", action="store_true", default=False, help="Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder")
+    parser.add_argument("--formal", "--formal-verify", "--lean", "--lean4", "--z3", dest="enable_formal_flag", action="store_true", default=False, help="Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder")
     parser.add_argument("--stride", "--threat-model", dest="enable_stride_flag", action="store_true", default=False, help="Run standalone Dynamic STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees report on --folder")
     parser.add_argument("--diff-review", dest="enable_diff_review", action="store_true", default=False, help="Opt-in git diff security review (Claude CLI / local Ollama MIT rubric)")
     parser.add_argument("--codex-review", dest="enable_codex_review", action="store_true", default=False, help="Opt-in OpenAI Codex / OpenAI-compatible security review adapter")
@@ -928,7 +928,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--call-tool", dest="call_standalone_tool", type=str, default=None, help="Invoke ANY RFCHunt tool directly in-process from CLI without MCP or Antigravity (e.g. --call-tool art_rl_status)")
     parser.add_argument("--tool-args", dest="call_standalone_tool_args", type=str, default="{}", help="JSON object string or @path/to/args.json passed to --call-tool")
     parser.add_argument("--android-studio-status", dest="android_studio_status", action="store_true", default=False, help="Probe local Android Studio installation, bundled JBR Java, ADB, JADX, Apktool, and Droid-LLM-Hunter readiness standalone")
-    parser.add_argument("--proof-oracle", dest="run_proof_oracle", action="store_true", default=False, help="Run standalone 6-technique Z3 ProofOracleSuite against --findings-json or --folder")
+    parser.add_argument("--proof-oracle", "--run-proof-oracle", dest="run_proof_oracle", action="store_true", default=False, help="Run standalone 6-technique Z3 ProofOracleSuite against --findings-json or --folder")
     parser.add_argument("--verify-evidence", dest="verify_evidence", action="store_true", default=False, help="Run multi-language evidence-producing verifiers (Hypothesis, fast-check, CBMC, Smatch, syzkaller+KASAN, Kernel Fault Injection, Go -fuzz/-race, Rust Miri/Kani, Jazzer, Coyote, Psalm) on --folder / --findings-json")
     parser.add_argument("--no-verify-evidence", dest="no_verify_evidence", action="store_true", default=False, help="Disable multi-language evidence verifier stage during --all / --ensemble")
     parser.add_argument("--verifier-tools", dest="verifier_tools", type=str, default=None, help="Optional comma-separated override list of evidence verifier tools (e.g. hypothesis,cbmc,miri)")
@@ -940,7 +940,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--list-last30days-skills", dest="list_last30days_skills", action="store_true", default=False, help="List all active Last30Days security skills standalone")
     parser.add_argument("--panel-models", dest="panel_models", type=str, default=None, help="Comma-separated arbitrary N-model panel for ModelFusion voting (supports ollama/<tag> mixed with cloud providers)")
     parser.add_argument("--fusion-quorum", dest="fusion_quorum", type=float, default=0.5, help="Quorum threshold (0.34..1.0) for N-model majority consensus in ModelFusion (default: 0.5)")
-    parser.add_argument("--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
+    parser.add_argument("--hybrid", "--hybrid-panel", dest="hybrid_panel", action="store_true", default=False, help="Enable hybrid local Ollama + .env.local cloud ModelFusion panel routing")
     parser.add_argument("--fallback-timeout", dest="fallback_timeout", type=float, default=None, help="Configurable timeout in seconds for ModelFusion fallback Ollama queries (replaces legacy 30s cap)")
 
     # ROGUE-AI Bench Guardrail Evaluation, Replay & Live Simulation (Module 17 / F8)

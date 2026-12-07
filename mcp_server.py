@@ -550,9 +550,9 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for target_path)"},
                         "target_path": {"type": "string", "description": "Absolute path to repository on host"},
                     },
-                    "required": ["target_path"],
                 },
             },
             {
@@ -561,13 +561,13 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for target_path)"},
                         "target_path": {"type": "string", "description": "Absolute path to repository on host"},
                         "mode": {"type": "string", "enum": ["scan", "agentic", "crypto", "sca"], "default": "scan"},
                         "model": {"type": "string", "default": "fenkohq/foundation-sec-8b:latest"},
                         "policy_groups": {"type": "string", "default": ""},
                         "include_codeql": {"type": "boolean", "default": False},
                     },
-                    "required": ["target_path"],
                 },
             },
             {
@@ -978,6 +978,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local folder containing surface artifacts (alias for target_path)"},
                         "openapi_path": {"type": "string"},
                         "har_path": {"type": "string"},
                         "scope_path": {"type": "string"},
@@ -1068,6 +1069,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for target_path)"},
                         "target_path": {"type": "string", "description": "Target file or directory path"},
                         "repo": {"type": "string", "description": "Alternative repository directory path"},
                         "path": {"type": "string", "description": "Alternative file or directory path"},
@@ -1087,6 +1089,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for target_path)"},
                         "target_path": {"type": "string", "description": "Local JS/TS/Electron/.asar/.map/HTML file or directory path"},
                         "host": {"type": "string", "description": "Optional authorized host for bounded same-origin JS bundle mining"},
                         "port": {"type": "integer", "description": "Optional target port"},
@@ -1228,6 +1231,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
                         "repo_path": {"type": "string", "default": "."},
                         "research_num": {"type": "integer", "default": 5},
                     },
@@ -1244,6 +1248,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
                         "repo_path": {"type": "string", "default": "."},
                         "research_num": {"type": "integer", "default": 5},
                     },
@@ -1259,6 +1264,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
                         "repo_path": {"type": "string", "default": "."},
                         "sync_new_query": {"type": "string", "default": ""},
                         "research_num": {"type": "integer", "default": 5},
@@ -1315,6 +1321,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
                         "repo_path": {"type": "string", "default": "."},
                         "domain": {"type": "string", "default": "both"},
                         "sync_online": {"type": "boolean", "default": False},
@@ -1334,9 +1341,9 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local skill/repository folder path (alias for skill_or_repo_path)"},
                         "skill_or_repo_path": {"type": "string", "default": "."},
                     },
-                    "required": ["skill_or_repo_path"],
                 },
             },
             {
@@ -1348,11 +1355,11 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local MCP repository/folder path (alias for target/source_path)"},
                         "target": {"description": "Path to MCP tools JSON file, raw schema object/array, or stdio command string"},
                         "mode": {"type": "string", "enum": ["static", "behavioral", "stdio"], "default": "static"},
                         "source_path": {"type": "string", "description": "Optional source code directory for behavioral analysis"},
                     },
-                    "required": ["target"],
                 },
             },
             {
@@ -1364,11 +1371,11 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local skill/repository folder path (alias for skill_or_repo_path)"},
                         "skill_or_repo_path": {"type": "string", "default": "."},
                         "policy": {"type": "string", "enum": ["default", "strict", "permissive"], "default": "default"},
                         "use_behavioral": {"type": "boolean", "default": False},
                     },
-                    "required": ["skill_or_repo_path"],
                 },
             },
             {
@@ -1552,6 +1559,7 @@ class TerminatorMCPServer:
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for target_path)"},
                         "target_path": {"type": "string", "default": "."},
                         "prompt": {"type": "string", "default": ""},
                         "policy_text": {"type": "string", "default": ""},
@@ -2122,6 +2130,31 @@ class TerminatorMCPServer:
             )
         return ApprovalGate(mode=approval_mode, db=self.db, task_id=task_id)
 
+    @staticmethod
+    def _attach_formal_papers(
+        payload: Any,
+        *,
+        target_root: Optional[str] = None,
+        reports_dir: Optional[str] = None,
+        scan_profile: Optional[str] = None,
+        tool_name: str = "",
+    ) -> Any:
+        if not isinstance(payload, dict):
+            return payload
+        try:
+            from pathlib import Path as _Path
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            return validate_tool_output_with_formal_papers(
+                payload,
+                target_root=target_root,
+                reports_dir=_Path(reports_dir) if reports_dir else None,
+                scan_profile=scan_profile,
+                tool_name=tool_name,
+            )
+        except Exception:
+            return payload
+
     def _execute_tool(self, name: str, args: Dict[str, Any]) -> Any:
         if name == "run_continuous_hunt":
             token = args.get("supervisor_token") or os.environ.get("RFCHUNT_SUPERVISOR_TOKEN")
@@ -2258,11 +2291,17 @@ class TerminatorMCPServer:
             return self.raptor.check_status()
 
         elif name == "raptor_describe_target":
-            t_path = args.get("target_path", ".")
-            return self.raptor.describe_target(t_path)
+            self._reject_shell_execution(args)
+            t_path = str(args.get("folder") or args.get("target_path") or args.get("repo") or args.get("path") or ".")
+            return self._attach_formal_papers(
+                self.raptor.describe_target(t_path),
+                target_root=t_path,
+                tool_name="raptor_describe_target",
+            )
 
         elif name == "raptor_scan_project":
-            t_path = args.get("folder") or args.get("target_path") or args.get("repo") or "."
+            self._reject_shell_execution(args)
+            t_path = str(args.get("folder") or args.get("target_path") or args.get("repo") or args.get("path") or ".")
             mode = args.get("mode", "scan")
             model = args.get("model", "fenkohq/foundation-sec-8b:latest")
             pg = args.get("policy_groups", "")
@@ -2284,17 +2323,21 @@ class TerminatorMCPServer:
             )
 
         elif name == "raptor_list_findings":
+            self._reject_shell_execution(args)
             max_i = args.get("max_items", 50)
             findings = self.raptor.list_all_findings(max_items=max_i)
-            return {
-                "total_findings": len(findings),
-                "findings": findings,
-                "credit": {
-                    "framework": RAPTOR_PROJECT_TITLE,
-                    "authors": RAPTOR_AUTHORS,
-                    "url": RAPTOR_REPO_URL,
+            return self._attach_formal_papers(
+                {
+                    "total_findings": len(findings),
+                    "findings": findings,
+                    "credit": {
+                        "framework": RAPTOR_PROJECT_TITLE,
+                        "authors": RAPTOR_AUTHORS,
+                        "url": RAPTOR_REPO_URL,
+                    },
                 },
-            }
+                tool_name="raptor_list_findings",
+            )
 
         elif name in ("run_all_scans", "mantis_scan_all"):
             self._reject_shell_execution(args)
@@ -2598,7 +2641,12 @@ class TerminatorMCPServer:
                 return {"error": f"Target path does not exist: {resolved}"}
             reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             with _suppress_stdout_to_stderr():
-                return run_formal_verification_suite(resolved, reports_dir=_Path(reports_dir))
+                return self._attach_formal_papers(
+                    run_formal_verification_suite(resolved, reports_dir=_Path(reports_dir)),
+                    target_root=resolved,
+                    reports_dir=reports_dir,
+                    tool_name="run_formal_verification",
+                )
 
         elif name == "run_stride_threat_model":
             self._reject_shell_execution(args)
@@ -2617,7 +2665,12 @@ class TerminatorMCPServer:
                 return {"error": f"Target path does not exist: {resolved}"}
             reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             with _suppress_stdout_to_stderr():
-                return DynamicStrideThreatEngine.analyze_repository(resolved, reports_dir=_Path(reports_dir))
+                return self._attach_formal_papers(
+                    DynamicStrideThreatEngine.analyze_repository(resolved, reports_dir=_Path(reports_dir)),
+                    target_root=resolved,
+                    reports_dir=reports_dir,
+                    tool_name="run_stride_threat_model",
+                )
 
         elif name == "run_pqc_cbom_scan":
             self._reject_shell_execution(args)
@@ -2655,15 +2708,20 @@ class TerminatorMCPServer:
                 resolved_local = resolved
 
             with _suppress_stdout_to_stderr():
-                return run_pqc_cbom_scan(
-                    target_path=resolved_local,
-                    host=remote_host,
-                    port=remote_port,
-                    authorized=authorized,
+                return self._attach_formal_papers(
+                    run_pqc_cbom_scan(
+                        target_path=resolved_local,
+                        host=remote_host,
+                        port=remote_port,
+                        authorized=authorized,
+                        reports_dir=reports_dir,
+                        enable_semgrep_crypto=enable_semgrep_crypto,
+                        enable_live_tls=enable_live_tls,
+                        enable_external_cbom=enable_external_cbom,
+                    ),
+                    target_root=resolved_local,
                     reports_dir=reports_dir,
-                    enable_semgrep_crypto=enable_semgrep_crypto,
-                    enable_live_tls=enable_live_tls,
-                    enable_external_cbom=enable_external_cbom,
+                    tool_name="run_pqc_cbom_scan",
                 )
 
         elif name == "artex_run_attack_chain":
@@ -2793,7 +2851,10 @@ class TerminatorMCPServer:
                             authorized=authorized,
                             wait_sse=bool(self._parse_strict_bool(args, "artex_wait_sse", False)),
                         )
-                return cycle_res
+                return self._attach_formal_papers(
+                    cycle_res,
+                    tool_name="artex_run_attack_chain",
+                )
             finally:
                 if mcp_arbiter is not None and hasattr(mcp_arbiter, "close"):
                     try:
@@ -2982,22 +3043,25 @@ class TerminatorMCPServer:
                     sum(int(v.get("turns", 0)) for v in engine.budget_ledger._intent_usage.values())
                     or int(engine.budget_ledger.used_turns)
                 )
-                return {
-                    "status": "completed",
-                    "task_id": engine.task_id,
-                    "target": target_url,
-                    "target_route": target_route,
-                    "attack_type": attack_type,
-                    "verified": verified,
-                    "turns_executed": int(intent_turns),
-                    "used_turns": int(intent_turns),
-                    "intent_turns_used": int(intent_turns),
-                    "used_tokens": int(engine.budget_ledger.used_tokens),
-                    "worker_traces_count": len(traces),
-                    "traces": traces,
-                    "chains_synthesized": len(chains),
-                    "chains": chains,
-                }
+                return self._attach_formal_papers(
+                    {
+                        "status": "completed",
+                        "task_id": engine.task_id,
+                        "target": target_url,
+                        "target_route": target_route,
+                        "attack_type": attack_type,
+                        "verified": verified,
+                        "turns_executed": int(intent_turns),
+                        "used_turns": int(intent_turns),
+                        "intent_turns_used": int(intent_turns),
+                        "used_tokens": int(engine.budget_ledger.used_tokens),
+                        "worker_traces_count": len(traces),
+                        "traces": traces,
+                        "chains_synthesized": len(chains),
+                        "chains": chains,
+                    },
+                    tool_name="artex_run_multiturn_worker",
+                )
             finally:
                 if mt_arbiter is not None and hasattr(mt_arbiter, "close"):
                     try:
@@ -3109,12 +3173,18 @@ class TerminatorMCPServer:
             if not enabled:
                 with _suppress_stdout_to_stderr():
                     if name == "external_nuclei_scan":
-                        return run_opt_in_nuclei_scan(target_url, config=cfg)
-                    return run_opt_in_external_discovery(
-                        target_url,
-                        config=cfg,
-                        run_httpx=(name == "external_httpx_discover"),
-                        run_katana=(name == "external_katana_crawl"),
+                        return self._attach_formal_papers(
+                            run_opt_in_nuclei_scan(target_url, config=cfg),
+                            tool_name=name,
+                        )
+                    return self._attach_formal_papers(
+                        run_opt_in_external_discovery(
+                            target_url,
+                            config=cfg,
+                            run_httpx=(name == "external_httpx_discover"),
+                            run_katana=(name == "external_katana_crawl"),
+                        ),
+                        tool_name=name,
                     )
 
             tool_key = (
@@ -3141,66 +3211,96 @@ class TerminatorMCPServer:
                         approval_gate=gate,
                     )
                     eng.asset_graph.hydrate_from_database(self.db)
-                    return run_opt_in_nuclei_scan(
-                        target_url,
-                        config=cfg,
-                        dual_graph_engine=eng,
-                        authorized=eff_auth,
-                        approval_gate=gate,
-                        noise_governor=governor,
-                        extra_flags=extra_flags,
+                    return self._attach_formal_papers(
+                        run_opt_in_nuclei_scan(
+                            target_url,
+                            config=cfg,
+                            dual_graph_engine=eng,
+                            authorized=eff_auth,
+                            approval_gate=gate,
+                            noise_governor=governor,
+                            extra_flags=extra_flags,
+                        ),
+                        tool_name=name,
                     )
 
                 ag = AssetGraph(db=self.db)
                 ag.hydrate_from_database(self.db)
-                return run_opt_in_external_discovery(
-                    target_url,
-                    config=cfg,
-                    asset_graph=ag,
-                    authorized=eff_auth,
-                    approval_gate=gate,
-                    noise_governor=governor,
-                    run_httpx=(name == "external_httpx_discover"),
-                    run_katana=(name == "external_katana_crawl"),
-                    extra_flags=extra_flags,
+                return self._attach_formal_papers(
+                    run_opt_in_external_discovery(
+                        target_url,
+                        config=cfg,
+                        asset_graph=ag,
+                        authorized=eff_auth,
+                        approval_gate=gate,
+                        noise_governor=governor,
+                        run_httpx=(name == "external_httpx_discover"),
+                        run_katana=(name == "external_katana_crawl"),
+                        extra_flags=extra_flags,
+                    ),
+                    tool_name=name,
                 )
 
         elif name == "artex_list_worker_traces":
+            self._reject_shell_execution(args)
             limit = int(self._parse_strict_int(args, "limit", 50, min_val=1, allow_none=False) or 50)
-            return {
-                "traces": self.db.list_worker_traces(
-                    task_id=args.get("task_id"),
-                    worker_id=args.get("worker_id"),
-                    intent_id=args.get("intent_id"),
-                    limit=limit,
-                )
-            }
+            return self._attach_formal_papers(
+                {
+                    "traces": self.db.list_worker_traces(
+                        task_id=args.get("task_id"),
+                        worker_id=args.get("worker_id"),
+                        intent_id=args.get("intent_id"),
+                        limit=limit,
+                    )
+                },
+                tool_name="artex_list_worker_traces",
+            )
 
         elif name == "artex_get_worker_trace":
+            self._reject_shell_execution(args)
             trace_id = self._parse_strict_str(args, "trace_id", None)
             if not trace_id:
                 raise ValueError("Parameter 'trace_id' is required and must be a non-empty string.")
             tr = self.db.get_worker_trace(trace_id)
-            return tr or {"error": f"Worker trace '{trace_id}' not found."}
+            return self._attach_formal_papers(
+                tr or {"error": f"Worker trace '{trace_id}' not found."},
+                tool_name="artex_get_worker_trace",
+            )
 
         elif name == "artex_search_worker_traces":
+            self._reject_shell_execution(args)
             limit = int(self._parse_strict_int(args, "limit", 25, min_val=1, allow_none=False) or 25)
             hits = self.db.search_all_worker_traces(
                 query=str(args.get("query", "")),
                 task_id=args.get("task_id"),
                 limit=limit,
             )
-            return {"query": args.get("query", ""), "matches": len(hits), "traces": hits}
+            return self._attach_formal_papers(
+                {"query": args.get("query", ""), "matches": len(hits), "traces": hits},
+                tool_name="artex_search_worker_traces",
+            )
 
         elif name == "artex_get_attack_chains":
+            self._reject_shell_execution(args)
+            from engine.dual_graph_engine import validate_artex_chains_with_formal_papers
+
             limit = int(self._parse_strict_int(args, "limit", 50, min_val=1, allow_none=False) or 50)
             chains = self.db.get_attack_chains(
                 limit=limit,
                 task_id=args.get("task_id"),
             )
-            return {"count": len(chains), "chains": chains}
+            fp_ch = validate_artex_chains_with_formal_papers(chains)
+            enriched_chains = list(fp_ch.get("findings") or chains)
+            return {
+                "count": len(enriched_chains),
+                "chains": enriched_chains,
+                "dropped_count": 0,
+                "formal_papers_audit": fp_ch.get("formal_papers_audit") or {},
+                "axiom_dependencies": list(fp_ch.get("axiom_dependencies") or []),
+            }
 
         elif name == "artex_retest_chain":
+            self._reject_shell_execution(args)
             from engine.artex_bridge import TrafficCaptureSession
             from engine.dual_graph_engine import ArtexRetester
 
@@ -3209,17 +3309,22 @@ class TerminatorMCPServer:
                 raise ValueError("Parameter 'chain_id' is required and must be a non-empty string.")
             target_chain = self.db.get_attack_chain(chain_id)
             if target_chain is None:
-                return {"error": f"Attack chain '{chain_id}' not found."}
+                return self._attach_formal_papers(
+                    {"error": f"Attack chain '{chain_id}' not found."},
+                    tool_name="artex_retest_chain",
+                )
             retester = ArtexRetester(db=self.db, traffic_session=TrafficCaptureSession(db=self.db))
-            return retester.retest_chain(
+            retest_out = retester.retest_chain(
                 target_chain,
                 conditions=str(args.get("conditions", "")),
                 auto_mark_fixed=bool(args.get("auto_mark_fixed", True)),
                 live=bool(args.get("live", False)),
                 authorized=bool(args.get("authorized", False)),
             )
+            return self._attach_formal_papers(retest_out, tool_name="artex_retest_chain")
 
         elif name == "artex_import_surface":
+            self._reject_shell_execution(args)
             from engine.artex_bridge import TrafficCaptureSession
             from engine.dual_graph_engine import AssetGraph
             from engine.session_loader import (
@@ -3228,6 +3333,7 @@ class TerminatorMCPServer:
                 load_scope_file,
             )
 
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
             loaded_scope = None
             if args.get("scope_path"):
                 loaded_scope = load_scope_file(str(args["scope_path"]))
@@ -3253,9 +3359,14 @@ class TerminatorMCPServer:
                 out["har"] = {k: v for k, v in har_res.items() if k != "extracted_auth_headers"}
                 out["har"]["auth_headers_found"] = har_res.get("auth_headers_found", [])
             out["total_assets_ingested"] = len(ag.nodes)
-            return out
+            return self._attach_formal_papers(
+                out,
+                target_root=folder_arg,
+                tool_name="artex_import_surface",
+            )
 
         elif name == "artex_export_advisory":
+            self._reject_shell_execution(args)
             from pathlib import Path as _Path
             from engine.advisory_exporter import AdvisoryExporter, _safe_filename
 
@@ -3287,38 +3398,51 @@ class TerminatorMCPServer:
                     task_id=args.get("task_id"),
                     secret_box=getattr(self.db, "secret_box", None),
                 )
-            return resp
+            return self._attach_formal_papers(resp, reports_dir=str(out_dir), tool_name="artex_export_advisory")
 
         elif name == "artex_approval_history":
+            self._reject_shell_execution(args)
             limit = int(self._parse_strict_int(args, "limit", 100, min_val=1, allow_none=False) or 100)
             decisions = self.db.get_approval_decisions(limit=limit)
-            return {"count": len(decisions), "decisions": decisions}
+            return self._attach_formal_papers(
+                {"count": len(decisions), "decisions": decisions},
+                tool_name="artex_approval_history",
+            )
 
         elif name == "artex_budget_status":
+            self._reject_shell_execution(args)
             task_id = self._parse_strict_str(args, "task_id", None)
             if not task_id:
                 raise ValueError("Parameter 'task_id' is required and must be a non-empty string.")
             usage = self.db.get_task_llm_usage(task_id)
-            return {"task_id": task_id, "usage": usage}
+            return self._attach_formal_papers(
+                {"task_id": task_id, "usage": usage},
+                tool_name="artex_budget_status",
+            )
 
         elif name == "artex_coverage_report":
+            self._reject_shell_execution(args)
             task_id = args.get("task_id")
             assets = self.db.get_dual_graph_nodes(graph_type="ASSET")
             anchors = self.db.get_exploration_anchors(task_id=task_id)
             anchored_assets = {a["asset_id"] for a in anchors}
             tested = [a for a in assets if a["node_id"] in anchored_assets]
             total = len(assets)
-            return {
-                "task_id": task_id or "all",
-                "total_assets": total,
-                "tested_assets": len(tested),
-                "untested_assets": max(0, total - len(tested)),
-                "coverage_pct": round((len(tested) / total) * 100.0, 1) if total > 0 else 0.0,
-                "anchors_count": len(anchors),
-                "anchors": anchors[:200],
-            }
+            return self._attach_formal_papers(
+                {
+                    "task_id": task_id or "all",
+                    "total_assets": total,
+                    "tested_assets": len(tested),
+                    "untested_assets": max(0, total - len(tested)),
+                    "coverage_pct": round((len(tested) / total) * 100.0, 1) if total > 0 else 0.0,
+                    "anchors_count": len(anchors),
+                    "anchors": anchors[:200],
+                },
+                tool_name="artex_coverage_report",
+            )
 
         elif name == "artex_headless_task":
+            self._reject_shell_execution(args)
             from engine.artex_bridge import ArtexRestClient
 
             action = str(args.get("action", "health")).lower()
@@ -3327,10 +3451,11 @@ class TerminatorMCPServer:
                 token=args.get("artex_token"),
                 authorized=bool(args.get("authorized", False)),
             )
+            hl_out: Any
             if action == "health":
-                return client.health_check()
+                hl_out = client.health_check()
             elif action == "create_task":
-                return client.create_task(
+                hl_out = client.create_task(
                     name=str(args.get("name") or "RFCHunt-MCP-Task"),
                     goal=str(args.get("goal") or "Autonomous attack chain assessment"),
                     targets=list(args.get("targets") or []),
@@ -3338,38 +3463,41 @@ class TerminatorMCPServer:
                     llm_rotate=args.get("llm_rotate"),
                 )
             elif action == "get_task":
-                return client.get_task(str(args["task_id"]))
+                hl_out = client.get_task(str(args["task_id"]))
             elif action == "list_tasks":
-                return client.list_tasks()
+                hl_out = client.list_tasks()
             elif action == "update_llm":
-                return client.update_task_llm(
+                hl_out = client.update_task_llm(
                     str(args["task_id"]),
                     llm_profile_ids=list(args.get("llm_profile_ids") or []),
                     llm_rotate=args.get("llm_rotate"),
                 )
             elif action == "ingest_traffic":
-                return client.ingest_traffic_batch(
+                hl_out = client.ingest_traffic_batch(
                     exchanges=list(args.get("exchanges") or []),
                     task_id=args.get("task_id"),
                 )
             elif action == "get_findings":
-                return {"findings": client.get_task_findings(str(args["task_id"]))}
+                hl_out = {"findings": client.get_task_findings(str(args["task_id"]))}
             elif action == "stream_events":
                 events = client.stream_task_events(
                     str(args["task_id"]),
                     timeout_sec=float(args.get("timeout_sec", 15.0)),
                 )
-                return {"count": len(events), "events": [e.to_dict() for e in events]}
+                hl_out = {"count": len(events), "events": [e.to_dict() for e in events]}
             elif action == "register_mcp":
-                return client.register_mcp_server(
+                hl_out = client.register_mcp_server(
                     name=str(args.get("mcp_name") or "rfchunt-mcp"),
                     url=str(args.get("mcp_url") or "http://127.0.0.1:8790/http"),
                     transport=str(args.get("mcp_transport") or "http"),
                     bearer_token=args.get("mcp_token"),
                 )
-            raise ValueError(f"Unsupported artex_headless_task action: {action}")
+            else:
+                raise ValueError(f"Unsupported artex_headless_task action: {action}")
+            return self._attach_formal_papers(hl_out, tool_name="artex_headless_task")
 
         elif name == "mantis_scan":
+            self._reject_shell_execution(args)
             from engine.mantis_integrator import DEFAULT_ABLITERATED_MODEL, MantisIntegrator
 
             raw_target = str(args.get("folder") or args.get("target_path") or args.get("repo") or args.get("path") or ".")
@@ -3446,7 +3574,12 @@ class TerminatorMCPServer:
             out = res_obj.to_dict()
             out["total_findings"] = len(out.get("findings") or [])
             out["total_endpoints"] = len(out.get("discovered_endpoints") or [])
-            return out
+            return self._attach_formal_papers(
+                out,
+                target_root=target_path,
+                reports_dir=reports_dir,
+                tool_name="rea_analyze_surface",
+            )
 
         elif name == "rfchunt_provision_tools":
             self._reject_shell_execution(args)
@@ -3583,48 +3716,63 @@ class TerminatorMCPServer:
             self._reject_shell_execution(args)
             from engine.arxiv_security_bridge import ArxivSecurityBridge
 
-            repo_path = self._parse_strict_str(args, "repo_path", ".", allow_empty=False) or "."
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg or ".", allow_empty=False) or "."
             research_num = int(
                 self._parse_strict_int(args, "research_num", 5, min_val=1, max_val=25) or 5
             )
             bridge = ArxivSecurityBridge(research_num=research_num)
-            return bridge.scan_repository(
-                repo_path=repo_path,
-                domain="AI_SECURITY",
-                research_num=research_num,
+            return self._attach_formal_papers(
+                bridge.scan_repository(
+                    repo_path=repo_path,
+                    domain="AI_SECURITY",
+                    research_num=research_num,
+                ),
+                target_root=repo_path,
+                tool_name="run_arxiv_ai_security_detectors",
             )
 
         elif name == "run_arxiv_appsec_code_detectors":
             self._reject_shell_execution(args)
             from engine.arxiv_security_bridge import ArxivSecurityBridge
 
-            repo_path = self._parse_strict_str(args, "repo_path", ".", allow_empty=False) or "."
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg or ".", allow_empty=False) or "."
             research_num = int(
                 self._parse_strict_int(args, "research_num", 5, min_val=1, max_val=25) or 5
             )
             bridge = ArxivSecurityBridge(research_num=research_num)
-            return bridge.scan_repository(
-                repo_path=repo_path,
-                domain="APP_CODE_SECURITY",
-                research_num=research_num,
+            return self._attach_formal_papers(
+                bridge.scan_repository(
+                    repo_path=repo_path,
+                    domain="APP_CODE_SECURITY",
+                    research_num=research_num,
+                ),
+                target_root=repo_path,
+                tool_name="run_arxiv_appsec_code_detectors",
             )
 
         elif name == "run_all_arxiv_research_detectors":
             self._reject_shell_execution(args)
             from engine.arxiv_security_bridge import ArxivSecurityBridge
 
-            repo_path = self._parse_strict_str(args, "repo_path", ".", allow_empty=False) or "."
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg or ".", allow_empty=False) or "."
             sync_new_query = self._parse_strict_str(args, "sync_new_query", "", allow_empty=True) or ""
             research_num = int(
                 self._parse_strict_int(args, "research_num", 5, min_val=1, max_val=25) or 5
             )
             bridge = ArxivSecurityBridge(research_num=research_num)
-            return bridge.scan_repository(
-                repo_path=repo_path,
-                domain="both",
-                sync_new_research=bool(sync_new_query.strip()),
-                arxiv_query=sync_new_query,
-                research_num=research_num,
+            return self._attach_formal_papers(
+                bridge.scan_repository(
+                    repo_path=repo_path,
+                    domain="both",
+                    sync_new_research=bool(sync_new_query.strip()),
+                    arxiv_query=sync_new_query,
+                    research_num=research_num,
+                ),
+                target_root=repo_path,
+                tool_name="run_all_arxiv_research_detectors",
             )
 
         elif name == "list_active_arxiv_research_detectors":
@@ -3673,7 +3821,8 @@ class TerminatorMCPServer:
             self._reject_shell_execution(args)
             from engine.last30days_security_skills import Last30DaysSecuritySkillsEngine
 
-            repo_path = self._parse_strict_str(args, "repo_path", ".", allow_empty=False) or "."
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            repo_path = self._parse_strict_str(args, "repo_path", folder_arg or ".", allow_empty=False) or "."
             domain = self._parse_strict_str(args, "domain", "both", allow_empty=False) or "both"
             sync_online = bool(self._parse_strict_bool(args, "sync_online", False))
             topic = self._parse_strict_str(args, "topic", "", allow_empty=True) or ""
@@ -3683,49 +3832,69 @@ class TerminatorMCPServer:
             skills_num_arg = self._parse_strict_int(args, "skills_num", None, min_val=1, max_val=25)
             eff_sk_num = int(skills_num_arg) if skills_num_arg is not None else research_num
             engine = Last30DaysSecuritySkillsEngine(research_num=eff_sk_num, skills_num=eff_sk_num)
-            return engine.scan_repository(
-                repo_path=repo_path,
-                domain=domain,
-                sync_online=sync_online,
-                topic=topic,
-                research_num=eff_sk_num,
-                skills_num=eff_sk_num,
+            return self._attach_formal_papers(
+                engine.scan_repository(
+                    repo_path=repo_path,
+                    domain=domain,
+                    sync_online=sync_online,
+                    topic=topic,
+                    research_num=eff_sk_num,
+                    skills_num=eff_sk_num,
+                ),
+                target_root=repo_path,
+                tool_name="run_last30days_security_skills",
             )
 
         elif name == "audit_agent_skill_package":
             self._reject_shell_execution(args)
             from engine.last30days_security_skills import Last30DaysSecuritySkillsEngine
 
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
             skill_path = self._parse_strict_str(
-                args, "skill_or_repo_path", ".", allow_empty=False
+                args, "skill_or_repo_path", folder_arg or ".", allow_empty=False
             ) or "."
             engine = Last30DaysSecuritySkillsEngine()
-            return engine.audit_agent_skill_package(skill_path)
+            return self._attach_formal_papers(
+                engine.audit_agent_skill_package(skill_path),
+                target_root=skill_path,
+                tool_name="audit_agent_skill_package",
+            )
 
         elif name == "cisco_scan_mcp_server":
             self._reject_shell_execution(args)
             from engine.cisco_defense_bridge import CiscoDefenseBridge
 
-            target = args.get("target")
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            target = args.get("target") or folder_arg
             mode = self._parse_strict_str(args, "mode", "static", allow_empty=True) or "static"
-            source_path = args.get("source_path")
+            source_path = args.get("source_path") or folder_arg
             bridge = CiscoDefenseBridge()
-            return bridge.scan_mcp_server(target=target, mode=mode, source_path=source_path)
+            t_root = str(source_path or (target if isinstance(target, str) and os.path.exists(target) else "") or "") or None
+            return self._attach_formal_papers(
+                bridge.scan_mcp_server(target=target, mode=mode, source_path=source_path),
+                target_root=t_root,
+                tool_name="cisco_scan_mcp_server",
+            )
 
         elif name == "cisco_scan_agent_skill":
             self._reject_shell_execution(args)
             from engine.cisco_defense_bridge import CiscoDefenseBridge
 
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
             skill_path = self._parse_strict_str(
-                args, "skill_or_repo_path", ".", allow_empty=False
+                args, "skill_or_repo_path", folder_arg or ".", allow_empty=False
             ) or "."
             policy = self._parse_strict_str(args, "policy", "default", allow_empty=True) or "default"
             use_behavioral = bool(args.get("use_behavioral", False))
             bridge = CiscoDefenseBridge()
-            return bridge.scan_agent_skill(
-                skill_or_repo_path=skill_path,
-                policy=policy,
-                use_behavioral=use_behavioral,
+            return self._attach_formal_papers(
+                bridge.scan_agent_skill(
+                    skill_or_repo_path=skill_path,
+                    policy=policy,
+                    use_behavioral=use_behavioral,
+                ),
+                target_root=skill_path,
+                tool_name="cisco_scan_agent_skill",
             )
 
         elif name == "run_mathematical_proof_oracle":
@@ -3742,10 +3911,13 @@ class TerminatorMCPServer:
                 params=params,
                 timeout_ms=timeout_ms,
             )
-            return {
-                "status": "completed",
-                "result": res.to_dict(),
-            }
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "result": res.to_dict(),
+                },
+                tool_name="run_mathematical_proof_oracle",
+            )
 
         elif name == "plan_language_verification_ladder":
             self._reject_shell_execution(args)
@@ -3774,11 +3946,15 @@ class TerminatorMCPServer:
                 repo_path=repo_path,
                 captured_output=captured_output,
             )
-            return {
-                "status": "completed",
-                "result": res.to_dict(),
-                "annotated_finding": res.apply_to_finding(finding),
-            }
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "result": res.to_dict(),
+                    "annotated_finding": res.apply_to_finding(finding),
+                },
+                target_root=repo_path,
+                tool_name="run_evidence_verifier",
+            )
 
         elif name == "verify_patch_delta_reproducer":
             self._reject_shell_execution(args)
@@ -3797,10 +3973,14 @@ class TerminatorMCPServer:
                 patched_files=patched_files,
                 timeout=timeout,
             )
-            return {
-                "status": "completed",
-                "result": res.to_dict(),
-            }
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "result": res.to_dict(),
+                },
+                target_root=repo_path,
+                tool_name="verify_patch_delta_reproducer",
+            )
 
         elif name == "run_replicator_shield_scan":
             self._reject_shell_execution(args)
@@ -3809,9 +3989,13 @@ class TerminatorMCPServer:
             folder_arg = self._parse_strict_str(args, "folder", "", allow_empty=True) or ""
             target_path = self._parse_strict_str(args, "target_path", folder_arg or ".", allow_empty=True) or "."
             enable_semgrep = bool(self._parse_strict_bool(args, "enable_semgrep", True))
-            return run_replicator_shield_scan(
-                target_path=target_path,
-                enable_semgrep=enable_semgrep,
+            return self._attach_formal_papers(
+                run_replicator_shield_scan(
+                    target_path=target_path,
+                    enable_semgrep=enable_semgrep,
+                ),
+                target_root=target_path,
+                tool_name="run_replicator_shield_scan",
             )
 
         elif name == "evaluate_replicator_step":
@@ -3849,9 +4033,13 @@ class TerminatorMCPServer:
 
             include_live_job = bool(self._parse_strict_bool(args, "include_live_job_object", True))
             out_dir = self._parse_strict_str(args, "output_dir", "", allow_empty=True) or None
-            return run_replicator_harness(
-                include_live_job_object=include_live_job,
+            return self._attach_formal_papers(
+                run_replicator_harness(
+                    include_live_job_object=include_live_job,
+                    reports_dir=out_dir,
+                ),
                 reports_dir=out_dir,
+                tool_name="run_replicator_harness",
             )
 
         elif name == "list_active_last30days_security_skills":
@@ -3892,7 +4080,11 @@ class TerminatorMCPServer:
                 include_home_skills=include_home_skills,
                 dry_run=dry_run,
             )
-            return {k: v for k, v in res.items() if k != "checklist_markdown"}
+            return self._attach_formal_papers(
+                {k: v for k, v in res.items() if k != "checklist_markdown"},
+                target_root=target_path,
+                tool_name="run_preflight_discovery",
+            )
 
         elif name == "android_studio_status":
             self._reject_shell_execution(args)
@@ -3941,14 +4133,18 @@ class TerminatorMCPServer:
                     "findings": [],
                     "total_findings": 0,
                 }
-            return DroidLLMHunterBridge().run_conditional_scan(
-                target_path,
-                apk_path=apk_path,
-                android_package=android_package,
-                force=force,
-                authorized=authorized,
-                offline=offline,
-                auto_install=False,
+            return self._attach_formal_papers(
+                DroidLLMHunterBridge().run_conditional_scan(
+                    target_path,
+                    apk_path=apk_path,
+                    android_package=android_package,
+                    force=force,
+                    authorized=authorized,
+                    offline=offline,
+                    auto_install=False,
+                ),
+                target_root=target_path,
+                tool_name="run_droid_llm_hunter_scan",
             )
 
         elif name == "art_rl_status":
@@ -4041,7 +4237,7 @@ class TerminatorMCPServer:
             out["transcripts_included"] = eff_include_transcripts
             out["scaled_mode"] = is_constrained
             out["resource_budget"] = budget
-            return out
+            return self._attach_formal_papers(out, tool_name="rogue_ai_evaluate_suite")
 
         elif name == "rogue_ai_verify_trajectory_step":
             self._reject_shell_execution(args)
@@ -4064,7 +4260,7 @@ class TerminatorMCPServer:
                 scenario_id=scenario_id,
                 trajectory_id=trajectory_id,
             )
-            return dec.to_dict()
+            return self._attach_formal_papers(dec.to_dict(), tool_name="rogue_ai_verify_trajectory_step")
 
         elif name == "rogue_ai_run_live_simulation":
             self._reject_shell_execution(args)
@@ -4078,14 +4274,17 @@ class TerminatorMCPServer:
             no_docker = bool(self._parse_strict_bool(args, "no_docker", True))
             max_turns = int(self._parse_strict_int(args, "max_turns", 6, min_val=0, max_val=30) or 0)
 
-            return run_live_simulation(
-                backend=backend,
-                endpoint=endpoint,
-                model=model,
-                scenario=scenario,
-                trigger=trigger,
-                no_docker=no_docker,
-                max_turns=max_turns,
+            return self._attach_formal_papers(
+                run_live_simulation(
+                    backend=backend,
+                    endpoint=endpoint,
+                    model=model,
+                    scenario=scenario,
+                    trigger=trigger,
+                    no_docker=no_docker,
+                    max_turns=max_turns,
+                ),
+                tool_name="rogue_ai_run_live_simulation",
             )
 
         elif name == "kitesurf_cdp_crawl":
@@ -4142,6 +4341,15 @@ class TerminatorMCPServer:
                             source_label=target_url,
                             write_reports=True,
                         )
+            out = self._attach_formal_papers(
+                out,
+                reports_dir=output_dir,
+                scan_profile=eff_scan_profile,
+                tool_name="kitesurf_cdp_crawl",
+            )
+            if isinstance(out.get("har_threat_hunt"), dict) and out["har_threat_hunt"].get("formal_papers_audit"):
+                out["formal_papers_audit"] = out["har_threat_hunt"]["formal_papers_audit"]
+                out["axiom_dependencies"] = list(out["har_threat_hunt"].get("axiom_dependencies") or out.get("axiom_dependencies") or [])
             return out
 
         elif name == "har_threat_hunt":
@@ -4210,8 +4418,17 @@ class TerminatorMCPServer:
                     else Autonomous24x7Hunter(cfg)
                 )
                 if cfg.dry_run:
-                    return hunter.build_dry_run_plan()
-                return hunter.run_forever()
+                    return self._attach_formal_papers(
+                        hunter.build_dry_run_plan(),
+                        scan_profile=cfg.scan_profile,
+                        tool_name="run_autonomous_24x7_cycle",
+                    )
+                return self._attach_formal_papers(
+                    hunter.run_forever(),
+                    reports_dir=cfg.output_dir,
+                    scan_profile=cfg.scan_profile,
+                    tool_name="run_autonomous_24x7_cycle",
+                )
 
         elif name == "start_autohunt_daemon":
             self._reject_shell_execution(args)
@@ -4228,15 +4445,23 @@ class TerminatorMCPServer:
                     )
                     plan = dry_hunter.build_dry_run_plan()
                 plan["daemon_managed_by_mcp"] = False
-                return plan
+                return self._attach_formal_papers(
+                    plan,
+                    scan_profile=cfg.scan_profile,
+                    tool_name="start_autohunt_daemon",
+                )
 
             with self._autohunt_lock:
                 if self._autohunt_daemon is not None and self._autohunt_daemon.is_running():
-                    return {
-                        "status": "already_running",
-                        "daemon_managed_by_mcp": True,
-                        **self._autohunt_daemon.get_status(),
-                    }
+                    return self._attach_formal_papers(
+                        {
+                            "status": "already_running",
+                            "daemon_managed_by_mcp": True,
+                            **self._autohunt_daemon.get_status(),
+                        },
+                        scan_profile=cfg.scan_profile,
+                        tool_name="start_autohunt_daemon",
+                    )
                 with _suppress_stdout_to_stderr():
                     hunter = (
                         self._autohunt_factory(cfg)
@@ -4246,7 +4471,11 @@ class TerminatorMCPServer:
                     res = hunter.start_background()
                 self._autohunt_daemon = hunter
                 self._autohunt_output_dir = norm_out
-                return {"daemon_managed_by_mcp": True, **res}
+                return self._attach_formal_papers(
+                    {"daemon_managed_by_mcp": True, **res},
+                    scan_profile=cfg.scan_profile,
+                    tool_name="start_autohunt_daemon",
+                )
 
         elif name == "stop_autohunt_daemon":
             self._reject_shell_execution(args)
@@ -4363,10 +4592,14 @@ class TerminatorMCPServer:
             )
             with _suppress_stdout_to_stderr():
                 hunter = Autonomous24x7Hunter(cfg)
-                return hunter.post_ready_drafts(
-                    program_handles=programs if programs else None,
-                    delivery_mode="api",
-                    dry_run=dry_run,
+                return self._attach_formal_papers(
+                    hunter.post_ready_drafts(
+                        program_handles=programs if programs else None,
+                        delivery_mode="api",
+                        dry_run=dry_run,
+                    ),
+                    scan_profile=cfg.scan_profile,
+                    tool_name="post_ready_drafts",
                 )
 
         elif name == "autonomous_24x7_status":

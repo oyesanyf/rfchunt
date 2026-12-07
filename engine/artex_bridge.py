@@ -1089,6 +1089,21 @@ class ArtexRestClient:
                 except Exception:
                     pass
 
+            try:
+                from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+                raw_remote = list(summary.get("remote_findings") or [])
+                fp_wrapped = validate_tool_output_with_formal_papers(
+                    {"findings": raw_remote},
+                    tool_name="artex_headless_bridge",
+                )
+                summary["remote_findings"] = list(fp_wrapped.get("findings") or raw_remote)
+                summary["formal_papers_audit"] = fp_wrapped.get("formal_papers_audit") or {}
+                summary["axiom_dependencies"] = list(fp_wrapped.get("axiom_dependencies") or [])
+                summary["dropped_count"] = 0
+            except Exception:
+                pass
+
             summary["status"] = "synced"
             return summary
         except Exception as exc:

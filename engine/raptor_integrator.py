@@ -570,7 +570,7 @@ class RaptorIntegrator:
         if self.db and findings:
             ingested_count = self.ingest_findings_to_db(findings, target_engine=f"repo:{target.name}")
 
-        return {
+        res = {
             "target": str(target),
             "mode": mode,
             "returncode": proc.returncode,
@@ -585,6 +585,18 @@ class RaptorIntegrator:
                 "url": RAPTOR_REPO_URL,
             },
         }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                target_root=str(target),
+                reports_dir=self.out_root,
+                tool_name="raptor",
+            )
+        except Exception:
+            pass
+        return res
 
     def run_host_scan(
         self,
@@ -692,7 +704,7 @@ class RaptorIntegrator:
         if self.db and findings:
             ingested_count = self.ingest_findings_to_db(findings, target_engine=f"{host}:{port}")
 
-        return {
+        res = {
             "host": host,
             "port": port,
             "target_url": target_url,
@@ -709,6 +721,17 @@ class RaptorIntegrator:
                 "url": RAPTOR_REPO_URL,
             },
         }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                reports_dir=self.out_root,
+                tool_name="raptor_web",
+            )
+        except Exception:
+            pass
+        return res
 
     def collect_sarif_findings_from_dir(self, directory: Path) -> List[Dict[str, Any]]:
         """Scans a directory for all .sarif files and extracts normalized findings."""

@@ -512,6 +512,15 @@ def cmd_phi(
             output_dir=out_dir,
             write_redacted_copies=write_redacted,
         )
+        if isinstance(result, dict):
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            result = validate_tool_output_with_formal_papers(
+                result,
+                target_root=str(target_path),
+                reports_dir=Path(out_dir) if out_dir else None,
+                tool_name="phi_scanner",
+            )
 
     if return_dict_only:
         return result
@@ -585,6 +594,16 @@ def cmd_preflight(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         timeout_sec=float(getattr(args, "preflight_timeout", 15.0) or 15.0),
         dry_run=dry_run,
     )
+    if not dry_run and isinstance(result, dict):
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        result = validate_tool_output_with_formal_papers(
+            result,
+            target_root=str(target_path) if target_path else None,
+            reports_dir=Path(out_dir) if out_dir else None,
+            policy_text="",
+            tool_name="preflight_discovery",
+        )
 
     if return_dict_only:
         return {k: v for k, v in result.items() if k != "checklist_markdown"}
@@ -1618,41 +1637,106 @@ def cmd_standalone_tool_shortcut(args) -> bool:
 
     if getattr(args, "run_proof_oracle", False):
         from engine.cli_cmd_scanners import _resolve_cli_scan_profile
-        from engine.scan_accuracy_gate import ScanAccuracyGate
+        from engine.scan_accuracy_gate import (
+            ScanAccuracyGate,
+            validate_tool_output_with_formal_papers,
+        )
 
         eff_profile, eff_pm, eff_pol = _resolve_cli_scan_profile(args)
+        target_folder = (
+            getattr(args, "folder", None)
+            or getattr(args, "repo", None)
+            or getattr(args, "path", None)
+            or getattr(args, "raptor_target", None)
+        )
+        out_dir_path = Path(str(getattr(args, "output_dir", "reports") or "reports"))
         if getattr(args, "findings_json", None) and Path(args.findings_json).is_file():
             raw_f = json.loads(Path(args.findings_json).read_text(encoding="utf-8"))
             f_list = raw_f if isinstance(raw_f, list) else (raw_f.get("all_findings") or raw_f.get("findings") or [raw_f])
             acc_out = ScanAccuracyGate.apply_to_findings(
                 [f for f in f_list if isinstance(f, dict)],
+                target_root=str(target_folder) if target_folder else None,
                 program_meta=eff_pm,
                 policy_text=eff_pol,
                 scan_profile=eff_profile,
             )
             acc_summary = acc_out.get("summary") or {}
             verdicts = acc_out.get("findings") or []
-            render_json(
-                {
-                    "status": "completed",
-                    "antigravity_required": False,
-                    "scan_profile": acc_summary.get("scan_profile", eff_profile),
-                    "hackerone_gates_applied": bool(acc_summary.get("hackerone_gates_applied", False)),
-                    "summary": acc_summary,
-                    "count": len(verdicts),
-                    "verdicts": verdicts,
-                }
-            )
+            payload = {
+                "status": "completed",
+                "antigravity_required": False,
+                "scan_profile": acc_summary.get("scan_profile", eff_profile),
+                "hackerone_gates_applied": bool(acc_summary.get("hackerone_gates_applied", False)),
+                "summary": acc_summary,
+                "formal_papers_audit": acc_summary.get("formal_papers_audit") or {},
+                "axiom_dependencies": list(acc_summary.get("axiom_dependencies") or []),
+                "dropped_count": int(acc_summary.get("dropped_count", 0) or 0),
+                "count": len(verdicts),
+                "verdicts": verdicts,
+            }
+            render_json(payload)
         else:
             oracle_res = invoke_tool_standalone(
                 "run_mathematical_proof_oracle",
                 {"technique": "dolev_yao", "template": "parser_downstream_sink_reachability", "params": {}},
                 db_path=db_path,
             )
-            if isinstance(oracle_res, dict):
-                oracle_res.setdefault("scan_profile", eff_profile)
-                oracle_res.setdefault("hackerone_gates_applied", eff_profile == "hackerone")
-            render_json(oracle_res)
+            folder_str = str(target_folder) if target_folder else None
+            z3_res: Optional[Dict[str, Any]] = None
+            lean4_res: Optional[Dict[str, Any]] = None
+            folder_findings: List[Dict[str, Any]] = []
+            if folder_str and Path(folder_str).exists():
+                try:
+                    from engine.formal_verifier import Lean4FormalVerifier, Z3FormalVerifier
+
+                    z3_res = Z3FormalVerifier.verify_target(folder_str)
+                    lean4_res = Lean4FormalVerifier.verify_suite(
+                        folder_str,
+                        reports_dir=out_dir_path,
+                        use_native_binary=False,
+                    )
+                    for item in (z3_res.get("findings") or []):
+                        if isinstance(item, dict):
+                            folder_findings.append(item)
+                    for item in (lean4_res.get("findings") or []):
+                        if isinstance(item, dict):
+                            folder_findings.append(item)
+                except Exception as fv_exc:
+                    z3_res = {"status": "error", "error": str(fv_exc)}
+            acc_out = ScanAccuracyGate.apply_to_findings(
+                folder_findings,
+                target_root=folder_str,
+                program_meta=eff_pm,
+                policy_text=eff_pol,
+                scan_profile=eff_profile,
+            )
+            acc_summary = acc_out.get("summary") or {}
+            verdicts = acc_out.get("findings") or []
+            out_payload: Dict[str, Any] = dict(oracle_res) if isinstance(oracle_res, dict) else {"oracle": oracle_res}
+            out_payload["status"] = out_payload.get("status", "completed")
+            out_payload["antigravity_required"] = False
+            if folder_str:
+                out_payload["target_path"] = folder_str
+            if z3_res is not None:
+                out_payload["z3_verification"] = z3_res
+            if lean4_res is not None:
+                out_payload["lean4_verification"] = lean4_res
+            out_payload["verdicts"] = verdicts
+            out_payload["findings"] = verdicts
+            out_payload["count"] = len(verdicts)
+            out_payload["summary"] = acc_summary
+            out_payload["scan_profile"] = acc_summary.get("scan_profile", eff_profile)
+            out_payload["hackerone_gates_applied"] = bool(acc_summary.get("hackerone_gates_applied", False))
+            out_payload = validate_tool_output_with_formal_papers(
+                out_payload,
+                target_root=folder_str,
+                reports_dir=out_dir_path,
+                scan_profile=eff_profile,
+                program_meta=eff_pm,
+                policy_text=eff_pol,
+                tool_name="proof_oracle",
+            )
+            render_json(out_payload)
         return True
 
     if getattr(args, "cisco_scan_skill", None):
@@ -2535,6 +2619,16 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             flush=True,
         )
     result = hunter.build_dry_run_plan() if dry_run else hunter.run_forever()
+    if not dry_run and isinstance(result, dict):
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        result = validate_tool_output_with_formal_papers(
+            result,
+            target_root=str(local_repo) if local_repo else None,
+            reports_dir=hunter.output_dir,
+            scan_profile=cfg.scan_profile,
+            tool_name="autonomous_24x7_hunter",
+        )
     if return_dict_only:
         return result
     if as_json:

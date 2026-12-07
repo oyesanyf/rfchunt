@@ -1,3 +1,7 @@
+module
+
+public section
+
 /-
   RFCHunt Formal Verification Suite (Lean 4 Core - Zero External Dependencies)
   Module: EpistemicPromotionInvariants.lean

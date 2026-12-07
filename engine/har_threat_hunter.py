@@ -1027,8 +1027,11 @@ class HarThreatHunter:
             "rea_summary": rea_summary,
             "llm_analysis": llm_analysis,
             "scan_profile": gate_summary.get("scan_profile"),
+            "dropped_count": accounting_proof["dropped_count"],
             "accounting_proof": accounting_proof,
             "gate_summary": gate_summary,
+            "formal_papers_audit": gate_summary.get("formal_papers_audit") or {},
+            "axiom_dependencies": list(gate_summary.get("axiom_dependencies") or []),
             "report_files": {},
         }
 

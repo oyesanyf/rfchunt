@@ -51,24 +51,42 @@ def _is_pytest_env() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ
 
 
-def find_lean4_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
-    """Locates native Lean 4 compiler (`lean.exe` / `lean`) across repo-local tools/lean4, bin/, elan, and PATH."""
+def _find_lean_toolchain_binary(exe_stem: str, repo_root: Optional[Path] = None) -> Optional[Path]:
+    """Locates a Lean 4 toolchain binary (`lean`, `elan`, `lake`) across repo-local tools, bin/, ~/.elan/bin, and PATH."""
     root = repo_root or Path(__file__).resolve().parent.parent
-    exe_names = ("lean.exe", "lean") if os.name == "nt" else ("lean",)
-    search_dirs: List[Path] = [
-        root / "tools" / "lean4" / "bin",
-        root / "bin",
-        Path.home() / ".elan" / "bin",
-    ]
-    # Also scan versioned subdirs under tools/lean4/*/bin
-    lean4_dir = root / "tools" / "lean4"
-    if lean4_dir.is_dir():
-        for child in sorted(lean4_dir.iterdir()):
-            if child.is_dir() and (child / "bin").is_dir():
-                search_dirs.insert(0, child / "bin")
-    which_lean = shutil.which("lean")
-    if which_lean:
-        search_dirs.append(Path(which_lean).parent)
+    exe_names = (f"{exe_stem}.exe", exe_stem) if os.name == "nt" else (exe_stem,)
+    elan_home_env = os.environ.get("ELAN_HOME", "").strip()
+    search_dirs: List[Path] = []
+    if exe_stem == "lean":
+        search_dirs.extend([
+            root / "tools" / "lean4" / "bin",
+            root / "bin",
+            Path.home() / ".elan" / "bin",
+        ])
+        if elan_home_env:
+            search_dirs.append(Path(elan_home_env) / "bin")
+        lean4_dir = root / "tools" / "lean4"
+        if lean4_dir.is_dir():
+            for child in sorted(lean4_dir.iterdir()):
+                if child.is_dir() and (child / "bin").is_dir():
+                    search_dirs.insert(0, child / "bin")
+    else:
+        if elan_home_env:
+            search_dirs.append(Path(elan_home_env) / "bin")
+        search_dirs.extend([
+            Path.home() / ".elan" / "bin",
+            root / "tools" / "lean4" / "bin",
+            root / "bin",
+        ])
+        lean4_dir = root / "tools" / "lean4"
+        if lean4_dir.is_dir():
+            for child in sorted(lean4_dir.iterdir()):
+                if child.is_dir() and (child / "bin").is_dir():
+                    search_dirs.append(child / "bin")
+
+    which_bin = shutil.which(exe_stem)
+    if which_bin:
+        search_dirs.append(Path(which_bin).parent)
 
     for d in search_dirs:
         if not d.is_dir():
@@ -78,6 +96,37 @@ def find_lean4_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
             if cand.is_file():
                 return cand.resolve()
     return None
+
+
+def find_lean4_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
+    """Locates native Lean 4 compiler (`lean.exe` / `lean`) across repo-local tools/lean4, bin/, elan, and PATH."""
+    return _find_lean_toolchain_binary("lean", repo_root=repo_root)
+
+
+def find_elan_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
+    """Locates native `elan` toolchain manager across ~/.elan/bin, tools/lean4, bin/, and PATH."""
+    return _find_lean_toolchain_binary("elan", repo_root=repo_root)
+
+
+def find_lake_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
+    """Locates native `lake` build tool across ~/.elan/bin, tools/lean4, bin/, and PATH."""
+    return _find_lean_toolchain_binary("lake", repo_root=repo_root)
+
+
+def discover_lean4_toolchain(repo_root: Optional[Path] = None) -> Dict[str, Optional[str]]:
+    """Discovers `elan`, `lean`, `lake`, and `elan_home` paths without mutating global environment."""
+    elan_bin = find_elan_binary(repo_root)
+    lean_bin = find_lean4_binary(repo_root)
+    lake_bin = find_lake_binary(repo_root)
+    elan_home_env = os.environ.get("ELAN_HOME", "").strip()
+    elan_home_dir = Path(elan_home_env) if elan_home_env else (Path.home() / ".elan")
+    elan_home_val: Optional[str] = str(elan_home_dir.resolve()) if elan_home_dir.is_dir() else None
+    return {
+        "elan": str(elan_bin) if elan_bin else None,
+        "lean": str(lean_bin) if lean_bin else None,
+        "lake": str(lake_bin) if lake_bin else None,
+        "elan_home": elan_home_val,
+    }
 
 
 def _run_quiet(argv: Sequence[str], *, cwd: Optional[str] = None, timeout: int = 90) -> subprocess.CompletedProcess:
@@ -663,7 +712,18 @@ class Lean4FormalVerifier:
 
             if allow_native and lean_bin is not None:
                 lf_abs = lf.resolve()
-                proc = _run_quiet([str(lean_bin), str(lf_abs)], cwd=str(lf_abs.parent), timeout=90)
+                proc = _run_quiet(
+                    [
+                        str(lean_bin),
+                        "-DautoImplicit=false",
+                        "-DrelaxedAutoImplicit=false",
+                        "-Dwarn.sorry=true",
+                        "-DwarningAsError=true",
+                        str(lf_abs),
+                    ],
+                    cwd=str(lf_abs.parent),
+                    timeout=90,
+                )
                 ok = proc.returncode == 0
                 if ok:
                     machine_checked_count += 1
@@ -704,6 +764,18 @@ class Lean4FormalVerifier:
                     "elapsed_ms": round((time.monotonic() - t_mod) * 1000, 2),
                 })
 
+        from engine.formal_papers_bridge import run_formal_papers_audits
+
+        fp_audit = run_formal_papers_audits(
+            target_path,
+            reports_dir=reports_dir,
+            repo_root=root,
+            use_native_binary=use_native_binary,
+        )
+        fp_findings = list(fp_audit.get("findings") or [])
+        if fp_findings:
+            findings.extend(fp_findings)
+
         ran_native = bool(allow_native and lean_bin is not None and lean_files)
         return {
             "tool_id": "formal_lean4",
@@ -717,6 +789,14 @@ class Lean4FormalVerifier:
             "total_theorems": total_theorems,
             "zero_sorry_verified": all(not m.get("has_sorry") for m in module_results),
             "modules": module_results,
+            "formal_papers_audit": fp_audit,
+            "axiom_dependencies": list(fp_audit.get("axiom_dependencies") or []),
+            "axioms_used": list(fp_audit.get("axioms_used") or []),
+            "kernel_check": fp_audit.get("kernel_check") or {},
+            "module_system": fp_audit.get("module_system") or {},
+            "linter": fp_audit.get("linter") or {},
+            "source_options": fp_audit.get("source_options") or {},
+            "formalization_yaml": fp_audit.get("formalization_yaml") or {},
             "total_findings": len(findings),
             "findings": findings,
             "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -740,11 +820,20 @@ def run_formal_verification_suite(
         use_native_binary=use_native_binary,
     )
     all_findings = list(z3_res.get("findings") or []) + list(lean_res.get("findings") or [])
+    fp_audit = lean_res.get("formal_papers_audit") or {}
     payload: Dict[str, Any] = {
         "target_path": str(Path(target_path).resolve()),
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "z3_smt": z3_res,
         "lean4": lean_res,
+        "formal_papers_audit": fp_audit,
+        "axiom_dependencies": list(lean_res.get("axiom_dependencies") or []),
+        "axioms_used": list(lean_res.get("axioms_used") or []),
+        "kernel_check": lean_res.get("kernel_check") or {},
+        "module_system": lean_res.get("module_system") or {},
+        "linter": lean_res.get("linter") or {},
+        "source_options": lean_res.get("source_options") or {},
+        "formalization_yaml": lean_res.get("formalization_yaml") or {},
         "total_findings": len(all_findings),
         "findings": all_findings,
         "elapsed_sec": round(time.monotonic() - t0, 3),
@@ -761,6 +850,9 @@ __all__ = [
     "FormalCheckResult",
     "Lean4FormalVerifier",
     "Z3FormalVerifier",
+    "discover_lean4_toolchain",
+    "find_elan_binary",
+    "find_lake_binary",
     "find_lean4_binary",
     "run_formal_verification_suite",
 ]

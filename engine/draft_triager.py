@@ -20,6 +20,7 @@ Core Invariants:
 
 from __future__ import annotations
 
+import ast
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -141,6 +142,294 @@ _RUST_TEST_ATTR_RX = re.compile(
     r"^\s*#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test|rstest)\b",
 )
 
+# IBM / FastAPI / SQLAlchemy / SDK deterministic FP refutation patterns
+_JWT_MINT_CALL_RX = re.compile(
+    r"\b(?:create_access_token|authenticate_or_create_user|create_jwt_token|mint_[A-Za-z0-9_]*)\s*\(",
+)
+_JWT_SELF_MINTED_DOC_RX = re.compile(
+    r"(?:only\s+for\s+tokens?\s+(?:this\s+gateway\s+)?just\s+minted|just\s+minted|self[-_ ]minted|we\s+just\s+created)",
+    re.IGNORECASE,
+)
+_JWT_REQUEST_HEADERS_RX = re.compile(r"\brequest\.headers\b", re.IGNORECASE)
+_JWT_REQUEST_COOKIE_TOKEN_RX = re.compile(
+    r"(?:\b(?:token|jwt|auth|bearer|access_token|cookie_token|raw_token)\w*\s*=[^\n]*\brequest\.cookies\b"
+    r"|\brequest\.cookies(?:\.get)?\s*\([^)]*(?:jwt|token|access|auth))",
+    re.IGNORECASE,
+)
+_JWT_JKU_X5U_ALG_NONE_RX = re.compile(
+    r"(?:\bjku\b|\bx5u\b|['\"]none['\"]|alg\s*[:=]\s*['\"]?none)",
+    re.IGNORECASE,
+)
+_JWT_INFORMATIONAL_DOC_RX = re.compile(
+    r"(?:don't\s+have\s+IdP\s+keys|do\s+not\s+have\s+IdP\s+keys|non-authoritative|informational\s+only"
+    r"|not\s+a\s+security\s+boundary|not\s+for\s+authorization\s+decisions|TokenValidationResult)",
+    re.IGNORECASE,
+)
+_NON_PATH_FS_SINK_RX = re.compile(
+    r"(?:\b(?:open|os\.open|os\.path\.join|os\.remove|os\.unlink|os\.makedirs|os\.listdir|os\.stat|os\.walk"
+    r"|Path|read_file|write_file|send_file|FileResponse|StaticFiles)\s*\("
+    r"|\b(?:shutil|glob|tarfile|zipfile|subprocess)\.)",
+)
+_RAW_SQL_OR_TEXT_RX = re.compile(
+    r"(?:\b(?:sa\.|sqlalchemy\.)?text\s*\(|\bexec_driver_sql\s*\(|\.raw\s*\("
+    r"|\bexecute\s*\(\s*f?['\"][^'\"]*(?:SELECT|INSERT|UPDATE|DELETE)\b"
+    r"|f['\"]\s*(?:SELECT|INSERT|UPDATE|DELETE|WITH|DROP|ALTER)\b"
+    r"|['\"]\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^'\"]*['\"]\s*(?:%|\+|\.format\s*\())",
+    re.IGNORECASE,
+)
+
+
+def _extract_enclosing_python_function(
+    lines: List[str],
+    line_number: int,
+    *,
+    tree: Optional[ast.AST] = None,
+) -> Optional[Dict[str, Any]]:
+    """Returns AST-derived metadata for the innermost Python function enclosing `line_number` (1-indexed)."""
+    if not lines:
+        return None
+    if tree is None:
+        try:
+            tree = ast.parse("\n".join(lines))
+        except SyntaxError:
+            return None
+    matches: List[Union[ast.FunctionDef, ast.AsyncFunctionDef]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end_ln = getattr(node, "end_lineno", None) or node.lineno
+            if node.lineno <= line_number <= end_ln:
+                matches.append(node)
+    if not matches:
+        return None
+    inner = max(matches, key=lambda n: n.lineno)
+    end_ln = getattr(inner, "end_lineno", None) or inner.lineno
+    args = [a.arg for a in inner.args.posonlyargs + inner.args.args + inner.args.kwonlyargs]
+    return {
+        "name": inner.name,
+        "start_line": inner.lineno,
+        "end_line": end_ln,
+        "docstring": ast.get_docstring(inner) or "",
+        "args": args,
+        "func_text": "\n".join(lines[inner.lineno - 1 : end_ln]),
+        "upstream_text": "\n".join(lines[inner.lineno - 1 : max(inner.lineno - 1, line_number - 1)]),
+        "node": inner,
+    }
+
+
+def _find_jwt_decode_token_arg(lines: List[str], line_number: int) -> Tuple[bool, str, bool]:
+    """
+    Inspects lines near `line_number` for a `jwt.decode(...)` call.
+    Returns `(found_jwt_decode, token_arg_name, has_verify_signature_false)`.
+    """
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    win_start = max(0, idx - 2)
+    win_end = min(len(lines), idx + 5)
+    win_txt = "\n".join(lines[win_start:win_end])
+    m = re.search(r"\bjwt\.decode\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)", win_txt)
+    if not m:
+        return False, "", False
+    # Ensure `jwt.decode(` actually covers `line_number` (either on line_number or within the call's args)
+    call_rel_line = win_txt[: m.start()].count("\n")
+    call_start_line = win_start + 1 + call_rel_line
+    if abs(call_start_line - line_number) > 3:
+        return False, "", False
+    has_unverified = bool(re.search(r"verify_signature['\"]?\s*:\s*False", win_txt))
+    return True, m.group(1).strip(), has_unverified
+
+
+def _is_token_minted_upstream(upstream_text: str, token_var: str) -> bool:
+    """Returns True if `token_var` is assigned in `upstream_text` from a token-minting call."""
+    if not token_var or "." in token_var:
+        return False
+    # Direct or tuple-unpacked assignment: `access_token = ...` or `access_token, expires_in = await create_access_token(...)`
+    assign_rx = re.compile(
+        rf"(?m)^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*,\s*)*\b{re.escape(token_var)}\b(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*=\s*(.+)$"
+    )
+    minted = False
+    for m in assign_rx.finditer(upstream_text):
+        rhs = m.group(1)
+        if _JWT_MINT_CALL_RX.search(rhs):
+            minted = True
+        elif re.search(r"\brequest\.(?:headers|cookies)\b", rhs):
+            minted = False
+    return minted
+
+
+def _analyze_jwt_unverified_decode(
+    lines: List[str],
+    line_number: int,
+    norm_path: str,
+) -> Tuple[bool, str, str]:
+    """
+    Deterministic source-grounded analyzer for unverified `jwt.decode(...)` findings:
+      1. `self_minted_jwt_decode`: token minted immediately upstream in the same function, OR
+         inside a self-minted-only helper whose callers in the file all pass freshly minted tokens.
+         NEVER refutes if the enclosing function extracts tokens from `request.headers` or `request.cookies`
+         (protecting `POST /auth/logout` at `mcpgateway/routers/auth.py:312`).
+      2. `client_side_token_metadata_decode`: client-side token manager TTL scheduling (`token_managers/`)
+         or explicitly informational/no-IdP-key outbound token claim inspection, with no `jku`/`x5u`/`alg:none`.
+    """
+    found_decode, token_arg, has_unverified = _find_jwt_decode_token_arg(lines, line_number)
+    if not found_decode or not has_unverified:
+        return False, "", ""
+
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        tree = None
+
+    func_info = _extract_enclosing_python_function(lines, line_number, tree=tree)
+    if func_info is None:
+        return False, "", ""
+
+    func_name = str(func_info["name"])
+    func_text = str(func_info["func_text"])
+    upstream_text = str(func_info["upstream_text"])
+    docstring = str(func_info["docstring"])
+
+    # CRITICAL NEGATIVE GUARD: Never refute if enclosing function reads token from request.headers or request.cookies
+    if _JWT_REQUEST_HEADERS_RX.search(func_text):
+        return False, "", ""
+    minted_upstream = _is_token_minted_upstream(upstream_text, token_arg)
+    if _JWT_REQUEST_COOKIE_TOKEN_RX.search(func_text):
+        return False, "", ""
+    if "request.cookies" in func_text and not minted_upstream:
+        return False, "", ""
+
+    # 1A. Self-minted upstream in enclosing function
+    if minted_upstream:
+        return (
+            True,
+            "self_minted_jwt_decode",
+            (
+                f"`{norm_path}:{line_number}` (`{func_name}`) decodes `{token_arg}` immediately after minting it "
+                "server-side and does not extract tokens from `request.headers` or `request.cookies`."
+            ),
+        )
+
+    # 1B. Self-minted-only helper function whose docstring/comments and all in-file callers only pass freshly minted tokens
+    if token_arg in func_info["args"] and _JWT_SELF_MINTED_DOC_RX.search(func_text + "\n" + docstring):
+        call_rx = re.compile(rf"\b{re.escape(func_name)}\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b")
+        caller_lines: List[Tuple[int, str]] = []
+        for idx, ln in enumerate(lines, 1):
+            if idx == func_info["start_line"]:
+                continue
+            if f"def {func_name}" in ln:
+                continue
+            cm = call_rx.search(ln)
+            if cm:
+                caller_lines.append((idx, cm.group(1)))
+        if caller_lines:
+            all_callers_self_minted = True
+            for c_line, c_arg in caller_lines:
+                c_func = _extract_enclosing_python_function(lines, c_line, tree=tree)
+                if c_func is None:
+                    all_callers_self_minted = False
+                    break
+                c_ftext = str(c_func["func_text"])
+                if _JWT_REQUEST_HEADERS_RX.search(c_ftext) or _JWT_REQUEST_COOKIE_TOKEN_RX.search(c_ftext):
+                    all_callers_self_minted = False
+                    break
+                if not _is_token_minted_upstream(str(c_func["upstream_text"]), c_arg):
+                    all_callers_self_minted = False
+                    break
+            if all_callers_self_minted:
+                return (
+                    True,
+                    "self_minted_jwt_decode",
+                    (
+                        f"`{norm_path}:{line_number}` (`{func_name}`) is a self-minted-only JWT helper and all "
+                        f"{len(caller_lines)} caller(s) in `{norm_path}` pass freshly minted tokens without `request.headers`/`request.cookies`."
+                    ),
+                )
+
+    # 2. Client-side / informational IdP token metadata decode (never when jku/x5u/alg:none or request headers/cookies exist)
+    if "request.cookies" in func_text or _JWT_JKU_X5U_ALG_NONE_RX.search(func_text):
+        return False, "", ""
+
+    low_norm = norm_path.lower()
+    is_client_ttl_mgr = (
+        ("token_managers/" in low_norm or "jwt_token_manager" in low_norm or func_name == "_save_token_info")
+        and bool(re.search(r"\b(?:exp|iat)\b", func_text))
+        and bool(re.search(r"\b(?:expire_time|refresh_time|ttl)\b", func_text, re.IGNORECASE))
+    )
+    is_informational_idp = (
+        bool(_JWT_INFORMATIONAL_DOC_RX.search(func_text))
+        and not bool(re.search(r"\bHTTPException\b|status\.HTTP_40[13]", func_text))
+    )
+    if is_client_ttl_mgr or is_informational_idp:
+        return (
+            True,
+            "client_side_token_metadata_decode",
+            (
+                f"`{norm_path}:{line_number}` (`{func_name}`) performs non-authoritative client-side/informational "
+                "token metadata extraction (TTL scheduling or IdP claim inspection without IdP keys) with no `jku`/`x5u`/`alg:none` pattern."
+            ),
+        )
+
+    return False, "", ""
+
+
+def _analyze_non_path_startswith(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes CWE-22 / uncanonical-path FPs where `.startswith(...)` checks a config/key/service string with zero FS sinks."""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    win_txt = "\n".join(lines[max(0, idx - 1) : min(len(lines), idx + 2)])
+    m = re.search(r"\b([A-Za-z_][A-Za-z0-9_.]*)\.startswith\s*\(\s*([A-Za-z_][A-Za-z0-9_.'\"]*)", win_txt)
+    if not m:
+        return False, "", ""
+    recv, arg = m.group(1).lower(), m.group(2).lower()
+    if any(tok in recv or tok in arg for tok in ("path", "file", "dir", "root", "folder", "uri", "url")):
+        return False, "", ""
+
+    func_info = _extract_enclosing_python_function(lines, line_number)
+    if func_info is None:
+        return False, "", ""
+    func_text = str(func_info["func_text"])
+    if _NON_PATH_FS_SINK_RX.search(func_text):
+        return False, "", ""
+    if any(tok in recv or tok in arg or tok in str(func_info["name"]).lower() for tok in ("key", "service", "config", "header", "prefix", "scheme", "scope", "name", "tag", "env")):
+        return (
+            True,
+            "non_path_string_startswith",
+            (
+                f"`{norm_path}:{line_number}` (`{func_info['name']}`) evaluates `{m.group(1)}.startswith({m.group(2)})` "
+                "on a non-filesystem config/service/key string with zero filesystem sinks in the enclosing function."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_parameterized_orm_select(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes `MANTIS-0DAY-XFLOW-001` / `CWE-668` / `CWE-89` on `db.execute(query)` backed by SQLAlchemy `select()`/`where()`."""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    target_ln = lines[idx]
+    win_txt = "\n".join(lines[max(0, idx - 1) : min(len(lines), idx + 2)])
+    m = re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\.execute\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:,|\))", win_txt)
+    if not m:
+        return False, "", ""
+    query_var = m.group(1)
+
+    func_info = _extract_enclosing_python_function(lines, line_number)
+    if func_info is None:
+        return False, "", ""
+    func_text = str(func_info["func_text"])
+    upstream_text = str(func_info["upstream_text"]) + "\n" + target_ln
+
+    if _RAW_SQL_OR_TEXT_RX.search(func_text):
+        return False, "", ""
+    has_select = bool(re.search(rf"\b{re.escape(query_var)}\s*=\s*select\s*\(", upstream_text))
+    has_where_or_orm = bool(re.search(r"\.where\s*\(|\bselect\s*\(", upstream_text))
+    if has_select and has_where_or_orm:
+        return (
+            True,
+            "parameterized_orm_select_query",
+            (
+                f"`{norm_path}:{line_number}` (`{func_info['name']}`) executes `{query_var}` built via parameterized "
+                "SQLAlchemy ORM `select(...)` / `.where(...)` with zero `text(...)` or raw SQL interpolation."
+            ),
+        )
+    return False, "", ""
+
 
 def _is_inside_rust_test(lines: List[str], line_number: int) -> bool:
     """Returns True if 1-indexed `line_number` lies inside a Rust `#[cfg(test)]`, `#[test]`, or `#[rstest]` block."""
@@ -240,7 +529,7 @@ def _resolve_source_file(
     return None
 
 
-def _read_lines_safe(path: Path, max_bytes: int = 512 * 1024) -> Optional[List[str]]:
+def _read_lines_safe(path: Path, max_bytes: int = 4 * 1024 * 1024) -> Optional[List[str]]:
     try:
         if not path.is_file() or path.stat().st_size > max_bytes:
             return None
@@ -732,6 +1021,57 @@ def triage_draft_candidate(
                     src_verified=True,
                 )
 
+    # 11. Self-minted JWT decode & client-side/informational token metadata decode
+    checks_run.append("jwt_unverified_decode_grounding")
+    is_jwt_claim = bool(
+        "MISSING-CLAIM" in rule_up
+        or "JWT" in rule_up
+        or cwe_up in ("CWE-345", "CWE-347")
+    )
+    if not is_runtime_proven and is_jwt_claim and src_lines is not None:
+        is_fp, r_code, r_expl = _analyze_jwt_unverified_decode(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 12. Non-path string prefix `.startswith(...)` checks without filesystem sinks
+    checks_run.append("non_path_string_startswith_check")
+    if not is_runtime_proven and (cwe_up == "CWE-22" or "UNCANONICAL-PATH" in rule_up or "PATH" in rule_up) and src_lines is not None:
+        is_fp, r_code, r_expl = _analyze_non_path_startswith(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 13. Parameterized SQLAlchemy ORM `select()` / `.where()` query passed to `.execute(...)`
+    checks_run.append("parameterized_orm_select_check")
+    if (
+        not is_runtime_proven
+        and ("XFLOW" in rule_up or "MANTIS-0DAY-XFLOW" in rule_up or cwe_up in ("CWE-89", "CWE-668"))
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_parameterized_orm_select(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
     # Passed all deterministic refutation checks!
     if is_runtime_proven and bool(submission_eligible):
         return DraftTriageResult(
@@ -1021,9 +1361,14 @@ def triage_stale_sql_tickets(
             asset = str(row.get("asset_identifier") or "")
             asset_path, asset_line = _split_asset_path_and_line(asset)
             md_path = str(row.get("local_markdown_path") or "")
-            if md_path and Path(md_path).is_file():
+            resolved_md = Path(md_path) if md_path else None
+            if resolved_md is not None and not resolved_md.is_file():
+                triaged_cand = resolved_md.parent / "triaged_out" / resolved_md.name
+                if triaged_cand.is_file():
+                    resolved_md = triaged_cand
+            if resolved_md is not None and resolved_md.is_file():
                 try:
-                    md_meta = parse_markdown_draft_metadata(md_path)
+                    md_meta = parse_markdown_draft_metadata(resolved_md)
                     if md_meta.get("file_path"):
                         asset_path = str(md_meta["file_path"])
                         asset_line = int(md_meta.get("line_number") or asset_line)

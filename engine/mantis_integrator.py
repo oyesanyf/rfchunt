@@ -3072,7 +3072,7 @@ class MantisIntegrator:
         for f in findings:
             sev_counts[f.severity] = sev_counts.get(f.severity, 0) + 1
 
-        return {
+        res = {
             "engine": MANTIS_PROJECT_TITLE,
             "credit": MANTIS_CREDIT,
             "url": MANTIS_REPO_URL,
@@ -3097,6 +3097,20 @@ class MantisIntegrator:
             "report_files": report_files,
             "elapsed_sec": elapsed_sec,
         }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                target_root=resolved,
+                reports_dir=self.reports_dir,
+                scan_profile=scan_profile,
+                policy_text=policy_text,
+                tool_name="mantis",
+            )
+        except Exception:
+            pass
+        return res
 
     def _export_reports(
         self,
@@ -3420,6 +3434,12 @@ def build_sarif_document(
                 **({
                     "parser_sink_verdict": norm_item.get("parser_sink_verdict"),
                 } if norm_item.get("parser_sink_verdict") else {}),
+                **({
+                    "formal_papers_validation": norm_item.get("formal_papers_validation"),
+                } if norm_item.get("formal_papers_validation") else {}),
+                **({
+                    "axiom_dependencies": norm_item.get("axiom_dependencies"),
+                } if norm_item.get("axiom_dependencies") else {}),
                 **({
                     "hop_count": norm_item.get("hop_count"),
                     "source_scanners": norm_item.get("source_scanners"),
@@ -6925,6 +6945,22 @@ def run_unified_all_scans(
         "low_medium_chains_count": all_low_med_chains_cnt,
     }
     assert unified_accounting_proof["dropped_count"] == 0, "Zero-skip invariant violated in --all accounting_proof!"
+    formal_lean4_res: Dict[str, Any] = {}
+    if enable_ensemble:
+        formal_lean4_res = dict((ensemble_run_res.get("scanners") or {}).get("formal_lean4") or {})
+    if not formal_lean4_res and has_local:
+        try:
+            from engine.formal_verifier import Lean4FormalVerifier
+
+            formal_lean4_res = Lean4FormalVerifier.verify_suite(
+                local_target_path,
+                reports_dir=out_dir,
+                findings_count=len(raw_aggregated_findings),
+                use_native_binary=not (offline_or_ci or _approval_deny or in_test_env),
+            )
+        except Exception as _lean_exc:
+            formal_lean4_res = {"status": "error", "error": str(_lean_exc)}
+
     if not enable_ensemble:
         ensemble_finalized["all_findings"] = aggregated_findings
         ensemble_finalized["accounting_proof"] = unified_accounting_proof
@@ -7211,6 +7247,8 @@ def run_unified_all_scans(
         "scan_profile": effective_scan_profile,
         "hackerone_gates_applied": hackerone_gates_applied,
         "scan_accuracy_summary": unified_scan_accuracy_summary,
+        "formal_papers_audit": unified_scan_accuracy_summary.get("formal_papers_audit") or (formal_lean4_res.get("formal_papers_audit") if isinstance(formal_lean4_res, dict) else {}) or {},
+        "axiom_dependencies": list(unified_scan_accuracy_summary.get("axiom_dependencies") or (formal_lean4_res.get("axiom_dependencies") if isinstance(formal_lean4_res, dict) else []) or []),
         **({"pre_hunt_email_rl": pre_hunt_email_rl} if pre_hunt_email_rl is not None else {}),
         "depth": effective_depth,
         "local_executed": has_local,
@@ -7308,6 +7346,9 @@ def run_unified_all_scans(
                 "accounting_proof": ensemble_finalized.get("accounting_proof") or {},
                 "consensus_clusters_count": len(ensemble_finalized.get("consensus_clusters") or []),
             },
+            "formal_lean4": {
+                k: v for k, v in (formal_lean4_res or {}).items() if k != "findings"
+            } if isinstance(formal_lean4_res, dict) else {},
             "preflight_discovery": {
                 k: v for k, v in preflight_res.items() if k != "checklist_markdown"
             },

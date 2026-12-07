@@ -1,0 +1,17 @@
+RFCHunt Formal Verification & PaperLib Adaptation
+=================================================
+
+This directory (`formal/lean4/`) adapts metaprogramming infrastructure,
+audit scripts, linters, schema validators, and `PaperLib/Meta` modules from:
+
+  google-deepmind/formal-papers
+  https://github.com/google-deepmind/formal-papers
+  Copyright 2026 Google LLC
+  Licensed under the Apache License, Version 2.0
+
+In accordance with the Apache License, Version 2.0:
+- You may obtain a copy of the License at https://www.apache.org/licenses/LICENSE-2.0
+- Adapted files in `formal/lean4/PaperLib/`, `formal/lean4/scripts/`, and
+  `engine/formal_papers_bridge.py` preserve Google LLC Apache-2.0 attribution
+  and document RFCHunt adaptations (zero-Mathlib / zero-Batteries `EnvLinter`,
+  Lake-root-aware `RFCHunt` + `PaperLib` audits, Windows-safe cache fetching).

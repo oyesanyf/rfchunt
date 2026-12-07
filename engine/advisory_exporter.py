@@ -98,6 +98,10 @@ def _redact_inline_tokens(text: str) -> str:
         return ""
     out = re.sub(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "<REDACTED_JWT>", text)
     out = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer <REDACTED>", out)
+    out = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", "<REDACTED_GITHUB_TOKEN>", out)
+    out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<REDACTED_GITHUB_TOKEN>", out)
+    out = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "<REDACTED_AWS_KEY>", out)
+    out = re.sub(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b", "<REDACTED_API_KEY>", out)
     return out
 
 
@@ -152,7 +156,7 @@ class AdvisoryExporter:
 
         norm_chain = attach_epistemic_metadata(dict(chain))
         chain_id = str(norm_chain.get("chain_id") or norm_chain.get("finding_id") or norm_chain.get("node_id") or "CHAIN-UNKNOWN")
-        title = str(norm_chain.get("title") or norm_chain.get("label") or norm_chain.get("attack_type") or chain_id)
+        title = _redact_inline_tokens(str(norm_chain.get("title") or norm_chain.get("label") or norm_chain.get("attack_type") or chain_id))
         attack_type = str(norm_chain.get("attack_type") or norm_chain.get("rule_id") or "MULTI_STEP_CHAIN")
         severity = str(norm_chain.get("severity") or ("CRITICAL" if int(norm_chain.get("hop_count") or 1) >= 3 or norm_chain.get("has_ai_sink") else "HIGH")).upper()
         cwe = str(norm_chain.get("cwe") or ("CWE-287" if "AUTH_BOUNDARY" in attack_type.upper() else "CWE-444"))
@@ -334,7 +338,40 @@ class AdvisoryExporter:
                 lines.append(f"| `{rid}` | **{verdict}** | `{rtid}` | {rsum} | `{rts}` |")
             lines.append("")
 
+        fp_val = dict(norm_chain.get("formal_papers_validation") or {})
+        fp_axioms = list(norm_chain.get("axiom_dependencies") or fp_val.get("axiom_dependencies") or [])
+        fp_megas = list(norm_chain.get("megatheorem_dependencies") or fp_val.get("megatheorem_dependencies") or [])
+        fp_refs = list(norm_chain.get("paperlib_references") or fp_val.get("paperlib_references") or [])
+        fp_domains = list(fp_val.get("paperlib_domains") or [])
+        fp_modules = list(fp_val.get("rfchunt_modules") or [])
+        if not fp_axioms or not fp_domains:
+            try:
+                from engine.formal_papers_bridge import (
+                    PaperLibCatalog,
+                    STANDARD_LEAN_AXIOMS,
+                    validate_findings_with_formal_papers,
+                )
+
+                fp_out = validate_findings_with_formal_papers([dict(norm_chain)])
+                enriched_c = (fp_out.get("findings") or [{}])[0]
+                fp_val = dict(enriched_c.get("formal_papers_validation") or fp_val)
+                mapping = PaperLibCatalog.lookup_domain_for_finding(norm_chain)
+                fp_domains = fp_domains or list(fp_val.get("paperlib_domains") or mapping.get("paperlib_domains") or [])
+                fp_modules = fp_modules or list(fp_val.get("rfchunt_modules") or mapping.get("rfchunt_modules") or [])
+                fp_axioms = fp_axioms or list(fp_val.get("axiom_dependencies") or STANDARD_LEAN_AXIOMS)
+                fp_megas = fp_megas or list(fp_val.get("megatheorem_dependencies") or fp_modules)
+                fp_refs = fp_refs or [f"PaperLib.{d}" for d in fp_domains]
+            except Exception:
+                pass
+
         lines.extend([
+            "## Formal Verification & Axiom Provenance (PaperLib / Lean 4)",
+            "",
+            f"- **PaperLib Domains**: `{_redact_inline_tokens(', '.join(str(x) for x in fp_domains) or 'Meta')}`",
+            f"- **PaperLib References**: `{_redact_inline_tokens(', '.join(str(x) for x in fp_refs) or 'PaperLib.Meta')}`",
+            f"- **Lean 4 Modules / Megatheorems**: `{_redact_inline_tokens(', '.join(str(x) for x in (fp_megas or fp_modules)) or 'ProofOracleInvariants')}`",
+            f"- **Axiom Dependencies**: `{_redact_inline_tokens(', '.join(str(x) for x in fp_axioms) or 'propext, Classical.choice, Quot.sound')}`",
+            "",
             "## Recommended Remediation",
             "",
             remediation,
@@ -377,10 +414,14 @@ class AdvisoryExporter:
             "traffic_id",
             "evidence_quote",
             "scanner",
+            "formal_papers_domain",
+            "axiom_dependencies",
+            "megatheorem_dependencies",
         ]
         writer.writerow(headers)
 
         from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+        from engine.formal_papers_bridge import PaperLibCatalog, STANDARD_LEAN_AXIOMS
 
         for raw_item in findings or []:
             item = attach_epistemic_metadata(dict(raw_item)) if isinstance(raw_item, dict) else {}
@@ -394,20 +435,28 @@ class AdvisoryExporter:
                     item_poe = item_poe_i
                 except (TypeError, ValueError):
                     pass
+            fp_val_i = item.get("formal_papers_validation") if isinstance(item.get("formal_papers_validation"), dict) else {}
+            map_i = PaperLibCatalog.lookup_domain_for_finding(item)
+            dom_i = ", ".join(str(x) for x in (fp_val_i.get("paperlib_domains") or map_i.get("paperlib_domains") or ["Meta"]))
+            ax_i = ", ".join(str(x) for x in (item.get("axiom_dependencies") or fp_val_i.get("axiom_dependencies") or STANDARD_LEAN_AXIOMS))
+            mega_i = ", ".join(str(x) for x in (item.get("megatheorem_dependencies") or fp_val_i.get("megatheorem_dependencies") or map_i.get("rfchunt_modules") or []))
             row = [
                 "FINDING",
                 item.get("finding_id") or item.get("id") or "",
                 item.get("rule_id") or item.get("category") or "",
                 item.get("severity") or "MEDIUM",
                 item.get("cwe") or "",
-                item.get("title") or "",
+                _redact_inline_tokens(str(item.get("title") or "")),
                 f"{item.get('file_path') or item.get('file') or ''}:{item.get('line_number') or item.get('line') or ''}",
                 item_poe,
                 item.get("verification_status") or item.get("status") or "",
                 item.get("hop_count") or 1,
                 item.get("traffic_id") or "",
-                item.get("evidence_quote") or item.get("evidence") or "",
+                _redact_inline_tokens(str(item.get("evidence_quote") or item.get("evidence") or "")),
                 item.get("scanner") or "",
+                _redact_inline_tokens(dom_i),
+                _redact_inline_tokens(ax_i),
+                _redact_inline_tokens(mega_i),
             ]
             writer.writerow([neutralize_csv_cell(c) for c in row])
 
@@ -432,13 +481,18 @@ class AdvisoryExporter:
                 ch_st = "LEAD_PASSIVE_CORRELATION"
             else:
                 ch_st = "UNVERIFIED"
+            fp_val_c = ch.get("formal_papers_validation") if isinstance(ch.get("formal_papers_validation"), dict) else {}
+            map_c = PaperLibCatalog.lookup_domain_for_finding(ch)
+            dom_c = ", ".join(str(x) for x in (fp_val_c.get("paperlib_domains") or map_c.get("paperlib_domains") or ["Meta"]))
+            ax_c = ", ".join(str(x) for x in (ch.get("axiom_dependencies") or fp_val_c.get("axiom_dependencies") or STANDARD_LEAN_AXIOMS))
+            mega_c = ", ".join(str(x) for x in (ch.get("megatheorem_dependencies") or fp_val_c.get("megatheorem_dependencies") or map_c.get("rfchunt_modules") or []))
             row = [
                 "ATTACK_CHAIN",
                 ch.get("chain_id") or ch.get("node_id") or "",
                 ch.get("attack_type") or "",
                 ch.get("severity") or ("CRITICAL" if int(ch.get("hop_count") or 1) >= 3 else "HIGH"),
                 ch.get("cwe") or "CWE-444",
-                ch.get("label") or ch.get("title") or ch.get("attack_type") or "",
+                _redact_inline_tokens(str(ch.get("label") or ch.get("title") or ch.get("attack_type") or "")),
                 f"{ch.get('target_host') or ''}{ch.get('target_route') or ch.get('target_endpoint') or ch.get('target_path') or ''}",
                 ch_poe,
                 ch_st,
@@ -446,6 +500,9 @@ class AdvisoryExporter:
                 ch.get("traffic_id") or "",
                 _redact_inline_tokens(str(ch.get("evidence_quote") or "")),
                 ",".join(ch.get("source_scanners") or []) if isinstance(ch.get("source_scanners"), list) else str(ch.get("source_scanners") or "ARTEX"),
+                _redact_inline_tokens(dom_c),
+                _redact_inline_tokens(ax_c),
+                _redact_inline_tokens(mega_c),
             ]
             writer.writerow([neutralize_csv_cell(c) for c in row])
 

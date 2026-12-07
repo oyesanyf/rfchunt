@@ -49,6 +49,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -170,6 +171,16 @@ BUMBLEBEE_ZIP_URL = "https://github.com/perplexityai/bumblebee/archive/refs/head
 SKILLSPECTOR_REPO_URL = "https://github.com/NVIDIA/SkillSpector.git"
 REA_NPM_PACKAGE = "rea-agents"
 RAPTOR_DEFAULT_MODEL = "fenkohq/foundation-sec-8b:latest"
+ELAN_INIT_PS1_URLS: Tuple[str, ...] = (
+    "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1",
+    "https://elan.lean-lang.org/elan-init.ps1",
+)
+ELAN_INIT_SH_URLS: Tuple[str, ...] = (
+    "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh",
+    "https://elan.lean-lang.org/elan-init.sh",
+)
+LEAN4_PINNED_TOOLCHAIN: str = "leanprover/lean4:v4.36.0"
+FORMAL_PAPERS_REPO_URL: str = "https://github.com/google-deepmind/formal-papers.git"
 
 
 @dataclass(frozen=True)
@@ -382,6 +393,14 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         "OpenPipe ART GRPO Agent Reinforcement Trainer",
         "python",
         "Isolated uv Python 3.12 venv under tools/openpipe-art-venv/ for OpenPipe ART GRPO training (preserves global mcp==1.29.0)",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "formal_papers",
+        "Google DeepMind Formal Papers & PaperLib",
+        "repo",
+        "Full google-deepmind/formal-papers (Lean v4.36.0 PaperLib, Meta gates & prebuilt .olean cache via lake_cache_fast_get.py)",
         required_for_core=False,
         default_in_setup=False,
     ),
@@ -693,16 +712,21 @@ class ToolProvisioner:
         self.raptor_root = Path(raptor_root) if raptor_root else resolve_default_raptor_root(self.repo_root)
         self.cloudflare_skill_root = self.tools_dir / "cloudflare-security-audit-skill"
         self.bumblebee_root = self.tools_dir / "bumblebee"
+        self.formal_papers_root = self.tools_dir / "formal-papers"
         self.on_trace = on_trace
         self.allow_in_tests = bool(allow_in_tests)
 
         # Register existing local tool dirs into process-scoped PATH if they exist
         py_bin_dir = Path(sys.executable).resolve().parent
         py_scripts_dir = py_bin_dir / ("Scripts" if os.name == "nt" else "bin")
+        elan_home_env = os.environ.get("ELAN_HOME", "").strip()
+        elan_bin_dir = (Path(elan_home_env) / "bin") if elan_home_env else (Path.home() / ".elan" / "bin")
         for existing_dir in (
             self.bin_dir,
             py_scripts_dir,
             py_bin_dir,
+            elan_bin_dir,
+            Path.home() / ".elan" / "bin",
             self.tools_dir / "codeql",
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
@@ -1036,20 +1060,31 @@ class ToolProvisioner:
             )
 
         if tool_id == "lean4":
-            from engine.formal_verifier import find_lean4_binary
+            from engine.formal_verifier import discover_lean4_toolchain
 
-            lean_bin = find_lean4_binary(self.repo_root)
+            tc = discover_lean4_toolchain(self.repo_root)
+            lean_bin = tc.get("lean")
+            elan_bin = tc.get("elan")
+            lake_bin = tc.get("lake")
             proofs_dir = self.repo_root / "formal" / "lean4"
             proof_cnt = len(list(proofs_dir.glob("*.lean"))) if proofs_dir.is_dir() else 0
+            parts = []
+            if lean_bin:
+                parts.append(f"lean={lean_bin}")
+            if elan_bin:
+                parts.append(f"elan={elan_bin}")
+            if lake_bin:
+                parts.append(f"lake={lake_bin}")
+            method = "elan" if (lean_bin and elan_bin) else ("binary" if lean_bin else ("proof_suite_static" if proof_cnt else "missing"))
             return ToolStatus(
                 tool_id="lean4",
                 display_name=spec.display_name,
                 category=spec.category,
                 installed=lean_bin is not None,
-                path_or_source=str(lean_bin) if lean_bin else (str(proofs_dir) if proof_cnt else None),
-                method="binary" if lean_bin else ("proof_suite_static" if proof_cnt else "missing"),
+                path_or_source=lean_bin or (str(proofs_dir) if proof_cnt else None),
+                method=method,
                 detail=(
-                    f"Lean 4 compiler ready at {lean_bin} ({proof_cnt} formal proof modules)"
+                    f"Lean 4 toolchain ready ({', '.join(parts)}; {proof_cnt} formal proof modules)"
                     if lean_bin
                     else f"Lean 4 binary not installed yet ({proof_cnt} formal proof modules in formal/lean4/ ready for verification)"
                 ),
@@ -1367,6 +1402,43 @@ class ToolProvisioner:
                     f"Isolated openpipe-art venv ready (tier={tier_mode})"
                     if venv_py
                     else f"Pure-Python trajectory exporter ready (tier={tier_mode}); run `--setup --tools openpipe_art` for isolated uv venv"
+                ),
+            )
+
+        if tool_id == "formal_papers":
+            fp_root = self.formal_papers_root
+            adapted_root = self.repo_root / "formal" / "lean4"
+            has_lakefile = (fp_root / "lakefile.toml").is_file()
+            has_paperlib = (fp_root / "PaperLib.lean").is_file()
+            has_axioms = (fp_root / "scripts" / "Axioms.lean").is_file()
+            has_upstream = has_lakefile and has_paperlib and has_axioms
+            has_cache = (fp_root / ".lake" / "build").is_dir() or (fp_root / ".lake" / "packages").is_dir()
+            has_adapted = (
+                (adapted_root / "lakefile.toml").is_file()
+                and (adapted_root / "PaperLib.lean").is_file()
+                and (adapted_root / "scripts" / "Axioms.lean").is_file()
+            )
+            method = (
+                "git_repo_with_cache"
+                if (has_upstream and has_cache)
+                else ("git_repo" if has_upstream else ("adapted_lean4_core_only" if has_adapted else "missing"))
+            )
+            return ToolStatus(
+                tool_id="formal_papers",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=has_upstream,
+                path_or_source=str(fp_root) if has_upstream else (str(adapted_root) if has_adapted else None),
+                version=LEAN4_PINNED_TOOLCHAIN if has_upstream else None,
+                method=method,
+                detail=(
+                    f"formal-papers ready at {fp_root} (cache={'present' if has_cache else 'none'}, adapted_core={has_adapted})"
+                    if has_upstream
+                    else (
+                        f"tools/formal-papers not cloned (adapted zero-Mathlib PaperLib core active at {adapted_root})"
+                        if has_adapted
+                        else f"Not cloned at {fp_root}"
+                    )
                 ),
             )
 
@@ -2276,65 +2348,199 @@ class ToolProvisioner:
         )
 
     def _install_lean4(self) -> ToolStatus:
-        """Installs portable Lean 4 compiler into repo-local `tools/lean4/` (zero global PATH/Registry mutation)."""
-        from engine.formal_verifier import find_lean4_binary
+        """Installs official `elan` + Lean 4 (`v4.36.0`) via `elan-init` with `-y --no-modify-path` (zero Registry/PATH/setx mutation)."""
+        from engine.formal_verifier import discover_lean4_toolchain
 
         spec_name = "Lean 4 Formal Theorem Prover"
-        existing = find_lean4_binary(self.repo_root)
-        if existing is not None:
+        tc = discover_lean4_toolchain(self.repo_root)
+        if tc.get("lean") and tc.get("elan") and tc.get("lake"):
+            for key in ("elan", "lean", "lake"):
+                p = tc.get(key)
+                if p:
+                    register_process_bin_dir(Path(p).parent)
             return ToolStatus(
                 tool_id="lean4",
                 display_name=spec_name,
                 category="binary",
                 installed=True,
-                path_or_source=str(existing),
-                method="binary",
-                detail=f"Lean 4 compiler ready at {existing}",
+                path_or_source=tc["lean"],
+                version=LEAN4_PINNED_TOOLCHAIN,
+                method="elan",
+                detail=f"Lean 4 toolchain ready (lean={tc['lean']}, elan={tc['elan']}, lake={tc['lake']})",
             )
-        lean_dir = self.tools_dir / "lean4"
-        lean_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.is_offline_or_blocked():
+            return ToolStatus(
+                tool_id="lean4",
+                display_name=spec_name,
+                category="binary",
+                installed=bool(tc.get("lean")),
+                path_or_source=tc.get("lean"),
+                method="offline_skipped",
+                detail="Skipped elan/Lean 4 network install under offline/test guard",
+            )
+
+        is_win = os.name == "nt"
+        urls = ELAN_INIT_PS1_URLS if is_win else ELAN_INIT_SH_URLS
+        suffix = ".ps1" if is_win else ".sh"
+        script_bytes: Optional[bytes] = None
+        last_exc: Optional[Exception] = None
+        for url in urls:
+            try:
+                self._trace(f"[*] Downloading official elan installer from {url}...")
+                script_bytes = self._http_download_bytes(url, timeout=120.0)
+                if script_bytes:
+                    break
+            except Exception as exc:
+                last_exc = exc
+
+        if not script_bytes:
+            return ToolStatus(
+                tool_id="lean4",
+                display_name=spec_name,
+                category="binary",
+                installed=bool(tc.get("lean")),
+                path_or_source=tc.get("lean"),
+                method="proof_suite_static",
+                error=str(last_exc or "Failed to download elan-init installer")[:240],
+                detail="Lean 4 elan-init download failed/skipped; formal/lean4/*.lean proofs remain statically audited",
+            )
+
+        tmp_script: Optional[Path] = None
+        init_error: Optional[str] = None
         try:
-            rel = self._http_get_json("https://api.github.com/repos/leanprover/lean4/releases/latest", timeout=20.0)
-            assets = rel.get("assets") or []
-            os_tok = "windows" if os.name == "nt" else ("darwin" if sys.platform == "darwin" else "linux")
-            asset = next(
-                (a for a in assets if os_tok in str(a.get("name", "")).lower() and str(a.get("name", "")).lower().endswith(".zip")),
-                None,
-            )
-            if not asset or not asset.get("browser_download_url"):
-                raise FileNotFoundError(f"No portable {os_tok} zip release asset found for leanprover/lean4")
-            self._trace(f"[*] Downloading Lean 4 ({rel.get('tag_name')}) into {lean_dir}...")
-            raw_zip = self._http_download_bytes(str(asset["browser_download_url"]), timeout=600.0)
-            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-                for info in zf.infolist():
-                    if not _validate_archive_member_name(info.filename):
-                        raise ValueError(f"Unsafe archive entry in Lean 4 zip: {info.filename!r}")
-                zf.extractall(lean_dir)
-            lean_bin = find_lean4_binary(self.repo_root)
-            if lean_bin is not None:
-                register_process_bin_dir(lean_bin.parent)
-                return ToolStatus(
-                    tool_id="lean4",
-                    display_name=spec_name,
-                    category="binary",
-                    installed=True,
-                    path_or_source=str(lean_bin),
-                    version=str(rel.get("tag_name") or ""),
-                    method="github_release_portable",
-                    detail=f"Installed portable Lean 4 at {lean_bin}",
-                    installed_now=True,
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix="rfchunt_elan_init_",
+                suffix=suffix,
+                delete=False,
+            ) as tf:
+                tf.write(script_bytes)
+                tmp_script = Path(tf.name)
+
+            if is_win:
+                ps_exe = (
+                    shutil.which("powershell")
+                    or shutil.which("pwsh")
+                    or str(
+                        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+                        / "System32"
+                        / "WindowsPowerShell"
+                        / "v1.0"
+                        / "powershell.exe"
+                    )
                 )
+                script_text = script_bytes.decode("utf-8", errors="replace")
+                if "$NoPrompt" in script_text and "$NoModifyPath" in script_text:
+                    # Official leanprover/elan elan-init.ps1 declares PowerShell [bool] params
+                    # ($NoPrompt, $NoModifyPath, $DefaultToolchain) and translates them into
+                    # `-y --no-modify-path --default-toolchain` when invoking elan-init.exe.
+                    escaped_ps1 = str(tmp_script).replace("'", "''")
+                    cmd = [
+                        ps_exe,
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        f"& '{escaped_ps1}' -NoPrompt $true -NoModifyPath $true -DefaultToolchain '{LEAN4_PINNED_TOOLCHAIN}'",
+                    ]
+                else:
+                    cmd = [
+                        ps_exe,
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(tmp_script),
+                        "-y",
+                        "--no-modify-path",
+                        "--default-toolchain",
+                        LEAN4_PINNED_TOOLCHAIN,
+                    ]
+            else:
+                try:
+                    tmp_script.chmod(0o700)
+                except OSError:
+                    pass
+                sh_bin = shutil.which("sh") or "sh"
+                cmd = [
+                    sh_bin,
+                    str(tmp_script),
+                    "-y",
+                    "--no-modify-path",
+                    "--default-toolchain",
+                    LEAN4_PINNED_TOOLCHAIN,
+                ]
+
+            proc = _run_quiet_subprocess(cmd, timeout=600)
+            if proc.returncode != 0:
+                init_error = (proc.stderr or proc.stdout or f"elan-init exited {proc.returncode}").strip()[-240:]
+                logger.warning("elan-init exited %s: %s", proc.returncode, init_error)
         except Exception as exc:
             return ToolStatus(
                 tool_id="lean4",
                 display_name=spec_name,
                 category="binary",
-                installed=False,
+                installed=bool(tc.get("lean")),
+                path_or_source=tc.get("lean"),
                 method="proof_suite_static",
                 error=str(exc)[:240],
-                detail="Lean 4 binary download failed/skipped; formal/lean4/*.lean proofs remain statically audited",
+                detail="Lean 4 elan-init execution failed; formal/lean4/*.lean proofs remain statically audited",
             )
-        return ToolStatus(tool_id="lean4", display_name=spec_name, category="binary", installed=False, method="missing")
+        finally:
+            if tmp_script is not None:
+                try:
+                    tmp_script.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        elan_home_env = os.environ.get("ELAN_HOME", "").strip()
+        elan_bin_dir = (Path(elan_home_env) / "bin") if elan_home_env else (Path.home() / ".elan" / "bin")
+        if elan_bin_dir.is_dir():
+            register_process_bin_dir(elan_bin_dir)
+
+        tc_after = discover_lean4_toolchain(self.repo_root)
+        elan_bin = tc_after.get("elan")
+        if elan_bin:
+            register_process_bin_dir(Path(elan_bin).parent)
+            need_pin = not bool(tc_after.get("lean"))
+            if not need_pin:
+                try:
+                    show_proc = _run_quiet_subprocess([elan_bin, "show"], timeout=30)
+                    show_out = show_proc.stdout or ""
+                    if show_proc.returncode != 0 or LEAN4_PINNED_TOOLCHAIN not in show_out or "(default)" not in show_out:
+                        need_pin = True
+                except Exception:
+                    need_pin = True
+            if need_pin:
+                _run_quiet_subprocess([elan_bin, "toolchain", "install", LEAN4_PINNED_TOOLCHAIN], timeout=600)
+                _run_quiet_subprocess([elan_bin, "default", LEAN4_PINNED_TOOLCHAIN], timeout=60)
+
+        tc_final = discover_lean4_toolchain(self.repo_root)
+        lean_final = tc_final.get("lean")
+        if lean_final:
+            register_process_bin_dir(Path(lean_final).parent)
+            return ToolStatus(
+                tool_id="lean4",
+                display_name=spec_name,
+                category="binary",
+                installed=True,
+                path_or_source=lean_final,
+                version=LEAN4_PINNED_TOOLCHAIN,
+                method="elan_init" if tc_final.get("elan") else "binary",
+                detail=f"Provisioned Lean 4 ({LEAN4_PINNED_TOOLCHAIN}) at {lean_final}",
+                installed_now=True,
+            )
+
+        return ToolStatus(
+            tool_id="lean4",
+            display_name=spec_name,
+            category="binary",
+            installed=False,
+            method="proof_suite_static",
+            error=init_error,
+            detail="Lean 4 binary download failed/skipped; formal/lean4/*.lean proofs remain statically audited",
+        )
 
     def _install_skillspector(self) -> ToolStatus:
         spec_name = "NVIDIA SkillSpector Skill Auditor"
@@ -2626,6 +2832,119 @@ class ToolProvisioner:
                 error=str(exc),
             )
 
+    def _install_formal_papers(self) -> ToolStatus:
+        """
+        Clones `google-deepmind/formal-papers` (`--depth 1`) into repo-local
+        `tools/formal-papers` and fetches prebuilt `.olean` caches via Windows-safe
+        Python (`lake_cache_fast_get.py` / `lake exe cache get`, NEVER `bash` and
+        NEVER compiling Mathlib/PaperLib from source) when host resources satisfy
+        `RESOURCE_BUDGET_PROFILES["formal_papers_mathlib_cache"]`.
+        """
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+        from engine.formal_verifier import find_lake_binary
+
+        spec_name = "Google DeepMind Formal Papers & PaperLib"
+        fp_dir = self.formal_papers_root
+        has_repo = (
+            (fp_dir / "lakefile.toml").is_file()
+            and (fp_dir / "PaperLib.lean").is_file()
+            and (fp_dir / "scripts" / "Axioms.lean").is_file()
+        )
+
+        if self.is_offline_or_blocked():
+            return ToolStatus(
+                tool_id="formal_papers",
+                display_name=spec_name,
+                category="repo",
+                installed=has_repo,
+                path_or_source=str(fp_dir) if has_repo else None,
+                method="offline_skipped",
+                detail="Skipped formal-papers git/cache network operations under offline/test guard",
+            )
+
+        errors: List[str] = []
+        installed_now = False
+        if not has_repo:
+            git_bin = shutil.which("git")
+            if not git_bin:
+                return ToolStatus(
+                    tool_id="formal_papers",
+                    display_name=spec_name,
+                    category="repo",
+                    installed=False,
+                    method="git_missing",
+                    error="git executable not found",
+                )
+            fp_dir.parent.mkdir(parents=True, exist_ok=True)
+            self._trace(f"[*] Cloning {FORMAL_PAPERS_REPO_URL} (--depth 1) into {fp_dir}...")
+            proc = _run_quiet_subprocess(
+                [git_bin, "clone", "--depth", "1", FORMAL_PAPERS_REPO_URL, str(fp_dir)],
+                timeout=600,
+            )
+            has_repo = (
+                proc.returncode == 0
+                and (fp_dir / "lakefile.toml").is_file()
+                and (fp_dir / "PaperLib.lean").is_file()
+                and (fp_dir / "scripts" / "Axioms.lean").is_file()
+            )
+            if has_repo:
+                installed_now = True
+            else:
+                errors.append(f"git clone exit {proc.returncode}: {(proc.stderr or proc.stdout)[-240:]}")
+                return ToolStatus(
+                    tool_id="formal_papers",
+                    display_name=spec_name,
+                    category="repo",
+                    installed=False,
+                    path_or_source=str(fp_dir),
+                    method="failed",
+                    error="; ".join(errors),
+                )
+
+        # Gate heavy Mathlib/TauCeti/PaperLib .olean cache fetch dynamically (never compile from source)
+        budget = evaluate_resource_budget("formal_papers_mathlib_cache", target_path=str(fp_dir))
+        cache_note = "cache_not_fetched"
+        if not budget.get("eligible"):
+            reasons = ", ".join(budget.get("reasons") or [])
+            cache_note = f"mathlib_cache_resource_gated ({reasons}; zero-Mathlib adapted core active)"
+        else:
+            fast_get = fp_dir / "scripts" / "lake_cache_fast_get.py"
+            lake_bin = find_lake_binary(self.repo_root)
+            fetched_ok = False
+            if fast_get.is_file():
+                self._trace("[*] Fetching prebuilt formal-papers .olean cache via lake_cache_fast_get.py...")
+                p_fast = _run_quiet_subprocess(
+                    [sys.executable, str(fast_get), "--root", str(fp_dir)],
+                    cwd=fp_dir,
+                    timeout=900,
+                )
+                if p_fast.returncode == 0:
+                    fetched_ok = True
+                    cache_note = "prebuilt_cache_fast_get_ok"
+                else:
+                    errors.append(f"lake_cache_fast_get exit {p_fast.returncode}: {(p_fast.stderr or p_fast.stdout)[-180:]}")
+            if not fetched_ok and lake_bin is not None:
+                for sub_cmd in ([str(lake_bin), "exe", "mathlib/cache", "get"], [str(lake_bin), "exe", "cache", "get"]):
+                    p_lake = _run_quiet_subprocess(sub_cmd, cwd=fp_dir, timeout=900)
+                    if p_lake.returncode == 0:
+                        fetched_ok = True
+                        cache_note = f"prebuilt_cache_{'_'.join(sub_cmd[2:])}_ok"
+                        break
+                    errors.append(f"{' '.join(sub_cmd[1:])} exit {p_lake.returncode}")
+
+        return ToolStatus(
+            tool_id="formal_papers",
+            display_name=spec_name,
+            category="repo",
+            installed=has_repo,
+            path_or_source=str(fp_dir),
+            version=LEAN4_PINNED_TOOLCHAIN,
+            method="git_repo_prebuilt_cache" if "ok" in cache_note else "git_repo",
+            detail=f"formal-papers ready at {fp_dir} ({cache_note})",
+            installed_now=installed_now,
+            error="; ".join(errors) if errors and "ok" not in cache_note else None,
+        )
+
     # ------------------------------------------------------------------
     # Public Provisioning Entrypoints
     # ------------------------------------------------------------------
@@ -2738,6 +3057,8 @@ class ToolProvisioner:
             res = self._install_droid_llm_hunter()
         elif tool_id == "openpipe_art":
             res = self._install_openpipe_art()
+        elif tool_id == "formal_papers":
+            res = self._install_formal_papers()
         else:
             res = current
 

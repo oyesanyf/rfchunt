@@ -377,7 +377,21 @@ def cmd_artex(args):
                 extra_exports["advisories"] = adv_paths
 
         if getattr(args, "as_json", False):
-            render_json({"result": res, "hydrated": hydrated, "remote_artex": remote_res, "exports": extra_exports})
+            from engine.dual_graph_engine import validate_artex_chains_with_formal_papers
+
+            fp_stored = validate_artex_chains_with_formal_papers(
+                [dict(c) for c in stored_chains if isinstance(c, dict)],
+                reports_dir=_Path(reports_dir),
+            )
+            render_json({
+                "result": res,
+                "hydrated": hydrated,
+                "remote_artex": remote_res,
+                "exports": extra_exports,
+                "formal_papers_audit": res.get("formal_papers_audit") or fp_stored.get("formal_papers_audit") or {},
+                "axiom_dependencies": list(res.get("axiom_dependencies") or fp_stored.get("axiom_dependencies") or []),
+                "dropped_count": 0,
+            })
             return
 
         cov = res.get("coverage") or {}
@@ -1169,6 +1183,13 @@ def cmd_sandbox_invariants(args):
             image=getattr(args, "invariant_image", None),
         )
         payload = report.to_dict()
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        payload = validate_tool_output_with_formal_papers(
+            payload,
+            target_root=str(target_path),
+            tool_name="sandbox_invariants",
+        )
     finally:
         db.close()
 
@@ -1238,6 +1259,13 @@ def cmd_poe_verify(args):
             max_candidates=int(getattr(args, "max_verify_candidates", 25) or 25),
         )
         payload = batch.to_dict()
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        payload = validate_tool_output_with_formal_papers(
+            payload,
+            target_root=str(repo_path) if repo_path and os.path.exists(str(repo_path)) else None,
+            tool_name="poe_verifier",
+        )
     finally:
         db.close()
 
@@ -1315,6 +1343,14 @@ def cmd_verify_evidence(args):
             tools_override=tools_list,
         )
 
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    payload = validate_tool_output_with_formal_papers(
+        payload,
+        target_root=valid_repo,
+        tool_name="evidence_verifiers",
+    )
+
     if as_json:
         render_json(payload)
         return
@@ -1358,6 +1394,14 @@ def cmd_replicator_shield(args):
         target,
         reports_dir=out_dir if not as_json else None,
         enable_semgrep=(os.environ.get("RFCHUNT_OFFLINE") != "1"),
+    )
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    payload = validate_tool_output_with_formal_papers(
+        payload,
+        target_root=str(target),
+        reports_dir=Path(str(out_dir)) if not as_json else None,
+        tool_name="replicator_shield",
     )
     if as_json:
         render_json(payload)
@@ -1405,6 +1449,13 @@ def cmd_replicator_harness(args):
     payload = run_replicator_harness(
         include_live_job_object=include_live_job,
         reports_dir=reports_dir,
+    )
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    payload = validate_tool_output_with_formal_papers(
+        payload,
+        reports_dir=Path(str(reports_dir)) if reports_dir else None,
+        tool_name="replicator_harness",
     )
     if as_json:
         render_json(payload)
@@ -1506,6 +1557,14 @@ def cmd_poc(args):
             task_id=task_id,
         )
         payload = report.to_dict()
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        payload = validate_tool_output_with_formal_papers(
+            payload,
+            target_root=str(repo_path) if repo_path and os.path.exists(str(repo_path)) else None,
+            reports_dir=poc_out_dir,
+            tool_name="poc_generator",
+        )
     finally:
         db.close()
 
@@ -1695,6 +1754,9 @@ def cmd_deep_audit(args):
         payload["scan_profile"] = acc_out["summary"]["scan_profile"]
         payload["hackerone_gates_applied"] = acc_out["summary"]["hackerone_gates_applied"]
         payload["scan_accuracy_summary"] = acc_out["summary"]
+        payload["formal_papers_audit"] = acc_out["summary"].get("formal_papers_audit") or {}
+        payload["axiom_dependencies"] = list(acc_out["summary"].get("axiom_dependencies") or [])
+        payload["dropped_count"] = int(acc_out["summary"].get("dropped_count", 0) or 0)
         if pre_hunt_email_rl is not None:
             payload["pre_hunt_email_rl"] = pre_hunt_email_rl
 
@@ -1716,6 +1778,18 @@ def cmd_deep_audit(args):
             if _da_hunt_res.get("findings"):
                 payload.setdefault("findings", []).extend(_da_hunt_res["findings"])
                 payload["total_findings"] = len(payload["findings"])
+                acc_out2 = ScanAccuracyGate.apply_to_findings(
+                    payload["findings"],
+                    target_root=repo_path if os.path.isdir(str(repo_path)) else None,
+                    program_meta=eff_program_meta,
+                    policy_text=eff_policy_text,
+                    scan_profile=eff_scan_profile,
+                )
+                payload["findings"] = acc_out2["findings"]
+                payload["total_findings"] = len(payload["findings"])
+                payload["scan_accuracy_summary"] = acc_out2["summary"]
+                payload["formal_papers_audit"] = acc_out2["summary"].get("formal_papers_audit") or payload["formal_papers_audit"]
+                payload["axiom_dependencies"] = list(acc_out2["summary"].get("axiom_dependencies") or payload["axiom_dependencies"])
 
         if getattr(args, "enable_poc", False):
             from engine.poc_generator import generate_poc_bundle
@@ -1808,6 +1882,13 @@ def cmd_call_graph_slice(args):
         "call_graph": report.to_dict(),
         "escalation_plan": plan.to_dict() if hasattr(plan, "to_dict") else {},
     }
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    payload = validate_tool_output_with_formal_papers(
+        payload,
+        target_root=str(target_path),
+        tool_name="call_graph_slicer",
+    )
     if as_json:
         render_json(payload)
         return
@@ -1883,6 +1964,14 @@ def cmd_fuzz_bridge(args):
                 cpp_backend=str(getattr(args, "fuzz_cpp_backend", "afl++") or "afl++"),
                 execute_containers=exec_containers,
             )
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            payload = validate_tool_output_with_formal_papers(
+                payload,
+                target_root=str(target_path),
+                reports_dir=Path(str(out_dir)),
+                tool_name="fuzz_bridge",
+            )
     finally:
         db.close()
 
@@ -1932,6 +2021,14 @@ def cmd_formal(args: Any) -> Dict[str, Any]:
     repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None) or getattr(args, "target_arg", None) or "."
     out_dir = Path(getattr(args, "output_dir", None) or "reports")
     res = run_formal_verification_suite(str(repo), reports_dir=out_dir)
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    res = validate_tool_output_with_formal_papers(
+        res,
+        target_root=str(repo),
+        reports_dir=out_dir,
+        tool_name="formal_verification",
+    )
     if as_json:
         render_json(res)
         return res
@@ -1967,6 +2064,14 @@ def cmd_stride(args: Any) -> Dict[str, Any]:
     repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None) or getattr(args, "target_arg", None) or "."
     out_dir = Path(getattr(args, "output_dir", None) or "reports")
     res = DynamicStrideThreatEngine.analyze_repository(str(repo), reports_dir=out_dir)
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    res = validate_tool_output_with_formal_papers(
+        res,
+        target_root=str(repo),
+        reports_dir=out_dir,
+        tool_name="stride_threat_model",
+    )
     if as_json:
         render_json(res)
         return res
@@ -2021,6 +2126,14 @@ def cmd_pqc_cbom(args: Any) -> Dict[str, Any]:
         reports_dir=str(out_dir),
         enable_semgrep_crypto=not bool(getattr(args, "no_semgrep_crypto", False)),
         enable_live_tls=not bool(getattr(args, "no_pqc_live_tls", False)),
+    )
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    res = validate_tool_output_with_formal_papers(
+        res,
+        target_root=str(repo) if repo else None,
+        reports_dir=Path(str(out_dir)),
+        tool_name="pqc_cbom",
     )
     if as_json:
         render_json(res)
@@ -3109,6 +3222,16 @@ def cmd_kitesurf(args: Any) -> Dict[str, Any]:
         "local_browser_launched": crawl_res.local_browser_launched,
         "har_threat_hunt": hunt_res,
     }
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    payload = validate_tool_output_with_formal_papers(
+        payload,
+        reports_dir=Path(str(output_dir)),
+        tool_name="kitesurf_cdp",
+    )
+    if isinstance(hunt_res, dict) and hunt_res.get("formal_papers_audit"):
+        payload["formal_papers_audit"] = hunt_res["formal_papers_audit"]
+        payload["axiom_dependencies"] = list(hunt_res.get("axiom_dependencies") or payload.get("axiom_dependencies") or [])
     if as_json:
         render_json(payload)
         return payload
@@ -3382,6 +3505,16 @@ def cmd_proxy_har_capture(args: Any) -> Dict[str, Any]:
         "kitesurf": kitesurf_info,
         "har_threat_hunt": hunt_res,
     }
+    from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+    payload = validate_tool_output_with_formal_papers(
+        payload,
+        reports_dir=Path(str(output_dir)),
+        tool_name="proxy_har_capture",
+    )
+    if isinstance(hunt_res, dict) and hunt_res.get("formal_papers_audit"):
+        payload["formal_papers_audit"] = hunt_res["formal_papers_audit"]
+        payload["axiom_dependencies"] = list(hunt_res.get("axiom_dependencies") or payload.get("axiom_dependencies") or [])
     if as_json:
         render_json(payload)
         return payload

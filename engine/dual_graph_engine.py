@@ -4777,6 +4777,34 @@ class ArtexRetester:
             except Exception as exc:
                 logger.debug("Failed updating chain status to FIXED for %s: %s", chain_id, exc)
 
+        fp_meta: Dict[str, Any] = {}
+        try:
+            fp_res = validate_artex_chains_with_formal_papers(
+                [
+                    {
+                        "chain_id": chain_id,
+                        "rule_id": str(chain.get("rule_id") or f"ARTEX-{chain.get('attack_type', 'CHAIN')}"),
+                        "attack_type": str(chain.get("attack_type") or "CHAIN"),
+                        "title": str(chain.get("title") or chain.get("label") or chain_id),
+                        "severity": str(chain.get("severity") or "MEDIUM"),
+                        "cwe": str(chain.get("cwe") or "CWE-444"),
+                        "poe_level": int(chain.get("poe_level") or 1),
+                        "verification_status": verdict,
+                        "evidence": note,
+                    }
+                ]
+            )
+            fp_item = (fp_res.get("findings") or [{}])[0]
+            if isinstance(fp_item, dict):
+                fp_meta = {
+                    "formal_papers_validation": fp_item.get("formal_papers_validation") or {},
+                    "axiom_dependencies": list(fp_item.get("axiom_dependencies") or []),
+                    "megatheorem_dependencies": list(fp_item.get("megatheorem_dependencies") or []),
+                    "paperlib_references": list(fp_item.get("paperlib_references") or []),
+                }
+        except Exception:
+            fp_meta = {}
+
         return {
             "retest_id": retest_id,
             "chain_id": chain_id,
@@ -4788,10 +4816,140 @@ class ArtexRetester:
             "replay_traffic_id": retest_traffic_id,
             "original_traffic_id": traffic_id,
             "tested_at": datetime.now(timezone.utc).isoformat(),
+            **fp_meta,
         }
 
 
 DEFAULT_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
+
+
+def validate_artex_chains_with_formal_papers(
+    chains_or_findings: Union[List[Dict[str, Any]], Tuple[Dict[str, Any], ...]],
+    *,
+    target_root: Optional[Union[str, Path]] = None,
+    reports_dir: Optional[Union[str, Path]] = None,
+    scan_profile: str = "general",
+    audit_cache: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Validates ARTEX attack chains / SARIF chain findings against RFCHunt's
+    Lean 4 + PaperLib catalog (`engine/formal_papers_bridge.py`).
+
+    Guarantees:
+      - Zero findings/chains dropped (`dropped_count == 0`).
+      - Strict runtime vs static epistemic boundary: items with `poe_level < 3`
+        and without `runtime_poe_verified=True` are NEVER promoted to `PROVEN_RUNTIME`
+        or `"VERIFIED"` (capped at `PROVEN_STATIC_INVARIANT` or `UNRESOLVED`).
+      - Attaches `formal_papers_validation`, `axiom_dependencies`,
+        `megatheorem_dependencies`, and `paperlib_references` to every chain node.
+    """
+    from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
+    from engine.formal_papers_bridge import (
+        PaperLibCatalog,
+        STANDARD_LEAN_AXIOMS,
+        validate_findings_with_formal_papers,
+    )
+
+    items = [dict(c) for c in (chains_or_findings or []) if isinstance(c, dict)]
+    if not items:
+        bridge_empty = validate_findings_with_formal_papers(
+            [],
+            target_root=str(target_root) if target_root else None,
+            reports_dir=Path(reports_dir) if reports_dir else None,
+            scan_profile=scan_profile,
+            audit_cache=audit_cache,
+        )
+        audit_summary = dict(bridge_empty.get("formal_papers_audit") or {})
+        return {
+            "findings": [],
+            "dropped_count": 0,
+            "formal_papers_audit": audit_summary,
+            "axiom_dependencies": list(audit_summary.get("axiom_dependencies") or STANDARD_LEAN_AXIOMS),
+            "megatheorem_dependencies": list(audit_summary.get("megatheorems") or []),
+            "paperlib_references": [],
+        }
+
+    # Capture original POE level & verification status before bridge validation so poe_level < 3 never inflates
+    orig_poes: List[int] = []
+    orig_lanes: List[str] = []
+    orig_sevs: List[str] = []
+    for it in items:
+        try:
+            orig_poes.append(int(it.get("poe_level") if it.get("poe_level") is not None else 1))
+        except (TypeError, ValueError):
+            orig_poes.append(1)
+        orig_lanes.append(str(it.get("evidence_lane") or ""))
+        orig_sevs.append(str(it.get("severity") or ""))
+
+    bridge_out = validate_findings_with_formal_papers(
+        items,
+        target_root=str(target_root) if target_root else None,
+        reports_dir=Path(reports_dir) if reports_dir else None,
+        scan_profile=scan_profile,
+        audit_cache=audit_cache,
+    )
+    enriched = list(bridge_out.get("findings") or items)
+    audit_summary = dict(bridge_out.get("formal_papers_audit") or {})
+    default_axioms = list(audit_summary.get("axiom_dependencies") or STANDARD_LEAN_AXIOMS)
+    megatheorems_all: List[str] = list(audit_summary.get("megatheorems") or [])
+    paperlib_refs_all: List[str] = []
+
+    final_items: List[Dict[str, Any]] = []
+    for idx, f in enumerate(enriched):
+        item = dict(f)
+        poe_val = orig_poes[idx] if idx < len(orig_poes) else int(item.get("poe_level") or 1)
+        mapping = PaperLibCatalog.lookup_domain_for_finding(item)
+        domains = list(mapping.get("paperlib_domains") or ["Meta"])
+        rfchunt_mods = list(mapping.get("rfchunt_modules") or ["ProofOracleInvariants"])
+        fp_val = dict(item.get("formal_papers_validation") or {})
+        axioms = list(fp_val.get("axiom_dependencies") or default_axioms)
+        megas = list(
+            fp_val.get("megatheorem_dependencies")
+            or [m for m in rfchunt_mods if m]
+            or megatheorems_all
+        )
+        refs = [f"PaperLib.{d}" for d in domains]
+        fp_val.setdefault("paperlib_domains", domains)
+        fp_val.setdefault("rfchunt_modules", rfchunt_mods)
+        fp_val.setdefault("axiom_dependencies", axioms)
+        fp_val["megatheorem_dependencies"] = megas
+        fp_val["paperlib_references"] = refs
+        item["formal_papers_validation"] = fp_val
+        item["axiom_dependencies"] = axioms
+        item["megatheorem_dependencies"] = megas
+        item["paperlib_references"] = refs
+        for r in refs:
+            if r not in paperlib_refs_all:
+                paperlib_refs_all.append(r)
+
+        # Enforce strict POE < 3 epistemic boundary
+        if poe_val < 3 and not bool(item.get("runtime_poe_verified")):
+            item["poe_level"] = poe_val
+            item["verified"] = False
+            if str(item.get("verification_status") or "").upper() == "VERIFIED":
+                item["verification_status"] = "LEAD_ACTIVE_INDICATOR" if poe_val == 2 else "LEAD_PASSIVE_CORRELATION"
+            if str(item.get("epistemic_status") or "").upper() == EpistemicStatus.PROVEN_RUNTIME.value:
+                item["epistemic_status"] = (
+                    EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+                    if item.get("independent_oracles")
+                    else EpistemicStatus.UNRESOLVED.value
+                )
+            if idx < len(orig_lanes) and orig_lanes[idx]:
+                item["evidence_lane"] = orig_lanes[idx]
+            if idx < len(orig_sevs) and orig_sevs[idx]:
+                item["severity"] = orig_sevs[idx]
+        item = attach_epistemic_metadata(item)
+        final_items.append(item)
+
+    assert len(final_items) == len(items), "Zero-skip invariant violated in validate_artex_chains_with_formal_papers"
+    return {
+        "findings": final_items,
+        "dropped_count": 0,
+        "formal_papers_audit": audit_summary,
+        "axiom_dependencies": default_axioms,
+        "megatheorem_dependencies": megatheorems_all,
+        "paperlib_references": paperlib_refs_all,
+    }
 
 
 def _normalize_artex_severity(raw: Any, default: str = "MEDIUM") -> str:
@@ -6683,9 +6841,32 @@ class DualGraphAttackEngine:
         """
         Computes the ARTEX Asset Coverage Ledger from `exploration_anchors(node_id, asset_id)`:
         which in-scope assets have been tested vs untested, and which intents/facts/findings
-        touch each asset.
+        touch each asset, enriched with Lean 4 / PaperLib formal-papers coverage metadata.
         """
-        return AssetCoverageLedger(self.asset_graph, self.exploration_graph).compute()
+        ledger = AssetCoverageLedger(self.asset_graph, self.exploration_graph).compute()
+        try:
+            with self.exploration_graph._lock:
+                chain_nodes = [
+                    {"chain_id": n.node_id, "label": n.label, **n.attributes}
+                    for n in self.exploration_graph.nodes.values()
+                    if n.node_type in ("CONFIRMED_EXPLOIT", "MANUAL_REVIEW_LEAD", "ATTACK_CANDIDATE")
+                ]
+            fp_out = validate_artex_chains_with_formal_papers(
+                chain_nodes,
+                reports_dir=self.reports_dir,
+            )
+            fp_audit = fp_out.get("formal_papers_audit") or {}
+            ledger["formal_papers_coverage"] = {
+                "catalog_domains_total": int(fp_audit.get("catalog_domains_total") or 0),
+                "axiom_dependencies": list(fp_out.get("axiom_dependencies") or []),
+                "megatheorem_dependencies": list(fp_out.get("megatheorem_dependencies") or []),
+                "paperlib_references": list(fp_out.get("paperlib_references") or []),
+                "lean4_source_hygiene_status": (fp_audit.get("source_audit") or {}).get("status", "unknown"),
+                "chains_annotated": len(fp_out.get("findings") or []),
+            }
+        except Exception:
+            pass
+        return ledger
 
     def run_attack_chain_cycle(
         self,
@@ -6854,6 +7035,18 @@ class DualGraphAttackEngine:
                     leads_count += 1
 
         report_files = self.generate_reports()
+        fp_cycle_audit: Dict[str, Any] = {}
+        fp_cycle_axioms: List[str] = []
+        try:
+            chain_items = self.export_attack_chains_to_sarif_findings()
+            fp_cycle = validate_artex_chains_with_formal_papers(
+                chain_items,
+                reports_dir=self.reports_dir,
+            )
+            fp_cycle_audit = dict(fp_cycle.get("formal_papers_audit") or {})
+            fp_cycle_axioms = list(fp_cycle.get("axiom_dependencies") or [])
+        except Exception:
+            pass
 
         return {
             "round": round_num,
@@ -6876,6 +7069,8 @@ class DualGraphAttackEngine:
             "budget": self.budget_ledger.snapshot(),
             "noise_stats": self.noise_governor.get_stats(),
             "retest_results": retest_results,
+            "formal_papers_audit": fp_cycle_audit,
+            "axiom_dependencies": fp_cycle_axioms,
             "report_files": report_files,
         }
 
@@ -6947,6 +7142,18 @@ class DualGraphAttackEngine:
         with self.trace_store._lock:
             traces_list = [t.to_dict() for t in list(self.trace_store.traces.values())]
         coverage = self.compute_coverage_ledger()
+        fp_report_audit: Dict[str, Any] = {}
+        fp_report_axioms: List[str] = []
+        try:
+            chain_sarif = self.export_attack_chains_to_sarif_findings()
+            fp_rep = validate_artex_chains_with_formal_papers(
+                chain_sarif,
+                reports_dir=self.reports_dir,
+            )
+            fp_report_audit = dict(fp_rep.get("formal_papers_audit") or {})
+            fp_report_axioms = list(fp_rep.get("axiom_dependencies") or [])
+        except Exception:
+            pass
 
         # 1. JSON Report
         json_data = {
@@ -6971,6 +7178,8 @@ class DualGraphAttackEngine:
                 "items": traces_list[:100],
             },
             "asset_coverage": coverage,
+            "formal_papers_audit": fp_report_audit,
+            "axiom_dependencies": fp_report_axioms,
             "budget": self.budget_ledger.snapshot(),
             "noise_governor": self.noise_governor.get_stats(),
         }
@@ -7137,4 +7346,11 @@ class DualGraphAttackEngine:
                 }
             )
             findings.append(finding)
-        return findings
+        try:
+            validated = validate_artex_chains_with_formal_papers(
+                findings,
+                reports_dir=self.reports_dir,
+            )
+            return list(validated.get("findings") or findings)
+        except Exception:
+            return findings

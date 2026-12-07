@@ -1,0 +1,68 @@
+name = "RFCHuntFormal"
+defaultTargets = ["RFCHunt", "PaperLib"]
+lintDriver = "runLinter"
+lintDriverArgs = ["RFCHunt", "PaperLib"]
+platformIndependent = true
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+maxSynthPendingDepth = 3
+warn.sorry = true
+warningAsError = true
+weak.linter.sorryStatement = true
+weak.linter.structurePropField = true
+
+[[lean_lib]]
+name = "RFCHunt"
+roots = [
+  "RFCHunt",
+  "ArtRewardInvariants",
+  "AuthorizationInvariants",
+  "EpistemicPromotionInvariants",
+  "EvidenceVerifierInvariants",
+  "HttpFramingInvariants",
+  "MeetSemilatticeInvariants",
+  "MerkleAuditInvariants",
+  "ProofOracleInvariants",
+  "ReplicatorContainmentInvariants",
+  "RogueGuardrailInvariants",
+  "TrustedClosure",
+]
+
+[[lean_lib]]
+name = "PaperLib"
+globs = ["PaperLib.*"]
+
+# Scope-aware linter driver (all 5 PaperLib.Meta.Linter checks + axiom & docstring audits).
+[[lean_exe]]
+name = "runLinter"
+srcDir = "scripts"
+root = "runLinter"
+supportInterpreter = true
+
+# Compiled `.olean` module-system audit (`module` required on every file).
+[[lean_exe]]
+name = "module-system"
+srcDir = "scripts"
+root = "ModuleSystem"
+
+# Axiom-allowlist & duplicate-declaration audit (`propext`, `Classical.choice`, `Quot.sound` + PaperLib megatheorems).
+[[lean_exe]]
+name = "axioms"
+srcDir = "scripts"
+root = "Axioms"
+
+# Kernel-level hygiene & baseline declaration-lock audit (`lake exe kernel-check`).
+[[lean_exe]]
+name = "kernel-check"
+srcDir = "scripts"
+root = "KernelCheck"
+supportInterpreter = true
+
+# Windows-safe prebuilt cache fetcher (`lake exe cache get`).
+[[lean_exe]]
+name = "cache"
+srcDir = "scripts"
+root = "Cache"

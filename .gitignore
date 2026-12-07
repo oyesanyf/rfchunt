@@ -29,6 +29,7 @@ keys/
 # Dynamically Provisioned Local Tool Binaries & Cloned Runtimes
 bin/
 tools/
+.lake/
 generated/
 .pytest_tmp_e2e/
 .pytest_temp/

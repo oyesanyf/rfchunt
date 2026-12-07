@@ -257,10 +257,9 @@ class StandaloneCliDoctor:
         }
 
         # 3. Native toolchains & zero-PATH script resolution
-        lean_candidates = list((root / "tools" / "lean4").glob("**/lean.exe")) + list(
-            (root / "tools" / "lean4").glob("**/bin/lean")
-        )
-        lean_bin = str(lean_candidates[0]) if lean_candidates else (shutil.which("lean") or "")
+        from engine.formal_verifier import discover_lean4_toolchain
+
+        lean_tc = discover_lean4_toolchain(repo_root=root)
         lean_modules = sorted(p.name for p in (root / "formal" / "lean4").glob("*.lean")) if (root / "formal" / "lean4").is_dir() else []
 
         toolchains = {
@@ -270,7 +269,9 @@ class StandaloneCliDoctor:
             "skill_scanner": str(resolve_python_script_executable("skill-scanner", repo_root=root) or ""),
             "trivy": str(resolve_python_script_executable("trivy", repo_root=root) or ""),
             "trufflehog": str(resolve_python_script_executable("trufflehog", repo_root=root) or ""),
-            "lean4": lean_bin,
+            "lean4": lean_tc.get("lean") or "",
+            "elan": lean_tc.get("elan") or "",
+            "lake": lean_tc.get("lake") or "",
             "lean4_module_count": len(lean_modules),
             "droid_llm_hunter": str(root / "tools" / "droid-llm-hunter" / "dlh.py")
             if (root / "tools" / "droid-llm-hunter" / "dlh.py").is_file()

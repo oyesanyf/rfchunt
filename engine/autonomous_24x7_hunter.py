@@ -879,6 +879,7 @@ class CycleOutcome:
     swarm_summary: Dict[str, Any] = field(default_factory=dict)
     memory_preflight: Dict[str, Any] = field(default_factory=dict)
     memory_reclaim: Dict[str, Any] = field(default_factory=dict)
+    formal_papers_audit: Dict[str, Any] = field(default_factory=dict)
     error: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -5020,6 +5021,23 @@ class Autonomous24x7Hunter:
                             eager_ctx=eager_ctx,
                         )
                     outcome.findings_discovered = len(raw_findings)
+
+                    if raw_findings:
+                        try:
+                            from engine.scan_accuracy_gate import ScanAccuracyGate
+
+                            _acc_cycle = ScanAccuracyGate.apply_to_findings(
+                                raw_findings,
+                                target_root=str(local_repo) if local_repo else None,
+                                policy_text=self.config.policy_text_override,
+                                scan_profile=self.config.scan_profile,
+                            )
+                            raw_findings = list(_acc_cycle.get("findings") or raw_findings)
+                            _acc_sum = _acc_cycle.get("summary") or {}
+                            if isinstance(_acc_sum.get("formal_papers_audit"), dict):
+                                outcome.formal_papers_audit = dict(_acc_sum["formal_papers_audit"])
+                        except Exception:
+                            pass
 
                     # ------------------------------------------------------------------
                     # PHASE 4: FP Guard, Cross-Cycle Dedup & Zero-Violation Gate (Lossless)

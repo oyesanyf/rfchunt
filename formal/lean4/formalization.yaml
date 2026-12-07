@@ -1,0 +1,89 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathlib-initiative/formalization.yaml/main/schema/formalization.schema.json
+# formalization.yaml (v0.4): repo-root metadata for RFCHunt's Lean 4 & PaperLib suite.
+
+version: "v0.4"
+
+project:
+  name: "RFCHuntFormal"
+  description: >-
+    Machine-checked Lean 4 v4.36.0 security invariant specifications (11 core
+    RFCHunt modules covering epistemic promotion, Z3 proof-oracle gating,
+    multi-language evidence verification, RFC 9112 HTTP framing, RFC 6962
+    Merkle audit logs, Cedar-style authorization, replicator containment,
+    ROGUE-AI guardrails, ART reward caps, and trusted closure) paired with the
+    zero-Mathlib adapted PaperLib.Meta audit, linter, and megatheorem suite.
+  authors:
+    - "femi oyesanya"
+  license: "Apache-2.0"
+
+sources:
+  - title: "On the Security of Public Key Protocols"
+    authors:
+      - "Danny Dolev"
+      - "Andrew C. Yao"
+    type: "article"
+    relationship: "adapts"
+    year: 1983
+    doi: "10.1109/TIT.1983.1056650"
+    url: "https://doi.org/10.1109/TIT.1983.1056650"
+    note: >-
+      Dolev-Yao symbolic protocol channel adversary model formalized in
+      ProofOracleInvariants.lean and engine/proof_oracle_suite.py.
+  - title: "HTTP/1.1 (RFC 9112)"
+    authors:
+      - "Roy T. Fielding"
+      - "Mark Nottingham"
+      - "Julian Reschke"
+    type: "other"
+    relationship: "formalizes"
+    year: 2022
+    doi: "10.17487/RFC9112"
+    url: "https://www.rfc-editor.org/rfc/rfc9112"
+    note: >-
+      RFC 9112 Section 6.3 Content-Length / Transfer-Encoding strict framing
+      disambiguation invariants formalized in HttpFramingInvariants.lean.
+
+related_formalizations:
+  - id: "https://github.com/google-deepmind/formal-papers"
+    relationship: "adapts"
+
+automation:
+  methods:
+    - method: "agent"
+      models:
+        - "Claude Opus / Gemini"
+      tool_setup: "Lean 4 v4.36.0 + Lake + adapted PaperLib.Meta audit suite"
+
+status:
+  scope: >-
+    Gating specifications, epistemic promotion invariants, authorization/SSRF
+    boundaries, RFC framing/Merkle invariants, and PaperLib.Meta audit gates.
+  axioms:
+    - "propext"
+    - "Classical.choice"
+    - "Quot.sound"
+  sorry_count: 0
+  sorry_in_definitions: 0
+  main_results:
+    - declaration: "RFCHunt.Epistemic.llm_without_independent_oracle_never_proven_runtime"
+      file: "EpistemicPromotionInvariants.lean"
+      sorry_count: 0
+    - declaration: "RFCHunt.ProofOracle.sat_witness_without_runtime_never_proven_runtime"
+      file: "ProofOracleInvariants.lean"
+      sorry_count: 0
+    - declaration: "RFCHunt.EvidenceVerifier.non_reproduction_stays_unresolved"
+      file: "EvidenceVerifierInvariants.lean"
+      sorry_count: 0
+    - declaration: "RFCHunt.TrustedClosure.llm_only_never_promotes_proven"
+      file: "TrustedClosure.lean"
+      sorry_count: 0
+
+fidelity:
+  divergences: >-
+    The 11 RFCHunt invariant modules depend strictly on standard foundational
+    Lean axioms ({propext, Classical.choice, Quot.sound}) with zero sorry and
+    zero custom axioms. External cryptographic hardness assumptions live
+    strictly in PaperLib.Security.CryptographicPillars via megatheorem.
+
+review:
+  status: "agent-reviewed"

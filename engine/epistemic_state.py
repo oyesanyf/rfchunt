@@ -60,6 +60,11 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "z3_bitvec_bounds",
     "z3_dolev_yao",
     "lean4_kernel",
+    "formal_papers_source_audit",
+    "formal_papers_axioms",
+    "formal_papers_kernel_check",
+    "formal_papers_module_system",
+    "formal_papers_linter",
     "runtime_poe_container",
     "runtime_poe_local_sandbox",
     "runtime_3trial_wire",
@@ -318,9 +323,11 @@ class StatusJustification:
     missing_evidence: List[str] = field(default_factory=list)
     independent_oracles: List[str] = field(default_factory=list)
     correlated_oracles: List[str] = field(default_factory=list)
+    axiom_dependencies: List[str] = field(default_factory=list)
+    megatheorem_dependencies: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "epistemic_status": str(self.epistemic_status),
             "satisfied_checks": _dedupe_str_list(self.satisfied_checks),
             "failed_checks": _dedupe_str_list(self.failed_checks),
@@ -328,6 +335,11 @@ class StatusJustification:
             "independent_oracles": _dedupe_str_list(self.independent_oracles),
             "correlated_oracles": _dedupe_str_list(self.correlated_oracles),
         }
+        if self.axiom_dependencies:
+            out["axiom_dependencies"] = _dedupe_str_list(self.axiom_dependencies)
+        if self.megatheorem_dependencies:
+            out["megatheorem_dependencies"] = _dedupe_str_list(self.megatheorem_dependencies)
+        return out
 
 
 def map_legacy_label_to_epistemic(label: Any, *, poe_level: int = 0, has_independent_oracle: bool = False) -> str:
@@ -435,6 +447,8 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
             indep.append(po_oid)
     if finding.get("lean4_verified") or "lean4" in scanner_l:
         indep.append("lean4_kernel")
+    if "formalpapers" in scanner_l or "formal_papers" in scanner_l:
+        indep.append("formal_papers_source_audit")
     _v_mode = str(finding.get("verification_mode") or "").strip().lower()
     if str(finding.get("poe_verification_status") or "").lower() == "verified" or (
         int(finding.get("poe_level") or 0) >= 3
@@ -514,6 +528,17 @@ def derive_epistemic_status(
     indep, corr = _extract_oracles_from_finding(finding)
 
     existing_j = finding.get("status_justification") if isinstance(finding.get("status_justification"), dict) else {}
+    fp_val = finding.get("formal_papers_validation") if isinstance(finding.get("formal_papers_validation"), dict) else {}
+    axiom_deps: List[str] = _dedupe_str_list(
+        list(existing_j.get("axiom_dependencies") or [])
+        + list(finding.get("axiom_dependencies") or [])
+        + list(fp_val.get("axiom_dependencies") or [])
+    )
+    mega_deps: List[str] = _dedupe_str_list(
+        list(existing_j.get("megatheorem_dependencies") or [])
+        + list(finding.get("megatheorem_dependencies") or [])
+        + list(fp_val.get("megatheorem_dependencies") or [])
+    )
     satisfied: List[str] = list(existing_j.get("satisfied_checks") or [])
     failed: List[str] = list(existing_j.get("failed_checks") or [])
     missing: List[str] = list(existing_j.get("missing_evidence") or [])
@@ -765,6 +790,8 @@ def derive_epistemic_status(
         ),
         independent_oracles=indep_clean,
         correlated_oracles=corr_clean,
+        axiom_dependencies=axiom_deps,
+        megatheorem_dependencies=mega_deps,
     ).to_dict()
 
 
@@ -836,6 +863,21 @@ def attach_epistemic_metadata(
     j["satisfied_checks"] = _dedupe_str_list(j.get("satisfied_checks") or [])
     j["failed_checks"] = _dedupe_str_list(j.get("failed_checks") or [])
     j["missing_evidence"] = _dedupe_str_list(j.get("missing_evidence") or [])
+    fp_val = finding.get("formal_papers_validation") if isinstance(finding.get("formal_papers_validation"), dict) else {}
+    ax_deps = _dedupe_str_list(
+        list(j.get("axiom_dependencies") or [])
+        + list(finding.get("axiom_dependencies") or [])
+        + list(fp_val.get("axiom_dependencies") or [])
+    )
+    if ax_deps:
+        j["axiom_dependencies"] = ax_deps
+    mg_deps = _dedupe_str_list(
+        list(j.get("megatheorem_dependencies") or [])
+        + list(finding.get("megatheorem_dependencies") or [])
+        + list(fp_val.get("megatheorem_dependencies") or [])
+    )
+    if mg_deps:
+        j["megatheorem_dependencies"] = mg_deps
 
     finding["epistemic_status"] = ep
     finding["status_justification"] = j

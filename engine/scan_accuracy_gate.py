@@ -589,6 +589,16 @@ class ScanAccuracyGate:
         actionable_cnt = tier_counts[TIER_HIGH_ACCURACY_VERIFIED] + tier_counts[TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF]
         noise_filtered_cnt = tier_counts[TIER_HARDENING_OR_NON_BOUNDARY] + tier_counts[TIER_REFUTED_INACCURATE]
 
+        from engine.formal_papers_bridge import validate_findings_with_formal_papers
+
+        fp_res = validate_findings_with_formal_papers(
+            evaluated,
+            target_root=target_root,
+            scan_profile=summary_profile,
+        )
+        evaluated = fp_res["findings"]
+        fp_audit = fp_res["formal_papers_audit"]
+
         return {
             "findings": evaluated,
             "summary": {
@@ -601,8 +611,85 @@ class ScanAccuracyGate:
                 "non_boundary_or_refuted_count": noise_filtered_cnt,
                 "parser_spec_hardening_count": parser_spec_hardening_cnt,
                 "asset_scope_verdict": asset_verdict.to_dict() if asset_verdict else None,
+                "formal_papers_audit": fp_audit,
+                "axiom_dependencies": list(fp_audit.get("axiom_dependencies") or []),
             },
         }
+
+
+def validate_tool_output_with_formal_papers(
+    payload: Any,
+    *,
+    target_root: Optional[str] = None,
+    reports_dir: Optional[Path] = None,
+    scan_profile: Optional[str] = None,
+    program_meta: Optional[Dict[str, Any]] = None,
+    policy_text: str = "",
+    tool_name: str = "",
+) -> Dict[str, Any]:
+    """
+    Unified zero-shortcut wrapper routing any standalone tool / CLI / MCP output
+    through `ScanAccuracyGate` + `google-deepmind/formal-papers` validation.
+    Preserves `dropped_count == 0`, strict `general` vs `hackerone` profile
+    isolation, `PROVEN_STATIC_INVARIANT` ceiling, and explicit `axiom_dependencies`.
+    """
+    from engine.formal_papers_bridge import run_formal_papers_audits, validate_findings_with_formal_papers
+
+    out: Dict[str, Any] = dict(payload) if isinstance(payload, dict) else {"findings": list(payload or [])}
+    list_key: Optional[str] = None
+    raw_items: List[Dict[str, Any]] = []
+    for cand_key in ("findings", "vulnerabilities", "results"):
+        val = out.get(cand_key)
+        if isinstance(val, list) and all(isinstance(x, dict) for x in val):
+            list_key = cand_key
+            raw_items = list(val)
+            break
+
+    eff_target = target_root or str(out.get("target_path") or out.get("target") or out.get("project_path") or ".")
+    audit_cache = None
+    if reports_dir is not None or not os.path.exists(eff_target):
+        audit_cache = run_formal_papers_audits(
+            eff_target if os.path.exists(eff_target) else ".",
+            reports_dir=reports_dir,
+        )
+
+    if list_key is not None:
+        gated = ScanAccuracyGate.apply_to_findings(
+            raw_items,
+            target_root=eff_target if os.path.exists(eff_target) else None,
+            program_meta=program_meta,
+            policy_text=policy_text,
+            scan_profile=scan_profile,
+        )
+        out[list_key] = gated["findings"]
+        summary = gated["summary"]
+    else:
+        resolved_prof = resolve_scan_profile(scan_profile, program_meta=program_meta, policy_text=policy_text)
+        fp_only = validate_findings_with_formal_papers(
+            [],
+            target_root=eff_target if os.path.exists(eff_target) else None,
+            reports_dir=reports_dir,
+            scan_profile=resolved_prof,
+            audit_cache=audit_cache,
+        )
+        fp_audit = fp_only["formal_papers_audit"]
+        summary = {
+            "scan_profile": resolved_prof,
+            "hackerone_gates_applied": resolved_prof == SCAN_PROFILE_HACKERONE,
+            "total_evaluated": 0,
+            "dropped_count": 0,
+            "formal_papers_audit": fp_audit,
+            "axiom_dependencies": list(fp_audit.get("axiom_dependencies") or []),
+        }
+
+    fp_summary = summary.get("formal_papers_audit") or {}
+    out["formal_papers_audit"] = fp_summary
+    out["axiom_dependencies"] = list(fp_summary.get("axiom_dependencies") or [])
+    out["scan_accuracy_summary"] = summary
+    out["dropped_count"] = 0
+    if tool_name and "tool_name" not in out:
+        out["tool_name"] = tool_name
+    return out
 
 
 __all__ = [
@@ -615,4 +702,5 @@ __all__ = [
     "TIER_HIGH_ACCURACY_VERIFIED",
     "TIER_REFUTED_INACCURATE",
     "resolve_scan_profile",
+    "validate_tool_output_with_formal_papers",
 ]

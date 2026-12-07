@@ -258,6 +258,22 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
         "docker_required": False,
         "description": "PHP Psalm static type & taint analyzer (static triage only; findings still require runtime validation)",
     },
+    "formal_papers_lean_core": {
+        "min_total_ram_gb": 4.0,
+        "min_free_ram_gb": 0.5,
+        "min_cpu_cores": 1,
+        "min_free_disk_gb": 0.5,
+        "docker_required": False,
+        "description": "Zero-Mathlib Lean 4 v4.36.0 core + adapted PaperLib.Meta audit executables (axioms, kernel-check, module-system, pure-Lean runLinter)",
+    },
+    "formal_papers_mathlib_cache": {
+        "min_total_ram_gb": 11.5,
+        "min_free_ram_gb": 3.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 10.0,
+        "docker_required": False,
+        "description": "Full google-deepmind/formal-papers Mathlib/TauCeti/PaperLib prebuilt .olean cache verification (never compiled from source on <=8 GB RAM)",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
@@ -653,10 +669,13 @@ class RuntimeCapabilityProbe:
         pyrit_installed = bool(importlib.util.find_spec("pyrit") is not None)
         trivy_db_ok = _trivy_vuln_db_cached()
         z3_ok = bool(importlib.util.find_spec("z3") is not None)
-        from engine.formal_verifier import find_lean4_binary
+        from engine.formal_verifier import discover_lean4_toolchain
 
-        lean4_bin = find_lean4_binary(prov.repo_root)
-        binaries["lean4"] = str(lean4_bin) if lean4_bin else None
+        lean_tc = discover_lean4_toolchain(prov.repo_root)
+        lean4_bin = lean_tc.get("lean")
+        binaries["lean4"] = lean4_bin
+        binaries["elan"] = lean_tc.get("elan")
+        binaries["lake"] = lean_tc.get("lake")
 
         bb_ti_dir = prov.bumblebee_root / "threat_intel"
         bb_catalogs = len(list(bb_ti_dir.glob("*.json"))) if bb_ti_dir.is_dir() else 0
@@ -3222,6 +3241,8 @@ class ArtexNativeAdapter:
                 "chains": norm_findings,
                 "total_findings": len(norm_findings),
                 "findings": norm_findings,
+                "formal_papers_audit": cycle_res.get("formal_papers_audit") or {},
+                "axiom_dependencies": list(cycle_res.get("axiom_dependencies") or []),
                 "report_files": cycle_res.get("report_files") or {},
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
@@ -3271,12 +3292,25 @@ class Lean4FormalVerifierAdapter:
     ) -> Dict[str, Any]:
         from engine.formal_verifier import Lean4FormalVerifier
 
-        return Lean4FormalVerifier.verify_suite(
+        res = Lean4FormalVerifier.verify_suite(
             target_path,
             reports_dir=reports_dir,
             findings_count=findings_count,
             use_native_binary=use_native_binary,
         )
+        if isinstance(res, dict) and "formal_papers_audit" not in res:
+            try:
+                from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+                res = validate_tool_output_with_formal_papers(
+                    res,
+                    target_root=target_path,
+                    reports_dir=reports_dir,
+                    tool_name="lean4_formal_verifier",
+                )
+            except Exception:
+                pass
+        return res
 
 
 class StrideThreatModelAdapter:
@@ -4463,6 +4497,8 @@ class EnsembleOrchestrator:
             "accounting_proof": accounting_proof,
             "epistemic_summary": epistemic_summary,
             "scan_accuracy_summary": scan_accuracy_summary,
+            "formal_papers_audit": scan_accuracy_summary.get("formal_papers_audit") or {},
+            "axiom_dependencies": list(scan_accuracy_summary.get("axiom_dependencies") or []),
             "native_binary_summary": ensemble_run.get("native_binary_summary") or {},
             "runtime_capabilities": ensemble_run.get("runtime_capabilities") or {},
             "planner": ensemble_run.get("planner") or {},
@@ -4535,6 +4571,8 @@ class EnsembleOrchestrator:
             "accounting_proof": accounting_proof,
             "epistemic_summary": epistemic_summary,
             "scan_accuracy_summary": scan_accuracy_summary,
+            "formal_papers_audit": scan_accuracy_summary.get("formal_papers_audit") or {},
+            "axiom_dependencies": list(scan_accuracy_summary.get("axiom_dependencies") or []),
             "consensus_clusters": consensus["consensus_clusters"],
             "attack_chaining": ens_attack_chaining,
             "chains_synthesized": len(preserved_chains),

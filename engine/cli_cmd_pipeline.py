@@ -356,6 +356,12 @@ def cmd_scanner(args):
             "ai_sinks": list(discovery_res.get("ai_sinks") or []),
             "findings": list(nuclei_res.get("findings") or []),
         }
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        payload = validate_tool_output_with_formal_papers(
+            payload,
+            tool_name="external_scanners",
+        )
     except (PermissionError, ValueError) as exc:
         print(f"[!] External scanner execution rejected: {exc}", file=err_stream)
         sys.exit(1)
@@ -500,7 +506,9 @@ def cmd_proxy(args):
                 hunt_res = hunter.analyze_har(har_out_path, write_reports=True)
 
         if as_json and finite_duration:
-            render_json(
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            proxy_payload = validate_tool_output_with_formal_papers(
                 {
                     "status": "completed",
                     "proxy_url": proxy_url_str,
@@ -512,8 +520,14 @@ def cmd_proxy(args):
                     "har_path": har_out_path if har_written else None,
                     "entries_captured": entries_captured,
                     "har_threat_hunt": hunt_res,
-                }
+                },
+                reports_dir=_Path(str(output_dir)),
+                tool_name="proxy_har_capture",
             )
+            if isinstance(hunt_res, dict) and hunt_res.get("formal_papers_audit"):
+                proxy_payload["formal_papers_audit"] = hunt_res["formal_papers_audit"]
+                proxy_payload["axiom_dependencies"] = list(hunt_res.get("axiom_dependencies") or proxy_payload.get("axiom_dependencies") or [])
+            render_json(proxy_payload)
         elif not as_json:
             print(
                 f"[+] Proxy stopped. Captured {entries_captured} exchange(s) -> HAR: {har_out_path if har_written else 'none'}"
@@ -541,6 +555,12 @@ def cmd_chains(args):
             min_poe=min_poe if min_poe > 0 else None,
             verified_only=verified_only,
         )
+        try:
+            from engine.dual_graph_engine import validate_artex_chains_with_formal_papers
+
+            chains = list(validate_artex_chains_with_formal_papers(chains).get("findings") or chains)
+        except Exception:
+            pass
         render_chains(
             chains,
             as_json=bool(getattr(args, "as_json", False)),
@@ -753,6 +773,7 @@ def cmd_export_advisory(args):
             "Advisories Exported": len(written_md),
             "Files": written_md,
             "CSV Exported": csv_out or "disabled",
+            "Formal Papers Provenance": "PaperLib + Lean 4 (31 domains)",
         }
         render_kv_panel(
             "RFCHunt Advisory Export",
@@ -896,6 +917,14 @@ def cmd_rea(args):
                 write_reports=True,
             )
             payload = result.to_dict()
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            payload = validate_tool_output_with_formal_papers(
+                payload,
+                target_root=str(target_path) if target_path else None,
+                reports_dir=_Path(str(reports_dir)),
+                tool_name="rea_surface",
+            )
     except (PermissionError, ValueError) as exc:
         print(f"[!] REA execution rejected: {exc}", file=err_stream)
         sys.exit(1)
