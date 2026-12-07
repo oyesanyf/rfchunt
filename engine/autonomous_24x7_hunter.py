@@ -53,6 +53,8 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+import urllib.error
+import urllib.parse
 
 from engine.draft_triager import (
     DraftTriageResult,
@@ -94,9 +96,47 @@ VALID_DELIVERY_MODES: Tuple[str, ...] = ("api", "browser")
 
 _RL_VIOLATION_NOTICE_RX = re.compile(
     r"(?:cool[- ]?off|submission\s+limit|rate[- ]?limit|temporar(?:ily|y)\s+(?:suspended|restricted|blocked)|"
-    r"signal\s+(?:requirement|restriction)|code\s+of\s+conduct\s+violation|policy\s+violation|"
+    r"code\s+of\s+conduct\s+violation|policy\s+violation|"
     r"account\s+(?:suspended|restricted|banned|jailed|cool[- ]?off)|violation\s+(?:detected|warning|notice))",
     re.IGNORECASE,
+)
+
+_H1_CREDENTIAL_KEYS: Tuple[str, ...] = ("HACKERONE_API_USERNAME", "HACKERONE_API_TOKEN")
+
+_PAUSED_SUBMISSION_STATES: frozenset[str] = frozenset(
+    {"paused", "disabled", "closed", "archived", "soft_launched", "soft-launched"}
+)
+
+_SIGNAL_REQUIREMENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"signal\s+(?:requirement|threshold|minimum|score)\s*(?:not\s+met|is\s+not\s+met|unmet|failed|required|exceeds|above)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:your|researcher)\s+signal\s+(?:does\s+not\s+meet|is\s+(?:too\s+low|below))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:minimum|required)\s+signal\s+(?:is\s+not\s+met|not\s+met|required|of\s+[-+]?\d)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bsignal_requirement(?:_not_met)?\b", re.IGNORECASE),
+    re.compile(r"\binsufficient\s+signal\b", re.IGNORECASE),
+)
+
+_PROGRAM_PAUSED_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:program|team|campaign)\s+(?:is\s+)?(?:currently\s+)?(?:paused|closed|disabled|archived|inactive|soft[- ]launched)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:submissions?\s+(?:are|is)\s+(?:currently\s+)?(?:paused|closed|disabled)|not\s+accepting\s+(?:new\s+)?submissions?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\"submission_state\"\s*:\s*\"(?:paused|disabled|closed|archived|soft_launched)\"",
+        re.IGNORECASE,
+    ),
 )
 
 _DURATION_RX = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)?\s*$", re.IGNORECASE)
@@ -431,6 +471,169 @@ def _parse_iso_ts(raw: str) -> Optional[float]:
         return None
 
 
+def _is_offline_env() -> bool:
+    return str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() in ("1", "true", "yes")
+
+
+def _normalize_program_handle(handle: Any) -> str:
+    return str(handle or "").strip().lower()
+
+
+def _sanitize_clean_handle(handle: Any) -> str:
+    clean = _normalize_program_handle(handle)
+    if not clean:
+        return ""
+    if "/" in clean or "\\" in clean or ".." in clean or not re.fullmatch(r"[a-z0-9._-]+", clean):
+        return ""
+    return clean
+
+
+def _extract_payload_or_exc_text(payload_or_exc: Any) -> str:
+    """
+    Extracts text from dicts, strings, or exceptions. For `HTTPError` / `.read()` streams,
+    reads the one-shot body stream at most once and caches `_rfchunt_cached_body` so later
+    error formatting or inspection never loses the body.
+    """
+    if payload_or_exc is None:
+        return ""
+    if isinstance(payload_or_exc, dict):
+        return json.dumps(payload_or_exc, default=str)
+    if isinstance(payload_or_exc, str):
+        return payload_or_exc
+
+    parts: List[str] = [str(payload_or_exc)]
+    cached = getattr(payload_or_exc, "_rfchunt_cached_body", None)
+    if cached is not None:
+        body_str = cached.decode("utf-8", errors="replace") if isinstance(cached, (bytes, bytearray)) else str(cached)
+        if body_str:
+            parts.append(body_str)
+    elif hasattr(payload_or_exc, "read") and callable(payload_or_exc.read):
+        try:
+            raw_body = payload_or_exc.read()
+        except Exception:
+            raw_body = b""
+        body_str = (
+            raw_body.decode("utf-8", errors="replace")
+            if isinstance(raw_body, (bytes, bytearray))
+            else str(raw_body or "")
+        )
+        try:
+            setattr(payload_or_exc, "_rfchunt_cached_body", body_str)
+        except Exception:
+            pass
+        if body_str:
+            parts.append(body_str)
+    return " ".join(p for p in parts if p)
+
+
+def detect_signal_or_paused_program(payload_or_exc: Any) -> Optional[str]:
+    """
+    Pure classifier for HackerOne program Signal-Requirement gates and Paused/Closed
+    program states. Requires an explicit Signal/Paused body pattern or `submission_state`;
+    bare HTTP status codes (400/403/404/422) without matching content return None.
+    """
+    if payload_or_exc is None:
+        return None
+    if isinstance(payload_or_exc, dict):
+        state_cands: List[Any] = [payload_or_exc.get("submission_state")]
+        attrs = payload_or_exc.get("attributes")
+        if isinstance(attrs, dict):
+            state_cands.append(attrs.get("submission_state"))
+        data_obj = payload_or_exc.get("data")
+        if isinstance(data_obj, dict):
+            d_attrs = data_obj.get("attributes")
+            if isinstance(d_attrs, dict):
+                state_cands.append(d_attrs.get("submission_state"))
+        for st_val in state_cands:
+            if str(st_val or "").strip().lower() in _PAUSED_SUBMISSION_STATES:
+                return "program_paused_or_closed"
+
+    text = _extract_payload_or_exc_text(payload_or_exc)
+    if not text:
+        return None
+    for rx in _SIGNAL_REQUIREMENT_PATTERNS:
+        if rx.search(text):
+            return "signal_requirement_not_met"
+    for rx in _PROGRAM_PAUSED_PATTERNS:
+        if rx.search(text):
+            return "program_paused_or_closed"
+    return None
+
+
+def validate_github_clone_url(url: str) -> str:
+    """
+    Strictly validates and canonicalizes an HTTPS GitHub clone URL
+    (`https://github.com/<owner>/<repo>`). Rejects non-HTTPS schemes, non-github.com hosts,
+    userinfo (`@`), ports, queries, fragments, whitespace/control chars, flag injection (`-...`),
+    and path/percent-encoded traversal (`..`, `%2e`, `%2f`, `%5c`).
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("Empty GitHub clone URL.")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        raise ValueError(f"Unsafe whitespace or control characters in GitHub URL: {url!r}")
+    if "@" in raw or "\\" in raw:
+        raise PermissionError(f"Refusing GitHub URL with userinfo or backslash: {url!r}")
+    if re.search(r"%(?:2e|2f|5c)", raw, re.IGNORECASE):
+        raise ValueError(f"Refusing percent-encoded traversal/separator in GitHub URL: {url!r}")
+
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+        raise PermissionError(f"Refusing non-https://github.com/ clone URL: {url!r}")
+    if (
+        parsed.port is not None
+        or parsed.username
+        or parsed.password
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise PermissionError(f"Refusing GitHub URL with port/userinfo/query/fragment: {url!r}")
+
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) != 2:
+        raise ValueError(f"Expected https://github.com/<owner>/<repo>, got: {url!r}")
+    for seg in parts:
+        if seg in (".", "..") or ".." in seg or seg.startswith("-"):
+            raise ValueError(f"Unsafe path segment or flag injection in GitHub URL: {url!r}")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", seg):
+            raise ValueError(f"Invalid characters in GitHub URL path segment: {url!r}")
+
+    owner = parts[0]
+    repo_part = parts[1]
+    repo_slug = repo_part[:-4] if repo_part.lower().endswith(".git") else repo_part
+    if not repo_slug or repo_slug in (".", "..") or ".." in repo_slug or repo_slug.startswith("-"):
+        raise ValueError(f"Invalid repository slug in GitHub URL: {url!r}")
+    return f"https://github.com/{owner}/{repo_slug}"
+
+
+def _parse_env_local_value(raw_val: str) -> str:
+    """Parses a single `.env.local` RHS value, unwrapping matching quotes and stripping inline comments."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        buf: List[str] = []
+        i = 1
+        closed = False
+        while i < len(s):
+            ch = s[i]
+            if q == '"' and ch == "\\" and i + 1 < len(s):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                closed = True
+                break
+            buf.append(ch)
+            i += 1
+        if closed:
+            return "".join(buf).strip()
+        return re.sub(r"\s+#.*$", "", s[1:]).strip()
+    return re.sub(r"\s+#.*$", "", s).strip()
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -452,6 +655,11 @@ class Autonomous24x7Config:
 
     # Hunt targets & surfaces
     programs: List[str] = field(default_factory=list)
+    fallback_programs: List[str] = field(default_factory=list)
+    auto_rotate_on_signal_block: bool = True
+    auto_clone_targets: bool = False
+    program_repo_urls: Dict[str, List[str]] = field(default_factory=dict)
+    env_local_path: Optional[str] = None
     local_repos: List[str] = field(default_factory=list)
     targets_dir: Optional[str] = None
     har_watch_dir: Optional[str] = None
@@ -571,6 +779,42 @@ class Autonomous24x7Config:
         )
         if self.violation_cooldown_sec is not None:
             self.violation_cooldown_sec = max(0.0, float(self.violation_cooldown_sec))
+        self.programs = list(
+            dict.fromkeys(_normalize_program_handle(p) for p in (self.programs or []) if _normalize_program_handle(p))
+        )
+        self.fallback_programs = list(
+            dict.fromkeys(
+                _normalize_program_handle(p)
+                for p in (self.fallback_programs or [])
+                if _normalize_program_handle(p)
+            )
+        )
+        self.auto_rotate_on_signal_block = bool(
+            True if self.auto_rotate_on_signal_block is None else self.auto_rotate_on_signal_block
+        )
+        self.auto_clone_targets = bool(self.auto_clone_targets)
+        self.env_local_path = (
+            str(self.env_local_path).strip()
+            if self.env_local_path is not None and str(self.env_local_path).strip()
+            else None
+        )
+        norm_urls: Dict[str, List[str]] = {}
+        for raw_k, raw_v in (self.program_repo_urls or {}).items():
+            ck = _normalize_program_handle(raw_k)
+            if not ck:
+                continue
+            if isinstance(raw_v, str):
+                vals = [u.strip() for u in raw_v.split(",") if u.strip()]
+            elif isinstance(raw_v, (list, tuple, set)):
+                vals = [str(u).strip() for u in raw_v if str(u or "").strip()]
+            else:
+                vals = []
+            if vals:
+                bucket = norm_urls.setdefault(ck, [])
+                for u in vals:
+                    if u not in bucket:
+                        bucket.append(u)
+        self.program_repo_urls = norm_urls
 
     @property
     def effective_violation_cooldown_sec(self) -> float:
@@ -626,6 +870,11 @@ class CycleOutcome:
     rl_sync_status: str = ""
     submissions: List[Dict[str, Any]] = field(default_factory=list)
     blocked_drafts: List[Dict[str, Any]] = field(default_factory=list)
+    signal_blocked_programs: List[str] = field(default_factory=list)
+    signal_block_reason: str = ""
+    rotated_from_program: str = ""
+    rotated_to_program: str = ""
+    auto_cloned_repos: List[str] = field(default_factory=list)
     continuation_decision: Dict[str, Any] = field(default_factory=dict)
     swarm_summary: Dict[str, Any] = field(default_factory=dict)
     memory_preflight: Dict[str, Any] = field(default_factory=dict)
@@ -691,6 +940,7 @@ class Autonomous24x7StateStore:
                 violation_cooldown_until TEXT NOT NULL DEFAULT '',
                 violation_breaker_tripped INTEGER NOT NULL DEFAULT 0,
                 violation_breaker_reason TEXT NOT NULL DEFAULT '',
+                signal_blocked_programs_json TEXT NOT NULL DEFAULT '{}',
                 memory_tier TEXT NOT NULL DEFAULT 'standard',
                 last_reclaim_json TEXT NOT NULL DEFAULT '{}',
                 config_json TEXT NOT NULL DEFAULT '{}'
@@ -769,6 +1019,8 @@ class Autonomous24x7StateStore:
         }
         if "violation_cooldown_until" not in cols:
             conn.execute("ALTER TABLE daemon_state ADD COLUMN violation_cooldown_until TEXT NOT NULL DEFAULT ''")
+        if "signal_blocked_programs_json" not in cols:
+            conn.execute("ALTER TABLE daemon_state ADD COLUMN signal_blocked_programs_json TEXT NOT NULL DEFAULT '{}'")
         row = conn.execute("SELECT id FROM daemon_state WHERE id = 1").fetchone()
         if row is None:
             now = _utc_iso()
@@ -797,6 +1049,7 @@ class Autonomous24x7StateStore:
                 "violation_cooldown_until": "",
                 "violation_breaker_tripped": False,
                 "violation_breaker_reason": "",
+                "signal_blocked_programs": {},
                 "memory_tier": "auto",
                 "last_reclaim": {},
                 "config": {},
@@ -817,6 +1070,19 @@ class Autonomous24x7StateStore:
                     d["config"] = json.loads(d.pop("config_json", "{}") or "{}")
                 except Exception:
                     d["config"] = {}
+                try:
+                    raw_sb = json.loads(d.pop("signal_blocked_programs_json", "{}") or "{}")
+                    d["signal_blocked_programs"] = (
+                        {
+                            _normalize_program_handle(k): v
+                            for k, v in raw_sb.items()
+                            if _normalize_program_handle(k) and isinstance(v, dict)
+                        }
+                        if isinstance(raw_sb, dict)
+                        else {}
+                    )
+                except Exception:
+                    d["signal_blocked_programs"] = {}
                 return d
 
     def update_state(self, **fields: Any) -> Dict[str, Any]:
@@ -839,6 +1105,7 @@ class Autonomous24x7StateStore:
                     "violation_cooldown_until",
                     "violation_breaker_tripped",
                     "violation_breaker_reason",
+                    "signal_blocked_programs_json",
                     "memory_tier",
                     "last_reclaim_json",
                     "config_json",
@@ -849,6 +1116,8 @@ class Autonomous24x7StateStore:
                         updates["last_reclaim_json"] = json.dumps(v or {})
                     elif k == "config":
                         updates["config_json"] = json.dumps(v or {})
+                    elif k == "signal_blocked_programs":
+                        updates["signal_blocked_programs_json"] = json.dumps(v or {})
                     elif k == "violation_breaker_tripped":
                         updates[k] = 1 if v else 0
                     elif k in allowed:
@@ -1371,7 +1640,18 @@ class Autonomous24x7Hunter:
         if self.config.swarm_mode and self.config.swarm_board_enabled:
             self._init_swarm_board()
         # Resume monotonic cycle numbering from persisted SQLite history without touching disk when DB does not exist
-        self._cycle_counter: int = int(self.state_store.get_state().get("cycles_completed") or 0)
+        init_state = self.state_store.get_state()
+        self._cycle_counter: int = int(init_state.get("cycles_completed") or 0)
+        self._program_eligibility_cache: Dict[str, Dict[str, Any]] = {}
+        self._signal_blocked_details: Dict[str, Dict[str, Any]] = {}
+        raw_sb_state = init_state.get("signal_blocked_programs")
+        if isinstance(raw_sb_state, dict):
+            for sb_k, sb_v in raw_sb_state.items():
+                clean_sb = _normalize_program_handle(sb_k)
+                if clean_sb and isinstance(sb_v, dict):
+                    self._signal_blocked_details[clean_sb] = dict(sb_v)
+        self._last_env_local_hash: Optional[str] = None
+        self._env_local_loaded_keys: set[str] = set()
         self._ephemeral_cycle_cache: List[Any] = []
         self.memory_reclaimer.register_cache_clearer("autonomous_24x7_cycle_cache", self._clear_cycle_cache)
         if not self.config.dry_run:
@@ -1730,16 +2010,90 @@ class Autonomous24x7Hunter:
             loop_on = bool(getattr(self, "_loop_active", False))
         return bool(loop_on or (t is not None and t.is_alive()))
 
-    def reset_violation_breaker(self, reason: str = "operator_manual_reset") -> Dict[str, Any]:
+    @property
+    def signal_blocked_programs(self) -> List[str]:
+        return list(self._signal_blocked_details.keys())
+
+    def _has_configured_programs(self) -> bool:
+        return bool(self.config.programs or self.config.fallback_programs)
+
+    def _get_configured_primary_programs(self) -> List[str]:
+        return list(
+            dict.fromkeys(_normalize_program_handle(p) for p in self.config.programs if _normalize_program_handle(p))
+        )
+
+    def _get_configured_fallback_programs(self) -> List[str]:
+        return list(
+            dict.fromkeys(
+                _normalize_program_handle(p)
+                for p in self.config.fallback_programs
+                if _normalize_program_handle(p)
+            )
+        )
+
+    def _get_eligible_open_programs(self) -> List[str]:
+        blocked = set(self._signal_blocked_details.keys())
+        primaries = self._get_configured_primary_programs()
+        open_primaries = [p for p in primaries if p not in blocked]
+        if open_primaries:
+            return open_primaries
+        if not self.config.auto_rotate_on_signal_block:
+            return []
+        fallbacks = self._get_configured_fallback_programs()
+        return [p for p in fallbacks if p not in blocked]
+
+    def _record_signal_blocked_program(
+        self,
+        program_handle: str,
+        *,
+        reason: str,
+        source: str = "api_submit",
+    ) -> None:
+        clean = _normalize_program_handle(program_handle)
+        if not clean:
+            return
+        entry = {
+            "reason": str(reason or "signal_requirement_not_met"),
+            "blocked_at": _utc_iso(self._clock()),
+            "source": str(source or "runtime"),
+        }
+        self._signal_blocked_details[clean] = entry
+        self._program_eligibility_cache[clean] = {
+            "eligible": False,
+            "reason": entry["reason"],
+            "source": entry["source"],
+        }
+        if not self.config.dry_run:
+            self.state_store.update_state(signal_blocked_programs=dict(self._signal_blocked_details))
+
+    def clear_signal_blocked_programs(self, reason: str = "operator_manual_reset") -> Dict[str, Any]:
+        """Clears persisted Signal-blocked / paused-program records so programs can be re-evaluated."""
+        if self.config.dry_run:
+            return {"status": "dry_run_would_clear_signal_blocked_programs", "reason": reason}
+        self._signal_blocked_details.clear()
+        self._program_eligibility_cache.clear()
+        return self.state_store.update_state(signal_blocked_programs={})
+
+    def reset_violation_breaker(
+        self,
+        reason: str = "operator_manual_reset",
+        *,
+        clear_signal_blocks: bool = True,
+    ) -> Dict[str, Any]:
         """Explicitly clears a tripped violation circuit breaker after human review."""
         if self.config.dry_run:
             return {"status": "dry_run_would_reset_violation_breaker", "reason": reason}
-        return self.state_store.update_state(
-            violation_breaker_tripped=False,
-            violation_breaker_reason=f"cleared:{reason}",
-            violation_cooldown_until="",
-            state="IDLE",
-        )
+        update_kwargs: Dict[str, Any] = {
+            "violation_breaker_tripped": False,
+            "violation_breaker_reason": f"cleared:{reason}",
+            "violation_cooldown_until": "",
+            "state": "IDLE",
+        }
+        if clear_signal_blocks:
+            self._signal_blocked_details.clear()
+            self._program_eligibility_cache.clear()
+            update_kwargs["signal_blocked_programs"] = {}
+        return self.state_store.update_state(**update_kwargs)
 
     def _write_status_snapshot(self, extra: Optional[Dict[str, Any]] = None) -> None:
         if self.config.dry_run:
@@ -1801,7 +2155,143 @@ class Autonomous24x7Hunter:
             "slots_available_24h": max(0, slots_limit - slots_used),
         }
 
-    def _discover_repos_for_hunt(self) -> List[str]:
+    def _refresh_env_local_credentials(
+        self,
+        env_local_path: Optional[Union[str, Path]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Hot-reloads ONLY `HACKERONE_API_USERNAME` and `HACKERONE_API_TOKEN` from `.env.local`
+        into `self.porter.api_client` (and `os.environ` when not `dry_run`), tracking loaded
+        keys so deletions/comment-outs clear stale credentials without clobbering external
+        process env vars or ever logging/returning secret values.
+        """
+
+        def _classify_explicit(raw_val: Any) -> Tuple[bool, Optional[Path]]:
+            s = str(raw_val).strip()
+            if s.lower() in ("none", "disabled", "off"):
+                return True, None
+            return True, Path(s)
+
+        explicit_disabled = False
+        candidate: Optional[Path] = None
+        if env_local_path is not None and str(env_local_path).strip() != "":
+            _, candidate = _classify_explicit(env_local_path)
+            if candidate is None:
+                explicit_disabled = True
+        elif self.config.env_local_path is not None and str(self.config.env_local_path).strip() != "":
+            _, candidate = _classify_explicit(self.config.env_local_path)
+            if candidate is None:
+                explicit_disabled = True
+        elif os.environ.get("RFCHUNT_ENV_LOCAL") is not None and str(os.environ.get("RFCHUNT_ENV_LOCAL", "")).strip() != "":
+            _, candidate = _classify_explicit(os.environ.get("RFCHUNT_ENV_LOCAL"))
+            if candidate is None:
+                explicit_disabled = True
+        else:
+            cwd_p = Path.cwd() / ".env.local"
+            ws_p = Path(__file__).resolve().parent.parent / ".env.local"
+            if cwd_p.is_file():
+                candidate = cwd_p
+            elif ws_p.is_file():
+                candidate = ws_p
+
+        if explicit_disabled:
+            return {
+                "refreshed": False,
+                "path": None,
+                "credentials_configured": bool(self.porter.api_client.has_credentials),
+                "username_configured": bool(getattr(self.porter.api_client, "username", "")),
+                "token_configured": bool(getattr(self.porter.api_client, "api_token", "")),
+                "keys_updated": [],
+            }
+
+        keys_updated: List[str] = []
+        if candidate is None or not candidate.is_file():
+            for key in list(self._env_local_loaded_keys):
+                attr_name = "username" if key == "HACKERONE_API_USERNAME" else "api_token"
+                if not self.config.dry_run:
+                    os.environ.pop(key, None)
+                ext_val = (os.environ.get(key) or "").strip() if self.config.dry_run else ""
+                if str(getattr(self.porter.api_client, attr_name, "") or "") != ext_val:
+                    setattr(self.porter.api_client, attr_name, ext_val)
+                    keys_updated.append(key)
+            self._last_env_local_hash = None
+            self._env_local_loaded_keys.clear()
+            return {
+                "refreshed": bool(keys_updated),
+                "path": str(candidate) if candidate is not None else None,
+                "credentials_configured": bool(self.porter.api_client.has_credentials),
+                "username_configured": bool(getattr(self.porter.api_client, "username", "")),
+                "token_configured": bool(getattr(self.porter.api_client, "api_token", "")),
+                "keys_updated": keys_updated,
+            }
+
+        try:
+            raw_bytes = candidate.read_bytes()
+        except OSError:
+            return {
+                "refreshed": False,
+                "path": str(candidate),
+                "credentials_configured": bool(self.porter.api_client.has_credentials),
+                "username_configured": bool(getattr(self.porter.api_client, "username", "")),
+                "token_configured": bool(getattr(self.porter.api_client, "api_token", "")),
+                "keys_updated": [],
+            }
+
+        file_hash = hashlib.sha256(raw_bytes).hexdigest()
+        file_changed = self._last_env_local_hash is not None and file_hash != self._last_env_local_hash
+        raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+
+        parsed: Dict[str, str] = {}
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = re.match(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", stripped)
+            if not m:
+                continue
+            k, raw_v = m.group(1), m.group(2)
+            if k not in _H1_CREDENTIAL_KEYS:
+                continue
+            parsed[k] = _parse_env_local_value(raw_v)
+
+        for key in _H1_CREDENTIAL_KEYS:
+            attr_name = "username" if key == "HACKERONE_API_USERNAME" else "api_token"
+            val = parsed.get(key, "").strip()
+            if val:
+                env_cur = (os.environ.get(key) or "").strip()
+                owned_by_env_local = (not env_cur) or (key in self._env_local_loaded_keys)
+                if owned_by_env_local:
+                    if not self.config.dry_run and (not env_cur or file_changed or key in self._env_local_loaded_keys):
+                        os.environ[key] = val
+                    self._env_local_loaded_keys.add(key)
+                    eff_val = val
+                else:
+                    eff_val = env_cur
+            else:
+                if key in self._env_local_loaded_keys:
+                    self._env_local_loaded_keys.discard(key)
+                    if not self.config.dry_run:
+                        os.environ.pop(key, None)
+                    eff_val = (os.environ.get(key) or "").strip() if self.config.dry_run else ""
+                else:
+                    env_cur = (os.environ.get(key) or "").strip()
+                    eff_val = env_cur if env_cur else str(getattr(self.porter.api_client, attr_name, "") or "").strip()
+
+            if str(getattr(self.porter.api_client, attr_name, "") or "") != eff_val:
+                setattr(self.porter.api_client, attr_name, eff_val)
+                keys_updated.append(key)
+
+        self._last_env_local_hash = file_hash
+        return {
+            "refreshed": bool(keys_updated),
+            "path": str(candidate),
+            "credentials_configured": bool(self.porter.api_client.has_credentials),
+            "username_configured": bool(getattr(self.porter.api_client, "username", "")),
+            "token_configured": bool(getattr(self.porter.api_client, "api_token", "")),
+            "keys_updated": keys_updated,
+        }
+
+    def _collect_extra_repos_for_hunt(self) -> List[str]:
         extra_repos: List[str] = list(self.config.local_repos or [])
         if self.config.swarm_dispatch_config and Path(str(self.config.swarm_dispatch_config)).is_file():
             try:
@@ -1814,24 +2304,269 @@ class Autonomous24x7Hunter:
                         extra_repos.append(r_path)
             except Exception as exc:
                 logger.debug("Swarm dispatch YAML target import skipped: %s", exc)
-        return _discover_target_repos(extra_repos, self.config.targets_dir)
+        return extra_repos
 
-    def _select_cycle_targets(self, cycle_number: int) -> Tuple[str, Optional[str], Optional[str]]:
-        """Rotates round-robin across configured programs, local repos, and authorized target URLs."""
-        programs = [p.strip() for p in self.config.programs if str(p or "").strip()]
-        if not programs:
+    def _discover_repos_for_hunt(self, program_handle: Optional[str] = None) -> List[str]:
+        extra_repos = self._collect_extra_repos_for_hunt()
+        raw_targets_dir = self.config.targets_dir
+        if not raw_targets_dir or not str(raw_targets_dir).strip():
+            return _discover_target_repos(extra_repos, None)
+
+        t_root = Path(str(raw_targets_dir).strip())
+        if program_handle is None:
+            eligible = self._get_eligible_open_programs()
+            if eligible:
+                first_clean = _sanitize_clean_handle(eligible[0])
+                if first_clean and (t_root / first_clean).is_dir():
+                    return self._discover_repos_for_hunt(program_handle=first_clean)
+            return _discover_target_repos(extra_repos, str(t_root))
+
+        raw_prog_str = str(program_handle or "").strip()
+        if not raw_prog_str:
+            return _discover_target_repos(extra_repos, str(t_root))
+
+        clean_handle = _sanitize_clean_handle(raw_prog_str)
+        if not clean_handle:
+            logger.warning("Rejected unsafe program_handle during target discovery: %r", program_handle)
+            return _discover_target_repos(extra_repos, None)
+
+        prog_dir = (t_root / clean_handle).resolve(strict=False)
+        t_root_resolved = t_root.resolve(strict=False)
+        if not prog_dir.is_relative_to(t_root_resolved) or prog_dir == t_root_resolved:
+            return _discover_target_repos(extra_repos, None)
+
+        if prog_dir.is_dir() and not prog_dir.is_symlink():
+            if _is_repo_root_dir(prog_dir):
+                prog_repos = [str(prog_dir)]
+            else:
+                prog_repos = _discover_child_repos(prog_dir)
+            # Explicit per-program dir exists -> never fall back to targets_dir root if empty
+            return _discover_target_repos([*prog_repos, *extra_repos], None)
+
+        return _discover_target_repos(extra_repos, str(t_root))
+
+    def _maybe_auto_clone_program_targets(self, program_handle: str) -> List[str]:
+        """
+        Opt-in (`auto_clone_targets=True`) safe cloning of `https://github.com/<owner>/<repo>`
+        repositories into `targets_dir / <clean_handle> / <repo>`. Invoked ONLY inside
+        `run_once()` Phase 3; skipped when `dry_run=True` or `RFCHUNT_OFFLINE=1`.
+        """
+        if not self.config.auto_clone_targets or self.config.dry_run or not self.config.targets_dir:
+            return []
+        if _is_offline_env():
+            self._emit_progress(
+                "AUTO_CLONE_SKIPPED",
+                f"Skipped auto-clone for {program_handle} (reason=RFCHUNT_OFFLINE=1)",
+                program=program_handle,
+            )
+            return []
+
+        clean_handle = _sanitize_clean_handle(program_handle)
+        if not clean_handle:
+            return []
+
+        raw_urls: List[str] = []
+        for raw_k, raw_v in (self.config.program_repo_urls or {}).items():
+            if _normalize_program_handle(raw_k) == clean_handle:
+                if isinstance(raw_v, str):
+                    raw_urls.extend(u.strip() for u in raw_v.split(",") if u.strip())
+                elif isinstance(raw_v, (list, tuple, set)):
+                    raw_urls.extend(str(u).strip() for u in raw_v if str(u or "").strip())
+
+        if not raw_urls:
             try:
-                tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=True, limit=25)
-                programs = [str(p["handle"]) for p in tracked if p.get("handle")]
-            except Exception:
-                programs = []
-        selected_program = programs[(cycle_number - 1) % len(programs)] if programs else "autonomous-target"
+                tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=False, limit=200)
+                for row in tracked:
+                    if _normalize_program_handle(row.get("handle")) == clean_handle:
+                        for u in row.get("in_scope_repos") or []:
+                            su = str(u or "").strip()
+                            if su:
+                                raw_urls.append(su)
+            except Exception as exc:
+                logger.debug("Auto-clone ticket_store lookup failed for %s: %s", clean_handle, exc)
 
-        repos = self._discover_repos_for_hunt()
-        selected_repo = repos[(cycle_number - 1) % len(repos)] if repos else None
+        if not raw_urls and self.config.use_api and self.porter.api_client.has_credentials:
+            try:
+                camp = self.porter.api_client.fetch_campaign_scope(
+                    clean_handle,
+                    researcher_username=self.config.researcher_username,
+                )
+                for asset in getattr(camp, "in_scope_assets", None) or []:
+                    sa = str(asset or "").strip()
+                    if "github.com/" in sa.lower():
+                        raw_urls.append(sa)
+            except Exception as exc:
+                logger.debug("Auto-clone API scope lookup failed for %s: %s", clean_handle, exc)
 
+        dedup_urls = list(dict.fromkeys(raw_urls))
+        if not dedup_urls:
+            return []
+
+        dest_parent = (Path(str(self.config.targets_dir).strip()) / clean_handle).resolve(strict=False)
+        dest_parent.mkdir(parents=True, exist_ok=True)
+        cloned: List[str] = []
+        clone_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        for raw_url in dedup_urls:
+            try:
+                safe_url = validate_github_clone_url(raw_url)
+            except (PermissionError, ValueError) as val_exc:
+                logger.warning("Auto-clone rejected unsafe URL %r for %s: %s", raw_url, clean_handle, val_exc)
+                continue
+
+            repo_slug = safe_url.rsplit("/", 1)[-1]
+            clone_dst = (dest_parent / repo_slug).resolve(strict=False)
+            if not clone_dst.is_relative_to(dest_parent) or clone_dst == dest_parent:
+                logger.warning("Auto-clone destination escaped targets_dir for %s: %s", clean_handle, clone_dst)
+                continue
+            if clone_dst.exists():
+                continue
+
+            try:
+                proc = subprocess.run(
+                    ["git", "clone", "--depth", "1", "--no-tags", "--", safe_url, str(clone_dst)],
+                    stdin=subprocess.DEVNULL,
+                    env=clone_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120.0,
+                    shell=False,
+                    creationflags=_win_creation_flags(),
+                )
+                if proc.returncode == 0:
+                    cloned.append(str(clone_dst))
+                else:
+                    logger.warning(
+                        "Auto-clone failed for %s -> %s (rc=%s): %s",
+                        safe_url,
+                        clone_dst,
+                        proc.returncode,
+                        (proc.stderr or "")[:200],
+                    )
+            except Exception as clone_exc:
+                logger.warning("Auto-clone exception for %s: %s", safe_url, clone_exc)
+
+        return cloned
+
+    def _probe_program_api_eligibility(self, program_handle: str) -> Tuple[bool, str]:
+        clean = _normalize_program_handle(program_handle)
+        if not clean:
+            return True, ""
+        if clean in self._signal_blocked_details:
+            return False, str(self._signal_blocked_details[clean].get("reason") or "signal_requirement_not_met")
+        cached = self._program_eligibility_cache.get(clean)
+        if cached is not None:
+            return bool(cached.get("eligible", True)), str(cached.get("reason") or "")
+
+        if self.config.use_api and self.porter.api_client.has_credentials and not self.config.dry_run and not _is_offline_env():
+            try:
+                camp = self.porter.api_client.fetch_campaign_scope(
+                    clean,
+                    researcher_username=self.config.researcher_username,
+                )
+                sub_state = str(getattr(camp, "submission_state", "") or "").strip().lower()
+                if not sub_state and isinstance(camp, dict):
+                    sub_state = str(
+                        camp.get("submission_state")
+                        or ((camp.get("data") or {}).get("attributes") or {}).get("submission_state")
+                        or ""
+                    ).strip().lower()
+                if sub_state in _PAUSED_SUBMISSION_STATES:
+                    sig_reason = "program_paused_or_closed"
+                    self._record_signal_blocked_program(clean, reason=sig_reason, source="api_scope_probe")
+                    self._emit_progress(
+                        "SIGNAL_BLOCKED",
+                        f"Program {clean!r} submission_state={sub_state!r}; marking paused and rotating.",
+                        program=clean,
+                    )
+                    return False, sig_reason
+                if isinstance(camp, (dict, str)):
+                    sig_reason = detect_signal_or_paused_program(camp)
+                    if sig_reason:
+                        self._record_signal_blocked_program(clean, reason=sig_reason, source="api_scope_probe")
+                        self._emit_progress(
+                            "SIGNAL_BLOCKED",
+                            f"Program {clean!r} blocked by {sig_reason}; rotating.",
+                            program=clean,
+                        )
+                        return False, sig_reason
+                self._program_eligibility_cache[clean] = {"eligible": True, "reason": ""}
+            except Exception as exc:
+                sig_reason = detect_signal_or_paused_program(exc)
+                if sig_reason:
+                    self._record_signal_blocked_program(clean, reason=sig_reason, source="api_scope_probe_exc")
+                    self._emit_progress(
+                        "SIGNAL_BLOCKED",
+                        f"Program {clean!r} API probe blocked ({sig_reason}); rotating.",
+                        program=clean,
+                    )
+                    return False, sig_reason
+                logger.debug("Pre-scan API eligibility probe skipped for %s: %s", clean, exc)
+        return True, ""
+
+    def _resolve_eligible_program_for_cycle(
+        self,
+        cycle_number: int,
+        *,
+        probe_api: bool = True,
+    ) -> Tuple[str, bool, str]:
+        has_configured = self._has_configured_programs()
+        if has_configured:
+            max_tries = max(
+                1,
+                len(self._get_configured_primary_programs()) + len(self._get_configured_fallback_programs()) + 1,
+            )
+            for _ in range(max_tries):
+                eligible = self._get_eligible_open_programs()
+                if not eligible:
+                    return "", True, "no_eligible_open_programs"
+                cand = eligible[(cycle_number - 1) % len(eligible)]
+                if not probe_api:
+                    return cand, False, ""
+                ok, _ = self._probe_program_api_eligibility(cand)
+                if ok:
+                    return cand, False, ""
+            return "", True, "no_eligible_open_programs"
+
+        try:
+            tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=True, limit=25)
+            blocked = set(self._signal_blocked_details.keys())
+            programs = [
+                _normalize_program_handle(p["handle"])
+                for p in tracked
+                if _normalize_program_handle(p.get("handle")) and _normalize_program_handle(p.get("handle")) not in blocked
+            ]
+        except Exception:
+            programs = []
+        if not programs:
+            return "autonomous-target", False, ""
+        for _ in range(len(programs)):
+            blocked = set(self._signal_blocked_details.keys())
+            rem = [p for p in programs if p not in blocked]
+            if not rem:
+                return "", True, "no_eligible_open_programs"
+            cand = rem[(cycle_number - 1) % len(rem)]
+            if not probe_api:
+                return cand, False, ""
+            ok, _ = self._probe_program_api_eligibility(cand)
+            if ok:
+                return cand, False, ""
+        return "", True, "no_eligible_open_programs"
+
+    def _select_cycle_targets(
+        self,
+        cycle_number: int,
+        *,
+        probe_api: bool = True,
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        """Rotates round-robin across eligible open programs, per-program repos, and authorized target URLs."""
+        selected_program, no_elig, _ = self._resolve_eligible_program_for_cycle(cycle_number, probe_api=probe_api)
         urls = [str(u).strip() for u in self.config.target_urls if str(u or "").strip()]
         selected_url = urls[(cycle_number - 1) % len(urls)] if urls else None
+        if no_elig or not selected_program:
+            return "", None, selected_url
+
+        repos = self._discover_repos_for_hunt(program_handle=selected_program)
+        selected_repo = repos[(cycle_number - 1) % len(repos)] if repos else None
         return selected_program, selected_repo, selected_url
 
     def _select_cycle_targets_intelligent(
@@ -1840,12 +2575,14 @@ class Autonomous24x7Hunter:
         *,
         rl_priors: Optional[Dict[str, Any]] = None,
         now_ts: Optional[float] = None,
+        program_handle_override: Optional[str] = None,
     ) -> Tuple[str, Optional[str], Optional[str], Dict[str, Any]]:
         """
         Intelligent target selector for continuous 24/7 hunting:
-          1. Expands explicit repos + `--targets-dir` auto-discovered repositories.
-          2. Optionally refreshes git repos (`git pull --ff-only`, skipped offline).
-          3. Prioritizes:
+          1. Resolves eligible open primary/fallback program (skipping Signal-blocked/paused).
+          2. Expands explicit repos + per-program `--targets-dir` repositories.
+          3. Optionally refreshes git repos (`git pull --ff-only`, skipped offline).
+          4. Prioritizes:
              - Tier 1 (`unscanned_repo`): repos never scanned yet
              - Tier 2 (`new_commit_detected`): git repos whose HEAD changed since last scan
              - Tier 3 (`escalation_deep_audit`): repos with actionable findings not yet deep-audited at current commit
@@ -1853,19 +2590,33 @@ class Autonomous24x7Hunter:
              - Tier 5 (`all_repos_unchanged_idle`): all git repos unchanged & inside `unchanged_repo_cooldown_sec`
         """
         now = float(self._clock() if now_ts is None else now_ts)
-        programs = [p.strip() for p in self.config.programs if str(p or "").strip()]
-        if not programs:
-            try:
-                tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=True, limit=25)
-                programs = [str(p["handle"]) for p in tracked if p.get("handle")]
-            except Exception:
-                programs = []
-        selected_program = programs[(cycle_number - 1) % len(programs)] if programs else "autonomous-target"
-
         urls = [str(u).strip() for u in self.config.target_urls if str(u or "").strip()]
         selected_url = urls[(cycle_number - 1) % len(urls)] if urls else None
 
-        repos = self._discover_repos_for_hunt()
+        if program_handle_override is not None:
+            selected_program = _normalize_program_handle(program_handle_override)
+            no_elig = not bool(selected_program)
+        else:
+            selected_program, no_elig, _ = self._resolve_eligible_program_for_cycle(cycle_number, probe_api=True)
+
+        if no_elig or not selected_program:
+            return (
+                "",
+                None,
+                selected_url,
+                {
+                    "selection_reason": "no_eligible_open_programs",
+                    "commit_sha": "",
+                    "discovered_repos_count": 0,
+                    "pending_fresh_targets": 0,
+                    "skipped_unchanged_repos": [],
+                    "git_pulled_updates": [],
+                    "changed_files_by_repo": {},
+                    "ranked_candidates": [],
+                },
+            )
+
+        repos = self._discover_repos_for_hunt(program_handle=selected_program)
         if not repos or not self.config.intelligent_continuation:
             selected_repo = repos[(cycle_number - 1) % len(repos)] if repos else None
             commit_sha = _get_git_head_sha(selected_repo) if selected_repo else ""
@@ -2400,6 +3151,7 @@ class Autonomous24x7Hunter:
             and not unattended_browser_blocked
         )
         discovered_repos = self._discover_repos_for_hunt()
+        post_readiness = self.check_post_readiness()
         return {
             "status": "dry_run_24x7_plan_ready",
             "mode": "autonomous_24x7_hunter",
@@ -2426,8 +3178,14 @@ class Autonomous24x7Hunter:
             "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
             "fast_race_mode": bool(self.config.fast_race_mode),
             "post_immediately_mid_cycle": bool(self.config.post_immediately_mid_cycle),
-            "hackerone_api_credentials_configured": bool(self.porter.api_client.has_credentials),
-            "post_readiness": self.check_post_readiness(),
+            "fallback_programs": self._get_configured_fallback_programs(),
+            "auto_rotate_on_signal_block": bool(self.config.auto_rotate_on_signal_block),
+            "auto_clone_targets": bool(self.config.auto_clone_targets),
+            "signal_blocked_programs": self.signal_blocked_programs,
+            "signal_blocked_details": dict(self._signal_blocked_details),
+            "eligible_open_programs": self._get_eligible_open_programs(),
+            "hackerone_api_credentials_configured": bool(post_readiness.get("hackerone_api_credentials_configured")),
+            "post_readiness": post_readiness,
             "swarm": self._get_swarm_status_payload(),
             "adaptive_memory_profile": mem_status["policy"],
             "live_memory_snapshot": mem_status["snapshot"],
@@ -2441,6 +3199,10 @@ class Autonomous24x7Hunter:
             "delivery_mode": self.config.delivery_mode,
             "surfaces": {
                 "programs": list(self.config.programs),
+                "fallback_programs": self._get_configured_fallback_programs(),
+                "auto_rotate_on_signal_block": bool(self.config.auto_rotate_on_signal_block),
+                "auto_clone_targets": bool(self.config.auto_clone_targets),
+                "eligible_open_programs": self._get_eligible_open_programs(),
                 "local_repos": list(self.config.local_repos),
                 "targets_dir": self.config.targets_dir,
                 "discovered_repos": discovered_repos,
@@ -2495,6 +3257,12 @@ class Autonomous24x7Hunter:
         elif outcome.status == "paused_memory_pressure":
             next_action = "backoff_memory_pressure"
             next_sleep_sec = float(self.config.memory_pressure_backoff_sec)
+        elif outcome.status == "no_eligible_programs":
+            next_action = "stop_no_eligible_open_programs"
+            next_sleep_sec = 0.0
+        elif outcome.rotated_to_program:
+            next_action = "rotate_to_fallback_program"
+            next_sleep_sec = min(float(self.config.burst_interval_sec), base_interval) if base_interval > 0.0 else 0.0
         elif self.config.intelligent_continuation and base_interval > 0.0:
             if pending_fresh > 0:
                 # Immediately advance to remaining unscanned/updated/escalation repos (even while waiting
@@ -2549,21 +3317,32 @@ class Autonomous24x7Hunter:
         Sub-second readiness check answering whether `--autohunt` can immediately post a
         completed (`triage=PASSED` + `PROVEN_RUNTIME` + 0-violation) draft to HackerOne.
         """
+        self._refresh_env_local_credentials()
         st = self.state_store.get_state()
         cd = self.check_cooldown_status(now_ts=now_ts)
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
         has_creds = bool(self.porter.api_client.has_credentials)
         v_tripped = bool(st.get("violation_breaker_tripped", False))
 
-        configured_progs = [p.strip() for p in self.config.programs if str(p or "").strip()]
+        blocked_set = set(self._signal_blocked_details.keys())
+        configured_all = list(
+            dict.fromkeys([*self._get_configured_primary_programs(), *self._get_configured_fallback_programs()])
+        )
+        eligible_open = self._get_eligible_open_programs()
         ready_completed = 0
         needs_poc = 0
         try:
-            handles: List[Optional[str]] = configured_progs if configured_progs else [None]
+            if configured_all:
+                handles: List[Optional[str]] = [h for h in configured_all if h not in blocked_set]
+            else:
+                handles = [None]
             seen_r: set[str] = set()
             for h in handles:
                 for st_name in ("ready_to_submit", "queued_cooldown", "held_cool_off"):
                     for row in self.porter.ticket_store.list_tickets(program_handle=h, state=st_name, limit=50):
+                        row_prog = _normalize_program_handle(row.get("program_handle"))
+                        if row_prog and row_prog in blocked_set:
+                            continue
                         did = str(row.get("draft_id") or "")
                         if did and did not in seen_r:
                             seen_r.add(did)
@@ -2573,6 +3352,9 @@ class Autonomous24x7Hunter:
                             ):
                                 ready_completed += 1
                 for row in self.porter.ticket_store.list_tickets(program_handle=h, state="needs_live_poc", limit=50):
+                    row_prog = _normalize_program_handle(row.get("program_handle"))
+                    if row_prog and row_prog in blocked_set:
+                        continue
                     did = str(row.get("draft_id") or "")
                     if did and did not in seen_r:
                         seen_r.add(did)
@@ -2597,6 +3379,8 @@ class Autonomous24x7Hunter:
             blockers.append("submission_cooldown_active")
         if int(cd.get("slots_available_24h") or 0) <= 0:
             blockers.append("daily_submission_slots_exhausted")
+        if configured_all and not eligible_open:
+            blockers.append("all_programs_signal_blocked")
 
         return {
             "can_post_now": len(blockers) == 0,
@@ -2610,6 +3394,8 @@ class Autonomous24x7Hunter:
             "slots_available_24h": int(cd.get("slots_available_24h") or 0),
             "ready_completed_drafts_count": ready_completed,
             "actionable_needs_poc_count": needs_poc,
+            "signal_blocked_programs": self.signal_blocked_programs,
+            "eligible_open_programs": eligible_open,
             "blockers": blockers,
         }
 
@@ -2629,16 +3415,38 @@ class Autonomous24x7Hunter:
         eff_delivery = str(delivery_mode or self.config.delivery_mode or "api").strip().lower()
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
         readiness = self.check_post_readiness()
-        handles: Optional[List[str]] = (
-            [str(h).strip() for h in program_handles if str(h or "").strip()]
-            if program_handles is not None
-            else ([p.strip() for p in self.config.programs if str(p or "").strip()] or None)
-        )
+        blocked_set = set(self._signal_blocked_details.keys())
+        explicit_handles_given = program_handles is not None
+        if explicit_handles_given:
+            handles: Optional[List[str]] = [
+                _normalize_program_handle(h) for h in program_handles if _normalize_program_handle(h)
+            ] or None
+            skip_blocked_in_load = False
+        else:
+            configured_all = list(
+                dict.fromkeys([*self._get_configured_primary_programs(), *self._get_configured_fallback_programs()])
+            )
+            if configured_all:
+                handles = [h for h in configured_all if h not in blocked_set]
+                skip_blocked_in_load = True
+            else:
+                handles = None
+                skip_blocked_in_load = True
+
         discovered = self._discover_repos_for_hunt()
-        loaded = self._load_queued_cooldown_drafts(
-            program_handles=handles,
-            include_held_cool_off=not eff_cool_off,
-        )
+        if explicit_handles_given or handles is None or handles:
+            loaded = self._load_queued_cooldown_drafts(
+                program_handles=handles,
+                include_held_cool_off=not eff_cool_off,
+            )
+            if skip_blocked_in_load and blocked_set:
+                loaded = [
+                    tup
+                    for tup in loaded
+                    if _normalize_program_handle(tup[0].program_handle) not in blocked_set
+                ]
+        else:
+            loaded = []
         ledger = self.porter._load_ledger()
         submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
 
@@ -2646,6 +3454,15 @@ class Autonomous24x7Hunter:
         posted: List[Dict[str, Any]] = []
         blocked: List[Dict[str, Any]] = []
         for d_obj, camp_obj, rules_obj in loaded:
+            if not explicit_handles_given and _normalize_program_handle(d_obj.program_handle) in self._signal_blocked_details:
+                blocked.append(
+                    {
+                        "draft_id": d_obj.draft_id,
+                        "program_handle": d_obj.program_handle,
+                        "reason": "signal_blocked_program",
+                    }
+                )
+                continue
             if self.config.enable_auto_triage:
                 tr = triage_hackerone_draft(
                     d_obj,
@@ -2696,6 +3513,7 @@ class Autonomous24x7Hunter:
                 blocked.append({"draft_id": d_obj.draft_id, "reason": "browser_delivery_requires_interactive_hitl"})
                 continue
 
+            self._refresh_env_local_credentials()
             try:
                 sub_res = self.porter.submit_draft_if_clean(
                     d_obj,
@@ -2708,6 +3526,24 @@ class Autonomous24x7Hunter:
                     dry_run=False,
                     wait_for_human_fn=self._wait_for_human_fn,
                 )
+                if not sub_res.get("submitted"):
+                    sig_reason = detect_signal_or_paused_program(sub_res) or detect_signal_or_paused_program(
+                        json.dumps(sub_res, default=str)
+                    )
+                    if sig_reason:
+                        self._record_signal_blocked_program(
+                            d_obj.program_handle,
+                            reason=sig_reason,
+                            source="post_ready_drafts_resp",
+                        )
+                        blocked.append(
+                            {
+                                "draft_id": d_obj.draft_id,
+                                "program_handle": d_obj.program_handle,
+                                "reason": f"signal_blocked:{sig_reason}",
+                            }
+                        )
+                        continue
                 posted.append(sub_res)
                 if sub_res.get("submitted"):
                     self._remove_queued_draft_snapshot(d_obj.draft_id)
@@ -2720,7 +3556,22 @@ class Autonomous24x7Hunter:
                         cooldown_sec=self.config.submit_cooldown_sec,
                     )
             except Exception as exc:
-                blocked.append({"draft_id": d_obj.draft_id, "reason": str(exc)})
+                sig_reason = detect_signal_or_paused_program(exc)
+                if sig_reason:
+                    self._record_signal_blocked_program(
+                        d_obj.program_handle,
+                        reason=sig_reason,
+                        source="post_ready_drafts_exc",
+                    )
+                    blocked.append(
+                        {
+                            "draft_id": d_obj.draft_id,
+                            "program_handle": d_obj.program_handle,
+                            "reason": f"signal_blocked:{sig_reason}",
+                        }
+                    )
+                else:
+                    blocked.append({"draft_id": d_obj.draft_id, "reason": _extract_payload_or_exc_text(exc)})
 
         return {
             "status": "dry_run_post_ready_checked" if eff_dry else "completed",
@@ -2733,6 +3584,7 @@ class Autonomous24x7Hunter:
             "posted": posted,
             "blocked_count": len(blocked),
             "blocked": blocked,
+            "signal_blocked_programs": self.signal_blocked_programs,
         }
 
     def triage_backlog_drafts(self) -> Dict[str, Any]:
@@ -2795,6 +3647,8 @@ class Autonomous24x7Hunter:
             or bool(eager_ctx.get("eff_cool_off"))
             or bool(eager_ctx.get("violation_breaker_tripped"))
             or bool(eager_ctx.get("mid_cycle_violation_tripped"))
+            or bool(eager_ctx.get("mid_cycle_signal_blocked"))
+            or _normalize_program_handle(d_obj.program_handle) in self._signal_blocked_details
         ):
             return None
         if self.config.delivery_mode == "browser" and self._wait_for_human_fn is None:
@@ -2842,6 +3696,7 @@ class Autonomous24x7Hunter:
         if not (gate.can_submit and gate.violation_count == 0):
             return None
 
+        self._refresh_env_local_credentials()
         try:
             sub_res = self.porter.submit_draft_if_clean(
                 d_obj,
@@ -2883,8 +3738,36 @@ class Autonomous24x7Hunter:
 
             resp_blob = json.dumps(sub_res, default=str)
             resp_low = resp_blob.lower()
-            is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
             is_antibot = detect_antibot_challenge(resp_blob)
+            if not is_antibot:
+                sig_reason = detect_signal_or_paused_program(sub_res) or detect_signal_or_paused_program(resp_blob)
+                if sig_reason:
+                    self._record_signal_blocked_program(
+                        d_obj.program_handle,
+                        reason=sig_reason,
+                        source="mid_cycle_submit_resp",
+                    )
+                    eager_ctx["mid_cycle_signal_blocked"] = True
+                    eager_ctx["mid_cycle_signal_block_reason"] = sig_reason
+                    eager_ctx["mid_cycle_signal_blocked_program"] = _normalize_program_handle(d_obj.program_handle)
+                    self._emit_progress(
+                        "SIGNAL_BLOCKED",
+                        (
+                            f"[{stage_label}] Program {d_obj.program_handle!r} blocked by {sig_reason}; "
+                            f"preserving draft {d_obj.draft_id} locally and rotating without breaker."
+                        ),
+                        cycle=cycle_no,
+                        program=d_obj.program_handle,
+                        repo=repo_path,
+                    )
+                    return {
+                        "draft_id": d_obj.draft_id,
+                        "program_handle": d_obj.program_handle,
+                        "submitted": False,
+                        "status": "signal_blocked",
+                        "signal_block_reason": sig_reason,
+                    }
+            is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
             is_cool_off_hit = detect_cool_off_notice(resp_blob)
             is_live_violation = bool(
                 _RL_VIOLATION_NOTICE_RX.search(resp_blob)
@@ -2915,7 +3798,35 @@ class Autonomous24x7Hunter:
                 eager_ctx["mid_cycle_violation_cooldown_sec"] = float(v_cd_sec)
             return sub_res
         except Exception as exc:
-            err_txt = str(exc)
+            sig_reason = detect_signal_or_paused_program(exc)
+            err_txt = _extract_payload_or_exc_text(exc)
+            if sig_reason and not detect_antibot_challenge(err_txt):
+                self._record_signal_blocked_program(
+                    d_obj.program_handle,
+                    reason=sig_reason,
+                    source="mid_cycle_submit_exc",
+                )
+                eager_ctx["mid_cycle_signal_blocked"] = True
+                eager_ctx["mid_cycle_signal_block_reason"] = sig_reason
+                eager_ctx["mid_cycle_signal_blocked_program"] = _normalize_program_handle(d_obj.program_handle)
+                self._emit_progress(
+                    "SIGNAL_BLOCKED",
+                    (
+                        f"[{stage_label}] Program {d_obj.program_handle!r} blocked by {sig_reason}; "
+                        f"preserving draft {d_obj.draft_id} locally and rotating without breaker."
+                    ),
+                    cycle=cycle_no,
+                    program=d_obj.program_handle,
+                    repo=repo_path,
+                )
+                return {
+                    "draft_id": d_obj.draft_id,
+                    "program_handle": d_obj.program_handle,
+                    "submitted": False,
+                    "status": "signal_blocked",
+                    "signal_block_reason": sig_reason,
+                    "error": err_txt[:300],
+                }
             if "credentials not configured" in err_txt.lower():
                 self._emit_progress(
                     "CREDENTIALS_MISSING",
@@ -3558,16 +4469,97 @@ class Autonomous24x7Hunter:
             "did_deep_audit": did_deep_audit,
         }
 
+    def _apply_signal_block_rotation(
+        self,
+        outcome: CycleOutcome,
+        *,
+        blocked_program: str,
+        sig_reason: str,
+    ) -> None:
+        clean_blocked = _normalize_program_handle(blocked_program)
+        outcome.signal_blocked_programs = self.signal_blocked_programs
+        outcome.signal_block_reason = sig_reason
+        outcome.rotated_from_program = clean_blocked
+        rem_open = self._get_eligible_open_programs()
+        if self.config.auto_rotate_on_signal_block and rem_open:
+            next_prog = rem_open[0]
+            outcome.rotated_to_program = next_prog
+            outcome.status = "completed"
+            outcome.state = "IDLE"
+            self._emit_progress(
+                "SIGNAL_ROTATE",
+                f"Rotated away from Signal-blocked/paused program {clean_blocked!r} -> {next_prog!r} ({sig_reason})",
+                cycle=outcome.cycle_number,
+                program=next_prog,
+            )
+        else:
+            outcome.rotated_to_program = ""
+            outcome.status = "no_eligible_programs"
+            outcome.state = "STOPPED"
+            self._emit_progress(
+                "NO_ELIGIBLE_PROGRAMS",
+                f"No eligible open programs remain after {clean_blocked!r} blocked ({sig_reason})",
+                cycle=outcome.cycle_number,
+                program=clean_blocked,
+            )
+
+    def _has_pending_ready_or_queued_drafts(self, handles: Sequence[str]) -> bool:
+        blocked_set = set(self._signal_blocked_details.keys())
+        query_handles: List[Optional[str]] = list(handles) if handles else [None]
+        try:
+            for h in query_handles:
+                for st_name in ("ready_to_submit", "queued_cooldown"):
+                    rows = self.porter.ticket_store.list_tickets(
+                        program_handle=h,
+                        state=st_name,
+                        limit=5,
+                    )
+                    for row in rows:
+                        rp = _normalize_program_handle(row.get("program_handle"))
+                        if rp and rp in blocked_set:
+                            continue
+                        return True
+        except Exception:
+            return False
+        return False
+
     def run_once(self) -> Dict[str, Any]:
         """Executes a single full 24/7 cycle with guaranteed post-cycle memory reclamation."""
         if self.config.dry_run:
             return self.build_dry_run_plan()
         self._validate_unattended_delivery_mode()
+        self._refresh_env_local_credentials()
+
+        if self._has_configured_programs() and not self._get_eligible_open_programs():
+            self._cycle_counter += 1
+            cycle_no = self._cycle_counter
+            now_iso = _utc_iso(self._clock())
+            early_outcome = CycleOutcome(
+                cycle_number=cycle_no,
+                status="no_eligible_programs",
+                state="STOPPED",
+                started_at=now_iso,
+                completed_at=now_iso,
+                selection_reason="no_eligible_open_programs",
+                signal_blocked_programs=self.signal_blocked_programs,
+                error="",
+            )
+            early_outcome.continuation_decision = self._compute_continuation_decision(
+                outcome=early_outcome,
+                sel_meta={"selection_reason": "no_eligible_open_programs"},
+                cooldown_info=self.check_cooldown_status(now_ts=float(self._clock())),
+                eff_cool_off=bool(self.config.cool_off_mode or is_cool_off_env_enabled()),
+                violation_auto_resumed=False,
+            )
+            self.state_store.update_state(state="STOPPED")
+            self.state_store.record_cycle(early_outcome, reclaim_dict={})
+            self._write_status_snapshot(extra=early_outcome.to_dict())
+            return early_outcome.to_dict()
 
         self._cycle_counter += 1
         cycle_no = self._cycle_counter
         started_at = _utc_iso(self._clock())
-        program_handle, local_repo, target_url = self._select_cycle_targets(cycle_no)
+        program_handle, local_repo, target_url = self._select_cycle_targets(cycle_no, probe_api=False)
         sel_meta: Dict[str, Any] = {
             "selection_reason": "round_robin",
             "commit_sha": "",
@@ -3600,6 +4592,9 @@ class Autonomous24x7Hunter:
             program_handle=program_handle,
             local_repo=str(local_repo or ""),
         )
+
+        class _NoEligibleOpenProgramsBreak(Exception):
+            pass
 
         raw_findings: List[Dict[str, Any]] = []
         scanned_repo_records: List[Dict[str, Any]] = []
@@ -3786,15 +4781,54 @@ class Autonomous24x7Hunter:
                     # ------------------------------------------------------------------
                     # PHASE 3: Intelligent Target Selection & Multi-Surface Autonomous Hunting
                     # ------------------------------------------------------------------
+                    blocked_before_phase3 = set(self._signal_blocked_details.keys())
+                    pre_prog, no_elig_p3, _ = self._resolve_eligible_program_for_cycle(cycle_no, probe_api=True)
+                    newly_blocked_p3 = [
+                        p for p in self._signal_blocked_details if p not in blocked_before_phase3
+                    ]
+                    if no_elig_p3 or not pre_prog:
+                        outcome.program_handle = ""
+                        outcome.local_repo = ""
+                        outcome.selection_reason = "no_eligible_open_programs"
+                        outcome.signal_blocked_programs = self.signal_blocked_programs
+                        if newly_blocked_p3:
+                            outcome.rotated_from_program = newly_blocked_p3[0]
+                            outcome.signal_block_reason = str(
+                                self._signal_blocked_details[newly_blocked_p3[0]].get("reason") or ""
+                            )
+                        outcome.status = "no_eligible_programs"
+                        outcome.state = "STOPPED"
+                        outcome.error = ""
+                        outcome.completed_at = _utc_iso(self._clock())
+                        outcome.continuation_decision = self._compute_continuation_decision(
+                            outcome=outcome,
+                            sel_meta={"selection_reason": "no_eligible_open_programs"},
+                            cooldown_info=self.check_cooldown_status(now_ts=float(self._clock())),
+                            eff_cool_off=eff_cool_off,
+                            violation_auto_resumed=violation_auto_resumed,
+                        )
+                        raise _NoEligibleOpenProgramsBreak()
+
+                    if self.config.auto_clone_targets and not self.config.dry_run and self.config.targets_dir:
+                        outcome.auto_cloned_repos = self._maybe_auto_clone_program_targets(pre_prog)
+
                     program_handle, local_repo, target_url, sel_meta = self._select_cycle_targets_intelligent(
                         cycle_no,
                         rl_priors=rl_priors,
                         now_ts=float(self._clock()),
+                        program_handle_override=pre_prog,
                     )
                     outcome.program_handle = program_handle
                     outcome.local_repo = str(local_repo or "")
                     outcome.repo_commit_sha = str(sel_meta.get("commit_sha") or "")
                     outcome.selection_reason = str(sel_meta.get("selection_reason") or "round_robin")
+                    outcome.signal_blocked_programs = self.signal_blocked_programs
+                    if newly_blocked_p3:
+                        outcome.rotated_from_program = newly_blocked_p3[0]
+                        outcome.rotated_to_program = program_handle
+                        outcome.signal_block_reason = str(
+                            self._signal_blocked_details[newly_blocked_p3[0]].get("reason") or ""
+                        )
 
                     self.state_store.update_state(state="HUNTING")
                     outcome.state = "HUNTING"
@@ -3824,7 +4858,7 @@ class Autonomous24x7Hunter:
 
                     did_deep_audit = False
                     outcome.fast_race_mode = bool(self.config.fast_race_mode)
-                    discovered_repos_cycle = self._discover_repos_for_hunt()
+                    discovered_repos_cycle = self._discover_repos_for_hunt(program_handle=program_handle)
                     changed_files_map: Dict[str, List[str]] = dict(sel_meta.get("changed_files_by_repo") or {})
                     eager_ctx: Dict[str, Any] = {
                         "lock": threading.Lock(),
@@ -4262,23 +5296,34 @@ class Autonomous24x7Hunter:
 
                     # Also pull previously clean drafts waiting in `queued_cooldown` / `ready_to_submit`
                     # (plus `held_cool_off` once violation/cool-off locks have cleared!) across ALL configured
-                    # programs so multi-program rotation and violation-cooldown recovery never strand drafts.
-                    configured_programs = [p.strip() for p in self.config.programs if str(p or "").strip()]
+                    # unblocked programs so multi-program rotation and violation-cooldown recovery never strand
+                    # drafts, while excluding any `signal_blocked_programs` from being reloaded/re-attempted.
+                    blocked_set_p4 = set(self._signal_blocked_details.keys())
+                    configured_all_p4 = list(
+                        dict.fromkeys([*self._get_configured_primary_programs(), *self._get_configured_fallback_programs()])
+                    )
                     queued_handles: Optional[List[str]] = (
-                        list(dict.fromkeys([*configured_programs, program_handle]))
-                        if configured_programs
+                        [
+                            h
+                            for h in dict.fromkeys([*configured_all_p4, _normalize_program_handle(program_handle)])
+                            if h and h not in blocked_set_p4
+                        ]
+                        if configured_all_p4
                         else None
                     )
                     queued_draft_ids: set[str] = set()
                     include_held_now = bool(not eff_cool_off and not outcome.violation_breaker_tripped)
-                    for queued_tuple in self._load_queued_cooldown_drafts(
-                        program_handles=queued_handles,
-                        include_held_cool_off=include_held_now,
-                    ):
-                        if queued_tuple[0].draft_id not in seen_draft_ids:
-                            seen_draft_ids.add(queued_tuple[0].draft_id)
-                            queued_draft_ids.add(queued_tuple[0].draft_id)
-                            candidate_drafts.append(queued_tuple)
+                    if queued_handles is None or queued_handles:
+                        for queued_tuple in self._load_queued_cooldown_drafts(
+                            program_handles=queued_handles,
+                            include_held_cool_off=include_held_now,
+                        ):
+                            if _normalize_program_handle(queued_tuple[0].program_handle) in blocked_set_p4:
+                                continue
+                            if queued_tuple[0].draft_id not in seen_draft_ids:
+                                seen_draft_ids.add(queued_tuple[0].draft_id)
+                                queued_draft_ids.add(queued_tuple[0].draft_id)
+                                candidate_drafts.append(queued_tuple)
 
                     outcome.eligible_drafts_count = len(candidate_drafts)
 
@@ -4544,6 +5589,12 @@ class Autonomous24x7Hunter:
                         and not outcome.violation_breaker_tripped
                     )
 
+                    mid_cycle_signal_blocked = bool(eager_ctx.get("mid_cycle_signal_blocked"))
+                    mid_cycle_signal_program = _normalize_program_handle(
+                        eager_ctx.get("mid_cycle_signal_blocked_program") or program_handle
+                    )
+                    signal_blocked_this_cycle: Optional[Tuple[str, str]] = None
+
                     remaining_clean_for_phase5 = [
                         tup for tup in clean_candidates if tup[0].draft_id not in mid_cycle_posted_ids
                     ]
@@ -4586,6 +5637,8 @@ class Autonomous24x7Hunter:
                             entering_cooldown_reclaim = True
                             unlock_at = str(cooldown_info["cooldown_until"] or "")
                             for d_obj, camp_obj, rules_obj in remaining_clean_for_phase5:
+                                if _normalize_program_handle(d_obj.program_handle) in self._signal_blocked_details:
+                                    continue
                                 outcome.queued_cooldown_count += 1
                                 self._persist_queued_cooldown_draft(
                                     d_obj,
@@ -4595,6 +5648,7 @@ class Autonomous24x7Hunter:
                                     reason="queued_until_cooldown_unlock",
                                 )
                         else:
+                            self._refresh_env_local_credentials()
                             self.state_store.update_state(state="SUBMITTING")
                             outcome.state = "SUBMITTING"
                             max_allowed_now = min(
@@ -4603,6 +5657,12 @@ class Autonomous24x7Hunter:
                             )
                             submitted_this_cycle = 0
                             for idx_c, (d_obj, camp_obj, rules_obj) in enumerate(remaining_clean_for_phase5):
+                                d_prog_norm = _normalize_program_handle(d_obj.program_handle)
+                                if d_prog_norm in self._signal_blocked_details or (
+                                    mid_cycle_signal_blocked and d_prog_norm == mid_cycle_signal_program
+                                ):
+                                    # Keep blocked program drafts intact locally without re-attempting or engaging cooldown
+                                    continue
                                 live_cd = (
                                     self.check_cooldown_status(now_ts=float(self._clock()))
                                     if submitted_this_cycle > 0
@@ -4648,8 +5708,8 @@ class Autonomous24x7Hunter:
                                         dry_run=False,
                                         wait_for_human_fn=self._wait_for_human_fn,
                                     )
-                                    outcome.submissions.append(sub_res)
                                     if sub_res.get("submitted"):
+                                        outcome.submissions.append(sub_res)
                                         submitted_this_cycle += 1
                                         outcome.submitted_count += 1
                                         self._remove_queued_draft_snapshot(d_obj.draft_id)
@@ -4674,11 +5734,42 @@ class Autonomous24x7Hunter:
                                             post_cd.get("cooldown_until") or unlock_iso,
                                         )
                                     else:
-                                        # Inspect browser/API response for cool-off / antibot / rate-limit / violation notices -> trip breaker & cooldown
+                                        # Check antibot first, then Signal-Requirement/Program-Paused BEFORE cool-off/violation breaker
                                         resp_blob = json.dumps(sub_res, default=str)
                                         resp_low = resp_blob.lower()
-                                        is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
                                         is_antibot = detect_antibot_challenge(resp_blob)
+                                        if not is_antibot:
+                                            sig_reason = detect_signal_or_paused_program(
+                                                sub_res
+                                            ) or detect_signal_or_paused_program(resp_blob)
+                                            if sig_reason:
+                                                outcome.submissions.append(
+                                                    {
+                                                        "draft_id": d_obj.draft_id,
+                                                        "program_handle": d_obj.program_handle,
+                                                        "submitted": False,
+                                                        "status": "signal_blocked",
+                                                        "signal_block_reason": sig_reason,
+                                                    }
+                                                )
+                                                self._record_signal_blocked_program(
+                                                    d_obj.program_handle,
+                                                    reason=sig_reason,
+                                                    source="phase5_submit_resp",
+                                                )
+                                                self._emit_progress(
+                                                    "SIGNAL_BLOCKED",
+                                                    (
+                                                        f"Program {d_obj.program_handle!r} blocked by {sig_reason}; "
+                                                        "preserving draft locally and rotating without breaker."
+                                                    ),
+                                                    cycle=cycle_no,
+                                                    program=d_obj.program_handle,
+                                                )
+                                                signal_blocked_this_cycle = (d_obj.program_handle, sig_reason)
+                                                continue
+                                        outcome.submissions.append(sub_res)
+                                        is_rate_limited = _is_rate_limit_dict_response(sub_res, resp_low)
                                         is_cool_off_hit = detect_cool_off_notice(resp_blob)
                                         is_live_violation = bool(
                                             _RL_VIOLATION_NOTICE_RX.search(resp_blob)
@@ -4723,7 +5814,36 @@ class Autonomous24x7Hunter:
                                             entering_cooldown_reclaim = True
                                             break
                                 except Exception as sub_exc:
-                                    err_txt = str(sub_exc)
+                                    # Check Signal/Paused FIRST before updating cooldown_until / last_error / PAUSED_COOL_OFF
+                                    sig_reason = detect_signal_or_paused_program(sub_exc)
+                                    err_txt = _extract_payload_or_exc_text(sub_exc)
+                                    if sig_reason and not detect_antibot_challenge(err_txt):
+                                        outcome.submissions.append(
+                                            {
+                                                "draft_id": d_obj.draft_id,
+                                                "program_handle": d_obj.program_handle,
+                                                "submitted": False,
+                                                "status": "signal_blocked",
+                                                "signal_block_reason": sig_reason,
+                                                "error": err_txt[:300],
+                                            }
+                                        )
+                                        self._record_signal_blocked_program(
+                                            d_obj.program_handle,
+                                            reason=sig_reason,
+                                            source="phase5_submit_exc",
+                                        )
+                                        self._emit_progress(
+                                            "SIGNAL_BLOCKED",
+                                            (
+                                                f"Program {d_obj.program_handle!r} blocked by {sig_reason}; "
+                                                "preserving draft locally and rotating without breaker or cooldown."
+                                            ),
+                                            cycle=cycle_no,
+                                            program=d_obj.program_handle,
+                                        )
+                                        signal_blocked_this_cycle = (d_obj.program_handle, sig_reason)
+                                        continue
                                     outcome.submissions.append(
                                         {
                                             "draft_id": d_obj.draft_id,
@@ -4789,7 +5909,15 @@ class Autonomous24x7Hunter:
                         # Draft-only mode (safe default): preserve all clean drafts locally without submitting
                         outcome.state = "COOLDOWN" if cooldown_info["cooldown_active"] else "IDLE"
 
-                    outcome.status = "completed"
+                    outcome.signal_blocked_programs = self.signal_blocked_programs
+                    if (signal_blocked_this_cycle or mid_cycle_signal_blocked) and not outcome.violation_breaker_tripped:
+                        blk_p, blk_r = signal_blocked_this_cycle or (
+                            mid_cycle_signal_program,
+                            str(eager_ctx.get("mid_cycle_signal_block_reason") or "signal_requirement_not_met"),
+                        )
+                        self._apply_signal_block_rotation(outcome, blocked_program=blk_p, sig_reason=blk_r)
+                    else:
+                        outcome.status = "completed"
                     outcome.completed_at = _utc_iso(self._clock())
                     self._update_swarm_task(
                         "Submitter",
@@ -4818,6 +5946,8 @@ class Autonomous24x7Hunter:
                         cycle=cycle_no,
                         program=program_handle,
                     )
+            except _NoEligibleOpenProgramsBreak:
+                pass
             except Exception as exc:
                 outcome.status = "error"
                 outcome.state = "ERROR_BACKOFF"
@@ -4971,12 +6101,15 @@ class Autonomous24x7Hunter:
                         sleep_sec = self.config.memory_pressure_backoff_sec
                     else:
                         sel_reason = str(res.get("selection_reason") or "")
+                        rotated_to = str(res.get("rotated_to_program") or "").strip()
                         did_work = bool(
                             res.get("local_repo")
                             or int(res.get("har_files_hunted") or 0) > 0
                             or int(res.get("submitted_count") or 0) > 0
                         )
-                        if sel_reason == "all_repos_unchanged_idle" and not did_work:
+                        if rotated_to:
+                            idle_streak = 0
+                        elif sel_reason == "all_repos_unchanged_idle" and not did_work:
                             idle_streak += 1
                         else:
                             idle_streak = 0
@@ -4996,6 +6129,39 @@ class Autonomous24x7Hunter:
                                 sleep_sec = min(exp_sleep, max(1.0, cap_rem)) if cap_rem > 0.0 else exp_sleep
                         else:
                             sleep_sec = self.config.cycle_interval_sec
+
+                if res.get("status") == "no_eligible_programs" or (
+                    self._has_configured_programs() and not self._get_eligible_open_programs()
+                ):
+                    stop_reason = "no_eligible_open_programs"
+                    break
+
+                if res.get("status") in ("completed", "no_eligible_programs"):
+                    eligible_open = self._get_eligible_open_programs()
+                    has_any_repo = any(
+                        bool(self._discover_repos_for_hunt(program_handle=p))
+                        for p in (eligible_open or [None])
+                    )
+                    has_other_surface = bool(
+                        self.config.target_urls
+                        or self.config.har_files
+                        or self.config.har_watch_dir
+                        or self.config.kitesurf_cdp
+                        or self.config.proxy_target
+                    )
+                    pending_or_submitted = (
+                        int(res.get("queued_cooldown_count") or 0) > 0
+                        or int(res.get("submitted_count") or 0) > 0
+                        or self._has_pending_ready_or_queued_drafts(eligible_open)
+                    )
+                    has_target_config = bool(
+                        self.config.targets_dir is not None
+                        or self.config.local_repos
+                        or self._signal_blocked_details
+                    )
+                    if not has_any_repo and not has_other_surface and not pending_or_submitted and has_target_config:
+                        stop_reason = "no_eligible_targets"
+                        break
 
                 if self.config.max_cycles > 0 and cycles_this_run >= self.config.max_cycles:
                     stop_reason = "completed_max_cycles"
@@ -5101,8 +6267,16 @@ class Autonomous24x7Hunter:
             "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
             "fast_race_mode": bool(self.config.fast_race_mode),
             "post_immediately_mid_cycle": bool(self.config.post_immediately_mid_cycle),
-            "hackerone_api_credentials_configured": bool(self.porter.api_client.has_credentials),
-            "post_readiness": self.check_post_readiness(),
+            "fallback_programs": self._get_configured_fallback_programs(),
+            "auto_rotate_on_signal_block": bool(self.config.auto_rotate_on_signal_block),
+            "auto_clone_targets": bool(self.config.auto_clone_targets),
+            "signal_blocked_programs": self.signal_blocked_programs,
+            "signal_blocked_details": dict(self._signal_blocked_details),
+            "eligible_open_programs": self._get_eligible_open_programs(),
+            **(lambda pr: {
+                "hackerone_api_credentials_configured": bool(pr.get("hackerone_api_credentials_configured")),
+                "post_readiness": pr,
+            })(self.check_post_readiness()),
             "swarm": self._get_swarm_status_payload(),
             "current_activity": self._get_current_activity_snapshot(),
             "recent_activity": self._read_recent_activity(limit=30),
@@ -5122,5 +6296,7 @@ __all__ = [
     "CycleOutcome",
     "VALID_DELIVERY_MODES",
     "VALID_SUBMISSION_MODES",
+    "detect_signal_or_paused_program",
     "inspect_rl_sync_for_violations",
+    "validate_github_clone_url",
 ]

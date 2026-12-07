@@ -2350,6 +2350,23 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     raw_prog = str(getattr(args, "hackerone_program", "") or "").strip()
     programs = [p.strip() for p in raw_prog.split(",") if p.strip()] if raw_prog else []
 
+    raw_fallback = getattr(args, "fallback_programs", None)
+    fallback_programs: List[str] = []
+    if isinstance(raw_fallback, str):
+        fallback_programs = [p.strip() for p in raw_fallback.split(",") if p.strip()]
+    elif isinstance(raw_fallback, Sequence):
+        for item in raw_fallback:
+            for part in str(item or "").split(","):
+                clean_part = part.strip()
+                if clean_part:
+                    fallback_programs.append(clean_part)
+    fallback_programs = list(dict.fromkeys(fallback_programs))
+
+    raw_auto_rotate = getattr(args, "auto_rotate_on_signal_block", None)
+    auto_rotate_on_signal_block = True if raw_auto_rotate is None else bool(raw_auto_rotate)
+    auto_clone_targets = bool(getattr(args, "auto_clone_targets", False))
+    env_local_path = getattr(args, "env_local", None)
+
     raw_target_arg = str(getattr(args, "target_arg", None) or "").strip()
     local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
     if not local_repo and raw_target_arg and not raw_target_arg.lower().startswith(("http://", "https://")) and Path(raw_target_arg).exists():
@@ -2424,6 +2441,10 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         output_dir=str(out_base / "autonomous_24x7"),
         hackerone_output_dir=str(out_base / "hackerone"),
         programs=programs,
+        fallback_programs=fallback_programs,
+        auto_rotate_on_signal_block=auto_rotate_on_signal_block,
+        auto_clone_targets=auto_clone_targets,
+        env_local_path=env_local_path,
         local_repos=local_repos,
         targets_dir=getattr(args, "targets_dir", None),
         har_watch_dir=getattr(args, "har_watch_dir", None),
@@ -2545,6 +2566,13 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             f"| fast_race={result.get('fast_race_mode', True)} | mid_cycle_post={result.get('post_immediately_mid_cycle', True)} "
             f"| auto_triage={result.get('enable_auto_triage', True)} | h1_api_creds={result.get('hackerone_api_credentials_configured', False)}"
         )
+        print(
+            f"  Failover / Clone   : fallback={result.get('fallback_programs') or ['none']} "
+            f"| auto_rotate_signal={result.get('auto_rotate_on_signal_block', True)} "
+            f"| auto_clone={result.get('auto_clone_targets', False)} "
+            f"| signal_blocked={result.get('signal_blocked_programs') or ['none']} "
+            f"| eligible_open={result.get('eligible_open_programs') or ['none']}"
+        )
         print(f"  Surfaces           : {result.get('surfaces')}")
     else:
         st = result.get("state") or {}
@@ -2562,6 +2590,22 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             print(
                 f"  Continuation       : selection={last_cont.get('selection_reason')} | next={last_cont.get('next_action')} "
                 f"(sleep={last_cont.get('next_sleep_sec')}s) | pending_fresh={last_cont.get('pending_fresh_targets', 0)}"
+            )
+        sig_blocked = st.get("signal_blocked_programs")
+        if isinstance(sig_blocked, dict):
+            sig_list = sorted(sig_blocked.keys())
+        elif isinstance(sig_blocked, list):
+            sig_list = list(sig_blocked)
+        else:
+            sig_list = []
+        last_rot_from = (recent[-1].get("rotated_from_program") or "") if recent and isinstance(recent[-1], dict) else ""
+        last_rot_to = (recent[-1].get("rotated_to_program") or "") if recent and isinstance(recent[-1], dict) else ""
+        if cfg.fallback_programs or sig_list or last_rot_to:
+            rot_str = f"{last_rot_from}->{last_rot_to}" if last_rot_to else "none"
+            print(
+                f"  Failover / Signal  : fallback={cfg.fallback_programs or ['none']} "
+                f"| auto_rotate={cfg.auto_rotate_on_signal_block} "
+                f"| signal_blocked={sig_list or ['none']} | last_rotation={rot_str}"
             )
         print(f"  Live Memory        : tier={mem.get('memory_tier')} | free={mem.get('free_ram_gb')}/{mem.get('total_ram_gb')} GB | RSS={mem.get('process_rss_mb')} MB")
     print("=" * 78 + "\n")

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import contextvars
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -23,7 +26,10 @@ import pytest
 from engine.autonomous_24x7_hunter import (
     Autonomous24x7Config,
     Autonomous24x7Hunter,
+    _extract_payload_or_exc_text,
+    detect_signal_or_paused_program,
     inspect_rl_sync_for_violations,
+    validate_github_clone_url,
 )
 from engine.epistemic_state import EpistemicStatus
 from engine.hackerone_porter import HackerOnePorter
@@ -4002,3 +4008,934 @@ def test_fast_race_mode_skips_llm_scan_and_posts_completed_draft_mid_cycle(
     assert mcp_pr["status"] == "dry_run_post_ready_checked"
     assert "post_readiness" in mcp_st
     assert mcp_st["fast_race_mode"] is True
+
+
+def test_signal_requirement_and_paused_program_failover_without_breaker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    R1a acceptance & regression test:
+      1. `detect_signal_or_paused_program()` classifies Signal-requirement / paused strings,
+         dicts, and one-shot `HTTPError` bodies (caching `.read()`), while rejecting bare 403/422.
+      2. Mid-cycle (`_try_post_completed_draft_immediately`) and Phase 5 Signal/paused rejections
+         rotate automatically from `chia_network` -> `ibm` (`auto_rotate_on_signal_block=True`),
+         keep blocked drafts intact locally without re-submitting them on fallback cycles, and
+         NEVER trip `violation_breaker_tripped`, `PAUSED_COOL_OFF`, or `cooldown_until`.
+      3. `auto_rotate_on_signal_block=False` stops cleanly without falling back to `ibm`.
+      4. `signal_blocked_programs` persists across DB reloads and clears via
+         `clear_signal_blocked_programs()` / `reset_violation_breaker(clear_signal_blocks=True)`.
+    """
+    import engine.deep_repo_audit as deep_audit_mod
+    import engine.mantis_integrator as mantis_mod
+
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+
+    # 1. Pure classifier + one-shot HTTPError body caching + negative cases
+    assert detect_signal_or_paused_program("Signal requirement not met for this program") == "signal_requirement_not_met"
+    assert detect_signal_or_paused_program("Your signal does not meet the minimum signal requirement of 1") == "signal_requirement_not_met"
+    assert detect_signal_or_paused_program("Cannot submit due to insufficient signal") == "signal_requirement_not_met"
+    assert detect_signal_or_paused_program("signal_requirement_not_met") == "signal_requirement_not_met"
+    assert detect_signal_or_paused_program("This program is paused right now") == "program_paused_or_closed"
+    assert detect_signal_or_paused_program('{"submission_state": "paused"}') == "program_paused_or_closed"
+    assert detect_signal_or_paused_program({"submission_state": "paused"}) == "program_paused_or_closed"
+    assert detect_signal_or_paused_program({"data": {"attributes": {"submission_state": "soft_launched"}}}) == "program_paused_or_closed"
+
+    err_422_sig = urllib.error.HTTPError(
+        "https://api.hackerone.com/v1/hackers/reports",
+        422,
+        "Unprocessable Entity",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b'{"errors":[{"detail":"Signal requirement is not met for chia_network"}]}'),
+    )
+    assert detect_signal_or_paused_program(err_422_sig) == "signal_requirement_not_met"
+    # Second inspection still sees cached body even though BytesIO was read once
+    assert detect_signal_or_paused_program(err_422_sig) == "signal_requirement_not_met"
+    assert "Signal requirement is not met" in _extract_payload_or_exc_text(err_422_sig)
+
+    err_403_paused = urllib.error.HTTPError(
+        "https://api.hackerone.com/v1/hackers/reports",
+        403,
+        "Forbidden",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b'{"submission_state": "paused", "message": "Program is currently paused"}'),
+    )
+    assert detect_signal_or_paused_program(err_403_paused) == "program_paused_or_closed"
+    assert "Program is currently paused" in _extract_payload_or_exc_text(err_403_paused)
+
+    # Bare 403/422 non-signal/non-paused errors MUST NOT classify as signal-blocked
+    err_403_tok = urllib.error.HTTPError(
+        "https://api.hackerone.com/v1/hackers/reports",
+        403,
+        "Forbidden",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b'{"error":"Invalid API token"}'),
+    )
+    err_422_val = urllib.error.HTTPError(
+        "https://api.hackerone.com/v1/hackers/reports",
+        422,
+        "Unprocessable Entity",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b'{"errors":[{"detail":"Title cannot be blank"}]}'),
+    )
+    assert detect_signal_or_paused_program(err_403_tok) is None
+    assert detect_signal_or_paused_program(err_422_val) is None
+    assert detect_signal_or_paused_program("HTTP 422 validation error") is None
+    assert detect_signal_or_paused_program("403 Forbidden") is None
+
+    # 2. Mid-cycle Signal-requirement failover: chia_network -> ibm (never trips breaker or cooldown)
+    targets_root = tmp_path / "targets"
+    chia_repo = targets_root / "chia_network" / "chia_core"
+    ibm_repo = targets_root / "ibm" / "mcp-context-forge"
+    _init_git_repo(chia_repo, "src/wallet.py", "def send(x): return x\n")
+    _init_git_repo(ibm_repo, "src/gateway.py", "def handle(x): return x\n")
+
+    def _fake_da_mid(repo_path: str, **_kw: Any) -> Dict[str, Any]:
+        if "ibm" in repo_path.lower():
+            return {
+                "status": "completed",
+                "findings": [
+                    _make_clean_runtime_finding(
+                        "IBM-MID-001",
+                        str(Path(repo_path) / "src" / "gateway.py"),
+                        1,
+                        "Verified Remote Auth Bypass in IBM MCP Context Forge",
+                    )
+                ],
+            }
+        return {
+            "status": "completed",
+            "findings": [
+                _make_clean_runtime_finding(
+                    "CHIA-MID-001",
+                    str(Path(repo_path) / "src" / "wallet.py"),
+                    1,
+                    "Verified Remote Wallet RPC Bypass in Chia Core",
+                )
+            ],
+        }
+
+    monkeypatch.setattr(deep_audit_mod, "run_trust_boundary_review", _fake_da_mid)
+    monkeypatch.setattr(
+        mantis_mod,
+        "run_unified_all_scans",
+        lambda **_kw: {"verified_exploits": [], "deterministic_static_findings": []},
+    )
+
+    h1_mid_dir = tmp_path / "h1_mid"
+    porter_mid = HackerOnePorter(output_dir=str(h1_mid_dir))
+    porter_mid.api_client.username = "test_user"
+    porter_mid.api_client.api_token = "test_tok"
+    attempted_programs: List[str] = []
+    submitted_programs: List[str] = []
+
+    def _submit_mid(draft: Any, **_kw: Any) -> Dict[str, Any]:
+        attempted_programs.append(draft.program_handle)
+        if draft.program_handle == "chia_network":
+            raise urllib.error.HTTPError(
+                "https://api.hackerone.com/v1/hackers/reports",
+                422,
+                "Unprocessable Entity",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"errors":[{"detail":"Your signal does not meet the minimum signal requirement"}]}'),
+            )
+        submitted_programs.append(draft.program_handle)
+        return {"data": {"id": "IBM-SUB-101"}}
+
+    porter_mid.api_client.submit_report_api = _submit_mid  # type: ignore[method-assign]
+
+    cfg_mid = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_mid"),
+        hackerone_output_dir=str(h1_mid_dir),
+        programs=["chia_network"],
+        fallback_programs=["ibm"],
+        auto_rotate_on_signal_block=True,
+        targets_dir=str(targets_root),
+        env_local_path="none",
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        fast_race_mode=True,
+        post_immediately_mid_cycle=True,
+        enable_poe_local_fallback=False,
+        submit_cooldown_sec=86400.0,
+        cycle_interval_sec=300.0,
+        burst_interval_sec=5.0,
+        heartbeat_interval_sec=0.0,
+    )
+    hunter_mid = Autonomous24x7Hunter(
+        cfg_mid,
+        porter=porter_mid,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+    )
+
+    c1 = hunter_mid.run_once()
+    assert c1["status"] == "completed"
+    assert c1["program_handle"] == "chia_network"
+    assert c1["rotated_from_program"] == "chia_network"
+    assert c1["rotated_to_program"] == "ibm"
+    assert c1["signal_blocked_programs"] == ["chia_network"]
+    assert c1["violation_breaker_tripped"] is False
+    assert c1["state"] != "PAUSED_COOL_OFF"
+    assert c1["cooldown_active"] is False
+    assert c1["submitted_count"] == 0
+    assert attempted_programs == ["chia_network"]  # Phase 5 did NOT re-attempt mid-cycle blocked draft!
+    assert c1["continuation_decision"]["next_action"] == "rotate_to_fallback_program"
+    assert c1["continuation_decision"]["next_sleep_sec"] == 5.0
+
+    # Blocked chia_network draft remains intact locally and is NOT in held_cool_off
+    chia_draft_files = list(h1_mid_dir.glob("*chia_network*.md"))
+    assert len(chia_draft_files) == 1
+    assert porter_mid.ticket_store.list_tickets(program_handle="chia_network", state="held_cool_off") == []
+    assert hunter_mid.state_store.get_state()["cooldown_until"] == ""
+
+    # Cycle 2: rotates to ibm, excludes chia_network draft from Phase 4/5, submits ibm finding cleanly
+    c2 = hunter_mid.run_once()
+    assert c2["status"] == "completed"
+    assert c2["program_handle"] == "ibm"
+    assert c2["submitted_count"] == 1
+    assert c2["violation_breaker_tripped"] is False
+    assert submitted_programs == ["ibm"]
+    assert attempted_programs == ["chia_network", "ibm"]
+
+    # 3. Persistence across DB reload + clear_signal_blocked_programs() + reset_violation_breaker()
+    hunter_reloaded = Autonomous24x7Hunter(
+        cfg_mid,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+    )
+    assert hunter_reloaded.signal_blocked_programs == ["chia_network"]
+    assert hunter_reloaded._get_eligible_open_programs() == ["ibm"]
+    hunter_reloaded.clear_signal_blocked_programs(reason="test_clear")
+    assert hunter_reloaded.signal_blocked_programs == []
+    hunter_reloaded2 = Autonomous24x7Hunter(cfg_mid)
+    assert hunter_reloaded2.signal_blocked_programs == []
+    assert hunter_reloaded2._get_eligible_open_programs() == ["chia_network"]
+
+    # Re-block and verify reset_violation_breaker(clear_signal_blocks=True) clears persisted blocks
+    hunter_reloaded2._record_signal_blocked_program("chia_network", reason="program_paused_or_closed", source="test")
+    assert Autonomous24x7Hunter(cfg_mid).signal_blocked_programs == ["chia_network"]
+    hunter_reloaded2.reset_violation_breaker(reason="operator_reopened", clear_signal_blocks=True)
+    assert Autonomous24x7Hunter(cfg_mid).signal_blocked_programs == []
+
+    # 4. Phase 5 Signal-requirement/program-paused failure (post_immediately_mid_cycle=False)
+    h1_p5_dir = tmp_path / "h1_p5"
+    porter_p5 = HackerOnePorter(output_dir=str(h1_p5_dir))
+    porter_p5.api_client.username = "u"
+    porter_p5.api_client.api_token = "t"
+
+    def _submit_p5(draft: Any, **_kw: Any) -> Dict[str, Any]:
+        if draft.program_handle == "chia_network":
+            raise urllib.error.HTTPError(
+                "https://api.hackerone.com/v1/hackers/reports",
+                403,
+                "Forbidden",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"message":"Program is paused and not accepting submissions"}'),
+            )
+        return {"data": {"id": "IBM-P5-1"}}
+
+    porter_p5.api_client.submit_report_api = _submit_p5  # type: ignore[method-assign]
+    cfg_p5 = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_p5"),
+        hackerone_output_dir=str(h1_p5_dir),
+        programs=["chia_network"],
+        fallback_programs=["ibm"],
+        auto_rotate_on_signal_block=True,
+        targets_dir=str(targets_root),
+        env_local_path="none",
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        post_immediately_mid_cycle=False,
+        submit_cooldown_sec=86400.0,
+        heartbeat_interval_sec=0.0,
+    )
+    hunter_p5 = Autonomous24x7Hunter(
+        cfg_p5,
+        porter=porter_p5,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda repo, **_kw: {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    f"P5-{Path(repo).name}",
+                    str(Path(repo) / "src" / "app.py"),
+                    1,
+                    f"Verified Auth Bypass in {Path(repo).name}",
+                )
+            ]
+        },
+    )
+    p5_c1 = hunter_p5.run_once()
+    assert p5_c1["rotated_from_program"] == "chia_network"
+    assert p5_c1["rotated_to_program"] == "ibm"
+    assert p5_c1["violation_breaker_tripped"] is False
+    assert p5_c1["cooldown_active"] is False
+    assert p5_c1["state"] == "IDLE"
+    assert hunter_p5.state_store.get_state()["cooldown_until"] == ""
+    p5_c2 = hunter_p5.run_once()
+    assert p5_c2["program_handle"] == "ibm"
+    assert p5_c2["submitted_count"] == 1
+
+    # 5. auto_rotate_on_signal_block=False does NOT fall back to fallback_programs
+    porter_norot = HackerOnePorter(output_dir=str(tmp_path / "h1_norot"))
+    porter_norot.api_client.username = "u"
+    porter_norot.api_client.api_token = "t"
+    porter_norot.api_client.submit_report_api = _submit_p5  # type: ignore[method-assign]
+    cfg_norot = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_norot"),
+        hackerone_output_dir=str(tmp_path / "h1_norot"),
+        programs=["chia_network"],
+        fallback_programs=["ibm"],
+        auto_rotate_on_signal_block=False,
+        targets_dir=str(targets_root),
+        env_local_path="none",
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        post_immediately_mid_cycle=False,
+        heartbeat_interval_sec=0.0,
+    )
+    hunter_norot = Autonomous24x7Hunter(
+        cfg_norot,
+        porter=porter_norot,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda repo, **_kw: {
+            "verified_exploits": [
+                _make_clean_runtime_finding("NOROT-1", str(Path(repo) / "src" / "app.py"), 1, "Verified Auth Bypass")
+            ]
+        },
+    )
+    norot_c1 = hunter_norot.run_once()
+    assert norot_c1["rotated_from_program"] == "chia_network"
+    assert norot_c1["rotated_to_program"] == ""
+    assert norot_c1["status"] == "no_eligible_programs"
+    assert norot_c1["state"] == "STOPPED"
+    assert hunter_norot._get_eligible_open_programs() == []
+
+
+def test_run_forever_clean_non_hanging_exit_when_no_open_programs_or_targets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    R1b acceptance test:
+      - When all primary + fallback programs are Signal-blocked/paused, `run_forever()` exits
+        cleanly without sleeping/hanging with `status == 'no_eligible_open_programs'` and `state == 'STOPPED'`.
+      - When no eligible targets remain (`targets_dir` empty or explicit empty `targets_dir / <handle>`),
+        `run_forever()` exits cleanly without hanging with `status == 'no_eligible_targets'` and `state == 'STOPPED'`.
+    """
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.delenv("RFCHUNT_HACKERONE_COOL_OFF", raising=False)
+
+    targets_dir = tmp_path / "targets_empty"
+    targets_dir.mkdir()
+
+    # 1. All primary + fallback programs Signal-blocked/paused during run_forever(max_cycles=0)
+    sleeps_called: List[float] = []
+    cfg_all_blk = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_all_blk"),
+        hackerone_output_dir=str(tmp_path / "h1_all_blk"),
+        programs=["chia_network"],
+        fallback_programs=["ibm"],
+        targets_dir=str(targets_dir),
+        env_local_path="none",
+        max_cycles=0,
+        cycle_interval_sec=300.0,
+        heartbeat_interval_sec=0.0,
+    )
+    h_all_blk = Autonomous24x7Hunter(
+        cfg_all_blk,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        sleep_fn=lambda s: sleeps_called.append(s),
+    )
+    h_all_blk._record_signal_blocked_program("chia_network", reason="signal_requirement_not_met", source="test")
+    h_all_blk._record_signal_blocked_program("ibm", reason="program_paused_or_closed", source="test")
+
+    t0 = time.monotonic()
+    res_blk = h_all_blk.run_forever()
+    assert (time.monotonic() - t0) < 3.0
+    assert sleeps_called == []
+    assert res_blk["status"] == "no_eligible_open_programs"
+    assert res_blk["state"]["state"] == "STOPPED"
+
+    # 2a. Empty targets_dir -> exits cleanly without hanging with no_eligible_targets
+    sleeps_empty: List[float] = []
+    cfg_no_tgt = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_no_tgt"),
+        hackerone_output_dir=str(tmp_path / "h1_no_tgt"),
+        programs=["ibm"],
+        targets_dir=str(targets_dir),
+        env_local_path="none",
+        max_cycles=0,
+        cycle_interval_sec=300.0,
+        heartbeat_interval_sec=0.0,
+    )
+    h_no_tgt = Autonomous24x7Hunter(
+        cfg_no_tgt,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        sleep_fn=lambda s: sleeps_empty.append(s),
+    )
+    t1 = time.monotonic()
+    res_no_tgt = h_no_tgt.run_forever()
+    assert (time.monotonic() - t1) < 3.0
+    assert sleeps_empty == []
+    assert res_no_tgt["status"] == "no_eligible_targets"
+    assert res_no_tgt["state"]["state"] == "STOPPED"
+
+    # 2b. Unrelated root repo exists in targets_dir, but explicit targets_dir/ibm is empty -> no_eligible_targets
+    _init_git_repo(targets_dir / "unrelated_root_repo", "app.py", "x = 1\n")
+    (targets_dir / "ibm").mkdir()
+    h_empty_ibm = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_empty_ibm"),
+            hackerone_output_dir=str(tmp_path / "h1_empty_ibm"),
+            programs=["ibm"],
+            targets_dir=str(targets_dir),
+            env_local_path="none",
+            max_cycles=0,
+            cycle_interval_sec=300.0,
+            heartbeat_interval_sec=0.0,
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        sleep_fn=lambda s: None,
+    )
+    t2 = time.monotonic()
+    res_empty_ibm = h_empty_ibm.run_forever()
+    assert (time.monotonic() - t2) < 3.0
+    assert res_empty_ibm["status"] == "no_eligible_targets"
+    assert res_empty_ibm["state"]["state"] == "STOPPED"
+
+
+def test_per_program_target_resolution_precedence_and_fallback(tmp_path: Path) -> None:
+    """
+    R2a acceptance test:
+      - `targets_dir / <program_handle>` resolves first without mixing root repos.
+      - Missing `targets_dir / <program_handle>` falls back to `targets_dir` root child repos.
+      - Existing empty `targets_dir / <program_handle>` does NOT fall back to `targets_dir` root repos.
+    """
+    targets_dir = tmp_path / "targets"
+    root_repo = targets_dir / "chia-blockchain"
+    ibm_repo_1 = targets_dir / "ibm" / "mcp-context-forge"
+    ibm_repo_2 = targets_dir / "ibm" / "python-sdk-core"
+    empty_prog_dir = targets_dir / "empty_prog"
+
+    _init_git_repo(root_repo, "chia.py", "x = 1\n")
+    _init_git_repo(ibm_repo_1, "forge.py", "x = 2\n")
+    _init_git_repo(ibm_repo_2, "sdk.py", "x = 3\n")
+    empty_prog_dir.mkdir(parents=True, exist_ok=True)
+
+    hunter = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_r2a"),
+            hackerone_output_dir=str(tmp_path / "h1_r2a"),
+            programs=["chia_network"],
+            fallback_programs=["ibm"],
+            targets_dir=str(targets_dir),
+            env_local_path="none",
+            dry_run=True,
+        )
+    )
+
+    ibm_repos = hunter._discover_repos_for_hunt("ibm")
+    assert {Path(p).name for p in ibm_repos} == {"mcp-context-forge", "python-sdk-core"}
+    assert all("chia-blockchain" not in p for p in ibm_repos)
+
+    chia_repos = hunter._discover_repos_for_hunt("chia_network")
+    assert [Path(p).name for p in chia_repos] == ["chia-blockchain"]
+
+    empty_repos = hunter._discover_repos_for_hunt("empty_prog")
+    assert empty_repos == []
+
+    # Path traversal handle is rejected safely without returning root repos
+    assert hunter._discover_repos_for_hunt("../ibm") == []
+
+
+def test_opt_in_auto_clone_targets_allowlist_offline_skip_and_safe_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    R2b acceptance test:
+      - `auto_clone_targets` defaults to False and never clones during `dry_run=True` or when disabled.
+      - `validate_github_clone_url()` accepts valid `https://github.com/owner/repo(.git)` and rejects
+        `http://`, `file://`, `ssh://`, `gitlab.com`, `127.0.0.1`, `@`, queries, fragments, ports,
+        extra segments, `%2e%2e`, and `-u` flag injection.
+      - When `RFCHUNT_OFFLINE=1`, auto-clone skips cleanly without calling `subprocess.run`.
+      - When `auto_clone_targets=True` and online (mocked `subprocess.run`), invokes `git clone` with
+        `shell=False`, `CREATE_NO_WINDOW` (Windows), `stdin=subprocess.DEVNULL`, `GIT_TERMINAL_PROMPT=0`.
+    """
+    import engine.autonomous_24x7_hunter as hunter_mod
+
+    # 1. Default False
+    assert Autonomous24x7Config().auto_clone_targets is False
+
+    # 2. URL allowlist validation
+    assert validate_github_clone_url("https://github.com/IBM/mcp-context-forge") == "https://github.com/IBM/mcp-context-forge"
+    assert validate_github_clone_url("https://github.com/IBM/mcp-context-forge.git") == "https://github.com/IBM/mcp-context-forge"
+
+    bad_urls = [
+        "http://github.com/IBM/mcp-context-forge",
+        "file:///tmp/mcp-context-forge",
+        "ssh://git@github.com/IBM/mcp-context-forge.git",
+        "https://gitlab.com/IBM/mcp-context-forge",
+        "https://127.0.0.1/IBM/mcp-context-forge",
+        "https://user@github.com/IBM/mcp-context-forge",
+        "https://github.com/IBM/mcp-context-forge?foo=bar",
+        "https://github.com/IBM/mcp-context-forge#frag",
+        "https://github.com:443/IBM/mcp-context-forge",
+        "https://github.com/IBM/mcp-context-forge/extra",
+        "https://github.com/IBM/%2e%2e",
+        "https://github.com/-u/repo",
+        "https://github.com/IBM/-uPayload",
+    ]
+    for bad in bad_urls:
+        with pytest.raises((PermissionError, ValueError)):
+            validate_github_clone_url(bad)
+
+    targets_dir = tmp_path / "targets"
+    targets_dir.mkdir()
+    clone_calls: List[Dict[str, Any]] = []
+
+    def _spy_subproc_run(cmd: Any, **kwargs: Any) -> Any:
+        clone_calls.append({"cmd": list(cmd), "kwargs": dict(kwargs)})
+        if len(cmd) >= 2 and cmd[0] == "git" and cmd[1] == "clone":
+            dst = Path(cmd[-1])
+            (dst / ".git").mkdir(parents=True, exist_ok=True)
+            (dst / "app.py").write_text("print('cloned')\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(hunter_mod.subprocess, "run", _spy_subproc_run)
+
+    # 3. Never clones during dry_run=True (even if auto_clone_targets=True) or when auto_clone_targets=False
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    h_dry = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_dry"),
+            hackerone_output_dir=str(tmp_path / "h1_dry"),
+            programs=["ibm"],
+            targets_dir=str(targets_dir),
+            auto_clone_targets=True,
+            program_repo_urls={"ibm": ["https://github.com/IBM/mcp-context-forge"]},
+            env_local_path="none",
+            dry_run=True,
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+    )
+    h_dry.build_dry_run_plan()
+    assert clone_calls == []
+
+    h_optout = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_optout"),
+            hackerone_output_dir=str(tmp_path / "h1_optout"),
+            programs=["ibm"],
+            targets_dir=str(targets_dir),
+            auto_clone_targets=False,
+            program_repo_urls={"ibm": ["https://github.com/IBM/mcp-context-forge"]},
+            env_local_path="none",
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda **_kw: {"verified_exploits": []},
+    )
+    h_optout.run_once()
+    assert not any(c["cmd"][:2] == ["git", "clone"] for c in clone_calls)
+
+    # 4. RFCHUNT_OFFLINE=1 skips cloning cleanly
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    offline_logs: List[str] = []
+    h_off = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_off"),
+            hackerone_output_dir=str(tmp_path / "h1_off"),
+            programs=["ibm"],
+            targets_dir=str(targets_dir),
+            auto_clone_targets=True,
+            program_repo_urls={"ibm": ["https://github.com/IBM/mcp-context-forge"]},
+            env_local_path="none",
+            heartbeat_interval_sec=0.0,
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda **_kw: {"verified_exploits": []},
+        progress_fn=offline_logs.append,
+    )
+    r_off = h_off.run_once()
+    assert r_off["auto_cloned_repos"] == []
+    assert not any(c["cmd"][:2] == ["git", "clone"] for c in clone_calls)
+    assert any("AUTO_CLONE_SKIPPED" in ln for ln in offline_logs)
+
+    # 5. Online auto_clone_targets=True clones valid URL only, with safe subprocess flags
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    h_on = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_on"),
+            hackerone_output_dir=str(tmp_path / "h1_on"),
+            programs=["ibm"],
+            targets_dir=str(targets_dir),
+            auto_clone_targets=True,
+            program_repo_urls={
+                "ibm": [
+                    "https://github.com/IBM/mcp-context-forge.git",
+                    "http://github.com/IBM/insecure-http",
+                    "https://gitlab.com/IBM/wrong-host",
+                    "https://github.com/IBM/-uFlagInjection",
+                ]
+            },
+            env_local_path="none",
+            heartbeat_interval_sec=0.0,
+        ),
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda **_kw: {"verified_exploits": []},
+    )
+    r_on = h_on.run_once()
+    git_clones = [c for c in clone_calls if c["cmd"][:2] == ["git", "clone"]]
+    assert len(git_clones) == 1
+    call_cmd = git_clones[0]["cmd"]
+    call_kw = git_clones[0]["kwargs"]
+    expected_dst = (targets_dir / "ibm" / "mcp-context-forge").resolve(strict=False)
+    assert call_cmd == [
+        "git",
+        "clone",
+        "--depth",
+        "1",
+        "--no-tags",
+        "--",
+        "https://github.com/IBM/mcp-context-forge",
+        str(expected_dst),
+    ]
+    assert call_kw["shell"] is False
+    assert call_kw["stdin"] is subprocess.DEVNULL
+    assert call_kw["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    if sys.platform == "win32":
+        assert call_kw["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    assert r_on["auto_cloned_repos"] == [str(expected_dst)]
+    assert r_on["local_repo"] == str(expected_dst)
+
+
+def test_env_local_credential_hot_reload_and_secret_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    R3 acceptance test:
+      - `_refresh_env_local_credentials()` parses `export `, quotes, comments, blank lines, and missing files
+        strictly scoped to `HACKERONE_API_USERNAME` and `HACKERONE_API_TOKEN` (zero arbitrary env injection).
+      - Hot-reloads newly added credentials inside `check_post_readiness()`, `run_once()`, and before
+        submission without restarting the daemon; clears stale credentials on comment-out/deletion;
+        does not mutate `os.environ` when `dry_run=True`.
+      - Never leaks secret token values into return dicts, progress logs, or status snapshots.
+    """
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.delenv("HACKERONE_API_USERNAME", raising=False)
+    monkeypatch.delenv("HACKERONE_API_TOKEN", raising=False)
+    monkeypatch.delenv("RFCHUNT_ENV_LOCAL", raising=False)
+    monkeypatch.delenv("RFCHUNT_ARBITRARY_KEY_TEST", raising=False)
+
+    env_file = tmp_path / ".env.local"
+    orig_path = os.environ.get("PATH", "")
+
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, "src/app.py", "def f(): pass\n")
+
+    progress_lines: List[str] = []
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_r3"),
+        hackerone_output_dir=str(tmp_path / "h1_r3"),
+        programs=["ibm"],
+        local_repos=[str(repo_dir)],
+        env_local_path=str(env_file),
+        submission_mode="auto_submit_clean",
+        pre_authorized_submit=True,
+        delivery_mode="api",
+        heartbeat_interval_sec=0.0,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 150.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=lambda **_kw: {"status": "ok", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda **_kw: {"verified_exploits": []},
+        progress_fn=progress_lines.append,
+    )
+
+    # 1. Missing .env.local -> unconfigured
+    pr0 = hunter.check_post_readiness()
+    assert pr0["hackerone_api_credentials_configured"] is False
+    assert "missing_hackerone_api_credentials" in pr0["blockers"]
+
+    # 2. Write .env.local with export, quotes, comments, blank lines, and non-allowlisted keys -> hot-reloads in check_post_readiness()
+    secret_1 = "tok_secret_value_alpha_987654"
+    env_file.write_text(
+        "\n"
+        "# HackerOne API credentials\n"
+        'export HACKERONE_API_USERNAME="h1_live_user"  # inline comment\n'
+        f"HACKERONE_API_TOKEN='{secret_1}'\n"
+        "RFCHUNT_ARBITRARY_KEY_TEST=must_not_be_injected\n"
+        "PATH=/tmp/hijack_path\n",
+        encoding="utf-8",
+    )
+    pr1 = hunter.check_post_readiness()
+    assert pr1["hackerone_api_credentials_configured"] is True
+    assert "missing_hackerone_api_credentials" not in pr1["blockers"]
+    assert hunter.porter.api_client.username == "h1_live_user"
+    assert hunter.porter.api_client.api_token == secret_1
+    assert "RFCHUNT_ARBITRARY_KEY_TEST" not in os.environ
+    assert os.environ.get("PATH", "") == orig_path
+    assert secret_1 not in json.dumps(pr1)
+
+    # 3. Rotate token in .env.local and verify run_once() + post_ready_drafts() pick it up without secret leakage
+    secret_2 = "tok_secret_rotated_beta_123456"
+    env_file.write_text(
+        'export HACKERONE_API_USERNAME="h1_live_user"\n'
+        f'HACKERONE_API_TOKEN="{secret_2}"\n',
+        encoding="utf-8",
+    )
+    c1 = hunter.run_once()
+    assert hunter.porter.api_client.api_token == secret_2
+    assert os.environ.get("HACKERONE_API_TOKEN") == secret_2
+    st1 = hunter.get_status()
+    pr_dry = hunter.post_ready_drafts(dry_run=True)
+    assert pr_dry["post_readiness"]["hackerone_api_credentials_configured"] is True
+
+    combined_outputs = "\n".join(
+        [
+            json.dumps(c1, default=str),
+            json.dumps(st1, default=str),
+            json.dumps(pr_dry, default=str),
+            *progress_lines,
+            hunter.activity_log_path.read_text(encoding="utf-8") if hunter.activity_log_path.is_file() else "",
+            hunter.status_json_path.read_text(encoding="utf-8") if hunter.status_json_path.is_file() else "",
+        ]
+    )
+    assert secret_1 not in combined_outputs
+    assert secret_2 not in combined_outputs
+
+    # 4. Commenting out token clears stale api_client credential; deleting file clears remaining credentials
+    env_file.write_text(
+        'export HACKERONE_API_USERNAME="h1_live_user"\n'
+        "# HACKERONE_API_TOKEN=commented_out\n",
+        encoding="utf-8",
+    )
+    ref_commented = hunter._refresh_env_local_credentials()
+    assert ref_commented["token_configured"] is False
+    assert ref_commented["credentials_configured"] is False
+    assert hunter.porter.api_client.api_token == ""
+    assert "HACKERONE_API_TOKEN" not in os.environ
+
+    env_file.unlink()
+    ref_deleted = hunter._refresh_env_local_credentials()
+    assert ref_deleted["credentials_configured"] is False
+    assert hunter.porter.api_client.username == ""
+    assert "HACKERONE_API_USERNAME" not in os.environ
+
+    # 5. dry_run=True reads into in-memory api_client WITHOUT mutating os.environ
+    secret_3 = "tok_dry_run_only_777777"
+    env_file.write_text(
+        "HACKERONE_API_USERNAME=dry_user\n"
+        f"HACKERONE_API_TOKEN={secret_3}\n",
+        encoding="utf-8",
+    )
+    hunter_dry = Autonomous24x7Hunter(
+        Autonomous24x7Config(
+            output_dir=str(tmp_path / "auto_r3_dry"),
+            hackerone_output_dir=str(tmp_path / "h1_r3_dry"),
+            programs=["ibm"],
+            env_local_path=str(env_file),
+            dry_run=True,
+        )
+    )
+    ref_dry = hunter_dry._refresh_env_local_credentials()
+    assert ref_dry["credentials_configured"] is True
+    assert hunter_dry.porter.api_client.api_token == secret_3
+    assert "HACKERONE_API_USERNAME" not in os.environ
+    assert "HACKERONE_API_TOKEN" not in os.environ
+    assert secret_3 not in json.dumps(ref_dry)
+
+
+def test_cli_flags_and_ide_task_wiring_for_failover_and_autoclone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    R4 acceptance test:
+      - `engine/cli_parser.py` & `cmd_hunt_24x7` dispatch `--fallback-programs`,
+        `--no-auto-rotate-signal-block`, and `--auto-clone-targets` (plus defensive `SimpleNamespace`).
+      - `scripts/setup_ide_autohunt.py` wires `fallback_programs="ibm"`, `auto_clone_targets`, preserves
+        all 6 task labels, and `_check_or_scaffold_env_local` handles `export ` + quotes without leaking secrets.
+    """
+    from engine.cli_cmd_ops import cmd_hunt_24x7
+    from scripts.setup_ide_autohunt import (
+        _check_or_scaffold_env_local,
+        build_ide_tasks,
+        setup_ide_integration,
+    )
+
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    targets_dir = tmp_path / "targets"
+    targets_dir.mkdir()
+
+    # 1. Explicit CLI flags (--fallback-programs, --no-auto-rotate-signal-block, --auto-clone-targets)
+    argv_custom = [
+        "--autohunt",
+        "--hackerone-program",
+        "chia_network",
+        "--fallback-programs",
+        "ibm,acme",
+        "--no-auto-rotate-signal-block",
+        "--auto-clone-targets",
+        "--targets-dir",
+        str(targets_dir),
+        "--output-dir",
+        str(tmp_path / "cli_r4_custom"),
+        "--dry-run",
+        "--json",
+    ]
+    parsed = parse_swarm_arguments(argv_custom)
+    assert parsed.fallback_programs == "ibm,acme"
+    assert parsed.auto_rotate_on_signal_block is False
+    assert parsed.auto_clone_targets is True
+
+    main_swarm(argv_custom)
+    out_custom = json.loads(capsys.readouterr().out)
+    assert out_custom["status"] == "dry_run_24x7_plan_ready"
+    assert out_custom["fallback_programs"] == ["ibm", "acme"]
+    assert out_custom["auto_rotate_on_signal_block"] is False
+    assert out_custom["auto_clone_targets"] is True
+    assert out_custom["surfaces"]["fallback_programs"] == ["ibm", "acme"]
+
+    # 2. Defaults
+    parsed_def = parse_swarm_arguments(["--autohunt", "--hackerone-program", "chia_network", "--dry-run"])
+    assert parsed_def.fallback_programs is None
+    assert parsed_def.auto_rotate_on_signal_block is True
+    assert parsed_def.auto_clone_targets is False
+
+    # 3. Defensive SimpleNamespace handling in cmd_hunt_24x7
+    ns_min = SimpleNamespace(
+        dry_run=True,
+        output_dir=str(tmp_path / "cli_r4_ns"),
+        hackerone_program="chia_network",
+        fallback_programs=["ibm", "acme,beta"],
+        auto_rotate_on_signal_block=None,
+    )
+    plan_ns = cmd_hunt_24x7(ns_min, return_dict_only=True)
+    assert plan_ns["fallback_programs"] == ["ibm", "acme", "beta"]
+    assert plan_ns["auto_rotate_on_signal_block"] is True
+    assert plan_ns["auto_clone_targets"] is False
+
+    # 4. IDE task generation & setup_ide_integration
+    tasks_default = build_ide_tasks(
+        python_exe="python.exe",
+        program="chia_network",
+        fallback_programs="ibm",
+        auto_clone_targets=False,
+        targets_dir=str(targets_dir),
+        output_dir=str(tmp_path / "ide_out"),
+    )
+    assert len(tasks_default) == 6
+    expected_labels = [
+        "RFCHunt: Start Fast AutoHunt Swarm (Ready->Assess->Draft->Post)",
+        "RFCHunt: AutoHunt Dry-Run & Post Readiness Check",
+        "RFCHunt: Post Ready Completed Drafts (Dry-Run Preview)",
+        "RFCHunt: Post Ready Completed Drafts (Live API)",
+        "RFCHunt: Post Ready Completed Drafts (HITL Browser Assisted)",
+        "RFCHunt: Reclaim Host RAM (--reclaim-memory)",
+    ]
+    assert [t["label"] for t in tasks_default] == expected_labels
+    assert "--fallback-programs" in tasks_default[0]["args"]
+    assert "ibm" in tasks_default[0]["args"]
+    assert "--auto-clone-targets" not in tasks_default[0]["args"]
+
+    tasks_clone = build_ide_tasks(
+        python_exe="python.exe",
+        program="chia_network",
+        fallback_programs="ibm",
+        auto_clone_targets=True,
+        targets_dir=str(targets_dir),
+        output_dir=str(tmp_path / "ide_out"),
+    )
+    assert "--auto-clone-targets" in tasks_clone[0]["args"]
+    assert "--auto-clone-targets" in tasks_clone[1]["args"]
+
+    ws = tmp_path / "ide_ws"
+    ws.mkdir()
+    ide_res = setup_ide_integration(
+        workspace_root=ws,
+        program="chia_network",
+        fallback_programs="ibm",
+        auto_clone_targets=True,
+        targets_dir=str(targets_dir),
+        output_dir=str(ws / "reports"),
+        dry_run=False,
+    )
+    assert ide_res["status"] == "configured"
+    assert ide_res["fallback_programs"] == ["ibm"]
+    assert ide_res["auto_clone_targets"] is True
+
+    # 5. _check_or_scaffold_env_local parses export + quotes without leaking secret value
+    monkeypatch.delenv("HACKERONE_API_USERNAME", raising=False)
+    monkeypatch.delenv("HACKERONE_API_TOKEN", raising=False)
+    env_p = tmp_path / "ide_env.local"
+    ide_secret = "tok_ide_secret_no_leak_555"
+    env_p.write_text(
+        'export HACKERONE_API_USERNAME="ide_user"\n'
+        f"HACKERONE_API_TOKEN='{ide_secret}' # comment\n",
+        encoding="utf-8",
+    )
+    env_res = _check_or_scaffold_env_local(env_p, dry_run=True)
+    assert env_res["credentials_configured"] is True
+    assert ide_secret not in json.dumps(env_res)
+

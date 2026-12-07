@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -45,11 +46,16 @@ def build_ide_tasks(
     *,
     python_exe: str,
     program: str = "chia_network",
+    fallback_programs: str = "ibm",
+    auto_clone_targets: bool = False,
     targets_dir: str = r"c:\harfile\targets",
     output_dir: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     out_dir = output_dir or str((REPO_ROOT / "reports").resolve())
     swarm_script = str((REPO_ROOT / "rfc_hunt_swarm.py").resolve())
+    fb_clean = ",".join(p.strip() for p in str(fallback_programs or "").split(",") if p.strip())
+    fb_args: List[str] = ["--fallback-programs", fb_clean] if fb_clean else []
+    clone_args: List[str] = ["--auto-clone-targets"] if auto_clone_targets else []
     return [
         {
             "label": "RFCHunt: Start Fast AutoHunt Swarm (Ready->Assess->Draft->Post)",
@@ -64,6 +70,8 @@ def build_ide_tasks(
                 "--git-pull-targets",
                 "--hackerone-program",
                 program,
+                *fb_args,
+                *clone_args,
                 "--targets-dir",
                 targets_dir,
                 "--auto-submit-clean",
@@ -93,6 +101,8 @@ def build_ide_tasks(
                 "--fast",
                 "--hackerone-program",
                 program,
+                *fb_args,
+                *clone_args,
                 "--targets-dir",
                 targets_dir,
                 "--auto-submit-clean",
@@ -113,6 +123,7 @@ def build_ide_tasks(
                 "--post-ready",
                 "--hackerone-program",
                 program,
+                *fb_args,
                 "--targets-dir",
                 targets_dir,
                 "--output-dir",
@@ -131,6 +142,7 @@ def build_ide_tasks(
                 "--post-ready",
                 "--hackerone-program",
                 program,
+                *fb_args,
                 "--targets-dir",
                 targets_dir,
                 "--output-dir",
@@ -148,6 +160,7 @@ def build_ide_tasks(
                 "--post-ready",
                 "--hackerone-program",
                 program,
+                *fb_args,
                 "--targets-dir",
                 targets_dir,
                 "--hackerone-browser",
@@ -243,6 +256,32 @@ def _merge_vscode_tasks(
     }
 
 
+def _unwrap_env_value(raw_val: str) -> str:
+    s = str(raw_val or "").strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        q = s[0]
+        buf: List[str] = []
+        i = 1
+        closed = False
+        while i < len(s):
+            ch = s[i]
+            if q == '"' and ch == "\\" and i + 1 < len(s):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                closed = True
+                break
+            buf.append(ch)
+            i += 1
+        if closed:
+            return "".join(buf).strip()
+        return re.sub(r"\s+#.*$", "", s[1:]).strip()
+    return re.sub(r"\s+#.*$", "", s).strip()
+
+
 def _check_or_scaffold_env_local(env_local_path: Path, *, dry_run: bool = False) -> Dict[str, Any]:
     has_env_u = bool(os.environ.get("HACKERONE_API_USERNAME", "").strip())
     has_env_t = bool(os.environ.get("HACKERONE_API_TOKEN", "").strip())
@@ -250,12 +289,18 @@ def _check_or_scaffold_env_local(env_local_path: Path, *, dry_run: bool = False)
     has_file_t = False
     existing_text = ""
     if env_local_path.is_file():
-        existing_text = env_local_path.read_text(encoding="utf-8", errors="replace")
+        existing_text = env_local_path.read_text(encoding="utf-8-sig", errors="replace")
         for ln in existing_text.splitlines():
             s = ln.strip()
-            if s.startswith("HACKERONE_API_USERNAME=") and s.split("=", 1)[1].strip():
+            if not s or s.startswith("#"):
+                continue
+            m = re.match(r"^(?:export\s+)?(HACKERONE_API_USERNAME|HACKERONE_API_TOKEN)\s*=\s*(.*)$", s)
+            if not m:
+                continue
+            key, val = m.group(1), _unwrap_env_value(m.group(2))
+            if key == "HACKERONE_API_USERNAME" and val:
                 has_file_u = True
-            if s.startswith("HACKERONE_API_TOKEN=") and s.split("=", 1)[1].strip():
+            elif key == "HACKERONE_API_TOKEN" and val:
                 has_file_t = True
 
     template_written = False
@@ -281,15 +326,20 @@ def setup_ide_integration(
     *,
     workspace_root: Path = REPO_ROOT,
     program: str = "chia_network",
+    fallback_programs: str = "ibm",
+    auto_clone_targets: bool = False,
     targets_dir: str = r"c:\harfile\targets",
     output_dir: Optional[str] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     py_exe = _detect_python_exe()
     out_base = Path(output_dir).resolve() if output_dir else (workspace_root / "reports").resolve()
+    fb_list = [p.strip() for p in str(fallback_programs or "").split(",") if p.strip()]
     rfchunt_tasks = build_ide_tasks(
         python_exe=py_exe,
         program=program,
+        fallback_programs=fallback_programs,
+        auto_clone_targets=bool(auto_clone_targets),
         targets_dir=targets_dir,
         output_dir=str(out_base),
     )
@@ -313,6 +363,9 @@ def setup_ide_integration(
             output_dir=str(out_base / "autonomous_24x7"),
             hackerone_output_dir=str(out_base / "hackerone"),
             programs=[program],
+            fallback_programs=fb_list,
+            auto_clone_targets=bool(auto_clone_targets),
+            env_local_path=str(workspace_root / ".env.local"),
             targets_dir=targets_dir,
             submission_mode="auto_submit_clean",
             pre_authorized_submit=True,
@@ -328,6 +381,9 @@ def setup_ide_integration(
         "dry_run": dry_run,
         "workspace_root": str(workspace_root),
         "python_executable": py_exe,
+        "program": program,
+        "fallback_programs": fb_list,
+        "auto_clone_targets": bool(auto_clone_targets),
         "vscode_tasks": tasks_info,
         "mcp_registration": mcp_check,
         "mcp_snippet_path": str(snippet_path),
@@ -350,6 +406,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="Configure IDE tasks, MCP snippet, and HackerOne AutoHunt post readiness (zero Registry/PATH mutations)."
     )
     parser.add_argument("--program", default="chia_network", help="Default HackerOne program handle (default: chia_network)")
+    parser.add_argument("--fallback-programs", default="ibm", help="Comma-separated fallback HackerOne program handles (default: ibm)")
+    parser.add_argument("--auto-clone-targets", action="store_true", default=False, help="Enable opt-in --auto-clone-targets in generated AutoHunt IDE tasks (default: off)")
     parser.add_argument("--targets-dir", default=r"c:\harfile\targets", help="Target repositories root directory")
     parser.add_argument("--output-dir", default=None, help="Reports output root directory (default: <repo>/reports)")
     parser.add_argument("--dry-run", "--check", dest="dry_run", action="store_true", help="Inspect readiness and preview changes with zero file writes")
@@ -359,6 +417,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     result = setup_ide_integration(
         workspace_root=REPO_ROOT,
         program=args.program,
+        fallback_programs=args.fallback_programs,
+        auto_clone_targets=bool(args.auto_clone_targets),
         targets_dir=args.targets_dir,
         output_dir=args.output_dir,
         dry_run=bool(args.dry_run),
