@@ -30,7 +30,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List
+from typing import Any, List
 
 import pytest
 
@@ -38,15 +38,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.datasets.cve_patched_pairs import CVE_PATCHED_PAIRS  # noqa: E402
 from engine import autoresearch_detector_ratchet as adr  # noqa: E402
 from engine.autoresearch_detector_ratchet import (  # noqa: E402
     AutoresearchDetectorEvaluator,
-    AutoresearchDetectorRatchet,
     DEFAULT_RULES_PATH,
-    FORBIDDEN_SINGLE_TOKEN_MOCKS,
     PROGRAM_SPEC_PATH,
-    StructuralRuleEntry,
     StructuralRulePack,
     propose_rule_mutation_ollama,
     run_autoresearch_detector_ratchet,
@@ -55,7 +51,6 @@ from engine.autoresearch_detector_ratchet import (  # noqa: E402
 from engine.structural_detector_compiler import (  # noqa: E402
     STRUCTURAL_TEMPLATE_IDS,
     evaluate_rules_pack,
-    execute_structural_template,
     load_structural_rules_pack,
 )
 from mcp_server import TerminatorMCPServer  # noqa: E402

@@ -69,6 +69,18 @@ def build_rfchunt_cli_argv(
     norm_mode = str(mode or "all-deep-audit").strip().lower()
     proxy_s = str(proxy or "").strip()
 
+    try:
+        ws_root = Path(
+            os.path.commonpath(
+                [
+                    str(target_repo.resolve(strict=False)),
+                    str(report_dir.resolve(strict=False)),
+                ]
+            )
+        )
+    except ValueError:
+        ws_root = target_repo.resolve(strict=False)
+
     if norm_mode == "trust-boundary":
         argv = [
             py,
@@ -77,6 +89,8 @@ def build_rfchunt_cli_argv(
             "deep-audit",
             "--repo",
             str(target_repo),
+            "--workspace-root",
+            str(ws_root),
             "--trust-boundary-review",
             "--trust-max-files",
             str(max(1, int(trust_max_files))),
@@ -94,6 +108,8 @@ def build_rfchunt_cli_argv(
             "deep-audit",
             "--repo",
             str(target_repo),
+            "--workspace-root",
+            str(ws_root),
             "--trust-boundary-review",
             "--coverage-fuzz",
             "--fuzz-dry-run",
@@ -113,6 +129,8 @@ def build_rfchunt_cli_argv(
             "--all",
             "--repo",
             str(target_repo),
+            "--workspace-root",
+            str(ws_root),
             "--deep-audit",
             "--fuzz-dry-run",
             "--depth",
