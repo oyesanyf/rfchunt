@@ -2571,6 +2571,23 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     swarm_workers = max(0, int(getattr(args, "swarm_workers", 0) or 0))
     swarm_dispatch_config = getattr(args, "swarm_dispatch_config", None)
 
+    all_requested = bool(getattr(args, "run_all_scans", False))
+    ensemble_requested = bool(getattr(args, "enable_ensemble_flag", False))
+    adaptive_explicit = bool(getattr(args, "adaptive_flags_explicit", False))
+    no_adaptive_flags = bool(getattr(args, "no_adaptive_flags", False))
+    eff_max_cycles = int(getattr(args, "max_cycles", 0) or 0)
+    eff_fast_race_mode = not bool(
+        getattr(args, "full_llm_scan", False) or all_requested or ensemble_requested
+    )
+    eff_adaptive_project_flags = not no_adaptive_flags
+    eff_force_adaptive_fast = bool(
+        (adaptive_explicit or all_requested or ensemble_requested) and not no_adaptive_flags
+    )
+    eff_never_stop = bool(
+        getattr(args, "never_stop", False)
+        or ((all_requested or ensemble_requested) and eff_max_cycles == 0)
+    )
+
     cfg = Autonomous24x7Config(
         output_dir=str(out_base / "autonomous_24x7"),
         hackerone_output_dir=str(out_base / "hackerone"),
@@ -2594,6 +2611,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
         enable_deep_audit=not bool(getattr(args, "no_deep_audit", False)),
         enable_poe_local_fallback=enable_poe_local_fallback,
+        adaptive_project_flags=eff_adaptive_project_flags,
+        force_adaptive_in_fast_mode=eff_force_adaptive_fast,
         intelligent_continuation=not bool(getattr(args, "no_intelligent_continuation", False)),
         git_pull_targets=bool(getattr(args, "git_pull_targets", False)),
         unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
@@ -2616,9 +2635,10 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         stage_unresolved_local_drafts=not bool(getattr(args, "strict_draft_epistemic", False)),
         enable_auto_triage=not bool(getattr(args, "no_auto_triage", False)),
         archive_triaged_fp_drafts=not bool(getattr(args, "no_archive_triaged_fps", False)),
-        fast_race_mode=not bool(getattr(args, "full_llm_scan", False)),
+        fast_race_mode=eff_fast_race_mode,
         post_immediately_mid_cycle=not bool(getattr(args, "no_mid_cycle_post", False)),
-        max_cycles=int(getattr(args, "max_cycles", 0) or 0),
+        max_cycles=eff_max_cycles,
+        never_stop=eff_never_stop,
         cycle_interval_sec=cycle_interval_sec,
         submit_cooldown_sec=submit_cooldown_sec,
         violation_cooldown_sec=violation_cooldown_sec,
@@ -2718,6 +2738,11 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             f"| eligible_open={result.get('eligible_open_programs') or ['none']}"
         )
         print(f"  Surfaces           : {result.get('surfaces')}")
+        if result.get("adaptive_project_profiles"):
+            print(
+                f"  Adaptive Flags     : enabled={result.get('adaptive_project_flags', True)} | "
+                f"profiles={len(result['adaptive_project_profiles'])} repo(s)"
+            )
     else:
         st = result.get("state") or {}
         cd = result.get("cooldown") or {}

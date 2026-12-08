@@ -215,7 +215,7 @@ def _dispatch_dry_run(
     raw_argv: List[str],
 ) -> None:
     """Handles universal `--dry-run` across every flag and subcommand with zero side effects."""
-    if (getattr(args, "hunt_24x7", False) or getattr(args, "post_ready", False) or active_mode in ("hunt-24x7", "post-ready", "post_ready")) and not getattr(args, "run_all_scans", False):
+    if getattr(args, "hunt_24x7", False) or getattr(args, "post_ready", False) or active_mode in ("hunt-24x7", "post-ready", "post_ready"):
         _resolve_swarm_attr("cmd_hunt_24x7", cmd_hunt_24x7)(args)
         return
     if (getattr(args, "reclaim_memory", False) or active_mode == "reclaim-memory") and not getattr(args, "run_all_scans", False):
@@ -461,7 +461,7 @@ def _dispatch_mode_commands(
             args.enable_external_discovery = True
             args.enable_external_nuclei = True
 
-    if (getattr(args, "hunt_24x7", False) or getattr(args, "post_ready", False) or active_mode in ("hunt-24x7", "post-ready", "post_ready")) and not getattr(args, "run_all_scans", False):
+    if getattr(args, "hunt_24x7", False) or getattr(args, "post_ready", False) or active_mode in ("hunt-24x7", "post-ready", "post_ready"):
         _resolve_swarm_attr("cmd_hunt_24x7", cmd_hunt_24x7)(args)
         return True, False, False
 

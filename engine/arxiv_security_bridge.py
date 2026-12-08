@@ -30,6 +30,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -540,6 +541,8 @@ class ArxivSecurityBridge:
         self._active_detectors: Dict[str, ResearchPaperDetectorSpec] = {
             d.detector_id: d for d in BUILTIN_RESEARCH_DETECTORS
         }
+        self._structural_template_cache: Dict[Tuple[str, str, str, str], Any] = {}
+        self._structural_template_lock = threading.Lock()
         self._load_persisted_registry()
 
     def _registry_path(self) -> Path:
@@ -1411,11 +1414,17 @@ class ArxivSecurityBridge:
 
             if build_structural_template_spec is not None and execute_structural_template is not None:
                 for dyn_spec in dyn_specs:
-                    tpl_spec = build_structural_template_spec(
-                        cwe_id=dyn_spec.cwe_id,
-                        title=dyn_spec.title,
-                        summary=dyn_spec.summary,
-                    )
+                    cache_key = (dyn_spec.detector_id, dyn_spec.cwe_id, dyn_spec.title, dyn_spec.summary)
+                    with self._structural_template_lock:
+                        tpl_spec = self._structural_template_cache.get(cache_key)
+                    if tpl_spec is None:
+                        tpl_spec = build_structural_template_spec(
+                            cwe_id=dyn_spec.cwe_id,
+                            title=dyn_spec.title,
+                            summary=dyn_spec.summary,
+                        )
+                        with self._structural_template_lock:
+                            self._structural_template_cache[cache_key] = tpl_spec
                     if not tpl_spec.self_test_passed:
                         continue
                     for sm in execute_structural_template(raw_content, ext, tpl_spec):

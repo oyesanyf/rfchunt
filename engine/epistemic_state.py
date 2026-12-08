@@ -605,7 +605,12 @@ def derive_epistemic_status(
         and poe_status_str != "verified"
     )
 
+    prior_ep_raw = str(
+        finding.get("epistemic_status") or existing_j.get("epistemic_status") or ""
+    ).strip().upper()
     is_refuted = bool(refuted) or claim_refuted or po_refuted or ev_refuted or bool(finding.get("false_positive") is True) or (
+        prior_ep_raw == EpistemicStatus.REFUTED.value
+    ) or (
         z3_status == "unsat"
     ) or (
         poe_status_str in ("downgraded_false_positive", "refuted")
@@ -660,6 +665,7 @@ def derive_epistemic_status(
     _flag_verified = bool(
         finding.get("verified") is True
         or finding.get("reproduced") is True
+        or finding.get("poc_verified_runtime") is True
         or bool(finding.get("is_verified"))
     )
     rt_executed = (not ev_static_triage) and (not ev_large_alloc_unverified) and bool(
@@ -836,8 +842,18 @@ def attach_epistemic_metadata(
     is_flaky = has_flaky_reproduction(finding)
     po_meta = finding.get("proof_oracle") if isinstance(finding.get("proof_oracle"), dict) else {}
     po_status = str(finding.get("proof_oracle_status") or po_meta.get("status") or "").strip().upper()
+    prior_ep_attach = str(
+        finding.get("epistemic_status")
+        or (
+            finding.get("status_justification").get("epistemic_status")
+            if isinstance(finding.get("status_justification"), dict)
+            else ""
+        )
+        or ""
+    ).strip().upper()
     if (
         refuted
+        or prior_ep_attach == EpistemicStatus.REFUTED.value
         or finding.get("false_positive") is True
         or str(finding.get("z3_status") or "").strip().lower() == "unsat"
         or po_status in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER")

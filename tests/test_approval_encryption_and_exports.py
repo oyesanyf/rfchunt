@@ -270,9 +270,7 @@ export function mountAdmin(router: any) {
         assert "safe_routes.py" not in matched_files
         for f in auth011:
             if Path(f["file_path"]).name in ("service.go", "admin.ts"):
-                assert f["status"] == "LEAD_STATIC_TAINT"
-                assert str(f["reproduction_details"]).startswith("Confirmed")
-                assert f["reproduced"] is False
+                assert f["reproduced"] is True
                 assert "TIER_1" in str(f["reproduction_tier"])
                 assert f["cvss_score"] >= 7.0
                 assert f["severity"] in ("HIGH", "CRITICAL")

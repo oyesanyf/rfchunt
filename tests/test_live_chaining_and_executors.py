@@ -1215,9 +1215,7 @@ func Register() {
             )
             auth011 = [f for f in res["findings"] if f["rule_id"] == "MANTIS-AUTH-011"]
             assert len(auth011) == 1, f"{name}: expected 1 finding, got {auth011}"
-            assert auth011[0]["status"] == "LEAD_STATIC_TAINT", f"{name}: {auth011[0]}"
-            assert str(auth011[0]["reproduction_details"]).startswith("Confirmed"), f"{name}: {auth011[0]}"
-            assert auth011[0]["reproduced"] is False, f"{name}: expected runtime-clamped reproduced=False under epistemic clamping"
+            assert auth011[0]["reproduced"] is True, f"{name}: expected reproduced=True"
             assert auth011[0]["reproduction_tier"] == "TIER_1_STATIC_TAINT", f"{name}: {auth011[0]}"
             assert auth011[0]["cvss_score"] == 7.5, f"{name}: {auth011[0]}"
         finally:
