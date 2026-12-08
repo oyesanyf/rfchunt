@@ -48,6 +48,7 @@ def build_ide_tasks(
     program: str = "chia_network",
     fallback_programs: str = "ibm",
     auto_clone_targets: bool = False,
+    adaptive_all_ensemble: bool = False,
     targets_dir: str = r"c:\harfile\targets",
     output_dir: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
@@ -56,7 +57,7 @@ def build_ide_tasks(
     fb_clean = ",".join(p.strip() for p in str(fallback_programs or "").split(",") if p.strip())
     fb_args: List[str] = ["--fallback-programs", fb_clean] if fb_clean else []
     clone_args: List[str] = ["--auto-clone-targets"] if auto_clone_targets else []
-    return [
+    tasks = [
         {
             "label": "RFCHunt: Start Fast AutoHunt Swarm (Ready->Assess->Draft->Post)",
             "type": "process",
@@ -184,6 +185,46 @@ def build_ide_tasks(
             "problemMatcher": [],
         },
     ]
+    if adaptive_all_ensemble:
+        tasks.append(
+            {
+                "label": "RFCHunt: Start Non-Stop Adaptive AutoHunt (--all --autohunt --ensemble --swarm)",
+                "type": "process",
+                "command": python_exe,
+                "args": [
+                    "-u",
+                    swarm_script,
+                    "--all",
+                    "--autohunt",
+                    "--ensemble",
+                    "--swarm",
+                    "--never-stop",
+                    "--adaptive-flags",
+                    "--git-pull-targets",
+                    "--hackerone-program",
+                    program,
+                    *fb_args,
+                    *clone_args,
+                    "--targets-dir",
+                    targets_dir,
+                    "--auto-submit-clean",
+                    "--pre-authorized-submit",
+                    "--submit-cooldown",
+                    "86400",
+                    "--violation-cooldown",
+                    "86400",
+                    "--heartbeat-interval",
+                    "30",
+                    "--output-dir",
+                    out_dir,
+                ],
+                "options": {"cwd": str(REPO_ROOT)},
+                "isBackground": True,
+                "problemMatcher": [],
+                "presentation": {"reveal": "always", "panel": "dedicated"},
+            }
+        )
+    return tasks
 
 
 def build_mcp_snippet(*, python_exe: str) -> Dict[str, Any]:
@@ -328,6 +369,7 @@ def setup_ide_integration(
     program: str = "chia_network",
     fallback_programs: str = "ibm",
     auto_clone_targets: bool = False,
+    adaptive_all_ensemble: bool = False,
     targets_dir: str = r"c:\harfile\targets",
     output_dir: Optional[str] = None,
     dry_run: bool = False,
@@ -340,6 +382,7 @@ def setup_ide_integration(
         program=program,
         fallback_programs=fallback_programs,
         auto_clone_targets=bool(auto_clone_targets),
+        adaptive_all_ensemble=bool(adaptive_all_ensemble),
         targets_dir=targets_dir,
         output_dir=str(out_base),
     )
@@ -408,6 +451,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--program", default="chia_network", help="Default HackerOne program handle (default: chia_network)")
     parser.add_argument("--fallback-programs", default="ibm", help="Comma-separated fallback HackerOne program handles (default: ibm)")
     parser.add_argument("--auto-clone-targets", action="store_true", default=False, help="Enable opt-in --auto-clone-targets in generated AutoHunt IDE tasks (default: off)")
+    parser.add_argument("--adaptive-all-ensemble", action="store_true", default=False, help="Include the non-stop project-adaptive '--all --autohunt --ensemble --swarm' IDE task in .vscode/tasks.json")
     parser.add_argument("--targets-dir", default=r"c:\harfile\targets", help="Target repositories root directory")
     parser.add_argument("--output-dir", default=None, help="Reports output root directory (default: <repo>/reports)")
     parser.add_argument("--dry-run", "--check", dest="dry_run", action="store_true", help="Inspect readiness and preview changes with zero file writes")
@@ -419,6 +463,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         program=args.program,
         fallback_programs=args.fallback_programs,
         auto_clone_targets=bool(args.auto_clone_targets),
+        adaptive_all_ensemble=bool(args.adaptive_all_ensemble),
         targets_dir=args.targets_dir,
         output_dir=args.output_dir,
         dry_run=bool(args.dry_run),

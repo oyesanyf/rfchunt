@@ -677,6 +677,8 @@ class Autonomous24x7Config:
     enable_ensemble: bool = True
     enable_deep_audit: bool = True
     enable_poe_local_fallback: bool = True
+    adaptive_project_flags: bool = True  # Adaptively select per-project flags (--proxy auto, --rea, --ensemble, --pqc-cbom, --phi, --droid-llm-hunter, --arxiv-detect, --import-openapi, --import-har)
+    force_adaptive_in_fast_mode: bool = False  # Opt-in (--adaptive-flags / --all / --ensemble) to enable project-matched scanners even when fast_race_mode=True
     force_ollama: bool = True
     ollama_endpoint: str = OllamaLifecycleManager.DEFAULT_ENDPOINT
 
@@ -715,6 +717,7 @@ class Autonomous24x7Config:
 
     # 24/7 loop timing, cooldown & circuit breakers
     max_cycles: int = 0  # 0 = run continuously 24/7 until stop()
+    never_stop: bool = False  # True = never auto-exit on empty targets/blocked programs/errors; sleep & retry forever until explicit stop()
     cycle_interval_sec: float = 300.0
     submit_cooldown_sec: float = 86400.0  # 24h HackerOne submission slot cooldown
     max_submissions_per_24h: int = 1
@@ -880,10 +883,511 @@ class CycleOutcome:
     memory_preflight: Dict[str, Any] = field(default_factory=dict)
     memory_reclaim: Dict[str, Any] = field(default_factory=dict)
     formal_papers_audit: Dict[str, Any] = field(default_factory=dict)
+    adaptive_project_profiles: Dict[str, Any] = field(default_factory=dict)
     error: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def plan_adaptive_project_flags(
+    repo_path: Optional[str],
+    *,
+    config: Autonomous24x7Config,
+    target_urls: Optional[Sequence[str]] = None,
+    memory_tier: str = "standard",
+    program_handle: str = "",
+    program_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministic, bounded (<50ms) HackerOne-project & repository fingerprinter that inspects
+    BOTH the HackerOne project's metadata (handle, structured scope asset types, in-scope
+    URLs/repos, policy/RoE rules) AND the target repository's real manifests, configs, and
+    source layout to dynamically select the exact RFCHunt flags and scanners the project needs
+    (`--proxy auto`, `--h2-desync`, `--rea`, `--ensemble`, `--pqc-cbom`, `--phi`,
+    `--droid-llm-hunter`, `--arxiv-detect`, `--last30days-skills`, `--cloudflare-audit`,
+    `--compliance-map`, `--import-openapi`, `--import-har`, `--max-rps`, `--header`,
+    `--user-agent`), while strictly respecting explicit operator opt-outs (`--no-*`), live host
+    RAM tier, HackerOne Safe Harbor RoE prohibitions, and `--authorized` SSRF guardrails.
+    """
+    is_fast_race = bool(config.fast_race_mode)
+    adaptive_enabled = bool(getattr(config, "adaptive_project_flags", True))
+    force_adaptive_fast = bool(getattr(config, "force_adaptive_in_fast_mode", False))
+    allow_adaptive_scanners = adaptive_enabled and ((not is_fast_race) or force_adaptive_fast)
+
+    skip_dirs = {
+        ".git", ".hg", ".svn", "node_modules", "target", ".venv", "venv", "env",
+        "__pycache__", "dist", "build", "out", "reports", "runs", ".lake",
+        ".agents", ".cargo", "vendor", "coverage", ".pytest_cache", ".mypy_cache",
+        ".ruff_cache", ".next", ".nuxt", "caldera_export", "caldera_plugin",
+    }
+
+    archetypes: set[str] = set()
+    signals: Dict[str, List[str]] = {}
+    hackerone_signals: Dict[str, List[str]] = {}
+    openapi_specs: List[str] = []
+    discovered_hars: List[str] = []
+    files_inspected = 0
+    content_samples_read = 0
+
+    def _mark(arch: str, evidence: str, *, from_h1: bool = False) -> None:
+        archetypes.add(arch)
+        bucket = signals.setdefault(arch, [])
+        if len(bucket) < 6 and evidence not in bucket:
+            bucket.append(evidence)
+        if from_h1:
+            h1_bucket = hackerone_signals.setdefault(arch, [])
+            if len(h1_bucket) < 6 and evidence not in h1_bucket:
+                h1_bucket.append(evidence)
+
+    web_rx = re.compile(
+        r"\b(?:fastapi|flask|django|express|fastify|hono|next(?:\.js)?|nestjs|axum|actix_web|gin-gonic|labstack/echo|net/http|httpserver|proxy_pass|reverse_proxy|graphql|uvicorn|gunicorn|aiohttp|http\.server|envoy|haproxy|nginx)\b",
+        re.IGNORECASE,
+    )
+    ai_rx = re.compile(
+        r"\b(?:openai|anthropic|langchain|llamaindex|transformers|torch|ollama|litert|modelcontextprotocol|fastmcp|mcp_server|tool_use|system_prompt|embeddings|vllm|huggingface)\b",
+        re.IGNORECASE,
+    )
+    crypto_rx = re.compile(
+        r"\b(?:openssl|cryptography|pyjwt|jsonwebtoken|oauth2?|oidc|jwks|x509|ml-kem|kyber|dilithium|bls12|ecdsa|ed25519|rsa|tls|chia|blockchain|bip39|hdwallet|secp256k1|hkdf)\b",
+        re.IGNORECASE,
+    )
+    phi_rx = re.compile(
+        r"\b(?:hipaa|fhir|hl7|dicom|patient_id|medical_record|clinical_trial|electronic_health|ehr_system|phi_redaction)\b",
+        re.IGNORECASE,
+    )
+    cloud_rx = re.compile(
+        r"\b(?:terraform|kubernetes|helm|cloudflare|wrangler|aws_iam|s3_bucket|docker-compose|github/workflows)\b",
+        re.IGNORECASE,
+    )
+
+    # ------------------------------------------------------------------
+    # 1. HackerOne Project & Structured Scope Intelligence
+    # ------------------------------------------------------------------
+    meta = dict(program_meta) if isinstance(program_meta, dict) else {}
+    eff_program_handle = _normalize_program_handle(program_handle or str(meta.get("handle") or ""))
+    policy_txt = str(meta.get("policy_text") or config.policy_text_override or "")
+    raw_scopes = meta.get("structured_scopes") if isinstance(meta.get("structured_scopes"), list) else []
+    raw_in_scope_assets = [str(a).strip() for a in (meta.get("in_scope_assets") or []) if str(a or "").strip()]
+    raw_in_scope_hosts = [str(a).strip() for a in (meta.get("in_scope_hosts") or []) if str(a or "").strip()]
+
+    roe_rules: Optional[HackerOnePolicyRules] = None
+    raw_rules_meta = meta.get("policy_rules")
+    if isinstance(raw_rules_meta, HackerOnePolicyRules):
+        roe_rules = raw_rules_meta
+    elif eff_program_handle and (policy_txt or raw_scopes):
+        try:
+            roe_rules = parse_hackerone_program_policy(
+                eff_program_handle,
+                policy_txt,
+                structured_scopes=raw_scopes,
+                researcher_username=config.researcher_username,
+            )
+        except Exception:
+            roe_rules = None
+
+    roe_prohibited = bool(getattr(roe_rules, "automated_scanning_prohibited", False))
+    roe_tier = str(getattr(roe_rules, "automation_tier", "unknown") or "unknown")
+    roe_max_rps: Optional[float] = (
+        float(roe_rules.max_rps)
+        if (roe_rules is not None and not roe_prohibited and roe_tier == "permitted_with_limits_and_attribution")
+        else None
+    )
+    roe_required_headers: List[str] = list(getattr(roe_rules, "required_headers", None) or [])
+    roe_required_ua: Optional[str] = getattr(roe_rules, "required_user_agent", None)
+
+    h1_live_urls: List[str] = []
+    if adaptive_enabled:
+        h1_web_rx = re.compile(
+            r"\b(?:web|api|http|https|graphql|rest|oauth|oidc|proxy|gateway|cdn|waf|edge|cloudflare|fastly|akamai|nginx|envoy|haproxy|shopify|stripe|paypal|gitlab|github|vercel|netlify)\b",
+            re.IGNORECASE,
+        )
+        h1_ai_rx = re.compile(
+            r"\b(?:anthropic|openai|huggingface|ibm|watsonx?|granite|langchain|cohere|mistral|perplexity|ai[_-]?agent|llm|mcp|model\s*context\s*protocol|prompt\s*injection|generative\s*ai)\b",
+            re.IGNORECASE,
+        )
+        h1_crypto_rx = re.compile(
+            r"\b(?:chia|blockchain|crypto|wallet|web3|defi|coinbase|kraken|solana|ethereum|polygon|tls|pqc|post[- ]quantum|openssl|okta|auth0|1password|bitwarden|smart[- ]?contract|consensus|bls)\b",
+            re.IGNORECASE,
+        )
+        h1_android_rx = re.compile(
+            r"\b(?:android|apk|mobile|ios|oppo|samsung|xiaomi|qualcomm|mediatek|google[_ ]?play|apple[_ ]?store)\b",
+            re.IGNORECASE,
+        )
+        h1_phi_rx = re.compile(
+            r"\b(?:hipaa|fhir|hl7|dicom|healthcare|medical|clinical|patient|ehr|pharma|telehealth|phi)\b",
+            re.IGNORECASE,
+        )
+        h1_cloud_rx = re.compile(
+            r"\b(?:cloudflare|fastly|akamai|aws|azure|gcp|kubernetes|k8s|docker|terraform|workers|iac|cloud|ci/cd|github\s*actions|netlify|vercel|heroku)\b",
+            re.IGNORECASE,
+        )
+        h1_systems_rx = re.compile(
+            r"\b(?:kernel|firmware|driver|iot|hardware|embedded|rust|golang|consensus|daemon|binary|native\s*code)\b",
+            re.IGNORECASE,
+        )
+
+        # Classify HackerOne structured scopes
+        for sc in raw_scopes:
+            if not isinstance(sc, dict):
+                continue
+            attrs = sc.get("attributes") if isinstance(sc.get("attributes"), dict) else sc
+            if attrs.get("eligible_for_submission") is False:
+                continue
+            atype = str(attrs.get("asset_type") or "").strip().upper()
+            ident = str(attrs.get("asset_identifier") or "").strip()
+            instr = str(attrs.get("instruction") or "")
+            if not ident and not atype:
+                continue
+            tag = f"h1_scope:{atype or 'ASSET'}:{ident[:60]}"
+            if atype in ("URL", "WILDCARD", "API", "DOMAIN"):
+                _mark("web_http_server_or_proxy", tag, from_h1=True)
+                if ident.lower().startswith(("https://", "http://")) and "*" not in ident and len(h1_live_urls) < 5:
+                    h1_live_urls.append(ident)
+            elif atype in ("GOOGLE_PLAY_APP_ID", "ANDROID", "APK", "APPLE_STORE_APP_ID", "IOS", "MOBILE", "WINDOWS_APP_STORE_APP_ID"):
+                _mark("android_mobile", tag, from_h1=True)
+            elif atype in ("SMART_CONTRACT", "BLOCKCHAIN", "CRYPTO"):
+                _mark("crypto_tls_pqc_blockchain", tag, from_h1=True)
+            elif atype in ("AI_MODEL", "AI", "LLM", "MCP"):
+                _mark("ai_llm_mcp_agent", tag, from_h1=True)
+            elif atype in ("HARDWARE", "IOT", "FIRMWARE", "DOWNLOADABLE_EXECUTABLES", "EXECUTABLE"):
+                _mark("rust_go_c_systems", tag, from_h1=True)
+            elif atype in ("CIDR", "CLOUD", "AWS", "GCP", "AZURE", "KUBERNETES"):
+                _mark("cloud_iac_containers_ci", tag, from_h1=True)
+            elif atype == "SOURCE_CODE":
+                _mark("source_code_scope", tag, from_h1=True)
+            if instr:
+                if h1_ai_rx.search(instr):
+                    _mark("ai_llm_mcp_agent", f"h1_instr:{ident[:40]}", from_h1=True)
+                if h1_crypto_rx.search(instr):
+                    _mark("crypto_tls_pqc_blockchain", f"h1_instr:{ident[:40]}", from_h1=True)
+                if h1_phi_rx.search(instr):
+                    _mark("healthcare_phi_pii", f"h1_instr:{ident[:40]}", from_h1=True)
+
+        # Also inspect flat in_scope_assets / in_scope_hosts from ticket_store or campaign
+        for asset in [*raw_in_scope_assets, *raw_in_scope_hosts]:
+            alow = asset.lower()
+            if alow.startswith(("https://", "http://")) and "github.com/" not in alow and "gitlab.com/" not in alow:
+                _mark("web_http_server_or_proxy", f"h1_asset:{asset[:60]}", from_h1=True)
+                if "*" not in asset and len(h1_live_urls) < 5 and asset not in h1_live_urls:
+                    h1_live_urls.append(asset)
+            elif alow.endswith(".apk") or "play.google.com" in alow:
+                _mark("android_mobile", f"h1_asset:{asset[:60]}", from_h1=True)
+
+        # Classify HackerOne program handle, name, description, and RoE policy text
+        h1_text_blob = " ".join(
+            [
+                eff_program_handle.replace("_", " ").replace("-", " "),
+                str(meta.get("name") or ""),
+                str(meta.get("description") or ""),
+                policy_txt[:4000],
+            ]
+        ).strip()
+        if eff_program_handle and h1_text_blob:
+            h1_src = f"h1_program:{eff_program_handle}"
+            if h1_ai_rx.search(h1_text_blob):
+                _mark("ai_llm_mcp_agent", h1_src, from_h1=True)
+            if h1_crypto_rx.search(h1_text_blob):
+                _mark("crypto_tls_pqc_blockchain", h1_src, from_h1=True)
+            if h1_android_rx.search(h1_text_blob):
+                _mark("android_mobile", h1_src, from_h1=True)
+            if h1_phi_rx.search(h1_text_blob):
+                _mark("healthcare_phi_pii", h1_src, from_h1=True)
+            if h1_cloud_rx.search(h1_text_blob):
+                _mark("cloud_iac_containers_ci", h1_src, from_h1=True)
+            if h1_web_rx.search(h1_text_blob):
+                _mark("web_http_server_or_proxy", h1_src, from_h1=True)
+            if h1_systems_rx.search(h1_text_blob):
+                _mark("rust_go_c_systems", h1_src, from_h1=True)
+
+    # ------------------------------------------------------------------
+    # 2. Local Repository Manifest, Config & Source Layout Fingerprinting
+    # ------------------------------------------------------------------
+    if repo_path and Path(repo_path).is_dir():
+        root_p = Path(repo_path).resolve(strict=False)
+        for cur_root, dirnames, filenames in os.walk(root_p, followlinks=False):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
+            rel_dir = ""
+            try:
+                rel_dir = Path(cur_root).relative_to(root_p).as_posix()
+            except ValueError:
+                rel_dir = ""
+            if ".github/workflows" in rel_dir.lower():
+                _mark("cloud_iac_containers_ci", ".github/workflows")
+
+            for fn in sorted(filenames):
+                files_inspected += 1
+                if files_inspected > 400:
+                    break
+                low = fn.lower()
+                fpath = Path(cur_root) / fn
+                rel_p = f"{rel_dir}/{fn}" if rel_dir and rel_dir != "." else fn
+                ext = fpath.suffix.lower()
+
+                if ext == ".har" and len(discovered_hars) < 5:
+                    discovered_hars.append(str(fpath))
+                    _mark("har_traffic_artifacts", rel_p)
+                if (
+                    ext in (".json", ".yaml", ".yml")
+                    and any(tok in low for tok in ("openapi", "swagger"))
+                    and len(openapi_specs) < 3
+                ):
+                    openapi_specs.append(str(fpath))
+                    _mark("openapi_spec_artifacts", rel_p)
+                    _mark("web_http_server_or_proxy", rel_p)
+
+                if low in ("package.json", "tsconfig.json", "vite.config.ts", "vite.config.js", "next.config.js", "next.config.mjs") or ext in (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".asar", ".map"):
+                    _mark("js_ts_frontend_or_electron", rel_p)
+                if low in ("androidmanifest.xml", "build.gradle", "build.gradle.kts", "info.plist", "podfile") or ext in (".apk", ".kt", ".kts", ".swift"):
+                    _mark("android_mobile", rel_p)
+                if low in ("skill.md", "mcp.json", ".mcp.json", "claude_desktop_config.json") or ext in (".gguf", ".safetensors", ".onnx"):
+                    _mark("ai_llm_mcp_agent", rel_p)
+                if low in ("dockerfile", "containerfile", "docker-compose.yml", "docker-compose.yaml", "wrangler.toml", "wrangler.jsonc") or low.startswith("dockerfile.") or ext in (".tf", ".hcl"):
+                    _mark("cloud_iac_containers_ci", rel_p)
+                if low in ("nginx.conf", "envoy.yaml", "haproxy.cfg", "caddyfile") or "proxy" in low:
+                    _mark("web_http_server_or_proxy", rel_p)
+                if ext in (".pem", ".crt", ".der", ".p12") or any(tok in low for tok in ("jwt", "oidc", "oauth", "crypto", "tls", "wallet", "bls", "chia")):
+                    _mark("crypto_tls_pqc_blockchain", rel_p)
+                if any(tok in low for tok in ("fhir", "hl7", "hipaa", "dicom", "patient", "clinical")):
+                    _mark("healthcare_phi_pii", rel_p)
+                if low in ("cargo.toml", "go.mod", "cmakelists.txt") or ext in (".rs", ".go", ".c", ".cpp", ".h", ".hpp"):
+                    _mark("rust_go_c_systems", rel_p)
+
+                should_sample = (
+                    content_samples_read < 40
+                    and (
+                        low in (
+                            "package.json", "pyproject.toml", "cargo.toml", "go.mod",
+                            "requirements.txt", "dockerfile", "wrangler.toml", "mcp.json",
+                            "skill.md", "main.py", "app.py", "server.py", "index.ts",
+                            "index.js", "server.ts", "server.js", "main.go", "main.rs", "lib.rs",
+                        )
+                        or ext in (".py", ".ts", ".js", ".go", ".rs", ".yml", ".yaml", ".toml", ".json")
+                    )
+                )
+                if should_sample:
+                    try:
+                        if fpath.stat().st_size <= 262_144:
+                            snippet = fpath.read_text(encoding="utf-8", errors="ignore")[:8192]
+                            content_samples_read += 1
+                            if web_rx.search(snippet):
+                                _mark("web_http_server_or_proxy", rel_p)
+                            if ai_rx.search(snippet):
+                                _mark("ai_llm_mcp_agent", rel_p)
+                            if crypto_rx.search(snippet):
+                                _mark("crypto_tls_pqc_blockchain", rel_p)
+                            if phi_rx.search(snippet):
+                                _mark("healthcare_phi_pii", rel_p)
+                            if cloud_rx.search(snippet):
+                                _mark("cloud_iac_containers_ci", rel_p)
+                    except OSError:
+                        pass
+            if files_inspected > 400:
+                break
+
+    explicit_urls = [str(u).strip() for u in (target_urls or config.target_urls or []) if str(u or "").strip()]
+    all_live_urls = list(dict.fromkeys([*explicit_urls, *(h1_live_urls if not roe_prohibited else [])]))
+    has_target_urls = bool(all_live_urls)
+    has_web = "web_http_server_or_proxy" in archetypes
+    has_js = "js_ts_frontend_or_electron" in archetypes
+    has_ai = "ai_llm_mcp_agent" in archetypes
+    has_crypto = "crypto_tls_pqc_blockchain" in archetypes
+    has_android = "android_mobile" in archetypes
+    has_phi = "healthcare_phi_pii" in archetypes
+    has_cloud = "cloud_iac_containers_ci" in archetypes
+    has_systems = "rust_go_c_systems" in archetypes
+
+    # Adaptive live proxy selection: automatically arm `--proxy auto` when an authorized live
+    # HTTP/HTTPS target URL (explicit or HackerOne in-scope) exists and RoE permits scanning.
+    eff_proxy_target: Optional[str] = None if roe_prohibited else config.proxy_target
+    adaptive_proxy_armed = False
+    if adaptive_enabled and not roe_prohibited and not eff_proxy_target and has_target_urls and bool(config.authorized):
+        eff_proxy_target = "auto"
+        adaptive_proxy_armed = True
+
+    constrained_ram = str(memory_tier or "").lower() == "constrained"
+    eff_artex_rounds = 1
+    eff_artex_multiturn = False
+    eff_embedded_proxy = False
+
+    if not allow_adaptive_scanners:
+        # Preserve exact lean fast_race_mode defaults for backward compatibility while still
+        # enabling adaptive authorized --proxy auto and discovered HAR/OpenAPI metadata.
+        eff_use_fusion = False if is_fast_race else True
+        eff_mantis_mode = "fast" if is_fast_race else "full"
+        eff_depth = 15 if is_fast_race else (30 if constrained_ram else 100)
+        eff_phi = False if is_fast_race else bool(config.enable_phi_scan)
+        eff_ensemble = False if is_fast_race else bool(config.enable_ensemble)
+        eff_pqc = not is_fast_race
+        eff_arxiv = not is_fast_race
+        eff_l30 = not is_fast_race
+        eff_droid: Optional[bool] = False if is_fast_race else None
+        eff_preflight = not is_fast_race
+        eff_cf = not is_fast_race
+        eff_comp = not is_fast_race
+        eff_rea = bool(config.enable_rea)
+        eff_h2 = bool((has_web or has_target_urls) and not roe_prohibited)
+    else:
+        eff_use_fusion = False if (is_fast_race or constrained_ram) else True
+        eff_mantis_mode = "fast" if is_fast_race else "full"
+        # Full exhaustive multi-pass depth=100 on non-constrained hosts (no shortcuts!); 30 on <=12GB RAM.
+        eff_depth = 15 if is_fast_race else (30 if constrained_ram else 100)
+        eff_artex_rounds = 1 if (is_fast_race or constrained_ram) else 2
+        eff_artex_multiturn = bool((not is_fast_race) and config.authorized and has_target_urls and not roe_prohibited)
+        eff_embedded_proxy = bool(
+            (not is_fast_race)
+            and config.authorized
+            and has_target_urls
+            and eff_proxy_target == "auto"
+            and not roe_prohibited
+        )
+        eff_ensemble = bool(config.enable_ensemble)
+        eff_rea = bool(config.enable_rea) and (has_js or has_web or bool(discovered_hars))
+        eff_pqc = bool(has_crypto or (not is_fast_race and not archetypes))
+        eff_phi = bool(config.enable_phi_scan) and has_phi
+        eff_droid = True if has_android else False
+        eff_arxiv = bool(has_ai or has_web or has_systems or not archetypes)
+        eff_l30 = bool(has_ai or has_web or has_cloud or not archetypes)
+        eff_preflight = not is_fast_race
+        eff_cf = bool(has_cloud or has_web)
+        eff_comp = bool(has_cloud or has_phi or has_crypto)
+        eff_h2 = bool((has_web or has_target_urls or eff_proxy_target) and not roe_prohibited)
+
+    cli_flags: List[str] = ["--autohunt"]
+    if not is_fast_race:
+        cli_flags.append("--all")
+    else:
+        cli_flags.append("--fast")
+    if bool(getattr(config, "never_stop", False)):
+        cli_flags.append("--never-stop")
+    if eff_ensemble:
+        cli_flags.append("--ensemble")
+    if roe_prohibited:
+        cli_flags.append("--local-only-roe")
+    elif eff_proxy_target:
+        cli_flags.append(f"--proxy {eff_proxy_target}")
+    elif has_web and not config.authorized:
+        cli_flags.append("--auto-proxy")
+    if eff_embedded_proxy:
+        cli_flags.append("--embedded-proxy")
+    if eff_artex_multiturn:
+        cli_flags.append("--artex-multiturn")
+    if eff_h2:
+        cli_flags.append("--h2-desync")
+    if eff_rea:
+        cli_flags.append("--rea")
+    if eff_pqc:
+        cli_flags.append("--pqc-cbom")
+    if eff_phi:
+        cli_flags.append("--phi")
+    if eff_droid:
+        cli_flags.append("--droid-llm-hunter")
+    if eff_arxiv:
+        cli_flags.append("--arxiv-detect")
+    if eff_l30:
+        cli_flags.append("--last30days-skills")
+    if eff_cf:
+        cli_flags.append("--cloudflare-audit")
+    if eff_comp:
+        cli_flags.append("--compliance-map")
+    if roe_max_rps is not None and not roe_prohibited:
+        cli_flags.append(f"--max-rps {roe_max_rps:g}")
+    if roe_required_headers and not roe_prohibited:
+        cli_flags.append("--roe-headers")
+    if roe_required_ua and not roe_prohibited:
+        cli_flags.append("--roe-user-agent")
+    if openapi_specs:
+        cli_flags.append(f"--import-openapi {openapi_specs[0]}")
+    if discovered_hars:
+        cli_flags.append(f"--har {discovered_hars[0]}")
+
+    engines_planned: List[str] = [
+        "mantis",
+        "aiscan",
+        "artex_dual_graph",
+        "raptor",
+        "verification_inversion",
+        "formal_papers_lean4",
+    ]
+    if eff_ensemble:
+        engines_planned.append("free_oss_ensemble")
+    if eff_rea:
+        engines_planned.append("rea_surface")
+    if eff_pqc:
+        engines_planned.append("pqc_cbom")
+    if eff_phi:
+        engines_planned.append("phi_scanner")
+    if eff_droid:
+        engines_planned.append("droid_llm_hunter")
+    if eff_arxiv:
+        engines_planned.append("arxiv_research_detectors")
+    if eff_l30:
+        engines_planned.append("last30days_security_skills")
+    if eff_preflight:
+        engines_planned.append("preflight_discovery")
+    if eff_h2:
+        engines_planned.append("h2_desync")
+    if eff_proxy_target:
+        engines_planned.append(f"proxy:{eff_proxy_target}")
+
+    unified_kwargs: Dict[str, Any] = {
+        "depth": eff_depth,
+        "mantis_mode": eff_mantis_mode,
+        "use_fusion": eff_use_fusion,
+        "enable_external_scanners": False,
+        "enable_rea": eff_rea,
+        "enable_phi_scan": eff_phi,
+        "enable_ensemble": eff_ensemble,
+        "enable_pqc_cbom": eff_pqc,
+        "enable_arxiv_detect": eff_arxiv,
+        "enable_last30days_skills": eff_l30,
+        "enable_droid_llm_hunter": eff_droid,
+        "enable_preflight": eff_preflight,
+        "enable_cloudflare_audit": eff_cf,
+        "enable_compliance_map": eff_comp,
+        "enable_h2_desync": eff_h2,
+        "auto_proxy": bool((has_web or eff_proxy_target) and not roe_prohibited),
+    }
+    if allow_adaptive_scanners and not is_fast_race:
+        unified_kwargs["artex_rounds"] = eff_artex_rounds
+        unified_kwargs["artex_multiturn"] = eff_artex_multiturn
+        unified_kwargs["embedded_proxy"] = eff_embedded_proxy
+        unified_kwargs["enable_verification_inversion"] = True
+        if roe_prohibited:
+            unified_kwargs["artex_live"] = False
+        if roe_max_rps is not None:
+            unified_kwargs["max_rps"] = roe_max_rps
+        if roe_required_headers:
+            unified_kwargs["custom_headers"] = list(roe_required_headers)
+        if roe_required_ua:
+            unified_kwargs["user_agent"] = roe_required_ua
+    if openapi_specs and allow_adaptive_scanners:
+        unified_kwargs["import_openapi"] = openapi_specs[0]
+    if discovered_hars and allow_adaptive_scanners:
+        unified_kwargs["import_har"] = discovered_hars[0]
+
+    return {
+        "repo_path": str(repo_path or ""),
+        "hackerone_program": eff_program_handle,
+        "adaptive_enabled": adaptive_enabled,
+        "allow_adaptive_scanners": allow_adaptive_scanners,
+        "memory_tier": str(memory_tier or "standard"),
+        "files_inspected": files_inspected,
+        "detected_archetypes": sorted(archetypes),
+        "evidence_signals": signals,
+        "hackerone_signals": hackerone_signals,
+        "roe_automation_tier": roe_tier,
+        "roe_live_scanning_prohibited": roe_prohibited,
+        "roe_max_rps": roe_max_rps,
+        "h1_live_urls": h1_live_urls,
+        "selected_cli_flags": cli_flags,
+        "engines_planned": engines_planned,
+        "effective_proxy_target": eff_proxy_target,
+        "adaptive_proxy_armed": adaptive_proxy_armed,
+        "discovered_openapi_specs": openapi_specs,
+        "discovered_har_files": discovered_hars,
+        "unified_scan_kwargs": unified_kwargs,
+    }
 
 
 class Autonomous24x7StateStore:
@@ -1644,6 +2148,7 @@ class Autonomous24x7Hunter:
         init_state = self.state_store.get_state()
         self._cycle_counter: int = int(init_state.get("cycles_completed") or 0)
         self._program_eligibility_cache: Dict[str, Dict[str, Any]] = {}
+        self._program_campaign_cache: Dict[str, Dict[str, Any]] = {}
         self._signal_blocked_details: Dict[str, Dict[str, Any]] = {}
         raw_sb_state = init_state.get("signal_blocked_programs")
         if isinstance(raw_sb_state, dict):
@@ -2448,6 +2953,75 @@ class Autonomous24x7Hunter:
 
         return cloned
 
+    def _cache_program_campaign_metadata(self, program_handle: str, camp: Any) -> None:
+        clean = _normalize_program_handle(program_handle)
+        if not clean or camp is None:
+            return
+        meta: Dict[str, Any] = {"handle": clean}
+        if isinstance(camp, dict):
+            attrs = camp.get("attributes") if isinstance(camp.get("attributes"), dict) else camp
+            meta["name"] = str(attrs.get("name") or camp.get("name") or "")
+            meta["policy_text"] = str(attrs.get("policy") or camp.get("policy_text") or "")
+            meta["submission_state"] = str(attrs.get("submission_state") or camp.get("submission_state") or "")
+            if isinstance(camp.get("structured_scopes"), list):
+                meta["structured_scopes"] = list(camp["structured_scopes"])
+            if isinstance(camp.get("in_scope_assets"), list):
+                meta["in_scope_assets"] = list(camp["in_scope_assets"])
+            if isinstance(camp.get("in_scope_hosts"), list):
+                meta["in_scope_hosts"] = list(camp["in_scope_hosts"])
+        else:
+            meta["name"] = str(getattr(camp, "name", "") or "")
+            meta["policy_text"] = str(getattr(camp, "policy_text", "") or "")
+            meta["submission_state"] = str(getattr(camp, "submission_state", "") or "")
+            meta["offers_bounties"] = bool(getattr(camp, "offers_bounties", True))
+            meta["structured_scopes"] = list(getattr(camp, "structured_scopes", None) or [])
+            meta["in_scope_assets"] = list(getattr(camp, "in_scope_assets", None) or [])
+            meta["out_of_scope_assets"] = list(getattr(camp, "out_of_scope_assets", None) or [])
+            pr = getattr(camp, "policy_rules", None)
+            if isinstance(pr, HackerOnePolicyRules):
+                meta["policy_rules"] = pr
+                meta["in_scope_hosts"] = list(pr.in_scope_hosts or [])
+        self._program_campaign_cache[clean] = meta
+
+    def _get_program_flag_context(self, program_handle: str) -> Dict[str, Any]:
+        """
+        Assembles read-only HackerOne project metadata (cached API scope, local tracked
+        bounty program rows, configured policy override) for dynamic per-project flag selection.
+        """
+        clean = _normalize_program_handle(program_handle)
+        ctx: Dict[str, Any] = {
+            "handle": clean,
+            "policy_text": self.config.policy_text_override or "",
+        }
+        if not clean:
+            return ctx
+        cached = self._program_campaign_cache.get(clean)
+        if isinstance(cached, dict):
+            for k, v in cached.items():
+                if v or k not in ctx:
+                    ctx[k] = v
+        # Enrich from local SQLite ticket store (read-only, zero network calls)
+        try:
+            tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=False, limit=200)
+            for row in tracked:
+                if _normalize_program_handle(row.get("handle")) == clean:
+                    if not ctx.get("name") and row.get("name"):
+                        ctx["name"] = str(row.get("name") or "")
+                    if not ctx.get("policy_text") and row.get("policy_text"):
+                        ctx["policy_text"] = str(row.get("policy_text") or "")
+                    if not ctx.get("in_scope_assets"):
+                        assets_row = list(row.get("in_scope_assets") or []) + list(row.get("in_scope_repos") or [])
+                        if assets_row:
+                            ctx["in_scope_assets"] = assets_row
+                    if not ctx.get("structured_scopes") and isinstance(row.get("structured_scopes"), list):
+                        ctx["structured_scopes"] = list(row["structured_scopes"])
+                    break
+        except Exception:
+            pass
+        if self.config.policy_text_override:
+            ctx["policy_text"] = self.config.policy_text_override
+        return ctx
+
     def _probe_program_api_eligibility(self, program_handle: str) -> Tuple[bool, str]:
         clean = _normalize_program_handle(program_handle)
         if not clean:
@@ -2464,6 +3038,7 @@ class Autonomous24x7Hunter:
                     clean,
                     researcher_username=self.config.researcher_username,
                 )
+                self._cache_program_campaign_metadata(clean, camp)
                 sub_state = str(getattr(camp, "submission_state", "") or "").strip().lower()
                 if not sub_state and isinstance(camp, dict):
                     sub_state = str(
@@ -2795,18 +3370,28 @@ class Autonomous24x7Hunter:
         cycle_number: int,
         program_handle: str,
         target_url: Optional[str],
+        extra_har_files: Optional[Sequence[str]] = None,
+        adaptive_proxy_target: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int, int]:
         """
-        Captures live HAR via Cloudflare Kitesurf CDP (when configured & authorized) and
-        threat-hunts new/watched HAR 1.2 files through deterministic HAR detectors,
-        Module 21 `morluto/rea` JS/HTML/sourcemap analysis, and optional redacted local
-        ModelFusion LLM correlation (strictly capped to `LLM_HEURISTIC` / `UNRESOLVED`).
+        Captures live HAR via Cloudflare Kitesurf CDP or `--proxy` (explicit or adaptively
+        selected `--proxy auto` when authorized), and threat-hunts new/watched/in-repo HAR 1.2
+        files through deterministic HAR detectors, Module 21 `morluto/rea` JS/HTML/sourcemap
+        analysis, and optional redacted local ModelFusion LLM correlation (strictly capped to
+        `LLM_HEURISTIC` / `UNRESOLVED`).
         """
         har_findings: List[Dict[str, Any]] = []
         hars_hunted = 0
         kitesurf_crawled = 0
 
         har_paths_to_hunt = self._collect_pending_har_files()
+        seen_har_keys = {str(p.resolve(strict=False)).lower() for p in har_paths_to_hunt}
+        for raw_extra in extra_har_files or []:
+            ep = Path(str(raw_extra)).expanduser().resolve(strict=False)
+            ek = str(ep).lower()
+            if ep.is_file() and ek not in seen_har_keys:
+                seen_har_keys.add(ek)
+                har_paths_to_hunt.append(ep)
         kitesurf_captured_har = False
 
         # 1. Optional live Kitesurf CDP capture -> HAR 1.2
@@ -2865,9 +3450,17 @@ class Autonomous24x7Hunter:
                     except Exception as exc:
                         logger.warning("Kitesurf capture error on %s: %s", ks_target_url, exc)
 
-        # 1b. Optional live Proxy HAR capture when `--proxy` + authorized target URL are configured
-        #     (also acts as automatic fallback when Kitesurf CDP is not configured or failed/unavailable).
-        if self.config.proxy_target and target_url and not kitesurf_captured_har:
+        # 1b. Optional live Proxy HAR capture when `--proxy` (explicit or adaptively selected
+        #     `--proxy auto`) + authorized target URL are configured.
+        eff_proxy_target = self.config.proxy_target or adaptive_proxy_target
+        if (
+            not eff_proxy_target
+            and bool(getattr(self.config, "adaptive_project_flags", True))
+            and target_url
+            and self.config.authorized
+        ):
+            eff_proxy_target = "auto"
+        if eff_proxy_target and target_url and not kitesurf_captured_har:
             if not self.config.authorized:
                 logger.info("Skipping live proxy HAR capture for %s because authorized=False.", target_url)
             else:
@@ -2887,7 +3480,7 @@ class Autonomous24x7Hunter:
                     try:
                         from engine.artex_bridge import ArtexProxyConfig, TrafficCaptureSession
 
-                        raw_proxy = str(self.config.proxy_target or "").strip()
+                        raw_proxy = str(eff_proxy_target or "").strip()
                         if raw_proxy.lower() == "auto":
                             from engine.local_mitm_proxy import LocalRecordingMITMProxy
 
@@ -3153,11 +3746,40 @@ class Autonomous24x7Hunter:
         )
         discovered_repos = self._discover_repos_for_hunt()
         post_readiness = self.check_post_readiness()
+        mem_tier_str = str((mem_status.get("policy") or {}).get("tier") or "standard")
+        eligible_open_progs = self._get_eligible_open_programs()
+        primary_prog_preview = eligible_open_progs[0] if eligible_open_progs else (self.config.programs[0] if self.config.programs else "")
+        primary_prog_ctx = self._get_program_flag_context(primary_prog_preview) if primary_prog_preview else None
+        adaptive_profiles: Dict[str, Any] = {}
+        if bool(getattr(self.config, "adaptive_project_flags", True)):
+            for r_cand in discovered_repos[:10]:
+                if Path(r_cand).is_dir():
+                    adaptive_profiles[Path(r_cand).name] = plan_adaptive_project_flags(
+                        r_cand,
+                        config=self.config,
+                        target_urls=self.config.target_urls,
+                        memory_tier=mem_tier_str,
+                        program_handle=primary_prog_preview,
+                        program_meta=primary_prog_ctx,
+                    )
+            if not adaptive_profiles and primary_prog_preview:
+                adaptive_profiles[primary_prog_preview] = plan_adaptive_project_flags(
+                    None,
+                    config=self.config,
+                    target_urls=self.config.target_urls,
+                    memory_tier=mem_tier_str,
+                    program_handle=primary_prog_preview,
+                    program_meta=primary_prog_ctx,
+                )
         return {
             "status": "dry_run_24x7_plan_ready",
             "mode": "autonomous_24x7_hunter",
             "dry_run": True,
+            "never_stop": bool(getattr(self.config, "never_stop", False)),
             "zero_cost_local_modelfusion": bool(self.config.force_ollama),
+            "adaptive_project_flags": bool(getattr(self.config, "adaptive_project_flags", True)),
+            "force_adaptive_in_fast_mode": bool(getattr(self.config, "force_adaptive_in_fast_mode", False)),
+            "adaptive_project_profiles": adaptive_profiles,
             "intelligent_continuation": {
                 "enabled": bool(self.config.intelligent_continuation),
                 "targets_dir": self.config.targets_dir,
@@ -4300,12 +4922,32 @@ class Autonomous24x7Hunter:
                 logger.debug("Fast PoE escalation skipped on %s: %s", resolved_repo, poe_exc)
                 return 0
 
+        prog_flag_ctx = self._get_program_flag_context(program_handle)
+        adaptive_profile = plan_adaptive_project_flags(
+            resolved_repo,
+            config=self.config,
+            target_urls=self.config.target_urls,
+            memory_tier=str(self.memory_reclaimer.policy.tier or "standard"),
+            program_handle=program_handle,
+            program_meta=prog_flag_ctx,
+        )
+
         def _run_unified_scan_stage() -> List[Dict[str, Any]]:
             t_scan0 = time.monotonic()
-            mode_label = "fast deterministic audit" if self.config.fast_race_mode else "full LLM+multi-engine audit"
+            mode_label = (
+                "adaptive fast audit"
+                if (self.config.fast_race_mode and adaptive_profile.get("allow_adaptive_scanners"))
+                else ("fast deterministic audit" if self.config.fast_race_mode else "adaptive full --all+--ensemble audit")
+            )
+            h1_sig_keys = sorted((adaptive_profile.get("hackerone_signals") or {}).keys())
             self._emit_progress(
                 "HUNTING",
-                f"[{worker_label}] Scanning repository {repo_name} ({mode_label})...",
+                (
+                    f"[{worker_label}] Scanning repository {repo_name} ({mode_label}) | "
+                    f"program={program_handle or 'local'} h1_signals={h1_sig_keys or ['none']} | "
+                    f"archetypes={adaptive_profile.get('detected_archetypes') or ['generic']} | "
+                    f"flags={' '.join(adaptive_profile.get('selected_cli_flags') or [])}"
+                ),
                 cycle=cycle_no,
                 program=program_handle,
                 repo=resolved_repo,
@@ -4326,23 +4968,17 @@ class Autonomous24x7Hunter:
                     scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}_{safe_repo}"
                 else:
                     scan_out = self.output_dir / f"cycle_{cycle_no}_{safe_prog}"
-                is_fast_race = bool(self.config.fast_race_mode)
+                adaptive_kw = dict(adaptive_profile.get("unified_scan_kwargs") or {})
+                roe_prohib = bool(adaptive_profile.get("roe_live_scanning_prohibited", False))
+                eff_live_auth = bool(self.config.authorized and not roe_prohib)
+                live_urls_all = list(dict.fromkeys([*(self.config.target_urls or []), *(adaptive_profile.get("h1_live_urls") or [])]))
+                extra_live_kw: Dict[str, Any] = {}
+                if eff_live_auth and live_urls_all and not self.config.fast_race_mode:
+                    extra_live_kw["authorized"] = True
+                    extra_live_kw["artex_url"] = live_urls_all[0]
                 scan_res = run_unified_all_scans(
                     repo=resolved_repo,
-                    depth=15 if is_fast_race else 30,
-                    mantis_mode="fast" if is_fast_race else "full",
-                    use_fusion=not is_fast_race,
                     reports_dir=str(scan_out),
-                    enable_external_scanners=False,
-                    enable_phi_scan=False if is_fast_race else self.config.enable_phi_scan,
-                    enable_ensemble=False if is_fast_race else self.config.enable_ensemble,
-                    enable_pqc_cbom=not is_fast_race,
-                    enable_arxiv_detect=not is_fast_race,
-                    enable_last30days_skills=not is_fast_race,
-                    enable_droid_llm_hunter=False if is_fast_race else None,
-                    enable_preflight=not is_fast_race,
-                    enable_cloudflare_audit=not is_fast_race,
-                    enable_compliance_map=not is_fast_race,
                     auto_install_tools=False,
                     include_models=False,
                     quiet=bool(self.config.progress_to_stderr),
@@ -4354,22 +4990,50 @@ class Autonomous24x7Hunter:
                         repo=resolved_repo,
                     ),
                     scan_profile=self.config.scan_profile,
-                    program_meta={"handle": program_handle, "policy_text": self.config.policy_text_override},
-                    policy_text=self.config.policy_text_override,
+                    program_meta=prog_flag_ctx,
+                    policy_text=str(prog_flag_ctx.get("policy_text") or self.config.policy_text_override or ""),
                     _skip_pre_hunt_rl_sync=True,
+                    **extra_live_kw,
+                    **adaptive_kw,
                 )
             stage_raw: List[Dict[str, Any]] = []
+            engine_summary_parts: List[str] = []
             if isinstance(scan_res, dict):
                 stage_raw.extend(list(scan_res.get("verified_exploits") or []))
                 stage_raw.extend(list(scan_res.get("deterministic_static_findings") or []))
                 if not stage_raw and isinstance(scan_res.get("findings"), list):
                     stage_raw.extend(list(scan_res.get("findings") or []))
+                eng_map = scan_res.get("engines") if isinstance(scan_res.get("engines"), dict) else {}
+                if eng_map:
+                    def _eng_cnt(key: str) -> str:
+                        val = eng_map.get(key)
+                        if not isinstance(val, dict):
+                            return "-"
+                        if "total_findings" in val:
+                            return str(int(val.get("total_findings") or 0))
+                        if "chains" in val and isinstance(val.get("chains"), list):
+                            return f"{len(val['chains'])}ch"
+                        if "findings" in val and isinstance(val.get("findings"), list):
+                            return str(len(val["findings"]))
+                        return str(val.get("status") or "ok")
+                    engine_summary_parts = [
+                        f"mantis={_eng_cnt('mantis')}",
+                        f"aiscan={_eng_cnt('aiscan')}",
+                        f"artex={_eng_cnt('artex_dual_graph')}",
+                        f"raptor={_eng_cnt('raptor')}",
+                        f"ensemble={_eng_cnt('free_oss_ensemble')}",
+                        f"rea={_eng_cnt('rea_surface')}",
+                        f"pqc={_eng_cnt('pqc_cbom')}",
+                        f"arxiv={_eng_cnt('arxiv_research_detectors')}",
+                        f"verif_inv={_eng_cnt('verification_inversion')}",
+                    ]
             tagged_u = _tag_items(stage_raw)
+            eng_suffix = (" | engines: " + ", ".join(engine_summary_parts)) if engine_summary_parts else ""
             self._emit_progress(
                 "HUNTING",
                 (
                     f"[{worker_label}] Unified scan ({mode_label}) finished on {repo_name}: "
-                    f"{len(tagged_u)} raw findings in {time.monotonic() - t_scan0:.1f}s"
+                    f"{len(tagged_u)} raw findings in {time.monotonic() - t_scan0:.1f}s{eng_suffix}"
                 ),
                 cycle=cycle_no,
                 program=program_handle,
@@ -4468,6 +5132,7 @@ class Autonomous24x7Hunter:
             "poe_verified_count": poe_verified_count,
             "diff_files_audited": diff_files_audited,
             "did_deep_audit": did_deep_audit,
+            "adaptive_profile": adaptive_profile,
         }
 
     def _apply_signal_block_rotation(
@@ -5001,10 +5666,52 @@ class Autonomous24x7Hunter:
                         "repos_scanned": [r["repo"] for r in scanned_repo_records],
                     }
 
+                    extra_adaptive_hars: List[str] = []
+                    adaptive_proxy_selected: Optional[str] = None
+                    effective_target_url: Optional[str] = target_url
+                    for rec in scanned_repo_records:
+                        aprof = rec.get("adaptive_profile")
+                        if isinstance(aprof, dict):
+                            rkey = Path(str(rec.get("repo") or "repo")).name
+                            outcome.adaptive_project_profiles[rkey] = aprof
+                            for dh in aprof.get("discovered_har_files") or []:
+                                if dh not in extra_adaptive_hars:
+                                    extra_adaptive_hars.append(str(dh))
+                            if not adaptive_proxy_selected and aprof.get("effective_proxy_target"):
+                                adaptive_proxy_selected = str(aprof["effective_proxy_target"])
+                            if (
+                                not effective_target_url
+                                and self.config.authorized
+                                and not aprof.get("roe_live_scanning_prohibited")
+                                and aprof.get("h1_live_urls")
+                            ):
+                                effective_target_url = str(aprof["h1_live_urls"][0])
+                    if not scanned_repo_records and program_handle and bool(getattr(self.config, "adaptive_project_flags", True)):
+                        h1_only_prof = plan_adaptive_project_flags(
+                            None,
+                            config=self.config,
+                            target_urls=self.config.target_urls,
+                            memory_tier=str(self.memory_reclaimer.policy.tier or "standard"),
+                            program_handle=program_handle,
+                            program_meta=self._get_program_flag_context(program_handle),
+                        )
+                        outcome.adaptive_project_profiles[program_handle] = h1_only_prof
+                        if not adaptive_proxy_selected and h1_only_prof.get("effective_proxy_target"):
+                            adaptive_proxy_selected = str(h1_only_prof["effective_proxy_target"])
+                        if (
+                            not effective_target_url
+                            and self.config.authorized
+                            and not h1_only_prof.get("roe_live_scanning_prohibited")
+                            and h1_only_prof.get("h1_live_urls")
+                        ):
+                            effective_target_url = str(h1_only_prof["h1_live_urls"][0])
+
                     har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
                         cycle_number=cycle_no,
                         program_handle=program_handle,
-                        target_url=target_url,
+                        target_url=effective_target_url,
+                        extra_har_files=extra_adaptive_hars or None,
+                        adaptive_proxy_target=adaptive_proxy_selected,
                     )
                     outcome.har_files_hunted = hars_hunted
                     outcome.har_findings_count = len(har_findings)
@@ -6059,7 +6766,9 @@ class Autonomous24x7Hunter:
         self._emit_progress(
             "READY",
             (
-                f"Autohunt loop ready | fast_race={self.config.fast_race_mode} "
+                f"Autohunt loop ready | never_stop={self.config.never_stop} "
+                f"adaptive_flags={self.config.adaptive_project_flags} "
+                f"fast_race={self.config.fast_race_mode} "
                 f"mid_cycle_post={self.config.post_immediately_mid_cycle} "
                 f"auto_triage={self.config.enable_auto_triage} "
                 f"can_post_now={readiness_start['can_post_now']} "
@@ -6104,12 +6813,16 @@ class Autonomous24x7Hunter:
                 if res.get("status") == "error":
                     consecutive_errors += 1
                     idle_streak = 0
-                    if self.config.max_consecutive_errors > 0 and consecutive_errors >= self.config.max_consecutive_errors:
+                    if (
+                        not self.config.never_stop
+                        and self.config.max_consecutive_errors > 0
+                        and consecutive_errors >= self.config.max_consecutive_errors
+                    ):
                         stop_reason = "stopped_max_consecutive_errors"
                         break
                     backoff = min(
                         self.config.error_backoff_max_sec,
-                        self.config.error_backoff_base_sec * (2 ** max(0, consecutive_errors - 1)),
+                        self.config.error_backoff_base_sec * (2 ** max(0, min(consecutive_errors - 1, 6))),
                     )
                     sleep_sec = backoff
                 else:
@@ -6148,13 +6861,33 @@ class Autonomous24x7Hunter:
                         else:
                             sleep_sec = self.config.cycle_interval_sec
 
-                if res.get("status") == "no_eligible_programs" or (
+                no_open_progs = res.get("status") == "no_eligible_programs" or (
                     self._has_configured_programs() and not self._get_eligible_open_programs()
-                ):
-                    stop_reason = "no_eligible_open_programs"
-                    break
-
-                if res.get("status") in ("completed", "no_eligible_programs"):
+                )
+                if no_open_progs:
+                    if not self.config.never_stop:
+                        stop_reason = "no_eligible_open_programs"
+                        break
+                    idle_streak += 1
+                    sleep_sec = (
+                        min(
+                            float(self.config.max_idle_interval_sec),
+                            max(30.0, float(self.config.cycle_interval_sec)) * (2 ** min(idle_streak - 1, 3)),
+                        )
+                        if self.config.cycle_interval_sec > 0.0
+                        else 0.0
+                    )
+                    self._program_eligibility_cache.clear()
+                    self._emit_progress(
+                        "SLEEPING",
+                        (
+                            f"Never-stop mode: no eligible open programs right now "
+                            f"(signal_blocked={self.signal_blocked_programs}); sleeping {sleep_sec:.1f}s "
+                            "before refreshing .env.local and re-probing programs."
+                        ),
+                        cycle=int(res.get("cycle_number") or cycles_this_run),
+                    )
+                elif res.get("status") in ("completed", "no_eligible_programs"):
                     eligible_open = self._get_eligible_open_programs()
                     has_any_repo = any(
                         bool(self._discover_repos_for_hunt(program_handle=p))
@@ -6178,8 +6911,26 @@ class Autonomous24x7Hunter:
                         or self._signal_blocked_details
                     )
                     if not has_any_repo and not has_other_surface and not pending_or_submitted and has_target_config:
-                        stop_reason = "no_eligible_targets"
-                        break
+                        if not self.config.never_stop:
+                            stop_reason = "no_eligible_targets"
+                            break
+                        idle_streak += 1
+                        sleep_sec = (
+                            min(
+                                float(self.config.max_idle_interval_sec),
+                                max(30.0, float(self.config.cycle_interval_sec)) * (2 ** min(idle_streak - 1, 3)),
+                            )
+                            if self.config.cycle_interval_sec > 0.0
+                            else 0.0
+                        )
+                        self._emit_progress(
+                            "SLEEPING",
+                            (
+                                f"Never-stop mode: no eligible target repos/surfaces found right now; "
+                                f"sleeping {sleep_sec:.1f}s before re-checking targets_dir/auto-clone."
+                            ),
+                            cycle=int(res.get("cycle_number") or cycles_this_run),
+                        )
 
                 if self.config.max_cycles > 0 and cycles_this_run >= self.config.max_cycles:
                     stop_reason = "completed_max_cycles"
@@ -6275,6 +7026,8 @@ class Autonomous24x7Hunter:
             },
             "submission_mode": self.config.submission_mode,
             "pre_authorized_submit": bool(self.config.pre_authorized_submit),
+            "never_stop": bool(getattr(self.config, "never_stop", False)),
+            "adaptive_project_flags": bool(getattr(self.config, "adaptive_project_flags", True)),
             "cool_off_lock_active": bool(self.config.cool_off_mode or is_cool_off_env_enabled()),
             "zero_cost_local_modelfusion": bool(self.config.force_ollama),
             "memory": mem,
@@ -6316,5 +7069,6 @@ __all__ = [
     "VALID_SUBMISSION_MODES",
     "detect_signal_or_paused_program",
     "inspect_rl_sync_for_violations",
+    "plan_adaptive_project_flags",
     "validate_github_clone_url",
 ]

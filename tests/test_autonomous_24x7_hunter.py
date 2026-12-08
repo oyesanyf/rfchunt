@@ -4939,3 +4939,460 @@ def test_cli_flags_and_ide_task_wiring_for_failover_and_autoclone(
     assert env_res["credentials_configured"] is True
     assert ide_secret not in json.dumps(env_res)
 
+
+def test_all_autohunt_ensemble_dispatch_and_adaptive_project_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies:
+      1. `--all --autohunt --ensemble` dispatches cleanly into `cmd_hunt_24x7` (both `--dry-run`
+         and live dispatch) instead of silently dropping `--autohunt`, promoting full adaptive
+         `--all` + `--ensemble` (`fast_race_mode=False`, `enable_ensemble=True`, `adaptive_project_flags=True`).
+      2. `plan_adaptive_project_flags()` dynamically selects project-appropriate flags per repo:
+         - Web/JS/OpenAPI/HAR repo + authorized URL -> `--rea`, `--ensemble`, `--proxy auto`,
+           `--h2-desync`, `--import-openapi`, `--har` (skips Android & PHI).
+         - Android Kotlin repo -> `--droid-llm-hunter` (skips PHI & REA).
+         - Healthcare FHIR/HIPAA + Crypto repo -> `--phi` + `--pqc-cbom`.
+         - AI/MCP/Skill repo -> `--arxiv-detect` + `--last30days-skills`.
+      3. Strictly fail-closed: never arms live `--proxy auto` when `authorized=False`, and honors
+         explicit `--no-ensemble` / `--no-phi` / `--no-rea` opt-outs.
+      4. MCP `run_autonomous_24x7_cycle(enable_all_ensemble=True)` and `setup_ide_autohunt.py
+         --adaptive-all-ensemble` expose full parity.
+    """
+    from engine.autonomous_24x7_hunter import plan_adaptive_project_flags
+    from engine.cli_dispatcher import main_swarm
+    from scripts.setup_ide_autohunt import build_ide_tasks
+
+    # 1. Build real polyglot project fixtures (zero mocks)
+    web_repo = tmp_path / "web_proxy_app"
+    _init_git_repo(web_repo, "server.py", "from fastapi import FastAPI\napp = FastAPI()\n")
+    (web_repo / "package.json").write_text('{"name":"web-app","dependencies":{"next":"15.0.0"}}', encoding="utf-8")
+    (web_repo / "openapi.json").write_text('{"openapi":"3.0.0","paths":{"/api/health":{"get":{}}}}', encoding="utf-8")
+    (web_repo / "sample.har").write_text('{"log":{"version":"1.2","entries":[]}}', encoding="utf-8")
+
+    android_repo = tmp_path / "android_app"
+    _init_git_repo(android_repo, "app/src/main/AndroidManifest.xml", "<manifest package='com.example.app'/>\n")
+    (android_repo / "app" / "src" / "main" / "MainActivity.kt").write_text("class MainActivity\n", encoding="utf-8")
+
+    health_crypto_repo = tmp_path / "fhir_wallet"
+    _init_git_repo(
+        health_crypto_repo,
+        "patient_fhir.py",
+        "import jwt\n# HIPAA FHIR patient_id and ML-KEM TLS crypto handler\n",
+    )
+
+    ai_repo = tmp_path / "mcp_agent_repo"
+    _init_git_repo(ai_repo, "mcp_server.py", "from fastmcp import FastMCP\n# openai anthropic tool_use\n")
+    (ai_repo / "SKILL.md").write_text("---\nname: test\n---\n", encoding="utf-8")
+
+    # 2. Verify adaptive planner per archetype (authorized web vs unauthorized web)
+    cfg_web_auth = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_web"),
+        local_repos=[str(web_repo)],
+        target_urls=["http://127.0.0.1:8080"],
+        authorized=True,
+        fast_race_mode=False,
+        adaptive_project_flags=True,
+    )
+    prof_web = plan_adaptive_project_flags(str(web_repo), config=cfg_web_auth, memory_tier="standard")
+    assert "web_http_server_or_proxy" in prof_web["detected_archetypes"]
+    assert "js_ts_frontend_or_electron" in prof_web["detected_archetypes"]
+    assert "openapi_spec_artifacts" in prof_web["detected_archetypes"]
+    assert "har_traffic_artifacts" in prof_web["detected_archetypes"]
+    assert prof_web["effective_proxy_target"] == "auto"
+    assert prof_web["adaptive_proxy_armed"] is True
+    assert "--proxy auto" in prof_web["selected_cli_flags"]
+    assert prof_web["unified_scan_kwargs"]["enable_rea"] is True
+    assert prof_web["unified_scan_kwargs"]["enable_ensemble"] is True
+    assert prof_web["unified_scan_kwargs"]["enable_h2_desync"] is True
+    assert prof_web["unified_scan_kwargs"]["enable_droid_llm_hunter"] is False
+    assert prof_web["unified_scan_kwargs"]["enable_phi_scan"] is False
+    assert prof_web["unified_scan_kwargs"]["import_openapi"].endswith("openapi.json")
+    assert prof_web["unified_scan_kwargs"]["import_har"].endswith("sample.har")
+
+    # Unauthorized target MUST NOT arm live --proxy auto
+    cfg_web_unauth = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_web_unauth"),
+        local_repos=[str(web_repo)],
+        target_urls=["https://example.com"],
+        authorized=False,
+        fast_race_mode=False,
+        adaptive_project_flags=True,
+    )
+    prof_unauth = plan_adaptive_project_flags(str(web_repo), config=cfg_web_unauth, memory_tier="standard")
+    assert prof_unauth["effective_proxy_target"] is None
+    assert prof_unauth["adaptive_proxy_armed"] is False
+
+    # Android repo activates Droid-LLM-Hunter and skips PHI/REA
+    cfg_and = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_and"),
+        local_repos=[str(android_repo)],
+        fast_race_mode=False,
+        adaptive_project_flags=True,
+    )
+    prof_and = plan_adaptive_project_flags(str(android_repo), config=cfg_and, memory_tier="standard")
+    assert "android_mobile" in prof_and["detected_archetypes"]
+    assert prof_and["unified_scan_kwargs"]["enable_droid_llm_hunter"] is True
+    assert prof_and["unified_scan_kwargs"]["enable_phi_scan"] is False
+    assert prof_and["unified_scan_kwargs"]["enable_rea"] is False
+
+    # Healthcare + Crypto repo activates PHI + PQC-CBOM (and honors explicit enable_phi_scan=False)
+    cfg_hc = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_hc"),
+        local_repos=[str(health_crypto_repo)],
+        fast_race_mode=False,
+        adaptive_project_flags=True,
+        enable_phi_scan=True,
+    )
+    prof_hc = plan_adaptive_project_flags(str(health_crypto_repo), config=cfg_hc, memory_tier="standard")
+    assert "healthcare_phi_pii" in prof_hc["detected_archetypes"]
+    assert "crypto_tls_pqc_blockchain" in prof_hc["detected_archetypes"]
+    assert prof_hc["unified_scan_kwargs"]["enable_phi_scan"] is True
+    assert prof_hc["unified_scan_kwargs"]["enable_pqc_cbom"] is True
+
+    cfg_hc_nophi = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_hc_nophi"),
+        local_repos=[str(health_crypto_repo)],
+        fast_race_mode=False,
+        adaptive_project_flags=True,
+        enable_phi_scan=False,
+    )
+    assert plan_adaptive_project_flags(str(health_crypto_repo), config=cfg_hc_nophi)["unified_scan_kwargs"]["enable_phi_scan"] is False
+
+    # AI/MCP/Skill repo activates arxiv_detect + last30days_skills; constrained RAM keeps use_fusion=False
+    cfg_ai = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_ai"),
+        local_repos=[str(ai_repo)],
+        fast_race_mode=False,
+        adaptive_project_flags=True,
+    )
+    prof_ai = plan_adaptive_project_flags(str(ai_repo), config=cfg_ai, memory_tier="constrained")
+    assert "ai_llm_mcp_agent" in prof_ai["detected_archetypes"]
+    assert prof_ai["unified_scan_kwargs"]["enable_arxiv_detect"] is True
+    assert prof_ai["unified_scan_kwargs"]["enable_last30days_skills"] is True
+    assert prof_ai["unified_scan_kwargs"]["use_fusion"] is False
+
+    # 3. Verify CLI `--all --autohunt --ensemble --dry-run --json` routes to autonomous_24x7_hunter (NOT dropped!)
+    captured_out: List[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **kw: captured_out.append(" ".join(str(x) for x in a)))
+    main_swarm(
+        [
+            "--all",
+            "--autohunt",
+            "--ensemble",
+            "--repo",
+            str(web_repo),
+            "--hackerone-program",
+            "chia_network",
+            "--output-dir",
+            str(tmp_path / "cli_all_auto"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    dry_doc = json.loads("\n".join(captured_out))
+    assert dry_doc["mode"] == "autonomous_24x7_hunter"
+    assert dry_doc["fast_race_mode"] is False
+    assert dry_doc["adaptive_project_flags"] is True
+    assert "web_proxy_app" in dry_doc["adaptive_project_profiles"]
+    assert dry_doc["adaptive_project_profiles"]["web_proxy_app"]["unified_scan_kwargs"]["enable_ensemble"] is True
+
+    # 4. Verify MCP `run_autonomous_24x7_cycle(enable_all_ensemble=True)` parity
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_adapt.db")) as srv:
+        mcp_res = srv._execute_tool(
+            "run_autonomous_24x7_cycle",
+            {
+                "folder": str(web_repo),
+                "programs": ["chia_network"],
+                "fallback_programs": ["ibm"],
+                "enable_all_ensemble": True,
+                "adaptive_project_flags": True,
+                "output_dir": str(tmp_path / "mcp_adapt_out"),
+                "dry_run": True,
+            },
+        )
+    assert mcp_res["mode"] == "autonomous_24x7_hunter"
+    assert mcp_res["fast_race_mode"] is False
+    assert mcp_res["adaptive_project_flags"] is True
+    assert mcp_res["fallback_programs"] == ["ibm"]
+    assert "web_proxy_app" in mcp_res["adaptive_project_profiles"]
+
+    # 5. Verify opt-in `--adaptive-all-ensemble` IDE task builder preserves default 6 and adds 7th when opted in
+    tasks_adaptive = build_ide_tasks(
+        python_exe="python.exe",
+        program="chia_network",
+        fallback_programs="ibm",
+        auto_clone_targets=True,
+        adaptive_all_ensemble=True,
+        targets_dir=str(tmp_path / "targets"),
+        output_dir=str(tmp_path / "ide_adapt_out"),
+    )
+    assert len(tasks_adaptive) == 7
+    t7 = tasks_adaptive[-1]
+    assert "--all" in t7["args"]
+    assert "--autohunt" in t7["args"]
+    assert "--ensemble" in t7["args"]
+    assert "--never-stop" in t7["args"]
+    assert "--adaptive-flags" in t7["args"]
+    assert "--auto-submit-clean" in t7["args"]
+    assert "--pre-authorized-submit" in t7["args"]
+    assert "--violation-cooldown" in t7["args"]
+
+
+def test_hackerone_project_metadata_and_roe_dynamic_flag_selection(tmp_path: Path) -> None:
+    """
+    Verifies dynamic flag planning directly from HackerOne project metadata (handle,
+    structured scopes, asset types, and RoE policy rules) even before/without local
+    repo hints, plus full zero-shortcut depth=100 on capable hosts and Safe Harbor
+    RoE live-probing suppression when automated scanning is prohibited.
+    """
+    from engine.autonomous_24x7_hunter import plan_adaptive_project_flags
+
+    # 1. HackerOne Web/API project with live URL scope & RoE rate-limit/attribution
+    cfg_live = Autonomous24x7Config(
+        output_dir=str(tmp_path / "out_h1_web"),
+        fast_race_mode=False,
+        authorized=True,
+        researcher_username="femi_sec",
+        adaptive_project_flags=True,
+    )
+    prof_web_h1 = plan_adaptive_project_flags(
+        None,
+        config=cfg_live,
+        memory_tier="standard",
+        program_handle="acme_web_gateway",
+        program_meta={
+            "handle": "acme_web_gateway",
+            "name": "Acme Cloud API Gateway",
+            "policy_text": (
+                "Automated scanners are allowed up to 5 requests per second. "
+                "Please include header X-HackerOne: <username> on all traffic."
+            ),
+            "structured_scopes": [
+                {
+                    "asset_type": "URL",
+                    "asset_identifier": "https://api.acme-example.test/v2",
+                    "eligible_for_submission": True,
+                }
+            ],
+        },
+    )
+    assert prof_web_h1["hackerone_program"] == "acme_web_gateway"
+    assert "web_http_server_or_proxy" in prof_web_h1["hackerone_signals"]
+    assert prof_web_h1["effective_proxy_target"] == "auto"
+    assert prof_web_h1["adaptive_proxy_armed"] is True
+    assert "--proxy auto" in prof_web_h1["selected_cli_flags"]
+    assert "--embedded-proxy" in prof_web_h1["selected_cli_flags"]
+    assert "--artex-multiturn" in prof_web_h1["selected_cli_flags"]
+    assert "--h2-desync" in prof_web_h1["selected_cli_flags"]
+    assert "--max-rps 5" in prof_web_h1["selected_cli_flags"]
+    assert "--roe-headers" in prof_web_h1["selected_cli_flags"]
+    ukw = prof_web_h1["unified_scan_kwargs"]
+    assert ukw["depth"] == 100
+    assert ukw["artex_rounds"] == 2
+    assert ukw["artex_multiturn"] is True
+    assert ukw["embedded_proxy"] is True
+    assert ukw["enable_verification_inversion"] is True
+    assert ukw["max_rps"] == 5.0
+    assert any("femi_sec" in h for h in ukw["custom_headers"])
+    for core_eng in ("mantis", "aiscan", "artex_dual_graph", "raptor", "verification_inversion", "formal_papers_lean4"):
+        assert core_eng in prof_web_h1["engines_planned"]
+
+    # 2. RoE explicitly prohibiting automated live scanning -> disables live proxy/H2, keeps full local engines
+    prof_roe_block = plan_adaptive_project_flags(
+        None,
+        config=cfg_live,
+        memory_tier="high_memory",
+        program_handle="strict_bank",
+        program_meta={
+            "handle": "strict_bank",
+            "policy_text": "Automated vulnerability scanning is strictly prohibited against all production domains.",
+            "structured_scopes": [
+                {"asset_type": "URL", "asset_identifier": "https://strict.example.test", "eligible_for_submission": True}
+            ],
+        },
+    )
+    assert prof_roe_block["roe_live_scanning_prohibited"] is True
+    assert prof_roe_block["effective_proxy_target"] is None
+    assert "--local-only-roe" in prof_roe_block["selected_cli_flags"]
+    assert prof_roe_block["unified_scan_kwargs"]["enable_h2_desync"] is False
+    assert prof_roe_block["unified_scan_kwargs"]["artex_live"] is False
+    assert "mantis" in prof_roe_block["engines_planned"]
+    assert "aiscan" in prof_roe_block["engines_planned"]
+
+    # 3. Domain-specific HackerOne programs dynamically pick domain flags (Crypto/Blockchain, AI/LLM, Mobile, HIPAA)
+    prof_chia = plan_adaptive_project_flags(None, config=cfg_live, memory_tier="standard", program_handle="chia_network")
+    assert "crypto_tls_pqc_blockchain" in prof_chia["hackerone_signals"]
+    assert prof_chia["unified_scan_kwargs"]["enable_pqc_cbom"] is True
+    assert "--pqc-cbom" in prof_chia["selected_cli_flags"]
+
+    prof_ibm = plan_adaptive_project_flags(None, config=cfg_live, memory_tier="constrained", program_handle="ibm")
+    assert "ai_llm_mcp_agent" in prof_ibm["hackerone_signals"]
+    assert prof_ibm["unified_scan_kwargs"]["enable_arxiv_detect"] is True
+    assert prof_ibm["unified_scan_kwargs"]["enable_last30days_skills"] is True
+    assert prof_ibm["unified_scan_kwargs"]["depth"] == 30
+    assert prof_ibm["unified_scan_kwargs"]["use_fusion"] is False
+
+    prof_mobile = plan_adaptive_project_flags(
+        None,
+        config=cfg_live,
+        memory_tier="standard",
+        program_handle="acme_mobile",
+        program_meta={
+            "handle": "acme_mobile",
+            "structured_scopes": [
+                {"asset_type": "GOOGLE_PLAY_APP_ID", "asset_identifier": "com.acme.wallet", "eligible_for_submission": True}
+            ],
+        },
+    )
+    assert "android_mobile" in prof_mobile["hackerone_signals"]
+    assert prof_mobile["unified_scan_kwargs"]["enable_droid_llm_hunter"] is True
+    assert "--droid-llm-hunter" in prof_mobile["selected_cli_flags"]
+
+    prof_hipaa = plan_adaptive_project_flags(
+        None,
+        config=cfg_live,
+        memory_tier="standard",
+        program_handle="acme_hipaa_ehr",
+    )
+    assert "healthcare_phi_pii" in prof_hipaa["hackerone_signals"]
+    assert prof_hipaa["unified_scan_kwargs"]["enable_phi_scan"] is True
+    assert "--phi" in prof_hipaa["selected_cli_flags"]
+
+
+def test_never_stop_mode_sleeps_and_continues_until_explicit_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies `--never-stop` / `never_stop=True` NEVER exits prematurely on empty targets,
+    temporarily blocked programs, or transient errors — sleeping cleanly with live logs
+    until `hunter.stop()` is explicitly called, and verifies CLI + MCP parity.
+    """
+    empty_targets = tmp_path / "empty_targets"
+    empty_targets.mkdir()
+
+    progress_lines: List[str] = []
+    cycles_seen = {"count": 0}
+    hunter_ref: Dict[str, Any] = {}
+
+    def _rl_sync_and_stop_after_3(**_kw: Any) -> Dict[str, Any]:
+        cycles_seen["count"] += 1
+        if cycles_seen["count"] >= 3 and "hunter" in hunter_ref:
+            hunter_ref["hunter"].stop()
+        return {"status": "ok", "outcomes": [], "priors": {}}
+
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "auto_nonstop"),
+        hackerone_output_dir=str(tmp_path / "h1_nonstop"),
+        programs=["chia_network"],
+        targets_dir=str(empty_targets),
+        never_stop=True,
+        max_cycles=0,
+        cycle_interval_sec=0.0,
+        heartbeat_interval_sec=0.0,
+        verbose_progress=True,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        memory_reclaimer=MemoryReclaimer(
+            memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+            rss_probe_fn=lambda: 120.0,
+            os_trim_fn=lambda: (True, "mock"),
+        ),
+        rl_sync_fn=_rl_sync_and_stop_after_3,
+        sleep_fn=lambda _s: None,
+        progress_fn=progress_lines.append,
+    )
+    hunter_ref["hunter"] = hunter
+
+    loop_res = hunter.run_forever()
+    # Would have exited after cycle 1 with `no_eligible_targets` if never_stop=False!
+    assert loop_res["cycles_executed"] == 3
+    assert loop_res["status"] == "stopped"
+    assert any("Never-stop mode: no eligible target repos/surfaces" in ln for ln in progress_lines)
+
+    # CLI `--all --autohunt --ensemble --never-stop` and MCP `start_autohunt_daemon` parity
+    out_buf: List[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **kw: out_buf.append(" ".join(str(x) for x in a)))
+    main_swarm(
+        [
+            "--all",
+            "--autohunt",
+            "--ensemble",
+            "--never-stop",
+            "--hackerone-program",
+            "chia_network",
+            "--targets-dir",
+            str(empty_targets),
+            "--output-dir",
+            str(tmp_path / "cli_nonstop"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    cli_doc = json.loads("\n".join(out_buf))
+    assert cli_doc["never_stop"] is True
+    assert "chia_network" in cli_doc["adaptive_project_profiles"]
+    assert "crypto_tls_pqc_blockchain" in cli_doc["adaptive_project_profiles"]["chia_network"]["hackerone_signals"]
+
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_nonstop.db")) as srv:
+        mcp_doc = srv._execute_tool(
+            "start_autohunt_daemon",
+            {
+                "programs": ["chia_network"],
+                "targets_dir": str(empty_targets),
+                "enable_all_ensemble": True,
+                "max_cycles": 0,
+                "output_dir": str(tmp_path / "mcp_nonstop_out"),
+                "dry_run": True,
+            },
+        )
+    assert mcp_doc["never_stop"] is True
+
+
+def test_epistemic_monotonic_refuted_and_poc_verified_runtime_preserved_through_accuracy_gate() -> None:
+    """
+    Regression guard: ScanAccuracyGate must preserve monotonic REFUTED (never promote
+    REFUTED -> UNRESOLVED), preserve PROVEN_RUNTIME for `poc_verified_runtime=True` +
+    `poe_level>=3` with independent oracle, and still hard-cap LLM-only findings to UNRESOLVED.
+    """
+    from engine.scan_accuracy_gate import ScanAccuracyGate
+
+    findings = [
+        {
+            "rule_id": "REF-1",
+            "title": "Already Refuted Candidate",
+            "severity": "CRITICAL",
+            "cwe": "CWE-89",
+            "file_path": "src/app.py",
+            "line_number": 10,
+            "scanner": "SemgrepOSS",
+            "epistemic_status": EpistemicStatus.REFUTED.value,
+            "independent_oracles": ["semgrep_native"],
+        },
+        _make_clean_runtime_finding("RT-1", "src/app.py", 22, "Verified Runtime SQLi"),
+        {
+            "rule_id": "LLM-ONLY-1",
+            "title": "LLM Claimed Runtime Without Independent Oracle",
+            "severity": "CRITICAL",
+            "cwe": "CWE-89",
+            "file_path": "src/app.py",
+            "line_number": 30,
+            "scanner": "ModelFusion",
+            "evidence_lane": "LLM_HEURISTIC",
+            "llm_only": True,
+            "poe_level": 3,
+            "poc_verified_runtime": True,
+            "correlated_oracles": ["llm_qwen2.5", "llm_deepseek"],
+        },
+    ]
+    gated = ScanAccuracyGate.apply_to_findings(findings, scan_profile="hackerone")["findings"]
+    by_id = {f["rule_id"]: f for f in gated}
+    assert by_id["REF-1"]["epistemic_status"] == EpistemicStatus.REFUTED.value
+    assert by_id["RT-1"]["epistemic_status"] == EpistemicStatus.PROVEN_RUNTIME.value
+    assert by_id["LLM-ONLY-1"]["epistemic_status"] == EpistemicStatus.UNRESOLVED.value
+
+
+

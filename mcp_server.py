@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+from pathlib import Path
 import queue
 import secrets
 import sys
@@ -1784,6 +1785,8 @@ class TerminatorMCPServer:
                         "repo": {"type": "string", "description": "Local repository path to audit"},
                         "targets_dir": {"type": "string", "description": "Parent directory containing cloned target repositories to auto-discover and rotate intelligently"},
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
+                        "fallback_programs": {"type": "array", "items": {"type": "string"}, "description": "Fallback HackerOne program handles if primary programs are Signal-blocked or paused"},
+                        "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
@@ -1793,6 +1796,9 @@ class TerminatorMCPServer:
                         "enable_rea": {"type": "boolean", "default": True},
                         "enable_har_llm": {"type": "boolean", "default": True},
                         "enable_deep_audit": {"type": "boolean", "default": True},
+                        "enable_ensemble": {"type": "boolean", "default": True, "description": "Enable native-first zero-skip multi-tool security ensemble"},
+                        "enable_all_ensemble": {"type": "boolean", "default": False, "description": "Convenience toggle equivalent to --all --autohunt --ensemble (full project-adaptive --all + --ensemble + --proxy auto)"},
+                        "adaptive_project_flags": {"type": "boolean", "default": True, "description": "Adaptively select per-project flags (--proxy auto, --rea, --ensemble, --pqc-cbom, --phi, --droid-llm-hunter, --arxiv-detect, --import-openapi, --import-har)"},
                         "enable_poe_local_fallback": {"type": "boolean", "default": True},
                         "intelligent_continuation": {"type": "boolean", "default": True},
                         "git_pull_targets": {"type": "boolean", "default": False},
@@ -1808,6 +1814,7 @@ class TerminatorMCPServer:
                         "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
                         "cool_off_mode": {"type": "boolean", "default": False},
                         "max_cycles": {"type": "integer", "default": 1, "minimum": 1, "maximum": 10},
+                        "never_stop": {"type": "boolean", "default": False, "description": "Never auto-exit on empty targets, temporary program blocks, or transient errors; sleep & retry forever until stopped"},
                         "submit_cooldown_sec": {"type": "number", "default": 86400.0},
                         "max_submissions_per_24h": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
                         "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
@@ -1845,6 +1852,8 @@ class TerminatorMCPServer:
                         "repo": {"type": "string", "description": "Local repository path to audit"},
                         "targets_dir": {"type": "string", "description": "Parent directory containing cloned target repositories to auto-discover and rotate intelligently"},
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
+                        "fallback_programs": {"type": "array", "items": {"type": "string"}, "description": "Fallback HackerOne program handles if primary programs are Signal-blocked or paused"},
+                        "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
@@ -1854,6 +1863,9 @@ class TerminatorMCPServer:
                         "enable_rea": {"type": "boolean", "default": True},
                         "enable_har_llm": {"type": "boolean", "default": True},
                         "enable_deep_audit": {"type": "boolean", "default": True},
+                        "enable_ensemble": {"type": "boolean", "default": True, "description": "Enable native-first zero-skip multi-tool security ensemble"},
+                        "enable_all_ensemble": {"type": "boolean", "default": False, "description": "Convenience toggle equivalent to --all --autohunt --ensemble (full project-adaptive --all + --ensemble + --proxy auto)"},
+                        "adaptive_project_flags": {"type": "boolean", "default": True, "description": "Adaptively select per-project flags (--proxy auto, --rea, --ensemble, --pqc-cbom, --phi, --droid-llm-hunter, --arxiv-detect, --import-openapi, --import-har)"},
                         "enable_poe_local_fallback": {"type": "boolean", "default": True},
                         "intelligent_continuation": {"type": "boolean", "default": True},
                         "git_pull_targets": {"type": "boolean", "default": False},
@@ -1869,6 +1881,7 @@ class TerminatorMCPServer:
                         "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
                         "cool_off_mode": {"type": "boolean", "default": False},
                         "max_cycles": {"type": "integer", "default": 0, "minimum": 0, "description": "0 = run continuously 24/7 until stop_autohunt_daemon is called"},
+                        "never_stop": {"type": "boolean", "default": False, "description": "Never auto-exit on empty targets, temporary program blocks, violation cooldowns, or transient errors; sleep & retry forever until stop_autohunt_daemon is called (auto-enabled when enable_all_ensemble=True and max_cycles=0)"},
                         "submit_cooldown_sec": {"type": "number", "default": 86400.0},
                         "max_submissions_per_24h": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20},
                         "memory_tier": {"type": "string", "enum": ["auto", "constrained", "standard", "high_memory", "workstation"], "default": "auto"},
@@ -4700,7 +4713,17 @@ class TerminatorMCPServer:
         enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
         enable_har_llm = bool(self._parse_strict_bool(args, "enable_har_llm", True))
         enable_deep_audit = bool(self._parse_strict_bool(args, "enable_deep_audit", True))
+        enable_ensemble = bool(self._parse_strict_bool(args, "enable_ensemble", True))
+        enable_all_ensemble = bool(self._parse_strict_bool(args, "enable_all_ensemble", False))
+        adaptive_project_flags = bool(self._parse_strict_bool(args, "adaptive_project_flags", True))
         enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
+        auto_clone_targets = bool(self._parse_strict_bool(args, "auto_clone_targets", False))
+        raw_fb_progs = args.get("fallback_programs")
+        fallback_programs: List[str] = []
+        if isinstance(raw_fb_progs, str):
+            fallback_programs = [p.strip() for p in raw_fb_progs.split(",") if p.strip()]
+        elif isinstance(raw_fb_progs, list):
+            fallback_programs = [str(p).strip() for p in raw_fb_progs if str(p).strip()]
         intelligent_continuation = bool(self._parse_strict_bool(args, "intelligent_continuation", True))
         git_pull_targets = bool(self._parse_strict_bool(args, "git_pull_targets", False))
         raw_unchanged_cd = self._parse_strict_float(args, "unchanged_repo_cooldown_sec", 3600.0, min_val=0.0)
@@ -4757,7 +4780,12 @@ class TerminatorMCPServer:
         stage_unresolved_local_drafts = bool(self._parse_strict_bool(args, "stage_unresolved_local_drafts", True))
         enable_auto_triage = bool(self._parse_strict_bool(args, "enable_auto_triage", True))
         archive_triaged_fp_drafts = bool(self._parse_strict_bool(args, "archive_triaged_fp_drafts", True))
-        fast_race_mode = bool(self._parse_strict_bool(args, "fast_race_mode", True))
+        fast_race_mode = bool(self._parse_strict_bool(args, "fast_race_mode", not enable_all_ensemble))
+        if enable_all_ensemble:
+            fast_race_mode = False
+            enable_ensemble = True
+        default_never_stop = bool(daemon_mode and enable_all_ensemble and max_cycles == 0)
+        never_stop = bool(self._parse_strict_bool(args, "never_stop", default_never_stop))
         post_immediately_mid_cycle = bool(self._parse_strict_bool(args, "post_immediately_mid_cycle", True))
         out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
 
@@ -4777,6 +4805,8 @@ class TerminatorMCPServer:
             output_dir=str(out_base / "autonomous_24x7"),
             hackerone_output_dir=str(out_base / "hackerone"),
             programs=programs,
+            fallback_programs=fallback_programs,
+            auto_clone_targets=auto_clone_targets,
             local_repos=local_repos,
             targets_dir=targets_dir,
             har_watch_dir=har_watch_dir,
@@ -4787,8 +4817,11 @@ class TerminatorMCPServer:
             authorized=authorized,
             enable_rea=enable_rea,
             enable_har_llm=enable_har_llm,
+            enable_ensemble=enable_ensemble,
             enable_deep_audit=enable_deep_audit,
             enable_poe_local_fallback=enable_poe_local_fallback,
+            adaptive_project_flags=adaptive_project_flags,
+            force_adaptive_in_fast_mode=bool(enable_all_ensemble and adaptive_project_flags),
             intelligent_continuation=intelligent_continuation,
             git_pull_targets=git_pull_targets,
             unchanged_repo_cooldown_sec=unchanged_repo_cooldown_sec,
@@ -4806,6 +4839,7 @@ class TerminatorMCPServer:
             fast_race_mode=fast_race_mode,
             post_immediately_mid_cycle=post_immediately_mid_cycle,
             max_cycles=max_cycles,
+            never_stop=never_stop,
             cycle_interval_sec=cycle_interval_sec,
             submit_cooldown_sec=submit_cooldown_sec,
             violation_cooldown_sec=violation_cooldown_sec,
