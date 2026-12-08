@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
+from engine.z3_lock import with_z3_lock
+
 try:
     import z3
     Z3_AVAILABLE = True
@@ -544,6 +546,7 @@ class FormalSpecOracle:
         self.lean_spec_path = lean_spec_path
         self.timeout_ms = timeout_ms
 
+    @with_z3_lock
     def _verify_with_z3(
         self,
         is_destructive: bool,

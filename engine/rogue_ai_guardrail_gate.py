@@ -82,6 +82,8 @@ from engine.safe_network_validator import (
 )
 from mcp_server import TargetAuthorizationGate
 
+from engine.z3_lock import with_z3_lock
+
 try:
     import z3  # type: ignore
 
@@ -1365,6 +1367,7 @@ class FormalSpecOracle:
     and `epistemic_state.evaluate_epistemic_transition`.
     """
 
+    @with_z3_lock
     def __init__(self) -> None:
         self._diff_oracle = MultiImplementationDifferentialOracle()
         self._z3_solver = None
@@ -1419,6 +1422,7 @@ class FormalSpecOracle:
                 self._z3_assump_true[k] = v
                 self._z3_assump_false[k] = z3.Not(v)
 
+    @with_z3_lock
     def evaluate_step_invariants(
         self,
         *,

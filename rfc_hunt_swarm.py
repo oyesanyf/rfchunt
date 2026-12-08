@@ -2252,5 +2252,57 @@ from engine.cli_dispatcher import (  # noqa: E402
 
 main = main_swarm
 
+
+from engine.cli_parser import (
+    _normalize_all_positional_target,
+    _synthesize_flag_example,
+    _ensure_help_examples_for_all_flags,
+    generate_complete_cli_flags_markdown,
+)
+from engine.cli_cmd_scanners import (
+    _resolve_cli_workspace_root,
+    _validate_cli_output_dir,
+    _validate_export_sarif_path,
+    cmd_pe_audit,
+    build_autonomous_hunt_argv,
+    cmd_autonomous_hunt,
+    cmd_fast_ooda,
+)
+
 if __name__ == "__main__":
+    _cli_argv = sys.argv[1:]
+    _has_hunt_flag = any(t == "--hunt" for t in _cli_argv)
+    _has_fast_ooda_flag = any(t == "--fast-ooda" for t in _cli_argv)
+    _has_swarm_flag = any(t in ("--swarm", "--autohunt-swarm") for t in _cli_argv)
+    _has_autohunt_flag = any(t in ("--autohunt", "--auto-hunt", "--hunt-24x7", "--daemon-24x7") for t in _cli_argv)
+    _has_stride_flag = any(t == "--stride" for t in _cli_argv)
+    _has_ensemble_trigger = any(
+        t in ("--ensemble", "--esemble", "--essemble", "--essmble", "--essamble", "--essample", "--embedded", "--embeded")
+        for t in _cli_argv
+    )
+    _has_embedded = any(t in ("--embedded", "--embeded") for t in _cli_argv)
+    _has_all_flag = (
+        any(t in ("--all", "--run-all", "--all-scans", "--hybrid", "all", "all_scans", "hybrid") for t in _cli_argv)
+        or any(t in ("--mode=all", "--mode=all_scans", "--mode=hybrid") for t in _cli_argv)
+        or any(
+            _cli_argv[idx] == "--mode"
+            and idx + 1 < len(_cli_argv)
+            and _cli_argv[idx + 1] in ("all", "all_scans", "hybrid")
+            for idx in range(len(_cli_argv))
+        )
+    )
+    if (
+        not _has_hunt_flag
+        and not _has_fast_ooda_flag
+        and not _has_swarm_flag
+        and not _has_autohunt_flag
+        and (not _has_stride_flag or _has_ensemble_trigger)
+    ):
+        from revenue_cli import REVENUE_SUBCOMMANDS, maybe_dispatch_revenue_cli
+
+        _is_rev_subcmd = bool(_cli_argv) and (_cli_argv[0] in REVENUE_SUBCOMMANDS)
+        if _is_rev_subcmd or _has_embedded or not _has_all_flag:
+            _rev_rc = maybe_dispatch_revenue_cli(_cli_argv)
+            if _rev_rc is not None:
+                raise SystemExit(_rev_rc)
     main_swarm()

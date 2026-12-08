@@ -73,6 +73,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from engine.call_graph_slicer import CallEdge, CallGraphContext, CallGraphSlicer, SymbolNode
+from engine.z3_lock import with_z3_lock
 
 _TEST_DIR_NAMES = frozenset(
     {"test", "tests", "__tests__", "spec", "specs", "fixtures", "testdata", "mocks", "benches", "examples"}
@@ -392,6 +393,7 @@ def _check_z3_available() -> Tuple[bool, str]:
         return False, ""
 
 
+@with_z3_lock
 def z3_verify_numeric_bounds(
     *,
     var_name: str = "content_length",
@@ -459,6 +461,7 @@ def z3_verify_numeric_bounds(
     }
 
 
+@with_z3_lock
 def z3_verify_comparator_contract(
     *,
     checks_sig: bool = True,

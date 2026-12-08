@@ -13,9 +13,12 @@ import contextlib
 import inspect
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from engine.cli_cmd_ops import cmd_dry_run_plan
+from engine.cli_parser import ALL_MODES
 from engine.cli_common import (
     _collect_ensemble_disabled_tools,
     _configure_cli_hygiene,
@@ -40,6 +43,30 @@ def cmd_aiscan(args):
 
     db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
     try:
+        if getattr(args, "aiscan_report", False):
+            target_filter = getattr(args, "aiscan_target", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+            stored = db.get_ai_findings(target_path=target_filter, limit=50)
+            if getattr(args, "as_json", False):
+                from engine.cli_render import render_json
+
+                render_json({"status": "ok", "total_findings": len(stored), "findings": stored})
+                return
+            print(f"\n{'='*75}")
+            print(f"[*] HAASONSAAS/AISCAN STORED AI SECURITY FINDINGS ({len(stored)} rows)")
+            print(f"{'='*75}")
+            if not stored:
+                print("  [+] No stored AI security audit findings in database.")
+            else:
+                for row in stored[:25]:
+                    loc = f"{Path(str(row.get('file_path', ''))).name}:{row.get('line_number', 0)}"
+                    print(
+                        f"  [{str(row.get('severity', 'INFO')):<8}] "
+                        f"{str(row.get('finding_type', '')):<26} {loc:<28} "
+                        f"{str(row.get('description', ''))[:60]}"
+                    )
+            print(f"{'='*75}\n")
+            return
+
         scanner = AiscanIntegrator(db=db)
 
         print("\n" + "=" * 75)
@@ -986,7 +1013,10 @@ def _run_all_aixcc_extensions(
     # 3. Real Differential Docker Parser Matrix (AIxCC #1a)
     explicit_dpm = bool(getattr(args, "docker_parser_matrix", False))
     disable_dpm = bool(getattr(args, "no_docker_parser_matrix", False))
-    if not disable_dpm and (explicit_dpm or (bool(host) and not in_pytest_or_deny and not is_offline)):
+    if not disable_dpm and (
+        explicit_dpm
+        or (bool(host) and not in_pytest_or_deny and not is_offline and not bool(getattr(args, "no_external_scanners", False)))
+    ):
         try:
             from engine.differential_oracle import MultiImplementationDifferentialOracle
 
@@ -2377,7 +2407,7 @@ def cmd_all(args):
         sys.exit(1)
     host = getattr(args, "host", None) or getattr(args, "target", None)
     targets = getattr(args, "targets", None)
-    repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "raptor_target", None)
+    repo = getattr(args, "repo", None) or getattr(args, "folder", None) or getattr(args, "raptor_target", None)
     path = getattr(args, "path", None)
     if not repo and not path and not host and not targets:
         fallback = getattr(args, "mantis_target", None) or getattr(args, "target_arg", None)
@@ -2393,6 +2423,21 @@ def cmd_all(args):
     if getattr(args, "model", None) and "obliterated" in str(args.model).lower() and not getattr(args, "mantis_model", None):
         preferred_model = args.model
     reports_dir = getattr(args, "output_dir", None) or "reports"
+    try:
+        cli_ws_root = _resolve_cli_workspace_root(args)
+        _explicit_ws_arg = getattr(args, "workspace_root", None)
+        _explicit_ws_path = cli_ws_root if (_explicit_ws_arg is not None and str(_explicit_ws_arg).strip()) else None
+        reports_dir = str(
+            _validate_cli_output_dir(
+                reports_dir,
+                explicit_ws_root=_explicit_ws_path,
+                inferred_ws_root=cli_ws_root,
+                label="output_dir",
+            )
+        )
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] Target authorization or scanner configuration error: {exc}", file=(sys.stderr if getattr(args, "as_json", False) else sys.stdout))
+        sys.exit(1)
     artex_rounds = max(1, int(getattr(args, "artex_rounds", 1) or 1))
     authorized = bool(getattr(args, "authorized", False))
     allow_destructive = bool(getattr(args, "allow_destructive", False))
@@ -2417,7 +2462,15 @@ def cmd_all(args):
     all_task_id = str(getattr(args, "task_id", None) or "default").strip() or "default"
     if getattr(args, "hint", None) is not None:
         _validate_cli_hint_args(args, default_task_id=all_task_id)
-    db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+    _db_cls = _resolve_db_cls()
+    _db_key_file = getattr(args, "key_file", None)
+    try:
+        if _db_key_file and "secret_key_path" in inspect.signature(_db_cls.__init__).parameters:
+            db = _db_cls(getattr(args, "db", "terminator.db"), secret_key_path=_db_key_file)
+        else:
+            db = _db_cls(getattr(args, "db", "terminator.db"))
+    except (TypeError, ValueError):
+        db = _db_cls(getattr(args, "db", "terminator.db"))
     try:
         if getattr(args, "hint", None) is not None and hasattr(db, "add_hint"):
             _persist_cli_hint(args, db=db)
@@ -2475,6 +2528,32 @@ def cmd_all(args):
         raw_rea_cli = getattr(args, "rea_cli", None)
         rea_use_cli_val = True if raw_rea_cli is None else bool(raw_rea_cli)
         include_models_val = bool(getattr(args, "include_models", True))
+        is_hybrid = bool(getattr(args, "enable_hybrid", False) or getattr(args, "hybrid", False))
+        eff_embedded_proxy: Optional[bool] = (
+            False
+            if bool(getattr(args, "no_embedded_proxy", False))
+            else (True if bool(getattr(args, "embedded_proxy", False)) else (None if is_hybrid else False))
+        )
+        eff_artex_multiturn: Optional[bool] = (
+            False
+            if bool(getattr(args, "no_artex_multiturn", False))
+            else (True if bool(getattr(args, "artex_multiturn", False)) else (None if is_hybrid else False))
+        )
+        raw_exp_arc = getattr(args, "export_path", None)
+        if raw_exp_arc is None:
+            raw_exp_arc = getattr(args, "export_archive", None)
+        if bool(getattr(args, "no_export_archive", False)):
+            eff_export_archive: Optional[bool] = False
+            eff_archive_path: Optional[str] = None
+        elif raw_exp_arc == "__AUTO__":
+            eff_export_archive = True
+            eff_archive_path = None
+        elif raw_exp_arc:
+            eff_export_archive = True
+            eff_archive_path = str(raw_exp_arc)
+        else:
+            eff_export_archive = True if is_hybrid else False
+            eff_archive_path = None
 
         unified_kwargs: Dict[str, Any] = dict(
             repo=repo,
@@ -2501,10 +2580,10 @@ def cmd_all(args):
             artex_llm_rotate=bool(getattr(args, "artex_llm_rotate", False)),
             artex_wait_sse=bool(getattr(args, "artex_wait_sse", False)),
             artex_budget_turns=int(getattr(args, "artex_budget_turns", 0) or 0),
-            artex_retest=bool(getattr(args, "artex_retest", False)),
+            artex_retest=True if bool(getattr(args, "artex_retest", False)) else (None if is_hybrid else False),
             artex_workers=int(getattr(args, "artex_workers", 3) or 3),
             artex_live=artex_live_val,
-            embedded_proxy=bool(getattr(args, "embedded_proxy", False)),
+            embedded_proxy=eff_embedded_proxy,
             embedded_proxy_port=int(getattr(args, "embedded_proxy_port", 0) or 0),
             auth_profile=getattr(args, "auth_profile", None),
             import_har=getattr(args, "import_har", None),
@@ -2512,9 +2591,9 @@ def cmd_all(args):
             scope_file=getattr(args, "scope_file", None),
             approval_mode=approval_mode_val,
             approval_rules=getattr(args, "approval_rules", None),
-            strict_poe=bool(getattr(args, "strict_poe", False)),
-            export_advisory=bool(getattr(args, "export_advisory", False)),
-            export_csv=bool(getattr(args, "export_csv", False)),
+            strict_poe=True if bool(getattr(args, "strict_poe", False)) else (None if is_hybrid else False),
+            export_advisory=True if bool(getattr(args, "export_advisory", False)) else (None if is_hybrid else False),
+            export_csv=True if bool(getattr(args, "export_csv", False)) else (None if is_hybrid else False),
             quiet=as_json,
             enable_external_scanners=raw_ext_flag,
             httpx_scan=getattr(args, "httpx_scan", None),
@@ -2524,7 +2603,7 @@ def cmd_all(args):
             scanner_isolation=getattr(args, "scanner_isolation", "host") or "host",
             docker_image=getattr(args, "docker_image", None),
             docker_network=getattr(args, "docker_network", None),
-            artex_multiturn=bool(getattr(args, "artex_multiturn", False)),
+            artex_multiturn=eff_artex_multiturn,
             artex_intent_turns=artex_intent_turns,
             artex_intent_tokens=artex_intent_tokens,
             enable_rea=not bool(getattr(args, "no_rea", False)),
@@ -2638,6 +2717,17 @@ def cmd_all(args):
             "har_output_path": eff_har_out_all,
             "enable_har_hunt": not bool(getattr(args, "no_har_hunt", False)),
             "har_enable_llm": bool(getattr(args, "har_llm", False)),
+            "enable_pe_audit": not bool(getattr(args, "no_pe_audit", False)),
+            "pe_include_host_audit": bool(getattr(args, "pe_include_host_audit", False)),
+            "pe_include_yara": bool(getattr(args, "pe_include_yara", True)),
+            "hybrid": is_hybrid,
+            "export_archive": eff_export_archive,
+            "archive_path": eff_archive_path,
+            "archive_key_file": _db_key_file or getattr(args, "archive_key_file", None),
+            "workspace_root": str(cli_ws_root) if cli_ws_root is not None else None,
+            "confine_reports_to_workspace_root": bool(
+                getattr(args, "workspace_root", None) is not None and str(getattr(args, "workspace_root", "")).strip()
+            ),
         }
         try:
             _unified_sig = inspect.signature(run_unified_all_scans)
@@ -2797,23 +2887,29 @@ def cmd_all(args):
             print(f"[!] Target authorization or scanner configuration error for {host or targets or repo or path}: {exc}", file=(sys.stderr if as_json else sys.stdout))
             sys.exit(1)
 
-        export_sarif_arg = getattr(args, "export_sarif", None)
-        if export_sarif_arg:
-            import shutil as _shutil
-            src_sarif = (res.get("report_files") or {}).get("combined_sarif")
-            if src_sarif and os.path.isfile(str(src_sarif)):
-                sarif_req = Path(str(export_sarif_arg))
-                out_dir_resolved = Path(str(reports_dir)).resolve()
-                if sarif_req.is_absolute():
-                    dst_sarif = sarif_req
-                else:
-                    dst_sarif = (out_dir_resolved / sarif_req).resolve()
-                    if not dst_sarif.is_relative_to(out_dir_resolved):
-                        raise ValueError(f"--export-sarif path escapes output directory: {export_sarif_arg}")
-                dst_sarif.parent.mkdir(parents=True, exist_ok=True)
-                if Path(str(src_sarif)).resolve() != dst_sarif.resolve():
-                    _shutil.copyfile(str(src_sarif), str(dst_sarif))
-                res.setdefault("report_files", {})["exported_sarif"] = str(dst_sarif)
+        try:
+            export_sarif_arg = getattr(args, "export_sarif", None)
+            if export_sarif_arg:
+                import shutil as _shutil
+                src_sarif = (res.get("report_files") or {}).get("combined_sarif")
+                eff_out_dir = (
+                    Path(str(src_sarif)).resolve().parent
+                    if src_sarif and os.path.isfile(str(src_sarif))
+                    else Path(str(reports_dir)).resolve(strict=False)
+                )
+                dst_sarif = _validate_export_sarif_path(
+                    export_sarif_arg,
+                    reports_dir=eff_out_dir,
+                    workspace_root=cli_ws_root,
+                )
+                if src_sarif and os.path.isfile(str(src_sarif)):
+                    dst_sarif.parent.mkdir(parents=True, exist_ok=True)
+                    if Path(str(src_sarif)).resolve() != dst_sarif.resolve():
+                        _shutil.copyfile(str(src_sarif), str(dst_sarif))
+                    res.setdefault("report_files", {})["exported_sarif"] = str(dst_sarif)
+        except (PermissionError, ValueError) as exc:
+            print(f"[!] Target authorization or scanner configuration error for {host or targets or repo or path}: {exc}", file=(sys.stderr if as_json else sys.stdout))
+            sys.exit(1)
 
         if getattr(args, "art_log_trajectories", False):
             try:
@@ -2869,6 +2965,332 @@ def cmd_all(args):
             except Exception as poc_exc:
                 res.setdefault("engines", {})["poc_verification"] = {"status": "error", "error": str(poc_exc)}
 
+
+        if getattr(args, "ensemble", False) or getattr(args, "enable_ensemble_flag", False):
+            import json as _ens_json
+            from engine.ensemble_orchestrator import EnsembleOrchestrator
+            from revenue_cli import unified_findings_to_engine_findings
+
+            ensemble_target = str(repo or path or host or ".")
+            combined_json_str = str((res.get("report_files") or {}).get("combined_json") or "").strip()
+            if combined_json_str:
+                ens_out_dir = Path(combined_json_str).resolve(strict=False).parent
+            else:
+                ens_out_dir = Path(str(reports_dir)).resolve(strict=False)
+
+            ens_offline = (
+                os.environ.get("RFCHUNT_OFFLINE") == "1"
+                or bool(os.environ.get("CI"))
+                or bool(getattr(args, "embedded", False))
+                or (not bool(getattr(args, "preflight_live", True)))
+            )
+            ens_embedded = bool(getattr(args, "embedded", False))
+            no_models_offline = (not bool(getattr(args, "include_models", True))) and (
+                os.environ.get("RFCHUNT_OFFLINE") == "1" or bool(os.environ.get("CI"))
+            )
+            ens_llm_verify = (
+                (not bool(getattr(args, "no_llm", False)))
+                and (not ens_embedded)
+                and (not no_models_offline)
+            )
+            ens_model = getattr(args, "model", None)
+            if ens_model == "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M":
+                ens_model = None
+
+            _fh_val = getattr(args, "freshness_hours", 72)
+            _q_val = getattr(args, "quorum", 2)
+            orch = EnsembleOrchestrator(
+                program=str(getattr(args, "program", "generic") or "generic"),
+                freshness_hours=int(_fh_val) if _fh_val is not None else 72,
+                quorum=max(1, int(_q_val)) if _q_val is not None else 2,
+                exhaustive_default=True,
+                embedded=ens_embedded,
+                model=ens_model,
+                enable_llm_verify=ens_llm_verify,
+                gha_only=bool(getattr(args, "gha_only", False)),
+                no_external_scanners=bool(getattr(args, "no_external_scanners", False)),
+                proxy=getattr(args, "proxy_target", None),
+                db=db,
+                enable_stride=(
+                    False
+                    if bool(getattr(args, "no_stride", False))
+                    else (True if bool(getattr(args, "enable_stride_flag", False) or getattr(args, "enable_stride", False)) else None)
+                ),
+                stride_diagrams=list(getattr(args, "stride_diagrams", None) or []),
+                stride_out=getattr(args, "stride_out", None),
+                stride_write_repo=bool(getattr(args, "stride_write_repo", False)),
+            )
+
+            converted_findings = unified_findings_to_engine_findings(
+                res.get("findings") or [],
+                target_root=ensemble_target if (repo or path) else None,
+                exclude_speculative_and_preflight=True,
+            )
+            merged_findings = list(converted_findings)
+            ens_target_p = Path(ensemble_target)
+            is_local_target = bool(repo or path) and (
+                ens_target_p.is_dir()
+                or (ens_target_p.is_file() and ens_target_p.suffix.lower() in (".yml", ".yaml"))
+            )
+            all_scan_summary = {
+                "target_path": res.get("target_path"),
+                "mode": res.get("mode"),
+                "total_aggregated_findings": res.get("total_aggregated_findings", 0),
+                "primary_findings_count": res.get("primary_findings_count", 0),
+                "verified_exploits_count": res.get("verified_exploits_count", 0),
+                "deterministic_static_count": res.get("deterministic_static_count", 0),
+                "speculative_hypotheses_count": res.get("speculative_hypotheses_count", 0),
+                "chains_synthesized": res.get("chains_synthesized", 0),
+                "severity_counts": res.get("severity_counts") or {},
+            }
+
+            with _stdout_ctx:
+                if is_local_target:
+                    local_findings, local_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
+                        ens_target_p,
+                        refresh_stix=(not ens_offline),
+                        embedded=ens_embedded,
+                        model=ens_model,
+                        enable_llm_verify=ens_llm_verify,
+                        gha_only=bool(getattr(args, "gha_only", False)) or (ens_target_p.is_file() and ens_target_p.suffix.lower() in (".yml", ".yaml")),
+                        no_external_scanners=bool(getattr(args, "no_external_scanners", False)),
+                        lean_dir=orch.lean_dir,
+                        program=str(getattr(args, "program", "generic") or "generic"),
+                    )
+                    orch.last_telemetry = local_tele
+                    merged_findings.extend(local_findings)
+
+                ens_rep = orch.run(
+                    ensemble_target,
+                    findings=merged_findings,
+                    all_scan_summary=all_scan_summary,
+                    out_dir=ens_out_dir,
+                    package_client_name=getattr(args, "package_client", None),
+                    refresh_stix=(not ens_offline),
+                )
+
+            ens_dict = ens_rep.to_dict()
+            res["ensemble"] = ens_dict
+            res["toolchain_status"] = ens_dict.get("toolchain_status", {})
+            res["lean_verification"] = ens_dict.get("lean_verification", {})
+            res.setdefault("engines", {})["ensemble"] = {
+                "total_clusters": len(ens_rep.clusters),
+                "counts_by_disposition": dict(ens_rep.counts_by_disposition),
+                "whiteboard": ens_dict.get("whiteboard", {}),
+                "lean_verification": res["lean_verification"],
+                "toolchain_status": res["toolchain_status"],
+                "telemetry": orch.last_telemetry,
+            }
+            rf = res.setdefault("report_files", {})
+            rf["ensemble_json"] = str(ens_out_dir / "ensemble_report.json")
+            rf["ensemble_md"] = str(ens_out_dir / "ensemble_summary.md")
+            rf["ensemble_sarif"] = str(ens_out_dir / "ensemble_findings.sarif")
+            if isinstance(ens_dict.get("stride_threat_model"), dict) and ens_dict["stride_threat_model"]:
+                _stm = ens_dict["stride_threat_model"]
+                res["stride_threat_model"] = _stm
+                res.setdefault("engines", {})["stride_threat_model"] = {
+                    "status": _stm.get("status"),
+                    "missing_threat_model": _stm.get("missing_threat_model", False),
+                    "auto_generated": _stm.get("auto_generated", False),
+                    "components_count": _stm.get("components_count", 0),
+                    "threat_scenarios_count": _stm.get("threat_scenarios_count", 0),
+                    "security_requirements_count": _stm.get("security_requirements_count", 0),
+                    "attack_trees_count": _stm.get("attack_trees_count", 0),
+                    "report_files": _stm.get("report_files") or {},
+                }
+                _stm_rf = _stm.get("report_files") or {}
+                if _stm_rf.get("markdown"):
+                    rf["stride_threat_model_md"] = str(_stm_rf["markdown"])
+                if _stm_rf.get("architecture_svg"):
+                    rf["stride_architecture_svg"] = str(_stm_rf["architecture_svg"])
+                if _stm_rf.get("architecture_png"):
+                    rf["stride_architecture_png"] = str(_stm_rf["architecture_png"])
+                if _stm_rf.get("attack_tree_svgs"):
+                    rf["stride_attack_tree_svgs"] = list(_stm_rf["attack_tree_svgs"])
+                if _stm_rf.get("attack_tree_pngs"):
+                    rf["stride_attack_tree_pngs"] = list(_stm_rf["attack_tree_pngs"])
+            if combined_json_str and Path(combined_json_str).parent.exists():
+                Path(combined_json_str).write_text(_ens_json.dumps(res, indent=2), encoding="utf-8")
+        else:
+            # Even when --ensemble and --hunt are NOT passed, --all runs all local defensive tools
+            # (TruffleHog, Mobile/MobSF, API/JWT/SD-JWT, AI Infra Guard, Parity/Invariants,
+            # Zizmor/Actionlint/GHA Agent, Z3 Formal, JS Bundle Analyzer, Lean 4, and ACDSO Stage-2 ranking).
+            _local_target_str = str(repo or path or "").strip()
+            _local_target_p = Path(_local_target_str) if _local_target_str else None
+            if _local_target_p is not None and (
+                _local_target_p.is_dir()
+                or (_local_target_p.is_file() and _local_target_p.suffix.lower() in (".yml", ".yaml"))
+            ):
+                try:
+                    import json as _all_tools_json
+                    from engine.acdso_bridge import rank_stage2_candidates
+                    from engine.ensemble_orchestrator import EnsembleOrchestrator
+
+                    _all_offline = (
+                        os.environ.get("RFCHUNT_OFFLINE") == "1"
+                        or bool(os.environ.get("CI"))
+                        or bool(getattr(args, "embedded", False))
+                        or (not bool(getattr(args, "preflight_live", True)))
+                    )
+                    _all_embedded = bool(getattr(args, "embedded", False))
+                    _all_tools_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+                    with _all_tools_ctx:
+                        _extra_local_findings, _extra_local_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
+                            _local_target_p,
+                            refresh_stix=False,
+                            embedded=_all_embedded,
+                            model=None,
+                            enable_llm_verify=False,
+                            gha_only=bool(getattr(args, "gha_only", False))
+                            or (_local_target_p.is_file() and _local_target_p.suffix.lower() in (".yml", ".yaml")),
+                            no_external_scanners=bool(getattr(args, "no_external_scanners", False)) or _all_offline,
+                            program=str(getattr(args, "program", "generic") or "generic"),
+                        )
+                    _prod_cands = [
+                        ef.to_dict()
+                        for ef in _extra_local_findings
+                        if not getattr(ef, "non_production_noise", False)
+                    ]
+                    _acdso_s2 = (
+                        rank_stage2_candidates(_prod_cands, top_k=5)
+                        if _prod_cands
+                        else {"selected": [], "pareto_count": 0, "total_candidates": 0}
+                    )
+                    res["exhaustive_local_findings"] = [ef.to_dict() for ef in _extra_local_findings]
+                    res.setdefault("engines", {})["exhaustive_local_tools"] = {
+                        "status": "completed",
+                        "engines_executed": list(_extra_local_tele.get("engines_executed") or []),
+                        "total_findings": len(_extra_local_findings),
+                        "production_findings": len(_prod_cands),
+                        "telemetry": _extra_local_tele,
+                        "acdso_stage2": _acdso_s2,
+                    }
+                    _combined_json_p = str((res.get("report_files") or {}).get("combined_json") or "").strip()
+                    if _combined_json_p and Path(_combined_json_p).parent.exists():
+                        Path(_combined_json_p).write_text(_all_tools_json.dumps(res, indent=2, default=str), encoding="utf-8")
+                except Exception as _ext_tools_exc:
+                    res.setdefault("engines", {})["exhaustive_local_tools"] = {
+                        "status": "degraded_error",
+                        "error": str(_ext_tools_exc),
+                    }
+
+            if not bool(getattr(args, "no_stride", False)) and _local_target_p is not None and _local_target_p.is_dir():
+                try:
+                    import json as _stride_all_json
+                    from engine.stride_threat_modeler import StrideThreatModeler
+
+                    _stride_offline = (
+                        os.environ.get("RFCHUNT_OFFLINE") == "1"
+                        or bool(os.environ.get("CI"))
+                        or bool(getattr(args, "embedded", False))
+                        or bool(getattr(args, "no_llm", False))
+                        or (not bool(getattr(args, "preflight_live", True)))
+                        or (not bool(getattr(args, "include_models", True)))
+                    )
+                    _stride_out = str(
+                        getattr(args, "stride_out", None)
+                        or (Path(str(reports_dir)) / "stride_threat_model")
+                    )
+                    _stride_modeler = StrideThreatModeler(
+                        use_fusion=(bool(getattr(args, "fusion", True)) and not _stride_offline),
+                        embedded=bool(getattr(args, "embedded", False)),
+                        model=getattr(args, "model", None),
+                        sec_model=getattr(args, "sec_model", None),
+                    )
+                    _stride_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+                    with _stride_ctx:
+                        _stm_all = _stride_modeler.analyze_codebase(
+                            _local_target_p,
+                            out_dir=_stride_out,
+                            diagram_paths=list(getattr(args, "stride_diagrams", None) or []),
+                            existing_findings=list(res.get("findings") or []) + list(res.get("exhaustive_local_findings") or []),
+                            force_generate=bool(
+                                getattr(args, "enable_stride_flag", False)
+                                or getattr(args, "enable_stride", False)
+                                or getattr(args, "stride_diagrams", None)
+                            ),
+                            write_to_repo=bool(getattr(args, "stride_write_repo", False)),
+                            dry_run=False,
+                        )
+                    res["stride_threat_model"] = _stm_all
+                    res.setdefault("engines", {})["stride_threat_model"] = {
+                        "status": _stm_all.get("status"),
+                        "missing_threat_model": _stm_all.get("missing_threat_model", False),
+                        "auto_generated": _stm_all.get("auto_generated", False),
+                        "components_count": _stm_all.get("components_count", 0),
+                        "threat_scenarios_count": _stm_all.get("threat_scenarios_count", 0),
+                        "security_requirements_count": _stm_all.get("security_requirements_count", 0),
+                        "attack_trees_count": _stm_all.get("attack_trees_count", 0),
+                        "report_files": _stm_all.get("report_files") or {},
+                    }
+                    _stm_rf2 = _stm_all.get("report_files") or {}
+                    _rf_all = res.setdefault("report_files", {})
+                    if _stm_rf2.get("markdown"):
+                        _rf_all["stride_threat_model_md"] = str(_stm_rf2["markdown"])
+                    if _stm_rf2.get("architecture_svg"):
+                        _rf_all["stride_architecture_svg"] = str(_stm_rf2["architecture_svg"])
+                    if _stm_rf2.get("architecture_png"):
+                        _rf_all["stride_architecture_png"] = str(_stm_rf2["architecture_png"])
+                    if _stm_rf2.get("attack_tree_svgs"):
+                        _rf_all["stride_attack_tree_svgs"] = list(_stm_rf2["attack_tree_svgs"])
+                    if _stm_rf2.get("attack_tree_pngs"):
+                        _rf_all["stride_attack_tree_pngs"] = list(_stm_rf2["attack_tree_pngs"])
+                    _cj_p = str(_rf_all.get("combined_json") or "").strip()
+                    if _cj_p and Path(_cj_p).parent.exists():
+                        Path(_cj_p).write_text(_stride_all_json.dumps(res, indent=2, default=str), encoding="utf-8")
+                except Exception as _stride_exc:
+                    res.setdefault("engines", {})["stride_threat_model"] = {
+                        "status": "error",
+                        "error": str(_stride_exc),
+                    }
+
+        if getattr(args, "enable_fast_ooda", False) and (repo or path):
+            _ooda_target = str(repo or path)
+            if os.path.isdir(_ooda_target):
+                try:
+                    import json as _ooda_all_json
+                    from engine.ensemble_orchestrator import EnsembleOrchestrator
+                    from engine.program_eligibility_db import ProgramEligibilityDB
+
+                    _ooda_emb = bool(getattr(args, "embedded", False))
+                    _ooda_llm = (not bool(getattr(args, "no_llm", False))) and (not _ooda_emb)
+                    _ooda_cpu = getattr(args, "cpu_workers", None)
+                    _ooda_orch = EnsembleOrchestrator(
+                        program=str(getattr(args, "program", "generic") or "generic"),
+                        embedded=_ooda_emb,
+                        enable_llm_verify=_ooda_llm,
+                        max_workers=(max(1, int(_ooda_cpu)) if _ooda_cpu else 4),
+                    )
+                    _elig_p = getattr(args, "eligibility_db", None) or os.environ.get("RFCHUNT_ELIGIBILITY_DB")
+                    _elig_obj = ProgramEligibilityDB(str(_elig_p).strip()) if _elig_p and str(_elig_p).strip() else None
+                    _ooda_out = Path(str(reports_dir)) / "fast_ooda"
+                    with _stdout_ctx:
+                        _ooda_res = _ooda_orch.run_fast_parallel_ooda(
+                            _ooda_target,
+                            program=str(getattr(args, "program", "generic") or "generic"),
+                            blackboard_db=str(getattr(args, "blackboard_db", None) or (Path(str(reports_dir)) / "blackboard.sqlite3")),
+                            max_cpu_workers=_ooda_cpu,
+                            resume=bool(getattr(args, "resume", False)),
+                            signal_score=float(getattr(args, "signal_score", 0.0) or 0.0),
+                            eligibility_db=_elig_obj,
+                            out_dir=_ooda_out,
+                            trigger_browser=False,
+                        )
+                    _ooda_out.mkdir(parents=True, exist_ok=True)
+                    (_ooda_out / "fast_ooda_report.json").write_text(
+                        _ooda_all_json.dumps(_ooda_res, indent=2, default=str), encoding="utf-8"
+                    )
+                    res["fast_ooda"] = _ooda_res
+                    res.setdefault("engines", {})["fast_ooda"] = {
+                        "status": _ooda_res.get("status", "completed"),
+                        "stage1_production_count": _ooda_res.get("stage1_production_count", 0),
+                        "stage1_dropped_noise_count": _ooda_res.get("stage1_dropped_noise_count", 0),
+                        "stage2_selected_count": len((_ooda_res.get("stage2") or {}).get("selected") or []),
+                        "clusters_count": len(_ooda_res.get("clusters") or []),
+                    }
+                except Exception as _ooda_exc:
+                    res.setdefault("engines", {})["fast_ooda"] = {"status": "error", "error": str(_ooda_exc)}
+
         # Stage 4 (FINAL): HackerOne porter runs LAST after Deep Repo Audit, POE==3, Evidence Verifiers, and PoC bundle
         if getattr(args, "enable_hackerone", False):
             try:
@@ -2885,6 +3307,65 @@ def cmd_all(args):
                 sys.exit(1)
             except Exception as h1_exc:
                 res.setdefault("engines", {})["hackerone_porter"] = {"status": "error", "error": str(h1_exc)}
+
+        # Audit any additional distinct local folder(s) passed alongside --repo (e.g., --all --repo ./r --folder ./f)
+        _extra_local_dirs: List[str] = []
+        _primary_resolved: Optional[Path] = None
+        if repo and os.path.isdir(str(repo)):
+            _primary_resolved = Path(str(repo)).resolve(strict=False)
+        elif path and os.path.isdir(str(path)):
+            _primary_resolved = Path(str(path)).resolve(strict=False)
+        for _cand_dir in (
+            [getattr(args, "folder", None), getattr(args, "raptor_target", None), getattr(args, "path", None)]
+            + list(getattr(args, "additional_local_targets", None) or [])
+            + list(getattr(args, "hunt_targets", None) or [])
+        ):
+            if not _cand_dir or not os.path.isdir(str(_cand_dir)):
+                continue
+            _cand_res = Path(str(_cand_dir)).resolve(strict=False)
+            if _primary_resolved is not None and _cand_res == _primary_resolved:
+                continue
+            _cand_s = str(_cand_res)
+            if _cand_s not in _extra_local_dirs:
+                _extra_local_dirs.append(_cand_s)
+        if _extra_local_dirs:
+            from engine.ensemble_orchestrator import EnsembleOrchestrator
+
+            _extra_target_summaries: List[Dict[str, Any]] = []
+            _extra_offline = (
+                os.environ.get("RFCHUNT_OFFLINE") == "1"
+                or bool(os.environ.get("CI"))
+                or bool(getattr(args, "embedded", False))
+            )
+            for _ed in _extra_local_dirs:
+                try:
+                    _ef_list, _ef_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
+                        Path(_ed),
+                        refresh_stix=False,
+                        embedded=bool(getattr(args, "embedded", False)),
+                        model=None,
+                        enable_llm_verify=False,
+                        no_external_scanners=bool(getattr(args, "no_external_scanners", False)) or _extra_offline,
+                        program=str(getattr(args, "program", "generic") or "generic"),
+                    )
+                    _extra_target_summaries.append(
+                        {
+                            "target_path": _ed,
+                            "status": "completed",
+                            "engines_executed": list(_ef_tele.get("engines_executed") or []),
+                            "total_findings": len(_ef_list),
+                            "findings": [ef.to_dict() for ef in _ef_list],
+                        }
+                    )
+                except Exception as _ed_exc:
+                    _extra_target_summaries.append(
+                        {"target_path": _ed, "status": "error", "error": str(_ed_exc)}
+                    )
+            res["additional_local_targets"] = _extra_target_summaries
+            _cj_extra = str((res.get("report_files") or {}).get("combined_json") or "").strip()
+            if _cj_extra and Path(_cj_extra).parent.exists():
+                import json as _extra_json
+                Path(_cj_extra).write_text(_extra_json.dumps(res, indent=2, default=str), encoding="utf-8")
 
         if hasattr(db, "add_fact"):
             try:
@@ -2927,6 +3408,11 @@ def cmd_all(args):
                     )
             except Exception:
                 pass
+
+        if getattr(args, "enable_autonomous_hunt", False):
+            _post_all_hunt_rc = cmd_autonomous_hunt(args, raw_argv=getattr(args, "_raw_cli_argv", None))
+            if _post_all_hunt_rc != 0:
+                sys.exit(_post_all_hunt_rc)
 
         if getattr(args, "as_json", False):
             from engine.cli_render import render_json
@@ -3544,9 +4030,605 @@ def cmd_proxy_har_capture(args: Any) -> Dict[str, Any]:
     return payload
 
 
+def _resolve_cli_workspace_root(args) -> Optional[Path]:
+    ws_raw = (
+        getattr(args, "workspace_root", None)
+        or getattr(args, "repo", None)
+        or getattr(args, "path", None)
+    )
+    if ws_raw is None:
+        return None
+    ws_str = os.fspath(ws_raw) if isinstance(ws_raw, os.PathLike) else str(ws_raw)
+    if not ws_str.strip():
+        return None
+    from engine.execution_policy import (
+        _is_drive_relative_or_colon_unsafe,
+        _is_unc_path,
+        _validate_canonical_path_syntax,
+    )
+
+    if ws_str != ws_str.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in ws_str):
+        raise PermissionError("Unsafe CLI workspace_root rejected (whitespace or control characters).")
+    if _is_unc_path(ws_str) or _is_drive_relative_or_colon_unsafe(ws_str):
+        raise PermissionError("Unsafe CLI workspace_root rejected (UNC, NT-device, or drive-relative/ADS path).")
+    err = _validate_canonical_path_syntax(ws_str, allow_trailing_slash=True)
+    if err is not None and ws_str != ".":
+        raise PermissionError(f"Unsafe CLI workspace_root rejected: {err}")
+    resolved = Path(ws_str).resolve(strict=False)
+    if resolved.exists() and resolved.is_file():
+        return resolved.parent
+    return resolved
+
+
+def _validate_cli_output_dir(
+    raw_out_dir: Any,
+    *,
+    explicit_ws_root: Optional[Path] = None,
+    inferred_ws_root: Optional[Path] = None,
+    label: str = "output_dir",
+) -> Path:
+    """
+    Validates CLI `--output-dir` against canonical syntax, sensitive host directories,
+    symlinks / NTFS junctions / reparse ancestors, and `workspace_root` confinement:
+    - When `--workspace-root` is explicitly set (`explicit_ws_root`), strictly confines output
+      inside `explicit_ws_root` (no `%TEMP%` fallthrough).
+    - Otherwise allows paths inside `inferred_ws_root`, strict `%TEMP%` subdirectories,
+      `.pytest_temp` (under pytest), or `ExecutionPolicy.ALLOWED_WRITE_SUBDIRS`.
+    """
+    import tempfile as _tempfile
+    from engine.execution_policy import (
+        ExecutionPolicy,
+        _is_drive_relative_or_colon_unsafe,
+        _is_unc_path,
+        _validate_canonical_path_syntax,
+    )
+    from engine.pe_magika_classifier import _reject_reparse_ancestors
+
+    raw_s = os.fspath(raw_out_dir) if isinstance(raw_out_dir, os.PathLike) else raw_out_dir
+    if not isinstance(raw_s, str) or not raw_s.strip():
+        raise ValueError(f"Unsafe {label} rejected: empty path")
+    if raw_s != raw_s.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_s):
+        raise PermissionError(f"Unsafe {label} rejected (whitespace or control characters).")
+    if _is_unc_path(raw_s) or _is_drive_relative_or_colon_unsafe(raw_s):
+        raise PermissionError(f"Unsafe {label} rejected (UNC, NT-device, or drive-relative/ADS path).")
+    syn_err = _validate_canonical_path_syntax(raw_s, allow_trailing_slash=True)
+    if syn_err is not None and raw_s != ".":
+        raise PermissionError(f"Unsafe {label} rejected: {syn_err}")
+
+    def _reject_sensitive(cand_raw: str, cand_res: Optional[str]) -> None:
+        sensitive_markers = (
+            "/.ssh",
+            "/.aws",
+            "/.gnupg",
+            "/.kube",
+            "/etc/passwd",
+            "/etc/shadow",
+            "/windows/system32",
+            "/windows/syswow64",
+            "/windows/temp",
+        )
+        cands: List[str] = [cand_raw]
+        if cand_raw.startswith("~"):
+            try:
+                exp = os.path.expanduser(cand_raw)
+                cands.extend([exp, str(Path(exp).resolve(strict=False))])
+            except Exception:
+                pass
+        if cand_res:
+            cands.append(cand_res)
+        for c in cands:
+            c_low = c.replace("\\", "/").lower().rstrip("/") or "/"
+            if (
+                any(
+                    c_low == m or c_low.startswith(m + "/") or c_low.endswith(m) or (m + "/" in c_low)
+                    for m in sensitive_markers
+                )
+                or re.match(r"^[a-z]:/windows(?:/|$)", c_low)
+                or re.match(r"^[a-z]:/(?:system32|syswow64)(?:/|$)", c_low)
+            ):
+                raise PermissionError(f"Unsafe {label} rejected: sensitive host path '{raw_out_dir}' is forbidden.")
+
+    _reject_sensitive(raw_s, None)
+
+    pol = ExecutionPolicy.get_instance()
+    if explicit_ws_root is not None:
+        ok_ws, detail_ws = pol.validate_file_path(
+            raw_s,
+            workspace_root=explicit_ws_root,
+            allow_directory=True,
+            allow_nonexistent=True,
+        )
+        if not ok_ws:
+            raise PermissionError(
+                f"Unsafe {label} rejected outside --workspace-root '{explicit_ws_root}': {detail_ws}"
+            )
+        _reject_sensitive(raw_s, detail_ws)
+        return Path(detail_ws)
+
+    if inferred_ws_root is not None:
+        ok_inf, detail_inf = pol.validate_file_path(
+            raw_s,
+            workspace_root=inferred_ws_root,
+            allow_directory=True,
+            allow_nonexistent=True,
+        )
+        if ok_inf:
+            _reject_sensitive(raw_s, detail_inf)
+            return Path(detail_inf)
+
+    _reject_reparse_ancestors(raw_s, label=label)
+    resolved_out = Path(raw_s).resolve(strict=False)
+    _reject_sensitive(raw_s, str(resolved_out))
+
+    out_cmp = Path(os.path.normcase(str(resolved_out)))
+    temp_root = Path(os.path.normcase(str(Path(_tempfile.gettempdir()).resolve(strict=False))))
+    if out_cmp != temp_root and out_cmp.is_relative_to(temp_root):
+        return resolved_out
+
+    rfchunt_root = Path(__file__).resolve().parent
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        pt_root = Path(os.path.normcase(str((rfchunt_root.parent / ".pytest_temp").resolve(strict=False))))
+        if out_cmp != pt_root and out_cmp.is_relative_to(pt_root):
+            return resolved_out
+
+    for allowed_sub in ExecutionPolicy.ALLOWED_WRITE_SUBDIRS:
+        allowed_dir = Path(os.path.normcase(str((rfchunt_root / allowed_sub).resolve(strict=False))))
+        if out_cmp == allowed_dir or out_cmp.is_relative_to(allowed_dir):
+            return resolved_out
+
+    raise PermissionError(
+        f"Unsafe {label} rejected outside workspace_root and designated report/temp directories: '{raw_out_dir}'"
+    )
+
+
+def _validate_export_sarif_path(
+    export_sarif_arg: Any,
+    *,
+    reports_dir: Union[str, Path],
+    workspace_root: Optional[Path] = None,
+) -> Path:
+    """
+    Validates `--export-sarif` (both relative and absolute paths) against canonical path syntax,
+    reparse/junction/symlink escapes, sensitive host paths, and confinement within `reports_dir`
+    or `workspace_root`.
+    """
+    from engine.execution_policy import (
+        ExecutionPolicy,
+        _is_drive_relative_or_colon_unsafe,
+        _is_unc_path,
+        _validate_canonical_path_syntax,
+    )
+
+    raw_s = os.fspath(export_sarif_arg) if isinstance(export_sarif_arg, os.PathLike) else export_sarif_arg
+    if not isinstance(raw_s, str) or not raw_s.strip():
+        raise ValueError("--export-sarif path must be a non-empty string.")
+    if raw_s != raw_s.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_s):
+        raise PermissionError("Unsafe --export-sarif path rejected (whitespace or control characters).")
+    if _is_unc_path(raw_s) or _is_drive_relative_or_colon_unsafe(raw_s):
+        raise PermissionError("Unsafe --export-sarif path rejected (UNC, NT-device, or drive-relative/ADS path).")
+    syn_err = _validate_canonical_path_syntax(raw_s, allow_trailing_slash=False)
+    if syn_err is not None:
+        raise PermissionError(f"Unsafe --export-sarif path rejected: {syn_err}")
+
+    candidates: List[str] = [raw_s]
+    if raw_s.startswith("~"):
+        try:
+            exp = os.path.expanduser(raw_s)
+            candidates.extend([exp, str(Path(exp).resolve(strict=False))])
+        except Exception:
+            pass
+    sensitive_markers = (
+        "/.ssh",
+        "/.aws",
+        "/.gnupg",
+        "/.kube",
+        "/etc/passwd",
+        "/etc/shadow",
+        "/windows/system32",
+        "/windows/syswow64",
+        "/windows/temp",
+    )
+    for cand in candidates:
+        cand_low = cand.replace("\\", "/").lower().rstrip("/") or "/"
+        if any(
+            cand_low == m or cand_low.startswith(m + "/") or cand_low.endswith(m) or (m + "/" in cand_low)
+            for m in sensitive_markers
+        ) or re.match(r"^[a-z]:/windows(?:/|$)", cand_low) or re.match(r"^[a-z]:/(?:system32|syswow64)(?:/|$)", cand_low):
+            raise PermissionError(f"Unsafe --export-sarif path rejected: sensitive host path '{export_sarif_arg}' is forbidden.")
+
+    out_dir_resolved = Path(str(reports_dir)).resolve(strict=False)
+    pol = ExecutionPolicy.get_instance()
+    sarif_req = Path(raw_s)
+    if not sarif_req.is_absolute():
+        ok_out, detail_out = pol.validate_file_path(
+            raw_s,
+            workspace_root=out_dir_resolved,
+            allow_directory=False,
+            allow_nonexistent=True,
+        )
+        if not ok_out:
+            raise PermissionError(f"--export-sarif path escapes output directory: {export_sarif_arg} ({detail_out})")
+        return Path(detail_out)
+
+    ok_out, detail_out = pol.validate_file_path(
+        raw_s,
+        workspace_root=out_dir_resolved,
+        allow_directory=False,
+        allow_nonexistent=True,
+    )
+    if ok_out:
+        return Path(detail_out)
+
+    if workspace_root is not None:
+        ok_ws, detail_ws = pol.validate_file_path(
+            raw_s,
+            workspace_root=workspace_root,
+            allow_directory=False,
+            allow_nonexistent=True,
+        )
+        if ok_ws:
+            return Path(detail_ws)
+
+    raise PermissionError(
+        f"--export-sarif absolute path escapes --output-dir and --workspace-root: {export_sarif_arg}"
+    )
+
+
+def cmd_pe_audit(args: Any) -> Dict[str, Any]:
+    """
+    Standalone PE & .NET Code Integrity Anomaly Auditor (`pe-audit` / `--pe-audit`):
+    runs Magika hybrid PE classification, CVE-2026-108398, UMCI/SEC_COMMIT flat memory
+    fallback heuristics, defensive YARA rules, and optional KB5127694 / VirtualBox 7.2.18+
+    host patch auditing with strict workspace_root confinement.
+    """
+    from engine.execution_policy import ExecutionPolicy, _validate_canonical_path_syntax
+    from engine.pe_magika_classifier import audit_pe_dotnet_target
+
+    as_json = bool(getattr(args, "as_json", False))
+    if getattr(args, "dry_run", False):
+        return cmd_dry_run_plan(args, active_mode="pe-audit", raw_argv=[])
+
+    target_path = (
+        getattr(args, "path", None)
+        or getattr(args, "repo", None)
+        or getattr(args, "target_arg", None)
+        or "."
+    )
+    explicit_ws_arg = getattr(args, "workspace_root", None)
+    explicit_ws_root: Optional[Path] = None
+    try:
+        ws_root = _resolve_cli_workspace_root(args)
+        if explicit_ws_arg is not None and str(explicit_ws_arg).strip():
+            explicit_ws_root = ws_root
+        pol = ExecutionPolicy.get_instance()
+        if ws_root is not None:
+            ok_tp, detail_tp = pol.validate_file_path(
+                target_path,
+                workspace_root=ws_root,
+                allow_directory=True,
+                allow_nonexistent=True,
+            )
+            if not ok_tp:
+                raise PermissionError(f"Unsafe target_path rejected outside workspace_root: {detail_tp}")
+            resolved_target = detail_tp
+        else:
+            err = _validate_canonical_path_syntax(str(target_path), allow_trailing_slash=True)
+            if err is not None and str(target_path) != ".":
+                raise PermissionError(f"Unsafe target_path rejected: {err}")
+            resolved_target = str(Path(str(target_path)).resolve(strict=False))
+
+        out_dir_raw = getattr(args, "output_dir", None)
+        validated_out_dir: Optional[Path] = None
+        if out_dir_raw:
+            validated_out_dir = _validate_cli_output_dir(
+                out_dir_raw,
+                explicit_ws_root=explicit_ws_root,
+                inferred_ws_root=ws_root,
+                label="PE/.NET audit output_dir",
+            )
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] PE/.NET audit path error: {exc}", file=(sys.stderr if as_json else sys.stdout))
+        sys.exit(1)
+
+    raw_host_audit = getattr(args, "pe_include_host_audit", None)
+    include_host = True if raw_host_audit is None else bool(raw_host_audit)
+    include_yara = bool(getattr(args, "pe_include_yara", True))
+
+    try:
+        result = audit_pe_dotnet_target(
+            resolved_target,
+            include_host_audit=include_host,
+            include_yara=include_yara,
+            workspace_root=ws_root,
+        )
+    except (PermissionError, ValueError) as exc:
+        print(f"[!] PE/.NET audit path error: {exc}", file=(sys.stderr if as_json else sys.stdout))
+        sys.exit(1)
+
+    if validated_out_dir is not None:
+        try:
+            validated_out_dir.mkdir(parents=True, exist_ok=True)
+            report_file = validated_out_dir / "pe_dotnet_audit.json"
+            with open(report_file, "w", encoding="utf-8") as fh:
+                import json as _json
+                _json.dump(result, fh, indent=2)
+            result["report_path"] = str(report_file)
+        except (PermissionError, ValueError, OSError) as exc:
+            print(f"[!] PE/.NET audit output_dir error: {exc}", file=(sys.stderr if as_json else sys.stdout))
+            sys.exit(1)
+
+    if as_json:
+        from engine.cli_render import render_json
+        render_json(result)
+        return result
+
+    print("\n" + "=" * 78)
+    print("  RFCHUNT PE & .NET CODE INTEGRITY ANOMALY AUDITOR (--pe-audit)")
+    print("=" * 78)
+    print(f"  Status              : {result.get('status')}")
+    print(f"  Target Path         : {result.get('target_path')}")
+    print(f"  Files Scanned       : {result.get('files_scanned', 0)} (PE={result.get('pe_files_found', 0)}, .NET={result.get('dotnet_assemblies_found', 0)})")
+    print(f"  CVE-2026-108398     : {result.get('cve_2026_108398_count', 0)}")
+    print(f"  UMCI/SEC_COMMIT     : {result.get('umci_fallback_risk_count', 0)}")
+    print(f"  Masqueraded Files   : {result.get('masqueraded_files_count', 0)}")
+    print(f"  YARA Matches        : {result.get('yara_matches_count', 0)}")
+    print(f"  Total Findings      : {result.get('total_findings', 0)} {result.get('severity_counts', {})}")
+    if result.get("report_path"):
+        print(f"  Report JSON         : {result.get('report_path')}")
+    print("=" * 78 + "\n")
+    return result
+
+
+def build_autonomous_hunt_argv(args, raw_argv: Optional[List[str]] = None) -> List[str]:
+    """
+    Translates unified `rfc_hunt_swarm.py --hunt ...` arguments into `hunt.py` argv,
+    bridging repeatable `--target`/`--hunt-target` and `--repo`/`--hunt-repo` flags
+    and forwarding `--model` / `--out` only when explicitly passed by the caller.
+    """
+    tokens = list(raw_argv) if raw_argv is not None else []
+    explicit_dests = getattr(args, "_explicit_cli_dests", set())
+
+    targets: List[str] = []
+    repos: List[str] = []
+
+    def _add_target(val: str) -> None:
+        v = str(val or "").strip()
+        if v and v not in targets:
+            targets.append(v)
+
+    def _add_repo_or_target(val: str) -> None:
+        v = str(val or "").strip()
+        if not v:
+            return
+        if os.path.isdir(v) or v in (".", "..") or v.startswith(("./", "../", ".\\", "..\\")):
+            _add_target(v)
+        elif v not in repos:
+            repos.append(v)
+
+    if tokens:
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("--target", "--hunt-target", "--folder", "--dir", "--raptor-target", "--path") and i + 1 < len(tokens):
+                _add_target(tokens[i + 1])
+                i += 2
+            elif tok.startswith(("--target=", "--hunt-target=", "--folder=", "--dir=", "--raptor-target=", "--path=")):
+                _add_target(tok.split("=", 1)[1])
+                i += 1
+            elif tok in ("--repo", "--hunt-repo") and i + 1 < len(tokens):
+                _add_repo_or_target(tokens[i + 1])
+                i += 2
+            elif tok.startswith(("--repo=", "--hunt-repo=")):
+                _add_repo_or_target(tok.split("=", 1)[1])
+                i += 1
+            else:
+                i += 1
+    else:
+        for t in getattr(args, "hunt_targets", None) or []:
+            _add_target(t)
+        if "host" in explicit_dests and getattr(args, "host", None):
+            _add_target(str(args.host))
+        for r in getattr(args, "hunt_repos", None) or []:
+            _add_repo_or_target(r)
+        if getattr(args, "repo", None):
+            _add_repo_or_target(str(args.repo))
+        if getattr(args, "raptor_target", None):
+            _add_target(str(args.raptor_target))
+
+    for t in getattr(args, "hunt_targets", None) or []:
+        _add_target(t)
+    for r in getattr(args, "hunt_repos", None) or []:
+        _add_repo_or_target(r)
+    if getattr(args, "path", None) and os.path.isdir(str(args.path)):
+        _add_target(str(args.path))
+    if getattr(args, "target_arg", None):
+        _t_pos = str(args.target_arg).strip()
+        if _t_pos and _t_pos not in ALL_MODES:
+            _add_repo_or_target(_t_pos)
+
+    hunt_argv: List[str] = []
+    for t in targets:
+        hunt_argv.extend(["--target", t])
+    for r in repos:
+        hunt_argv.extend(["--repo", r])
+    if getattr(args, "clone_unlocked", False):
+        hunt_argv.append("--clone-unlocked")
+    if getattr(args, "no_clone_unlocked", False):
+        hunt_argv.append("--no-clone-unlocked")
+
+    prog_val = str(getattr(args, "program", "") or "").strip()
+    h1_prog_val = str(getattr(args, "hackerone_program", "") or "").strip()
+    if prog_val and prog_val != "generic":
+        eff_prog = prog_val
+    elif h1_prog_val:
+        eff_prog = h1_prog_val
+    else:
+        eff_prog = prog_val or "generic"
+    hunt_argv.extend(["--program", eff_prog])
+
+    if getattr(args, "watchlist", None):
+        hunt_argv.extend(["--watchlist", str(args.watchlist)])
+    if getattr(args, "eligibility_db", None):
+        hunt_argv.extend(["--eligibility-db", str(args.eligibility_db)])
+    if getattr(args, "sync_public_directory", False):
+        hunt_argv.append("--sync-public-directory")
+    if getattr(args, "min_efficiency", None) is not None:
+        hunt_argv.extend(["--min-efficiency", str(float(args.min_efficiency))])
+    if getattr(args, "portfolio_capacity", None) is not None:
+        hunt_argv.extend(["--portfolio-capacity", str(max(1, int(args.portfolio_capacity)))])
+    if getattr(args, "max_repos", None) is not None:
+        hunt_argv.extend(["--max-repos", str(max(1, int(args.max_repos)))])
+    if getattr(args, "interval_minutes", None) is not None:
+        hunt_argv.extend(["--interval-minutes", str(float(args.interval_minutes))])
+    if getattr(args, "max_cycles", None) and int(args.max_cycles) > 0:
+        hunt_argv.extend(["--max-cycles", str(int(args.max_cycles))])
+    if getattr(args, "hunt_once", False):
+        hunt_argv.append("--once")
+    if getattr(args, "hunt_url", None):
+        hunt_argv.extend(["--hunt-url", str(args.hunt_url)])
+    if getattr(args, "browser_hunt", False):
+        hunt_argv.append("--browser-hunt")
+    if getattr(args, "no_browser_hunt", False):
+        hunt_argv.append("--no-browser-hunt")
+    if getattr(args, "browser_profile", None):
+        hunt_argv.extend(["--browser-profile", str(args.browser_profile)])
+    if getattr(args, "cdp_url", None):
+        hunt_argv.extend(["--cdp-url", str(args.cdp_url)])
+    if getattr(args, "login_timeout", None) is not None and float(args.login_timeout) != 300.0:
+        hunt_argv.extend(["--login-timeout", str(float(args.login_timeout))])
+    if getattr(args, "probe_report_id", None) is not None and int(args.probe_report_id) != 4243972:
+        hunt_argv.extend(["--probe-report-id", str(int(args.probe_report_id))])
+    if getattr(args, "enable_swarm", False) or getattr(args, "autohunt_swarm", False):
+        hunt_argv.append("--swarm")
+    if getattr(args, "swarm_workers", None) is not None:
+        hunt_argv.extend(["--swarm-workers", str(max(1, int(args.swarm_workers)))])
+    if getattr(args, "dedup_db", None):
+        hunt_argv.extend(["--dedup-db", str(args.dedup_db)])
+    if getattr(args, "force_rescan", False):
+        hunt_argv.append("--force-rescan")
+    if getattr(args, "no_stage_drafts", False):
+        hunt_argv.append("--no-stage-drafts")
+    if getattr(args, "headless_only", False):
+        hunt_argv.append("--headless-only")
+    if getattr(args, "embedded", False):
+        hunt_argv.append("--embedded")
+    if getattr(args, "no_llm", False):
+        hunt_argv.append("--no-llm")
+    if getattr(args, "allow_blocked", False):
+        hunt_argv.append("--allow-blocked")
+    if getattr(args, "dry_run", False):
+        hunt_argv.append("--dry-run")
+    if getattr(args, "as_json", False):
+        hunt_argv.append("--json")
+    if getattr(args, "install_schedule", False):
+        hunt_argv.append("--install-schedule")
+    if getattr(args, "uninstall_schedule", False):
+        hunt_argv.append("--uninstall-schedule")
+    if getattr(args, "run_now", False):
+        hunt_argv.append("--run-now")
+    if getattr(args, "task_name", None):
+        hunt_argv.extend(["--task-name", str(args.task_name)])
+
+    # Forward --model only when explicitly provided so hunt.py's dynamic RAM-gated abliterated selector runs by default
+    model_explicit = any(t == "--model" or t.startswith("--model=") for t in tokens)
+    raw_model = getattr(args, "model", None)
+    if (model_explicit or (not tokens and raw_model and raw_model != "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M")) and raw_model:
+        hunt_argv.extend(["--model", str(raw_model)])
+
+    # Forward --out / --output-dir only when explicitly provided so hunt.py preserves default out/autonomous_hunt
+    out_explicit = any(t == "--out" or t.startswith("--out=") for t in tokens)
+    outdir_explicit = any(t == "--output-dir" or t.startswith("--output-dir=") for t in tokens)
+    if out_explicit and getattr(args, "out", None):
+        hunt_argv.extend(["--out", str(args.out)])
+    elif outdir_explicit and getattr(args, "output_dir", None):
+        hunt_argv.extend(["--out", str(args.output_dir)])
+    elif not tokens and getattr(args, "out", None) and str(args.out) != "reports":
+        hunt_argv.extend(["--out", str(args.out)])
+
+    return hunt_argv
+
+
+def cmd_autonomous_hunt(args, raw_argv: Optional[List[str]] = None) -> int:
+    """Master CLI handler for `rfc_hunt_swarm.py --hunt` delegating to the turnkey autonomous hunter (`hunt.py`)."""
+    import hunt as _turnkey_hunt
+
+    hunt_argv = build_autonomous_hunt_argv(args, raw_argv=raw_argv)
+    return int(_turnkey_hunt.main(hunt_argv))
+
+
+def cmd_fast_ooda(args) -> int:
+    """
+    Runs the 3-Stage Parallel OODA Funnel directly from `rfc_hunt_swarm.py --fast-ooda`:
+      Stage 1 (CPU / ms, zero LLM): deterministic static/formal checks via SQLite WAL Blackboard
+      Stage 2 (ACDSO Pareto AutoML, <1s): multi-objective Pareto + anomaly ranking
+      Stage 3 (Abliterated Consensus + HITL): VRAM-gated specialist panel behind OllamaConcurrencyGuard
+    """
+    import json as _ooda_json
+    from engine.ensemble_orchestrator import EnsembleOrchestrator
+    from engine.program_eligibility_db import ProgramEligibilityDB
+
+    target_str = str(
+        getattr(args, "repo", None)
+        or getattr(args, "path", None)
+        or getattr(args, "target_arg", None)
+        or "."
+    )
+    as_json = bool(getattr(args, "as_json", False))
+    embedded = bool(getattr(args, "embedded", False))
+    no_llm = bool(getattr(args, "no_llm", False))
+    cpu_workers_arg = getattr(args, "cpu_workers", None)
+    bb_db = str(getattr(args, "blackboard_db", None) or "reports/ensemble_hunt/blackboard.sqlite3")
+    raw_out = getattr(args, "out", None)
+    out_dir = str(raw_out if (raw_out and str(raw_out) != "reports") else (getattr(args, "output_dir", None) or "out/fast_ooda"))
+    program = str(getattr(args, "program", "generic") or "generic")
+    raw_model = getattr(args, "model", None)
+    eff_model = None if raw_model == "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M" else raw_model
+
+    orch = EnsembleOrchestrator(
+        program=program,
+        embedded=embedded,
+        model=eff_model,
+        enable_llm_verify=(not no_llm and not embedded),
+        max_workers=(max(1, int(cpu_workers_arg)) if cpu_workers_arg else 4),
+    )
+    elig_db_raw = getattr(args, "eligibility_db", None) or os.environ.get("RFCHUNT_ELIGIBILITY_DB")
+    elig_db = (
+        ProgramEligibilityDB(str(elig_db_raw).strip())
+        if elig_db_raw and str(elig_db_raw).strip()
+        else None
+    )
+    _ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+    with _ctx:
+        res = orch.run_fast_parallel_ooda(
+            target_str,
+            program=program,
+            blackboard_db=bb_db,
+            max_cpu_workers=cpu_workers_arg,
+            resume=bool(getattr(args, "resume", False)),
+            signal_score=float(getattr(args, "signal_score", 0.0) or 0.0),
+            eligibility_db=elig_db,
+            out_dir=out_dir,
+            trigger_browser=False,
+        )
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    (out_p / "fast_ooda_report.json").write_text(_ooda_json.dumps(res, indent=2, default=str), encoding="utf-8")
+    if as_json:
+        print(_ooda_json.dumps(res, indent=2, default=str))
+    else:
+        s1 = res.get("stage1") if isinstance(res.get("stage1"), dict) else {}
+        s2 = res.get("stage2") if isinstance(res.get("stage2"), dict) else {}
+        print(
+            f"[+] 3-Stage Parallel OODA complete ({res.get('status', 'completed')}): "
+            f"stage1_prod={s1.get('production_count', 0)}, noise_dropped={s1.get('noise_dropped', 0)}, "
+            f"stage2_selected={len(s2.get('selected') or [])}, clusters={len(res.get('clusters') or [])} -> {out_dir}"
+        )
+    return 0
+
+
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_autonomous_hunt', 'cmd_fast_ooda', 'cmd_mantis', 'cmd_pe_audit', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_mantis', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_autonomous_hunt', 'cmd_fast_ooda', 'cmd_mantis', 'cmd_pe_audit', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']

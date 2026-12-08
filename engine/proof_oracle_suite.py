@@ -56,6 +56,8 @@ from dataclasses import asdict, dataclass, field
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
+from engine.z3_lock import with_z3_lock
+
 
 # Canonical status constants mirrored in `formal/lean4/ProofOracleInvariants.lean`
 STATUS_SAT_WITNESS = "SAT_WITNESS"
@@ -175,6 +177,7 @@ class ProofOracleSuite:
     # =========================================================================
 
     @classmethod
+    @with_z3_lock
     def verify_string_encoder_reachability(
         cls,
         template: str = "url_scheme_wildcard_bypass",
@@ -427,6 +430,7 @@ class ProofOracleSuite:
     # =========================================================================
 
     @classmethod
+    @with_z3_lock
     def verify_temporal_state_machine(
         cls,
         template: str = "oauth_rfc8707_resource_narrowing",
@@ -683,6 +687,7 @@ class ProofOracleSuite:
     # =========================================================================
 
     @classmethod
+    @with_z3_lock
     def verify_non_interference(
         cls,
         template: str = "integrity_trust_boundary",
@@ -899,6 +904,7 @@ class ProofOracleSuite:
     # =========================================================================
 
     @classmethod
+    @with_z3_lock
     def verify_differential_equivalence(
         cls,
         template: str = "duplicate_query_param_first_vs_last",
@@ -1117,6 +1123,7 @@ class ProofOracleSuite:
     # =========================================================================
 
     @classmethod
+    @with_z3_lock
     def verify_memory_bounds_aliasing(
         cls,
         template: str = "c_buffer_concat_overrun",
@@ -1323,6 +1330,7 @@ class ProofOracleSuite:
     # =========================================================================
 
     @classmethod
+    @with_z3_lock
     def verify_dolev_yao_protocol(
         cls,
         template: str = "auth_redirect_channel_model",

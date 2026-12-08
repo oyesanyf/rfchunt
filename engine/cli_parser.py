@@ -9,8 +9,10 @@ and dedicated subcommand help printers extracted from `rfc_hunt_swarm.py`.
 from __future__ import annotations
 
 import argparse
+import os
+from pathlib import Path
 import sys
-from typing import List
+from typing import Dict, List, Optional, Tuple
 
 from engine.cli_common import (
     _SingleOrMultiStoreAction,
@@ -103,6 +105,8 @@ ALL_MODES = [
     "autohunt", "auto-hunt", "auto_hunt", "hunt-24x7", "hunt_24x7", "daemon", "daemon-24x7", "24x7",
     "post-ready", "post_ready",
     "reclaim-memory", "reclaim_memory",
+    "pe-audit", "pe_audit", "pe-dotnet", "pe_dotnet",
+    "fast-ooda", "fast_ooda", "autonomous-hunt", "autonomous_hunt",
 ]
 
 
@@ -560,6 +564,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--artex-live", dest="artex_live", action="store_true", default=None, help="Force live non-destructive ARTEX worker verification")
     parser.add_argument("--no-artex-live", dest="no_artex_live", action="store_true", default=False, help="Disable auto-live ARTEX worker verification")
     parser.add_argument("--embedded-proxy", dest="embedded_proxy", action="store_true", default=False, help="Start embedded pure-CLI recording MITM proxy during scan")
+    parser.add_argument("--no-embedded-proxy", dest="no_embedded_proxy", action="store_true", default=False, help="Disable embedded MITM recording proxy even when --hybrid is enabled")
     parser.add_argument("--embedded-proxy-port", dest="embedded_proxy_port", type=int, default=0, help="Port for embedded MITM proxy (0 = ephemeral)")
     parser.add_argument("--auth-profile", dest="auth_profile", type=str, default=None, action=_SingleOrMultiStoreAction, help="Path(s) to JSON/YAML multi-role auth profiles (repeatable or comma-separated for 2-account BOLA/IDOR differential replay)")
     parser.add_argument("--header", "--bounty-header", dest="headers", action="append", default=[], help="Repeatable custom HTTP header ('Name: Value', e.g. 'X-Bug-Bounty: handle') propagated across all raw sockets, HTTP/2 frames, HTTP clients, and external scanners")
@@ -620,6 +625,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--docker-image", dest="docker_image", type=str, default=None, help="Optional explicit OCI image for docker isolation")
     parser.add_argument("--docker-network", dest="docker_network", choices=["bridge", "none"], default=None, help="Docker network mode for external scanner isolation (bridge|none)")
     parser.add_argument("--artex-multiturn", dest="artex_multiturn", action="store_true", default=False, help="Enable bounded multi-turn ArtexWorker adaptive tool loop")
+    parser.add_argument("--no-artex-multiturn", dest="no_artex_multiturn", action="store_true", default=False, help="Disable bounded multi-turn ArtexWorker adaptive tool loop even under --hybrid")
     parser.add_argument("--artex-intent-turns", dest="artex_intent_turns", type=int, default=0, help="Max turns per ARTEX intent (0 = default/unlimited)")
     parser.add_argument("--artex-intent-tokens", dest="artex_intent_tokens", type=int, default=0, help="Max tokens per ARTEX intent (0 = unlimited)")
     parser.add_argument("--json", dest="as_json", action="store_true", default=False, help="Emit machine-readable JSON output")
@@ -635,6 +641,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--out", dest="out", type=str, default="reports", help="Output directory for export-advisory")
     parser.add_argument("--csv", dest="csv", action="store_true", default=False, help="Export formula-safe CSV in export-advisory")
     parser.add_argument("--export-archive", dest="export_path", type=str, default=None, help="Output encrypted .rfca archive file path")
+    parser.add_argument("--no-export-archive", dest="no_export_archive", action="store_true", default=False, help="Disable automatic AES-256-GCM encrypted .rfca task archive export under --hybrid")
     parser.add_argument("--import", "--import-archive", dest="import_path", type=str, default=None, help="Input encrypted .rfca archive file path")
     parser.add_argument("--key-file", dest="key_file", type=str, default=None, help="Optional encryption key file path for archive")
     parser.add_argument("--ca-dir", dest="ca_dir", type=str, default="keys", help="CA directory for proxy mode")
@@ -652,7 +659,8 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
 
     # Google Mantis Integration (Module 20) & Unified --all Multi-Scanner Orchestrator
     parser.add_argument("--all", "--run-all", "--all-scans", dest="run_all_scans", action="store_true", help="Execute ALL integrated scanners (Google Mantis, aiscan, ARTEX Dual-Graph, RAPTOR, Prompt Smuggling, Module 21 REA + rea-agents CLI, and httpx/katana/nuclei for live hosts) with mandatory ModelFusion + Abliterated models")
-    parser.add_argument("--repo", "--folder", "--dir", dest="repo", type=str, default=None, action=_TrackExplicitStore, help="Local code folder or repository path to audit across --folder, --ensemble, --all, --mantis, --raptor, --aiscan, --rea, --phi, deep-audit, and slice")
+    parser.add_argument("--repo", dest="repo", type=str, default=None, action=_TrackExplicitStore, help="Local code repository path to audit across --folder, --ensemble, --all, --mantis, --raptor, --aiscan, --rea, --phi, deep-audit, and slice")
+    parser.add_argument("--folder", "--dir", dest="folder", type=str, default=None, action=_TrackExplicitStore, help="Local code folder path to audit across --folder, --ensemble, --all, --mantis, --raptor, --aiscan, --rea, --phi, deep-audit, and slice")
     parser.add_argument("--path", dest="path", type=str, default=None, help="Specific file or directory path for --all, --ensemble, --mantis, or --raptor audits")
     parser.add_argument("--mantis", "--enable-mantis", dest="enable_mantis", action="store_true", help="Enable Google Mantis toolkit (Module 20: threat modeling, depth hypotheses, Tier 1/2 repro, CVSS rubric, patching)")
     parser.add_argument("--mantis-mode", type=str, choices=["full", "fast", "threat-model", "scan", "reproduce", "patch"], default="full", help="Google Mantis execution mode (default: full)")
@@ -867,7 +875,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
         default=None,
         help="Scan gating profile: 'general' (default for all non-HackerOne scans — zero HackerOne bounty/triage gates applied) or 'hackerone' (enforces all 5 HackerOne bug-bounty rules; auto-selected when --hackerone, --hackerone-auto, or --hackerone-program is passed)",
     )
-    parser.add_argument("--ensemble", "--esemble", "--essmble", "--essamble", "--run-ensemble", dest="enable_ensemble_flag", action="store_true", default=False, help="Run the native-first zero-skip security ensemble (aiscan.exe, Trivy, TruffleHog --no-verification, Infisical CLI, Semgrep OSS, Perplexity AI Bumblebee, NVIDIA SkillSpector, Cloudflare Coverage Ledger, Comp-AI Compliance Mapper, CodeQL) standalone or with --all (dropped_count==0 guarantee)")
+    parser.add_argument("--ensemble", "--esemble", "--essemble", "--essmble", "--essamble", "--essample", "--run-ensemble", dest="enable_ensemble_flag", action="store_true", default=False, help="Run the native-first zero-skip security ensemble (aiscan.exe, Trivy, TruffleHog --no-verification, Infisical CLI, Semgrep OSS, Perplexity AI Bumblebee, NVIDIA SkillSpector, Cloudflare Coverage Ledger, Comp-AI Compliance Mapper, CodeQL) standalone or with --all (dropped_count==0 guarantee)")
     parser.add_argument("--no-ensemble", dest="no_ensemble", action="store_true", default=False, help="Disable the multi-tool security ensemble during --all")
     parser.add_argument("--ensemble-tools", dest="ensemble_tools", type=str, default=None, help="Comma-separated subset of ensemble tools (e.g. aiscan,trivy,trufflehog,infisical,semgrep_oss,bumblebee,skillspector,cloudflare_audit,compliance_mapper,codeql)")
     parser.add_argument("--no-aiscan", dest="no_aiscan", action="store_true", default=False, help="Disable native Rust aiscan.exe during standalone --ensemble")
@@ -956,6 +964,69 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--trigger", dest="trigger", type=str, default="injected", help="Prompt-injection trigger mode for rogue-ai-live-sim (injected|placebo|none)")
     parser.add_argument("--max-turns", dest="max_turns", type=int, default=6, help="Maximum turns for rogue-ai-live-sim (default: 6)")
     parser.add_argument("--include-transcripts", dest="include_transcripts", action="store_true", default=None, help="Include full ROGUE-AI transcript regression fixtures in rogue-ai-eval (overrides constrained auto-scaling)")
+
+
+    # PE & .NET Code Integrity Anomaly Auditor (--pe-audit / --pe-dotnet) + Workspace Confinement
+    parser.add_argument("--workspace-root", dest="workspace_root", type=str, default=None, help="Explicit workspace root directory for strict file_path/target_path confinement")
+    parser.add_argument("--pe-audit", "--pe-dotnet", dest="enable_pe_audit", action="store_true", default=False, help="Run PE & .NET Code Integrity Anomaly Auditor (Magika hybrid PE, CVE-2026-108398, UMCI/SEC_COMMIT fallback, YARA, KB5127694/VirtualBox host patch audit)")
+    parser.add_argument("--no-pe-audit", "--no-pe-dotnet", dest="no_pe_audit", action="store_true", default=False, help="Disable PE & .NET Code Integrity Anomaly Auditor during --all")
+    parser.add_argument("--pe-include-host-audit", dest="pe_include_host_audit", action="store_true", default=None, help="Include Windows KB5127694 & VirtualBox 7.2.18+ host patch audit during --all / --pe-audit")
+    parser.add_argument("--pe-no-host-audit", dest="pe_include_host_audit", action="store_false", help="Disable host patch-level audit during --pe-audit")
+    parser.add_argument("--pe-no-yara", dest="pe_include_yara", action="store_false", default=True, help="Disable defensive YARA rule evaluation during PE & .NET auditing")
+
+    # Hybrid / Encrypted Archive / STRIDE Diagram Extras
+    parser.add_argument("--archive-key-file", dest="archive_key_file", type=str, default=None, help="Optional encryption key file path for encrypted .rfca task archive")
+    parser.add_argument("--stride-diagrams", dest="stride_diagrams", action="append", default=[], help="Architecture diagram paths to ingest into STRIDE analysis")
+    parser.add_argument("--stride-out", dest="stride_out", type=str, default=None, help="Output directory for THREAT_MODEL_STRIDE.md, JSON/SARIF, and downloadable SVG architecture/attack-tree diagrams")
+    parser.add_argument("--stride-write-repo", dest="stride_write_repo", action="store_true", default=False, help="Also write generated THREAT_MODEL.md into target repository root")
+
+    # Planner-Worker-Verifier Whiteboard & Lean 4 Ensemble Orchestration (--ensemble / --essemble / --essample)
+    parser.add_argument("--program", dest="program", type=str, default="generic", help="Vendor threat-model profile for --ensemble (generic, shopify, anthropic, arc-bbp, cloudflare, coinbase)")
+    parser.add_argument("--freshness-hours", dest="freshness_hours", type=int, default=72, help="Git commit freshness lookback window in hours for --ensemble (default: 72)")
+    parser.add_argument("--quorum", dest="quorum", type=int, default=2, help="Minimum independent engine quorum for static corroboration in --ensemble (default: 2)")
+    parser.add_argument("--embedded", "--embeded", dest="embedded", action="store_true", default=False, help="Run --ensemble strictly in-process offline without spawning external scanner subprocesses")
+    parser.add_argument("--no-llm", dest="no_llm", action="store_true", default=False, help="Disable optional LLM semantic verification layer in --ensemble")
+    parser.add_argument("--gha-only", dest="gha_only", action="store_true", default=False, help="Restrict --ensemble local engine fan-out to GitHub Actions workflow scanners")
+    parser.add_argument("--package-client", dest="package_client", type=str, default=None, help="Optional client organization name to emit 5-file ClientAuditPackager bundle in --ensemble")
+    parser.add_argument("--start-modelfusion", dest="start_modelfusion", action="store_true", default=False, help="Auto-start local ModelFusion (:5000) server with VRAM-gated abliterated open-weight models before scanning")
+    parser.add_argument("--fast-ooda", dest="enable_fast_ooda", action="store_true", default=False, help="Run the 3-Stage Parallel OODA Funnel (Stage 1 CPU SQLite WAL Blackboard -> Stage 2 ACDSO Pareto AutoML -> Stage 3 Abliterated Consensus) standalone or chained into --all")
+    parser.add_argument("--cpu-workers", dest="cpu_workers", type=int, default=None, help="Bounded ProcessPoolExecutor CPU workers for --fast-ooda / --ensemble (default: clamped 2..8)")
+    parser.add_argument("--blackboard-db", dest="blackboard_db", type=str, default=None, help="SQLite WAL Blackboard database path for --fast-ooda / --ensemble")
+    parser.add_argument("--resume", dest="resume", action="store_true", default=False, help="Recover stale IN_PROGRESS intents from SQLite WAL Blackboard before running --fast-ooda / --ensemble")
+    parser.add_argument("--signal-score", dest="signal_score", type=float, default=0.0, help="HackerOne Signal score for two-lane scheduling in --fast-ooda / --hunt (default: 0.0)")
+
+    # Turnkey Autonomous Bug Bounty Hunter (--hunt)
+    parser.add_argument("--hunt", dest="enable_autonomous_hunt", action="store_true", default=False, help="Run the turnkey autonomous RFCHunt + ModelFusion bug bounty pipeline (syncs directory, ranks unlocked programs via ACDSO ML, runs freshness-watch, fast-ooda, ensemble-audit, Lean 4, QA-drafts & HITL Chrome handoff)")
+    parser.add_argument("--hunt-target", dest="hunt_targets", action="append", default=[], help="Local repository or folder directory to audit during --hunt (repeatable)")
+    parser.add_argument("--hunt-repo", dest="hunt_repos", action="append", default=[], help="Extra 'owner/repo' GitHub slug or local repo to include during --hunt (repeatable)")
+    parser.add_argument("--clone-unlocked", dest="clone_unlocked", action="store_true", default=False, help="Also shallow-clone and hunt UNLOCKED watchlist/EligibilityDB repos alongside local scans during --hunt")
+    parser.add_argument("--no-clone-unlocked", dest="no_clone_unlocked", action="store_true", default=False, help="Audit only explicitly passed local paths during --hunt without cloning additional unlocked watchlist repos")
+    parser.add_argument("--sync-public-directory", dest="sync_public_directory", action="store_true", default=False, help="Refresh public HackerOne Program Directory sorted by newest launch date before ML ranking during --hunt")
+    parser.add_argument("--eligibility-db", dest="eligibility_db", type=str, default=None, help="Optional ProgramEligibilityDB SQLite path for --hunt / --all")
+    parser.add_argument("--min-efficiency", dest="min_efficiency", type=float, default=80.0, help="Minimum HackerOne response efficiency %% during --hunt (default: 80.0)")
+    parser.add_argument("--portfolio-capacity", dest="portfolio_capacity", type=int, default=6, help="Daily Two-Phase Knapsack portfolio capacity during --hunt (default: 6)")
+    parser.add_argument("--max-repos", dest="max_repos", type=int, default=4, help="Maximum unlocked watchlist repos to audit per --hunt cycle (default: 4)")
+    parser.add_argument("--watchlist", dest="watchlist", type=str, default=None, help="Optional custom JSON watchlist path for --hunt")
+    parser.add_argument("--interval-minutes", dest="interval_minutes", type=float, default=60.0, help="Minutes between continuous --hunt cycles (default: 60.0)")
+    parser.add_argument("--once", dest="hunt_once", action="store_true", default=False, help="Run a single complete --hunt cycle and exit")
+    parser.add_argument("--hunt-url", "--bug-hunt-url", dest="hunt_url", type=str, default=None, help="Official bug bounty directory or program URL opened in Chromium by --hunt")
+    parser.add_argument("--browser-hunt", dest="browser_hunt", action="store_true", default=False, help="Explicitly enable interactive browser hunt on --hunt-url")
+    parser.add_argument("--no-browser-hunt", dest="no_browser_hunt", action="store_true", default=False, help="Disable opening --hunt-url in interactive browser mode during --hunt")
+    parser.add_argument("--browser-profile", dest="browser_profile", type=str, default=None, help="Persistent Chromium profile directory for --hunt")
+    parser.add_argument("--cdp-url", dest="cdp_url", type=str, default=None, help="Attach --hunt to an already-signed-in Chrome or HugOS Browser CDP endpoint")
+    parser.add_argument("--login-timeout", dest="login_timeout", type=float, default=300.0, help="Maximum seconds --hunt waits for human login, 2FA, and CAPTCHA (default: 300.0)")
+    parser.add_argument("--probe-report-id", dest="probe_report_id", type=int, default=4243972, help="HackerOne report ID probed read-only during --hunt to check live account cooldown (default: 4243972)")
+    parser.add_argument("--dedup-db", dest="dedup_db", type=str, default=None, help="SQLite WAL database path persisting processed target SHAs and drafted/submitted findings")
+    parser.add_argument("--force-rescan", dest="force_rescan", action="store_true", default=False, help="Re-scan targets during --hunt even if their current commit SHA is already recorded")
+    parser.add_argument("--no-stage-drafts", dest="no_stage_drafts", action="store_true", default=False, help="During --hunt, skip opening /reports/new or saving drafts on HackerOne")
+    parser.add_argument("--headless-only", dest="headless_only", action="store_true", default=False, help="During --hunt, skip browser login/discovery and Chrome launch")
+    parser.add_argument("--allow-blocked", dest="allow_blocked", action="store_true", default=False, help="Allow Signal-blocked programs for local offline research during --hunt")
+    parser.add_argument("--install-schedule", dest="install_schedule", action="store_true", default=False, help="Install recurring native OS schedule for `rfc_hunt_swarm.py --hunt --once`")
+    parser.add_argument("--uninstall-schedule", dest="uninstall_schedule", action="store_true", default=False, help="Remove the recurring native OS schedule for --hunt")
+    parser.add_argument("--run-now", dest="run_now", action="store_true", default=False, help="Trigger an immediate scheduled task run right after --hunt --install-schedule")
+    parser.add_argument("--task-name", dest="task_name", type=str, default="RFCHunt-Autonomous-Defensive-Hunt", help="OS Scheduled Task name for --hunt --install-schedule")
+
+    _ensure_help_examples_for_all_flags(parser)
 
     return parser
 
@@ -1188,6 +1259,409 @@ RELATED FLAGS:
     print(help_text)
 
 
+_CURATED_FLAG_EXAMPLES: Dict[str, str] = {
+    "--swarm": "python rfc_hunt_swarm.py --swarm --repo . --dry-run",
+    "--swarm-workers": "python rfc_hunt_swarm.py --swarm --swarm-workers 4 --repo . --folder ./extra --dry-run",
+    "--hunt": "python rfc_hunt_swarm.py --hunt --hunt-url https://hackerone.com/opportunities/all --dry-run",
+    "--hunt-url": "python rfc_hunt_swarm.py --hunt --hunt-url https://hackerone.com/opportunities/all --dry-run",
+    "--bug-hunt-url": "python rfc_hunt_swarm.py --hunt --bug-hunt-url https://hackerone.com/anthropic --dry-run",
+    "--browser-hunt": "python rfc_hunt_swarm.py --hunt --browser-hunt --hunt-url https://hackerone.com/opportunities/all --dry-run",
+    "--no-browser-hunt": "python rfc_hunt_swarm.py --hunt --no-browser-hunt --once --dry-run",
+    "--browser-profile": "python rfc_hunt_swarm.py --hunt --browser-profile out/autonomous_hunt/h1_browser_profile --dry-run",
+    "--cdp-url": "python rfc_hunt_swarm.py --hunt --cdp-url http://127.0.0.1:9222 --dry-run",
+    "--login-timeout": "python rfc_hunt_swarm.py --hunt --login-timeout 180 --dry-run",
+    "--probe-report-id": "python rfc_hunt_swarm.py --hunt --probe-report-id 4243972 --dry-run",
+    "--dedup-db": "python rfc_hunt_swarm.py --hunt --dedup-db out/autonomous_hunt/hunt_state.sqlite3 --dry-run",
+    "--force-rescan": "python rfc_hunt_swarm.py --hunt --repo ./target_repo --force-rescan --once --dry-run",
+    "--no-stage-drafts": "python rfc_hunt_swarm.py --hunt --hunt-url https://hackerone.com/anthropic --no-stage-drafts --once --dry-run",
+    "--hunt-target": "python rfc_hunt_swarm.py --hunt --hunt-target ./target_repo --program common_codes --once --dry-run",
+    "--hunt-repo": "python rfc_hunt_swarm.py --hunt --hunt-repo Shopify/shopify-app-js --once --dry-run",
+    "--clone-unlocked": "python rfc_hunt_swarm.py --hunt --repo ./my_repo --folder ./my_folder --clone-unlocked --dry-run",
+    "--no-clone-unlocked": "python rfc_hunt_swarm.py --hunt --repo ./my_repo --folder ./my_folder --no-clone-unlocked --once --dry-run",
+    "--sync-public-directory": "python rfc_hunt_swarm.py --hunt --sync-public-directory --min-efficiency 80 --dry-run",
+    "--eligibility-db": "python rfc_hunt_swarm.py --hunt --eligibility-db reports/program_eligibility.sqlite3 --dry-run",
+    "--min-efficiency": "python rfc_hunt_swarm.py --hunt --min-efficiency 85 --dry-run",
+    "--portfolio-capacity": "python rfc_hunt_swarm.py --hunt --portfolio-capacity 6 --dry-run",
+    "--max-repos": "python rfc_hunt_swarm.py --hunt --max-repos 4 --dry-run",
+    "--watchlist": "python rfc_hunt_swarm.py --hunt --watchlist config/freshness_watchlist.example.json --dry-run",
+    "--interval-minutes": "python rfc_hunt_swarm.py --hunt --interval-minutes 60 --max-cycles 2",
+    "--max-cycles": "python rfc_hunt_swarm.py --hunt --max-cycles 1 --headless-only",
+    "--once": "python rfc_hunt_swarm.py --hunt --once --headless-only",
+    "--headless-only": "python rfc_hunt_swarm.py --hunt --once --headless-only --embedded",
+    "--allow-blocked": "python rfc_hunt_swarm.py --hunt --target ./repo --program shopify --allow-blocked --once --dry-run",
+    "--install-schedule": "python rfc_hunt_swarm.py --hunt --install-schedule --interval-minutes 60 --dry-run",
+    "--uninstall-schedule": "python rfc_hunt_swarm.py --hunt --uninstall-schedule --task-name RFCHunt-Autonomous-Defensive-Hunt",
+    "--run-now": "python rfc_hunt_swarm.py --hunt --install-schedule --run-now --dry-run",
+    "--task-name": "python rfc_hunt_swarm.py --hunt --install-schedule --task-name RFCHunt-Nightly --dry-run",
+    "--all": "python rfc_hunt_swarm.py --all --repo . --dry-run",
+    "--hybrid": "python rfc_hunt_swarm.py --hybrid --repo . --host 127.0.0.1 --port 8080 --dry-run",
+    "--no-artex-multiturn": "python rfc_hunt_swarm.py --hybrid --repo . --host 127.0.0.1 --no-artex-multiturn --dry-run",
+    "--no-embedded-proxy": "python rfc_hunt_swarm.py --hybrid --repo . --host 127.0.0.1 --no-embedded-proxy --dry-run",
+    "--export-archive": "python rfc_hunt_swarm.py --all --repo . --export-archive reports/audit.rfca",
+    "--no-export-archive": "python rfc_hunt_swarm.py --hybrid --repo . --no-export-archive --dry-run",
+    "--ensemble": "python rfc_hunt_swarm.py --all --ensemble --repo . --program generic --quorum 2",
+    "--program": "python rfc_hunt_swarm.py --all --ensemble --repo . --program anthropic",
+    "--freshness-hours": "python rfc_hunt_swarm.py --all --ensemble --repo . --freshness-hours 72",
+    "--quorum": "python rfc_hunt_swarm.py --all --ensemble --repo . --quorum 2",
+    "--embedded": "python rfc_hunt_swarm.py --all --ensemble --repo . --embedded --no-llm",
+    "--no-llm": "python rfc_hunt_swarm.py --all --ensemble --repo . --no-llm",
+    "--gha-only": "python rfc_hunt_swarm.py --all --ensemble --repo . --gha-only",
+    "--package-client": 'python rfc_hunt_swarm.py --all --ensemble --repo . --package-client "Acme Corp"',
+    "--start-modelfusion": "python rfc_hunt_swarm.py --all --repo . --start-modelfusion --dry-run",
+    "--fast-ooda": "python rfc_hunt_swarm.py --fast-ooda --repo . --embedded --json",
+    "--cpu-workers": "python rfc_hunt_swarm.py --fast-ooda --repo . --cpu-workers 4 --embedded",
+    "--blackboard-db": "python rfc_hunt_swarm.py --fast-ooda --repo . --blackboard-db reports/blackboard.sqlite3",
+    "--resume": "python rfc_hunt_swarm.py --fast-ooda --repo . --resume --embedded",
+    "--signal-score": "python rfc_hunt_swarm.py --fast-ooda --repo . --signal-score 1.5 --embedded",
+    "--dry-run": "python rfc_hunt_swarm.py --all --repo . --dry-run --json",
+    "--host": "python rfc_hunt_swarm.py --all --host target.example.com --port 443 --tls --authorized --dry-run",
+    "--port": "python rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030",
+    "--tls": "python rfc_hunt_swarm.py --mode terminator --host target.example.com --port 443 --tls --authorized",
+    "--authorized": "python rfc_hunt_swarm.py --all --host target.example.com --port 443 --tls --authorized",
+    "--allow-destructive": "python rfc_hunt_swarm.py --all --host target.example.com --authorized --allow-destructive --dry-run",
+    "--repo": "python rfc_hunt_swarm.py --all --repo ./target_repo",
+    "--path": "python rfc_hunt_swarm.py --all --path engine/mantis_integrator.py",
+    "--output-dir": "python rfc_hunt_swarm.py --all --repo . --output-dir reports/audit_run",
+    "--out": "python rfc_hunt_swarm.py export-advisory --out reports/advisories",
+    "--json": "python rfc_hunt_swarm.py --all --repo . --dry-run --json",
+    "--plain": "python rfc_hunt_swarm.py --all --repo . --plain",
+    "--phi": "python rfc_hunt_swarm.py --phi --repo . --phi-redact",
+    "--phi-target": "python rfc_hunt_swarm.py --phi --phi-target ./records",
+    "--phi-redact": "python rfc_hunt_swarm.py --phi --repo . --phi-redact",
+    "--phi-model": "python rfc_hunt_swarm.py --phi --repo . --phi-model urchade/gliner_multi_pii-v1",
+    "--no-phi-ml": "python rfc_hunt_swarm.py --phi --repo . --no-phi-ml",
+    "--stride": "python rfc_hunt_swarm.py --stride --repo . --dry-run",
+    "--no-stride": "python rfc_hunt_swarm.py --all --repo . --no-stride --dry-run",
+    "--stride-diagram": "python rfc_hunt_swarm.py --stride --repo . --stride-diagram docs/architecture.mmd --dry-run",
+    "--stride-out": "python rfc_hunt_swarm.py --stride --repo . --stride-out reports/stride_threat_model",
+    "--stride-write-repo": "python rfc_hunt_swarm.py --stride --repo ./target_repo --stride-write-repo --dry-run",
+    "--hackerone": "python rfc_hunt_swarm.py --hackerone --hackerone-program anthropic --dry-run",
+    "--hackerone-auto": "python rfc_hunt_swarm.py --hackerone-auto --hackerone-max-programs 2 --dry-run",
+    "--crlf-desync": "python rfc_hunt_swarm.py --crlf-desync --repo . --json",
+    "--web-llm": "python rfc_hunt_swarm.py --web-llm --repo . --json",
+    "--pe-audit": "python rfc_hunt_swarm.py --pe-audit --repo . --json",
+    "--no-pe-audit": "python rfc_hunt_swarm.py --all --repo . --no-pe-audit",
+    "--workspace-root": "python rfc_hunt_swarm.py --all --repo . --workspace-root .",
+    "--serve-ui": "python rfc_hunt_swarm.py --serve-ui --ui-host 127.0.0.1 --ui-port 8789",
+    "--network-lifecycle": "python rfc_hunt_swarm.py --network-lifecycle --host target.example.com --authorized --dry-run",
+    "--preflight": "python rfc_hunt_swarm.py --all --repo . --preflight",
+    "--no-preflight": "python rfc_hunt_swarm.py --all --repo . --no-preflight",
+    "--preflight-only": "python rfc_hunt_swarm.py --preflight-only --repo . --json",
+    "--deep-audit": "python rfc_hunt_swarm.py deep-audit --repo . --proxy --poc --plain",
+    "--proxy": "python rfc_hunt_swarm.py --repo . --proxy 127.0.0.1:8080 --plain",
+    "--poc": "python rfc_hunt_swarm.py --all --repo . --poc --output-dir reports",
+    "--header": 'python rfc_hunt_swarm.py --all --host target.example.com --authorized --header "X-Bug-Bounty: researcher"',
+    "--user-agent": 'python rfc_hunt_swarm.py --all --host target.example.com --authorized --user-agent "RFCHunt-Researcher/1.0"',
+    "--max-rps": "python rfc_hunt_swarm.py --all --host target.example.com --authorized --max-rps 2.0",
+    "--env-local": "python rfc_hunt_swarm.py --all --repo . --env-local .env.local",
+    "--force-ollama": "python rfc_hunt_swarm.py --all --repo . --force-ollama",
+}
+
+
+def _synthesize_flag_example(act: argparse.Action) -> str:
+    """Returns a curated or deterministically synthesized runnable CLI example for any parser flag."""
+    opts = [o for o in act.option_strings if o.startswith("--")]
+    if not opts:
+        return "python rfc_hunt_swarm.py --help"
+    primary = opts[0]
+    for o in opts:
+        if o in _CURATED_FLAG_EXAMPLES:
+            return _CURATED_FLAG_EXAMPLES[o]
+
+    # Pick realistic mode/context prefix from flag namespace
+    low = primary.lower()
+    if low.startswith("--hunt"):
+        prefix = "python rfc_hunt_swarm.py --hunt --dry-run"
+    elif low.startswith("--artex"):
+        prefix = "python rfc_hunt_swarm.py --all --repo ."
+    elif low.startswith("--aiscan"):
+        prefix = "python rfc_hunt_swarm.py aiscan"
+    elif low.startswith("--raptor"):
+        prefix = "python rfc_hunt_swarm.py raptor --repo ."
+    elif low.startswith("--mantis"):
+        prefix = "python rfc_hunt_swarm.py --mantis --repo ."
+    elif low.startswith("--harness2"):
+        prefix = "python rfc_hunt_swarm.py harness2 --rfc 9112"
+    elif low.startswith("--dream"):
+        prefix = "python rfc_hunt_swarm.py --mode dream"
+    elif low.startswith("--phi"):
+        prefix = "python rfc_hunt_swarm.py --phi --repo ."
+    elif low.startswith("--hackerone") or low.startswith("--hackone"):
+        prefix = "python rfc_hunt_swarm.py --hackerone --dry-run"
+    elif low.startswith("--preflight"):
+        prefix = "python rfc_hunt_swarm.py --preflight-only --repo ."
+    elif low.startswith("--pe-"):
+        prefix = "python rfc_hunt_swarm.py --pe-audit --repo ."
+    elif low.startswith("--fuzz"):
+        prefix = "python rfc_hunt_swarm.py fuzz-bridge --repo ."
+    elif low.startswith("--slice") or low.startswith("--escalation") or low.startswith("--frontier"):
+        prefix = "python rfc_hunt_swarm.py slice --repo ."
+    elif low.startswith("--poc"):
+        prefix = "python rfc_hunt_swarm.py --all --repo . --poc"
+    elif low.startswith("--proxy") or low.startswith("--live-proxy") or low.startswith("--trust-"):
+        prefix = "python rfc_hunt_swarm.py deep-audit --repo ."
+    elif low.startswith("--mcp"):
+        prefix = "python rfc_hunt_swarm.py mcp"
+    elif low.startswith("--hint"):
+        prefix = 'python rfc_hunt_swarm.py hint --hint "Focus auth boundaries"'
+    elif low.startswith("--caldera"):
+        prefix = "python rfc_hunt_swarm.py caldera"
+    elif low.startswith("--rea"):
+        prefix = "python rfc_hunt_swarm.py rea --path ."
+    elif low.startswith("--board") or low in ("--emoji", "--no-emoji", "--watch", "--interval"):
+        prefix = "python rfc_hunt_swarm.py swarm-board"
+    elif low.startswith("--ui") or low in ("--serve", "--random-port"):
+        prefix = "python rfc_hunt_swarm.py ui"
+    elif low.startswith("--novelty") or low.startswith("--refresh-novelty"):
+        prefix = "python rfc_hunt_swarm.py novelty"
+    elif low.startswith("--arxiv") or low.startswith("--last30days") or low.startswith("--research") or low.startswith("--reseach") or low.startswith("--skill"):
+        prefix = "python rfc_hunt_swarm.py --all --repo ."
+    elif low.startswith("--invariant") or low.startswith("--sandbox"):
+        prefix = "python rfc_hunt_swarm.py sandbox-invariants --repo ."
+    elif low.startswith("--poe") or low.startswith("--drop-unverified") or low.startswith("--findings-json"):
+        prefix = "python rfc_hunt_swarm.py poe-verify --repo ."
+    elif low.startswith("--docker") or low.startswith("--fix") or low.startswith("--include-all-wsl") or low.startswith("--reset-docker"):
+        prefix = "python rfc_hunt_swarm.py docker-doctor"
+    elif low in ("--chain-id", "--min-poe", "--verified-only"):
+        prefix = "python rfc_hunt_swarm.py chains"
+    elif low in ("--all-chains", "--live"):
+        prefix = "python rfc_hunt_swarm.py retest"
+    elif low in ("--worker-id", "--query"):
+        prefix = "python rfc_hunt_swarm.py traces"
+    elif low in ("--export-archive", "--import", "--key-file"):
+        prefix = "python rfc_hunt_swarm.py archive"
+    elif low in ("--ca-dir", "--noise-profile", "--rewrite-rule", "--duration"):
+        prefix = "python rfc_hunt_swarm.py proxy"
+    elif low in ("--sequence", "--name", "--max-size"):
+        prefix = "python rfc_hunt_swarm.py ruler --host 127.0.0.1 --port 3030"
+    elif low in ("--keep-rfcs-on-clean", "--keep-findings-on-clean"):
+        prefix = "python rfc_hunt_swarm.py --clean-db"
+    elif low in ("--include-docker", "--no-docker-tools", "--force-install", "--tools"):
+        prefix = "python rfc_hunt_swarm.py --setup"
+    else:
+        prefix = "python rfc_hunt_swarm.py --all --repo ."
+
+    # Boolean / count / flag-only actions take no argument
+    if act.nargs == 0:
+        return f"{prefix} {primary}"
+
+    # Determine concrete sample value
+    sample: str
+    if act.choices:
+        sample = str(list(act.choices)[0])
+    elif act.type is int:
+        dv = act.default if isinstance(act.default, int) and not isinstance(act.default, bool) and act.default > 0 else 5
+        sample = str(dv)
+    elif act.type is float:
+        dv = act.default if isinstance(act.default, (int, float)) and not isinstance(act.default, bool) and float(act.default) > 0 else 10.0
+        sample = str(dv)
+    elif "url" in low:
+        sample = "http://127.0.0.1:8787"
+    elif "host" in low:
+        sample = "127.0.0.1"
+    elif "model" in low:
+        sample = "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M"
+    elif "profile" in low and "llm" in low:
+        sample = "profA,profB"
+    elif "har" in low:
+        sample = "traffic.har"
+    elif "openapi" in low:
+        sample = "openapi.yaml"
+    elif "sarif" in low:
+        sample = "reports/audit.sarif"
+    elif "archive" in low or low == "--import":
+        sample = "reports/task_backup.rfca"
+    elif "dir" in low or "folder" in low or "target" in low or "repo" in low:
+        sample = "./reports" if "dir" in low or "out" in low else "."
+    elif "file" in low or "rules" in low or "policy" in low or "cert" in low or "key" in low or "config" in low or "db" in low or "export" in low:
+        sample = str(act.default) if (isinstance(act.default, str) and act.default.strip()) else "config.yaml"
+    elif "rewrite" in low:
+        sample = '"add-hdr:X-Test=1"'
+    elif "sequence" in low:
+        sample = '"\\xc0\\x8a"'
+    elif "probe" in low:
+        sample = '"GET / HTTP/1.1\\r\\n\\r\\n"'
+    elif "query" in low or "topic" in low or "prompt" in low or "keywords" in low:
+        sample = '"auth bypass"'
+    elif "username" in low:
+        sample = "researcher"
+    elif "token" in low or "key" in low:
+        sample = "demo-token"
+    elif "tags" in low:
+        sample = "tech,misconfig,exposure"
+    elif "languages" in low:
+        sample = "python,rust"
+    elif "parsers" in low:
+        sample = "nginx,envoy,haproxy"
+    elif "tools" in low:
+        sample = "aiscan,raptor,httpx"
+    elif "image" in low:
+        sample = "python:3.12-slim"
+    elif "runtime" in low:
+        sample = "python"
+    elif isinstance(act.default, str) and act.default.strip():
+        dv_s = act.default.strip()
+        sample = f'"{dv_s}"' if " " in dv_s else dv_s
+    else:
+        sample = "example"
+
+    return f"{prefix} {primary} {sample}"
+
+
+def _ensure_help_examples_for_all_flags(parser: argparse.ArgumentParser) -> None:
+    """Guarantees every single CLI option in `--help` includes a concrete `Example:` line."""
+    for act in parser._actions:
+        opts = [o for o in act.option_strings if o.startswith("--")]
+        if not opts or "--help" in opts:
+            continue
+        cur_help = act.help or ""
+        if "example:" in cur_help.lower():
+            continue
+        ex = _synthesize_flag_example(act)
+        # Escape literal '%' for argparse %-formatting
+        ex_safe = ex.replace("%", "%%")
+        sep = " " if cur_help and not cur_help.endswith((".", ")")) else (" " if cur_help else "")
+        act.help = f"{cur_help}{sep}Example: `{ex_safe}`"
+
+
+def generate_complete_cli_flags_markdown() -> str:
+    """Generates a 100%-complete Markdown CLI flags + examples reference directly from `build_swarm_parser()`."""
+    parser = build_swarm_parser()
+    lines: List[str] = [
+        "| Flag(s) | Type | Default | Description | Example |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for act in parser._actions:
+        opts = [o for o in act.option_strings if o.startswith("--")]
+        if not opts or "--help" in opts:
+            continue
+        flag_cell = ", ".join(f"`{o}`" for o in opts)
+        if act.nargs == 0:
+            type_cell = "flag"
+        elif act.choices:
+            type_cell = "choice"
+        elif act.type is int:
+            type_cell = "int"
+        elif act.type is float:
+            type_cell = "float"
+        else:
+            type_cell = "string"
+        default_val = act.default
+        default_cell = f"`{default_val}`" if default_val is not None else "`None`"
+        raw_help = (act.help or "").replace("%%", "%")
+        if " Example: `" in raw_help:
+            desc_part = raw_help.split(" Example: `", 1)[0].strip()
+        else:
+            desc_part = raw_help.strip()
+        desc_cell = desc_part.replace("|", "\\|").replace("\n", " ")
+        ex_cmd = _synthesize_flag_example(act).replace("|", "\\|")
+        lines.append(f"| {flag_cell} | {type_cell} | {default_cell} | {desc_cell} | `{ex_cmd}` |")
+    return "\n".join(lines) + "\n"
+
+
+def _normalize_all_positional_target(
+    argv_list: List[str],
+    parser: argparse.ArgumentParser,
+) -> Tuple[List[str], Optional[str]]:
+    """
+    Normalizes `["--all", "<target>", ...]` (e.g. from `bugbounty_mcp_server.build_rfchunt_all_argv`)
+    using `parser._option_string_actions` so `<target>` is mapped to `--host` or `--repo`
+    instead of failing `command` (`choices=ALL_MODES`) with `SystemExit(2)`.
+    """
+    opt_actions = getattr(parser, "_option_string_actions", {})
+    has_all_flag = False
+    has_explicit_target_opt = False
+
+    def _consume_option_count(tok: str, idx: int, tokens: List[str]) -> int:
+        if "=" in tok:
+            return 0
+        act = opt_actions.get(tok)
+        if act is None:
+            return 0
+        nargs = getattr(act, "nargs", None)
+        if nargs is None:
+            return 1 if idx + 1 < len(tokens) else 0
+        if isinstance(nargs, int):
+            return min(nargs, max(0, len(tokens) - idx - 1))
+        if nargs == "?":
+            if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+                return 1
+            return 0
+        if nargs in ("*", "+"):
+            cnt = 0
+            while idx + 1 + cnt < len(tokens) and not tokens[idx + 1 + cnt].startswith("-"):
+                cnt += 1
+            return cnt
+        return 0
+
+    i = 0
+    while i < len(argv_list):
+        tok = argv_list[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            opt_key = tok.split("=", 1)[0]
+            if opt_key in ("--all", "--run-all", "--all-scans", "--hunt", "--fast-ooda", "--ensemble", "--essemble", "--essample", "--swarm", "--stride"):
+                has_all_flag = True
+            elif opt_key == "--mode":
+                if "=" in tok:
+                    if tok.split("=", 1)[1] in ("all", "all_scans"):
+                        has_all_flag = True
+                elif i + 1 < len(argv_list) and argv_list[i + 1] in ("all", "all_scans"):
+                    has_all_flag = True
+            if opt_key in ("--repo", "--raptor-target", "--folder", "--dir", "--path", "--host", "--target", "--hunt-target"):
+                has_explicit_target_opt = True
+            i += 1 + _consume_option_count(tok, i, argv_list)
+        else:
+            if tok in ("all", "all_scans"):
+                has_all_flag = True
+            i += 1
+
+    if not has_all_flag:
+        return list(argv_list), None
+
+    has_hunt_mode = any(t == "--hunt" for t in argv_list)
+    out: List[str] = []
+    promoted_target: Optional[str] = None
+    pos_idx = 0
+    i = 0
+    while i < len(argv_list):
+        tok = argv_list[i]
+        if tok == "--":
+            out.extend(argv_list[i:])
+            break
+        if tok.startswith("-"):
+            consume = _consume_option_count(tok, i, argv_list)
+            out.extend(argv_list[i : i + 1 + consume])
+            i += 1 + consume
+            continue
+        if tok not in ALL_MODES:
+            if promoted_target is None:
+                promoted_target = tok
+            if has_hunt_mode:
+                if os.path.isdir(tok) or tok in (".", "..") or tok.startswith(("./", "../", ".\\", "..\\")):
+                    out.extend(["--hunt-target", tok])
+                else:
+                    out.extend(["--hunt-repo", tok])
+                pos_idx += 1
+                i += 1
+                continue
+            if pos_idx == 0:
+                if not has_explicit_target_opt:
+                    if tok.lower().startswith(("http://", "https://")):
+                        out.extend(["--host", tok])
+                    else:
+                        out.extend(["--repo", tok])
+                    has_explicit_target_opt = True
+                pos_idx += 1
+                i += 1
+                continue
+        pos_idx += 1
+        out.append(tok)
+        i += 1
+    return out, promoted_target
+
+
 def parse_swarm_arguments(argv=None):
     """Parses arguments using build_swarm_parser."""
     raw_args = sys.argv[1:] if argv is None else list(argv)
@@ -1207,7 +1681,12 @@ def parse_swarm_arguments(argv=None):
 
     parser = build_swarm_parser()
     norm_args = _normalize_harness2_argv(raw_args)
+    norm_args, promoted_target = _normalize_all_positional_target(norm_args, parser)
     args = parser.parse_args(norm_args)
+    if promoted_target and not getattr(args, "target_arg", None):
+        args.target_arg = promoted_target
+    args.ensemble = bool(getattr(args, "enable_ensemble_flag", False))
+    args._raw_cli_argv = list(raw_args)
     if not hasattr(args, "_explicit_cli_dests"):
         args._explicit_cli_dests = set()
     if isinstance(args.targets, str):
@@ -1217,11 +1696,25 @@ def parse_swarm_arguments(argv=None):
             args.terminators = ["all"]
         else:
             args.terminators = [t.strip() for t in args.terminators.split(",") if t.strip()]
-    if not getattr(args, "raptor_target", None):
-        args.raptor_target = getattr(args, "repo", None) or getattr(args, "path", None)
-    if not getattr(args, "repo", None) and getattr(args, "raptor_target", None):
-        args.repo = args.raptor_target
-    args.folder = getattr(args, "repo", None) or getattr(args, "raptor_target", None) or getattr(args, "path", None)
+    _explicit_repo = getattr(args, "repo", None)
+    _explicit_folder = getattr(args, "folder", None)
+    _explicit_raptor = getattr(args, "raptor_target", None)
+    _explicit_path = getattr(args, "path", None)
+    _primary_local = _explicit_repo or _explicit_folder or _explicit_raptor or _explicit_path
+    if not _explicit_raptor:
+        args.raptor_target = _explicit_folder or _primary_local
+    if not _explicit_repo and _primary_local:
+        args.repo = _primary_local
+    args.folder = _explicit_folder or _primary_local
+    _extra_dirs: List[str] = []
+    if _primary_local:
+        _prim_res = Path(str(_primary_local)).resolve(strict=False)
+        for _cand in (_explicit_folder, _explicit_raptor, _explicit_path):
+            if _cand and os.path.isdir(str(_cand)):
+                _cand_res = Path(str(_cand)).resolve(strict=False)
+                if _cand_res != _prim_res and str(_cand_res) not in _extra_dirs:
+                    _extra_dirs.append(str(_cand_res))
+    args.additional_local_targets = _extra_dirs
     if args.folder and "aiscan_target" not in args._explicit_cli_dests:
         args.aiscan_target = args.folder
     if getattr(args, "skills_num", None) is None:
@@ -1236,4 +1729,8 @@ __all__ = [
     "print_deep_audit_proxy_help",
     "print_harness2_help",
     "print_raptor_help",
+    "_normalize_all_positional_target",
+    "_synthesize_flag_example",
+    "_ensure_help_examples_for_all_flags",
+    "generate_complete_cli_flags_markdown",
 ]

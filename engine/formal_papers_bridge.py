@@ -26,6 +26,7 @@ Provides:
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import json
 import logging
@@ -869,58 +870,73 @@ def run_formal_papers_audits(
     }
 
     if allow_native and oleans_built and core_budget.get("eligible") and lean4_dir.is_dir():
-        # 1. Axioms
         ax_cmd = _find_exe_or_lake_cmd(lean4_dir, "axioms", lake_bin)
-        if ax_cmd:
-            p_ax = _run_quiet_proc([*ax_cmd, "--root", "RFCHunt", "--root", "PaperLib"], cwd=lean4_dir, timeout=90)
-            out_ax = (p_ax.stdout or "") + "\n" + (p_ax.stderr or "")
-            parsed_axs, parsed_megas = _parse_axioms_used_json(out_ax)
-            axioms_res = {
-                "status": "passed" if p_ax.returncode == 0 else "failed",
-                "executed_native": True,
-                "returncode": p_ax.returncode,
-                "axioms_used": parsed_axs or list(STANDARD_LEAN_AXIOMS),
-                "megatheorems": parsed_megas,
-                "summary": (p_ax.stdout or "").strip().splitlines()[0] if p_ax.stdout else "",
-            }
-
-        # 2. KernelCheck
         kc_cmd = _find_exe_or_lake_cmd(lean4_dir, "kernel-check", lake_bin)
-        if kc_cmd:
-            p_kc = _run_quiet_proc(
+        ms_cmd = _find_exe_or_lake_cmd(lean4_dir, "module-system", lake_bin)
+        rl_cmd = _find_exe_or_lake_cmd(lean4_dir, "runLinter", lake_bin)
+
+        def _exec_ax():
+            return _run_quiet_proc([*ax_cmd, "--root", "RFCHunt", "--root", "PaperLib"], cwd=lean4_dir, timeout=90)
+
+        def _exec_kc():
+            return _run_quiet_proc(
                 [*kc_cmd, "--module", "EpistemicPromotionInvariants", "--module", "ProofOracleInvariants", "--module", "EvidenceVerifierInvariants", "--module", "TrustedClosure"],
                 cwd=lean4_dir,
                 timeout=90,
             )
-            kernel_check_res = {
-                "status": "passed" if p_kc.returncode == 0 else "failed",
-                "executed_native": True,
-                "returncode": p_kc.returncode,
-                "summary": (p_kc.stdout or p_kc.stderr or "").strip().splitlines()[0] if (p_kc.stdout or p_kc.stderr) else "",
-            }
 
-        # 3. ModuleSystem
-        ms_cmd = _find_exe_or_lake_cmd(lean4_dir, "module-system", lake_bin)
-        if ms_cmd:
-            p_ms = _run_quiet_proc([*ms_cmd, "RFCHunt", "PaperLib"], cwd=lean4_dir, timeout=90)
-            module_system_res = {
-                "status": "passed" if p_ms.returncode == 0 else "failed",
-                "executed_native": True,
-                "returncode": p_ms.returncode,
-                "summary": (p_ms.stdout or p_ms.stderr or "").strip().splitlines()[0] if (p_ms.stdout or p_ms.stderr) else "",
-            }
+        def _exec_ms():
+            return _run_quiet_proc([*ms_cmd, "RFCHunt", "PaperLib"], cwd=lean4_dir, timeout=90)
 
-        # 4. Pure-Lean runLinter (--no-build)
-        rl_cmd = _find_exe_or_lake_cmd(lean4_dir, "runLinter", lake_bin)
-        if rl_cmd:
-            p_rl = _run_quiet_proc([*rl_cmd, "--no-build", "RFCHunt", "PaperLib"], cwd=lean4_dir, timeout=120)
-            linter_res = {
-                "status": "passed" if p_rl.returncode == 0 else "failed",
-                "executed_native": True,
-                "returncode": p_rl.returncode,
-                "linters_executed": ["forbidExtraAxioms", "sorryStatement", "structurePropField", "unusedExplicitPropHyp", "setOptionLinter"],
-                "summary": (p_rl.stdout or "").strip().splitlines()[-1] if p_rl.stdout else "",
-            }
+        def _exec_rl():
+            return _run_quiet_proc([*rl_cmd, "--no-build", "RFCHunt", "PaperLib"], cwd=lean4_dir, timeout=120)
+
+        with ThreadPoolExecutor(max_workers=4) as _fp_pool:
+            fut_ax = _fp_pool.submit(_exec_ax) if ax_cmd else None
+            fut_kc = _fp_pool.submit(_exec_kc) if kc_cmd else None
+            fut_ms = _fp_pool.submit(_exec_ms) if ms_cmd else None
+            fut_rl = _fp_pool.submit(_exec_rl) if rl_cmd else None
+
+            if fut_ax is not None:
+                p_ax = fut_ax.result()
+                out_ax = (p_ax.stdout or "") + "\n" + (p_ax.stderr or "")
+                parsed_axs, parsed_megas = _parse_axioms_used_json(out_ax)
+                axioms_res = {
+                    "status": "passed" if p_ax.returncode == 0 else "failed",
+                    "executed_native": True,
+                    "returncode": p_ax.returncode,
+                    "axioms_used": parsed_axs or list(STANDARD_LEAN_AXIOMS),
+                    "megatheorems": parsed_megas,
+                    "summary": (p_ax.stdout or "").strip().splitlines()[0] if p_ax.stdout else "",
+                }
+
+            if fut_kc is not None:
+                p_kc = fut_kc.result()
+                kernel_check_res = {
+                    "status": "passed" if p_kc.returncode == 0 else "failed",
+                    "executed_native": True,
+                    "returncode": p_kc.returncode,
+                    "summary": (p_kc.stdout or p_kc.stderr or "").strip().splitlines()[0] if (p_kc.stdout or p_kc.stderr) else "",
+                }
+
+            if fut_ms is not None:
+                p_ms = fut_ms.result()
+                module_system_res = {
+                    "status": "passed" if p_ms.returncode == 0 else "failed",
+                    "executed_native": True,
+                    "returncode": p_ms.returncode,
+                    "summary": (p_ms.stdout or p_ms.stderr or "").strip().splitlines()[0] if (p_ms.stdout or p_ms.stderr) else "",
+                }
+
+            if fut_rl is not None:
+                p_rl = fut_rl.result()
+                linter_res = {
+                    "status": "passed" if p_rl.returncode == 0 else "failed",
+                    "executed_native": True,
+                    "returncode": p_rl.returncode,
+                    "linters_executed": ["forbidExtraAxioms", "sorryStatement", "structurePropField", "unusedExplicitPropHyp", "setOptionLinter"],
+                    "summary": (p_rl.stdout or "").strip().splitlines()[-1] if p_rl.stdout else "",
+                }
 
     # Check strict flags on synthesized target obligation if reports_dir/lean4/TargetInvariants.lean exists
     target_obligation_check: Optional[Dict[str, Any]] = None
@@ -1005,6 +1021,7 @@ def validate_findings_with_formal_papers(
     reports_dir: Optional[Path] = None,
     scan_profile: str = "general",
     audit_cache: Optional[Dict[str, Any]] = None,
+    use_native_binary: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Losslessly (`dropped_count == 0`) validates and enriches findings with
@@ -1020,13 +1037,14 @@ def validate_findings_with_formal_papers(
     )
 
     _ = scan_profile  # Preserved for callers; formal-papers enrichment is profile-agnostic and lossless
+    eff_native = use_native_binary if use_native_binary is not None else (False if _is_pytest_env() else None)
     audit = (
         dict(audit_cache)
         if isinstance(audit_cache, dict) and "axioms" in audit_cache
         else run_formal_papers_audits(
             target_root or ".",
             reports_dir=reports_dir,
-            use_native_binary=False if _is_pytest_env() else None,
+            use_native_binary=eff_native,
         )
     )
 

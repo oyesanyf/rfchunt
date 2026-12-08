@@ -444,3 +444,31 @@ def test_live_z3_and_lean4_trusted_closure_in_verification_inversion_hunter(tmp_
         assert lean_res["all_modules_proved"] is True
         assert all(m["status"] == "PROVED_NATIVE_LEAN4" and not m["has_sorry"] for m in lean_res["modules"])
 
+
+def test_z3_lock_concurrent_solver_safety(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from engine.formal_verifier import Z3FormalVerifier
+    from engine.proof_oracle_suite import ProofOracleSuite
+    from engine.verification_inversion_hunter import z3_verify_comparator_contract, z3_verify_numeric_bounds
+
+    repo = tmp_path / "concurrent_repo"
+    repo.mkdir(parents=True)
+    (repo / "auth.py").write_text("import jwt\ndef f(t, k): return jwt.decode(t, k, algorithms=['HS256'])\n", encoding="utf-8")
+
+    def _worker(i: int) -> str:
+        mod = i % 4
+        if mod == 0:
+            return z3_verify_comparator_contract(checks_aud=False)["z3_status"]
+        if mod == 1:
+            return z3_verify_numeric_bounds(var_name="content_length", has_lower_bound=False)["z3_status"]
+        if mod == 2:
+            return Z3FormalVerifier.verify_target(str(repo))["status"]
+        return ProofOracleSuite.verify_non_interference("caller_trusted_config_only").status
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(24)))
+    assert len(results) == 24
+    assert all(isinstance(r, str) and r for r in results)
+
+
