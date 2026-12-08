@@ -130,6 +130,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--export-archive", dest="export_archive", action="store_true", default=False, help="Export AES-256-GCM encrypted .rfca task archive during unified/hybrid scan.")
     p_ens.add_argument("--export-advisory", dest="export_advisory", action="store_true", default=False, help="Export GHSA-ready Markdown advisories during unified/hybrid scan.")
     p_ens.add_argument("--export-csv", dest="export_csv", action="store_true", default=False, help="Export formula-safe CSV of findings & chains during unified/hybrid scan.")
+    p_ens.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        default=False,
+        help="Print structured execution plan without running scans, network probes, or writing files.",
+    )
 
     p_ooda = sub.add_parser("fast-ooda", help="Run Loop 3 3-stage parallel OODA funnel + Loop 4 auto-PoC submission gate.")
     p_ooda.add_argument("--target", "--repo", dest="target", required=True, help="Target repository directory.")
@@ -520,6 +527,82 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
         return 0 if rep.status in ("machine_checked", "static_audited_lean_not_installed") else 1
 
     if args.command == "ensemble-audit":
+        if bool(getattr(args, "dry_run", False)):
+            from engine.advisory_exporter import _redact_inline_tokens
+
+            raw_proxy = getattr(args, "proxy", None)
+            redacted_proxy = _redact_inline_tokens(str(raw_proxy)) if raw_proxy is not None else None
+            eff_freshness = int(args.freshness_hours) if getattr(args, "freshness_hours", None) is not None else 72
+            eff_quorum = max(1, int(args.quorum) if getattr(args, "quorum", None) is not None else 2)
+            target_p = Path(str(args.target))
+
+            planned_modules: list[str] = []
+            if (
+                bool(getattr(args, "all", True))
+                and not bool(args.embedded)
+                and not bool(args.gha_only)
+                and not args.findings_json
+            ):
+                planned_modules.append("UnifiedAllScans(Mantis+aiscan+ARTEX+RAPTOR+Smuggling)")
+            if bool(getattr(args, "ensemble", True)):
+                planned_modules.append("EnsembleWhiteboardOrchestrator(Planner-Worker-Verifier+Lean4)")
+            planned_modules.append("Lean4FormalVerifier(PolicyGuard+HttpFraming+DotNetPe)")
+            if not bool(args.embedded):
+                planned_modules.append("LinuxPocRunner(NonDestructive)")
+            if not bool(getattr(args, "no_stride", False)) and (
+                bool(getattr(args, "enable_stride", False)) or target_p.is_dir()
+            ):
+                planned_modules.append("StrideThreatModeler(STRIDE+MITRE-ATT&CK+ZeroTrust+AttackTrees+SVG)")
+            if bool(getattr(args, "enable_hybrid", False)):
+                planned_modules.append("HybridStaticToLiveBridge(Local+Remote-Simultaneous)")
+            if getattr(args, "package_client", None):
+                planned_modules.append("ClientAuditPackager(5-FileBundle)")
+
+            dry_plan: dict[str, Any] = {
+                "status": "dry_run_plan_ready",
+                "dry_run": True,
+                "command": "ensemble-audit",
+                "active_mode": "ensemble-audit",
+                "target": str(args.target),
+                "target_repo_or_path": str(target_p.resolve(strict=False)),
+                "target_exists": target_p.exists(),
+                "all": bool(getattr(args, "all", True)),
+                "ensemble": bool(getattr(args, "ensemble", True)),
+                "embedded": bool(args.embedded),
+                "gha_only": bool(args.gha_only),
+                "no_llm": bool(args.no_llm),
+                "no_external_scanners": bool(getattr(args, "no_external_scanners", False)),
+                "program": str(args.program or "generic"),
+                "freshness_hours": eff_freshness,
+                "quorum": eff_quorum,
+                "proxy": redacted_proxy,
+                "out_dir": str(args.out),
+                "sarif_out": args.sarif_out,
+                "findings_json": args.findings_json,
+                "package_client": args.package_client,
+                "hybrid": bool(getattr(args, "enable_hybrid", False)),
+                "target_host": getattr(args, "remote_host", None),
+                "target_port": getattr(args, "remote_port", None),
+                "target_tls": bool(getattr(args, "remote_tls", False)),
+                "planned_modules": planned_modules,
+                "side_effects": {
+                    "network_packets_sent": 0,
+                    "filesystem_mutations": 0,
+                    "external_submissions": 0,
+                    "browser_launched": False,
+                },
+            }
+            if args.json_out:
+                print(json.dumps(dry_plan, indent=2))
+            else:
+                print(
+                    f"[+] Ensemble Audit Dry-Run Plan Ready: target={dry_plan['target_repo_or_path']} "
+                    f"| program={dry_plan['program']} | freshness_hours={eff_freshness} "
+                    f"| quorum={eff_quorum} | proxy={redacted_proxy or 'none'} "
+                    f"| modules={', '.join(planned_modules)} | 0 packets sent, 0 files mutated"
+                )
+            return 0
+
         from engine.ensemble_orchestrator import (
             EnsembleOrchestrator,
             _finding_from_dict,

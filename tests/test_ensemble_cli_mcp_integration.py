@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Dict, Iterator, List, Optional, Sequence
+from collections.abc import Iterator, Sequence
+from pathlib import Path
 
 import pytest
 
@@ -30,7 +30,7 @@ import revenue_cli
 import rfc_hunt_swarm
 
 
-def _offline_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def _offline_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
@@ -61,10 +61,11 @@ def _run_cli(script_name: str, args: Sequence[str], *, timeout: float = 120.0) -
         stdin=subprocess.DEVNULL,
         env=_offline_env(),
         timeout=timeout,
+        check=False,
     )
 
 
-def _create_git_repo(root: Path, files: Dict[str, str]) -> Path:
+def _create_git_repo(root: Path, files: dict[str, str]) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     for rel, content in files.items():
         fp = root / rel
@@ -649,4 +650,81 @@ def test_revenue_cli_external_out_dir_stages_unified_reports_in_temp(
     assert rep["clusters"] == []
     assert not (ext_out / "_unified_all").exists()
     assert list(isolated_sys_tmp.glob("rfchunt_unified_*")) == []
+
+
+def test_revenue_cli_ensemble_audit_dry_run_plan_and_zero_side_effects(
+    vulnerable_repo: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`revenue_cli.py ensemble-audit --dry-run` returns structured plan with zero scans, writes, or secret leaks."""
+    dry_out = tmp_path / "rev_dry_out"
+    dry_sarif = tmp_path / "rev_dry_out.sarif"
+    dry_bb = tmp_path / "rev_dry_bb.sqlite3"
+
+    for ens_flag in ("--ensemble", "--essemble"):
+        proc = _run_cli(
+            "revenue_cli.py",
+            [
+                "ensemble-audit",
+                "--target",
+                str(vulnerable_repo),
+                "--all",
+                ens_flag,
+                "--program",
+                "anthropic",
+                "--freshness-hours",
+                "0",
+                "--quorum",
+                "0",
+                "--proxy",
+                "http://user:s3cr3t@127.0.0.1:8080",
+                "--out",
+                str(dry_out),
+                "--sarif-out",
+                str(dry_sarif),
+                "--blackboard-db",
+                str(dry_bb),
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+        assert "s3cr3t" not in proc.stdout
+        assert "s3cr3t" not in proc.stderr
+        plan = json.loads(proc.stdout)
+        assert plan["status"] == "dry_run_plan_ready"
+        assert plan["dry_run"] is True
+        assert plan["ensemble"] is True
+        assert plan["program"] == "anthropic"
+        assert plan["freshness_hours"] == 0
+        assert plan["quorum"] == 1
+        assert "<REDACTED>" in str(plan["proxy"])
+        assert "EnsembleWhiteboardOrchestrator(Planner-Worker-Verifier+Lean4)" in plan["planned_modules"]
+        assert plan["side_effects"] == {
+            "network_packets_sent": 0,
+            "filesystem_mutations": 0,
+            "external_submissions": 0,
+            "browser_launched": False,
+        }
+        assert not dry_out.exists()
+        assert not dry_sarif.exists()
+        assert not dry_bb.exists()
+
+    rc_text = revenue_cli.run_revenue_cli(
+        [
+            "ensemble-audit",
+            "--target",
+            str(vulnerable_repo),
+            "--all",
+            "--dry-run",
+            "--out",
+            str(dry_out),
+        ]
+    )
+    assert rc_text == 0
+    txt_out = capsys.readouterr().out
+    assert "Dry-Run Plan Ready" in txt_out
+    assert not dry_out.exists()
+
 
