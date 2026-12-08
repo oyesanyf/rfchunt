@@ -1099,6 +1099,14 @@ def test_tier5_c_preserved_dns_fail_closed_approval_and_url_contracts(
     )
     monkeypatch.setattr("engine.safe_network_validator.validate_and_authorize_target", lambda h, **kw: (True, "ok"))
 
+    # Scope `cmd_all` `repo="."` fallback to a minimal tmp_path fixture when testing
+    # CLI default port resolution with `run_unified_all_scans` monkeypatched so
+    # `_run_all_aixcc_extensions` (`CallGraphSlicer`) does not scan the entire RFCHunt repo.
+    c_ports_repo = tmp_path / "c_ports_repo"
+    c_ports_repo.mkdir(parents=True, exist_ok=True)
+    (c_ports_repo / "app.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+    monkeypatch.chdir(c_ports_repo)
+
     swarm_mod.main_swarm(["--all", "--db", db_file, "--host", "127.0.0.1", "--output-dir", str(tmp_path / "rep_sw1"), "--json"])
     assert swarm_ports[-1] == 5006
     swarm_mod.main_swarm(["--all", "--db", db_file, "--host", "example.com", "--authorized", "--output-dir", str(tmp_path / "rep_sw2"), "--json"])
