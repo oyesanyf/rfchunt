@@ -113,6 +113,14 @@ _SIGNAL_REQUIREMENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"has\s+a\s+signal\s+requirement\s+that\s+you\s+currently\s+do\s+not\s+meet",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"do\s+not\s+meet\s+(?:the\s+|this\s+program'?s\s+)?signal\s+requirement",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"(?:your|researcher)\s+signal\s+(?:does\s+not\s+meet|is\s+(?:too\s+low|below))",
         re.IGNORECASE,
     ),
@@ -120,9 +128,24 @@ _SIGNAL_REQUIREMENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
         r"(?:minimum|required)\s+signal\s+(?:is\s+not\s+met|not\s+met|required|of\s+[-+]?\d)",
         re.IGNORECASE,
     ),
+    re.compile(r"\bsignal\s+required\s*:\s*[-+]?\d+(?:\.\d+)?", re.IGNORECASE),
+    re.compile(
+        r"\bno\s+trial\s+reports\s+left\b|\btrial\s+reports?\s+(?:exhausted|used\s+up|limit\s+reached)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bsignal_requirement(?:_not_met)?\b", re.IGNORECASE),
     re.compile(r"\binsufficient\s+signal\b", re.IGNORECASE),
 )
+
+_SIGNAL_REQUIRED_VALUE_RX = re.compile(
+    r"(?:signal\s+required\s*:|minimum\s+signal(?:\s+of|\s+requirement)?\s*:?|signal\s+requirement(?:\s+of)?\s*:?)\s*([-+]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_RESEARCHER_SIGNAL_VALUE_RX = re.compile(
+    r"your\s+(?:past[- ]year\s+)?signal\s*:\s*([-+]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_POSITIVE_SIGNAL_RL_OUTCOMES: frozenset[str] = frozenset({"triaged", "resolved", "bounty_awarded"})
 
 _PROGRAM_PAUSED_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -526,11 +549,79 @@ def _extract_payload_or_exc_text(payload_or_exc: Any) -> str:
     return " ".join(p for p in parts if p)
 
 
-def detect_signal_or_paused_program(payload_or_exc: Any) -> Optional[str]:
+def _coerce_optional_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_signal_threshold(payload_or_exc: Any) -> Tuple[Optional[float], Optional[float]]:
     """
-    Pure classifier for HackerOne program Signal-Requirement gates and Paused/Closed
-    program states. Requires an explicit Signal/Paused body pattern or `submission_state`;
-    bare HTTP status codes (400/403/404/422) without matching content return None.
+    Extracts `(minimum_signal, researcher_signal)` from HackerOne API payloads, campaign
+    objects, or live `/reports/new` modal text (`Signal Required: 1.0`, `Your past-year Signal: -3.00`).
+    """
+    min_sig: Optional[float] = None
+    res_sig: Optional[float] = None
+    if payload_or_exc is None:
+        return None, None
+
+    if isinstance(payload_or_exc, dict):
+        dicts_to_check: List[Dict[str, Any]] = [payload_or_exc]
+        attrs = payload_or_exc.get("attributes")
+        if isinstance(attrs, dict):
+            dicts_to_check.append(attrs)
+        data_obj = payload_or_exc.get("data")
+        if isinstance(data_obj, dict):
+            dicts_to_check.append(data_obj)
+            d_attrs = data_obj.get("attributes")
+            if isinstance(d_attrs, dict):
+                dicts_to_check.append(d_attrs)
+        for d in dicts_to_check:
+            if min_sig is None:
+                for k in ("minimum_signal", "signal_required", "signal_requirement", "min_signal"):
+                    v = _coerce_optional_float(d.get(k))
+                    if v is not None:
+                        min_sig = v
+                        break
+            if res_sig is None:
+                for k in ("researcher_signal", "past_year_signal", "signal_score", "your_signal"):
+                    v = _coerce_optional_float(d.get(k))
+                    if v is not None:
+                        res_sig = v
+                        break
+    elif not isinstance(payload_or_exc, (str, bytes, bytearray, BaseException)):
+        for k in ("minimum_signal", "signal_required", "signal_requirement"):
+            v = _coerce_optional_float(getattr(payload_or_exc, k, None))
+            if v is not None:
+                min_sig = v
+                break
+
+    text = _extract_payload_or_exc_text(payload_or_exc)
+    if text:
+        if min_sig is None:
+            m_req = _SIGNAL_REQUIRED_VALUE_RX.search(text)
+            if m_req:
+                min_sig = _coerce_optional_float(m_req.group(1))
+        if res_sig is None:
+            m_res = _RESEARCHER_SIGNAL_VALUE_RX.search(text)
+            if m_res:
+                res_sig = _coerce_optional_float(m_res.group(1))
+    return min_sig, res_sig
+
+
+def detect_signal_or_paused_program(
+    payload_or_exc: Any,
+    *,
+    researcher_signal: Optional[float] = None,
+) -> Optional[str]:
+    """
+    Pure classifier for HackerOne program Signal-Requirement gates, trial-report exhaustion,
+    numeric `minimum_signal > researcher_signal` thresholds, and Paused/Closed program states.
+    Requires an explicit Signal/Paused body pattern, numeric Signal threshold mismatch, or
+    `submission_state`; bare HTTP status codes (400/403/404/422) without matching content return None.
     """
     if payload_or_exc is None:
         return None
@@ -547,6 +638,17 @@ def detect_signal_or_paused_program(payload_or_exc: Any) -> Optional[str]:
         for st_val in state_cands:
             if str(st_val or "").strip().lower() in _PAUSED_SUBMISSION_STATES:
                 return "program_paused_or_closed"
+    elif not isinstance(payload_or_exc, (str, bytes, bytearray, BaseException)):
+        obj_state = str(getattr(payload_or_exc, "submission_state", "") or "").strip().lower()
+        if obj_state in _PAUSED_SUBMISSION_STATES:
+            return "program_paused_or_closed"
+
+    min_sig, extracted_res_sig = extract_signal_threshold(payload_or_exc)
+    eff_res_sig = _coerce_optional_float(researcher_signal)
+    if eff_res_sig is None:
+        eff_res_sig = extracted_res_sig
+    if min_sig is not None and eff_res_sig is not None and eff_res_sig < min_sig:
+        return "signal_requirement_not_met"
 
     text = _extract_payload_or_exc_text(payload_or_exc)
     if not text:
@@ -657,6 +759,12 @@ class Autonomous24x7Config:
     programs: List[str] = field(default_factory=list)
     fallback_programs: List[str] = field(default_factory=list)
     auto_rotate_on_signal_block: bool = True
+    signal_rebuild_mode: bool = False  # Auto-discover & rotate onto Signal-unblocked OSS/fast-Signal VDP programs, re-probe blocked programs on TTL/triage recovery, and continuously create clean drafts
+    auto_discover_unblocked_programs: bool = False  # Discover open Signal-unblocked programs from EligibilityDB / ticket_store / H1 API when configured programs are all blocked (auto-enabled by signal_rebuild_mode)
+    eligibility_db_path: Optional[str] = None  # Optional ProgramEligibilityDB SQLite path for Signal-rebuild discovery & live Signal tracking
+    researcher_signal: Optional[float] = None  # Optional known past-year Signal score for pre-flight numeric minimum_signal gating
+    signal_block_reprobe_sec: float = 3600.0  # TTL seconds after which Signal-blocked/paused programs expire for automatic re-probing (0 disables TTL expiry)
+    auto_unblock_on_rl_triage: bool = True  # Automatically re-probe signal_requirement_not_met blocks when Gmail H1 RL sync detects newly triaged/resolved/bounty_awarded reports
     auto_clone_targets: bool = False
     program_repo_urls: Dict[str, List[str]] = field(default_factory=dict)
     env_local_path: Optional[str] = None
@@ -795,6 +903,26 @@ class Autonomous24x7Config:
         self.auto_rotate_on_signal_block = bool(
             True if self.auto_rotate_on_signal_block is None else self.auto_rotate_on_signal_block
         )
+        self.signal_rebuild_mode = bool(self.signal_rebuild_mode)
+        self.auto_discover_unblocked_programs = bool(
+            self.auto_discover_unblocked_programs or self.signal_rebuild_mode
+        )
+        if self.signal_rebuild_mode:
+            self.auto_rotate_on_signal_block = True
+            self.eager_drafts = True
+        self.eligibility_db_path = (
+            str(self.eligibility_db_path).strip()
+            if self.eligibility_db_path is not None and str(self.eligibility_db_path).strip()
+            else None
+        )
+        self.researcher_signal = _coerce_optional_float(self.researcher_signal)
+        self.signal_block_reprobe_sec = max(
+            0.0,
+            float(3600.0 if self.signal_block_reprobe_sec is None else self.signal_block_reprobe_sec),
+        )
+        self.auto_unblock_on_rl_triage = bool(
+            True if self.auto_unblock_on_rl_triage is None else self.auto_unblock_on_rl_triage
+        )
         self.auto_clone_targets = bool(self.auto_clone_targets)
         self.env_local_path = (
             str(self.env_local_path).strip()
@@ -877,6 +1005,11 @@ class CycleOutcome:
     signal_block_reason: str = ""
     rotated_from_program: str = ""
     rotated_to_program: str = ""
+    signal_rebuild_mode: bool = False
+    auto_discovered_programs: List[str] = field(default_factory=list)
+    signal_recovery_reprobed_programs: List[str] = field(default_factory=list)
+    signal_ttl_expired_programs: List[str] = field(default_factory=list)
+    effective_researcher_signal: Optional[float] = None
     auto_cloned_repos: List[str] = field(default_factory=list)
     continuation_decision: Dict[str, Any] = field(default_factory=dict)
     swarm_summary: Dict[str, Any] = field(default_factory=dict)
@@ -2055,6 +2188,71 @@ def inspect_rl_sync_for_violations(
     return False, ""
 
 
+def inspect_rl_sync_for_signal_recovery(
+    rl_result: Optional[Dict[str, Any]],
+    *,
+    already_acknowledged_events: Optional[Sequence[str]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Inspects read-only pre-hunt Gmail HackerOne RL sync results for newly observed positive
+    Signal-lifting outcomes (`triaged`, `resolved`, `bounty_awarded`) or an updated Signal
+    score, deduplicated against `already_acknowledged_events` so historical triage notices
+    do not cause repeated unblock/reblock churn.
+    """
+    info: Dict[str, Any] = {
+        "new_event_keys": [],
+        "positive_outcomes": [],
+        "positive_count": 0,
+        "reported_signal": None,
+    }
+    if not isinstance(rl_result, dict):
+        return False, info
+
+    ack_set = {str(k).strip() for k in (already_acknowledged_events or ()) if str(k or "").strip()}
+    for sig_key in ("researcher_signal", "signal_score", "account_signal", "past_year_signal"):
+        sv = _coerce_optional_float(rl_result.get(sig_key))
+        if sv is not None:
+            info["reported_signal"] = sv
+            break
+
+    new_keys: List[str] = []
+    pos_items: List[Dict[str, str]] = []
+
+    outcomes = rl_result.get("outcomes") or rl_result.get("new_outcomes") or []
+    if isinstance(outcomes, list):
+        for idx, item in enumerate(outcomes):
+            if not isinstance(item, dict):
+                continue
+            oc = str(item.get("outcome") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if oc in _POSITIVE_SIGNAL_RL_OUTCOMES:
+                rid = str(item.get("report_id") or item.get("id") or f"idx_{idx}").strip()
+                prog = _normalize_program_handle(item.get("program_handle") or item.get("program") or "")
+                ekey = f"{rid}:{oc}"
+                if ekey not in ack_set and ekey not in new_keys:
+                    new_keys.append(ekey)
+                    pos_items.append({"report_id": rid, "outcome": oc, "program": prog})
+
+    counts = rl_result.get("outcome_counts") or rl_result.get("new_outcome_counts") or {}
+    if isinstance(counts, dict) and not pos_items:
+        for raw_k, raw_v in counts.items():
+            norm_k = str(raw_k or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if norm_k in _POSITIVE_SIGNAL_RL_OUTCOMES:
+                try:
+                    cnt_i = int(raw_v or 0)
+                except (TypeError, ValueError):
+                    cnt_i = 0
+                if cnt_i > 0:
+                    ekey = f"count:{norm_k}:{cnt_i}"
+                    if ekey not in ack_set and ekey not in new_keys:
+                        new_keys.append(ekey)
+                        pos_items.append({"report_id": f"count:{cnt_i}", "outcome": norm_k, "program": ""})
+
+    info["new_event_keys"] = new_keys
+    info["positive_outcomes"] = pos_items
+    info["positive_count"] = len(new_keys)
+    return bool(new_keys), info
+
+
 class Autonomous24x7Hunter:
     """
     Production 24/7 Autonomous Hunt -> Verify -> Zero-Violation Check -> Submit -> Cooldown ->
@@ -2156,6 +2354,14 @@ class Autonomous24x7Hunter:
                 clean_sb = _normalize_program_handle(sb_k)
                 if clean_sb and isinstance(sb_v, dict):
                     self._signal_blocked_details[clean_sb] = dict(sb_v)
+        self._auto_discovered_programs: List[str] = []
+        self._discovered_program_repo_urls: Dict[str, List[str]] = {}
+        self._observed_researcher_signal: Optional[float] = self.config.researcher_signal
+        self._acknowledged_positive_rl_events: set[str] = set()
+        self._pending_reprobe_programs: set[str] = set()
+        self._registered_eligibility_db_paths: set[str] = set()
+        self._last_signal_recovery_reprobe_at: str = ""
+        self._last_signal_discovery_at: str = ""
         self._last_env_local_hash: Optional[str] = None
         self._env_local_loaded_keys: set[str] = set()
         self._ephemeral_cycle_cache: List[Any] = []
@@ -2537,6 +2743,379 @@ class Autonomous24x7Hunter:
             )
         )
 
+    def _resolve_eligibility_db_path_for_hunter(self) -> Path:
+        """
+        Resolves the SQLite `ProgramEligibilityDB` path safely:
+          - Honors explicit `config.eligibility_db_path` or `RFCHUNT_ELIGIBILITY_DB`.
+          - Uses the shared workspace eligibility DB when running with the default workspace
+            `output_dir` and that DB already exists; otherwise keeps state isolated inside
+            `self.output_dir / "program_eligibility.sqlite3"`.
+        """
+        if self.config.eligibility_db_path:
+            return Path(str(self.config.eligibility_db_path).strip())
+        env_p = os.environ.get("RFCHUNT_ELIGIBILITY_DB", "").strip()
+        if env_p:
+            return Path(env_p)
+        try:
+            from engine.program_eligibility_db import DEFAULT_ELIGIBILITY_DB_PATH
+
+            default_out = (Path(__file__).resolve().parent.parent / "reports" / "autonomous_24x7").resolve(strict=False)
+            cur_out = self.output_dir.resolve(strict=False)
+            if cur_out == default_out and DEFAULT_ELIGIBILITY_DB_PATH.is_file():
+                return DEFAULT_ELIGIBILITY_DB_PATH
+        except Exception:
+            pass
+        return self.output_dir / "program_eligibility.sqlite3"
+
+    def _get_eligibility_db(self, *, allow_create: bool = False) -> Optional[Any]:
+        """Lazily opens `ProgramEligibilityDB` without writing to disk during `dry_run=True`."""
+        try:
+            from engine.program_eligibility_db import ProgramEligibilityDB
+        except Exception:
+            return None
+        db_path = self._resolve_eligibility_db_path_for_hunter()
+        if self.config.dry_run or not allow_create:
+            if not db_path.is_file():
+                return None
+        else:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            db = ProgramEligibilityDB(db_path)
+            key = str(db_path)
+            if key not in self._registered_eligibility_db_paths:
+                self._registered_eligibility_db_paths.add(key)
+                self.memory_reclaimer.register_sqlite_db(db_path)
+            return db
+        except Exception as exc:
+            logger.debug("ProgramEligibilityDB open skipped (%s): %s", db_path, exc)
+            return None
+
+    def _get_effective_researcher_signal(self) -> Optional[float]:
+        """Returns the current researcher Signal score (runtime observed -> config -> eligibility DB)."""
+        if self._observed_researcher_signal is not None:
+            return float(self._observed_researcher_signal)
+        if self.config.researcher_signal is not None:
+            return float(self.config.researcher_signal)
+        if self.config.eligibility_db_path or self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs:
+            db = self._get_eligibility_db(allow_create=False)
+            if db is not None:
+                try:
+                    acc = db.get_account_state()
+                    if acc.signal_score is not None:
+                        return float(acc.signal_score)
+                except Exception:
+                    pass
+        return None
+
+    def _next_signal_reprobe_remaining_sec(self, now_ts: Optional[float] = None) -> float:
+        """Returns seconds until the earliest Signal-blocked program reaches `signal_block_reprobe_sec`."""
+        ttl = float(self.config.signal_block_reprobe_sec or 0.0)
+        if ttl <= 0.0 or not self._signal_blocked_details:
+            return 0.0
+        now = float(self._clock() if now_ts is None else now_ts)
+        min_rem: Optional[float] = None
+        for entry in self._signal_blocked_details.values():
+            if not isinstance(entry, dict):
+                continue
+            b_ep = _coerce_optional_float(entry.get("blocked_epoch"))
+            if b_ep is None:
+                b_ep = _parse_iso_ts(str(entry.get("blocked_at") or ""))
+            if b_ep is None:
+                continue
+            rem = max(0.0, (b_ep + ttl) - now)
+            if min_rem is None or rem < min_rem:
+                min_rem = rem
+        return float(min_rem or 0.0)
+
+    def _build_signal_rebuild_status(self) -> Dict[str, Any]:
+        return {
+            "signal_rebuild_mode": bool(self.config.signal_rebuild_mode),
+            "auto_discover_unblocked_programs": bool(self.config.auto_discover_unblocked_programs),
+            "effective_researcher_signal": self._get_effective_researcher_signal(),
+            "signal_block_reprobe_sec": float(self.config.signal_block_reprobe_sec),
+            "next_signal_reprobe_remaining_sec": round(self._next_signal_reprobe_remaining_sec(), 2),
+            "auto_unblock_on_rl_triage": bool(self.config.auto_unblock_on_rl_triage),
+            "auto_discovered_programs": list(self._auto_discovered_programs),
+            "signal_blocked_programs": self.signal_blocked_programs,
+            "last_signal_recovery_reprobe_at": self._last_signal_recovery_reprobe_at,
+            "last_signal_discovery_at": self._last_signal_discovery_at,
+        }
+
+    def _expire_stale_signal_blocks(
+        self,
+        *,
+        now_ts: Optional[float] = None,
+        cycle_no: int = 0,
+    ) -> List[str]:
+        """
+        Automatically expires Signal-blocked / paused-program entries older than
+        `signal_block_reprobe_sec` so they are cleanly re-probed once Signal rebuilds
+        or program restrictions lift.
+        """
+        ttl = float(self.config.signal_block_reprobe_sec or 0.0)
+        if ttl <= 0.0 or not self._signal_blocked_details:
+            return []
+        now = float(self._clock() if now_ts is None else now_ts)
+        expired: List[str] = []
+        for handle, entry in list(self._signal_blocked_details.items()):
+            if not isinstance(entry, dict):
+                continue
+            b_ep = _coerce_optional_float(entry.get("blocked_epoch"))
+            if b_ep is None:
+                b_ep = _parse_iso_ts(str(entry.get("blocked_at") or ""))
+            if b_ep is None:
+                continue
+            if (now - b_ep) >= ttl:
+                expired.append(handle)
+        if not expired:
+            return []
+        for h in expired:
+            self._signal_blocked_details.pop(h, None)
+            self._program_eligibility_cache.pop(h, None)
+            self._pending_reprobe_programs.add(h)
+        self._last_signal_recovery_reprobe_at = _utc_iso(now)
+        if not self.config.dry_run:
+            self.state_store.update_state(signal_blocked_programs=dict(self._signal_blocked_details))
+        self._emit_progress(
+            "SIGNAL_REPROBE",
+            (
+                f"Signal-block TTL ({ttl:.0f}s) elapsed for {expired}; "
+                "clearing stale block cache to re-probe eligibility."
+            ),
+            cycle=cycle_no,
+        )
+        return expired
+
+    def _apply_rl_signal_recovery(
+        self,
+        rl_res: Any,
+        *,
+        cycle_no: int = 0,
+    ) -> List[str]:
+        """
+        Inspects read-only Gmail HackerOne RL sync outcomes for newly `triaged`,
+        `resolved`, or `bounty_awarded` reports. When new positive outcomes arrive,
+        automatically clears Signal-blocked (non-paused) entries so the hunter
+        re-probes primary programs cleanly without infinite churn on repeat emails.
+        """
+        has_pos, pos_info = inspect_rl_sync_for_signal_recovery(
+            rl_res,
+            already_acknowledged_events=self._acknowledged_positive_rl_events,
+        )
+        new_keys = list(pos_info.get("new_event_keys") or [])
+        if not has_pos or not new_keys:
+            return []
+        self._acknowledged_positive_rl_events.update(new_keys)
+        if not self.config.auto_unblock_on_rl_triage or not self._signal_blocked_details:
+            return []
+        unblocked: List[str] = []
+        for handle, entry in list(self._signal_blocked_details.items()):
+            reason = str((entry or {}).get("reason") or "").strip().lower()
+            if reason == "program_paused_or_closed":
+                continue
+            unblocked.append(handle)
+        if not unblocked:
+            return []
+        for h in unblocked:
+            self._signal_blocked_details.pop(h, None)
+            self._program_eligibility_cache.pop(h, None)
+            self._pending_reprobe_programs.add(h)
+        self._last_signal_recovery_reprobe_at = _utc_iso(self._clock())
+        if not self.config.dry_run:
+            self.state_store.update_state(signal_blocked_programs=dict(self._signal_blocked_details))
+        self._emit_progress(
+            "SIGNAL_RECOVERY_REPROBE",
+            (
+                f"Detected {len(new_keys)} new positive HackerOne outcome(s) in Gmail RL sync; "
+                f"re-probing Signal-blocked program(s): {unblocked}"
+            ),
+            cycle=cycle_no,
+        )
+        return unblocked
+
+    def _discover_signal_rebuild_programs(self, *, cycle_no: int = 0) -> List[str]:
+        """
+        Discovers and ranks Signal-unblocked HackerOne programs (open-source repos +
+        fast-Signal VDPs + paid unlocked programs) from:
+          1. Local `ProgramEligibilityDB` (auto-seeding observed baseline in `signal_rebuild_mode`),
+          2. Local `HackerOneTicketStore.list_bounty_programs(bounties_only=False)`, and
+          3. Live `HackerOneApiClient.list_campaigns(bounties_only=False)` when online + credentials exist.
+        Filters out blocked/paused programs and numeric `minimum_signal > researcher_signal` gates.
+        """
+        if not (
+            self.config.auto_rotate_on_signal_block
+            and (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
+        ):
+            return []
+
+        blocked = set(self._signal_blocked_details.keys())
+        configured = set(self._get_configured_primary_programs()) | set(self._get_configured_fallback_programs())
+        eff_signal = self._get_effective_researcher_signal()
+        t_root = Path(str(self.config.targets_dir).strip()) if self.config.targets_dir else None
+
+        candidates: Dict[str, Dict[str, Any]] = {}
+
+        def _register_candidate(
+            raw_handle: Any,
+            *,
+            offers_bounties: bool = False,
+            response_efficiency: Optional[float] = None,
+            first_response_hours: Optional[float] = None,
+            resolved_count: int = 0,
+            repos: Sequence[str] = (),
+            min_signal: Optional[float] = None,
+        ) -> None:
+            h = _normalize_program_handle(raw_handle)
+            if not h or h in blocked or h in configured:
+                return
+            if min_signal is not None and eff_signal is not None and eff_signal < float(min_signal):
+                return
+            clean_repos = [str(u).strip() for u in (repos or ()) if str(u or "").strip()]
+            if clean_repos:
+                existing_r = self._discovered_program_repo_urls.setdefault(h, [])
+                for u in clean_repos:
+                    if u not in existing_r:
+                        existing_r.append(u)
+            has_local_dir = bool(
+                t_root is not None
+                and _sanitize_clean_handle(h)
+                and (t_root / _sanitize_clean_handle(h)).is_dir()
+            )
+            prev = candidates.get(h)
+            merged_repos = list(self._discovered_program_repo_urls.get(h, []))
+            entry = {
+                "handle": h,
+                "has_local_dir": has_local_dir,
+                "has_repos": bool(merged_repos),
+                "offers_bounties": bool(offers_bounties or (prev["offers_bounties"] if prev else False)),
+                "response_efficiency": (
+                    float(response_efficiency)
+                    if response_efficiency is not None
+                    else (prev["response_efficiency"] if prev else 50.0)
+                ),
+                "first_response_hours": (
+                    float(first_response_hours)
+                    if first_response_hours is not None
+                    else (prev["first_response_hours"] if prev else 72.0)
+                ),
+                "resolved_count": max(int(resolved_count or 0), int(prev["resolved_count"]) if prev else 0),
+            }
+            candidates[h] = entry
+
+        # Source 1: Local ProgramEligibilityDB
+        db = self._get_eligibility_db(allow_create=bool(self.config.signal_rebuild_mode and not self.config.dry_run))
+        if db is not None:
+            try:
+                unlocked_rows = db.list_unlocked()
+                if not unlocked_rows and not db.list_all() and self.config.signal_rebuild_mode and not self.config.dry_run:
+                    db.seed_observed_hackerone_baseline()
+                    unlocked_rows = db.list_unlocked()
+                for rec in unlocked_rows:
+                    if str(rec.submission_state or "open").strip().lower() in _PAUSED_SUBMISSION_STATES:
+                        continue
+                    _register_candidate(
+                        rec.handle,
+                        offers_bounties=bool(rec.offers_bounties),
+                        response_efficiency=rec.response_efficiency_pct,
+                        first_response_hours=rec.first_response_hours,
+                        resolved_count=int(rec.resolved_count or 0),
+                        repos=rec.in_scope_repos,
+                        min_signal=rec.signal_required,
+                    )
+            except Exception as db_exc:
+                logger.debug("Signal-rebuild ProgramEligibilityDB discovery skipped: %s", db_exc)
+
+        # Source 2: Local HackerOneTicketStore tracked programs (includes VDPs)
+        try:
+            tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=False, limit=100)
+            for row in tracked:
+                if not isinstance(row, dict):
+                    continue
+                sub_st = str(row.get("submission_state") or "open").strip().lower()
+                if sub_st in _PAUSED_SUBMISSION_STATES:
+                    continue
+                _register_candidate(
+                    row.get("handle"),
+                    offers_bounties=bool(row.get("offers_bounties")),
+                    repos=row.get("in_scope_repos") or (),
+                    min_signal=_coerce_optional_float(row.get("minimum_signal")),
+                )
+        except Exception as ts_exc:
+            logger.debug("Signal-rebuild ticket_store discovery skipped: %s", ts_exc)
+
+        # Source 3: Live HackerOne API directory discovery (online + credentials + non-dry-run)
+        if (
+            self.config.use_api
+            and self.porter.api_client.has_credentials
+            and not self.config.dry_run
+            and not _is_offline_env()
+        ):
+            try:
+                api_camps = self.porter.api_client.list_campaigns(
+                    bounties_only=False,
+                    limit=50,
+                    researcher_username=self.config.researcher_username,
+                )
+                for camp in api_camps or []:
+                    sig_reason = detect_signal_or_paused_program(camp, researcher_signal=eff_signal)
+                    c_handle = _normalize_program_handle(getattr(camp, "handle", None))
+                    if not c_handle:
+                        continue
+                    if sig_reason:
+                        if db is not None:
+                            try:
+                                sig_req = _coerce_optional_float(getattr(camp, "minimum_signal", None))
+                                db.upsert(
+                                    c_handle,
+                                    "PAUSED" if sig_reason == "program_paused_or_closed" else "BLOCKED_SIGNAL",
+                                    signal_required=sig_req,
+                                    submission_state=str(getattr(camp, "submission_state", "open") or "open"),
+                                    notes=f"Auto-skipped during Signal-rebuild API discovery ({sig_reason}).",
+                                )
+                            except Exception:
+                                pass
+                        continue
+                    gh_repos = [
+                        str(a).strip()
+                        for a in (getattr(camp, "in_scope_assets", None) or [])
+                        if "github.com/" in str(a or "").lower()
+                    ]
+                    _register_candidate(
+                        c_handle,
+                        offers_bounties=bool(getattr(camp, "offers_bounties", False)),
+                        repos=gh_repos,
+                        min_signal=_coerce_optional_float(getattr(camp, "minimum_signal", None)),
+                    )
+            except Exception as api_exc:
+                logger.debug("Signal-rebuild live API discovery skipped: %s", api_exc)
+
+        ranked = sorted(
+            candidates.values(),
+            key=lambda item: (
+                1 if item["has_local_dir"] else 0,
+                1 if item["has_repos"] else 0,
+                1 if item["offers_bounties"] else 0,
+                float(item["response_efficiency"]),
+                -float(item["first_response_hours"]),
+                min(int(item["resolved_count"]), 5000),
+            ),
+            reverse=True,
+        )
+        discovered_handles = [str(item["handle"]) for item in ranked]
+        self._auto_discovered_programs = discovered_handles
+        self._last_signal_discovery_at = _utc_iso(self._clock())
+        if discovered_handles:
+            self._emit_progress(
+                "SIGNAL_REBUILD_DISCOVERY",
+                (
+                    f"Discovered {len(discovered_handles)} Signal-unblocked program(s) for automatic rotation: "
+                    f"{discovered_handles[:8]}"
+                ),
+                cycle=cycle_no,
+                program=discovered_handles[0],
+            )
+        return list(discovered_handles)
+
     def _get_eligible_open_programs(self) -> List[str]:
         blocked = set(self._signal_blocked_details.keys())
         primaries = self._get_configured_primary_programs()
@@ -2546,7 +3125,12 @@ class Autonomous24x7Hunter:
         if not self.config.auto_rotate_on_signal_block:
             return []
         fallbacks = self._get_configured_fallback_programs()
-        return [p for p in fallbacks if p not in blocked]
+        open_fallbacks = [p for p in fallbacks if p not in blocked]
+        if open_fallbacks:
+            return open_fallbacks
+        if self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs:
+            return [p for p in self._auto_discovered_programs if p not in blocked]
+        return []
 
     def _record_signal_blocked_program(
         self,
@@ -2554,16 +3138,32 @@ class Autonomous24x7Hunter:
         *,
         reason: str,
         source: str = "api_submit",
+        signal_required: Optional[float] = None,
+        researcher_signal: Optional[float] = None,
     ) -> None:
         clean = _normalize_program_handle(program_handle)
         if not clean:
             return
-        entry = {
+        now_ep = float(self._clock())
+        eff_res_sig = (
+            float(researcher_signal)
+            if researcher_signal is not None
+            else self._get_effective_researcher_signal()
+        )
+        if researcher_signal is not None:
+            self._observed_researcher_signal = float(researcher_signal)
+        entry: Dict[str, Any] = {
             "reason": str(reason or "signal_requirement_not_met"),
-            "blocked_at": _utc_iso(self._clock()),
+            "blocked_at": _utc_iso(now_ep),
+            "blocked_epoch": now_ep,
             "source": str(source or "runtime"),
         }
+        if signal_required is not None:
+            entry["signal_required"] = float(signal_required)
+        if eff_res_sig is not None:
+            entry["researcher_signal"] = float(eff_res_sig)
         self._signal_blocked_details[clean] = entry
+        self._pending_reprobe_programs.discard(clean)
         self._program_eligibility_cache[clean] = {
             "eligible": False,
             "reason": entry["reason"],
@@ -2571,6 +3171,24 @@ class Autonomous24x7Hunter:
         }
         if not self.config.dry_run:
             self.state_store.update_state(signal_blocked_programs=dict(self._signal_blocked_details))
+            if self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs or self.config.eligibility_db_path:
+                db = self._get_eligibility_db(allow_create=True)
+                if db is not None:
+                    try:
+                        ttl_sec = float(self.config.signal_block_reprobe_sec or 0.0)
+                        recheck_h = max(1, int(math.ceil(ttl_sec / 3600.0))) if ttl_sec > 0.0 else None
+                        db.upsert(
+                            clean,
+                            "PAUSED" if entry["reason"] == "program_paused_or_closed" else "BLOCKED_SIGNAL",
+                            signal_required=signal_required,
+                            recheck_hours=recheck_h,
+                            submission_state="paused" if entry["reason"] == "program_paused_or_closed" else "open",
+                            notes=f"Recorded by Autonomous24x7Hunter ({entry['source']}: {entry['reason']}).",
+                        )
+                        if researcher_signal is not None:
+                            db.update_account_state(signal_score=float(researcher_signal))
+                    except Exception as db_exc:
+                        logger.debug("Mirroring Signal block to ProgramEligibilityDB failed for %s: %s", clean, db_exc)
 
     def clear_signal_blocked_programs(self, reason: str = "operator_manual_reset") -> Dict[str, Any]:
         """Clears persisted Signal-blocked / paused-program records so programs can be re-evaluated."""
@@ -2880,6 +3498,29 @@ class Autonomous24x7Hunter:
                     raw_urls.extend(str(u).strip() for u in raw_v if str(u or "").strip())
 
         if not raw_urls:
+            for u in self._discovered_program_repo_urls.get(clean_handle, []):
+                su = str(u or "").strip()
+                if su:
+                    raw_urls.append(su)
+
+        if not raw_urls and (
+            self.config.eligibility_db_path
+            or self.config.signal_rebuild_mode
+            or self.config.auto_discover_unblocked_programs
+        ):
+            db = self._get_eligibility_db(allow_create=False)
+            if db is not None:
+                try:
+                    rec = db.get(clean_handle)
+                    if rec is not None:
+                        for u in rec.in_scope_repos or ():
+                            su = str(u or "").strip()
+                            if su:
+                                raw_urls.append(su)
+                except Exception as exc:
+                    logger.debug("Auto-clone eligibility DB lookup failed for %s: %s", clean_handle, exc)
+
+        if not raw_urls:
             try:
                 tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=False, limit=200)
                 for row in tracked:
@@ -3032,6 +3673,60 @@ class Autonomous24x7Hunter:
         if cached is not None:
             return bool(cached.get("eligible", True)), str(cached.get("reason") or "")
 
+        eff_signal = self._get_effective_researcher_signal()
+        force_live_reprobe = clean in self._pending_reprobe_programs
+
+        # Fast local pre-flight against ProgramEligibilityDB (unless explicitly queued for live re-probe)
+        if (
+            not force_live_reprobe
+            and (
+                self.config.eligibility_db_path
+                or self.config.signal_rebuild_mode
+                or self.config.auto_discover_unblocked_programs
+            )
+        ):
+            db = self._get_eligibility_db(allow_create=False)
+            if db is not None:
+                try:
+                    rec = db.get(clean)
+                    if rec is not None and rec.status in ("BLOCKED_SIGNAL", "PAUSED"):
+                        now_ts = float(self._clock())
+                        recheck_ts = _parse_iso_ts(rec.next_recheck_utc)
+                        still_fresh = recheck_ts is None or now_ts < recheck_ts
+                        if still_fresh:
+                            if rec.status == "PAUSED":
+                                sig_reason = "program_paused_or_closed"
+                                self._record_signal_blocked_program(
+                                    clean,
+                                    reason=sig_reason,
+                                    source="eligibility_db_preflight",
+                                )
+                                return False, sig_reason
+                            if (
+                                eff_signal is None
+                                or rec.signal_required is None
+                                or eff_signal < float(rec.signal_required)
+                            ):
+                                sig_reason = "signal_requirement_not_met"
+                                self._record_signal_blocked_program(
+                                    clean,
+                                    reason=sig_reason,
+                                    source="eligibility_db_preflight",
+                                    signal_required=rec.signal_required,
+                                    researcher_signal=eff_signal,
+                                )
+                                self._emit_progress(
+                                    "SIGNAL_BLOCKED",
+                                    (
+                                        f"Program {clean!r} pre-flight skipped via ProgramEligibilityDB "
+                                        f"(signal_required={rec.signal_required}, researcher_signal={eff_signal}); rotating."
+                                    ),
+                                    program=clean,
+                                )
+                                return False, sig_reason
+                except Exception as db_exc:
+                    logger.debug("Eligibility DB pre-flight check skipped for %s: %s", clean, db_exc)
+
         if self.config.use_api and self.porter.api_client.has_credentials and not self.config.dry_run and not _is_offline_env():
             try:
                 camp = self.porter.api_client.fetch_campaign_scope(
@@ -3039,6 +3734,7 @@ class Autonomous24x7Hunter:
                     researcher_username=self.config.researcher_username,
                 )
                 self._cache_program_campaign_metadata(clean, camp)
+                self._pending_reprobe_programs.discard(clean)
                 sub_state = str(getattr(camp, "submission_state", "") or "").strip().lower()
                 if not sub_state and isinstance(camp, dict):
                     sub_state = str(
@@ -3055,21 +3751,56 @@ class Autonomous24x7Hunter:
                         program=clean,
                     )
                     return False, sig_reason
-                if isinstance(camp, (dict, str)):
-                    sig_reason = detect_signal_or_paused_program(camp)
-                    if sig_reason:
-                        self._record_signal_blocked_program(clean, reason=sig_reason, source="api_scope_probe")
-                        self._emit_progress(
-                            "SIGNAL_BLOCKED",
-                            f"Program {clean!r} blocked by {sig_reason}; rotating.",
-                            program=clean,
-                        )
-                        return False, sig_reason
-                self._program_eligibility_cache[clean] = {"eligible": True, "reason": ""}
-            except Exception as exc:
-                sig_reason = detect_signal_or_paused_program(exc)
+                sig_reason = detect_signal_or_paused_program(camp, researcher_signal=eff_signal)
                 if sig_reason:
-                    self._record_signal_blocked_program(clean, reason=sig_reason, source="api_scope_probe_exc")
+                    sig_req, obs_sig = extract_signal_threshold(camp)
+                    self._record_signal_blocked_program(
+                        clean,
+                        reason=sig_reason,
+                        source="api_scope_probe",
+                        signal_required=sig_req,
+                        researcher_signal=obs_sig if obs_sig is not None else eff_signal,
+                    )
+                    self._emit_progress(
+                        "SIGNAL_BLOCKED",
+                        (
+                            f"Program {clean!r} blocked by {sig_reason} "
+                            f"(signal_required={sig_req}, researcher_signal={obs_sig if obs_sig is not None else eff_signal}); rotating."
+                        ),
+                        program=clean,
+                    )
+                    return False, sig_reason
+                self._program_eligibility_cache[clean] = {"eligible": True, "reason": ""}
+                if force_live_reprobe and (
+                    self.config.eligibility_db_path
+                    or self.config.signal_rebuild_mode
+                    or self.config.auto_discover_unblocked_programs
+                ):
+                    db = self._get_eligibility_db(allow_create=True)
+                    if db is not None:
+                        try:
+                            db.upsert(
+                                clean,
+                                "UNLOCKED",
+                                signal_required=_coerce_optional_float(getattr(camp, "minimum_signal", None)),
+                                offers_bounties=bool(getattr(camp, "offers_bounties", True)),
+                                submission_state=sub_state or "open",
+                                notes="Verified eligible on automatic live API re-probe.",
+                            )
+                        except Exception:
+                            pass
+            except Exception as exc:
+                self._pending_reprobe_programs.discard(clean)
+                sig_reason = detect_signal_or_paused_program(exc, researcher_signal=eff_signal)
+                if sig_reason:
+                    sig_req, obs_sig = extract_signal_threshold(exc)
+                    self._record_signal_blocked_program(
+                        clean,
+                        reason=sig_reason,
+                        source="api_scope_probe_exc",
+                        signal_required=sig_req,
+                        researcher_signal=obs_sig if obs_sig is not None else eff_signal,
+                    )
                     self._emit_progress(
                         "SIGNAL_BLOCKED",
                         f"Program {clean!r} API probe blocked ({sig_reason}); rotating.",
@@ -3089,7 +3820,10 @@ class Autonomous24x7Hunter:
         if has_configured:
             max_tries = max(
                 1,
-                len(self._get_configured_primary_programs()) + len(self._get_configured_fallback_programs()) + 1,
+                len(self._get_configured_primary_programs())
+                + len(self._get_configured_fallback_programs())
+                + len(self._auto_discovered_programs)
+                + 1,
             )
             for _ in range(max_tries):
                 eligible = self._get_eligible_open_programs()
@@ -3103,16 +3837,21 @@ class Autonomous24x7Hunter:
                     return cand, False, ""
             return "", True, "no_eligible_open_programs"
 
-        try:
-            tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=True, limit=25)
-            blocked = set(self._signal_blocked_details.keys())
-            programs = [
-                _normalize_program_handle(p["handle"])
-                for p in tracked
-                if _normalize_program_handle(p.get("handle")) and _normalize_program_handle(p.get("handle")) not in blocked
-            ]
-        except Exception:
-            programs = []
+        blocked = set(self._signal_blocked_details.keys())
+        if (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs) and not self._auto_discovered_programs:
+            self._discover_signal_rebuild_programs(cycle_no=cycle_number)
+        programs: List[str] = [p for p in self._auto_discovered_programs if p not in blocked]
+        if not programs:
+            try:
+                bounties_only_flag = not bool(self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
+                tracked = self.porter.ticket_store.list_bounty_programs(bounties_only=bounties_only_flag, limit=25)
+                programs = [
+                    _normalize_program_handle(p["handle"])
+                    for p in tracked
+                    if _normalize_program_handle(p.get("handle")) and _normalize_program_handle(p.get("handle")) not in blocked
+                ]
+            except Exception:
+                programs = []
         if not programs:
             return "autonomous-target", False, ""
         for _ in range(len(programs)):
@@ -3804,6 +4543,9 @@ class Autonomous24x7Hunter:
             "fallback_programs": self._get_configured_fallback_programs(),
             "auto_rotate_on_signal_block": bool(self.config.auto_rotate_on_signal_block),
             "auto_clone_targets": bool(self.config.auto_clone_targets),
+            "signal_rebuild_mode": bool(self.config.signal_rebuild_mode),
+            "auto_discovered_programs": list(self._auto_discovered_programs),
+            "signal_rebuild": self._build_signal_rebuild_status(),
             "signal_blocked_programs": self.signal_blocked_programs,
             "signal_blocked_details": dict(self._signal_blocked_details),
             "eligible_open_programs": self._get_eligible_open_programs(),
@@ -4017,6 +4759,8 @@ class Autonomous24x7Hunter:
             "slots_available_24h": int(cd.get("slots_available_24h") or 0),
             "ready_completed_drafts_count": ready_completed,
             "actionable_needs_poc_count": needs_poc,
+            "signal_rebuild_mode": bool(self.config.signal_rebuild_mode),
+            "effective_researcher_signal": self._get_effective_researcher_signal(),
             "signal_blocked_programs": self.signal_blocked_programs,
             "eligible_open_programs": eligible_open,
             "blockers": blockers,
@@ -4363,12 +5107,23 @@ class Autonomous24x7Hunter:
             resp_low = resp_blob.lower()
             is_antibot = detect_antibot_challenge(resp_blob)
             if not is_antibot:
-                sig_reason = detect_signal_or_paused_program(sub_res) or detect_signal_or_paused_program(resp_blob)
+                sig_reason = detect_signal_or_paused_program(
+                    sub_res,
+                    researcher_signal=self._get_effective_researcher_signal(),
+                ) or detect_signal_or_paused_program(
+                    resp_blob,
+                    researcher_signal=self._get_effective_researcher_signal(),
+                )
                 if sig_reason:
+                    sig_req, obs_sig = extract_signal_threshold(sub_res)
+                    if sig_req is None and obs_sig is None:
+                        sig_req, obs_sig = extract_signal_threshold(resp_blob)
                     self._record_signal_blocked_program(
                         d_obj.program_handle,
                         reason=sig_reason,
                         source="mid_cycle_submit_resp",
+                        signal_required=sig_req,
+                        researcher_signal=obs_sig,
                     )
                     eager_ctx["mid_cycle_signal_blocked"] = True
                     eager_ctx["mid_cycle_signal_block_reason"] = sig_reason
@@ -4421,13 +5176,19 @@ class Autonomous24x7Hunter:
                 eager_ctx["mid_cycle_violation_cooldown_sec"] = float(v_cd_sec)
             return sub_res
         except Exception as exc:
-            sig_reason = detect_signal_or_paused_program(exc)
+            sig_reason = detect_signal_or_paused_program(
+                exc,
+                researcher_signal=self._get_effective_researcher_signal(),
+            )
             err_txt = _extract_payload_or_exc_text(exc)
             if sig_reason and not detect_antibot_challenge(err_txt):
+                sig_req, obs_sig = extract_signal_threshold(exc)
                 self._record_signal_blocked_program(
                     d_obj.program_handle,
                     reason=sig_reason,
                     source="mid_cycle_submit_exc",
+                    signal_required=sig_req,
+                    researcher_signal=obs_sig,
                 )
                 eager_ctx["mid_cycle_signal_blocked"] = True
                 eager_ctx["mid_cycle_signal_block_reason"] = sig_reason
@@ -5147,6 +5908,14 @@ class Autonomous24x7Hunter:
         outcome.signal_block_reason = sig_reason
         outcome.rotated_from_program = clean_blocked
         rem_open = self._get_eligible_open_programs()
+        if (
+            not rem_open
+            and self.config.auto_rotate_on_signal_block
+            and (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
+        ):
+            self._discover_signal_rebuild_programs(cycle_no=outcome.cycle_number)
+            outcome.auto_discovered_programs = list(self._auto_discovered_programs)
+            rem_open = self._get_eligible_open_programs()
         if self.config.auto_rotate_on_signal_block and rem_open:
             next_prog = rem_open[0]
             outcome.rotated_to_program = next_prog
@@ -5196,6 +5965,35 @@ class Autonomous24x7Hunter:
         self._validate_unattended_delivery_mode()
         self._refresh_env_local_credentials()
 
+        reports_root = (
+            self.h1_output_dir.parent
+            if self.h1_output_dir.name.lower() == "hackerone"
+            else self.h1_output_dir
+        )
+        ttl_expired = self._expire_stale_signal_blocks(
+            now_ts=float(self._clock()),
+            cycle_no=self._cycle_counter + 1,
+        )
+        pre_rl_res: Optional[Dict[str, Any]] = None
+        rl_recovered: List[str] = []
+
+        if self._has_configured_programs() and not self._get_eligible_open_programs():
+            if self.config.auto_unblock_on_rl_triage and self._signal_blocked_details:
+                try:
+                    pre_rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
+                    rl_recovered = self._apply_rl_signal_recovery(
+                        pre_rl_res,
+                        cycle_no=self._cycle_counter + 1,
+                    )
+                except Exception as rl_exc:
+                    logger.debug("Pre-cycle RL Signal-recovery check skipped: %s", rl_exc)
+            if (
+                not self._get_eligible_open_programs()
+                and self.config.auto_rotate_on_signal_block
+                and (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
+            ):
+                self._discover_signal_rebuild_programs(cycle_no=self._cycle_counter + 1)
+
         if self._has_configured_programs() and not self._get_eligible_open_programs():
             self._cycle_counter += 1
             cycle_no = self._cycle_counter
@@ -5208,6 +6006,11 @@ class Autonomous24x7Hunter:
                 completed_at=now_iso,
                 selection_reason="no_eligible_open_programs",
                 signal_blocked_programs=self.signal_blocked_programs,
+                signal_rebuild_mode=bool(self.config.signal_rebuild_mode),
+                auto_discovered_programs=list(self._auto_discovered_programs),
+                signal_recovery_reprobed_programs=list(rl_recovered),
+                signal_ttl_expired_programs=list(ttl_expired),
+                effective_researcher_signal=self._get_effective_researcher_signal(),
                 error="",
             )
             early_outcome.continuation_decision = self._compute_continuation_decision(
@@ -5221,6 +6024,13 @@ class Autonomous24x7Hunter:
             self.state_store.record_cycle(early_outcome, reclaim_dict={})
             self._write_status_snapshot(extra=early_outcome.to_dict())
             return early_outcome.to_dict()
+
+        if (
+            not self._has_configured_programs()
+            and (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
+            and not self._auto_discovered_programs
+        ):
+            self._discover_signal_rebuild_programs(cycle_no=self._cycle_counter + 1)
 
         self._cycle_counter += 1
         cycle_no = self._cycle_counter
@@ -5257,6 +6067,11 @@ class Autonomous24x7Hunter:
             completed_at=started_at,
             program_handle=program_handle,
             local_repo=str(local_repo or ""),
+            signal_rebuild_mode=bool(self.config.signal_rebuild_mode),
+            auto_discovered_programs=list(self._auto_discovered_programs),
+            signal_recovery_reprobed_programs=list(rl_recovered),
+            signal_ttl_expired_programs=list(ttl_expired),
+            effective_researcher_signal=self._get_effective_researcher_signal(),
         )
 
         class _NoEligibleOpenProgramsBreak(Exception):
@@ -5332,12 +6147,14 @@ class Autonomous24x7Hunter:
                         "Running read-only pre-hunt Gmail HackerOne RL & violation sync...",
                         cycle=cycle_no,
                     )
-                    reports_root = (
-                        self.h1_output_dir.parent
-                        if self.h1_output_dir.name.lower() == "hackerone"
-                        else self.h1_output_dir
-                    )
-                    rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
+                    if pre_rl_res is not None:
+                        rl_res = pre_rl_res
+                    else:
+                        rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
+                        extra_rl_rec = self._apply_rl_signal_recovery(rl_res, cycle_no=cycle_no)
+                        if extra_rl_rec:
+                            rl_recovered = list(dict.fromkeys([*rl_recovered, *extra_rl_rec]))
+                            outcome.signal_recovery_reprobed_programs = list(rl_recovered)
                     rl_priors = rl_res.get("priors") if isinstance(rl_res, dict) else None
                     outcome.rl_sync_status = str((rl_res or {}).get("status") or "unknown")
 
@@ -5449,9 +6266,18 @@ class Autonomous24x7Hunter:
                     # ------------------------------------------------------------------
                     blocked_before_phase3 = set(self._signal_blocked_details.keys())
                     pre_prog, no_elig_p3, _ = self._resolve_eligible_program_for_cycle(cycle_no, probe_api=True)
+                    if (
+                        (no_elig_p3 or not pre_prog)
+                        and self.config.auto_rotate_on_signal_block
+                        and (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
+                    ):
+                        self._discover_signal_rebuild_programs(cycle_no=cycle_no)
+                        outcome.auto_discovered_programs = list(self._auto_discovered_programs)
+                        pre_prog, no_elig_p3, _ = self._resolve_eligible_program_for_cycle(cycle_no, probe_api=True)
                     newly_blocked_p3 = [
                         p for p in self._signal_blocked_details if p not in blocked_before_phase3
                     ]
+                    outcome.effective_researcher_signal = self._get_effective_researcher_signal()
                     if no_elig_p3 or not pre_prog:
                         outcome.program_handle = ""
                         outcome.local_repo = ""
@@ -6464,10 +7290,18 @@ class Autonomous24x7Hunter:
                                         resp_low = resp_blob.lower()
                                         is_antibot = detect_antibot_challenge(resp_blob)
                                         if not is_antibot:
+                                            eff_sig_p5 = self._get_effective_researcher_signal()
                                             sig_reason = detect_signal_or_paused_program(
-                                                sub_res
-                                            ) or detect_signal_or_paused_program(resp_blob)
+                                                sub_res,
+                                                researcher_signal=eff_sig_p5,
+                                            ) or detect_signal_or_paused_program(
+                                                resp_blob,
+                                                researcher_signal=eff_sig_p5,
+                                            )
                                             if sig_reason:
+                                                sig_req, obs_sig = extract_signal_threshold(sub_res)
+                                                if sig_req is None and obs_sig is None:
+                                                    sig_req, obs_sig = extract_signal_threshold(resp_blob)
                                                 outcome.submissions.append(
                                                     {
                                                         "draft_id": d_obj.draft_id,
@@ -6481,6 +7315,8 @@ class Autonomous24x7Hunter:
                                                     d_obj.program_handle,
                                                     reason=sig_reason,
                                                     source="phase5_submit_resp",
+                                                    signal_required=sig_req,
+                                                    researcher_signal=obs_sig,
                                                 )
                                                 self._emit_progress(
                                                     "SIGNAL_BLOCKED",
@@ -6540,9 +7376,13 @@ class Autonomous24x7Hunter:
                                             break
                                 except Exception as sub_exc:
                                     # Check Signal/Paused FIRST before updating cooldown_until / last_error / PAUSED_COOL_OFF
-                                    sig_reason = detect_signal_or_paused_program(sub_exc)
+                                    sig_reason = detect_signal_or_paused_program(
+                                        sub_exc,
+                                        researcher_signal=self._get_effective_researcher_signal(),
+                                    )
                                     err_txt = _extract_payload_or_exc_text(sub_exc)
                                     if sig_reason and not detect_antibot_challenge(err_txt):
+                                        sig_req, obs_sig = extract_signal_threshold(sub_exc)
                                         outcome.submissions.append(
                                             {
                                                 "draft_id": d_obj.draft_id,
@@ -6557,6 +7397,8 @@ class Autonomous24x7Hunter:
                                             d_obj.program_handle,
                                             reason=sig_reason,
                                             source="phase5_submit_exc",
+                                            signal_required=sig_req,
+                                            researcher_signal=obs_sig,
                                         )
                                         self._emit_progress(
                                             "SIGNAL_BLOCKED",
@@ -6861,11 +7703,12 @@ class Autonomous24x7Hunter:
                         else:
                             sleep_sec = self.config.cycle_interval_sec
 
+                keep_running_loop = bool(self.config.never_stop or self.config.signal_rebuild_mode)
                 no_open_progs = res.get("status") == "no_eligible_programs" or (
                     self._has_configured_programs() and not self._get_eligible_open_programs()
                 )
                 if no_open_progs:
-                    if not self.config.never_stop:
+                    if not keep_running_loop:
                         stop_reason = "no_eligible_open_programs"
                         break
                     idle_streak += 1
@@ -6877,13 +7720,16 @@ class Autonomous24x7Hunter:
                         if self.config.cycle_interval_sec > 0.0
                         else 0.0
                     )
+                    reprobe_rem = self._next_signal_reprobe_remaining_sec()
+                    if sleep_sec > 0.0 and reprobe_rem > 0.0:
+                        sleep_sec = min(sleep_sec, max(1.0, reprobe_rem))
                     self._program_eligibility_cache.clear()
                     self._emit_progress(
                         "SLEEPING",
                         (
-                            f"Never-stop mode: no eligible open programs right now "
-                            f"(signal_blocked={self.signal_blocked_programs}); sleeping {sleep_sec:.1f}s "
-                            "before refreshing .env.local and re-probing programs."
+                            f"{'Signal-rebuild' if self.config.signal_rebuild_mode else 'Never-stop'} mode: "
+                            f"no eligible open programs right now (signal_blocked={self.signal_blocked_programs}); "
+                            f"sleeping {sleep_sec:.1f}s before refreshing .env.local, RL sync, and re-probing programs."
                         ),
                         cycle=int(res.get("cycle_number") or cycles_this_run),
                     )
@@ -6911,7 +7757,7 @@ class Autonomous24x7Hunter:
                         or self._signal_blocked_details
                     )
                     if not has_any_repo and not has_other_surface and not pending_or_submitted and has_target_config:
-                        if not self.config.never_stop:
+                        if not keep_running_loop:
                             stop_reason = "no_eligible_targets"
                             break
                         idle_streak += 1
@@ -6923,10 +7769,14 @@ class Autonomous24x7Hunter:
                             if self.config.cycle_interval_sec > 0.0
                             else 0.0
                         )
+                        reprobe_rem = self._next_signal_reprobe_remaining_sec()
+                        if sleep_sec > 0.0 and reprobe_rem > 0.0:
+                            sleep_sec = min(sleep_sec, max(1.0, reprobe_rem))
                         self._emit_progress(
                             "SLEEPING",
                             (
-                                f"Never-stop mode: no eligible target repos/surfaces found right now; "
+                                f"{'Signal-rebuild' if self.config.signal_rebuild_mode else 'Never-stop'} mode: "
+                                f"no eligible target repos/surfaces found right now; "
                                 f"sleeping {sleep_sec:.1f}s before re-checking targets_dir/auto-clone."
                             ),
                             cycle=int(res.get("cycle_number") or cycles_this_run),
@@ -7041,6 +7891,9 @@ class Autonomous24x7Hunter:
             "fallback_programs": self._get_configured_fallback_programs(),
             "auto_rotate_on_signal_block": bool(self.config.auto_rotate_on_signal_block),
             "auto_clone_targets": bool(self.config.auto_clone_targets),
+            "signal_rebuild_mode": bool(self.config.signal_rebuild_mode),
+            "auto_discovered_programs": list(self._auto_discovered_programs),
+            "signal_rebuild": self._build_signal_rebuild_status(),
             "signal_blocked_programs": self.signal_blocked_programs,
             "signal_blocked_details": dict(self._signal_blocked_details),
             "eligible_open_programs": self._get_eligible_open_programs(),
@@ -7068,6 +7921,8 @@ __all__ = [
     "VALID_DELIVERY_MODES",
     "VALID_SUBMISSION_MODES",
     "detect_signal_or_paused_program",
+    "extract_signal_threshold",
+    "inspect_rl_sync_for_signal_recovery",
     "inspect_rl_sync_for_violations",
     "plan_adaptive_project_flags",
     "validate_github_clone_url",

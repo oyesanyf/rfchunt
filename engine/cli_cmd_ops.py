@@ -2498,6 +2498,17 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
 
     raw_auto_rotate = getattr(args, "auto_rotate_on_signal_block", None)
     auto_rotate_on_signal_block = True if raw_auto_rotate is None else bool(raw_auto_rotate)
+    signal_rebuild_mode = bool(getattr(args, "signal_rebuild_mode", False))
+    auto_discover_unblocked_programs = bool(
+        getattr(args, "auto_discover_unblocked_programs", False) or signal_rebuild_mode
+    )
+    eligibility_db_path = getattr(args, "eligibility_db", None)
+    raw_res_sig = getattr(args, "researcher_signal", None)
+    researcher_signal = None if raw_res_sig is None else float(raw_res_sig)
+    raw_reprobe_sec = getattr(args, "signal_block_reprobe_sec", None)
+    signal_block_reprobe_sec = 3600.0 if raw_reprobe_sec is None else max(0.0, float(raw_reprobe_sec))
+    raw_auto_unblock_rl = getattr(args, "auto_unblock_on_rl_triage", None)
+    auto_unblock_on_rl_triage = True if raw_auto_unblock_rl is None else bool(raw_auto_unblock_rl)
     auto_clone_targets = bool(getattr(args, "auto_clone_targets", False))
     env_local_path = getattr(args, "env_local", None)
 
@@ -2594,6 +2605,12 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         programs=programs,
         fallback_programs=fallback_programs,
         auto_rotate_on_signal_block=auto_rotate_on_signal_block,
+        signal_rebuild_mode=signal_rebuild_mode,
+        auto_discover_unblocked_programs=auto_discover_unblocked_programs,
+        eligibility_db_path=eligibility_db_path,
+        researcher_signal=researcher_signal,
+        signal_block_reprobe_sec=signal_block_reprobe_sec,
+        auto_unblock_on_rl_triage=auto_unblock_on_rl_triage,
         auto_clone_targets=auto_clone_targets,
         env_local_path=env_local_path,
         local_repos=local_repos,
@@ -2730,9 +2747,12 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
             f"| fast_race={result.get('fast_race_mode', True)} | mid_cycle_post={result.get('post_immediately_mid_cycle', True)} "
             f"| auto_triage={result.get('enable_auto_triage', True)} | h1_api_creds={result.get('hackerone_api_credentials_configured', False)}"
         )
+        sr_info = result.get("signal_rebuild") or {}
         print(
             f"  Failover / Clone   : fallback={result.get('fallback_programs') or ['none']} "
             f"| auto_rotate_signal={result.get('auto_rotate_on_signal_block', True)} "
+            f"| signal_rebuild={sr_info.get('signal_rebuild_mode', False)} "
+            f"(reprobe_sec={sr_info.get('signal_block_reprobe_sec', 3600.0)}, rl_recovery={sr_info.get('auto_unblock_on_rl_triage', True)}, signal={sr_info.get('effective_researcher_signal')}) "
             f"| auto_clone={result.get('auto_clone_targets', False)} "
             f"| signal_blocked={result.get('signal_blocked_programs') or ['none']} "
             f"| eligible_open={result.get('eligible_open_programs') or ['none']}"

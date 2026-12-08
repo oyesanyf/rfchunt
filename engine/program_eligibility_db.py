@@ -362,6 +362,21 @@ def parse_scope_prose_metadata(
         in_scope_repos.append("https://github.com/rails/rails")
     elif h_low == "ruby" and "https://github.com/ruby/ruby" not in in_scope_repos:
         in_scope_repos.append("https://github.com/ruby/ruby")
+    elif h_low == "aws_vdp":
+        for slug in (
+            "aws/s2n-tls",
+            "aws/s2n-quic",
+            "aws/aws-sdk",
+            "aws/aws-cli",
+            "aws/aws-cdk",
+            "aws/amazon-vpc-cni-k8s",
+            "aws/amazon-ecs-cli",
+            "aws/amazon-ecs-agent",
+            "amazonlinux/amazon-linux-2023",
+        ):
+            u = f"https://github.com/{slug}"
+            if u not in in_scope_repos:
+                in_scope_repos.append(u)
 
     source_repo_count = len(in_scope_repos)
     if source_repo_count == 0 and "github.com/" in low:
@@ -1345,6 +1360,13 @@ class ProgramEligibilityDB:
                 "VDP (Fast Signal): 96% response efficiency, ~15h first response, source code under https://github.com/rails (non-monetary post-Mar 2026 IBB)",
                 "Verified UNLOCKED on /reports/new (96% response efficiency, fastest Signal lift).",
             ),
+            (
+                "aws_vdp",
+                0,
+                0,
+                "VDP (Fast Signal + Amazon CNA CVE/GHSA): 52% response efficiency, 658 resolved, github.com/aws/s2n-tls, github.com/aws/s2n-quic, github.com/aws/aws-sdk, github.com/aws/aws-cli, github.com/aws/aws-cdk, github.com/aws/amazon-vpc-cni-k8s, github.com/aws/amazon-ecs-cli, github.com/aws/amazon-ecs-agent, github.com/amazonlinux/amazon-linux-2023",
+                "Verified UNLOCKED VDP on /reports/new (open-source AWS repos, Reputation/Signal + CVE/GHSA).",
+            ),
         )
         for handle, bmin, bmax, scope, notes in unlocked_entries:
             self.upsert(
@@ -1416,7 +1438,6 @@ class ProgramEligibilityDB:
             ("nextcloud", 1.0),
             ("deriv", 2.0),
             ("wordpress", 1.0),
-            ("ibb", 1.0),
             ("discourse", 0.0),
             ("coinmate", 0.0),
             ("nintendo", 0.0),
@@ -1522,6 +1543,14 @@ class ProgramEligibilityDB:
             ("marriott", 1.0),
             ("hyatt", 1.0),
             ("toyota", 0.0),
+            ("redis-vdp", 1.0),
+            ("openmage", 0.0),
+            ("phpbb", 1.0),
+            ("defectdojo", 1.0),
+            ("solidus", 0.0),
+            ("weblate", 0.0),
+            ("pagerduty", 0.0),
+            ("arkadiyt-projects", 0.0),
         )
         for handle, sig in blocked_signal:
             self.upsert(
@@ -1546,6 +1575,7 @@ class ProgramEligibilityDB:
             "pyca",
             "mariadb",
             "klarna",
+            "ibb",
         ):
             self.upsert(handle, "PAUSED", submission_state="paused", notes="Program currently paused on HackerOne.", now=now)
 

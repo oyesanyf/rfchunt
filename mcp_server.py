@@ -2165,6 +2165,12 @@ class TerminatorMCPServer:
                         "targets_dir": {"type": "string", "description": "Parent directory containing cloned target repositories to auto-discover and rotate intelligently"},
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
                         "fallback_programs": {"type": "array", "items": {"type": "string"}, "description": "Fallback HackerOne program handles if primary programs are Signal-blocked or paused"},
+                        "signal_rebuild_mode": {"type": "boolean", "default": False, "description": "Auto-discover Signal-unblocked OSS/fast-Signal HackerOne programs, keep creating clean local drafts without exiting, and automatically re-probe blocked programs on TTL/RL triage recovery"},
+                        "auto_discover_unblocked_programs": {"type": "boolean", "default": False, "description": "Auto-discover Signal-unblocked fallback programs via ProgramEligibilityDB, ticket store, and live HackerOne API when configured programs are Signal-blocked"},
+                        "eligibility_db_path": {"type": "string", "description": "Optional SQLite ProgramEligibilityDB path used for Signal-rebuild pre-flight and auto-discovery"},
+                        "researcher_signal": {"type": "number", "description": "Optional current researcher HackerOne Signal score used to pre-flight skip higher-threshold programs"},
+                        "signal_block_reprobe_sec": {"type": "number", "default": 3600.0, "description": "Seconds before Signal-blocked programs expire and are automatically re-probed (0 disables TTL expiry)"},
+                        "auto_unblock_on_rl_triage": {"type": "boolean", "default": True, "description": "Automatically re-probe Signal-blocked programs when Gmail HackerOne RL sync sees newly triaged/resolved/bounty outcomes"},
                         "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
@@ -2232,6 +2238,12 @@ class TerminatorMCPServer:
                         "targets_dir": {"type": "string", "description": "Parent directory containing cloned target repositories to auto-discover and rotate intelligently"},
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to rotate"},
                         "fallback_programs": {"type": "array", "items": {"type": "string"}, "description": "Fallback HackerOne program handles if primary programs are Signal-blocked or paused"},
+                        "signal_rebuild_mode": {"type": "boolean", "default": False, "description": "Auto-discover Signal-unblocked OSS/fast-Signal HackerOne programs, keep creating clean local drafts without exiting, and automatically re-probe blocked programs on TTL/RL triage recovery"},
+                        "auto_discover_unblocked_programs": {"type": "boolean", "default": False, "description": "Auto-discover Signal-unblocked fallback programs via ProgramEligibilityDB, ticket store, and live HackerOne API when configured programs are Signal-blocked"},
+                        "eligibility_db_path": {"type": "string", "description": "Optional SQLite ProgramEligibilityDB path used for Signal-rebuild pre-flight and auto-discovery"},
+                        "researcher_signal": {"type": "number", "description": "Optional current researcher HackerOne Signal score used to pre-flight skip higher-threshold programs"},
+                        "signal_block_reprobe_sec": {"type": "number", "default": 3600.0, "description": "Seconds before Signal-blocked programs expire and are automatically re-probed (0 disables TTL expiry)"},
+                        "auto_unblock_on_rl_triage": {"type": "boolean", "default": True, "description": "Automatically re-probe Signal-blocked programs when Gmail HackerOne RL sync sees newly triaged/resolved/bounty outcomes"},
                         "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
@@ -5939,6 +5951,16 @@ class TerminatorMCPServer:
         adaptive_project_flags = bool(self._parse_strict_bool(args, "adaptive_project_flags", True))
         enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
         auto_clone_targets = bool(self._parse_strict_bool(args, "auto_clone_targets", False))
+        signal_rebuild_mode = bool(self._parse_strict_bool(args, "signal_rebuild_mode", False))
+        auto_discover_unblocked_programs = bool(
+            self._parse_strict_bool(args, "auto_discover_unblocked_programs", False) or signal_rebuild_mode
+        )
+        elig_db_arg = self._parse_strict_str(args, "eligibility_db_path", None, allow_empty=True) or None
+        eligibility_db_path = os.path.abspath(elig_db_arg) if elig_db_arg else None
+        researcher_signal = self._parse_strict_float(args, "researcher_signal", None)
+        raw_reprobe_sec = self._parse_strict_float(args, "signal_block_reprobe_sec", 3600.0, min_val=0.0)
+        signal_block_reprobe_sec = 3600.0 if raw_reprobe_sec is None else float(raw_reprobe_sec)
+        auto_unblock_on_rl_triage = bool(self._parse_strict_bool(args, "auto_unblock_on_rl_triage", True))
         raw_fb_progs = args.get("fallback_programs")
         fallback_programs: List[str] = []
         if isinstance(raw_fb_progs, str):
@@ -6027,6 +6049,12 @@ class TerminatorMCPServer:
             hackerone_output_dir=str(out_base / "hackerone"),
             programs=programs,
             fallback_programs=fallback_programs,
+            signal_rebuild_mode=signal_rebuild_mode,
+            auto_discover_unblocked_programs=auto_discover_unblocked_programs,
+            eligibility_db_path=eligibility_db_path,
+            researcher_signal=researcher_signal,
+            signal_block_reprobe_sec=signal_block_reprobe_sec,
+            auto_unblock_on_rl_triage=auto_unblock_on_rl_triage,
             auto_clone_targets=auto_clone_targets,
             local_repos=local_repos,
             targets_dir=targets_dir,

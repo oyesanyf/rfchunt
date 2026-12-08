@@ -158,6 +158,72 @@ HACKERONE_ANTIBOT_CHALLENGE_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"complete\s+the\s+(?:security|captcha)\s+check", re.IGNORECASE),
 )
 
+# Read-only detection of HackerOne Signal Requirement & trial-report exhaustion modals
+HACKERONE_SIGNAL_MODAL_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"has\s+a\s+signal\s+requirement\s+that\s+you\s+currently\s+do\s+not\s+meet", re.IGNORECASE),
+    re.compile(r"do\s+not\s+meet\s+(?:the\s+|this\s+program'?s\s+)?signal\s+requirement", re.IGNORECASE),
+    re.compile(r"your\s+signal\s+(?:is\s+too\s+low|does\s+not\s+meet)", re.IGNORECASE),
+    re.compile(r"requires\s+a\s+minimum\s+signal", re.IGNORECASE),
+    re.compile(r"\bsignal\s+required\s*:\s*[-+]?\d+(?:\.\d+)?", re.IGNORECASE),
+    re.compile(r"\bno\s+trial\s+reports\s+left\b", re.IGNORECASE),
+)
+_SIGNAL_REQUIRED_VALUE_RX = re.compile(
+    r"(?:signal\s+required\s*:|minimum\s+signal(?:\s+of|\s+requirement)?\s*:?|signal\s+requirement(?:\s+of)?\s*:?)\s*([-+]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_RESEARCHER_SIGNAL_VALUE_RX = re.compile(
+    r"your\s+(?:past[- ]year\s+)?signal\s*:\s*([-+]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_NO_TRIAL_REPORTS_RX = re.compile(
+    r"\bno\s+trial\s+reports\s+left\b|\b0\s+trial\s+reports?\s+(?:left|remaining)\b|\btrial\s+reports?\s+(?:exhausted|used\s+up)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_signal_requirement_modal(page_text: str) -> Optional[Dict[str, Any]]:
+    """
+    Read-only detector for HackerOne Signal Requirement and trial-report exhaustion modals
+    on `/reports/new` (e.g., '<Program> has a Signal Requirement that you currently do not meet.',
+    'Signal Required: 1.0', 'Your past-year Signal: -3.00', 'No trial reports left').
+    Returns structured metadata when detected, or None. Never attempts to bypass platform gates.
+    """
+    text = str(page_text or "")
+    if not text:
+        return None
+    matched_span: Optional[re.Match[str]] = None
+    for rx in HACKERONE_SIGNAL_MODAL_PATTERNS:
+        m = rx.search(text)
+        if m:
+            matched_span = m
+            break
+    if matched_span is None:
+        return None
+    sig_req: Optional[float] = None
+    m_req = _SIGNAL_REQUIRED_VALUE_RX.search(text)
+    if m_req:
+        try:
+            sig_req = float(m_req.group(1))
+        except (TypeError, ValueError):
+            sig_req = None
+    res_sig: Optional[float] = None
+    m_res = _RESEARCHER_SIGNAL_VALUE_RX.search(text)
+    if m_res:
+        try:
+            res_sig = float(m_res.group(1))
+        except (TypeError, ValueError):
+            res_sig = None
+    start = max(0, matched_span.start() - 30)
+    end = min(len(text), matched_span.end() + 90)
+    return {
+        "blocked": True,
+        "reason": "signal_requirement_not_met",
+        "signal_required": sig_req,
+        "researcher_signal": res_sig,
+        "no_trial_reports_left": bool(_NO_TRIAL_REPORTS_RX.search(text)),
+        "snippet": " ".join(text[start:end].split()),
+    }
+
 _OEM_HARDWARE_PROGRAM_HINTS: Tuple[str, ...] = (
     "oppo",
     "qualcomm",
@@ -736,8 +802,20 @@ def extract_unlocked_programs_and_repos_from_page_data(
             except (TypeError, ValueError):
                 sig_req = None
 
+        sig_modal = detect_signal_requirement_modal(policy_text)
+        if sig_req is None and sig_modal is not None and sig_modal.get("signal_required") is not None:
+            sig_req = float(sig_modal["signal_required"])
+        if signal_score is None and sig_modal is not None and sig_modal.get("researcher_signal") is not None:
+            signal_score = float(sig_modal["researcher_signal"])
+            if elig_db is not None:
+                elig_db.update_account_state(
+                    signal_established=(signal_score >= 0.0),
+                    signal_score=signal_score,
+                    trial_reports_remaining=(0 if sig_modal.get("no_trial_reports_left") else None),
+                )
+
         low_policy = policy_text.lower()
-        explicit_signal_blocked = bool(card.get("signal_blocked", False)) or (
+        explicit_signal_blocked = bool(card.get("signal_blocked", False)) or (sig_modal is not None) or (
             "your signal is too low" in low_policy
             or "requires a minimum signal" in low_policy
             or "do not meet the signal requirement" in low_policy
@@ -1282,6 +1360,8 @@ class HackerOneCampaign:
     policy_text: str = ""
     policy_rules: Optional[Dict[str, Any]] = None
     source: str = "directory"
+    minimum_signal: Optional[float] = None
+    offers_thanks: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -2205,6 +2285,17 @@ class HackerOneApiClient:
                     continue
                 if q_low and q_low not in handle.lower() and q_low not in name.lower():
                     continue
+                raw_min_sig = (
+                    attrs.get("minimum_signal")
+                    if attrs.get("minimum_signal") is not None
+                    else attrs.get("signal_requirement")
+                )
+                min_sig_val: Optional[float] = None
+                if raw_min_sig is not None and not isinstance(raw_min_sig, bool):
+                    try:
+                        min_sig_val = float(raw_min_sig)
+                    except (TypeError, ValueError):
+                        min_sig_val = None
                 out.append(
                     HackerOneCampaign(
                         handle=handle.lower(),
@@ -2215,6 +2306,8 @@ class HackerOneApiClient:
                         state=str(attrs.get("state") or "public_mode"),
                         submission_state=str(attrs.get("submission_state") or "open"),
                         source="hackerone_api_v1",
+                        minimum_signal=min_sig_val,
+                        offers_thanks=bool(attrs.get("offers_thanks", True)),
                     )
                 )
                 if len(out) >= target_cap:
@@ -2262,6 +2355,18 @@ class HackerOneApiClient:
             structured_scopes=scope_items,
             researcher_username=eff_user,
         )
+        raw_min_sig = (
+            attrs.get("minimum_signal")
+            if attrs.get("minimum_signal") is not None
+            else attrs.get("signal_requirement")
+        )
+        min_sig_val: Optional[float] = None
+        if raw_min_sig is not None and not isinstance(raw_min_sig, bool):
+            try:
+                min_sig_val = float(raw_min_sig)
+            except (TypeError, ValueError):
+                min_sig_val = None
+
         camp = HackerOneCampaign(
             handle=clean_handle,
             name=str(attrs.get("name") or clean_handle),
@@ -2275,14 +2380,28 @@ class HackerOneApiClient:
             policy_text=policy_text[:12_000],
             policy_rules=rules.to_dict(),
             source="hackerone_api_v1",
+            minimum_signal=min_sig_val,
+            offers_thanks=bool(attrs.get("offers_thanks", True)),
         )
         if eligibility_db is not None:
             sub_state = camp.submission_state.lower()
-            status = "UNLOCKED" if sub_state == "open" else "PAUSED"
+            acct_sig: Optional[float] = None
+            try:
+                acct_st = eligibility_db.get_account_state()
+                acct_sig = getattr(acct_st, "signal_score", None)
+            except Exception:
+                acct_sig = None
+            if sub_state != "open":
+                status = "PAUSED"
+            elif min_sig_val is not None and acct_sig is not None and float(acct_sig) < min_sig_val:
+                status = "BLOCKED_SIGNAL"
+            else:
+                status = "UNLOCKED"
             resp_eff = attrs.get("response_efficiency_percentage")
             eligibility_db.upsert(
                 clean_handle,
                 status,
+                signal_required=min_sig_val,
                 submit_url=camp.submit_url,
                 scope_summary=", ".join(in_scope[:10]),
                 notes=f"Synced from HackerOne API v1 (state={camp.state}, submission_state={camp.submission_state}).",
@@ -3481,6 +3600,7 @@ class HackerOneComputerUsePorter:
         draft_saved = False
         final_url = validated_submit_url
         auth_blocked = False
+        signal_modal_info: Optional[Dict[str, Any]] = None
         connection_mode = "cdp" if cdp_reachable else "persistent_profile"
 
         with sync_playwright() as p:
@@ -3503,13 +3623,15 @@ class HackerOneComputerUsePorter:
                 page.goto(validated_submit_url, wait_until="domcontentloaded", timeout=30_000)
                 page.wait_for_timeout(1500)
                 cur_url = (page.url or "").lower()
-                page_text_low = ""
+                page_text_raw = ""
                 try:
-                    page_text_low = (page.inner_text("body") or "")[:4000].lower()
+                    page_text_raw = (page.inner_text("body") or "")[:4000]
                 except Exception:
-                    page_text_low = ""
+                    page_text_raw = ""
+                page_text_low = page_text_raw.lower()
+                signal_modal_info = detect_signal_requirement_modal(page_text_raw)
 
-                # Strictly stop on login, 2FA, or CAPTCHA/Turnstile — NEVER attempt bypass
+                # Strictly stop on login, 2FA, CAPTCHA/Turnstile, or Signal Requirement modal — NEVER attempt bypass
                 if (
                     "/users/sign_in" in cur_url
                     or "verify you are human" in page_text_low
@@ -3517,6 +3639,8 @@ class HackerOneComputerUsePorter:
                     or "two-factor authentication" in page_text_low
                 ):
                     auth_blocked = True
+                    final_url = page.url or validated_submit_url
+                elif signal_modal_info is not None:
                     final_url = page.url or validated_submit_url
                 else:
                     selector_map = (
@@ -3580,6 +3704,22 @@ class HackerOneComputerUsePorter:
                 "draft_saved": False,
                 "markdown_path": draft.markdown_path,
                 "note": "Sign into HackerOne or complete the human check in your browser once, then re-run.",
+            }
+
+        if signal_modal_info is not None:
+            return {
+                **base_meta,
+                "status": "blocked_by_signal_requirement",
+                "connection_mode": connection_mode,
+                "draft_url": final_url,
+                "filled_fields": [],
+                "draft_saved": False,
+                "signal_requirement": signal_modal_info,
+                "markdown_path": draft.markdown_path,
+                "note": (
+                    "Program enforces a Signal Requirement modal (or no trial reports left). "
+                    "Local draft is preserved; rotate to Signal-unblocked programs to rebuild Signal."
+                ),
             }
 
         return {
@@ -3970,7 +4110,13 @@ class HackerOneComputerUsePorter:
                                 for v in re.findall(r"\$\s*([0-9][0-9,]{1,6})", p_body)
                                 if v.replace(",", "").isdigit()
                             ]
-                            sig_match = re.search(r"signal\s*(?:of|>=|requirement)?\s*(-?\d+(?:\.\d+)?)", p_body, re.IGNORECASE)
+                            sig_modal = detect_signal_requirement_modal(p_body)
+                            sig_match = re.search(r"signal\s*(?:of|>=|requirement|required\s*:)?\s*(-?\d+(?:\.\d+)?)", p_body, re.IGNORECASE)
+                            parsed_sig_req = (
+                                sig_modal.get("signal_required")
+                                if (sig_modal is not None and sig_modal.get("signal_required") is not None)
+                                else (float(sig_match.group(1)) if sig_match else None)
+                            )
                             program_cards.append(
                                 {
                                     "handle": handle,
@@ -3980,9 +4126,10 @@ class HackerOneComputerUsePorter:
                                     "response_efficiency_pct": float(eff_match.group(1)) if eff_match else None,
                                     "bounty_min_usd": min(bounty_vals) if bounty_vals else None,
                                     "bounty_max_usd": max(bounty_vals) if bounty_vals else None,
-                                    "signal_required": float(sig_match.group(1)) if sig_match else None,
+                                    "signal_required": parsed_sig_req,
                                     "signal_blocked": (
-                                        "your signal is too low" in p_body.lower()
+                                        sig_modal is not None
+                                        or "your signal is too low" in p_body.lower()
                                         or "do not meet the signal requirement" in p_body.lower()
                                     ),
                                     "submit_url": f"{HACKERONE_BASE_URL}/{handle}/reports/new",
