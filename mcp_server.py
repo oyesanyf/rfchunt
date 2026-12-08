@@ -2650,6 +2650,27 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "autoresearch_detector_ratchet",
+                "description": (
+                    "[Autoresearch Static Structural Detector Ratchet] Evolves declarative StructuralTemplateSpec "
+                    "rules locally against Suite A adversarial false claims and Suite B CVE_PATCHED_PAIRS "
+                    "under the Zero-False-Promotion Law (false_promotion_rate == 0.0, patched_fp == 0)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "max_iterations": {"type": "integer", "minimum": 0, "maximum": 100, "default": 6},
+                        "budget_secs": {"type": "number", "minimum": 1.0, "maximum": 600.0, "default": 45.0},
+                        "output_dir": {"type": "string", "default": "runs/autoresearch"},
+                        "rules_path": {"type": "string"},
+                        "use_llm": {"type": "boolean", "default": False},
+                        "seed": {"type": "integer", "default": 42},
+                        "update_rules": {"type": "boolean"},
+                        "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -5908,6 +5929,55 @@ class TerminatorMCPServer:
                     allow_directory=False,
                 )
             return BugBountyMCPServer()._dispatch_tool(bridge_map[name], forwarded_args)
+
+        elif name == "autoresearch_detector_ratchet":
+            self._reject_shell_execution(args)
+            from engine.autoresearch_detector_ratchet import (
+                DEFAULT_RULES_PATH,
+                StructuralRulePack,
+                run_autoresearch_detector_ratchet,
+            )
+
+            max_iters = self._parse_strict_int(args, "max_iterations", 6, min_val=0, max_val=100)
+            budget_secs = self._parse_strict_float(args, "budget_secs", 45.0, min_val=1.0, max_val=600.0)
+            out_dir = self._parse_strict_str(args, "output_dir", "runs/autoresearch") or "runs/autoresearch"
+            rules_arg = self._parse_strict_str(args, "rules_path", None, allow_empty=False)
+            use_llm = bool(self._parse_strict_bool(args, "use_llm", False))
+            seed = self._parse_strict_int(args, "seed", 42, min_val=0, max_val=2**31 - 1)
+            update_rules = self._parse_strict_bool(args, "update_rules", None)
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
+
+            out_base = self._resolve_reports_base(out_dir)
+            rules_path = Path(rules_arg) if rules_arg else DEFAULT_RULES_PATH
+            if not rules_path.is_absolute():
+                rules_path = (Path(__file__).resolve().parent / rules_path).resolve(strict=False)
+
+            if dry_run:
+                pack = StructuralRulePack.load(rules_path)
+                valid, errs = pack.validate()
+                return {
+                    "status": "dry_run_autoresearch_ready",
+                    "dry_run": True,
+                    "rules_path": str(rules_path),
+                    "rules_count": len(pack.rules),
+                    "rules_valid": valid,
+                    "validation_errors": errs,
+                    "output_dir": str(out_base),
+                    "max_iterations": int(max_iters if max_iters is not None else 6),
+                    "budget_secs": float(budget_secs if budget_secs is not None else 45.0),
+                    "use_llm": use_llm,
+                    "seed": int(seed if seed is not None else 42),
+                }
+
+            return run_autoresearch_detector_ratchet(
+                rules_path=rules_path,
+                output_dir=out_base,
+                max_iterations=int(max_iters if max_iters is not None else 6),
+                max_total_wall_secs=float(budget_secs if budget_secs is not None else 45.0),
+                use_llm=use_llm,
+                seed=int(seed if seed is not None else 42),
+                update_rules=update_rules,
+            )
 
         raise ValueError(f"Unknown tool: {name}")
 

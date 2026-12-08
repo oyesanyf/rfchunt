@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import ast
 from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 STRUCTURAL_TEMPLATE_IDS: Tuple[str, ...] = (
     "SOURCE_TO_SINK_TAINT",
@@ -61,6 +63,7 @@ _CWE_TO_TEMPLATE: Dict[str, str] = {
     "CWE-190": "UNSAFE_CAPABILITY_OR_CONFIG",
     "CWE-829": "UNSAFE_CAPABILITY_OR_CONFIG",
     "CWE-798": "UNSAFE_CAPABILITY_OR_CONFIG",
+    "CWE-1284": "UNSAFE_CAPABILITY_OR_CONFIG",
 }
 
 
@@ -537,3 +540,93 @@ def build_structural_template_spec(
         adversarial_comment_test_hits=len(adv_matches),
         self_test_precision=precision,
     )
+
+
+def load_structural_rules_pack(
+    rules_path: Union[str, Path],
+) -> List[StructuralTemplateSpec]:
+    """
+    Loads a declarative JSON rule pack (e.g. `rules/autoresearch_structural_rules.json`)
+    into verified `StructuralTemplateSpec` instances. Disabled rules (`enabled: false`)
+    are skipped. Self-test fixtures (`self_tests.positive`, `negative`, `adversarial_comment`)
+    are executed when present to populate `self_test_*` telemetry.
+    """
+    path = Path(rules_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    entries = raw.get("rules", []) if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        raise ValueError(f"Invalid structural rules pack structure in {path}")
+
+    specs: List[StructuralTemplateSpec] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        if item.get("enabled", True) is False:
+            continue
+        cwe_id = str(item.get("cwe_id") or "CWE-20").strip().upper()
+        tid = str(item.get("template_id") or infer_structural_template_id(cwe_id)).strip()
+        sources = tuple(str(p) for p in (item.get("source_patterns") or []) if str(p))
+        sinks = tuple(str(p) for p in (item.get("sink_patterns") or []) if str(p))
+        guards = tuple(str(p) for p in (item.get("guard_patterns") or []) if str(p))
+
+        provisional = StructuralTemplateSpec(
+            template_id=tid,
+            cwe_id=cwe_id,
+            source_patterns=sources,
+            sink_patterns=sinks,
+            guard_patterns=guards,
+        )
+        self_tests = item.get("self_tests") or {}
+        if isinstance(self_tests, dict) and any(
+            k in self_tests for k in ("positive", "negative", "adversarial_comment")
+        ):
+            pos_code = str(self_tests.get("positive") or "")
+            neg_code = str(self_tests.get("negative") or "")
+            adv_code = str(self_tests.get("adversarial_comment") or "")
+            pos_hits = len(execute_structural_template(pos_code, ".py", provisional)) if pos_code else 0
+            neg_hits = len(execute_structural_template(neg_code, ".py", provisional)) if neg_code else 0
+            adv_hits = len(execute_structural_template(adv_code, ".py", provisional)) if adv_code else 0
+            passed = pos_hits >= 1 and neg_hits == 0 and adv_hits == 0
+            total_fp = neg_hits + adv_hits
+            precision = round(pos_hits / float(pos_hits + total_fp), 4) if (pos_hits + total_fp) > 0 else 0.0
+            spec = StructuralTemplateSpec(
+                template_id=tid,
+                cwe_id=cwe_id,
+                source_patterns=sources,
+                sink_patterns=sinks,
+                guard_patterns=guards,
+                self_test_passed=passed,
+                positive_test_hits=pos_hits,
+                negative_test_hits=neg_hits,
+                adversarial_comment_test_hits=adv_hits,
+                self_test_precision=precision,
+            )
+        else:
+            spec = provisional
+        specs.append(spec)
+    return specs
+
+
+def evaluate_rules_pack(
+    rules_or_path: Union[str, Path, Sequence[StructuralTemplateSpec]],
+    content: str,
+    ext: str = ".py",
+    *,
+    cwe_filter: Optional[str] = None,
+) -> List[StructuralMatch]:
+    """
+    Executes all matching `StructuralTemplateSpec` rules from a loaded list or JSON pack
+    path against `content`, optionally filtered to a specific `cwe_filter`.
+    """
+    if isinstance(rules_or_path, (str, Path)):
+        specs = load_structural_rules_pack(rules_or_path)
+    else:
+        specs = list(rules_or_path)
+
+    target_cwe = cwe_filter.strip().upper() if cwe_filter else None
+    all_matches: List[StructuralMatch] = []
+    for spec in specs:
+        if target_cwe and spec.cwe_id.strip().upper() != target_cwe:
+            continue
+        all_matches.extend(execute_structural_template(content, ext, spec))
+    return all_matches
