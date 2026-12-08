@@ -36,6 +36,7 @@ import z3
 from engine.ensemble_orchestrator import EngineFinding
 from engine.execution_policy import sanitize_for_llm_prompt, validate_llm_json_response
 from engine.gha_llm_verifier import resolve_gha_llm_backend
+from engine.z3_lock import with_z3_lock
 from model_adapter import ModelFusionAdapter
 
 # ---------------------------------------------------------------------------
@@ -1530,6 +1531,7 @@ def _is_privileged_scope(scope_name: str) -> bool:
     return any(tok in _PRIVILEGED_ROLE_TOKENS for tok in tokens)
 
 
+@with_z3_lock
 def verify_openapi_invariants(
     spec_or_ir: Union[OpenApiModelIR, str, Path, Dict[str, Any]],
     *,
@@ -2315,6 +2317,7 @@ def _encode_iam_conditions(
     return z3.And(clauses) if clauses else z3.BoolVal(True, ctx=ctx)
 
 
+@with_z3_lock
 def verify_iam_invariants(
     policy_or_ir: Union[IamPolicyIR, str, Path, Dict[str, Any]],
     *,
@@ -2884,6 +2887,7 @@ def verify_iam_invariants(
 # ---------------------------------------------------------------------------
 
 
+@with_z3_lock
 def verify_state_machine_invariants(
     sm_or_ir: Union[StateMachineIR, str, Path, Dict[str, Any]],
     *,

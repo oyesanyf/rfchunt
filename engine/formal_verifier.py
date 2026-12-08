@@ -36,6 +36,8 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from engine.z3_lock import with_z3_lock
+
 logger = logging.getLogger("rfchunt.formal")
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -209,6 +211,7 @@ class Z3FormalVerifier:
             return False
 
     @classmethod
+    @with_z3_lock
     def verify_target(cls, target_path: str) -> Dict[str, Any]:
         t0 = time.monotonic()
         root = Path(target_path).resolve()
@@ -253,6 +256,7 @@ class Z3FormalVerifier:
         }
 
     @classmethod
+    @with_z3_lock
     def _check_rbac_and_policies(
         cls,
         root: Path,
@@ -363,6 +367,7 @@ class Z3FormalVerifier:
         return results
 
     @classmethod
+    @with_z3_lock
     def _check_http_framing_invariants(
         cls,
         root: Path,
@@ -420,6 +425,7 @@ class Z3FormalVerifier:
         return results
 
     @classmethod
+    @with_z3_lock
     def _check_numeric_bounds(
         cls,
         root: Path,
@@ -504,6 +510,7 @@ class Z3FormalVerifier:
         return results
 
     @classmethod
+    @with_z3_lock
     def _check_ssrf_scope_disjointness(cls, root: Path, has_z3: bool) -> FormalCheckResult:
         t0 = time.monotonic()
         if has_z3:
@@ -545,6 +552,7 @@ class Z3FormalVerifier:
         )
 
     @classmethod
+    @with_z3_lock
     def _check_lattice_and_zero_skip(cls, root: Path, has_z3: bool) -> FormalCheckResult:
         t0 = time.monotonic()
         if has_z3:
