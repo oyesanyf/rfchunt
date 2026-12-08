@@ -1132,3 +1132,481 @@ class TestTier5Gap08Gap09Regressions:
         assert "http://127.0.0.1:8080" in render_ensemble_markdown(rep_plain)
 
 
+class TestTier5Gap10Regressions:
+    def test_gap10_direct_evaluate_lean_domains_honors_metadata_status_parity(
+        self, tmp_path: Path
+    ) -> None:
+        from engine.ensemble_orchestrator import EngineFinding, EnsembleOrchestrator
+        from engine.lean_formal_verifier import evaluate_lean_domains
+
+        repo = tmp_path / "gap10_repo"
+        repo.mkdir()
+        (repo / "policy.yaml").write_text("shellExec: deny\n", encoding="utf-8")
+
+        # 1. EngineFinding with MEDIUM severity + metadata={"status": "passed"} -> 0 violations
+        f_med_passed = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-PASS-02",
+            title="PolicyGuard out_of_scope denied",
+            file_path="policy.yaml",
+            line=2,
+            cwe="CWE-862",
+            severity="MEDIUM",
+            confidence=0.5,
+            summary="Blocked out_of_scope probe",
+            confirmed=True,
+            metadata={"status": "passed"},
+        )
+        dom_med = evaluate_lean_domains([f_med_passed])
+        assert dom_med.violations_count == 0
+        assert dom_med.status == "passed"
+
+        # 2. Equivalent dict with MEDIUM severity + metadata={"status": "passed"} -> 0 violations
+        d_med_passed = {
+            "engine": "policy_checker",
+            "rule_id": "POL-PASS-02",
+            "title": "PolicyGuard out_of_scope denied",
+            "file_path": "policy.yaml",
+            "line": 2,
+            "cwe": "CWE-862",
+            "severity": "MEDIUM",
+            "confidence": 0.5,
+            "summary": "Blocked out_of_scope probe",
+            "confirmed": True,
+            "metadata": {"status": "passed"},
+        }
+        dom_dict = evaluate_lean_domains([d_med_passed])
+        assert dom_dict.violations_count == 0
+        assert dom_dict.status == "passed"
+
+        # 3. EngineFinding with HIGH severity + metadata={"status": "blocked"} -> 0 violations
+        f_high_blocked = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-BLOCK-03",
+            title="PolicyGuard shellExec blocked",
+            file_path="policy.yaml",
+            line=3,
+            cwe="CWE-862",
+            severity="HIGH",
+            confidence=0.8,
+            summary="Host shellExec prevented by policy guard",
+            confirmed=True,
+            metadata={"status": "blocked"},
+        )
+        dom_blocked = evaluate_lean_domains([f_high_blocked])
+        assert dom_blocked.violations_count == 0
+        assert dom_blocked.status == "passed"
+
+        # Parity with EnsembleOrchestrator across embedded/standard modes
+        for emb in (True, False):
+            rep = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=[f_med_passed, f_high_blocked],
+                out_dir=str(tmp_path / f"gap10_out_{emb}"),
+            )
+            assert rep.lean_verification.get("violations_count") == 0
+            assert rep.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 0
+
+        # 4. Active unpassed EngineFinding still triggers PolicyGuard counterexample
+        f_high_active = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-ACTIVE-04",
+            title="PolicyGuard shellExec bypass",
+            file_path="policy.yaml",
+            line=4,
+            cwe="CWE-862",
+            severity="HIGH",
+            confidence=0.9,
+            summary="Active shellExec violation",
+            confirmed=True,
+            metadata={},
+        )
+        dom_active = evaluate_lean_domains([f_high_active])
+        assert dom_active.violations_count >= 1
+        assert dom_active.status == "counterexample_found"
+
+    def test_gap10_direct_evaluate_lean_domains_mapping_variants_and_confirmed_parity(
+        self,
+    ) -> None:
+        from types import MappingProxyType
+
+        from engine.ensemble_orchestrator import EngineFinding
+        from engine.lean_formal_verifier import evaluate_lean_domains
+
+        # All benign status tokens (including case/whitespace variations) prevent fabrication
+        for st_val in (
+            "passed",
+            "  PASSED  ",
+            "blocked",
+            "Denied",
+            "mitigated",
+            "refuted",
+            "clean",
+            "ok",
+        ):
+            ef = EngineFinding(
+                engine="policy_checker",
+                rule_id="POL-CLEAN-VAR",
+                title="PolicyGuard shellExec check",
+                file_path="policy.yaml",
+                line=1,
+                cwe="CWE-862",
+                severity="HIGH",
+                confirmed=True,
+                metadata={"status": st_val},
+            )
+            assert evaluate_lean_domains([ef]).violations_count == 0
+
+        # Read-only MappingProxyType outer finding and nested metadata mapping
+        proxy_finding = MappingProxyType(
+            {
+                "rule_id": "POL-PROXY-01",
+                "title": "PolicyGuard llm_dissent override_immunity passed",
+                "severity": "HIGH",
+                "confirmed": True,
+                "status": "   ",
+                "metadata": MappingProxyType({"status": "passed"}),
+            }
+        )
+        assert evaluate_lean_domains([proxy_finding]).violations_count == 0
+
+        # String "false" and invalid "maybe" confirmed values match EnsembleOrchestrator
+        ef_false = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-FALSE-01",
+            title="PolicyGuard shellExec unconfirmed",
+            file_path="policy.yaml",
+            line=5,
+            cwe="CWE-862",
+            severity="HIGH",
+            confirmed="false",  # type: ignore[arg-type]
+            metadata={},
+        )
+        assert evaluate_lean_domains([ef_false]).violations_count == 0
+
+        ef_bad_conf = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-BADCONF-01",
+            title="PolicyGuard shellExec invalid confirmed",
+            file_path="policy.yaml",
+            line=6,
+            cwe="CWE-862",
+            severity="HIGH",
+            confirmed="maybe",  # type: ignore[arg-type]
+            metadata={},
+        )
+        bad_rep = evaluate_lean_domains([ef_bad_conf])
+        assert bad_rep.violations_count == 0
+        assert any(
+            d.kind == "invalid_witness" and d.module == "RFCHunt.PolicyGuard"
+            for d in bad_rep.diagnostics
+        )
+
+
+class TestTier5Gap11Gap12Regressions:
+    def test_gap11_http_framing_and_dotnet_pe_fallbacks_honor_confirmed_severity_and_status(
+        self, tmp_path: Path
+    ) -> None:
+        from engine.ensemble_orchestrator import EngineFinding, EnsembleOrchestrator
+        from engine.lean_formal_verifier import evaluate_lean_domains
+
+        repo = tmp_path / "gap11_repo"
+        repo.mkdir()
+        (repo / "proxy.conf").write_text("server {}\n", encoding="utf-8")
+
+        f_http_false_passed = EngineFinding(
+            engine="smuggling",
+            rule_id="SMUG-INFO-01",
+            title="HTTP CL/TE smuggling check passed",
+            file_path="proxy.conf",
+            line=1,
+            cwe="CWE-444",
+            severity="INFO",
+            confidence=0.5,
+            summary="No CL/TE smuggling observed",
+            confirmed=False,
+            metadata={"status": "passed"},
+        )
+        f_pe_false_passed = EngineFinding(
+            engine="pe_magika",
+            rule_id="PE-DOTNET-INFO-01",
+            title="Checked CVE-2026-108398 not vulnerable",
+            file_path="bin/app.dll",
+            line=1,
+            cwe="CWE-347",
+            severity="INFO",
+            confidence=0.5,
+            summary="No CVE-2026-108398 anomaly present",
+            confirmed=False,
+            metadata={"status": "passed"},
+        )
+        f_http_high_false_blocked = EngineFinding(
+            engine="smuggling",
+            rule_id="SMUG-BLK-02",
+            title="HTTP dual Content-Length check blocked",
+            file_path="proxy.conf",
+            line=2,
+            cwe="CWE-444",
+            severity="HIGH",
+            confidence=0.5,
+            summary="Dual Content-Length blocked at edge",
+            confirmed=False,
+            metadata={"status": "blocked"},
+        )
+        f_pe_high_false_blocked = EngineFinding(
+            engine="pe_magika",
+            rule_id="PE-DOTNET-BLK-02",
+            title="CVE-2026-108398 mitigated",
+            file_path="bin/app.dll",
+            line=2,
+            cwe="CWE-347",
+            severity="HIGH",
+            confidence=0.5,
+            summary="Mitigated CVE-2026-108398 loader check",
+            confirmed=False,
+            metadata={"status": "blocked"},
+        )
+
+        # 1. Direct evaluate_lean_domains yields 0 violations for all benign/unconfirmed findings
+        for f_benign in (
+            f_http_false_passed,
+            f_pe_false_passed,
+            f_http_high_false_blocked,
+            f_pe_high_false_blocked,
+        ):
+            dom_rep = evaluate_lean_domains([f_benign])
+            assert dom_rep.violations_count == 0
+            assert dom_rep.status == "passed"
+
+        # 2. EnsembleOrchestrator(embedded=True/False) yields 0 violations & COUNTEREXAMPLE_FOUND == 0
+        for emb in (True, False):
+            rep_http = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=[f_http_false_passed, f_http_high_false_blocked],
+                out_dir=str(tmp_path / f"gap11_http_benign_{emb}"),
+            )
+            assert rep_http.lean_verification.get("violations_count") == 0
+            assert rep_http.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 0
+            assert all("lean4" not in c.engines for c in rep_http.clusters)
+
+            rep_pe = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=[f_pe_false_passed, f_pe_high_false_blocked],
+                out_dir=str(tmp_path / f"gap11_pe_benign_{emb}"),
+            )
+            assert rep_pe.lean_verification.get("violations_count") == 0
+            assert rep_pe.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 0
+            assert all("lean4" not in c.engines for c in rep_pe.clusters)
+
+        # 3. Invalid confirmed="maybe" produces invalid_witness diagnostics without fabricating violations
+        f_http_maybe = EngineFinding(
+            engine="smuggling",
+            rule_id="SMUG-MAYBE-03",
+            title="HTTP CL/TE smuggling check",
+            file_path="proxy.conf",
+            line=3,
+            cwe="CWE-444",
+            severity="HIGH",
+            confirmed="maybe",  # type: ignore[arg-type]
+            metadata={},
+        )
+        f_pe_maybe = EngineFinding(
+            engine="pe_magika",
+            rule_id="PE-DOTNET-MAYBE-03",
+            title="CVE-2026-108398 anomaly check",
+            file_path="bin/app.dll",
+            line=3,
+            cwe="CWE-347",
+            severity="HIGH",
+            confirmed="maybe",  # type: ignore[arg-type]
+            metadata={},
+        )
+        dom_maybe = evaluate_lean_domains([f_http_maybe, f_pe_maybe])
+        assert dom_maybe.violations_count == 0
+        assert any(
+            d.kind == "invalid_witness" and d.module == "RFCHunt.HttpFramingOracle"
+            for d in dom_maybe.diagnostics
+        )
+        assert any(
+            d.kind == "invalid_witness" and d.module == "RFCHunt.DotNetPeIntegrity"
+            for d in dom_maybe.diagnostics
+        )
+        for emb in (True, False):
+            rep_maybe = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=[f_http_maybe, f_pe_maybe],
+                out_dir=str(tmp_path / f"gap11_maybe_{emb}"),
+            )
+            assert rep_maybe.lean_verification.get("violations_count") == 0
+            assert rep_maybe.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 0
+            assert rep_maybe.whiteboard.get("counts_by_status", {}).get("UNVERIFIED_UNAVAILABLE", 0) == 2
+
+        # 4. Genuine active CWE-444 and CVE-2026-108398 findings still yield violations >= 1
+        f_http_active = EngineFinding(
+            engine="smuggling",
+            rule_id="SMUG-ACT-04",
+            title="CL+TE request smuggling desync",
+            file_path="proxy.conf",
+            line=4,
+            cwe="CWE-444",
+            severity="HIGH",
+            confidence=0.9,
+            summary="Proxy CL vs backend TE desync confirmed",
+            confirmed=True,
+            metadata={},
+        )
+        f_pe_active = EngineFinding(
+            engine="pe_magika",
+            rule_id="PE-DOTNET-ACT-04",
+            title="Detected CVE-2026-108398 anomaly",
+            file_path="bin/app.dll",
+            line=4,
+            cwe="CWE-347",
+            severity="MEDIUM",
+            confidence=0.85,
+            summary="Cleared IMAGE_FILE_EXECUTABLE_IMAGE bit on CLR PE",
+            confirmed=True,
+            metadata={},
+        )
+        assert evaluate_lean_domains([f_http_active]).violations_count >= 1
+        assert evaluate_lean_domains([f_pe_active]).violations_count >= 1
+        for emb in (True, False):
+            rep_act = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=[f_http_active, f_pe_active],
+                out_dir=str(tmp_path / f"gap11_active_{emb}"),
+            )
+            assert int(rep_act.lean_verification.get("violations_count") or 0) >= 2
+            assert rep_act.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 2
+
+    def test_gap12_mapping_proxy_type_metadata_and_nested_witnesses_orchestrator_parity(
+        self, tmp_path: Path
+    ) -> None:
+        from types import MappingProxyType
+
+        from engine.ensemble_orchestrator import EngineFinding, EnsembleOrchestrator
+        from engine.lean_formal_verifier import evaluate_lean_domains
+
+        repo = tmp_path / "gap12_repo"
+        repo.mkdir()
+        (repo / "policy.yaml").write_text("shellExec: deny\n", encoding="utf-8")
+
+        f_meta_proxy = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-PROXY-01",
+            title="PolicyGuard shellExec check",
+            file_path="policy.yaml",
+            line=1,
+            cwe="CWE-862",
+            severity="HIGH",
+            confirmed=True,
+            metadata=MappingProxyType({"status": "passed"}),  # type: ignore[arg-type]
+        )
+        f_nested_pg = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-PROXY-02",
+            title="PolicyGuard shellExec clean witness",
+            file_path="policy.yaml",
+            line=2,
+            cwe="CWE-862",
+            severity="HIGH",
+            confirmed=True,
+            metadata=MappingProxyType(
+                {
+                    "policy_guard": MappingProxyType(
+                        {
+                            "action": "shellExec",
+                            "observed_allowed": False,
+                            "rules": (("permit", True),),
+                        }
+                    ),
+                    "nested_list": [MappingProxyType({"k": "v"})],
+                }
+            ),  # type: ignore[arg-type]
+        )
+        f_nested_hf = EngineFinding(
+            engine="smuggling",
+            rule_id="SMUG-PROXY-03",
+            title="HTTP clean framing witness",
+            file_path="proxy.conf",
+            line=1,
+            cwe="CWE-444",
+            severity="INFO",
+            confirmed=True,
+            metadata=MappingProxyType(
+                {
+                    "http_framing": MappingProxyType(
+                        {
+                            "content_lengths": [42],
+                            "has_transfer_encoding_chunked": False,
+                            "has_bare_lf": False,
+                        }
+                    )
+                }
+            ),  # type: ignore[arg-type]
+        )
+        f_nested_pe = EngineFinding(
+            engine="pe_magika",
+            rule_id="PE-PROXY-04",
+            title="Clean PE witness",
+            file_path="bin/app.dll",
+            line=1,
+            cwe="CWE-347",
+            severity="INFO",
+            confirmed=True,
+            metadata=MappingProxyType(
+                {
+                    "pe_report": MappingProxyType(
+                        {
+                            "is_pe": True,
+                            "is_dot_net": True,
+                            "is_executable_image": True,
+                        }
+                    )
+                }
+            ),  # type: ignore[arg-type]
+        )
+
+        clean_proxies = [f_meta_proxy, f_nested_pg, f_nested_hf, f_nested_pe]
+        for f in clean_proxies:
+            d = f.to_dict()
+            assert isinstance(d["metadata"], dict)
+            json.dumps(d)
+
+        dom_clean = evaluate_lean_domains(clean_proxies)
+        assert dom_clean.violations_count == 0
+        for emb in (True, False):
+            rep_clean = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=clean_proxies,
+                out_dir=str(tmp_path / f"gap12_clean_{emb}"),
+            )
+            assert rep_clean.lean_verification.get("violations_count") == 0
+            assert rep_clean.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 0
+            json.dumps(rep_clean.to_dict())
+
+        # Violated nested MappingProxyType policy_guard witness retains exact parity
+        f_nested_pg_vuln = EngineFinding(
+            engine="policy_checker",
+            rule_id="POL-PROXY-VULN",
+            title="PolicyGuard shellExec bypass",
+            file_path="policy.yaml",
+            line=10,
+            cwe="CWE-862",
+            severity="HIGH",
+            confirmed=True,
+            metadata={"policy_guard": MappingProxyType({"action": "shellExec", "observed_allowed": True})},  # type: ignore[arg-type]
+        )
+        assert evaluate_lean_domains([f_nested_pg_vuln]).violations_count >= 1
+        for emb in (True, False):
+            rep_vuln = EnsembleOrchestrator(embedded=emb, enable_whiteboard=True).run(
+                str(repo),
+                findings=[f_nested_pg_vuln],
+                out_dir=str(tmp_path / f"gap12_vuln_{emb}"),
+            )
+            assert int(rep_vuln.lean_verification.get("violations_count") or 0) >= 1
+            assert rep_vuln.whiteboard.get("counts_by_status", {}).get("COUNTEREXAMPLE_FOUND", 0) == 1
+
+
+
+

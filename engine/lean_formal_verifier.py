@@ -1161,7 +1161,7 @@ def verify_http_framing_invariant(
     oracle: Optional[LeanCompiledOracle] = None,
 ) -> List[LeanCounterexample]:
     """Evaluates RFC 9112 framing invariants against `RFCHunt.HttpFramingOracle`."""
-    if isinstance(content_lengths, (str, bytes, bytearray, dict)):
+    if isinstance(content_lengths, (str, bytes, bytearray, Mapping)):
         raise TypeError(
             f"content_lengths must be a sequence of integers, not {type(content_lengths).__name__}"
         )
@@ -1646,9 +1646,73 @@ def verify_dotnet_pe_invariant(
     return results
 
 
+_BENIGN_HEURISTIC_SEVERITIES = frozenset({"info", "informational", "none", "clean", "passed"})
+_BENIGN_HEURISTIC_STATUSES = frozenset(
+    {"info", "passed", "clean", "ok", "denied", "blocked", "mitigated", "refuted"}
+)
+_ACTIVE_HEURISTIC_SEVERITIES = frozenset({"critical", "high", "medium", "low", "error", "warning"})
+_ACTIVE_HEURISTIC_STATUSES = frozenset(
+    {"failed", "violated", "open", "confirmed", "vulnerable", "active"}
+)
+
+
+def _is_active_heuristic_finding(
+    *,
+    severity: Any = "",
+    status: Any = "",
+    confirmed: Any = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+    default_when_unspecified: bool = False,
+) -> bool:
+    """
+    Shared heuristic activity guard for PolicyGuard, HttpFramingOracle, and
+    DotNetPeIntegrity fallback branches when structured witnesses are absent.
+
+    - Strictly validates `confirmed` via `_coerce_strict_bool` (raising ValueError/TypeError
+      on invalid values like `"maybe"` so callers emit `invalid_witness` diagnostics).
+    - Suppresses heuristic counterexample synthesis when `confirmed=False`, severity is
+      benign (`info`/`informational`/`none`/`clean`/`passed`), or status is benign
+      (`info`/`passed`/`clean`/`ok`/`denied`/`blocked`/`mitigated`/`refuted`).
+    - Preserves active heuristics when `confirmed=True`, severity is active, or status is
+      active; when `default_when_unspecified=True`, findings with `confirmed=None` and
+      empty/non-benign severity & status also remain active.
+    """
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    raw_conf = confirmed if confirmed is not None else meta.get("confirmed")
+    conf_b: Optional[bool] = (
+        _coerce_strict_bool(raw_conf, field_name="confirmed")
+        if raw_conf is not None
+        else None
+    )
+    if conf_b is False:
+        return False
+    sev = str(severity or "").strip().lower()
+    if sev in _BENIGN_HEURISTIC_SEVERITIES:
+        return False
+    st = str(status or "").strip().lower()
+    if not st and "status" in meta:
+        st = str(meta.get("status") or "").strip().lower()
+    if st in _BENIGN_HEURISTIC_STATUSES:
+        return False
+    if (
+        conf_b is True
+        or sev in _ACTIVE_HEURISTIC_SEVERITIES
+        or st in _ACTIVE_HEURISTIC_STATUSES
+    ):
+        return True
+    return bool(default_when_unspecified)
+
+
 def _extract_finding_fields(item: Any) -> Dict[str, Any]:
-    if isinstance(item, dict):
+    if isinstance(item, Mapping):
         meta = item.get("metadata")
+        meta_dict = dict(meta) if isinstance(meta, Mapping) else {}
+        top_status = item.get("status")
+        eff_status = (
+            top_status
+            if top_status is not None and str(top_status).strip()
+            else meta_dict.get("status")
+        )
         return {
             "rule_id": str(item.get("rule_id") or ""),
             "cwe": str(item.get("cwe") or ""),
@@ -1656,11 +1720,18 @@ def _extract_finding_fields(item: Any) -> Dict[str, Any]:
             "summary": str(item.get("summary") or ""),
             "file_path": str(item.get("file_path") or ""),
             "severity": str(item.get("severity") or ""),
-            "status": str(item.get("status") or ""),
+            "status": str(eff_status or ""),
             "confirmed": item.get("confirmed"),
-            "metadata": meta if isinstance(meta, dict) else {},
+            "metadata": meta_dict,
         }
     meta = getattr(item, "metadata", None)
+    meta_dict = dict(meta) if isinstance(meta, Mapping) else {}
+    top_status = getattr(item, "status", None)
+    eff_status = (
+        top_status
+        if top_status is not None and str(top_status).strip()
+        else meta_dict.get("status")
+    )
     return {
         "rule_id": str(getattr(item, "rule_id", "") or ""),
         "cwe": str(getattr(item, "cwe", "") or ""),
@@ -1668,9 +1739,9 @@ def _extract_finding_fields(item: Any) -> Dict[str, Any]:
         "summary": str(getattr(item, "summary", "") or ""),
         "file_path": str(getattr(item, "file_path", "") or ""),
         "severity": str(getattr(item, "severity", "") or ""),
-        "status": str(getattr(item, "status", "") or ""),
+        "status": str(eff_status or ""),
         "confirmed": getattr(item, "confirmed", None),
-        "metadata": meta if isinstance(meta, dict) else {},
+        "metadata": meta_dict,
     }
 
 
@@ -1866,23 +1937,18 @@ def evaluate_lean_domains(
             )
         )
 
-    def _heuristic_active_policy_failure(f_fields: Dict[str, Any]) -> bool:
-        sev = f_fields["severity"].strip().lower()
-        st = f_fields["status"].strip().lower()
-        conf = f_fields["confirmed"]
-        if conf is False:
-            return False
-        if sev in ("info", "informational", "none", "clean", "passed"):
-            return False
-        if st in ("info", "passed", "clean", "ok", "denied", "blocked", "mitigated", "refuted"):
-            return False
-        if (
-            conf is True
-            or sev in ("critical", "high", "medium", "low", "error", "warning")
-            or st in ("failed", "violated", "open", "confirmed", "vulnerable", "active")
-        ):
-            return True
-        return False
+    def _heuristic_active_policy_failure(
+        f_fields: Dict[str, Any],
+        *,
+        default_when_unspecified: bool = False,
+    ) -> bool:
+        return _is_active_heuristic_finding(
+            severity=f_fields["severity"],
+            status=f_fields["status"],
+            confirmed=f_fields["confirmed"],
+            metadata=f_fields["metadata"],
+            default_when_unspecified=default_when_unspecified,
+        )
 
     for raw_item in findings or ():
         f = _extract_finding_fields(raw_item)
@@ -1891,38 +1957,58 @@ def evaluate_lean_domains(
 
         if (
             "cwe-444" in f["cwe"].lower()
-            or isinstance(meta.get("http_framing"), dict)
+            or isinstance(meta.get("http_framing"), Mapping)
+            or ("http_framing" in meta and meta["http_framing"] is not None)
             or any(kw in blob for kw in ("cl+te", "cl/te", "cl_te", "smuggling", "dual content-length", "bare lf"))
         ):
             try:
-                hf_meta = meta.get("http_framing") if isinstance(meta.get("http_framing"), dict) else {}
+                if (
+                    "http_framing" in meta
+                    and meta["http_framing"] is not None
+                    and not isinstance(meta["http_framing"], Mapping)
+                ):
+                    raise TypeError(
+                        f"http_framing must be a mapping or None, got {type(meta['http_framing']).__name__}"
+                    )
+                hf_meta = meta.get("http_framing") if isinstance(meta.get("http_framing"), Mapping) else {}
                 if hf_meta:
                     cls_val = hf_meta.get("content_lengths", [])
                     te_val = hf_meta.get("has_transfer_encoding_chunked", False)
                     lf_val = hf_meta.get("has_bare_lf", False)
                     pv_raw = hf_meta.get("proxy_verdict")
                     pv_val = tuple(pv_raw) if isinstance(pv_raw, (list, tuple)) and len(pv_raw) == 2 else None
-                elif "dual content-length" in blob:
-                    cls_val, te_val, lf_val, pv_val = [10, 20], False, False, None
-                elif "bare lf" in blob:
-                    cls_val, te_val, lf_val, pv_val = [], False, True, None
-                else:
-                    cls_val, te_val, lf_val, pv_val = [42], True, False, None
-                checks.extend(
-                    verify_http_framing_invariant(
-                        content_lengths=cls_val,
-                        has_transfer_encoding_chunked=te_val,
-                        has_bare_lf=lf_val,
-                        proxy_verdict=pv_val,  # type: ignore[arg-type]
-                        lean_dir=lean_dir,
-                        oracle=oracle,
+                    checks.extend(
+                        verify_http_framing_invariant(
+                            content_lengths=cls_val,
+                            has_transfer_encoding_chunked=te_val,
+                            has_bare_lf=lf_val,
+                            proxy_verdict=pv_val,  # type: ignore[arg-type]
+                            lean_dir=lean_dir,
+                            oracle=oracle,
+                        )
                     )
-                )
+                elif _heuristic_active_policy_failure(f, default_when_unspecified=True):
+                    if "dual content-length" in blob:
+                        cls_val, te_val, lf_val, pv_val = [10, 20], False, False, None
+                    elif "bare lf" in blob:
+                        cls_val, te_val, lf_val, pv_val = [], False, True, None
+                    else:
+                        cls_val, te_val, lf_val, pv_val = [42], True, False, None
+                    checks.extend(
+                        verify_http_framing_invariant(
+                            content_lengths=cls_val,
+                            has_transfer_encoding_chunked=te_val,
+                            has_bare_lf=lf_val,
+                            proxy_verdict=pv_val,  # type: ignore[arg-type]
+                            lean_dir=lean_dir,
+                            oracle=oracle,
+                        )
+                    )
             except (ValueError, TypeError) as exc:
                 _record_invalid_witness("RFCHunt.HttpFramingOracle", f, exc)
 
         if (
-            isinstance(meta.get("policy_guard"), dict)
+            isinstance(meta.get("policy_guard"), Mapping)
             or any(
                 kw in blob
                 for kw in (
@@ -1939,7 +2025,7 @@ def evaluate_lean_domains(
             )
         ):
             try:
-                pg_meta = meta.get("policy_guard") if isinstance(meta.get("policy_guard"), dict) else {}
+                pg_meta = meta.get("policy_guard") if isinstance(meta.get("policy_guard"), Mapping) else {}
                 if pg_meta:
                     checks.extend(
                         verify_policy_guard_invariant(
@@ -2035,7 +2121,8 @@ def evaluate_lean_domains(
         if (
             f["rule_id"].upper().startswith("PE-DOTNET-")
             or "cve-2026-108398" in blob
-            or isinstance(meta.get("pe_report"), dict)
+            or isinstance(meta.get("pe_report"), Mapping)
+            or ("pe_report" in meta and meta["pe_report"] is not None)
             or has_anom_meta
             or anom_invalid_exc is not None
         ):
@@ -2056,7 +2143,7 @@ def evaluate_lean_domains(
                     )
                 elif anom_invalid_exc is not None:
                     raise anom_invalid_exc
-                else:
+                elif _heuristic_active_policy_failure(f, default_when_unspecified=True):
                     has_anom_flag = "cve-2026-108398" in blob or has_anom_meta
                     checks.extend(
                         verify_dotnet_pe_invariant(

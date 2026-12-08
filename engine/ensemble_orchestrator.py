@@ -30,7 +30,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -124,6 +124,17 @@ class RepoFreshnessSnapshot:
         return asdict(self)
 
 
+def _normalize_plain_value(val: Any) -> Any:
+    """Recursively converts Mapping/tuple/list/dataclass values (e.g. MappingProxyType) to plain JSON-safe dict/list."""
+    if isinstance(val, Mapping):
+        return {k: _normalize_plain_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_normalize_plain_value(v) for v in val]
+    if is_dataclass(val) and not isinstance(val, type):
+        return {f.name: _normalize_plain_value(getattr(val, f.name)) for f in fields(val)}
+    return val
+
+
 @dataclass
 class EngineFinding:
     """Normalized finding emitted by any RFCHunt scanner engine."""
@@ -146,7 +157,10 @@ class EngineFinding:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            f.name: _normalize_plain_value(getattr(self, f.name))
+            for f in fields(self)
+        }
 
 
 def _coerce_strict_bool(val: Any) -> bool:
@@ -167,7 +181,7 @@ def _redact_payload(obj: Any) -> Any:
     def _walk(val: Any) -> Any:
         if isinstance(val, str):
             return _redact_inline_tokens(val)
-        if isinstance(val, dict):
+        if isinstance(val, Mapping):
             return {k: _walk(v) for k, v in val.items()}
         if isinstance(val, list):
             return [_walk(v) for v in val]
@@ -182,10 +196,10 @@ def _finding_from_dict(d: Any, default_engine: str = "") -> EngineFinding:
     """Safely converts an M1/M2 scanner dict or `EngineFinding` into an `EngineFinding`."""
     if isinstance(d, EngineFinding):
         return d
-    if not isinstance(d, dict):
+    if not isinstance(d, Mapping):
         return EngineFinding(engine=default_engine or "unknown", title=str(d or ""))
     raw_meta = d.get("metadata")
-    meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    meta: dict[str, Any] = _normalize_plain_value(raw_meta) if isinstance(raw_meta, Mapping) else {}
     eff_noise = _coerce_strict_bool(d.get("non_production_noise", False)) or _coerce_strict_bool(
         meta.get("non_production_noise", False)
     )
@@ -376,7 +390,7 @@ class EnsembleReport:
                 "lean_verification": dict(self.lean_verification),
                 "toolchain_status": dict(self.toolchain_status),
                 "stride_threat_model": dict(self.stride_threat_model),
-                "all_scan_summary": self.all_scan_summary,
+                "all_scan_summary": _normalize_plain_value(self.all_scan_summary),
             }
         )
 
@@ -822,7 +836,7 @@ class EnsembleConsensusVoter:
 
     @staticmethod
     def _cluster_family(f: EngineFinding) -> str:
-        meta = f.metadata if isinstance(f.metadata, dict) else {}
+        meta = f.metadata if isinstance(f.metadata, Mapping) else {}
         gha_cls = str(meta.get("gha_class") or "").strip()
         if gha_cls:
             return f"GHA:{gha_cls}"
@@ -945,7 +959,7 @@ class EnsembleConsensusVoter:
                 _is_noise_fn = None
 
             def _is_member_noise(m: EngineFinding, _noise_fn: Any = _is_noise_fn) -> bool:
-                meta = m.metadata if isinstance(m.metadata, dict) else {}
+                meta = m.metadata if isinstance(m.metadata, Mapping) else {}
                 if bool(getattr(m, "non_production_noise", False)) or bool(meta.get("non_production_noise", False)):
                     return True
                 if _noise_fn is not None:
@@ -976,13 +990,13 @@ class EnsembleConsensusVoter:
                 (
                     str(m.metadata.get("gha_class"))
                     for m in members
-                    if isinstance(m.metadata, dict) and m.metadata.get("gha_class")
+                    if isinstance(m.metadata, Mapping) and m.metadata.get("gha_class")
                 ),
                 "",
             )
             chain_steps: list[str] = []
             for m in members:
-                if isinstance(m.metadata, dict) and isinstance(m.metadata.get("attack_chain_steps"), list):
+                if isinstance(m.metadata, Mapping) and isinstance(m.metadata.get("attack_chain_steps"), (list, tuple)):
                     for s in m.metadata["attack_chain_steps"]:
                         if str(s) not in chain_steps:
                             chain_steps.append(str(s))
@@ -1064,26 +1078,29 @@ def _embedded_toolchain_status() -> dict[str, dict[str, Any]]:
 
 
 def _classify_finding_domain(f: EngineFinding) -> str:
-    meta = f.metadata if isinstance(f.metadata, dict) else {}
+    meta = f.metadata if isinstance(f.metadata, Mapping) else {}
     cwe_l = (f.cwe or "").lower()
     rule_u = (f.rule_id or "").upper()
     blob = f"{f.rule_id} {f.cwe} {f.title} {f.summary} {f.file_path}".lower()
 
     if (
         "cwe-444" in cwe_l
-        or isinstance(meta.get("http_framing"), dict)
+        or isinstance(meta.get("http_framing"), Mapping)
+        or ("http_framing" in meta and meta["http_framing"] is not None)
         or any(kw in blob for kw in ("cl+te", "cl/te", "cl_te", "smuggling", "dual content-length", "bare lf"))
     ):
         return "http_framing"
     if (
         rule_u.startswith("PE-DOTNET-")
         or "cve-2026-108398" in blob
-        or isinstance(meta.get("pe_report"), dict)
+        or isinstance(meta.get("pe_report"), Mapping)
+        or ("pe_report" in meta and meta["pe_report"] is not None)
         or _coerce_strict_bool(meta.get("has_forshaw_cve_2026_108398_anomaly"))
     ):
         return "dotnet_pe"
     if (
-        isinstance(meta.get("policy_guard"), dict)
+        isinstance(meta.get("policy_guard"), Mapping)
+        or ("policy_guard" in meta and meta["policy_guard"] is not None)
         or any(
             kw in blob
             for kw in (
@@ -1115,7 +1132,7 @@ def _dedup_lean_diagnostics(
     seen: set[tuple[Any, ...]] = set()
     out: list[dict[str, Any]] = []
     for d in diags:
-        if not isinstance(d, dict):
+        if not isinstance(d, Mapping):
             continue
         if include_branch_summary:
             key: tuple[Any, ...] = (
@@ -1134,7 +1151,7 @@ def _dedup_lean_diagnostics(
             )
         if key not in seen:
             seen.add(key)
-            out.append(d)
+            out.append(dict(d))
     return out
 
 
@@ -1142,17 +1159,17 @@ def _dedup_lean_counterexamples(ces: Sequence[dict[str, Any]]) -> list[dict[str,
     seen: set[tuple[Any, ...]] = set()
     out: list[dict[str, Any]] = []
     for c in ces:
-        if not isinstance(c, dict):
+        if not isinstance(c, Mapping):
             continue
         key = (
             c.get("domain"),
             c.get("theorem"),
             c.get("observed_verdict"),
-            json.dumps(c.get("input_witness") or {}, sort_keys=True, default=str),
+            json.dumps(_normalize_plain_value(c.get("input_witness")) or {}, sort_keys=True, default=str),
         )
         if key not in seen:
             seen.add(key)
-            out.append(c)
+            out.append(dict(c))
     return out
 
 
@@ -1194,8 +1211,8 @@ def _append_unique_lean_finding(
             and abs(int(existing.line or 0) - int(candidate.line or 0)) <= 15
             and (not cand_rule or (existing.rule_id or "") == cand_rule or cand_rule.startswith("LEAN-"))
         ):
-            ex_meta = existing.metadata if isinstance(existing.metadata, dict) else {}
-            c_meta = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+            ex_meta = dict(existing.metadata) if isinstance(existing.metadata, Mapping) else {}
+            c_meta = candidate.metadata if isinstance(candidate.metadata, Mapping) else {}
             if c_meta.get("lean_counterexamples"):
                 merged_ce = list(ex_meta.get("lean_counterexamples") or [])
                 merged_ce.extend(c_meta["lean_counterexamples"])
@@ -1204,12 +1221,12 @@ def _append_unique_lean_finding(
                 merged_diag: list[dict[str, Any]] = []
                 if isinstance(ex_meta.get("lean_diagnostics"), list):
                     merged_diag.extend(ex_meta["lean_diagnostics"])
-                elif isinstance(ex_meta.get("lean_diagnostic"), dict):
-                    merged_diag.append(ex_meta["lean_diagnostic"])
+                elif isinstance(ex_meta.get("lean_diagnostic"), Mapping):
+                    merged_diag.append(dict(ex_meta["lean_diagnostic"]))
                 if isinstance(c_meta.get("lean_diagnostics"), list):
                     merged_diag.extend(c_meta["lean_diagnostics"])
-                if isinstance(c_meta.get("lean_diagnostic"), dict):
-                    merged_diag.append(c_meta["lean_diagnostic"])
+                if isinstance(c_meta.get("lean_diagnostic"), Mapping):
+                    merged_diag.append(dict(c_meta["lean_diagnostic"]))
                 ex_meta["lean_diagnostics"] = _dedup_lean_diagnostics(
                     merged_diag, include_branch_summary=True
                 )
@@ -1226,37 +1243,25 @@ def _heuristic_active_policy_failure_for_finding(
     *,
     default_severity: str = "",
     default_confirmed: Any = True,
+    default_when_unspecified: bool = False,
 ) -> bool:
     """
-    Mirrors `evaluate_lean_domains._heuristic_active_policy_failure` while
-    enforcing strict boolean validation on `confirmed` and honoring both
-    `severity` and `metadata["status"]` so informational/passed findings never
-    fabricate PolicyGuard counterexamples.
+    Delegates to `engine.lean_formal_verifier._is_active_heuristic_finding` while
+    enforcing strict boolean validation on `confirmed` and honoring both `severity`
+    and `metadata["status"]` so informational/passed/unconfirmed findings never
+    fabricate counterexamples across PolicyGuard, HttpFramingOracle, or DotNetPeIntegrity.
     """
-    from engine.lean_formal_verifier import _coerce_strict_bool as _lean_strict_bool
+    from engine.lean_formal_verifier import _is_active_heuristic_finding
 
     raw_conf = finding.confirmed if finding is not None else meta.get("confirmed", default_confirmed)
-    conf_b: bool | None = (
-        _lean_strict_bool(raw_conf, field_name="confirmed")
-        if raw_conf is not None
-        else None
-    )
-    if conf_b is False:
-        return False
-    sev = str((finding.severity if finding is not None else default_severity) or "").strip().lower()
-    if sev in ("info", "informational", "none", "clean", "passed"):
-        return False
-    st = str(
-        meta.get("status")
-        or (getattr(finding, "status", "") if finding is not None else "")
-        or ""
-    ).strip().lower()
-    if st in ("info", "passed", "clean", "ok", "denied", "blocked", "mitigated", "refuted"):
-        return False
-    return bool(
-        conf_b is True
-        or sev in ("critical", "high", "medium", "low", "error", "warning")
-        or st in ("failed", "violated", "open", "confirmed", "vulnerable", "active")
+    sev = (finding.severity if finding is not None else default_severity) or ""
+    st = getattr(finding, "status", "") if finding is not None else ""
+    return _is_active_heuristic_finding(
+        severity=sev,
+        status=st,
+        confirmed=raw_conf,
+        metadata=meta,
+        default_when_unspecified=default_when_unspecified,
     )
 
 
@@ -1337,10 +1342,18 @@ def _evaluate_lean_domains_embedded(
     extra_diags: list[LeanProofDiagnostic] = []
     for f in findings:
         dom = _classify_finding_domain(f)
-        meta = f.metadata if isinstance(f.metadata, dict) else {}
+        meta = f.metadata if isinstance(f.metadata, Mapping) else {}
         if dom == "http_framing":
             try:
-                hf = meta.get("http_framing") if isinstance(meta.get("http_framing"), dict) else {}
+                if (
+                    "http_framing" in meta
+                    and meta["http_framing"] is not None
+                    and not isinstance(meta["http_framing"], Mapping)
+                ):
+                    raise TypeError(
+                        f"http_framing must be a mapping or None, got {type(meta['http_framing']).__name__}"
+                    )
+                hf = meta.get("http_framing") if isinstance(meta.get("http_framing"), Mapping) else {}
                 if hf:
                     pv = hf.get("proxy_verdict")
                     pv_t = tuple(pv) if isinstance(pv, (list, tuple)) and len(pv) == 2 else None
@@ -1354,7 +1367,9 @@ def _evaluate_lean_domains_embedded(
                             oracle=None,
                         )
                     )
-                else:
+                elif _heuristic_active_policy_failure_for_finding(
+                    f, meta, default_when_unspecified=True
+                ):
                     blob_hf = f"{f.rule_id} {f.cwe} {f.title} {f.summary} {f.file_path}".lower()
                     if "dual content-length" in blob_hf:
                         cls_val, te_val, lf_val = [10, 20], False, False
@@ -1388,8 +1403,16 @@ def _evaluate_lean_domains_embedded(
                 _coerce_strict_bool as _lean_strict_bool,
             )
 
-            pg = meta.get("policy_guard") if isinstance(meta.get("policy_guard"), dict) else {}
             try:
+                if (
+                    "policy_guard" in meta
+                    and meta["policy_guard"] is not None
+                    and not isinstance(meta["policy_guard"], Mapping)
+                ):
+                    raise TypeError(
+                        f"policy_guard must be a mapping or None, got {type(meta['policy_guard']).__name__}"
+                    )
+                pg = meta.get("policy_guard") if isinstance(meta.get("policy_guard"), Mapping) else {}
                 if pg:
                     checks.extend(
                         verify_policy_guard_invariant(
@@ -1496,22 +1519,26 @@ def _evaluate_lean_domains_embedded(
                 else:
                     blob_l = f"{f.rule_id} {f.cwe} {f.title} {f.summary} {f.file_path}".lower()
                     raw_anom = meta.get("has_forshaw_cve_2026_108398_anomaly")
-                    has_anom = "cve-2026-108398" in blob_l or (
+                    has_anom_meta = (
                         _lean_strict_bool(raw_anom, field_name="has_forshaw_cve_2026_108398_anomaly")
                         if raw_anom is not None
                         else False
                     )
-                    checks.extend(
-                        verify_dotnet_pe_invariant(
-                            is_valid_pe=True,
-                            has_clr_descriptor=True,
-                            has_executable_image_bit=not has_anom,
-                            is_umci_enforced=True,
-                            is_signed_by_trusted_publisher=False,
-                            lean_dir=mirror_lean_dir,
-                            oracle=None,
+                    if _heuristic_active_policy_failure_for_finding(
+                        f, meta, default_when_unspecified=True
+                    ):
+                        has_anom = "cve-2026-108398" in blob_l or has_anom_meta
+                        checks.extend(
+                            verify_dotnet_pe_invariant(
+                                is_valid_pe=True,
+                                has_clr_descriptor=True,
+                                has_executable_image_bit=not has_anom,
+                                is_umci_enforced=True,
+                                is_signed_by_trusted_publisher=False,
+                                lean_dir=mirror_lean_dir,
+                                oracle=None,
+                            )
                         )
-                    )
             except (ValueError, TypeError) as exc:
                 extra_diags.append(
                     LeanProofDiagnostic(
@@ -2364,8 +2391,8 @@ class EnsembleOrchestrator:
                 Path("__embedded_python_mirror__") if self.embedded else self.lean_dir
             )
             meta = dict(hyp.metadata)
-            if finding is not None and isinstance(finding.metadata, dict):
-                meta.update(finding.metadata)
+            if finding is not None and isinstance(finding.metadata, Mapping):
+                meta.update(_normalize_plain_value(finding.metadata))
             blob = " ".join(
                 (
                     str(meta.get("rule_id") or ""),
@@ -2381,7 +2408,15 @@ class EnsembleOrchestrator:
             invalid_error: str | None = None
             try:
                 if hyp.domain == "http_framing":
-                    hf_meta = meta.get("http_framing") if isinstance(meta.get("http_framing"), dict) else {}
+                    if (
+                        "http_framing" in meta
+                        and meta["http_framing"] is not None
+                        and not isinstance(meta["http_framing"], Mapping)
+                    ):
+                        raise TypeError(
+                            f"http_framing must be a mapping or None, got {type(meta['http_framing']).__name__}"
+                        )
+                    hf_meta = meta.get("http_framing") if isinstance(meta.get("http_framing"), Mapping) else {}
                     if hf_meta:
                         pv_raw = hf_meta.get("proxy_verdict")
                         pv_val = tuple(pv_raw) if isinstance(pv_raw, (list, tuple)) and len(pv_raw) == 2 else None
@@ -2394,38 +2429,62 @@ class EnsembleOrchestrator:
                             oracle=use_oracle,
                         )
                         witness_evaluated = True
-                    elif "dual content-length" in blob:
-                        counterexamples = verify_http_framing_invariant(
-                            content_lengths=[10, 20],
-                            has_transfer_encoding_chunked=False,
-                            lean_dir=worker_lean_dir,
-                            oracle=use_oracle,
+                    else:
+                        is_active_hf = _heuristic_active_policy_failure_for_finding(
+                            finding,
+                            meta,
+                            default_severity=hyp.severity,
+                            default_when_unspecified=True,
                         )
-                        witness_evaluated = True
-                    elif "bare lf" in blob:
-                        counterexamples = verify_http_framing_invariant(
-                            content_lengths=[],
-                            has_transfer_encoding_chunked=False,
-                            has_bare_lf=True,
-                            lean_dir=worker_lean_dir,
-                            oracle=use_oracle,
-                        )
-                        witness_evaluated = True
-                    elif "cwe-444" in hyp.cwe.lower() or any(k in blob for k in ("cl+te", "cl/te", "cl_te", "smuggling")):
-                        counterexamples = verify_http_framing_invariant(
-                            content_lengths=[42],
-                            has_transfer_encoding_chunked=True,
-                            lean_dir=worker_lean_dir,
-                            oracle=use_oracle,
-                        )
-                        witness_evaluated = True
+                        if not is_active_hf:
+                            counterexamples = verify_http_framing_invariant(
+                                content_lengths=[42],
+                                has_transfer_encoding_chunked=False,
+                                has_bare_lf=False,
+                                lean_dir=worker_lean_dir,
+                                oracle=use_oracle,
+                            )
+                            witness_evaluated = True
+                        elif "dual content-length" in blob:
+                            counterexamples = verify_http_framing_invariant(
+                                content_lengths=[10, 20],
+                                has_transfer_encoding_chunked=False,
+                                lean_dir=worker_lean_dir,
+                                oracle=use_oracle,
+                            )
+                            witness_evaluated = True
+                        elif "bare lf" in blob:
+                            counterexamples = verify_http_framing_invariant(
+                                content_lengths=[],
+                                has_transfer_encoding_chunked=False,
+                                has_bare_lf=True,
+                                lean_dir=worker_lean_dir,
+                                oracle=use_oracle,
+                            )
+                            witness_evaluated = True
+                        elif "cwe-444" in hyp.cwe.lower() or any(k in blob for k in ("cl+te", "cl/te", "cl_te", "smuggling")):
+                            counterexamples = verify_http_framing_invariant(
+                                content_lengths=[42],
+                                has_transfer_encoding_chunked=True,
+                                lean_dir=worker_lean_dir,
+                                oracle=use_oracle,
+                            )
+                            witness_evaluated = True
 
                 elif hyp.domain == "policy_guard":
                     from engine.lean_formal_verifier import (
                         _coerce_strict_bool as _lean_strict_bool,
                     )
 
-                    pg_meta = meta.get("policy_guard") if isinstance(meta.get("policy_guard"), dict) else {}
+                    if (
+                        "policy_guard" in meta
+                        and meta["policy_guard"] is not None
+                        and not isinstance(meta["policy_guard"], Mapping)
+                    ):
+                        raise TypeError(
+                            f"policy_guard must be a mapping or None, got {type(meta['policy_guard']).__name__}"
+                        )
+                    pg_meta = meta.get("policy_guard") if isinstance(meta.get("policy_guard"), Mapping) else {}
                     if pg_meta:
                         counterexamples = verify_policy_guard_invariant(
                             action=str(pg_meta.get("action", "networkProbe")),
@@ -2530,7 +2589,7 @@ class EnsembleOrchestrator:
                                 workspace_root=target_p,
                             )
                             for rep in pe_audit.get("file_reports", []) or ():
-                                if isinstance(rep, dict) and rep.get("is_pe"):
+                                if isinstance(rep, Mapping) and rep.get("is_pe"):
                                     counterexamples.extend(
                                         verify_dotnet_pe_invariant(
                                             pe_report=rep,
@@ -2554,11 +2613,18 @@ class EnsembleOrchestrator:
                         )
 
                         raw_anom = meta.get("has_forshaw_cve_2026_108398_anomaly")
-                        has_anom = "cve-2026-108398" in blob or (
+                        has_anom_meta = (
                             _lean_strict_bool(raw_anom, field_name="has_forshaw_cve_2026_108398_anomaly")
                             if raw_anom is not None
                             else False
                         )
+                        is_active_pe = _heuristic_active_policy_failure_for_finding(
+                            finding,
+                            meta,
+                            default_severity=hyp.severity,
+                            default_when_unspecified=True,
+                        )
+                        has_anom = ("cve-2026-108398" in blob or has_anom_meta) if is_active_pe else False
                         counterexamples = verify_dotnet_pe_invariant(
                             is_valid_pe=True,
                             has_clr_descriptor=True,
@@ -2710,7 +2776,7 @@ class EnsembleOrchestrator:
             whiteboard.add_fact(
                 "all_scan_summary",
                 "Ingested upstream --all scan summary",
-                payload=dict(all_scan_summary),
+                payload=_normalize_plain_value(all_scan_summary),
                 source="planner",
             )
 
@@ -2734,7 +2800,7 @@ class EnsembleOrchestrator:
                     "rule_id": f.rule_id,
                     "summary": f.summary,
                     "confirmed": f.confirmed,
-                    **(f.metadata if isinstance(f.metadata, dict) else {}),
+                    **(_normalize_plain_value(f.metadata) if isinstance(f.metadata, Mapping) else {}),
                 },
             )
             whiteboard.add_hypothesis(hyp)
@@ -2906,7 +2972,7 @@ class EnsembleOrchestrator:
                             lean_cwe = hyp_obj.cwe or cwe_fallback
                             lean_meta: dict[str, Any] = {"lean_counterexamples": violated_dicts}
                             if orig_finding is not None:
-                                orig_meta = orig_finding.metadata if isinstance(orig_finding.metadata, dict) else {}
+                                orig_meta = orig_finding.metadata if isinstance(orig_finding.metadata, Mapping) else {}
                                 gha_cls = str(orig_meta.get("gha_class") or "").strip()
                                 if gha_cls:
                                     lean_meta["gha_class"] = gha_cls
@@ -3163,14 +3229,14 @@ class EnsembleOrchestrator:
             c_diags: list[dict[str, Any]] = []
             c_ces: list[dict[str, Any]] = []
             for mf in c.member_findings:
-                meta = mf.get("metadata") if isinstance(mf, dict) else None
-                if isinstance(meta, dict):
+                meta = mf.get("metadata") if isinstance(mf, Mapping) else None
+                if isinstance(meta, Mapping):
                     if isinstance(meta.get("lean_counterexamples"), list):
                         c_ces.extend(meta["lean_counterexamples"])
                     if isinstance(meta.get("lean_diagnostics"), list):
                         c_diags.extend(meta["lean_diagnostics"])
-                    elif isinstance(meta.get("lean_diagnostic"), dict):
-                        c_diags.append(meta["lean_diagnostic"])
+                    elif isinstance(meta.get("lean_diagnostic"), Mapping):
+                        c_diags.append(dict(meta["lean_diagnostic"]))
             if c.lean_verified and not c_ces and violated_ces:
                 # Match violated counterexamples by domain inferred from cluster CWE/file
                 c_fam = (c.cwe_family or "").upper()
@@ -4063,7 +4129,7 @@ def render_ensemble_markdown(report: EnsembleReport) -> str:
         tc_summary = {
             k: f"{'available' if v.get('available') else v.get('status', 'unavailable')}"
             for k, v in report.toolchain_status.items()
-            if isinstance(v, dict)
+            if isinstance(v, Mapping)
         }
         lines.extend(
             [
@@ -4073,9 +4139,9 @@ def render_ensemble_markdown(report: EnsembleReport) -> str:
             ]
         )
 
-    if report.stride_threat_model and isinstance(report.stride_threat_model, dict):
+    if report.stride_threat_model and isinstance(report.stride_threat_model, Mapping):
         stm = report.stride_threat_model
-        stm_rf = stm.get("report_files") if isinstance(stm.get("report_files"), dict) else {}
+        stm_rf = stm.get("report_files") if isinstance(stm.get("report_files"), Mapping) else {}
         lines.extend(
             [
                 "",
