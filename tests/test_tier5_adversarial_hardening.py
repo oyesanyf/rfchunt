@@ -14,28 +14,29 @@ Runs 100% offline under CI=true, RFCHUNT_OFFLINE=1.
 
 from __future__ import annotations
 
-import concurrent.futures
-import copy
 import inspect
 import io
 import ipaddress
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import threading
 import types
-from typing import Any, Dict, Iterator, List
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Self
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
+import engine.external_scanners as es
 from database import Database
+from engine import cli_render
 from engine.approval_gate import ApprovalGate, ApprovalRule
 from engine.artex_bridge import (
     ArtexRestClient,
@@ -43,14 +44,12 @@ from engine.artex_bridge import (
     TrafficCaptureSession,
     _validate_endpoint_url,
 )
-import engine.cli_render as cli_render
 from engine.dual_graph_engine import (
     AssetGraph,
     DualGraphAttackEngine,
     RunBudgetLedger,
 )
 from engine.execution_policy import ExecutionPolicy
-import engine.external_scanners as es
 from engine.live_executors import LiveWorkerExecutorRegistry
 from engine.mantis_integrator import run_unified_all_scans
 from engine.safe_network_validator import (
@@ -153,7 +152,7 @@ def test_tier5_a1_surface_mining_multikey_and_ai_sinks_preserved(
         ["docker", "run", "--rm", "--entrypoint=python3", "ubuntu:22.04", "--unknown-flag", "val", "-m", "timeit", "import os"],
     ],
 )
-def test_tier5_a2_blocks_python_stdlib_runner_indirection(cmd: List[str]) -> None:
+def test_tier5_a2_blocks_python_stdlib_runner_indirection(cmd: list[str]) -> None:
     policy = ExecutionPolicy()
     ok, reason = policy.validate_subprocess_command(cmd)
     assert ok is False, f"ExecutionPolicy failed to block {cmd!r}: {reason}"
@@ -172,7 +171,7 @@ def test_tier5_a2_blocks_python_stdlib_runner_indirection(cmd: List[str]) -> Non
         (["docker", "run", "--rm", "projectdiscovery/httpx:latest", "-u", "http://127.0.0.1:8080", "-jsonl", "-method", "-rl", "5"], "http://127.0.0.1:8080"),
     ],
 )
-def test_tier5_a2_allows_benign_python_and_scanner_controls(cmd: List[str], target: str) -> None:
+def test_tier5_a2_allows_benign_python_and_scanner_controls(cmd: list[str], target: str) -> None:
     ok, reason = ExecutionPolicy().validate_subprocess_command(cmd)
     assert ok is True, reason
     dec = ApprovalGate(mode="policy").check(action_type="subprocess_exec", target=target, command=cmd)
@@ -327,7 +326,7 @@ def test_tier5_a5_surface_mining_blocks_unc_device_and_nul_before_stat(
     monkeypatch: pytest.MonkeyPatch, bad_path: str
 ) -> None:
     monkeypatch.setattr(TargetAuthorizationGate, "ALLOWED_TARGETS", {"127.0.0.1"})
-    touched: List[str] = []
+    touched: list[str] = []
     monkeypatch.setattr(Path, "exists", lambda self: touched.append(str(self)) or False)
 
     reg = LiveWorkerExecutorRegistry(host="127.0.0.1", port=8000, authorized=True)
@@ -343,7 +342,7 @@ def test_tier5_a6_multiturn_enforces_intent_token_budget_when_intent_id_omitted_
     monkeypatch.setattr(TargetAuthorizationGate, "ALLOWED_TARGETS", {"127.0.0.1"})
 
     class FakeArbiter:
-        def arbitrate_structured_json(self, *a: Any, **kw: Any) -> Dict[str, Any]:
+        def arbitrate_structured_json(self, *a: Any, **kw: Any) -> dict[str, Any]:
             return {
                 "action": "tool_call",
                 "tool": "verify_auth_boundary",
@@ -449,7 +448,7 @@ def test_tier5_a9_download_task_archive_rejects_traversal_and_unc(tmp_path: Path
 def test_tier5_b1_scanner_no_duplicate_flags_when_extra_flags_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recorded: List[List[str]] = []
+    recorded: list[list[str]] = []
 
     class _FakeCompleted:
         def __init__(self, stdout: str = "") -> None:
@@ -457,7 +456,7 @@ def test_tier5_b1_scanner_no_duplicate_flags_when_extra_flags_overrides(
             self.stdout = stdout
             self.stderr = ""
 
-    def fake_run(argv: List[str], **kwargs: Any) -> _FakeCompleted:
+    def fake_run(argv: list[str], **kwargs: Any) -> _FakeCompleted:
         recorded.append(list(argv))
         return _FakeCompleted("")
 
@@ -586,7 +585,7 @@ def test_tier5_b3_auth_gate_thread_isolation_and_no_cross_scope_clobber() -> Non
     try:
         entered = threading.Event()
         proceed = threading.Event()
-        observed: Dict[str, Any] = {}
+        observed: dict[str, Any] = {}
 
         def worker_a() -> None:
             with TargetAuthorizationGate.mcp_request_scope(authorized_request=True):
@@ -666,13 +665,13 @@ def test_tier5_b5_cli_budget_port_clean_db_and_docker_parity(tmp_path: Path) -> 
     for neg_flag in ("--artex-budget-turns", "--artex-intent-turns", "--artex-intent-tokens"):
         p_main = subprocess.run(
             [sys.executable, "main.py", "all", "--db", str(tmp_path / "m.db"), "--host", "127.0.0.1", neg_flag, "-1"],
-            cwd=root, env=env, capture_output=True, text=True, timeout=30,
+            cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
         )
         assert p_main.returncode == 1, f"main.py all failed to exit 1 on {neg_flag}=-1"
 
         p_swarm = subprocess.run(
             [sys.executable, "rfc_hunt_swarm.py", "--all", "--db", str(tmp_path / "s.db"), "--host", "127.0.0.1", neg_flag, "-1"],
-            cwd=root, env=env, capture_output=True, text=True, timeout=30,
+            cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
         )
         assert p_swarm.returncode == 1, f"rfc_hunt_swarm.py --all failed to exit 1 on {neg_flag}=-1"
 
@@ -688,14 +687,14 @@ def test_tier5_b5_cli_budget_port_clean_db_and_docker_parity(tmp_path: Path) -> 
     # 2. main.py scanner http://127.0.0.1 (no --port) -> http://127.0.0.1:80; bare 127.0.0.1 -> https://127.0.0.1:443
     p_http = subprocess.run(
         [sys.executable, "main.py", "scanner", "--db", str(tmp_path / "sc1.db"), "--host", "http://127.0.0.1", "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=30,
+        cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert p_http.returncode == 0, p_http.stderr
     assert json.loads(p_http.stdout)["target"] == "http://127.0.0.1:80"
 
     p_bare = subprocess.run(
         [sys.executable, "main.py", "scanner", "--db", str(tmp_path / "sc2.db"), "--host", "127.0.0.1", "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=30,
+        cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert p_bare.returncode == 0, p_bare.stderr
     assert json.loads(p_bare.stdout)["target"] == "https://127.0.0.1:443"
@@ -711,7 +710,7 @@ def test_tier5_b5_cli_budget_port_clean_db_and_docker_parity(tmp_path: Path) -> 
             "--output-dir", str(rep_clean),
             "--json",
         ],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_clean_all.returncode == 0, p_clean_all.stderr
     clean_payload = json.loads(p_clean_all.stdout)
@@ -727,7 +726,7 @@ def test_tier5_b5_cli_budget_port_clean_db_and_docker_parity(tmp_path: Path) -> 
 def test_tier5_b6_discovery_docker_image_multitool_and_single_adapter_mismatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recorded: List[List[str]] = []
+    recorded: list[list[str]] = []
 
     class _FakeCompleted:
         returncode = 0
@@ -894,7 +893,7 @@ def test_tier5_gap_cli_render_rich_tty_as_json_live_progress_and_non_str_safety(
     # 4. Rich TTY branch with fake Console & Live
     if cli_render._RICH_AVAILABLE:
         monkeypatch.setattr(cli_render, "_use_rich", lambda plain=False: not plain)
-        printed: List[Any] = []
+        printed: list[Any] = []
         buf = io.StringIO()
 
         class _FakeConsole:
@@ -905,13 +904,13 @@ def test_tier5_gap_cli_render_rich_tty_as_json_live_progress_and_non_str_safety(
             def __init__(self, *a: Any, **kw: Any) -> None:
                 pass
 
-            def __enter__(self) -> "_FakeLive":
+            def __enter__(self) -> Self:
                 return self
 
             def update(self, tbl: Any) -> None:
                 buf.write("live_update\n")
 
-            def __exit__(self, *a: Any) -> None:
+            def __exit__(self, *a: object) -> None:
                 pass
 
         monkeypatch.setattr(cli_render, "Console", _FakeConsole)
@@ -1008,7 +1007,7 @@ def test_tier5_gap_external_scanners_oserror_jsonl_classify_dedup_and_discovery_
 
     call_idx = {"i": 0}
 
-    def _partial_run(argv: List[str], **kw: Any) -> _Proc:
+    def _partial_run(argv: list[str], **kw: Any) -> _Proc:
         call_idx["i"] += 1
         if call_idx["i"] == 1:
             return _Proc(json.dumps({"url": "http://127.0.0.1:8080/p1", "status_code": 200}), rc=0)
@@ -1066,7 +1065,7 @@ def test_tier5_c_preserved_dns_fail_closed_approval_and_url_contracts(
     import main as main_mod
     import rfc_hunt_swarm as swarm_mod
 
-    captured: List[Dict[str, Any]] = []
+    captured: list[dict[str, Any]] = []
     monkeypatch.setattr(main_mod, "cmd_all", lambda a: captured.append({"fn": "all", "port": getattr(a, "port", None)}))
     monkeypatch.setattr(main_mod, "cmd_scanner", lambda a: captured.append({"fn": "scanner", "port": getattr(a, "port", None)}))
     monkeypatch.setattr(main_mod, "cmd_artex", lambda a: captured.append({"fn": "artex", "port": getattr(a, "port", None), "rounds": getattr(a, "artex_rounds", None)}))
@@ -1083,7 +1082,7 @@ def test_tier5_c_preserved_dns_fail_closed_approval_and_url_contracts(
         assert captured[-1] == exp
 
     import engine.mantis_integrator as mi_mod
-    swarm_ports: List[Any] = []
+    swarm_ports: list[Any] = []
     monkeypatch.setattr(
         mi_mod,
         "run_unified_all_scans",
@@ -1126,7 +1125,7 @@ def test_tier5_c_preserved_dns_fail_closed_approval_and_url_contracts(
         ["docker", "run", "--rm", "python:3.11-slim", "-m", "doctest", "tools/sqlmap.py"],
     ],
 )
-def test_tier5_g1_blocks_python_unittest_pydoc_doctest_runner_indirection(cmd: List[str]) -> None:
+def test_tier5_g1_blocks_python_unittest_pydoc_doctest_runner_indirection(cmd: list[str]) -> None:
     ok, reason = ExecutionPolicy().validate_subprocess_command(cmd)
     assert ok is False, f"ExecutionPolicy failed to block {cmd!r}: {reason}"
     dec = ApprovalGate(mode="policy").check(action_type="subprocess_exec", target=" ".join(cmd), command=cmd)
@@ -1143,7 +1142,7 @@ def test_tier5_g1_blocks_python_unittest_pydoc_doctest_runner_indirection(cmd: L
         ["python", "scripts/benign_check.py"],
     ],
 )
-def test_tier5_g1_benign_python_runner_controls_allowed(benign_cmd: List[str]) -> None:
+def test_tier5_g1_benign_python_runner_controls_allowed(benign_cmd: list[str]) -> None:
     ok, reason = ExecutionPolicy().validate_subprocess_command(benign_cmd)
     assert ok is True, f"ExecutionPolicy falsely blocked benign command {benign_cmd!r}: {reason}"
 
@@ -1201,7 +1200,7 @@ def test_tier5_r2_swarm_http_scanner_and_all_docker_forwarding(
     # 1. rfc_hunt_swarm.py scanner --host http://127.0.0.1 (no --port) -> http://127.0.0.1:80
     p_sw_http = subprocess.run(
         [sys.executable, "rfc_hunt_swarm.py", "scanner", "--db", str(tmp_path / "sw_http.db"), "--host", "http://127.0.0.1", "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=30,
+        cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert p_sw_http.returncode == 0, p_sw_http.stderr
     assert json.loads(p_sw_http.stdout)["target"] == "http://127.0.0.1:80"
@@ -1209,7 +1208,7 @@ def test_tier5_r2_swarm_http_scanner_and_all_docker_forwarding(
     # Preserved contract: bare 127.0.0.1 -> https://127.0.0.1:443
     p_sw_bare = subprocess.run(
         [sys.executable, "rfc_hunt_swarm.py", "scanner", "--db", str(tmp_path / "sw_bare.db"), "--host", "127.0.0.1", "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=30,
+        cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert p_sw_bare.returncode == 0, p_sw_bare.stderr
     assert json.loads(p_sw_bare.stdout)["target"] == "https://127.0.0.1:443"
@@ -1217,14 +1216,14 @@ def test_tier5_r2_swarm_http_scanner_and_all_docker_forwarding(
     # 1b. main.py all & rfc_hunt_swarm.py --all http://127.0.0.1 (no --port) -> 127.0.0.1:80
     p_main_all_http = subprocess.run(
         [sys.executable, "main.py", "all", "--db", str(tmp_path / "ma_http.db"), "--host", "http://127.0.0.1", "--output-dir", str(tmp_path / "rep_mah"), "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_main_all_http.returncode == 0, p_main_all_http.stderr
     assert json.loads(p_main_all_http.stdout)["target_path"] == "127.0.0.1:80"
 
     p_swarm_all_http = subprocess.run(
         [sys.executable, "rfc_hunt_swarm.py", "--all", "--db", str(tmp_path / "swa_http.db"), "--host", "http://127.0.0.1", "--output-dir", str(tmp_path / "rep_swah"), "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_swarm_all_http.returncode == 0, p_swarm_all_http.stderr
     assert json.loads(p_swarm_all_http.stdout)["target_path"] == "127.0.0.1:80"
@@ -1232,13 +1231,13 @@ def test_tier5_r2_swarm_http_scanner_and_all_docker_forwarding(
     # Preserved bare defaults in main.py all (443) and rfc_hunt_swarm.py --all (5006)
     p_main_all_bare = subprocess.run(
         [sys.executable, "main.py", "all", "--db", str(tmp_path / "ma_bare.db"), "--host", "127.0.0.1", "--output-dir", str(tmp_path / "rep_mab"), "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_main_all_bare.returncode == 0, p_main_all_bare.stderr
     assert json.loads(p_main_all_bare.stdout)["target_path"] == "127.0.0.1:443"
 
     # 2. Runtime --docker-image + --docker-network forwarding across main.py all, rfc_hunt_swarm.py --all, and MCP run_all_scans
-    recorded: List[List[str]] = []
+    recorded: list[list[str]] = []
 
     class _Proc:
         returncode = 0
@@ -1397,7 +1396,7 @@ def test_tier5_r2_mcp_missing_ids_and_main_clean_db_all(tmp_path: Path) -> None:
             "--output-dir", str(tmp_path / "rep_main_clean_all"),
             "--json",
         ],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_clean_all.returncode == 0, p_clean_all.stderr
     payload = json.loads(p_clean_all.stdout)
@@ -1416,10 +1415,12 @@ def test_tier5_r2_auth_gate_nested_scope_and_exception_unwind() -> None:
         assert "inner.example.com" not in TargetAuthorizationGate.get_allowed_targets()
     assert "outer.example.com" not in TargetAuthorizationGate.get_allowed_targets()
 
-    with pytest.raises(RuntimeError, match="boom"):
-        with TargetAuthorizationGate.mcp_request_scope(authorized_request=True):
-            TargetAuthorizationGate.authorize_target("exc.example.com")
-            raise RuntimeError("boom")
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        TargetAuthorizationGate.mcp_request_scope(authorized_request=True),
+    ):
+        TargetAuthorizationGate.authorize_target("exc.example.com")
+        raise RuntimeError("boom")
     assert "exc.example.com" not in TargetAuthorizationGate.get_allowed_targets()
 
 
@@ -1439,7 +1440,7 @@ def test_tier5_r2_auth_gate_nested_scope_and_exception_unwind() -> None:
         ["docker", "run", "--rm", "python:3.11-slim", "--command", "import os"],
     ],
 )
-def test_tier5_r3_1_blocks_python_runner_flag_value_confusion(cmd: List[str]) -> None:
+def test_tier5_r3_1_blocks_python_runner_flag_value_confusion(cmd: list[str]) -> None:
     ok, reason = ExecutionPolicy().validate_subprocess_command(cmd)
     assert ok is False, f"ExecutionPolicy failed to block {cmd!r}: {reason}"
     dec = ApprovalGate(mode="policy").check(action_type="subprocess_exec", target=" ".join(cmd), command=cmd)
@@ -1454,7 +1455,7 @@ def test_tier5_r3_1_blocks_python_runner_flag_value_confusion(cmd: List[str]) ->
         ["docker", "run", "--rm", "python:3.11-slim", "-m", "trace", "-C", "outdir", "-m", "pytest"],
     ],
 )
-def test_tier5_r3_1_allows_legit_trace_cprofile_and_docker_trace_c(cmd: List[str]) -> None:
+def test_tier5_r3_1_allows_legit_trace_cprofile_and_docker_trace_c(cmd: list[str]) -> None:
     ok, reason = ExecutionPolicy().validate_subprocess_command(cmd)
     assert ok is True, f"Expected {cmd!r} to be allowed, got: {reason}"
     dec = ApprovalGate(mode="policy").check(action_type="subprocess_exec", target=" ".join(cmd), command=cmd)
@@ -1528,14 +1529,14 @@ def test_tier5_r3_https_swarm_all_mcp_http_port_and_cli_render_markup_safety(
     # 1. rfc_hunt_swarm.py --all --host https://127.0.0.1 -> 127.0.0.1:443 (bare 127.0.0.1 stays 5006)
     p_sw_https = subprocess.run(
         [sys.executable, "rfc_hunt_swarm.py", "--all", "--db", str(tmp_path / "sw_https.db"), "--host", "https://127.0.0.1", "--output-dir", str(tmp_path / "rep_swh"), "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_sw_https.returncode == 0, p_sw_https.stderr
     assert json.loads(p_sw_https.stdout)["target_path"] == "127.0.0.1:443"
 
     p_sw_bare = subprocess.run(
         [sys.executable, "rfc_hunt_swarm.py", "--all", "--db", str(tmp_path / "sw_bare.db"), "--host", "127.0.0.1", "--output-dir", str(tmp_path / "rep_swb"), "--json"],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60,
+        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
     )
     assert p_sw_bare.returncode == 0, p_sw_bare.stderr
     assert json.loads(p_sw_bare.stdout)["target_path"] == "127.0.0.1:5006"
@@ -1567,7 +1568,7 @@ def test_tier5_r3_https_swarm_all_mcp_http_port_and_cli_render_markup_safety(
     assert res_targets["engines"]["differential_oracle"]["targets"] == ["127.0.0.1:80", "localhost:80"]
 
     # 3. MCP run_all_scans(host="http://127.0.0.1") -> 80, external_* URL/port/TLS/IPv6 handling, limit validation -> -32602
-    recorded: List[List[str]] = []
+    recorded: list[list[str]] = []
 
     class _Proc:
         returncode = 0

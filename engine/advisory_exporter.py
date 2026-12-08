@@ -15,6 +15,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from engine.secret_store import SecretBox
+
+logger = logging.getLogger(__name__)
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n", "|")
 _SENSITIVE_HEADER_KEYS = {
@@ -368,8 +371,8 @@ class AdvisoryExporter:
         if not fp_axioms or not fp_domains:
             try:
                 from engine.formal_papers_bridge import (
-                    PaperLibCatalog,
                     STANDARD_LEAN_AXIOMS,
+                    PaperLibCatalog,
                     validate_findings_with_formal_papers,
                 )
 
@@ -382,8 +385,8 @@ class AdvisoryExporter:
                 fp_axioms = fp_axioms or list(fp_val.get("axiom_dependencies") or STANDARD_LEAN_AXIOMS)
                 fp_megas = fp_megas or list(fp_val.get("megatheorem_dependencies") or fp_modules)
                 fp_refs = fp_refs or [f"PaperLib.{d}" for d in fp_domains]
-            except Exception:
-                pass
+            except (ImportError, KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
+                logger.debug("Formal papers enrichment skipped: %s", exc)
 
         lines.extend([
             "## Formal Verification & Axiom Provenance (PaperLib / Lean 4)",
@@ -442,7 +445,7 @@ class AdvisoryExporter:
         writer.writerow(headers)
 
         from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
-        from engine.formal_papers_bridge import PaperLibCatalog, STANDARD_LEAN_AXIOMS
+        from engine.formal_papers_bridge import STANDARD_LEAN_AXIOMS, PaperLibCatalog
 
         for raw_item in findings or []:
             item = attach_epistemic_metadata(dict(raw_item)) if isinstance(raw_item, dict) else {}

@@ -14,17 +14,12 @@ Coexistence merge combining:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from datetime import UTC, datetime, timezone
 import hashlib
 import importlib.util
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -33,13 +28,18 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar
 
 from engine.ensemble_whiteboard import (
-    HYPOTHESIS_STATUSES,  # noqa: F401
-    TERMINAL_STATUSES,  # noqa: F401
+    HYPOTHESIS_STATUSES,
+    TERMINAL_STATUSES,
     EnsembleWhiteboard,
-    SharedWhiteboard,  # noqa: F401
+    SharedWhiteboard,
     WhiteboardHypothesis,
 )
 from engine.host_containment import silent_subprocess_run
@@ -53,12 +53,11 @@ from engine.linux_poc_runner import (
     validate_mount_path,
 )
 
-
 logger = logging.getLogger("rfchunt.ensemble")
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-DEFAULT_SKIP_DIRS: Tuple[str, ...] = (
+DEFAULT_SKIP_DIRS: tuple[str, ...] = (
     ".git",
     "node_modules",
     ".venv",
@@ -78,9 +77,9 @@ DEFAULT_SKIP_DIRS: Tuple[str, ...] = (
     ".pytest_tmp_e2e",
 )
 
-EXCLUDED_PAID_OR_HEAVY_TOOLS: Dict[str, str] = {}
+EXCLUDED_PAID_OR_HEAVY_TOOLS: dict[str, str] = {}
 
-RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
+RESOURCE_BUDGET_PROFILES: dict[str, dict[str, Any]] = {
     "docker_runtime": {
         "min_total_ram_gb": 7.5,
         "min_free_ram_gb": 2.0,
@@ -276,7 +275,7 @@ RESOURCE_BUDGET_PROFILES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
+CONDITIONAL_RESOURCE_GATED_TOOLS: dict[str, str] = {
     k: (
         f"Conditionally enabled based on live host resources: "
         f"total_ram>={v['min_total_ram_gb']}GB, free_ram>={v['min_free_ram_gb']}GB, "
@@ -291,10 +290,10 @@ CONDITIONAL_RESOURCE_GATED_TOOLS: Dict[str, str] = {
 def evaluate_resource_budget(
     profile_name: str,
     *,
-    resources: Optional[Dict[str, Any]] = None,
-    docker_daemon: Optional[bool] = None,
+    resources: dict[str, Any] | None = None,
+    docker_daemon: bool | None = None,
     target_path: str = ".",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Evaluates whether live available host resources meet a named tool/runtime profile
     (mirroring ModelFusion's runtime memory sizing). Nothing is excluded statically;
@@ -315,7 +314,7 @@ def evaluate_resource_budget(
     free_vram_gb = float(res.get("free_vram_gb", float(res.get("free_vram_mb", 0.0)) / 1024.0))
     docker_ok = bool(docker_daemon) if docker_daemon is not None else bool(res.get("docker_daemon", False))
 
-    reasons: List[str] = []
+    reasons: list[str] = []
     if total_ram < float(prof["min_total_ram_gb"]):
         reasons.append(f"insufficient_total_ram ({total_ram:.1f}GB < {prof['min_total_ram_gb']:.1f}GB)")
     if free_ram < float(prof["min_free_ram_gb"]):
@@ -352,7 +351,7 @@ def evaluate_resource_budget(
         },
     }
 
-_SEVERITY_WEIGHT: Dict[str, int] = {
+_SEVERITY_WEIGHT: dict[str, int] = {
     "CRITICAL": 90,
     "HIGH": 72,
     "MEDIUM": 48,
@@ -360,7 +359,7 @@ _SEVERITY_WEIGHT: Dict[str, int] = {
     "INFO": 10,
 }
 
-_HIGH_RISK_CWES: Set[str] = {
+_HIGH_RISK_CWES: set[str] = {
     "CWE-78", "CWE-79", "CWE-89", "CWE-94", "CWE-95", "CWE-287",
     "CWE-306", "CWE-436", "CWE-444", "CWE-502", "CWE-639", "CWE-798",
     "CWE-862", "CWE-863", "CWE-918",
@@ -455,7 +454,7 @@ def _is_pytest_env() -> bool:
     return bool("PYTEST_CURRENT_TEST" in os.environ)
 
 
-def find_semgrep_executable() -> Optional[List[str]]:
+def find_semgrep_executable() -> list[str] | None:
     """
     Resolves the native `semgrep` binary across PATH and Python's `Scripts/` directory
     (critical on Windows when Python is not on global PATH), falling back to `python -m semgrep`.
@@ -488,7 +487,7 @@ def _normalize_semgrep_check_id(raw_id: str) -> str:
 
 def _trivy_vuln_db_cached() -> bool:
     """Checks whether Trivy's local vulnerability database (`trivy.db`) is already cached on disk."""
-    candidates: List[Path] = []
+    candidates: list[Path] = []
     if os.environ.get("TRIVY_CACHE_DIR"):
         candidates.append(Path(os.environ["TRIVY_CACHE_DIR"]) / "db" / "trivy.db")
     if os.name == "nt":
@@ -533,9 +532,9 @@ def _normalize_severity(raw: Any, default: str = "MEDIUM") -> str:
 def _run_safe_subprocess(
     argv: Sequence[str],
     *,
-    cwd: Optional[str] = None,
+    cwd: str | None = None,
     timeout: int = 180,
-    env: Optional[Dict[str, str]] = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
     return subprocess.run(
@@ -563,12 +562,12 @@ def _is_offline_or_test_env() -> bool:
     )
 
 
-def _walk_target_files(target_root: Path, *, max_files: int = 2000) -> List[Path]:
+def _walk_target_files(target_root: Path, *, max_files: int = 2000) -> list[Path]:
     """Bounded deterministic file walk excluding build artifacts, caches, and provisioned tool dirs."""
     if target_root.is_file():
         return [target_root]
     skip_lower = {d.lower() for d in DEFAULT_SKIP_DIRS}
-    files: List[Path] = []
+    files: list[Path] = []
     for root, dirs, filenames in os.walk(target_root):
         dirs[:] = sorted(d for d in dirs if d.lower() not in skip_lower and not d.startswith(".pytest_"))
         for fname in sorted(filenames):
@@ -603,8 +602,8 @@ class RuntimeCapabilities:
     free_disk_gb: float = 0.0
     strix_installed: bool = False
     strix_resource_eligible: bool = False
-    strix_resource_reasons: List[str] = field(default_factory=list)
-    resource_budgets: Dict[str, Any] = field(default_factory=dict)
+    strix_resource_reasons: list[str] = field(default_factory=list)
+    resource_budgets: dict[str, Any] = field(default_factory=dict)
     trivy_vuln_db_cached: bool = False
     bumblebee_catalogs_count: int = 0
     nuclei_templates_count: int = 0
@@ -613,10 +612,10 @@ class RuntimeCapabilities:
     claude_cli_installed: bool = False
     z3_available: bool = False
     lean4_installed: bool = False
-    binaries: Dict[str, Optional[str]] = field(default_factory=dict)
-    backend_matrix: Dict[str, str] = field(default_factory=dict)
+    binaries: dict[str, str | None] = field(default_factory=dict)
+    backend_matrix: dict[str, str] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -641,7 +640,7 @@ class RuntimeCapabilityProbe:
             "trivy", "trufflehog", "infisical", "aiscan", "httpx", "katana",
             "nuclei", "artex", "bumblebee", "codeql", "codex", "claude", "strix",
         )
-        binaries: Dict[str, Optional[str]] = {}
+        binaries: dict[str, str | None] = {}
         for bname in bin_names:
             found = prov.find_binary(bname)
             binaries[bname] = str(found) if found else None
@@ -807,7 +806,7 @@ class IntelligentEnsemblePlanner:
     `SKILL.md` directories, and git metadata to plan every applicable free scanner.
     """
 
-    EXT_LANG_MAP: Dict[str, str] = {
+    EXT_LANG_MAP: ClassVar[dict[str, str]] = {
         ".py": "python",
         ".js": "javascript",
         ".mjs": "javascript",
@@ -828,7 +827,7 @@ class IntelligentEnsemblePlanner:
         ".yml": "yaml",
     }
 
-    MANIFEST_NAMES: Set[str] = {
+    MANIFEST_NAMES: ClassVar[set[str]] = {
         "requirements.txt", "pyproject.toml", "setup.py", "pipfile",
         "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
         "cargo.toml", "cargo.lock", "go.mod", "go.sum", "pom.xml", "gemfile",
@@ -840,24 +839,24 @@ class IntelligentEnsemblePlanner:
         target_path: str,
         capabilities: RuntimeCapabilities,
         *,
-        requested_tools: Optional[Sequence[str]] = None,
-        disabled_tools: Optional[Set[str]] = None,
+        requested_tools: Sequence[str] | None = None,
+        disabled_tools: set[str] | None = None,
         enable_diff_review: bool = False,
         enable_pyrit_eval: bool = False,
         enable_codex_review: bool = False,
         enable_codeql: bool = True,
         enable_strix: bool = False,
-        enable_droid_llm_hunter: Optional[bool] = None,
-        apk_path: Optional[str] = None,
-        android_package: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        enable_droid_llm_hunter: bool | None = None,
+        apk_path: str | None = None,
+        android_package: str | None = None,
+    ) -> dict[str, Any]:
         root = Path(target_path).resolve()
         files = _walk_target_files(root) if root.exists() else []
-        langs: Set[str] = set()
-        manifests: List[str] = []
-        iac_files: List[str] = []
-        skill_files: List[str] = []
-        env_files: List[str] = []
+        langs: set[str] = set()
+        manifests: list[str] = []
+        iac_files: list[str] = []
+        skill_files: list[str] = []
+        env_files: list[str] = []
         has_git = (root / ".git").exists() if root.is_dir() else (root.parent / ".git").exists()
 
         for fp in files:
@@ -869,23 +868,25 @@ class IntelligentEnsemblePlanner:
                 manifests.append(str(fp))
             if low_name == "dockerfile" or low_name.startswith("dockerfile.") or "docker-compose" in low_name or ext == ".tf":
                 iac_files.append(str(fp))
-            if low_name == "skill.md" or any(p.lower() in ("skills", ".agents", ".claude") for p in fp.parts):
-                if ext in (".md", ".json", ".yaml", ".yml", ".py", ".sh", ".ps1"):
-                    skill_files.append(str(fp))
+            if (
+                low_name == "skill.md"
+                or any(p.lower() in ("skills", ".agents", ".claude") for p in fp.parts)
+            ) and ext in (".md", ".json", ".yaml", ".yml", ".py", ".sh", ".ps1"):
+                skill_files.append(str(fp))
             if low_name.startswith(".env") or low_name.endswith((".pem", ".key", ".cfg", ".ini")):
                 env_files.append(str(fp))
 
         disabled = {t.strip().lower() for t in (disabled_tools or set()) if t}
         allow_subset = {t.strip().lower() for t in requested_tools if str(t).strip()} if requested_tools else None
 
-        def _should_enable(tool_id: str, default_on: bool = True) -> Tuple[bool, str]:
+        def _should_enable(tool_id: str, default_on: bool = True) -> tuple[bool, str]:
             if tool_id in disabled:
                 return False, "explicitly_disabled_by_flag"
             if allow_subset is not None:
                 return (tool_id in allow_subset), ("selected_via_ensemble_tools" if tool_id in allow_subset else "not_in_ensemble_tools_subset")
             return default_on, ("auto_selected_by_intelligent_planner" if default_on else "opt_in_disabled")
 
-        scheduled: List[Dict[str, Any]] = []
+        scheduled: list[dict[str, Any]] = []
         tool_specs = [
             (
                 "aiscan",
@@ -1096,8 +1097,8 @@ class TrivyAdapter:
     SCANNER_NAME = "Trivy"
 
     @classmethod
-    def _parse_trivy_results(cls, data: Dict[str, Any], target_path: str) -> List[Dict[str, Any]]:
-        findings: List[Dict[str, Any]] = []
+    def _parse_trivy_results(cls, data: dict[str, Any], target_path: str) -> list[dict[str, Any]]:
+        findings: list[dict[str, Any]] = []
         for res in (data.get("Results") or []):
             res_target = str(res.get("Target") or target_path)
             for vuln in (res.get("Vulnerabilities") or []):
@@ -1156,27 +1157,27 @@ class TrivyAdapter:
         cls,
         target_path: str,
         *,
-        binary_path: Optional[str] = None,
+        binary_path: str | None = None,
         offline: bool = False,
         timeout: int = 180,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         allow_native = True if use_native_binary is None else bool(use_native_binary)
-        native_error: Optional[str] = None
+        native_error: str | None = None
 
         if allow_native and binary_path and Path(binary_path).is_file():
             db_cached = _trivy_vuln_db_cached()
             is_off = bool(offline or _is_offline_or_test_env())
-            skip_flags: List[str] = []
+            skip_flags: list[str] = []
             for skip_d in DEFAULT_SKIP_DIRS:
                 skip_flags.extend(["--skip-dirs", skip_d])
 
             # Build native Trivy attempts:
             # 1) Full vuln+secret+misconfig if vuln DB is cached locally (fast offline-capable) or online
             # 2) Native secret+misconfig offline scan if vuln DB isn't available yet (still 100% native binary!)
-            attempts: List[Tuple[str, List[str]]] = []
+            attempts: list[tuple[str, list[str]]] = []
             if db_cached:
                 attempts.append((
                     "vuln,secret,misconfig",
@@ -1215,7 +1216,7 @@ class TrivyAdapter:
                                     "elapsed_sec": round(time.monotonic() - t0, 3),
                                 }
                     native_error = (proc.stderr or f"exit {proc.returncode}")[:240]
-                except Exception as exc:
+                except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                     native_error = str(exc)[:240]
                     logger.debug("Trivy native attempt (%s) fallback: %s", scanners_label, exc)
 
@@ -1279,7 +1280,7 @@ class TruffleHogAdapter:
 
     SCANNER_NAME = "TruffleHog"
 
-    _FALLBACK_PATTERNS: Tuple[Tuple[str, re.Pattern, str, str], ...] = (
+    _FALLBACK_PATTERNS: tuple[tuple[str, re.Pattern, str, str], ...] = (
         ("THG-PY-AWS", re.compile(r"\b(AKIA[0-9A-Z]{16})\b"), "AWS Access Key ID", "CRITICAL"),
         ("THG-PY-GH", re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{36,})\b"), "GitHub Personal Access Token", "CRITICAL"),
         ("THG-PY-PRIVKEY", re.compile(r"(-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"), "Private Key Material", "CRITICAL"),
@@ -1291,15 +1292,15 @@ class TruffleHogAdapter:
         cls,
         target_path: str,
         *,
-        binary_path: Optional[str] = None,
+        binary_path: str | None = None,
         timeout: int = 180,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         allow_native = True if use_native_binary is None else bool(use_native_binary)
         if allow_native and binary_path and Path(binary_path).is_file():
-            excl_file: Optional[str] = None
+            excl_file: str | None = None
             try:
                 with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
                     for d in DEFAULT_SKIP_DIRS:
@@ -1355,7 +1356,7 @@ class TruffleHogAdapter:
                     "findings": findings,
                     "elapsed_sec": round(time.monotonic() - t0, 3),
                 }
-            except Exception as exc:
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logger.debug("TruffleHog native scan fallback triggered: %s", exc)
             finally:
                 if excl_file and os.path.exists(excl_file):
@@ -1429,17 +1430,16 @@ class InfisicalScanAdapter:
         cls,
         target_path: str,
         *,
-        binary_path: Optional[str] = None,
+        binary_path: str | None = None,
         timeout: int = 180,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         allow_native = True if use_native_binary is None else bool(use_native_binary)
-        native_error: Optional[str] = None
         if allow_native and binary_path and Path(binary_path).is_file():
-            report_path: Optional[str] = None
-            config_path: Optional[str] = None
+            report_path: str | None = None
+            config_path: str | None = None
             try:
                 with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
                     report_path = tf.name
@@ -1504,9 +1504,8 @@ class InfisicalScanAdapter:
                         "findings": findings,
                         "elapsed_sec": round(time.monotonic() - t0, 3),
                     }
-                native_error = (proc.stderr or f"exit {proc.returncode}")[:240]
-            except Exception as exc:
-                native_error = str(exc)[:240]
+                logger.debug("Infisical native scan exited with %s", proc.returncode)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logger.debug("Infisical native scan fallback triggered: %s", exc)
             finally:
                 for p_tmp in (report_path, config_path):
@@ -1575,17 +1574,16 @@ class SemgrepNativeAdapter:
         *,
         offline: bool = False,
         timeout: int = 180,
-        use_native_binary: Optional[bool] = None,
-        extra_config_paths: Optional[Sequence[str]] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+        extra_config_paths: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         semgrep_cmd = find_semgrep_executable() if allow_native else None
-        native_error: Optional[str] = None
 
         if allow_native and semgrep_cmd:
-            rule_file: Optional[str] = None
+            rule_file: str | None = None
             try:
                 with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False, encoding="utf-8") as tf:
                     tf.write(_LOCAL_OFFLINE_SEMGREP_RULES_YAML)
@@ -1649,9 +1647,8 @@ class SemgrepNativeAdapter:
                         "findings": findings,
                         "elapsed_sec": round(time.monotonic() - t0, 3),
                     }
-                native_error = (proc.stderr or f"exit {proc.returncode}")[:240]
-            except Exception as exc:
-                native_error = str(exc)[:240]
+                logger.debug("Semgrep native scan exited with %s", proc.returncode)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logger.debug("Semgrep native scan fallback triggered: %s", exc)
             finally:
                 if rule_file and os.path.exists(rule_file):
@@ -1670,7 +1667,8 @@ class SemgrepNativeAdapter:
             try:
                 src = fp.read_text(encoding="utf-8", errors="ignore")
                 tree = _ast.parse(src, filename=str(fp))
-            except Exception:
+            except (OSError, SyntaxError, ValueError) as exc:
+                logger.debug("Semgrep AST fallback parse skipped (%s): %s", fp, exc)
                 continue
             for node in _ast.walk(tree):
                 if isinstance(node, _ast.Call):
@@ -1744,9 +1742,9 @@ class AiscanNativeAdapter:
         cls,
         target_path: str,
         *,
-        reports_dir: Optional[Path] = None,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        reports_dir: Path | None = None,
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         from engine.aiscan_integrator import AiscanIntegrator
@@ -1758,7 +1756,7 @@ class AiscanNativeAdapter:
         )
         res = integrator.scan_target(target_path, auto_install=False)
         engine_name = str(res.get("engine") or "python_ast_fallback")
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         for item in res.get("findings") or []:
             if not isinstance(item, dict):
                 continue
@@ -1810,7 +1808,7 @@ class BumblebeeAdapter:
 
     SCANNER_NAME = "Perplexity-Bumblebee"
 
-    MCP_CONFIG_NAMES: Set[str] = {
+    MCP_CONFIG_NAMES: ClassVar[set[str]] = {
         "mcp.json",
         ".mcp.json",
         "claude_desktop_config.json",
@@ -1829,16 +1827,17 @@ class BumblebeeAdapter:
         return name
 
     @classmethod
-    def _load_threat_intel_catalogs(cls, bumblebee_root: Path) -> Tuple[Dict[Tuple[str, str], List[Dict[str, Any]]], List[Path]]:
+    def _load_threat_intel_catalogs(cls, bumblebee_root: Path) -> tuple[dict[tuple[str, str], list[dict[str, Any]]], list[Path]]:
         ti_dir = bumblebee_root / "threat_intel"
-        index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-        catalog_files: List[Path] = []
+        index: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        catalog_files: list[Path] = []
         if not ti_dir.is_dir():
             return index, catalog_files
         for jf in sorted(ti_dir.glob("*.json")):
             try:
                 data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.debug("Threat intel catalog skipped (%s): %s", jf, exc)
                 continue
             entries = data.get("entries") if isinstance(data, dict) else None
             if not isinstance(entries, list):
@@ -1865,10 +1864,10 @@ class BumblebeeAdapter:
         return index, catalog_files
 
     @classmethod
-    def _inventory_folder_readonly(cls, root: Path) -> List[Dict[str, Any]]:
+    def _inventory_folder_readonly(cls, root: Path) -> list[dict[str, Any]]:
         """Read-only Bumblebee-style component inventory across lockfiles, MCP JSONs, and skill locks."""
-        records: List[Dict[str, Any]] = []
-        seen: Set[Tuple[str, str, str, str]] = set()
+        records: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str, str]] = set()
 
         def _add(eco: str, pkg: str, ver: str, src: Path, line_no: int = 1, kind: str = "lockfile") -> None:
             p = str(pkg or "").strip()
@@ -1900,7 +1899,8 @@ class BumblebeeAdapter:
             if lname in ("package-lock.json", "npm-shrinkwrap.json", "package.json"):
                 try:
                     data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                except Exception:
+                except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                    logger.debug("Package manifest JSON skipped (%s): %s", fp, exc)
                     continue
                 if isinstance(data, dict):
                     if isinstance(data.get("packages"), dict):
@@ -1937,7 +1937,7 @@ class BumblebeeAdapter:
                     lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
                 except OSError:
                     continue
-                cur_pkgs: List[Tuple[str, int]] = []
+                cur_pkgs: list[tuple[str, int]] = []
                 for idx, line in enumerate(lines, 1):
                     if line and not line.startswith((" ", "\t", "#")) and line.endswith(":"):
                         cur_pkgs = []
@@ -2005,7 +2005,8 @@ class BumblebeeAdapter:
             elif lname == "composer.lock":
                 try:
                     data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                except Exception:
+                except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                    logger.debug("Composer lock JSON skipped (%s): %s", fp, exc)
                     continue
                 if isinstance(data, dict):
                     for sec_k in ("packages", "packages-dev"):
@@ -2017,7 +2018,8 @@ class BumblebeeAdapter:
             elif lname in cls.MCP_CONFIG_NAMES:
                 try:
                     data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                except Exception:
+                except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                    logger.debug("MCP config JSON skipped (%s): %s", fp, exc)
                     continue
                 if isinstance(data, dict):
                     servers = data.get("mcpServers") or data.get("servers") or {}
@@ -2032,7 +2034,8 @@ class BumblebeeAdapter:
             elif lname in ("skills-lock.json", ".skill-lock.json"):
                 try:
                     data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                except Exception:
+                except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                    logger.debug("Skills lock JSON skipped (%s): %s", fp, exc)
                     continue
                 if isinstance(data, dict):
                     skills_map = data.get("skills") or {}
@@ -2048,38 +2051,39 @@ class BumblebeeAdapter:
         cls,
         target_path: str,
         *,
-        binary_path: Optional[str] = None,
-        bumblebee_root: Optional[Path] = None,
-        reports_dir: Optional[Path] = None,
+        binary_path: str | None = None,
+        bumblebee_root: Path | None = None,
+        reports_dir: Path | None = None,
         timeout: int = 120,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = True if use_native_binary is None else bool(use_native_binary)
         repo_root = Path(__file__).resolve().parent.parent
         bb_root = bumblebee_root or (repo_root / "tools" / "bumblebee")
         ti_index, catalog_files = cls._load_threat_intel_catalogs(bb_root)
-        findings: List[Dict[str, Any]] = []
-        records: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
         mode_used = "repo_threat_intel_ndjson" if catalog_files else "python_fallback"
         status_used = "executed_native" if (allow_native and binary_path and Path(binary_path).is_file()) else (
             "executed_threat_intel_ndjson" if catalog_files else "executed_python_fallback"
         )
-        native_error: Optional[str] = None
+        native_error: str | None = None
 
         # 1. Native Go `bumblebee` binary when installed
         if allow_native and binary_path and Path(binary_path).is_file():
-            merged_cat_path: Optional[str] = None
+            merged_cat_path: str | None = None
             try:
                 argv = [binary_path, "scan", "--profile", "project", "--root", target_path]
                 if catalog_files:
-                    merged_entries: List[Dict[str, Any]] = []
+                    merged_entries: list[dict[str, Any]] = []
                     for cf in catalog_files:
                         try:
                             cdata = json.loads(cf.read_text(encoding="utf-8", errors="replace"))
                             if isinstance(cdata, dict) and isinstance(cdata.get("entries"), list):
                                 merged_entries.extend(cdata["entries"])
-                        except Exception:
+                        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                            logger.debug("Bumblebee catalog skipped (%s): %s", cf, exc)
                             continue
                     if merged_entries:
                         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
@@ -2122,7 +2126,7 @@ class BumblebeeAdapter:
                 else:
                     native_error = (proc.stderr or f"exit {proc.returncode}")[:240]
                     status_used = "executed_threat_intel_ndjson" if catalog_files else "executed_python_fallback"
-            except Exception as exc:
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 native_error = str(exc)[:240]
                 status_used = "executed_threat_intel_ndjson" if catalog_files else "executed_python_fallback"
                 logger.debug("Bumblebee native binary fallback: %s", exc)
@@ -2159,7 +2163,7 @@ class BumblebeeAdapter:
                             "poe_level": 2,
                         })
 
-        ndjson_artifact: Optional[str] = None
+        ndjson_artifact: str | None = None
         if reports_dir is not None:
             try:
                 reports_dir.mkdir(parents=True, exist_ok=True)
@@ -2169,10 +2173,10 @@ class BumblebeeAdapter:
                     encoding="utf-8",
                 )
                 ndjson_artifact = str(ndjson_path)
-            except Exception as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 logger.debug("Bumblebee NDJSON write warning: %s", exc)
 
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "tool_id": "bumblebee",
             "scanner": cls.SCANNER_NAME,
             "status": status_used,
@@ -2199,7 +2203,7 @@ class SkillSpectorAdapter:
 
     SCANNER_NAME = "NVIDIA-SkillSpector"
 
-    _RULES: Tuple[Tuple[str, re.Pattern, str, str, str], ...] = (
+    _RULES: tuple[tuple[str, re.Pattern, str, str, str], ...] = (
         (
             "SKILLSPECTOR-PIPE-SHELL",
             re.compile(r"(?i)(?:curl|wget|irm|iwr)\b[^\n]{0,160}\|\s*(?:sh|bash|zsh|pwsh|powershell|iex)\b"),
@@ -2231,21 +2235,21 @@ class SkillSpectorAdapter:
     )
 
     @classmethod
-    def run(cls, target_path: str, *, timeout: int = 120, use_native_binary: Optional[bool] = None) -> Dict[str, Any]:
+    def run(cls, target_path: str, *, timeout: int = 120, use_native_binary: bool | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         root = Path(target_path)
-        skill_files: List[Path] = []
+        skill_files: list[Path] = []
         for fp in _walk_target_files(root, max_files=1200):
             lname = fp.name.lower()
             in_skill_dir = any(p.lower() in ("skills", ".agents", ".claude") for p in fp.parts)
             if lname == "skill.md" or (in_skill_dir and fp.suffix.lower() in (".md", ".json", ".yaml", ".yml", ".py", ".sh", ".ps1")):
                 skill_files.append(fp)
 
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         mode_used = "python_fallback"
         py_scripts = Path(sys.executable).resolve().parent / ("Scripts" if os.name == "nt" else "bin")
-        skillspector_cmd: Optional[List[str]] = None
+        skillspector_cmd: list[str] | None = None
         if shutil.which("skillspector"):
             skillspector_cmd = [str(shutil.which("skillspector"))]
         elif (py_scripts / ("skillspector.exe" if os.name == "nt" else "skillspector")).is_file():
@@ -2276,7 +2280,7 @@ class SkillSpectorAdapter:
                                     "evidence_lane": "DETERMINISTIC_STATIC",
                                     "poe_level": 2,
                                 })
-            except Exception as exc:
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 logger.debug("SkillSpector CLI fallback: %s", exc)
 
         # Always run deterministic Windows-safe pure-Python static rules on discovered skill files
@@ -2320,7 +2324,7 @@ class CloudflareAuditLedgerValidator:
     findings JSON-schema validation (zero Node.js required).
     """
 
-    REQUIRED_FINDING_FIELDS: Tuple[str, ...] = (
+    REQUIRED_FINDING_FIELDS: tuple[str, ...] = (
         "rule_id", "title", "severity", "file_path", "line_number", "scanner", "evidence_lane"
     )
 
@@ -2328,13 +2332,13 @@ class CloudflareAuditLedgerValidator:
     def validate_and_write(
         cls,
         *,
-        plan: Dict[str, Any],
-        scanner_statuses: Dict[str, Dict[str, Any]],
-        preserved_findings: Sequence[Dict[str, Any]],
+        plan: dict[str, Any],
+        scanner_statuses: dict[str, dict[str, Any]],
+        preserved_findings: Sequence[dict[str, Any]],
         output_dir: Path,
         cloudflare_skill_repo_present: bool = False,
-    ) -> Dict[str, Any]:
-        schema_errors: List[Dict[str, Any]] = []
+    ) -> dict[str, Any]:
+        schema_errors: list[dict[str, Any]] = []
         valid_count = 0
         for idx, f in enumerate(preserved_findings):
             missing = [k for k in cls.REQUIRED_FINDING_FIELDS if f.get(k) in (None, "")]
@@ -2355,7 +2359,7 @@ class CloudflareAuditLedgerValidator:
         ledger = {
             "methodology": "cloudflare/security-audit-skill (pure-Python coverage & schema validator)",
             "upstream_skill_repo_present": bool(cloudflare_skill_repo_present),
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "generated_at_utc": datetime.now(UTC).isoformat(),
             "target_root": plan.get("target_root"),
             "files_discovered": total_files,
             "detected_languages": plan.get("detected_languages") or [],
@@ -2392,7 +2396,7 @@ class ComplianceControlMapper:
     findings onto SOC 2, ISO 27001:2022, HIPAA Security Rule, and GDPR Art. 32 controls.
     """
 
-    CONTROL_RULES: Tuple[Dict[str, Any], ...] = (
+    CONTROL_RULES: tuple[dict[str, Any], ...] = (
         {
             "framework": "SOC2",
             "control_id": "CC6.1",
@@ -2447,15 +2451,15 @@ class ComplianceControlMapper:
     def map_and_write(
         cls,
         *,
-        preserved_findings: Sequence[Dict[str, Any]],
+        preserved_findings: Sequence[dict[str, Any]],
         output_dir: Path,
         target_root: str,
-    ) -> Dict[str, Any]:
-        controls_out: List[Dict[str, Any]] = []
+    ) -> dict[str, Any]:
+        controls_out: list[dict[str, Any]] = []
         passing = 0
         failing = 0
         for ctrl in cls.CONTROL_RULES:
-            matched_ids: List[str] = []
+            matched_ids: list[str] = []
             highest_sev = "NONE"
             sev_rank = {"NONE": 0, "INFO": 1, "LOW": 2, "MEDIUM": 3, "HIGH": 4, "CRITICAL": 5}
             for f in preserved_findings:
@@ -2482,7 +2486,7 @@ class ComplianceControlMapper:
 
         doc = {
             "exporter": "RFCHunt ComplianceControlMapper (Comp-AI-compatible free local evidence bundle)",
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "generated_at_utc": datetime.now(UTC).isoformat(),
             "target_root": target_root,
             "total_findings_evaluated": len(preserved_findings),
             "controls_total": len(controls_out),
@@ -2514,8 +2518,8 @@ class LocalDiffSecurityReviewer:
         offline: bool = False,
         timeout: int = 90,
         hybrid_panel: bool = False,
-        claude_binary: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        claude_binary: str | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         git_bin = shutil.which("git")
         if not git_bin:
@@ -2530,7 +2534,7 @@ class LocalDiffSecurityReviewer:
         if offline or _is_offline_or_test_env():
             return {"tool_id": "local_diff_review", "scanner": cls.SCANNER_NAME, "status": "skipped_offline", "mode": "local_ollama", "total_findings": 0, "findings": [], "elapsed_sec": round(time.monotonic() - t0, 3)}
 
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         mode_used = "local_ollama"
         try:
             from engine.paid_model_provider import is_force_ollama_active
@@ -2569,7 +2573,7 @@ class LocalDiffSecurityReviewer:
                             "evidence_lane": "SPECULATIVE_HYPOTHESIS",
                             "poe_level": 1,
                         })
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
             logger.debug("LocalDiffSecurityReviewer error: %s", exc)
         return {
             "tool_id": "local_diff_review",
@@ -2593,10 +2597,10 @@ class CodeQLNativeAdapter:
         cls,
         target_path: str,
         *,
-        binary_path: Optional[str] = None,
+        binary_path: str | None = None,
         timeout: int = 180,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         if not binary_path or not Path(binary_path).is_file():
@@ -2635,7 +2639,7 @@ class CodeQLNativeAdapter:
                 "findings": [],
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
             return {
                 "tool_id": "codeql",
                 "scanner": cls.SCANNER_NAME,
@@ -2663,11 +2667,11 @@ class CodexSecurityAdapter:
         cls,
         target_path: str,
         *,
-        binary_path: Optional[str] = None,
+        binary_path: str | None = None,
         offline: bool = False,
         timeout: int = 120,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         if offline or _is_offline_or_test_env():
@@ -2681,7 +2685,10 @@ class CodexSecurityAdapter:
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
         try:
-            from engine.paid_model_provider import is_force_ollama_active, load_paid_model_config
+            from engine.paid_model_provider import (
+                is_force_ollama_active,
+                load_paid_model_config,
+            )
 
             if is_force_ollama_active():
                 return {
@@ -2693,14 +2700,16 @@ class CodexSecurityAdapter:
                     "findings": [],
                     "elapsed_sec": round(time.monotonic() - t0, 3),
                 }
-        except Exception:
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            logger.debug("Codex paid_model_provider import skipped: %s", exc)
             load_paid_model_config = None  # type: ignore[assignment]
         has_key = bool(os.environ.get("OPENAI_API_KEY"))
         if not has_key and load_paid_model_config is not None:
             try:
                 cfg = load_paid_model_config()
                 has_key = bool(cfg.enabled and cfg.api_key)
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                logger.debug("Codex paid_model_config load skipped: %s", exc)
                 has_key = False
         if not (allow_native and binary_path and Path(binary_path).is_file() and has_key):
             return {
@@ -2714,7 +2723,7 @@ class CodexSecurityAdapter:
                 "findings": [],
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         try:
             prompt = (
                 "Perform a read-only defensive security audit of this repository. "
@@ -2755,7 +2764,7 @@ class CodexSecurityAdapter:
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
             return {
                 "tool_id": "codex_security",
                 "scanner": cls.SCANNER_NAME,
@@ -2775,7 +2784,7 @@ class PyritDefensiveEvalAdapter:
     SCANNER_NAME = "PyRIT-DefensiveEval"
 
     @classmethod
-    def run(cls, *, endpoint: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
+    def run(cls, *, endpoint: str = "http://127.0.0.1:11434") -> dict[str, Any]:
         t0 = time.monotonic()
         from engine.paid_model_provider import is_loopback_url
 
@@ -2790,13 +2799,14 @@ class PyritDefensiveEvalAdapter:
                 "elapsed_sec": 0.0,
             }
         has_pyrit = importlib.util.find_spec("pyrit") is not None
-        pyrit_ver: Optional[str] = None
+        pyrit_ver: str | None = None
         if has_pyrit:
             try:
                 import importlib.metadata as _im
 
                 pyrit_ver = _im.version("pyrit")
-            except Exception:
+            except (ImportError, AttributeError, OSError, ValueError) as exc:
+                logger.debug("PyRIT version lookup fallback: %s", exc)
                 pyrit_ver = "installed"
         return {
             "tool_id": "pyrit_eval",
@@ -2839,28 +2849,29 @@ class MantisNativeAdapter:
     SCANNER_NAME = "Module-20-Google-Mantis"
 
     @classmethod
-    def run(cls, target_path: str, *, reports_dir: Optional[Path] = None, depth: int = 100) -> Dict[str, Any]:
+    def run(cls, target_path: str, *, reports_dir: Path | None = None, depth: int = 100) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             import inspect as _inspect
+
             from engine.mantis_integrator import MantisIntegrator
 
             integrator = MantisIntegrator(
                 reports_dir=str(reports_dir) if reports_dir else "reports",
                 use_fusion=False,
             )
-            run_kwargs: Dict[str, Any] = {"target_path": target_path, "depth": int(depth or 100), "mode": "scan"}
+            run_kwargs: dict[str, Any] = {"target_path": target_path, "depth": int(depth or 100), "mode": "scan"}
             try:
                 if "zero_skip" in _inspect.signature(integrator.run_scan).parameters:
                     run_kwargs["zero_skip"] = True
-            except Exception:
-                pass
+            except (ValueError, TypeError, AttributeError) as exc:
+                logger.debug("Mantis signature check skipped: %s", exc)
             res = integrator.run_scan(**run_kwargs)
-            findings: List[Dict[str, Any]] = []
+            findings: list[dict[str, Any]] = []
             for f in res.get("findings") or []:
                 if not isinstance(f, dict):
                     continue
-                item: Dict[str, Any] = {
+                item: dict[str, Any] = {
                     **f,
                     "rule_id": str(f.get("rule_id") or "MANTIS-001"),
                     "title": str(f.get("title") or "Mantis Finding"),
@@ -2885,7 +2896,7 @@ class MantisNativeAdapter:
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
             return {
                 "tool_id": "mantis",
                 "scanner": cls.SCANNER_NAME,
@@ -2904,10 +2915,10 @@ class RaptorNativeAdapter:
     SCANNER_NAME = "Module-15-RAPTOR"
 
     @classmethod
-    def run(cls, target_path: str, *, use_native_binary: Optional[bool] = None, timeout: int = 120) -> Dict[str, Any]:
+    def run(cls, target_path: str, *, use_native_binary: bool | None = None, timeout: int = 120) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         mode_used = "cross_platform_static"
         status_used = "executed_python_fallback"
         try:
@@ -2955,7 +2966,7 @@ class RaptorNativeAdapter:
                                     "evidence_lane": "DETERMINISTIC_STATIC",
                                     "poe_level": 2,
                                 })
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
             return {
                 "tool_id": "raptor",
                 "scanner": cls.SCANNER_NAME,
@@ -2983,7 +2994,7 @@ class ReaNativeAdapter:
     SCANNER_NAME = "Module-21-REA"
 
     @classmethod
-    def run(cls, target_path: str, *, reports_dir: Optional[Path] = None, use_native_binary: Optional[bool] = None) -> Dict[str, Any]:
+    def run(cls, target_path: str, *, reports_dir: Path | None = None, use_native_binary: bool | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         try:
@@ -2991,7 +3002,7 @@ class ReaNativeAdapter:
 
             rea = ReaIntegrator(reports_dir=str(reports_dir) if reports_dir else "reports")
             res = rea.analyze(target_path=target_path, use_rea_cli=allow_native, write_reports=False).to_dict()
-            findings: List[Dict[str, Any]] = []
+            findings: list[dict[str, Any]] = []
             for f in res.get("findings") or []:
                 if not isinstance(f, dict):
                     continue
@@ -3021,7 +3032,7 @@ class ReaNativeAdapter:
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
             return {
                 "tool_id": "rea",
                 "scanner": cls.SCANNER_NAME,
@@ -3040,7 +3051,7 @@ class PhiNativeAdapter:
     SCANNER_NAME = "Module-22-PHI"
 
     @classmethod
-    def run(cls, target_path: str, *, reports_dir: Optional[Path] = None) -> Dict[str, Any]:
+    def run(cls, target_path: str, *, reports_dir: Path | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             from engine.phi_scanner import PhiScanner
@@ -3051,7 +3062,7 @@ class PhiNativeAdapter:
                 output_dir=str(reports_dir) if reports_dir else "reports",
                 write_redacted_copies=False,
             )
-            findings: List[Dict[str, Any]] = []
+            findings: list[dict[str, Any]] = []
             for f in res.get("findings") or []:
                 if not isinstance(f, dict):
                     continue
@@ -3077,7 +3088,7 @@ class PhiNativeAdapter:
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
             return {
                 "tool_id": "phi",
                 "scanner": cls.SCANNER_NAME,
@@ -3101,19 +3112,19 @@ class ArtexNativeAdapter:
 
     @staticmethod
     def _extract_routes_and_sinks(
-        prior_findings: Sequence[Dict[str, Any]],
+        prior_findings: Sequence[dict[str, Any]],
         discovered_endpoints: Sequence[Any] = (),
         discovered_ai_sinks: Sequence[Any] = (),
-    ) -> Tuple[List[Any], List[Any]]:
+    ) -> tuple[list[Any], list[Any]]:
         from urllib.parse import urlparse as _urlp
 
-        eps: List[Any] = list(discovered_endpoints or ())
-        sinks: List[Any] = list(discovered_ai_sinks or ())
-        seen_ep: Set[str] = {
+        eps: list[Any] = list(discovered_endpoints or ())
+        sinks: list[Any] = list(discovered_ai_sinks or ())
+        seen_ep: set[str] = {
             str(e.get("route") or e.get("path") or e) if isinstance(e, dict) else str(e)
             for e in eps
         }
-        seen_sink: Set[str] = {
+        seen_sink: set[str] = {
             str(s.get("route_path") or s.get("route") or s) if isinstance(s, dict) else str(s)
             for s in sinks
         }
@@ -3128,8 +3139,8 @@ class ArtexNativeAdapter:
                         p_path = (_urlp(raw_url).path or "").strip()
                         if p_path.startswith("/"):
                             cand_route = p_path
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError, AttributeError) as exc:
+                        logger.debug("ARTEX URL parse skipped: %s", exc)
             if cand_route.startswith("/"):
                 low_r = cand_route.lower()
                 if any(k in low_r for k in ("/chat", "/llm", "/ai", "/prompt", "/completion", "/agent")):
@@ -3150,13 +3161,13 @@ class ArtexNativeAdapter:
         cls,
         target_path: str,
         *,
-        prior_findings: Sequence[Dict[str, Any]] = (),
+        prior_findings: Sequence[dict[str, Any]] = (),
         discovered_endpoints: Sequence[Any] = (),
         discovered_ai_sinks: Sequence[Any] = (),
-        binary_path: Optional[str] = None,
-        reports_dir: Optional[Path] = None,
+        binary_path: str | None = None,
+        reports_dir: Path | None = None,
         workers: int = 1,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             from engine.dual_graph_engine import DualGraphAttackEngine
@@ -3176,7 +3187,7 @@ class ArtexNativeAdapter:
                 endpoints=eps,
                 ai_sinks=ai_sinks,
             )
-            ingested_severities: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+            ingested_severities: dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
             if prior_findings:
                 for pf in prior_findings:
                     if isinstance(pf, dict):
@@ -3185,7 +3196,7 @@ class ArtexNativeAdapter:
                 eng.ingest_findings(list(prior_findings), scanner="ensemble_correlator")
             cycle_res = eng.run_attack_chain_cycle(round_num=1)
             chain_findings = eng.export_attack_chains_to_sarif_findings()
-            norm_findings: List[Dict[str, Any]] = []
+            norm_findings: list[dict[str, Any]] = []
             for cf in chain_findings:
                 if not isinstance(cf, dict):
                     continue
@@ -3193,7 +3204,7 @@ class ArtexNativeAdapter:
                 raw_lane = str(cf.get("evidence_lane") or "").strip().upper()
                 if not raw_lane:
                     raw_lane = "VERIFIED_EXPLOIT" if poe_lvl >= 3 else ("ACTIVE_INDICATOR" if poe_lvl == 2 else "SPECULATIVE_HYPOTHESIS")
-                norm_item: Dict[str, Any] = {
+                norm_item: dict[str, Any] = {
                     **cf,
                     "rule_id": str(cf.get("rule_id") or "ARTEX-CHAIN"),
                     "title": str(cf.get("title") or "ARTEX Multi-Step Attack Chain"),
@@ -3246,7 +3257,7 @@ class ArtexNativeAdapter:
                 "report_files": cycle_res.get("report_files") or {},
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
             return {
                 "tool_id": "artex",
                 "scanner": cls.SCANNER_NAME,
@@ -3270,7 +3281,7 @@ class Z3FormalVerifierAdapter:
     SCANNER_NAME = "RFCHunt-Z3-SMT"
 
     @classmethod
-    def run(cls, target_path: str) -> Dict[str, Any]:
+    def run(cls, target_path: str) -> dict[str, Any]:
         from engine.formal_verifier import Z3FormalVerifier
 
         return Z3FormalVerifier.verify_target(target_path)
@@ -3286,10 +3297,10 @@ class Lean4FormalVerifierAdapter:
         cls,
         target_path: str,
         *,
-        reports_dir: Optional[Path] = None,
+        reports_dir: Path | None = None,
         findings_count: int = 0,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         from engine.formal_verifier import Lean4FormalVerifier
 
         res = Lean4FormalVerifier.verify_suite(
@@ -3300,7 +3311,9 @@ class Lean4FormalVerifierAdapter:
         )
         if isinstance(res, dict) and "formal_papers_audit" not in res:
             try:
-                from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+                from engine.scan_accuracy_gate import (
+                    validate_tool_output_with_formal_papers,
+                )
 
                 res = validate_tool_output_with_formal_papers(
                     res,
@@ -3308,8 +3321,8 @@ class Lean4FormalVerifierAdapter:
                     reports_dir=reports_dir,
                     tool_name="lean4_formal_verifier",
                 )
-            except Exception:
-                pass
+            except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+                logger.debug("Formal papers Lean4 enrichment skipped: %s", exc)
         return res
 
 
@@ -3323,11 +3336,11 @@ class StrideThreatModelAdapter:
         cls,
         target_path: str,
         *,
-        prior_findings: Sequence[Dict[str, Any]] = (),
-        reports_dir: Optional[Path] = None,
+        prior_findings: Sequence[dict[str, Any]] = (),
+        reports_dir: Path | None = None,
         scan_profile: str = "general",
         policy_text: str = "",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         from engine.stride_engine import DynamicStrideThreatEngine
 
@@ -3365,7 +3378,7 @@ class ProjectDiscoveryHostNativeAdapter:
     SCANNER_NAME = "ProjectDiscovery-Native"
 
     @classmethod
-    def run(cls, *, host: Optional[str] = None, authorized: bool = False) -> Dict[str, Any]:
+    def run(cls, *, host: str | None = None, authorized: bool = False) -> dict[str, Any]:
         if not host:
             return {
                 "tool_id": "external_scanners",
@@ -3378,7 +3391,11 @@ class ProjectDiscoveryHostNativeAdapter:
             }
         t0 = time.monotonic()
         try:
-            from engine.external_scanners import ExternalScannerConfig, run_opt_in_external_discovery, run_opt_in_nuclei_scan
+            from engine.external_scanners import (
+                ExternalScannerConfig,
+                run_opt_in_external_discovery,
+                run_opt_in_nuclei_scan,
+            )
 
             cfg = ExternalScannerConfig(enabled=True, execution_mode="host")
             disc = run_opt_in_external_discovery(host, config=cfg, authorized=authorized)
@@ -3395,7 +3412,7 @@ class ProjectDiscoveryHostNativeAdapter:
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
             return {
                 "tool_id": "external_scanners",
                 "scanner": cls.SCANNER_NAME,
@@ -3433,16 +3450,16 @@ class StrixAdapter:
     @classmethod
     def evaluate_resources(
         cls,
-        capabilities: Optional[RuntimeCapabilities] = None,
+        capabilities: RuntimeCapabilities | None = None,
         *,
         target_path: str = ".",
         min_total_ram_gb: float = MIN_TOTAL_RAM_GB,
         min_free_ram_gb: float = MIN_FREE_RAM_GB,
         min_cpu_cores: int = MIN_CPU_CORES,
         min_free_disk_gb: float = MIN_FREE_DISK_GB,
-        docker_daemon: Optional[bool] = None,
-        strix_binary: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        docker_daemon: bool | None = None,
+        strix_binary: str | None = None,
+    ) -> dict[str, Any]:
         """Evaluates whether the current host has sufficient RAM/CPU/disk/Docker to run Strix safely."""
         if capabilities is not None:
             total_ram = float(capabilities.total_ram_gb)
@@ -3452,8 +3469,8 @@ class StrixAdapter:
             docker_ok = bool(capabilities.docker_daemon) if docker_daemon is None else bool(docker_daemon)
             strix_bin = strix_binary or (capabilities.binaries.get("strix") if isinstance(capabilities.binaries, dict) else None)
         else:
-            from ollama_manager import get_runtime_system_resources
             from engine.tool_provisioner import ToolProvisioner
+            from ollama_manager import get_runtime_system_resources
 
             res = get_runtime_system_resources(path=target_path, allow_in_tests=False)
             total_ram = float(res["total_ram_gb"])
@@ -3468,7 +3485,7 @@ class StrixAdapter:
             found_bin = prov.find_binary("strix")
             strix_bin = strix_binary or (str(found_bin) if found_bin else shutil.which("strix"))
 
-        reasons: List[str] = []
+        reasons: list[str] = []
         if total_ram < float(min_total_ram_gb):
             reasons.append(f"insufficient_total_ram ({total_ram:.1f}GB < {min_total_ram_gb:.1f}GB)")
         if free_ram < float(min_free_ram_gb):
@@ -3502,17 +3519,18 @@ class StrixAdapter:
         }
 
     @classmethod
-    def _parse_strix_outputs(cls, stdout_text: str, run_dir: Path, target_path: str) -> List[Dict[str, Any]]:
+    def _parse_strix_outputs(cls, stdout_text: str, run_dir: Path, target_path: str) -> list[dict[str, Any]]:
         """Parses Strix JSON report files or JSON stdout lines into normalized RFCHunt findings."""
-        findings: List[Dict[str, Any]] = []
-        raw_items: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
+        raw_items: list[dict[str, Any]] = []
 
         # 1. Inspect JSON files emitted under strix_runs/
         if run_dir.is_dir():
             for jf in sorted(run_dir.rglob("*.json"))[:50]:
                 try:
                     data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
-                except Exception:
+                except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                    logger.debug("Strix JSON output skipped (%s): %s", jf, exc)
                     continue
                 if isinstance(data, list):
                     raw_items.extend(x for x in data if isinstance(x, dict))
@@ -3539,7 +3557,8 @@ class StrixAdapter:
                                     raw_items.extend(x for x in parsed[key] if isinstance(x, dict))
                         if raw_items:
                             break
-                    except Exception:
+                    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                        logger.debug("Strix stdout JSON probe skipped: %s", exc)
                         continue
 
         for idx, item in enumerate(raw_items, start=1):
@@ -3577,19 +3596,19 @@ class StrixAdapter:
         cls,
         target_path: str,
         *,
-        capabilities: Optional[RuntimeCapabilities] = None,
-        binary_path: Optional[str] = None,
+        capabilities: RuntimeCapabilities | None = None,
+        binary_path: str | None = None,
         scan_mode: str = "quick",
-        instruction: Optional[str] = None,
+        instruction: str | None = None,
         authorized: bool = False,
-        reports_dir: Optional[Path] = None,
+        reports_dir: Path | None = None,
         timeout: int = 600,
-        use_native_binary: Optional[bool] = None,
+        use_native_binary: bool | None = None,
         min_total_ram_gb: float = MIN_TOTAL_RAM_GB,
         min_free_ram_gb: float = MIN_FREE_RAM_GB,
         min_cpu_cores: int = MIN_CPU_CORES,
         min_free_disk_gb: float = MIN_FREE_DISK_GB,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         mode_clean = str(scan_mode or "quick").strip().lower()
         if mode_clean not in cls.ALLOWED_SCAN_MODES:
@@ -3599,6 +3618,7 @@ class StrixAdapter:
         is_remote = str(target_path).strip().lower().startswith(("http://", "https://"))
         if is_remote:
             from urllib.parse import urlparse
+
             from engine.safe_network_validator import validate_and_authorize_target
 
             host = urlparse(str(target_path)).hostname or ""
@@ -3681,7 +3701,8 @@ class StrixAdapter:
                     from engine.epistemic_state import attach_epistemic_metadata
 
                     findings = [attach_epistemic_metadata(dict(f)) for f in raw_findings]
-            except Exception:
+            except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+                logger.debug("Strix ClaimPreconditionVerifier skipped: %s", exc)
                 findings = raw_findings
 
             return {
@@ -3696,7 +3717,7 @@ class StrixAdapter:
                 "findings": findings,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
             return {
                 "tool_id": "strix",
                 "scanner": cls.SCANNER_NAME,
@@ -3713,7 +3734,7 @@ class StrixAdapter:
 class ScannerRegistry:
     """Declarative registry of ALL RFCHunt & OSS native scanners composable in `--all` and `--ensemble` (no tool left behind)."""
 
-    DEFAULT_SCANNERS: Tuple[RegisteredScanner, ...] = (
+    DEFAULT_SCANNERS: tuple[RegisteredScanner, ...] = (
         RegisteredScanner("aiscan", "haasonsaas/aiscan Rust AI Scanner", "MIT", "ai_security", True),
         RegisteredScanner("trivy", "Aqua Security Trivy", "Apache-2.0", "vuln_secret_iac", True),
         RegisteredScanner("trufflehog", "TruffleHog (--no-verification)", "AGPL-3.0", "secret", True),
@@ -3743,15 +3764,15 @@ class ScannerRegistry:
     )
 
     def __init__(self) -> None:
-        self._scanners: Dict[str, RegisteredScanner] = {s.tool_id: s for s in self.DEFAULT_SCANNERS}
+        self._scanners: dict[str, RegisteredScanner] = {s.tool_id: s for s in self.DEFAULT_SCANNERS}
 
     def register(self, scanner: RegisteredScanner) -> None:
         self._scanners[scanner.tool_id] = scanner
 
-    def list_scanners(self) -> List[Dict[str, Any]]:
+    def list_scanners(self) -> list[dict[str, Any]]:
         return [asdict(s) for s in self._scanners.values()]
 
-    def get(self, tool_id: str) -> Optional[RegisteredScanner]:
+    def get(self, tool_id: str) -> RegisteredScanner | None:
         return self._scanners.get(tool_id)
 
 
@@ -3777,20 +3798,20 @@ class EnsembleConsensusEngine:
     @classmethod
     def correlate_lossless(
         cls,
-        raw_findings: Sequence[Dict[str, Any]],
+        raw_findings: Sequence[dict[str, Any]],
         *,
         target_root: str,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Assigns every raw finding a unique `ensemble_finding_id`, links overlapping findings
         across independent scanners into `consensus_clusters`, computes `priority_score`, and
         proves mathematically that `dropped_count == 0`.
         """
-        preserved: List[Dict[str, Any]] = []
-        file_cwe_groups: Dict[Tuple[str, str], List[int]] = {}
-        per_scanner: Dict[str, int] = {}
-        per_lane: Dict[str, int] = {}
-        per_severity: Dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        preserved: list[dict[str, Any]] = []
+        file_cwe_groups: dict[tuple[str, str], list[int]] = {}
+        per_scanner: dict[str, int] = {}
+        per_lane: dict[str, int] = {}
+        per_severity: dict[str, int] = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
         chains_count = 0
         low_medium_chains_count = 0
 
@@ -3821,9 +3842,7 @@ class EnsembleConsensusEngine:
             lane = str(item.get("evidence_lane") or "DETERMINISTIC_STATIC").upper()
             if ep_st == EpistemicStatus.REFUTED.value or lane == "REFUTED":
                 lane = "REFUTED"
-            elif lane == "VERIFIED_EXPLOIT" and ep_st != EpistemicStatus.PROVEN_RUNTIME.value:
-                lane = "DETERMINISTIC_STATIC"
-            elif lane not in _VALID_LANES:
+            elif lane == "VERIFIED_EXPLOIT" and ep_st != EpistemicStatus.PROVEN_RUNTIME.value or lane not in _VALID_LANES:
                 lane = "DETERMINISTIC_STATIC"
 
             item["ensemble_finding_id"] = eid
@@ -3851,10 +3870,10 @@ class EnsembleConsensusEngine:
                     low_medium_chains_count += 1
 
         # Proximity clustering (single-linkage within +/- 5 lines) avoids fixed bucket-boundary splits
-        proximity_clusters: List[Tuple[str, str, List[int]]] = []
+        proximity_clusters: list[tuple[str, str, list[int]]] = []
         for (rel_fp, cwe), indices in file_cwe_groups.items():
             sorted_idx = sorted(indices, key=lambda i: int(preserved[i]["line_number"]))
-            cur_group: List[int] = [sorted_idx[0]]
+            cur_group: list[int] = [sorted_idx[0]]
             prev_line = int(preserved[sorted_idx[0]]["line_number"])
             for i in sorted_idx[1:]:
                 ln = int(preserved[i]["line_number"])
@@ -3866,7 +3885,7 @@ class EnsembleConsensusEngine:
                 prev_line = ln
             proximity_clusters.append((rel_fp, cwe, cur_group))
 
-        clusters_out: List[Dict[str, Any]] = []
+        clusters_out: list[dict[str, Any]] = []
         for c_idx, (rel_fp, cwe, member_indices) in enumerate(proximity_clusters, start=1):
             cid = f"CLUSTER-{c_idx:04d}"
             scanners = sorted({preserved[i]["scanner"] for i in member_indices})
@@ -3954,12 +3973,12 @@ class PqcCbomNativeAdapter:
         target_path: str,
         *,
         reports_dir: Path,
-        host: Optional[str] = None,
+        host: str | None = None,
         port: int = 443,
         authorized: bool = False,
         offline: bool = False,
-        use_native_binary: Optional[bool] = None,
-    ) -> Dict[str, Any]:
+        use_native_binary: bool | None = None,
+    ) -> dict[str, Any]:
         from engine.pqc_cbom_scanner import QuantumReadyCBOMScanner
 
         return QuantumReadyCBOMScanner.run(
@@ -3981,13 +4000,13 @@ class DroidLLMHunterAdapter:
         cls,
         target_path: str,
         *,
-        apk_path: Optional[str] = None,
-        android_package: Optional[str] = None,
+        apk_path: str | None = None,
+        android_package: str | None = None,
         force: bool = False,
         authorized: bool = False,
         offline: bool = True,
         auto_install: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         from engine.droid_llm_hunter_bridge import DroidLLMHunterBridge
 
         res = DroidLLMHunterBridge().run_conditional_scan(
@@ -5566,8 +5585,8 @@ class EnsembleOrchestrator:
     def __init__(
         self,
         *,
-        reports_dir: Optional[Union[str, Path]] = None,
-        on_trace: Optional[Callable[[str], None]] = None,
+        reports_dir: str | Path | None = None,
+        on_trace: Callable[[str], None] | None = None,
         program: str = "generic",
         freshness_hours: int = 72,
         quorum: int = 2,
@@ -5634,40 +5653,40 @@ class EnsembleOrchestrator:
         if self.on_trace is not None:
             try:
                 self.on_trace(msg)
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, OSError, AttributeError) as exc:
+                logger.debug("Trace callback error: %s", exc)
         logger.info(msg)
 
     def run_free_scanners(
         self,
         target_path: str,
         *,
-        requested_tools: Optional[Sequence[str]] = None,
-        disabled_tools: Optional[Set[str]] = None,
+        requested_tools: Sequence[str] | None = None,
+        disabled_tools: set[str] | None = None,
         enable_diff_review: bool = False,
         enable_pyrit_eval: bool = False,
         enable_codex_review: bool = False,
         enable_codeql: bool = True,
         enable_strix: bool = False,
         strix_mode: str = "quick",
-        strix_instruction: Optional[str] = None,
-        enable_droid_llm_hunter: Optional[bool] = None,
-        apk_path: Optional[str] = None,
-        android_package: Optional[str] = None,
+        strix_instruction: str | None = None,
+        enable_droid_llm_hunter: bool | None = None,
+        apk_path: str | None = None,
+        android_package: str | None = None,
         authorized: bool = False,
         hybrid_panel: bool = False,
         auto_install: bool = True,
-        offline: Optional[bool] = None,
-        use_native_binaries: Optional[bool] = None,
+        offline: bool | None = None,
+        use_native_binaries: bool | None = None,
         scan_profile: str = "general",
         policy_text: str = "",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Executes all enabled native & local defensive tools in bounded parallel."""
         t0 = time.monotonic()
         is_offline = _is_offline_or_test_env() if offline is None else bool(offline)
         allow_native = (not _is_pytest_env()) if use_native_binaries is None else bool(use_native_binaries)
 
-        provision_summary: Dict[str, Any] = {"skipped": True}
+        provision_summary: dict[str, Any] = {"skipped": True}
         if auto_install and not is_offline and os.environ.get("RFCHUNT_AUTO_INSTALL_TOOLS", "1") != "0":
             try:
                 from engine.tool_provisioner import ToolProvisioner
@@ -5679,7 +5698,9 @@ class EnsembleOrchestrator:
                 if docker_budget["eligible"] and enable_strix:
                     prov.ensure_docker_if_resources_available(auto_install=True, auto_start=True)
                     prov_ids.append("strix")
-                from engine.android_studio_bridge import detect_android_target_surface as _det_android
+                from engine.android_studio_bridge import (
+                    detect_android_target_surface as _det_android,
+                )
 
                 if enable_droid_llm_hunter is not False and (
                     enable_droid_llm_hunter is True
@@ -5691,7 +5712,7 @@ class EnsembleOrchestrator:
                     include_docker=bool(docker_budget["eligible"]),
                     include_models=False,
                 )
-            except Exception as exc:
+            except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
                 provision_summary = {"error": str(exc)}
 
         caps = RuntimeCapabilityProbe.probe(allow_daemon_probes=(not is_offline))
@@ -5711,10 +5732,10 @@ class EnsembleOrchestrator:
         )
 
         enabled_ids = {s["tool_id"] for s in plan["scheduled_scanners"] if s["enabled"]}
-        scanner_results: Dict[str, Dict[str, Any]] = {}
-        all_findings: List[Dict[str, Any]] = []
+        scanner_results: dict[str, dict[str, Any]] = {}
+        all_findings: list[dict[str, Any]] = []
 
-        tasks: Dict[str, Callable[[], Dict[str, Any]]] = {}
+        tasks: dict[str, Callable[[], dict[str, Any]]] = {}
         if "aiscan" in enabled_ids:
             tasks["aiscan"] = lambda: AiscanNativeAdapter.run(target_path, reports_dir=self.reports_dir, use_native_binary=allow_native)
         if "trivy" in enabled_ids:
@@ -5820,7 +5841,19 @@ class EnsembleOrchestrator:
                     tid = futs[fut]
                     try:
                         res = fut.result()
-                    except Exception as exc:
+                    except (
+                        ImportError,
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        AttributeError,
+                        LookupError,
+                        OSError,
+                        subprocess.SubprocessError,
+                        json.JSONDecodeError,
+                        re.error,
+                    ) as exc:
                         res = {
                             "tool_id": tid,
                             "status": "error",
@@ -5838,8 +5871,8 @@ class EnsembleOrchestrator:
         # Stage 2 (Cross-Layer Correlators): Run ARTEX Dual-Graph, Lean 4 target obligation proofs,
         # and Dynamic STRIDE Threat Model AFTER Stage 1 so they correlate ALL findings from EVERY scanner
         # (including LOW, MEDIUM, INFO, HIGH, and CRITICAL) and emit chained paths alongside all originals!
-        artex_chains: List[Dict[str, Any]] = []
-        attack_chaining_summary: Dict[str, Any] = {
+        artex_chains: list[dict[str, Any]] = []
+        attack_chaining_summary: dict[str, Any] = {
             "enabled": "artex" in enabled_ids,
             "chains_synthesized": 0,
             "multi_hop_chains_count": 0,
@@ -5849,8 +5882,8 @@ class EnsembleOrchestrator:
             "max_hop_count": 0,
         }
         if "artex" in enabled_ids:
-            stage1_eps: List[Any] = []
-            stage1_ai_sinks: List[Any] = []
+            stage1_eps: list[Any] = []
+            stage1_ai_sinks: list[Any] = []
             rea_st = scanner_results.get("rea") or {}
             if isinstance(rea_st, dict):
                 stage1_eps.extend(rea_st.get("discovered_endpoints") or [])
@@ -5869,8 +5902,7 @@ class EnsembleOrchestrator:
             )
             scanner_results["artex"] = art_res
             artex_chains = [dict(f) for f in (art_res.get("findings") or []) if isinstance(f, dict)]
-            for f in artex_chains:
-                all_findings.append(f)
+            all_findings.extend(artex_chains)
             attack_chaining_summary = {
                 "enabled": True,
                 "task_id": art_res.get("task_id"),
@@ -5940,17 +5972,17 @@ class EnsembleOrchestrator:
     def finalize_lossless_artifacts(
         self,
         *,
-        all_raw_findings: Sequence[Dict[str, Any]],
+        all_raw_findings: Sequence[dict[str, Any]],
         target_root: str,
-        ensemble_run: Dict[str, Any],
-        extra_scanner_statuses: Optional[Dict[str, Dict[str, Any]]] = None,
+        ensemble_run: dict[str, Any],
+        extra_scanner_statuses: dict[str, dict[str, Any]] | None = None,
         enable_cloudflare_audit: bool = True,
         enable_compliance_map: bool = True,
         enable_evidence_verifiers: bool = False,
         scan_profile: str = "general",
-        program_meta: Optional[Dict[str, Any]] = None,
+        program_meta: dict[str, Any] | None = None,
         policy_text: str = "",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Runs lossless consensus across ALL raw findings (zero dropped), writes:
           - reports/ensemble_all_findings.json
@@ -5963,7 +5995,6 @@ class EnsembleOrchestrator:
         HackerOne / bug-bounty workflows.
         """
         from engine.scan_accuracy_gate import (
-            SCAN_PROFILE_GENERAL,
             SCAN_PROFILE_HACKERONE,
             ScanAccuracyGate,
             resolve_scan_profile,
@@ -5986,22 +6017,24 @@ class EnsembleOrchestrator:
                 preserved,
                 repo_root=target_root if os.path.isdir(str(target_root)) else None,
             )
-        except Exception:
-            pass
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            logger.debug("ClaimPreconditionVerifier lossless pass skipped: %s", exc)
 
         if enable_evidence_verifiers:
             try:
-                from engine.evidence_verifiers import verify_findings_with_evidence_ladder
+                from engine.evidence_verifiers import (
+                    verify_findings_with_evidence_ladder,
+                )
 
                 ev_batch = verify_findings_with_evidence_ladder(
                     preserved,
                     repo_path=target_root if os.path.isdir(str(target_root)) else None,
                 )
                 preserved = ev_batch["findings"]
-            except Exception as exc:
+            except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
                 logger.debug("Evidence verifier lossless pass warning: %s", exc)
 
-        scan_accuracy_summary: Dict[str, Any] = {
+        scan_accuracy_summary: dict[str, Any] = {
             "scan_profile": effective_scan_profile,
             "hackerone_gates_applied": hackerone_gates_applied,
         }
@@ -6015,7 +6048,7 @@ class EnsembleOrchestrator:
             )
             preserved = acc_res["findings"]
             scan_accuracy_summary = acc_res["summary"]
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
             logger.debug("ScanAccuracyGate lossless pass warning: %s", exc)
 
         # Mathematical post-gate zero-skip invariant: verify NO post-processing stage dropped any finding
@@ -6050,12 +6083,12 @@ class EnsembleOrchestrator:
             ),
         )
 
-        merged_statuses: Dict[str, Dict[str, Any]] = dict(ensemble_run.get("scanners") or {})
+        merged_statuses: dict[str, dict[str, Any]] = dict(ensemble_run.get("scanners") or {})
         if extra_scanner_statuses:
             for k, v in extra_scanner_statuses.items():
                 merged_statuses[k] = v
 
-        report_files: Dict[str, str] = {}
+        report_files: dict[str, str] = {}
         bb_res = merged_statuses.get("bumblebee")
         if isinstance(bb_res, dict) and bb_res.get("inventory_ndjson"):
             report_files["bumblebee_inventory_ndjson"] = str(bb_res["inventory_ndjson"])
@@ -6076,20 +6109,20 @@ class EnsembleOrchestrator:
                 fv_path = self.reports_dir / "formal_verification_report.json"
                 fv_payload = {
                     "target_root": target_root,
-                    "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "generated_at_utc": datetime.now(UTC).isoformat(),
                     "z3_smt": merged_statuses.get("formal_z3") or {"status": "disabled"},
                     "lean4": merged_statuses.get("formal_lean4") or {"status": "disabled"},
                 }
                 fv_path.write_text(json.dumps(fv_payload, indent=2), encoding="utf-8")
                 report_files["formal_verification_json"] = str(fv_path)
-            except Exception as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 logger.debug("Formal verification report write warning: %s", exc)
 
         # 1. Lossless JSON ledger containing 100% of every finding (all severities + ARTEX chains)
         ens_json_path = self.reports_dir / "ensemble_all_findings.json"
         ens_json_payload = {
             "target_root": target_root,
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "generated_at_utc": datetime.now(UTC).isoformat(),
             "scan_profile": effective_scan_profile,
             "hackerone_gates_applied": hackerone_gates_applied,
             "zero_findings_dropped": True,
@@ -6123,11 +6156,11 @@ class EnsembleOrchestrator:
             )
             ens_sarif_path.write_text(json.dumps(sarif_doc, indent=2), encoding="utf-8")
             report_files["ensemble_sarif"] = str(ens_sarif_path)
-        except Exception as exc:
+        except (ImportError, OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
             logger.debug("Ensemble SARIF write warning: %s", exc)
 
         # 3. Cloudflare Security Audit Skill pure-Python coverage ledger & schema validation
-        coverage_ledger: Dict[str, Any] = {"status": "disabled"}
+        coverage_ledger: dict[str, Any] = {"status": "disabled"}
         if enable_cloudflare_audit:
             caps_dict = ensemble_run.get("runtime_capabilities") or {}
             coverage_ledger = CloudflareAuditLedgerValidator.validate_and_write(
@@ -6147,7 +6180,7 @@ class EnsembleOrchestrator:
                 report_files["coverage_ledger_json"] = str(coverage_ledger["artifact_path"])
 
         # 4. Comp-AI-compatible Compliance Control Mapper
-        compliance_evidence: Dict[str, Any] = {"status": "disabled"}
+        compliance_evidence: dict[str, Any] = {"status": "disabled"}
         if enable_compliance_map:
             compliance_evidence = ComplianceControlMapper.map_and_write(
                 preserved_findings=preserved,
@@ -6186,39 +6219,42 @@ class EnsembleOrchestrator:
         self,
         target_path: str,
         *,
-        requested_tools: Optional[Sequence[str]] = None,
-        disabled_tools: Optional[Set[str]] = None,
+        requested_tools: Sequence[str] | None = None,
+        disabled_tools: set[str] | None = None,
         enable_diff_review: bool = False,
         enable_pyrit_eval: bool = False,
         enable_codex_review: bool = False,
         enable_codeql: bool = True,
         enable_strix: bool = False,
         strix_mode: str = "quick",
-        strix_instruction: Optional[str] = None,
-        enable_droid_llm_hunter: Optional[bool] = None,
-        apk_path: Optional[str] = None,
-        android_package: Optional[str] = None,
+        strix_instruction: str | None = None,
+        enable_droid_llm_hunter: bool | None = None,
+        apk_path: str | None = None,
+        android_package: str | None = None,
         authorized: bool = False,
         enable_cloudflare_audit: bool = True,
         enable_compliance_map: bool = True,
         hybrid_panel: bool = False,
         auto_install: bool = True,
-        offline: Optional[bool] = None,
-        use_native_binaries: Optional[bool] = None,
+        offline: bool | None = None,
+        use_native_binaries: bool | None = None,
         scan_profile: str = "general",
-        program_meta: Optional[Dict[str, Any]] = None,
+        program_meta: dict[str, Any] | None = None,
         policy_text: str = "",
         _skip_pre_hunt_rl_sync: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Runs the complete standalone `--ensemble` workflow wrapping all native binaries with zero findings dropped."""
-        from engine.scan_accuracy_gate import SCAN_PROFILE_HACKERONE, resolve_scan_profile
+        from engine.scan_accuracy_gate import (
+            SCAN_PROFILE_HACKERONE,
+            resolve_scan_profile,
+        )
 
         effective_scan_profile = resolve_scan_profile(
             scan_profile,
             program_meta=program_meta,
             policy_text=policy_text,
         )
-        pre_hunt_email_rl: Optional[Dict[str, Any]] = None
+        pre_hunt_email_rl: dict[str, Any] | None = None
         if effective_scan_profile == SCAN_PROFILE_HACKERONE and not _skip_pre_hunt_rl_sync:
             from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 
@@ -8802,18 +8838,23 @@ def render_ensemble_markdown(report: EnsembleReport) -> str:
     return _redact_inline_tokens("\n".join(lines) + "\n")
 
 __all__ = [
+    "CONDITIONAL_RESOURCE_GATED_TOOLS",
+    "DISPOSITION_RANK",
+    "ENGINE_WEIGHTS",
+    "EXCLUDED_PAID_OR_HEAVY_TOOLS",
+    "FRESHNESS_RANK",
+    "HYPOTHESIS_STATUSES",
+    "RESOURCE_BUDGET_PROFILES",
+    "SEVERITY_RANK",
+    "TERMINAL_STATUSES",
     "AiscanNativeAdapter",
     "ArtexNativeAdapter",
     "BumblebeeAdapter",
-    "CONDITIONAL_RESOURCE_GATED_TOOLS",
     "CloudflareAuditLedgerValidator",
     "CodeQLNativeAdapter",
     "CodexSecurityAdapter",
     "ComplianceControlMapper",
-    "DISPOSITION_RANK",
     "DroidLLMHunterAdapter",
-    "ENGINE_WEIGHTS",
-    "EXCLUDED_PAID_OR_HEAVY_TOOLS",
     "EngineFinding",
     "EnsembleCluster",
     "EnsembleConsensusEngine",
@@ -8821,8 +8862,6 @@ __all__ = [
     "EnsembleOrchestrator",
     "EnsembleReport",
     "EnsembleWhiteboard",
-    "FRESHNESS_RANK",
-    "HYPOTHESIS_STATUSES",
     "InfisicalScanAdapter",
     "IntelligentEnsemblePlanner",
     "Lean4FormalVerifierAdapter",
@@ -8832,21 +8871,18 @@ __all__ = [
     "PqcCbomNativeAdapter",
     "ProjectDiscoveryHostNativeAdapter",
     "PyritDefensiveEvalAdapter",
-    "RESOURCE_BUDGET_PROFILES",
     "RaptorNativeAdapter",
     "ReaNativeAdapter",
     "RegisteredScanner",
     "RepoFreshnessSnapshot",
     "RuntimeCapabilities",
     "RuntimeCapabilityProbe",
-    "SEVERITY_RANK",
     "ScannerRegistry",
     "SemgrepNativeAdapter",
     "SharedWhiteboard",
     "SkillSpectorAdapter",
     "StrideThreatModelAdapter",
     "StrixAdapter",
-    "TERMINAL_STATUSES",
     "ThreatModelVerdict",
     "TrivyAdapter",
     "TruffleHogAdapter",
