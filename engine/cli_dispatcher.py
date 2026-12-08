@@ -62,7 +62,7 @@ from engine.cli_parser import (
 
 
 _OPS_CMDS = frozenset({
-    "cmd_art_cli", "cmd_audit", "cmd_build", "cmd_clean_db", "cmd_dashboard",
+    "cmd_art_cli", "cmd_audit", "cmd_autoresearch", "cmd_build", "cmd_clean_db", "cmd_dashboard",
     "cmd_docker_doctor", "cmd_dry_run_plan", "cmd_export", "cmd_h2", "cmd_hackerone",
     "cmd_hint", "cmd_hunt_24x7", "cmd_list_terminators", "cmd_mcp", "cmd_novelty", "cmd_oracle",
     "cmd_phi", "cmd_preflight", "cmd_reclaim_memory", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
@@ -757,6 +757,7 @@ def _dispatch_mode_commands(
         return True, has_port_flag, has_host_flag
 
     _simple_ops_table = {
+        "autoresearch": "cmd_autoresearch",
         "dashboard": "cmd_dashboard",
         "export": "cmd_export",
         "oracle": "cmd_oracle",

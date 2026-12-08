@@ -107,6 +107,7 @@ ALL_MODES = [
     "reclaim-memory", "reclaim_memory",
     "pe-audit", "pe_audit", "pe-dotnet", "pe_dotnet",
     "fast-ooda", "fast_ooda", "autonomous-hunt", "autonomous_hunt",
+    "autoresearch",
 ]
 
 
@@ -965,7 +966,6 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--max-turns", dest="max_turns", type=int, default=6, help="Maximum turns for rogue-ai-live-sim (default: 6)")
     parser.add_argument("--include-transcripts", dest="include_transcripts", action="store_true", default=None, help="Include full ROGUE-AI transcript regression fixtures in rogue-ai-eval (overrides constrained auto-scaling)")
 
-
     # PE & .NET Code Integrity Anomaly Auditor (--pe-audit / --pe-dotnet) + Workspace Confinement
     parser.add_argument("--workspace-root", dest="workspace_root", type=str, default=None, help="Explicit workspace root directory for strict file_path/target_path confinement")
     parser.add_argument("--pe-audit", "--pe-dotnet", dest="enable_pe_audit", action="store_true", default=False, help="Run PE & .NET Code Integrity Anomaly Auditor (Magika hybrid PE, CVE-2026-108398, UMCI/SEC_COMMIT fallback, YARA, KB5127694/VirtualBox host patch audit)")
@@ -1025,6 +1025,15 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--uninstall-schedule", dest="uninstall_schedule", action="store_true", default=False, help="Remove the recurring native OS schedule for --hunt")
     parser.add_argument("--run-now", dest="run_now", action="store_true", default=False, help="Trigger an immediate scheduled task run right after --hunt --install-schedule")
     parser.add_argument("--task-name", dest="task_name", type=str, default="RFCHunt-Autonomous-Defensive-Hunt", help="OS Scheduled Task name for --hunt --install-schedule")
+
+    # Autonomous Static Structural Detector Ratchet (`autoresearch` mode)
+    parser.add_argument("--autoresearch-iters", dest="autoresearch_iters", type=int, default=6, help="Number of autoresearch detector ratchet iterations (default: 6)")
+    parser.add_argument("--autoresearch-budget-secs", dest="autoresearch_budget_secs", type=float, default=45.0, help="Maximum total wall-clock budget in seconds for autoresearch loop (default: 45.0)")
+    parser.add_argument("--autoresearch-out", dest="autoresearch_out", type=str, default="runs/autoresearch", help="Output directory for autoresearch results.tsv, history.jsonl, and best_rules.json (default: runs/autoresearch)")
+    parser.add_argument("--autoresearch-llm", dest="autoresearch_llm", action="store_true", default=False, help="Enable optional local Ollama proposer (http://127.0.0.1:11434/api/tags, 400ms timeout) during autoresearch")
+    parser.add_argument("--autoresearch-seed", dest="autoresearch_seed", type=int, default=42, help="Deterministic PRNG seed for autoresearch rule-specialization mutator (default: 42)")
+    parser.add_argument("--autoresearch-rules", dest="autoresearch_rules", type=str, default=None, help="Path to declarative structural rule pack JSON (default: rules/autoresearch_structural_rules.json)")
+    parser.add_argument("--autoresearch-write-rules", dest="autoresearch_write_rules", action="store_true", default=False, help="Atomically write kept improvements back to --autoresearch-rules path in place")
 
     _ensure_help_examples_for_all_flags(parser)
 

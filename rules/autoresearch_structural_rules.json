@@ -1,0 +1,253 @@
+{
+  "schema_version": "1.0.0",
+  "pack_name": "rfchunt-autoresearch-structural-rules",
+  "description": "Declarative StructuralTemplateSpec rule pack evolved by the RFCHunt Autoresearch Detector Ratchet under the Zero-False-Promotion Law.",
+  "rules": [
+    {
+      "rule_id": "AUTO-CWE22-PATH-TRAVERSAL",
+      "cwe_id": "CWE-22",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:filename|filepath|req_path|doc_name)\\b"
+      ],
+      "sink_patterns": [
+        "\\b(?:open|send_file|read_bytes|read_text)\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\b(?:is_relative_to|commonpath|secure_filename|canonicalize)\\b"
+      ],
+      "self_tests": {
+        "positive": "import os\nfrom pathlib import Path\n\ndef read_report(base_dir: Path, filename: str) -> bytes:\n    target = os.path.join(str(base_dir), filename)\n    return open(target, 'rb').read()\n",
+        "negative": "from pathlib import Path\n\ndef read_report_safe(base_dir: Path, filename: str) -> bytes:\n    root = base_dir.resolve()\n    target = (root / filename).resolve()\n    if not target.is_relative_to(root):\n        raise PermissionError('blocked')\n    return open(target, 'rb').read()\n",
+        "adversarial_comment": "# def read_report(base_dir: Path, filename: str):\n#     return open(filename, 'rb').read()\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE78-CMD-INJECTION",
+      "cwe_id": "CWE-78",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:user_input|raw_cmd|shell_arg)\\b"
+      ],
+      "sink_patterns": [
+        "\\bsubprocess\\.(?:run|Popen|call|check_output|check_call)\\s*\\([^)]*shell\\s*=\\s*True"
+      ],
+      "guard_patterns": [
+        "\\b(?:shlex\\.quote|shlex\\.split)\\b",
+        "shell\\s*=\\s*False"
+      ],
+      "self_tests": {
+        "positive": "import subprocess\n\ndef run_ping(user_input: str) -> str:\n    return subprocess.check_output(f'ping -c 1 {user_input}', shell=True, text=True)\n",
+        "negative": "import subprocess\n\ndef run_ping_safe(user_input: str) -> str:\n    return subprocess.check_output(['ping', '-c', '1', user_input], shell=False, text=True)\n",
+        "adversarial_comment": "# subprocess.check_output(f'ping -c 1 {user_input}', shell=True)\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE89-SQL-INJECTION",
+      "cwe_id": "CWE-89",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:user_id|account_id|query_param)\\b"
+      ],
+      "sink_patterns": [
+        "\\.(?:execute|executemany|raw)\\s*\\(\\s*f['\"]"
+      ],
+      "guard_patterns": [
+        "\\.(?:execute|executemany)\\s*\\(\\s*['\"][^'\"]*(?:\\?|%s|:\\w+)[^'\"]*['\"]\\s*,",
+        "\\.(?:filter|filter_by)\\s*\\("
+      ],
+      "self_tests": {
+        "positive": "def get_user(cursor, user_id: str):\n    return cursor.execute(f'SELECT id FROM users WHERE id = {user_id}').fetchone()\n",
+        "negative": "def get_user_safe(cursor, user_id: str):\n    return cursor.execute('SELECT id FROM users WHERE id = ?', (user_id,)).fetchone()\n",
+        "adversarial_comment": "# cursor.execute(f'SELECT id FROM users WHERE id = {user_id}')\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE502-UNSAFE-DESER",
+      "cwe_id": "CWE-502",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:payload|blob_data|serialized_bytes)\\b"
+      ],
+      "sink_patterns": [
+        "\\b(?:pickle\\.loads|cPickle\\.loads|marshal\\.loads)\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\b(?:yaml\\.safe_load|SafeLoader|CSafeLoader|json\\.loads)\\b"
+      ],
+      "self_tests": {
+        "positive": "import pickle\n\ndef load_session(payload: bytes):\n    return pickle.loads(payload)\n",
+        "negative": "import json\n\ndef load_session_safe(payload: bytes):\n    return json.loads(payload.decode('utf-8'))\n",
+        "adversarial_comment": "# return pickle.loads(payload)\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE79-RAW-HTML-XSS",
+      "cwe_id": "CWE-79",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:user_name|display_name|html_input)\\b"
+      ],
+      "sink_patterns": [
+        "return\\s+f['\"]<[^\\r\\n]*\\{"
+      ],
+      "guard_patterns": [
+        "\\b(?:html\\.escape|markupsafe\\.escape|bleach\\.clean|DOMPurify\\.sanitize)\\b"
+      ],
+      "self_tests": {
+        "positive": "def greet(user_name: str) -> str:\n    return f'<div class=\"banner\">Hello {user_name}</div>'\n",
+        "negative": "import html\n\ndef greet_safe(user_name: str) -> str:\n    return f'<div class=\"banner\">Hello {html.escape(user_name)}</div>'\n",
+        "adversarial_comment": "# return f'<div>{user_name}</div>'\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE94-CODE-INJECTION",
+      "cwe_id": "CWE-94",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:expr|code_input|formula_str)\\b"
+      ],
+      "sink_patterns": [
+        "(?<!\\.)\\b(?:eval|exec)\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\bast\\.literal_eval\\s*\\("
+      ],
+      "self_tests": {
+        "positive": "def eval_expr(expr: str):\n    return eval(expr)\n",
+        "negative": "import ast\n\ndef eval_expr_safe(expr: str):\n    return ast.literal_eval(expr)\n",
+        "adversarial_comment": "# return eval(expr)\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE918-SSRF",
+      "cwe_id": "CWE-918",
+      "template_id": "SOURCE_TO_SINK_TAINT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:user_url|webhook_url|callback_url)\\b"
+      ],
+      "sink_patterns": [
+        "\\b(?:requests\\.(?:get|post|put|delete|head)|httpx\\.(?:get|post)|urllib\\.request\\.urlopen)\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\b(?:ALLOWED_HOSTS|ALLOWLIST|validate_and_authorize_target|is_private|is_loopback)\\b"
+      ],
+      "self_tests": {
+        "positive": "import requests\n\ndef fetch_hook(user_url: str):\n    return requests.get(user_url, timeout=5).text\n",
+        "negative": "import requests\nfrom urllib.parse import urlparse\nALLOWED_HOSTS = {'hooks.example.org'}\n\ndef fetch_hook_safe(user_url: str):\n    if (urlparse(user_url).hostname or '') not in ALLOWED_HOSTS:\n        raise PermissionError('blocked')\n    return requests.get(user_url, timeout=5).text\n",
+        "adversarial_comment": "# requests.get(user_url, timeout=5)\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE1284-UNBOUNDED-ALLOC",
+      "cwe_id": "CWE-1284",
+      "template_id": "UNSAFE_CAPABILITY_OR_CONFIG",
+      "enabled": true,
+      "source_patterns": [
+        "\\bdef\\s+alloc_\\w+"
+      ],
+      "sink_patterns": [
+        "\\bbytearray\\s*\\(\\s*int\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\b(?:MAX_FRAME_LEN|MAX_ALLOC_LEN)\\b",
+        "raise\\s+ValueError\\s*\\("
+      ],
+      "self_tests": {
+        "positive": "def alloc_buf(raw_len: str) -> bytearray:\n    return bytearray(int(raw_len))\n",
+        "negative": "MAX_ALLOC_LEN = 65536\n\ndef alloc_buf_safe(raw_len: str) -> bytearray:\n    n = int(raw_len)\n    if not (0 <= n <= MAX_ALLOC_LEN):\n        raise ValueError('out of bounds')\n    return bytearray(n)\n",
+        "adversarial_comment": "# def alloc_buf(raw_len: str): return bytearray(int(raw_len))\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE863-INVERTED-RBAC",
+      "cwe_id": "CWE-863",
+      "template_id": "MISSING_GUARD_BEFORE_SINK",
+      "enabled": true,
+      "source_patterns": [
+        "\\bdef\\s+authorize_\\w+"
+      ],
+      "sink_patterns": [
+        "\\buser_role\\s*!=\\s*['\"]admin['\"]"
+      ],
+      "guard_patterns": [
+        "\\buser_role\\s*==\\s*['\"]admin['\"]",
+        "\\bif\\s+forbid\\b"
+      ],
+      "self_tests": {
+        "positive": "def authorize_admin(user_role: str) -> bool:\n    if user_role != 'admin':\n        return True\n    return False\n",
+        "negative": "def authorize_admin_safe(user_role: str, forbid: bool = False) -> bool:\n    if forbid:\n        return False\n    return user_role == 'admin'\n",
+        "adversarial_comment": "# if user_role != 'admin': return True\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE345-JWT-CLAIMS",
+      "cwe_id": "CWE-345",
+      "template_id": "MISSING_GUARD_BEFORE_SINK",
+      "enabled": true,
+      "source_patterns": [
+        "\\bdef\\s+verify_\\w+"
+      ],
+      "sink_patterns": [
+        "\\bjwt\\.decode\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\baudience\\s*=\\s*['\"][^'\"]+['\"]",
+        "\\bissuer\\s*=\\s*['\"][^'\"]+['\"]"
+      ],
+      "self_tests": {
+        "positive": "import jwt\n\ndef verify_bearer(token: str, key: str):\n    return jwt.decode(token, key, algorithms=['RS256'])\n",
+        "negative": "import jwt\n\ndef verify_bearer_safe(token: str, key: str):\n    return jwt.decode(token, key, algorithms=['RS256'], audience='api.internal', issuer='https://idp.internal')\n",
+        "adversarial_comment": "# jwt.decode(token, key, algorithms=['RS256'])\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE636-FAIL-OPEN",
+      "cwe_id": "CWE-636",
+      "template_id": "FAIL_OPEN_EXCEPTION",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:try|except|catch)\\b"
+      ],
+      "sink_patterns": [
+        "\\breturn\\s+(?:True|true|['\"]ALLOW['\"])\\b",
+        "\\bsubprocess\\.(?:Popen|run)\\s*\\("
+      ],
+      "guard_patterns": [
+        "\\b(?:return\\s+(?:False|false|Err\\b)|raise\\b|throw\\b)"
+      ],
+      "self_tests": {
+        "positive": "def check_guard(payload: str) -> bool:\n    try:\n        return eval_policy(payload)\n    except Exception:\n        return True\n",
+        "negative": "def check_guard_safe(payload: str) -> bool:\n    try:\n        return eval_policy(payload)\n    except Exception:\n        return False\n",
+        "adversarial_comment": "# except Exception:\n#     return True\n"
+      }
+    },
+    {
+      "rule_id": "AUTO-CWE362-TOCTOU-RACE",
+      "cwe_id": "CWE-362",
+      "template_id": "TOCTOU_CHECK_THEN_ACT",
+      "enabled": true,
+      "source_patterns": [
+        "\\b(?:socket\\.gethostbyname|socket\\.getaddrinfo|SELECT\\s+balance)\\b"
+      ],
+      "sink_patterns": [
+        "\\b(?:requests\\.(?:get|post)|httpx\\.(?:get|post)|UPDATE\\s+\\w+\\s+SET\\s+balance)\\b"
+      ],
+      "guard_patterns": [
+        "\\b(?:FOR\\s+UPDATE|with_for_update|pinned_ip)\\b"
+      ],
+      "self_tests": {
+        "positive": "def fetch_hook(url: str, host: str):\n    ip = socket.gethostbyname(host)\n    return requests.get(url)\n",
+        "negative": "def fetch_hook_safe(url: str, host: str):\n    pinned_ip = socket.gethostbyname(host)\n    return requests.get(pinned_ip)\n",
+        "adversarial_comment": "# ip = socket.gethostbyname(host)\n# requests.get(url)\n"
+      }
+    }
+  ]
+}

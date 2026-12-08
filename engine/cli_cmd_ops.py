@@ -746,6 +746,8 @@ def cmd_dry_run_plan(
         )
     if getattr(args, "reclaim_memory", False) or active_mode in ("reclaim-memory", "reclaim_memory"):
         planned_modules.append("MemoryReclaimer(AdaptiveHardwareTier+GC+OSTrim+SQLiteShrink+OllamaUnload)")
+    if active_mode == "autoresearch":
+        planned_modules.append("AutoresearchDetectorRatchet(ZeroFalsePromotionGate+CVE_PATCHED_PAIRS+StructuralTemplateSpec)")
     if getattr(args, "enable_strix", False):
         try:
             from engine.ensemble_orchestrator import RuntimeCapabilityProbe, StrixAdapter
@@ -2781,12 +2783,102 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     return result
 
 
+def cmd_autoresearch(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any]:
+    """
+    Runs the local Autonomous Structural Detector Ratchet (`autoresearch` mode)
+    over `rules/autoresearch_structural_rules.json` against Suite A + Suite B
+    under the Zero-False-Promotion Law (`false_promotion_rate == 0.0`, `patched_fp == 0`).
+    """
+    from engine.autoresearch_detector_ratchet import (
+        DEFAULT_RULES_PATH,
+        StructuralRulePack,
+        run_autoresearch_detector_ratchet,
+    )
+
+    raw_iters = getattr(args, "autoresearch_iters", None)
+    iters = int(raw_iters) if raw_iters is not None else 6
+    raw_budget = getattr(args, "autoresearch_budget_secs", None)
+    budget_secs = float(raw_budget) if raw_budget is not None else 45.0
+    if iters < 0:
+        raise ValueError("autoresearch_iters must be >= 0")
+    if budget_secs <= 0:
+        raise ValueError("budget seconds must be > 0")
+    raw_out = getattr(args, "autoresearch_out", None)
+    out_dir = str(raw_out) if raw_out is not None and str(raw_out).strip() else "runs/autoresearch"
+    use_llm = bool(getattr(args, "autoresearch_llm", False))
+    raw_seed = getattr(args, "autoresearch_seed", None)
+    seed = int(raw_seed) if raw_seed is not None else 42
+    rules_arg = getattr(args, "autoresearch_rules", None)
+    rules_path = Path(str(rules_arg)) if rules_arg else DEFAULT_RULES_PATH
+    write_rules_flag = bool(getattr(args, "autoresearch_write_rules", False))
+    update_rules: Optional[bool] = True if write_rules_flag else None
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "as_json", False))
+
+    if dry_run:
+        pack = StructuralRulePack.load(rules_path)
+        valid, errs = pack.validate()
+        result: Dict[str, Any] = {
+            "status": "dry_run_autoresearch_ready",
+            "dry_run": True,
+            "rules_path": str(rules_path),
+            "rules_count": len(pack.rules),
+            "rules_valid": valid,
+            "validation_errors": errs,
+            "output_dir": out_dir,
+            "max_iterations": iters,
+            "budget_secs": budget_secs,
+            "use_llm": use_llm,
+            "seed": seed,
+            "network_targets": 0,
+        }
+    else:
+        result = run_autoresearch_detector_ratchet(
+            rules_path=rules_path,
+            output_dir=out_dir,
+            max_iterations=iters,
+            max_total_wall_secs=budget_secs,
+            use_llm=use_llm,
+            seed=seed,
+            update_rules=update_rules,
+        )
+
+    if return_dict_only:
+        return result
+    if as_json:
+        from engine.cli_render import render_json
+
+        render_json(result)
+        return result
+
+    print("\n" + "=" * 78)
+    print("  RFCHUNT AUTORESEARCH DETECTOR RATCHET (Zero-False-Promotion Law)")
+    print("=" * 78)
+    print(f"  Status             : {result.get('status')} (dry_run={dry_run})")
+    print(f"  Rules Pack         : {result.get('rules_path')}")
+    if dry_run:
+        print(f"  Rules Count / Valid: {result.get('rules_count')} (valid={result.get('rules_valid')})")
+        print(f"  Planned Budget     : iters={iters} | wall_secs={budget_secs}s | seed={seed} | use_llm={use_llm}")
+    else:
+        bm = result.get("best_metrics") or {}
+        print(f"  Iterations         : {result.get('iterations_executed', 0)} (kept={result.get('kept_count', 0)}, discarded={result.get('discarded_count', 0)}, crashed={result.get('crashed_count', 0)})")
+        print(f"  Ratchet Score      : baseline={result.get('baseline_score', 0.0):.4f} -> best={result.get('best_score', 0.0):.4f} (delta={result.get('score_delta', 0.0):+.4f})")
+        print(f"  Suite B Metrics    : tp={bm.get('tp', 0)} fp={bm.get('fp', 0)} tn={bm.get('tn', 0)} fn={bm.get('fn', 0)} | precision={bm.get('precision', 0.0):.4f} recall={bm.get('recall', 0.0):.4f} f1={bm.get('f1', 0.0):.4f}")
+        print(f"  Zero-FP Invariant  : held={result.get('zero_false_promotion_invariant_held')} (suite_a_fpr={bm.get('false_promotion_rate', 0.0):.4f}, patched_fp={bm.get('patched_false_positives', 0)}, self_test_prec={bm.get('self_test_precision', 0.0):.4f})")
+        print(f"  Results TSV        : {result.get('results_tsv')}")
+        print(f"  History JSONL      : {result.get('history_jsonl')}")
+        print(f"  Best Rules JSON    : {result.get('best_rules_path')}")
+    print("=" * 78 + "\n")
+    return result
+
+
 register_cli_commands(
     {
         name: globals()[name]
         for name in (
             "cmd_art_cli",
             "cmd_audit",
+            "cmd_autoresearch",
             "cmd_build",
             "cmd_clean_db",
             "cmd_dashboard",
@@ -2823,6 +2915,7 @@ register_cli_commands(
 __all__ = [
     "cmd_art_cli",
     "cmd_audit",
+    "cmd_autoresearch",
     "cmd_build",
     "cmd_clean_db",
     "cmd_dashboard",
