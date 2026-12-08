@@ -856,7 +856,10 @@ def test_tier5_gap_cli_render_rich_tty_as_json_live_progress_and_non_str_safety(
     # 1. as_json=True across all renderers
     sample_chains = [{"chain_id": "C1", "summary": 12345, "steps": ["s1"], "confidence": 0.9}]
     cli_render.render_chains(sample_chains, as_json=True)
-    assert json.loads(capsys.readouterr().out) == sample_chains
+    rendered_chains = json.loads(capsys.readouterr().out)
+    assert len(rendered_chains) == 1
+    assert {k: rendered_chains[0][k] for k in sample_chains[0]} == sample_chains[0]
+    assert rendered_chains[0]["epistemic_status"] == "UNRESOLVED"
 
     cli_render.render_traces(sample_chains, as_json=True)
     assert json.loads(capsys.readouterr().out) == sample_chains

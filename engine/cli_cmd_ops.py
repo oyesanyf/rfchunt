@@ -645,7 +645,7 @@ def cmd_dry_run_plan(
         if isinstance(v, bool) and v and not k.startswith("_")
     )
     planned_modules: List[str] = []
-    if getattr(args, "run_all_scans", False) or active_mode in ("all", "all_scans"):
+    if getattr(args, "run_all_scans", False) or getattr(args, "enable_hybrid", False) or active_mode in ("all", "all_scans", "hybrid"):
         planned_modules.extend(
             [
                 "Module-23-PreflightDiscovery(14-Categories+PQC+HackerOne+SafeSkills)",
@@ -667,6 +667,16 @@ def cmd_dry_run_plan(
         if not getattr(args, "no_ensemble", False):
             planned_modules.append(
                 "IntelligentFreeOSSEnsemble(Trivy+TruffleHog+Infisical+SemgrepOSS+SkillSpector+CloudflareLedger+ComplianceMapper|zero-skip)"
+            )
+        if getattr(args, "enable_hybrid", False) or active_mode == "hybrid":
+            planned_modules.extend(
+                [
+                    "HybridStaticToLiveBridge(Local+Remote-Simultaneous)",
+                    "LocalRecordingMITMProxy(LocalCA)",
+                    "ARTEX-MultiTurn-StrictPOE3-Retester",
+                    "Module-21-REA-Static+LiveDrift",
+                    "EncryptedArchive(.rfca-AES256GCM)",
+                ]
             )
     elif getattr(args, "enable_ensemble_flag", False) or active_mode in ("ensemble", "esemble", "essmble", "essamble"):
         planned_modules.append(
@@ -747,8 +757,27 @@ def cmd_dry_run_plan(
             )
         except Exception:
             planned_modules.append("StrixAgent(resource_gated)")
+    if getattr(args, "ensemble", False) or getattr(args, "enable_ensemble_flag", False):
+        planned_modules.append("EnsembleWhiteboardOrchestrator(Planner-Worker-Verifier+Lean4)")
     if getattr(args, "serve_ui", False):
         planned_modules.append(f"MissionControlServer({getattr(args, 'ui_host', '127.0.0.1')}:{getattr(args, 'ui_port', 8789)})")
+    if (
+        getattr(args, "enable_pe_audit", False)
+        or active_mode in ("pe-audit", "pe_audit", "pe-dotnet", "pe_dotnet")
+        or (
+            not bool(getattr(args, "no_pe_audit", False))
+            and (getattr(args, "run_all_scans", False) or active_mode in ("all", "all_scans"))
+        )
+    ):
+        planned_modules.append("Module-PE-DotNet-Auditor(Magika+CVE-2026-108398+UMCI+YARA)")
+    if getattr(args, "enable_swarm", False) or getattr(args, "autohunt_swarm", False) or active_mode == "swarm":
+        planned_modules.append("MultiAgentSwarmOrchestrator(Parallel-OODA+Ensemble-Whiteboard+SwarmBoard)")
+    if (
+        getattr(args, "enable_stride_flag", False)
+        or getattr(args, "enable_stride", False)
+        or active_mode in ("stride", "threat-model", "threat_model")
+    ):
+        planned_modules.append("StrideThreatModeler(STRIDE+MITRE-ATT&CK+ZeroTrust+AttackTrees+SVG)")
     if not planned_modules:
         planned_modules.append(f"mode:{active_mode}")
 
@@ -793,8 +822,14 @@ def cmd_dry_run_plan(
         except Exception:
             _sanitized_kitesurf_cdp = None
 
+    _is_standalone_stride_dry = bool(
+        (getattr(args, "enable_stride_flag", False) or getattr(args, "enable_stride", False) or active_mode in ("stride", "threat-model", "threat_model"))
+        and not getattr(args, "run_all_scans", False)
+        and not getattr(args, "enable_ensemble_flag", False)
+        and not getattr(args, "ensemble", False)
+    )
     plan: Dict[str, Any] = {
-        "status": "dry_run_plan_ready",
+        "status": "dry_run_stride_plan_ready" if _is_standalone_stride_dry else "dry_run_plan_ready",
         "dry_run": True,
         "active_mode": active_mode,
         "raw_argv": list(raw_argv),
@@ -816,6 +851,21 @@ def cmd_dry_run_plan(
         "planned_modules": planned_modules,
         "enabled_flags": enabled_flags,
         "sub_plans": sub_plans,
+        "ensemble": bool(getattr(args, "ensemble", False) or getattr(args, "enable_ensemble_flag", False)),
+        "swarm": bool(getattr(args, "enable_swarm", False) or getattr(args, "autohunt_swarm", False) or active_mode == "swarm"),
+        "swarm_workers": getattr(args, "swarm_workers", None),
+        "program": str(getattr(args, "program", "generic") or "generic"),
+        "freshness_hours": (
+            int(getattr(args, "freshness_hours", 72))
+            if getattr(args, "freshness_hours", 72) is not None
+            else 72
+        ),
+        "quorum": max(
+            1,
+            int(getattr(args, "quorum", 2))
+            if getattr(args, "quorum", 2) is not None
+            else 2,
+        ),
         "side_effects": {
             "network_packets_sent": 0,
             "filesystem_mutations": 0,

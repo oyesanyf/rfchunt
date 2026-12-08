@@ -270,7 +270,9 @@ export function mountAdmin(router: any) {
         assert "safe_routes.py" not in matched_files
         for f in auth011:
             if Path(f["file_path"]).name in ("service.go", "admin.ts"):
-                assert f["reproduced"] is True
+                assert f["status"] == "LEAD_STATIC_TAINT"
+                assert str(f["reproduction_details"]).startswith("Confirmed")
+                assert f["reproduced"] is False
                 assert "TIER_1" in str(f["reproduction_tier"])
                 assert f["cvss_score"] >= 7.0
                 assert f["severity"] in ("HIGH", "CRITICAL")
@@ -705,7 +707,7 @@ def test_all_json_clean_stdout_and_rfc_hunt_swarm_openapi_autodiscovery(tmp_path
     lab = TestLabServer(host="127.0.0.1", port=0)
     lab.start()
     try:
-        spec = tmp_path / "openapi.json"
+        spec = repo / "openapi.json"
         spec.write_text(
             json.dumps({
                 "openapi": "3.0.3",

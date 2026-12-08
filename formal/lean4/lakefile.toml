@@ -29,6 +29,9 @@ roots = [
   "ReplicatorContainmentInvariants",
   "RogueGuardrailInvariants",
   "TrustedClosure",
+  "RFCHunt.PolicyGuard",
+  "RFCHunt.HttpFramingOracle",
+  "RFCHunt.DotNetPeIntegrity",
 ]
 
 [[lean_lib]]
@@ -66,3 +69,8 @@ supportInterpreter = true
 name = "cache"
 srcDir = "scripts"
 root = "Cache"
+
+# Compiled Lean 4 runtime oracle (`rfchunt-lean-oracle`).
+[[lean_exe]]
+name = "rfchunt-lean-oracle"
+root = "Main"

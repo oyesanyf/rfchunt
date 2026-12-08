@@ -72,7 +72,7 @@ _OPS_CMDS = frozenset({
 })
 _SCANNER_CMDS = frozenset({
     "cmd_aiscan", "cmd_all", "cmd_artex", "cmd_artex_loop", "cmd_call_graph_slice",
-    "cmd_deep_audit", "cmd_ensemble", "cmd_formal", "cmd_fuzz_bridge", "cmd_har_hunt",
+    "cmd_autonomous_hunt", "cmd_deep_audit", "cmd_ensemble", "cmd_fast_ooda", "cmd_pe_audit", "cmd_formal", "cmd_fuzz_bridge", "cmd_har_hunt",
     "cmd_kitesurf", "cmd_mantis", "cmd_poc", "cmd_poe_verify", "cmd_proxy_har_capture",
     "cmd_verify_evidence", "cmd_replicator_shield", "cmd_replicator_harness",
     "cmd_prompt_smuggle", "cmd_raptor", "cmd_sandbox_invariants", "cmd_stride",
@@ -128,6 +128,11 @@ _MODE_ALIASES = {
     "daemon-24x7": "hunt-24x7",
     "24x7": "hunt-24x7",
     "reclaim_memory": "reclaim-memory",
+    "pe_audit": "pe-audit",
+    "pe-dotnet": "pe-audit",
+    "pe_dotnet": "pe-audit",
+    "fast_ooda": "fast-ooda",
+    "autonomous_hunt": "autonomous-hunt",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -159,6 +164,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "art_gmail_auth",
     "kitesurf_crawl", "kitesurf_cdp", "har_path", "har_out", "capture_har", "har_hunt",
     "hunt_24x7", "reclaim_memory",
+    "enable_pe_audit", "enable_autonomous_hunt", "enable_fast_ooda", "start_modelfusion",
 )
 
 
@@ -304,6 +310,51 @@ def _dispatch_dry_run(
             _effective_dry_mode = "kitesurf"
         elif (getattr(args, "har_path", None) or getattr(args, "har_hunt", False)) and not getattr(args, "proxy_target", None):
             _effective_dry_mode = "har-hunt"
+    if getattr(args, "enable_autonomous_hunt", False) and not getattr(args, "run_all_scans", False):
+        import engine.cli_cmd_scanners as _cs_mod
+        _hunt_dry_rc = _cs_mod.cmd_autonomous_hunt(args, raw_argv=raw_argv)
+        if _hunt_dry_rc:
+            sys.exit(int(_hunt_dry_rc))
+        return
+    if getattr(args, "enable_autonomous_hunt", False) and getattr(args, "run_all_scans", False):
+        import engine.cli_cmd_scanners as _cs_mod
+        if getattr(args, "as_json", False):
+            import io as _combo_io
+            import json as _combo_json
+
+            _all_buf = _combo_io.StringIO()
+            with contextlib.redirect_stdout(_all_buf):
+                _resolve_swarm_attr("cmd_dry_run_plan", cmd_dry_run_plan)(args, active_mode=_effective_dry_mode, raw_argv=raw_argv)
+            _hunt_buf = _combo_io.StringIO()
+            with contextlib.redirect_stdout(_hunt_buf):
+                _hunt_dry_rc = _cs_mod.cmd_autonomous_hunt(args, raw_argv=raw_argv)
+            _all_doc = _combo_json.loads(_all_buf.getvalue()) if _all_buf.getvalue().strip() else {}
+            _hunt_doc = _combo_json.loads(_hunt_buf.getvalue()) if _hunt_buf.getvalue().strip() else {}
+            print(
+                _combo_json.dumps(
+                    {
+                        "status": "dry_run_combined_all_and_hunt_planned",
+                        "dry_run": True,
+                        "all_scan_plan": _all_doc,
+                        "autonomous_hunt_plan": _hunt_doc,
+                        "side_effects": {
+                            "network_packets_sent": 0,
+                            "filesystem_mutations": 0,
+                            "external_submissions": 0,
+                            "browser_launched": False,
+                        },
+                    },
+                    indent=2,
+                )
+            )
+            if _hunt_dry_rc:
+                sys.exit(int(_hunt_dry_rc))
+            return
+        _resolve_swarm_attr("cmd_dry_run_plan", cmd_dry_run_plan)(args, active_mode=_effective_dry_mode, raw_argv=raw_argv)
+        _hunt_dry_rc = _cs_mod.cmd_autonomous_hunt(args, raw_argv=raw_argv)
+        if _hunt_dry_rc:
+            sys.exit(int(_hunt_dry_rc))
+        return
     _resolve_swarm_attr("cmd_dry_run_plan", cmd_dry_run_plan)(
         args,
         active_mode=_effective_dry_mode,
@@ -454,6 +505,23 @@ def _dispatch_mode_commands(
 
     if (getattr(args, "enable_pqc_cbom_flag", False) or active_mode == "pqc-cbom") and not getattr(args, "run_all_scans", False):
         _dispatch_lazy_cmd("cmd_pqc_cbom", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_autonomous_hunt", False) or active_mode == "autonomous-hunt") and not getattr(args, "run_all_scans", False):
+        import engine.cli_cmd_scanners as _cs_mod
+        _hunt_rc = _cs_mod.cmd_autonomous_hunt(args, raw_argv=raw_argv)
+        if _hunt_rc:
+            sys.exit(int(_hunt_rc))
+        return True, False, False
+
+    if (getattr(args, "enable_fast_ooda", False) or active_mode == "fast-ooda") and not getattr(args, "run_all_scans", False):
+        _ooda_rc = _dispatch_lazy_cmd("cmd_fast_ooda", args, check_main_shim=False)
+        if _ooda_rc:
+            sys.exit(int(_ooda_rc))
+        return True, False, False
+
+    if (getattr(args, "enable_pe_audit", False) or active_mode == "pe-audit") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_pe_audit", args, check_main_shim=False)
         return True, False, False
 
     if (getattr(args, "enable_ensemble_flag", False) or active_mode == "ensemble") and not getattr(args, "run_all_scans", False):
@@ -753,7 +821,7 @@ def _dispatch_mode_commands(
         _dispatch_lazy_cmd("cmd_mantis", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
-    if active_mode in ("aiscan", "ai") or getattr(args, "enable_aiscan", False) and not explicit_mode_given:
+    if active_mode in ("aiscan", "ai") or getattr(args, "aiscan_report", False) or (getattr(args, "enable_aiscan", False) and not explicit_mode_given):
         _dispatch_lazy_cmd("cmd_aiscan", args, check_main_shim=(caller_profile == "main"))
         return True, has_port_flag, has_host_flag
 
@@ -1402,6 +1470,84 @@ def main_swarm(argv: Optional[Sequence[str]] = None, caller_profile: str = "swar
         os.environ["RFCHUNT_AUTO_INSTALL_TOOLS"] = "0"
 
     active_mode = _resolve_active_mode(args, explicit_mode_given)
+
+    # Hybrid Local+Remote Simultaneous Bridge (--hybrid / mode hybrid):
+    if (
+        getattr(args, "enable_hybrid", False)
+        or active_mode == "hybrid"
+        or "--hybrid" in raw_argv
+    ):
+        args.enable_hybrid = True
+        args.hybrid = True
+        if not getattr(args, "enable_ensemble_flag", False) or "--hybrid" in raw_argv or active_mode == "hybrid":
+            args.run_all_scans = True
+
+    # Multi-Agent Swarm Mode (--swarm / --autohunt-swarm / positional `swarm`):
+    if getattr(args, "enable_swarm", False) or getattr(args, "autohunt_swarm", False) or active_mode == "swarm":
+        args.enable_swarm = True
+        args.autohunt_swarm = True
+        if not any(t == "--no-swarm-board" for t in raw_argv) and not bool(getattr(args, "as_json", False)):
+            args.swarm_board = True
+        if not getattr(args, "enable_autonomous_hunt", False) and not getattr(args, "dispatch", None):
+            _swarm_has_local = bool(
+                getattr(args, "repo", None)
+                or getattr(args, "path", None)
+                or getattr(args, "raptor_target", None)
+                or getattr(args, "hunt_targets", None)
+                or getattr(args, "additional_local_targets", None)
+            )
+            _swarm_has_net_host = (
+                "host" in explicit_dests
+                or any(a in ("--host", "--target") or a.startswith(("--host=", "--target=")) for a in raw_argv)
+            ) and bool(getattr(args, "host", None)) and not os.path.isdir(str(getattr(args, "host", "") or ""))
+            if _swarm_has_local or not _swarm_has_net_host:
+                args.run_all_scans = True
+                args.ensemble = True
+                args.enable_fast_ooda = True
+
+    # Validate numeric CLI bounds BEFORE --dry-run early return so invalid flags exit rc=1
+    _as_json_cli = bool(getattr(args, "as_json", False))
+    for _turn_attr in ("artex_intent_turns", "artex_intent_tokens", "artex_budget_turns"):
+        _tval = getattr(args, _turn_attr, 0)
+        if isinstance(_tval, bool) or (_tval is not None and int(_tval) < 0):
+            print(
+                "[!] ARTEX budget/turn parameters must be non-negative (>= 0).",
+                file=(sys.stderr if _as_json_cli else sys.stdout),
+            )
+            sys.exit(1)
+    _rounds_val = getattr(args, "artex_rounds", None)
+    if _rounds_val is not None and int(_rounds_val) < 1:
+        print(
+            "[!] --artex-rounds must be >= 1.",
+            file=(sys.stderr if _as_json_cli else sys.stdout),
+        )
+        sys.exit(1)
+    _workers_val = getattr(args, "artex_workers", None)
+    if _workers_val is not None and int(_workers_val) < 1:
+        print(
+            "[!] --artex-workers must be >= 1.",
+            file=(sys.stderr if _as_json_cli else sys.stdout),
+        )
+        sys.exit(1)
+    _max_rps_val = getattr(args, "max_rps", None)
+    if _max_rps_val is not None and float(_max_rps_val) < 0.0:
+        print(
+            "[!] --max-rps must be non-negative (>= 0).",
+            file=(sys.stderr if _as_json_cli else sys.stdout),
+        )
+        sys.exit(1)
+    _swarm_workers_val = getattr(args, "swarm_workers", None)
+    _explicit_swarm_workers = ("swarm_workers" in explicit_dests) or any(
+        t == "--swarm-workers" or t.startswith("--swarm-workers=") for t in raw_argv
+    )
+    if _swarm_workers_val is not None and (
+        int(_swarm_workers_val) < 0 or (_explicit_swarm_workers and int(_swarm_workers_val) < 1)
+    ):
+        print(
+            "[!] --swarm-workers must be >= 1.",
+            file=(sys.stderr if _as_json_cli else sys.stdout),
+        )
+        sys.exit(1)
 
     # Universal --dry-run guard: works across EVERY flag and subcommand with zero side effects
     if getattr(args, "dry_run", False):
