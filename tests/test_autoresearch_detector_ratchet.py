@@ -20,17 +20,18 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, List
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -38,23 +39,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from engine import autoresearch_detector_ratchet as adr  # noqa: E402
-from engine.autoresearch_detector_ratchet import (  # noqa: E402
-    AutoresearchDetectorEvaluator,
+from engine import autoresearch_detector_ratchet as adr
+from engine.autoresearch_detector_ratchet import (
     DEFAULT_RULES_PATH,
     PROGRAM_SPEC_PATH,
+    AutoresearchDetectorEvaluator,
     StructuralRulePack,
     propose_rule_mutation_ollama,
     run_autoresearch_detector_ratchet,
     validate_regex_pattern,
 )
-from engine.structural_detector_compiler import (  # noqa: E402
+from engine.structural_detector_compiler import (
     STRUCTURAL_TEMPLATE_IDS,
     evaluate_rules_pack,
     load_structural_rules_pack,
 )
-from mcp_server import TerminatorMCPServer  # noqa: E402
-
+from mcp_server import TerminatorMCPServer
 
 EXPECTED_12_CWES = {
     "CWE-22",
@@ -72,13 +72,14 @@ EXPECTED_12_CWES = {
 }
 
 
-def _run_cli(args: List[str], *, timeout: int = 90) -> subprocess.CompletedProcess[str]:
+def _run_cli(args: list[str], *, timeout: int = 90) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [sys.executable, "-u", str(REPO_ROOT / "rfc_hunt_swarm.py"), *args],
         cwd=str(REPO_ROOT),
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -401,7 +402,7 @@ def test_local_ollama_timeout_fallback_does_not_hang(
     srv.listen(4)
     port = srv.getsockname()[1]
     stop_evt = threading.Event()
-    held_conns: List[socket.socket] = []
+    held_conns: list[socket.socket] = []
 
     def _accept_and_stall() -> None:
         srv.settimeout(0.2)
@@ -409,7 +410,7 @@ def test_local_ollama_timeout_fallback_does_not_hang(
             try:
                 conn, _ = srv.accept()
                 held_conns.append(conn)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -447,10 +448,8 @@ def test_local_ollama_timeout_fallback_does_not_hang(
     finally:
         stop_evt.set()
         for c in held_conns:
-            try:
+            with contextlib.suppress(OSError):
                 c.close()
-            except Exception:
-                pass
         srv.close()
         t.join(timeout=2.0)
 
@@ -621,7 +620,7 @@ def test_regression_malformed_rules_json_rejects_nan_and_non_dict_entries(tmp_pa
     bad_raw = json.loads(json.dumps(base_raw))
     bad_raw["rules"].append("corrupt_string_entry")
     corrupt_elem_path.write_text(json.dumps(bad_raw), encoding="utf-8")
-    with pytest.raises(ValueError):
+    with pytest.raises((TypeError, ValueError)):
         StructuralRulePack.load(corrupt_elem_path)
 
 

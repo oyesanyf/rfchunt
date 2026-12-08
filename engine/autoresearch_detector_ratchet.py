@@ -22,18 +22,19 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import random
 import re
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 from urllib import request as _urllib_request
 
 from benchmarks.datasets.cve_patched_pairs import CVE_PATCHED_PAIRS, PatchedPairCase
@@ -53,7 +54,7 @@ PROGRAM_SPEC_PATH = REPO_ROOT / "AUTORESEARCH_PROGRAM.md"
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 OLLAMA_PROBE_TIMEOUT_SECS = 0.40
 
-IMMUTABLE_ORACLE_PATHS: Tuple[str, ...] = (
+IMMUTABLE_ORACLE_PATHS: tuple[str, ...] = (
     "engine/epistemic_state.py",
     "engine/claim_verifier.py",
     "engine/verification_inversion_hunter.py",
@@ -121,10 +122,10 @@ def _reject_non_finite_constant(val: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {val!r} is forbidden in StructuralRulePack")
 
 
-def _split_top_level_alternatives(body: str) -> List[str]:
+def _split_top_level_alternatives(body: str) -> list[str]:
     """Splits a regex group body on unescaped top-level `|` characters."""
-    alts: List[str] = []
-    cur: List[str] = []
+    alts: list[str] = []
+    cur: list[str] = []
     depth = 0
     in_class = False
     i = 0
@@ -167,7 +168,7 @@ def _group_contains_quantifier(body: str) -> bool:
     # Strip group prefix like ?: / ?= / ?! / ?<= / ?<!
     if body.startswith("?:"):
         i = 2
-    elif body.startswith(("?=", "?!")) or body.startswith(("?<=", "?<!")):
+    elif body.startswith(("?=", "?!", "?<=", "?<!")):
         i = 3 if body.startswith(("?<=", "?<!")) else 2
     while i < len(body):
         ch = body[i]
@@ -191,14 +192,14 @@ def _group_contains_quantifier(body: str) -> bool:
     return False
 
 
-def _has_redos_quantified_group(pat: str) -> Optional[str]:
+def _has_redos_quantified_group(pat: str) -> str | None:
     """
     Detects quantified parenthesized groups `( ... )+` / `*` / `{m,}` that contain
     nested quantifiers (e.g. `(a+)+`, `(a|a?)+`) or overlapping/empty alternation
     branches (e.g. `(a|aa)+`, `(a|.)+`, `(a|)+`).
     """
     in_class = False
-    stack: List[int] = []
+    stack: list[int] = []
     i = 0
     n = len(pat)
     while i < n:
@@ -257,7 +258,7 @@ def _has_redos_quantified_group(pat: str) -> Optional[str]:
     return None
 
 
-def validate_regex_pattern(pattern: str, *, role: str = "sink") -> Tuple[bool, str]:
+def validate_regex_pattern(pattern: str, *, role: str = "sink") -> tuple[bool, str]:
     """
     Validates a detector regex pattern against ReDoS nested/alternation quantifiers,
     trivial wildcards, bare single-token mocks, and syntax errors.
@@ -302,22 +303,22 @@ class StructuralRuleEntry:
     cwe_id: str
     template_id: str
     enabled: bool = True
-    source_patterns: List[str] = field(default_factory=list)
-    sink_patterns: List[str] = field(default_factory=list)
-    guard_patterns: List[str] = field(default_factory=list)
-    self_tests: Dict[str, str] = field(default_factory=dict)
+    source_patterns: list[str] = field(default_factory=list)
+    sink_patterns: list[str] = field(default_factory=list)
+    guard_patterns: list[str] = field(default_factory=list)
+    self_tests: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "StructuralRuleEntry":
+    def from_dict(cls, raw: dict[str, Any]) -> StructuralRuleEntry:
         if not isinstance(raw, dict):
-            raise ValueError(f"StructuralRuleEntry must be a JSON object, got {type(raw).__name__}")
+            raise TypeError(f"StructuralRuleEntry must be a JSON object, got {type(raw).__name__}")
         for req_str in ("rule_id", "cwe_id", "template_id"):
             val = raw.get(req_str)
             if val is not None and not isinstance(val, str):
                 raise ValueError(f"StructuralRuleEntry field {req_str!r} must be a string")
         enabled_raw = raw.get("enabled", True)
         if not isinstance(enabled_raw, bool):
-            raise ValueError("StructuralRuleEntry field 'enabled' must be a boolean")
+            raise TypeError("StructuralRuleEntry field 'enabled' must be a boolean")
         for pat_key in ("source_patterns", "sink_patterns", "guard_patterns"):
             pval = raw.get(pat_key)
             if pval is not None and (not isinstance(pval, list) or not all(isinstance(x, str) for x in pval)):
@@ -341,7 +342,7 @@ class StructuralRuleEntry:
             },
         )
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "rule_id": self.rule_id,
             "cwe_id": self.cwe_id,
@@ -368,19 +369,19 @@ class StructuralRulePack:
     schema_version: str = "1.0.0"
     pack_name: str = "rfchunt-autoresearch-structural-rules"
     description: str = ""
-    rules: List[StructuralRuleEntry] = field(default_factory=list)
+    rules: list[StructuralRuleEntry] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "StructuralRulePack":
+    def from_dict(cls, raw: dict[str, Any]) -> StructuralRulePack:
         if not isinstance(raw, dict):
-            raise ValueError("StructuralRulePack root must be a JSON object")
+            raise TypeError("StructuralRulePack root must be a JSON object")
         raw_rules = raw.get("rules")
         if not isinstance(raw_rules, list):
-            raise ValueError("StructuralRulePack 'rules' must be a list")
-        rules: List[StructuralRuleEntry] = []
+            raise TypeError("StructuralRulePack 'rules' must be a list")
+        rules: list[StructuralRuleEntry] = []
         for idx, r in enumerate(raw_rules):
             if not isinstance(r, dict):
-                raise ValueError(
+                raise TypeError(
                     f"StructuralRulePack rules[{idx}] must be a JSON object, got {type(r).__name__}"
                 )
             rules.append(StructuralRuleEntry.from_dict(r))
@@ -392,7 +393,7 @@ class StructuralRulePack:
         )
 
     @classmethod
-    def load(cls, path: Union[str, Path]) -> "StructuralRulePack":
+    def load(cls, path: str | Path) -> StructuralRulePack:
         p = Path(path)
         data = json.loads(
             p.read_text(encoding="utf-8"),
@@ -400,7 +401,7 @@ class StructuralRulePack:
         )
         return cls.from_dict(data)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "pack_name": self.pack_name,
@@ -408,7 +409,7 @@ class StructuralRulePack:
             "rules": [r.to_dict() for r in self.rules],
         }
 
-    def save(self, path: Union[str, Path]) -> Path:
+    def save(self, path: str | Path) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(self.to_dict(), indent=2) + "\n"
@@ -417,15 +418,15 @@ class StructuralRulePack:
         os.replace(tmp_path, p)
         return p
 
-    def clone(self) -> "StructuralRulePack":
+    def clone(self) -> StructuralRulePack:
         return copy.deepcopy(self)
 
     def config_hash(self) -> str:
         canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
-    def validate(self) -> Tuple[bool, List[str]]:
-        errors: List[str] = []
+    def validate(self) -> tuple[bool, list[str]]:
+        errors: list[str] = []
         if not self.rules:
             errors.append("Rule pack must contain at least one rule")
             return False, errors
@@ -484,15 +485,15 @@ class AutoresearchEvalMetrics:
     self_test_total: int
     self_test_passed: int
     self_test_precision: float
-    self_test_failures: List[str] = field(default_factory=list)
-    fn_case_ids: List[str] = field(default_factory=list)
-    fp_case_ids: List[str] = field(default_factory=list)
+    self_test_failures: list[str] = field(default_factory=list)
+    fn_case_ids: list[str] = field(default_factory=list)
+    fp_case_ids: list[str] = field(default_factory=list)
     claim_verifier_cross_checked: int = 0
     gate_passed: bool = False
     score: float = 0.0
-    gate_failure_reasons: List[str] = field(default_factory=list)
+    gate_failure_reasons: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -504,8 +505,8 @@ class AutoresearchDetectorEvaluator:
       - Self-test precision check on every enabled rule in the pack
     """
 
-    def __init__(self, pairs: Optional[Sequence[PatchedPairCase]] = None):
-        self.pairs: Tuple[PatchedPairCase, ...] = tuple(pairs if pairs is not None else CVE_PATCHED_PAIRS)
+    def __init__(self, pairs: Sequence[PatchedPairCase] | None = None):
+        self.pairs: tuple[PatchedPairCase, ...] = tuple(pairs if pairs is not None else CVE_PATCHED_PAIRS)
 
     def evaluate(
         self,
@@ -549,7 +550,7 @@ class AutoresearchDetectorEvaluator:
             false_promotion_rate = 0.0
 
         active_rules = [r for r in pack.rules if r.enabled]
-        rules_by_cwe: Dict[str, List[StructuralTemplateSpec]] = {}
+        rules_by_cwe: dict[str, list[StructuralTemplateSpec]] = {}
         for r in active_rules:
             rules_by_cwe.setdefault(r.cwe_id.upper(), []).append(r.to_spec())
 
@@ -558,7 +559,7 @@ class AutoresearchDetectorEvaluator:
         st_passed = 0
         st_pos_total = 0
         st_fp_total = 0
-        st_failures: List[str] = []
+        st_failures: list[str] = []
 
         for r in active_rules:
             spec = r.to_spec()
@@ -581,8 +582,8 @@ class AutoresearchDetectorEvaluator:
 
         # Suite B: Patched-vs.-Unpatched CVE/CWE pairs (1..14)
         tp = fp = tn = fn = 0
-        fn_case_ids: List[str] = []
-        fp_case_ids: List[str] = []
+        fn_case_ids: list[str] = []
+        fp_case_ids: list[str] = []
         claim_cross_checked = 0
 
         with tempfile.TemporaryDirectory(prefix="rfchunt_auto_eval_") as tmp:
@@ -632,7 +633,7 @@ class AutoresearchDetectorEvaluator:
         recall = round(tp / float(tp + fn), 4) if (tp + fn) > 0 else 0.0
         f1 = round((2.0 * precision * recall) / (precision + recall), 4) if (precision + recall) > 0 else 0.0
 
-        gate_reasons: List[str] = []
+        gate_reasons: list[str] = []
         if false_promotion_rate > 0.0 or suite_a_fp > 0:
             gate_reasons.append(f"Suite A false_promotion_rate={false_promotion_rate} (> 0.0)")
         if fp > 0:
@@ -676,14 +677,14 @@ class AutoresearchDetectorEvaluator:
 def _extract_candidate_specializations(
     pair: PatchedPairCase,
     rule: StructuralRuleEntry,
-) -> Dict[str, List[str]]:
+) -> dict[str, list[str]]:
     """
     Inspects AST and token differences between `pair.vulnerable_code` and `pair.patched_code`
     to synthesize valid structural source, sink, and guard specializations without hardcoding.
     """
-    src_cands: List[str] = []
-    sink_cands: List[str] = []
-    guard_cands: List[str] = []
+    src_cands: list[str] = []
+    sink_cands: list[str] = []
+    guard_cands: list[str] = []
 
     try:
         v_tree = ast.parse(pair.vulnerable_code)
@@ -706,13 +707,12 @@ def _extract_candidate_specializations(
                     if arg.arg in ("self", "cls", "cursor", "conn", "key", "base_dir", "root_dir"):
                         continue
                     pat = rf"\b{re.escape(arg.arg)}\b"
-                    if not any(re.search(existing, arg.arg, re.IGNORECASE) for existing in rule.source_patterns):
-                        if pat not in src_cands:
-                            src_cands.append(pat)
+                    if not any(re.search(existing, arg.arg, re.IGNORECASE) for existing in rule.source_patterns) and pat not in src_cands:
+                        src_cands.append(pat)
 
     # 2. Sink candidates from calls / expressions present in vulnerable AST
     if v_tree is not None and hasattr(ast, "unparse"):
-        v_calls: List[str] = []
+        v_calls: list[str] = []
         p_calls: set[str] = set()
         for node in ast.walk(v_tree):
             if isinstance(node, ast.Call):
@@ -776,8 +776,8 @@ def _extract_candidate_specializations(
                 guard_cands.append(r"\.execute\s*\(\s*['\"][^'\"]*(?:\?|%s)[^'\"]*['\"]\s*,")
 
     # Deduplicate while preserving order & passing regex validation
-    def _clean(cands: List[str], existing: Sequence[str], role: str) -> List[str]:
-        out: List[str] = []
+    def _clean(cands: list[str], existing: Sequence[str], role: str) -> list[str]:
+        out: list[str] = []
         existing_set = set(existing)
         for c in cands:
             if c in existing_set or c in out:
@@ -799,9 +799,9 @@ def mutate_rule_pack_deterministic(
     metrics: AutoresearchEvalMetrics,
     rng: random.Random,
     *,
-    pairs: Optional[Sequence[PatchedPairCase]] = None,
+    pairs: Sequence[PatchedPairCase] | None = None,
     iteration: int = 1,
-) -> Tuple[StructuralRulePack, str]:
+) -> tuple[StructuralRulePack, str]:
     """
     Seeded deterministic structural rule-specialization mutator.
     Proposes targeted source/sink/guard specializations on unresolved CWE pairs,
@@ -855,7 +855,7 @@ def mutate_rule_pack_deterministic(
         if fn_pair and fn_pair.cwe.upper() in rules_by_cwe:
             rule = rules_by_cwe[fn_pair.cwe.upper()]
             specs = _extract_candidate_specializations(fn_pair, rule)
-            changes: List[str] = []
+            changes: list[str] = []
             if specs["guard"]:
                 rule.guard_patterns.append(specs["guard"][0])
                 changes.append(f"guard+={specs['guard'][0]!r}")
@@ -873,7 +873,7 @@ def mutate_rule_pack_deterministic(
     return cand, f"no-op baseline verification on {target_rule.rule_id}"
 
 
-def probe_local_ollama(timeout_secs: float = OLLAMA_PROBE_TIMEOUT_SECS) -> Tuple[bool, List[str]]:
+def probe_local_ollama(timeout_secs: float = OLLAMA_PROBE_TIMEOUT_SECS) -> tuple[bool, list[str]]:
     """
     Probes loopback Ollama (`http://127.0.0.1:11434/api/tags`) with a strict 400ms timeout.
     Never blocks or raises when Ollama is offline.
@@ -886,7 +886,7 @@ def probe_local_ollama(timeout_secs: float = OLLAMA_PROBE_TIMEOUT_SECS) -> Tuple
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             models = [str(m.get("name") or "") for m in (data.get("models") or []) if m.get("name")]
             return len(models) > 0, models
-    except Exception:
+    except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
         return False, []
 
 
@@ -894,10 +894,10 @@ def propose_rule_mutation_ollama(
     pack: StructuralRulePack,
     metrics: AutoresearchEvalMetrics,
     *,
-    model: Optional[str] = None,
+    model: str | None = None,
     probe_timeout_secs: float = OLLAMA_PROBE_TIMEOUT_SECS,
     generate_timeout_secs: float = 5.0,
-) -> Optional[Tuple[StructuralRulePack, str]]:
+) -> tuple[StructuralRulePack, str] | None:
     """
     Optional local Ollama proposer (`--autoresearch-llm`). Probes loopback Ollama
     with a strict 400ms timeout; returns None immediately if offline or invalid so
@@ -971,7 +971,7 @@ def propose_rule_mutation_ollama(
             return None
         hyp = str(proposal.get("hypothesis") or f"Ollama ({chosen_model}) specialization on {rule.rule_id}")
         return cand, hyp[:160]
-    except Exception:
+    except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
         return None
 
 
@@ -989,9 +989,9 @@ class AutoresearchDetectorRatchet:
     def __init__(
         self,
         *,
-        rules_path: Union[str, Path] = DEFAULT_RULES_PATH,
-        output_dir: Union[str, Path] = DEFAULT_OUTPUT_DIR,
-        evaluator: Optional[AutoresearchDetectorEvaluator] = None,
+        rules_path: str | Path = DEFAULT_RULES_PATH,
+        output_dir: str | Path = DEFAULT_OUTPUT_DIR,
+        evaluator: AutoresearchDetectorEvaluator | None = None,
     ):
         self.rules_path = Path(rules_path)
         self.output_dir = Path(output_dir)
@@ -1005,9 +1005,9 @@ class AutoresearchDetectorRatchet:
         max_total_wall_secs: float = 45.0,
         use_llm: bool = False,
         seed: int = 42,
-        update_rules: Optional[bool] = None,
-        ollama_model: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        update_rules: bool | None = None,
+        ollama_model: str | None = None,
+    ) -> dict[str, Any]:
         if max_iterations < 0:
             raise ValueError("max_iterations must be >= 0")
         if per_iter_budget_secs <= 0 or max_total_wall_secs <= 0:
@@ -1042,8 +1042,8 @@ class AutoresearchDetectorRatchet:
         best_score = baseline_metrics.score
         best_pack.save(best_rules_path)
 
-        records: List[Dict[str, Any]] = []
-        tsv_lines: List[str] = [self.TSV_HEADER]
+        records: list[dict[str, Any]] = []
+        tsv_lines: list[str] = [self.TSV_HEADER]
 
         def _record(
             iteration: int,
@@ -1055,7 +1055,7 @@ class AutoresearchDetectorRatchet:
             hypothesis: str,
             elapsed_ms: float,
         ) -> None:
-            ts = datetime.now(timezone.utc).isoformat()
+            ts = datetime.now(UTC).isoformat()
             chash = pack.config_hash()
             clean_hyp = hypothesis.replace("\t", " ").replace("\n", " ").strip()
             tsv_lines.append(
@@ -1098,7 +1098,7 @@ class AutoresearchDetectorRatchet:
 
             it_start = time.monotonic()
             driver = "deterministic"
-            cand_pack: Optional[StructuralRulePack] = None
+            cand_pack: StructuralRulePack | None = None
             hypothesis = ""
 
             if use_llm:
@@ -1214,16 +1214,16 @@ class AutoresearchDetectorRatchet:
 
 def run_autoresearch_detector_ratchet(
     *,
-    rules_path: Union[str, Path] = DEFAULT_RULES_PATH,
-    output_dir: Union[str, Path] = DEFAULT_OUTPUT_DIR,
+    rules_path: str | Path = DEFAULT_RULES_PATH,
+    output_dir: str | Path = DEFAULT_OUTPUT_DIR,
     max_iterations: int = 6,
     per_iter_budget_secs: float = 10.0,
     max_total_wall_secs: float = 45.0,
     use_llm: bool = False,
     seed: int = 42,
-    update_rules: Optional[bool] = None,
-    ollama_model: Optional[str] = None,
-) -> Dict[str, Any]:
+    update_rules: bool | None = None,
+    ollama_model: str | None = None,
+) -> dict[str, Any]:
     ratchet = AutoresearchDetectorRatchet(
         rules_path=rules_path,
         output_dir=output_dir,

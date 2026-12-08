@@ -10,14 +10,14 @@ optional `FAIL_ON_SEV` (`none` | `CRITICAL` | `HIGH`) policy gating.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-
+from typing import Any
 
 _SEV_TO_SARIF_LEVEL = {
     "CRITICAL": "error",
@@ -36,13 +36,11 @@ def _to_repo_relative_uri(raw_path: str, target_repo: Path) -> str:
     cleaned = str(raw_path).strip()
     if ":" in cleaned and cleaned.startswith(("127.0.0.1:", "localhost:", "[::1]:")):
         return "proxy-loopback-target"
-    try:
+    with contextlib.suppress(OSError, ValueError):
         p = Path(cleaned)
         if p.is_absolute():
             rel = p.resolve(strict=False).relative_to(target_repo.resolve(strict=False))
             return rel.as_posix()
-    except Exception:
-        pass
     norm = cleaned.replace("\\", "/")
     repo_posix = target_repo.resolve(strict=False).as_posix().rstrip("/") + "/"
     if norm.lower().startswith(repo_posix.lower()):
@@ -61,8 +59,8 @@ def build_rfchunt_cli_argv(
     enable_poc: bool = True,
     trust_max_files: int = 80,
     depth: int = 50,
-    python_exe: Optional[str] = None,
-) -> List[str]:
+    python_exe: str | None = None,
+) -> list[str]:
     """Constructs a shell-free argv list for `rfc_hunt_swarm.py`."""
     py = python_exe or sys.executable
     entry = str((rfchunt_root / "rfc_hunt_swarm.py").resolve(strict=False))
@@ -155,12 +153,12 @@ def build_rfchunt_cli_argv(
 
 
 def _deep_audit_findings_to_sarif_run(
-    deep_summary: Dict[str, Any],
+    deep_summary: dict[str, Any],
     target_repo: Path,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     findings = deep_summary.get("findings") or []
-    rules_by_id: Dict[str, Dict[str, Any]] = {}
-    results: List[Dict[str, Any]] = []
+    rules_by_id: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
 
     for f in findings:
         if not isinstance(f, dict):
@@ -226,7 +224,7 @@ def _deep_audit_findings_to_sarif_run(
 def build_unified_ci_sarif(
     report_dir: Path,
     target_repo: Path,
-) -> Tuple[Path, Dict[str, Any], Dict[str, Any]]:
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     """
     Produces a guaranteed-valid SARIF 2.1.0 file at `<report_dir>/rfchunt_ci.sarif`
     combining any `--all` SARIF run with the Deep Repo Audit structural run.
@@ -235,27 +233,27 @@ def build_unified_ci_sarif(
     deep_json_path = report_dir / "deep_audit" / "deep_audit_summary.json"
     poc_manifest_path = report_dir / "pocs" / "poc_manifest.json"
 
-    deep_summary: Dict[str, Any] = {}
+    deep_summary: dict[str, Any] = {}
     if deep_json_path.is_file():
         try:
             deep_summary = json.loads(deep_json_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError, json.JSONDecodeError):
             deep_summary = {}
 
-    poc_summary: Dict[str, Any] = {}
+    poc_summary: dict[str, Any] = {}
     if poc_manifest_path.is_file():
         try:
             poc_summary = json.loads(poc_manifest_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError, json.JSONDecodeError):
             poc_summary = {}
 
-    sarif_doc: Dict[str, Any] = {
+    sarif_doc: dict[str, Any] = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [],
     }
     if combined_sarif_path.is_file():
-        try:
+        with contextlib.suppress(OSError, ValueError, json.JSONDecodeError, TypeError):
             existing = json.loads(combined_sarif_path.read_text(encoding="utf-8"))
             if isinstance(existing, dict) and isinstance(existing.get("runs"), list):
                 for run in existing["runs"]:
@@ -266,8 +264,6 @@ def build_unified_ci_sarif(
                                 if isinstance(art, dict) and art.get("uri"):
                                     art["uri"] = _to_repo_relative_uri(str(art["uri"]), target_repo)
                         sarif_doc["runs"].append(run)
-        except Exception:
-            pass
 
     sarif_doc["runs"].append(_deep_audit_findings_to_sarif_run(deep_summary, target_repo))
 
@@ -280,14 +276,14 @@ def build_unified_ci_sarif(
 def render_step_summary(
     target_repo: Path,
     mode: str,
-    deep_summary: Dict[str, Any],
-    poc_summary: Dict[str, Any],
+    deep_summary: dict[str, Any],
+    poc_summary: dict[str, Any],
     sarif_path: Path,
 ) -> str:
     tb = deep_summary.get("trust_boundary_review") or {}
     lp = deep_summary.get("live_proxy_fuzz") or {}
     cf = deep_summary.get("coverage_fuzz") or {}
-    findings: List[Dict[str, Any]] = list(deep_summary.get("findings") or [])
+    findings: list[dict[str, Any]] = list(deep_summary.get("findings") or [])
 
     sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
     for f in findings:
@@ -336,7 +332,7 @@ def render_step_summary(
     return "\n".join(lines)
 
 
-def evaluate_severity_gate(deep_summary: Dict[str, Any], fail_on_severity: str) -> Tuple[bool, str]:
+def evaluate_severity_gate(deep_summary: dict[str, Any], fail_on_severity: str) -> tuple[bool, str]:
     gate = str(fail_on_severity or "none").strip().upper()
     if gate in ("", "NONE", "OFF", "FALSE"):
         return True, "Report-only mode (`fail_on_severity=none`)."
