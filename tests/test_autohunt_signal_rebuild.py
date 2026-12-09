@@ -542,6 +542,7 @@ def test_cli_and_mcp_signal_rebuild_flags_and_dry_run_zero_side_effects(tmp_path
             {
                 "programs": ["vercel"],
                 "signal_rebuild_mode": True,
+                "use_api": True,
                 "researcher_signal": -3.0,
                 "signal_block_reprobe_sec": 1200.0,
                 "auto_unblock_on_rl_triage": True,
@@ -552,9 +553,181 @@ def test_cli_and_mcp_signal_rebuild_flags_and_dry_run_zero_side_effects(tmp_path
         )
         assert mcp_res["status"] == "dry_run_24x7_plan_ready"
         assert mcp_res["signal_rebuild_mode"] is True
+        assert mcp_res["config"]["use_api"] is True
         assert mcp_res["signal_rebuild"]["effective_researcher_signal"] == pytest.approx(-3.0)
         assert mcp_res["signal_rebuild"]["signal_block_reprobe_sec"] == pytest.approx(1200.0)
         assert not mcp_out.exists()
         assert not elig_path.exists()
     finally:
         srv.close()
+
+
+def test_ttl_reprobe_without_live_api_keeps_known_signal_gate_blocked_and_rotates(tmp_path: Path) -> None:
+    elig_path = tmp_path / "elig.sqlite3"
+    db = ProgramEligibilityDB(elig_path)
+    db.upsert("vercel", "BLOCKED_SIGNAL", signal_required=1.0)
+    db.upsert("aws_vdp", "UNLOCKED", offers_bounties=False)
+
+    targets_root = tmp_path / "targets"
+    _create_minimal_repo(targets_root / "aws_vdp" / "s2n-tls", "tls.py")
+
+    now_box = [1_796_700_000.0]
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "autohunt_out"),
+        hackerone_output_dir=str(tmp_path / "h1_out"),
+        programs=["vercel"],
+        fallback_programs=["aws_vdp"],
+        targets_dir=str(targets_root),
+        use_api=False,
+        signal_rebuild_mode=True,
+        eligibility_db_path=str(elig_path),
+        researcher_signal=-3.0,
+        signal_block_reprobe_sec=1800.0,
+        submission_mode="draft_only",
+        enable_auto_triage=False,
+        enable_rea=False,
+        enable_har_llm=False,
+        enable_deep_audit=False,
+        enable_poe_local_fallback=False,
+        cycle_interval_sec=0.0,
+        heartbeat_interval_sec=0.0,
+        dry_run=False,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        rl_sync_fn=lambda **kw: {"status": "clean", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda **kw: {"verified_exploits": [], "deterministic_static_findings": []},
+        clock_fn=lambda: now_box[0],
+    )
+    hunter._record_signal_blocked_program(
+        "vercel",
+        reason="signal_requirement_not_met",
+        source="eligibility_db_preflight",
+        signal_required=1.0,
+        researcher_signal=-3.0,
+    )
+
+    # Advance past TTL with use_api=False: vercel MUST stay blocked via EligibilityDB and rotate to aws_vdp
+    now_box[0] += 3600.0
+    res = hunter.run_once()
+    assert "vercel" in res["signal_ttl_expired_programs"]
+    assert res["program_handle"] == "aws_vdp"
+    assert "vercel" in hunter.signal_blocked_programs
+
+
+def test_ttl_reprobe_inconclusive_api_scope_preserves_db_signal_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    elig_path = tmp_path / "elig.sqlite3"
+    db = ProgramEligibilityDB(elig_path)
+    db.upsert("vercel", "BLOCKED_SIGNAL", signal_required=1.0)
+    db.upsert("aws_vdp", "UNLOCKED", offers_bounties=False)
+
+    targets_root = tmp_path / "targets"
+    _create_minimal_repo(targets_root / "aws_vdp" / "s2n-tls", "tls.py")
+
+    porter = HackerOnePorter(output_dir=str(tmp_path / "h1_out"))
+    porter.api_client.username = "test_user"
+    porter.api_client.api_token = "test_token"
+
+    # Simulate HackerOne API omitting minimum_signal (None) while program still enforces 1.0 on /reports/new
+    monkeypatch.setattr(
+        porter.api_client,
+        "fetch_campaign_scope",
+        lambda handle, **kw: HackerOneCampaign(
+            handle=handle,
+            name=handle,
+            url=f"https://hackerone.com/{handle}",
+            submit_url=f"https://hackerone.com/{handle}/reports/new",
+            submission_state="open",
+            offers_bounties=(handle == "vercel"),
+            minimum_signal=None,
+        ),
+    )
+
+    now_box = [1_796_700_000.0]
+    cfg = Autonomous24x7Config(
+        output_dir=str(tmp_path / "autohunt_out"),
+        hackerone_output_dir=str(tmp_path / "h1_out"),
+        programs=["vercel"],
+        fallback_programs=["aws_vdp"],
+        targets_dir=str(targets_root),
+        use_api=True,
+        signal_rebuild_mode=True,
+        eligibility_db_path=str(elig_path),
+        researcher_signal=-3.0,
+        signal_block_reprobe_sec=1800.0,
+        submission_mode="draft_only",
+        enable_auto_triage=False,
+        enable_rea=False,
+        enable_har_llm=False,
+        enable_deep_audit=False,
+        enable_poe_local_fallback=False,
+        cycle_interval_sec=0.0,
+        heartbeat_interval_sec=0.0,
+        dry_run=False,
+    )
+    hunter = Autonomous24x7Hunter(
+        cfg,
+        porter=porter,
+        rl_sync_fn=lambda **kw: {"status": "clean", "outcomes": [], "priors": {}},
+        repo_scan_fn=lambda **kw: {"verified_exploits": [], "deterministic_static_findings": []},
+        clock_fn=lambda: now_box[0],
+    )
+    hunter._record_signal_blocked_program(
+        "vercel",
+        reason="signal_requirement_not_met",
+        source="live_modal",
+        signal_required=1.0,
+        researcher_signal=-3.0,
+    )
+
+    now_box[0] += 3600.0
+    res = hunter.run_once()
+    assert "vercel" in res["signal_ttl_expired_programs"]
+    assert res["program_handle"] == "aws_vdp"
+    assert "vercel" in hunter.signal_blocked_programs
+    reloaded = db.get("vercel")
+    assert reloaded is not None
+    assert reloaded.status == "BLOCKED_SIGNAL"
+    assert reloaded.signal_required == pytest.approx(1.0)
+
+
+def test_get_git_head_sha_pure_python_zero_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from engine.autonomous_24x7_hunter import _get_git_head_sha
+
+    def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subprocess should not be invoked when .git/HEAD resolves in pure Python")
+
+    monkeypatch.setattr(subprocess, "Popen", _forbid_subprocess)
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    sha_c = "c" * 40
+
+    # 1. Standard loose ref
+    r1 = tmp_path / "repo_loose"
+    (r1 / ".git" / "refs" / "heads").mkdir(parents=True)
+    (r1 / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (r1 / ".git" / "refs" / "heads" / "main").write_text(sha_a + "\n", encoding="utf-8")
+    assert _get_git_head_sha(r1) == sha_a
+
+    # 2. Packed refs
+    r2 = tmp_path / "repo_packed"
+    (r2 / ".git").mkdir(parents=True)
+    (r2 / ".git" / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+    (r2 / ".git" / "packed-refs").write_text(f"# pack-refs\n{sha_b} refs/heads/master\n", encoding="utf-8")
+    assert _get_git_head_sha(r2) == sha_b
+
+    # 3. Detached HEAD
+    r3 = tmp_path / "repo_detached"
+    (r3 / ".git").mkdir(parents=True)
+    (r3 / ".git" / "HEAD").write_text(sha_c.upper() + "\n", encoding="utf-8")
+    assert _get_git_head_sha(r3) == sha_c

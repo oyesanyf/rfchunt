@@ -234,24 +234,105 @@ def _win_creation_flags() -> int:
     return 0
 
 
+def _read_git_head_sha_fast(root: Path) -> str:
+    """
+    Pure-Python `.git/HEAD` resolver (zero subprocesses, <0.1ms, immune to Windows
+    `subprocess.run` pipe deadlocks from `git-fsmonitor--daemon` / broken clones).
+    Handles standard repos, worktrees/submodules (`gitdir:`), loose refs, and `packed-refs`.
+    """
+    dot_git = root / ".git"
+    git_dir: Optional[Path] = None
+    try:
+        if dot_git.is_dir():
+            git_dir = dot_git
+        elif dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.lower().startswith("gitdir:"):
+                rel = raw.split(":", 1)[1].strip()
+                cand = Path(rel)
+                git_dir = cand if cand.is_absolute() else (root / cand).resolve(strict=False)
+        if git_dir is None or not git_dir.is_dir():
+            return ""
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+        head_txt = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40,64}", head_txt):
+            return head_txt.lower()
+        if head_txt.lower().startswith("ref:"):
+            ref_name = head_txt.split(":", 1)[1].strip().replace("\\", "/")
+            if not ref_name or ".." in ref_name.split("/"):
+                return ""
+            search_dirs: List[Path] = [git_dir]
+            commondir_f = git_dir / "commondir"
+            if commondir_f.is_file():
+                cd_raw = commondir_f.read_text(encoding="utf-8", errors="ignore").strip()
+                if cd_raw:
+                    cd_p = Path(cd_raw)
+                    cd_res = cd_p if cd_p.is_absolute() else (git_dir / cd_p).resolve(strict=False)
+                    if cd_res.is_dir():
+                        search_dirs.append(cd_res)
+            for base_d in search_dirs:
+                ref_file = base_d / ref_name
+                if ref_file.is_file():
+                    sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
+                        return sha.lower()
+                packed = base_d / "packed-refs"
+                if packed.is_file():
+                    for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        s = line.strip()
+                        if not s or s.startswith("#") or s.startswith("^"):
+                            continue
+                        parts = s.split()
+                        if len(parts) >= 2 and parts[1] == ref_name and re.fullmatch(r"[0-9a-fA-F]{40,64}", parts[0]):
+                            return parts[0].lower()
+    except OSError:
+        return ""
+    return ""
+
+
 def _get_git_head_sha(repo_path: Union[str, Path]) -> str:
     """Safely returns the current git HEAD SHA for a git repository (empty string if non-git)."""
     root = Path(repo_path)
     if not root.is_dir() or not (root / ".git").exists():
         return ""
+    fast_sha = _read_git_head_sha_fast(root)
+    if fast_sha:
+        return fast_sha
+    # Fallback only for uncommon layouts (e.g. reftable), with DEVNULL stdin & non-blocking cleanup
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    proc: Optional[subprocess.Popen[str]] = None
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True,
+        proc = subprocess.Popen(
+            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "rev-parse", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
-            timeout=5.0,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             shell=False,
             creationflags=_win_creation_flags(),
         )
+        out, _ = proc.communicate(timeout=5.0)
         if proc.returncode == 0:
-            sha = (proc.stdout or "").strip()
+            sha = (out or "").strip()
             if re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
                 return sha.lower()
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        return ""
     except Exception:
         return ""
     return ""
@@ -269,11 +350,16 @@ def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
     if str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() in ("1", "true", "yes"):
         return False, _get_git_head_sha(root)
     before = _get_git_head_sha(root)
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "pull", "--ff-only", "--quiet"],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "pull", "--ff-only", "--quiet"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             timeout=30.0,
             shell=False,
             creationflags=_win_creation_flags(),
@@ -299,11 +385,16 @@ def _get_git_changed_files(
         return []
     if not (re.fullmatch(r"[0-9a-fA-F]{7,64}", prev_sha) and re.fullmatch(r"[0-9a-fA-F]{7,64}", curr_sha)):
         return []
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", f"{prev_sha}..{curr_sha}"],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", f"{prev_sha}..{curr_sha}"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             timeout=12.0,
             shell=False,
             creationflags=_win_creation_flags(),
@@ -3675,59 +3766,75 @@ class Autonomous24x7Hunter:
 
         eff_signal = self._get_effective_researcher_signal()
         force_live_reprobe = clean in self._pending_reprobe_programs
-
-        # Fast local pre-flight against ProgramEligibilityDB (unless explicitly queued for live re-probe)
-        if (
-            not force_live_reprobe
-            and (
-                self.config.eligibility_db_path
-                or self.config.signal_rebuild_mode
-                or self.config.auto_discover_unblocked_programs
-            )
-        ):
+        can_live_api_probe = bool(
+            self.config.use_api
+            and self.porter.api_client.has_credentials
+            and not self.config.dry_run
+            and not _is_offline_env()
+        )
+        use_elig_db = bool(
+            self.config.eligibility_db_path
+            or self.config.signal_rebuild_mode
+            or self.config.auto_discover_unblocked_programs
+        )
+        db_rec: Optional[Any] = None
+        if use_elig_db:
             db = self._get_eligibility_db(allow_create=False)
             if db is not None:
                 try:
-                    rec = db.get(clean)
-                    if rec is not None and rec.status in ("BLOCKED_SIGNAL", "PAUSED"):
-                        now_ts = float(self._clock())
-                        recheck_ts = _parse_iso_ts(rec.next_recheck_utc)
-                        still_fresh = recheck_ts is None or now_ts < recheck_ts
-                        if still_fresh:
-                            if rec.status == "PAUSED":
-                                sig_reason = "program_paused_or_closed"
-                                self._record_signal_blocked_program(
-                                    clean,
-                                    reason=sig_reason,
-                                    source="eligibility_db_preflight",
-                                )
-                                return False, sig_reason
-                            if (
-                                eff_signal is None
-                                or rec.signal_required is None
-                                or eff_signal < float(rec.signal_required)
-                            ):
-                                sig_reason = "signal_requirement_not_met"
-                                self._record_signal_blocked_program(
-                                    clean,
-                                    reason=sig_reason,
-                                    source="eligibility_db_preflight",
-                                    signal_required=rec.signal_required,
-                                    researcher_signal=eff_signal,
-                                )
-                                self._emit_progress(
-                                    "SIGNAL_BLOCKED",
-                                    (
-                                        f"Program {clean!r} pre-flight skipped via ProgramEligibilityDB "
-                                        f"(signal_required={rec.signal_required}, researcher_signal={eff_signal}); rotating."
-                                    ),
-                                    program=clean,
-                                )
-                                return False, sig_reason
+                    db_rec = db.get(clean)
                 except Exception as db_exc:
-                    logger.debug("Eligibility DB pre-flight check skipped for %s: %s", clean, db_exc)
+                    logger.debug("Eligibility DB lookup skipped for %s: %s", clean, db_exc)
 
-        if self.config.use_api and self.porter.api_client.has_credentials and not self.config.dry_run and not _is_offline_env():
+        # Fast local pre-flight against ProgramEligibilityDB whenever no live API re-probe
+        # will execute (prevents TTL expiry with use_api=False/offline from blindly marking
+        # a known Signal-blocked or paused program eligible).
+        if db_rec is not None and not (force_live_reprobe and can_live_api_probe):
+            if force_live_reprobe:
+                self._pending_reprobe_programs.discard(clean)
+            if db_rec.status in ("BLOCKED_SIGNAL", "PAUSED"):
+                now_ts = float(self._clock())
+                recheck_ts = _parse_iso_ts(db_rec.next_recheck_utc)
+                still_fresh = recheck_ts is None or now_ts < recheck_ts
+                numeric_unmet = bool(
+                    db_rec.status == "BLOCKED_SIGNAL"
+                    and eff_signal is not None
+                    and db_rec.signal_required is not None
+                    and eff_signal < float(db_rec.signal_required)
+                )
+                if db_rec.status == "PAUSED" and (still_fresh or not can_live_api_probe):
+                    sig_reason = "program_paused_or_closed"
+                    self._record_signal_blocked_program(
+                        clean,
+                        reason=sig_reason,
+                        source="eligibility_db_preflight",
+                    )
+                    return False, sig_reason
+                if db_rec.status == "BLOCKED_SIGNAL" and (still_fresh or numeric_unmet or not can_live_api_probe):
+                    if (
+                        eff_signal is None
+                        or db_rec.signal_required is None
+                        or eff_signal < float(db_rec.signal_required)
+                    ):
+                        sig_reason = "signal_requirement_not_met"
+                        self._record_signal_blocked_program(
+                            clean,
+                            reason=sig_reason,
+                            source="eligibility_db_preflight",
+                            signal_required=db_rec.signal_required,
+                            researcher_signal=eff_signal,
+                        )
+                        self._emit_progress(
+                            "SIGNAL_BLOCKED",
+                            (
+                                f"Program {clean!r} pre-flight skipped via ProgramEligibilityDB "
+                                f"(signal_required={db_rec.signal_required}, researcher_signal={eff_signal}); rotating."
+                            ),
+                            program=clean,
+                        )
+                        return False, sig_reason
+
+        if can_live_api_probe:
             try:
                 camp = self.porter.api_client.fetch_campaign_scope(
                     clean,
@@ -3770,19 +3877,49 @@ class Autonomous24x7Hunter:
                         program=clean,
                     )
                     return False, sig_reason
-                self._program_eligibility_cache[clean] = {"eligible": True, "reason": ""}
-                if force_live_reprobe and (
-                    self.config.eligibility_db_path
-                    or self.config.signal_rebuild_mode
-                    or self.config.auto_discover_unblocked_programs
+                camp_min_sig = _coerce_optional_float(getattr(camp, "minimum_signal", None))
+                if camp_min_sig is None and isinstance(camp, dict):
+                    camp_min_sig = _coerce_optional_float(
+                        camp.get("minimum_signal")
+                        or ((camp.get("data") or {}).get("attributes") or {}).get("minimum_signal")
+                    )
+                # HackerOne's read-only program endpoint can omit minimum_signal; if EligibilityDB
+                # already knows a stricter threshold than our current Signal, keep it blocked
+                # instead of falsely promoting it to UNLOCKED.
+                if (
+                    camp_min_sig is None
+                    and db_rec is not None
+                    and db_rec.status == "BLOCKED_SIGNAL"
+                    and db_rec.signal_required is not None
+                    and eff_signal is not None
+                    and eff_signal < float(db_rec.signal_required)
                 ):
+                    sig_reason = "signal_requirement_not_met"
+                    self._record_signal_blocked_program(
+                        clean,
+                        reason=sig_reason,
+                        source="api_scope_probe_db_threshold",
+                        signal_required=db_rec.signal_required,
+                        researcher_signal=eff_signal,
+                    )
+                    self._emit_progress(
+                        "SIGNAL_BLOCKED",
+                        (
+                            f"Program {clean!r} API scope omitted minimum_signal; preserving ProgramEligibilityDB "
+                            f"gate (signal_required={db_rec.signal_required}, researcher_signal={eff_signal}); rotating."
+                        ),
+                        program=clean,
+                    )
+                    return False, sig_reason
+                self._program_eligibility_cache[clean] = {"eligible": True, "reason": ""}
+                if force_live_reprobe and use_elig_db:
                     db = self._get_eligibility_db(allow_create=True)
                     if db is not None:
                         try:
                             db.upsert(
                                 clean,
                                 "UNLOCKED",
-                                signal_required=_coerce_optional_float(getattr(camp, "minimum_signal", None)),
+                                signal_required=camp_min_sig,
                                 offers_bounties=bool(getattr(camp, "offers_bounties", True)),
                                 submission_state=sub_state or "open",
                                 notes="Verified eligible on automatic live API re-probe.",

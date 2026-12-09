@@ -2172,6 +2172,7 @@ class TerminatorMCPServer:
                         "signal_block_reprobe_sec": {"type": "number", "default": 3600.0, "description": "Seconds before Signal-blocked programs expire and are automatically re-probed (0 disables TTL expiry)"},
                         "auto_unblock_on_rl_triage": {"type": "boolean", "default": True, "description": "Automatically re-probe Signal-blocked programs when Gmail HackerOne RL sync sees newly triaged/resolved/bounty outcomes"},
                         "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
+                        "use_api": {"type": "boolean", "default": False, "description": "Enable read-only HackerOne Hacker API v1 scope/eligibility probing & live directory discovery when credentials exist"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
@@ -2245,6 +2246,7 @@ class TerminatorMCPServer:
                         "signal_block_reprobe_sec": {"type": "number", "default": 3600.0, "description": "Seconds before Signal-blocked programs expire and are automatically re-probed (0 disables TTL expiry)"},
                         "auto_unblock_on_rl_triage": {"type": "boolean", "default": True, "description": "Automatically re-probe Signal-blocked programs when Gmail HackerOne RL sync sees newly triaged/resolved/bounty outcomes"},
                         "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
+                        "use_api": {"type": "boolean", "default": False, "description": "Enable read-only HackerOne Hacker API v1 scope/eligibility probing & live directory discovery when credentials exist"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
@@ -6021,6 +6023,7 @@ class TerminatorMCPServer:
         adaptive_project_flags = bool(self._parse_strict_bool(args, "adaptive_project_flags", True))
         enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
         auto_clone_targets = bool(self._parse_strict_bool(args, "auto_clone_targets", False))
+        use_api = bool(self._parse_strict_bool(args, "use_api", False))
         signal_rebuild_mode = bool(self._parse_strict_bool(args, "signal_rebuild_mode", False))
         auto_discover_unblocked_programs = bool(
             self._parse_strict_bool(args, "auto_discover_unblocked_programs", False) or signal_rebuild_mode
@@ -6126,6 +6129,7 @@ class TerminatorMCPServer:
             signal_block_reprobe_sec=signal_block_reprobe_sec,
             auto_unblock_on_rl_triage=auto_unblock_on_rl_triage,
             auto_clone_targets=auto_clone_targets,
+            use_api=use_api,
             local_repos=local_repos,
             targets_dir=targets_dir,
             har_watch_dir=har_watch_dir,
