@@ -2642,6 +2642,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         policy_text_override=policy_text,
         min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
         max_reports_per_cycle=int(getattr(args, "hackerone_max_reports", 3) or 3),
+        max_local_drafts_per_cycle=int(getattr(args, "max_local_drafts", 50) or 50),
         use_api=bool(getattr(args, "hackerone_api", False)),
         use_browser=bool(getattr(args, "hackerone_browser", False)),
         include_ai_disclosure=bool(getattr(args, "hackerone_ai_disclosure", False)),

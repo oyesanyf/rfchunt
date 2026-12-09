@@ -2173,6 +2173,7 @@ class TerminatorMCPServer:
                         "auto_unblock_on_rl_triage": {"type": "boolean", "default": True, "description": "Automatically re-probe Signal-blocked programs when Gmail HackerOne RL sync sees newly triaged/resolved/bounty outcomes"},
                         "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
                         "use_api": {"type": "boolean", "default": False, "description": "Enable read-only HackerOne Hacker API v1 scope/eligibility probing & live directory discovery when credentials exist"},
+                        "max_local_drafts_per_cycle": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Maximum local review drafts staged per cycle (decoupled from HackerOne submission caps)"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
@@ -2247,6 +2248,7 @@ class TerminatorMCPServer:
                         "auto_unblock_on_rl_triage": {"type": "boolean", "default": True, "description": "Automatically re-probe Signal-blocked programs when Gmail HackerOne RL sync sees newly triaged/resolved/bounty outcomes"},
                         "auto_clone_targets": {"type": "boolean", "default": False, "description": "Opt-in safe shallow git cloning of in-scope repositories into targets_dir/<program>"},
                         "use_api": {"type": "boolean", "default": False, "description": "Enable read-only HackerOne Hacker API v1 scope/eligibility probing & live directory discovery when credentials exist"},
+                        "max_local_drafts_per_cycle": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Maximum local review drafts staged per cycle (decoupled from HackerOne submission caps)"},
                         "har_watch_dir": {"type": "string", "description": "Directory of HAR 1.2 files to threat-hunt with REA + local ModelFusion"},
                         "har_path": {"type": "string", "description": "Explicit HAR 1.2 file to threat-hunt"},
                         "kitesurf_cdp": {"type": "string", "description": "Optional Kitesurf CDP WebSocket/HTTP endpoint"},
@@ -6024,6 +6026,8 @@ class TerminatorMCPServer:
         enable_poe_local_fallback = bool(self._parse_strict_bool(args, "enable_poe_local_fallback", True))
         auto_clone_targets = bool(self._parse_strict_bool(args, "auto_clone_targets", False))
         use_api = bool(self._parse_strict_bool(args, "use_api", False))
+        raw_local_cap = self._parse_strict_int(args, "max_local_drafts_per_cycle", 50, min_val=1, max_val=500)
+        max_local_drafts_per_cycle = 50 if raw_local_cap is None else int(raw_local_cap)
         signal_rebuild_mode = bool(self._parse_strict_bool(args, "signal_rebuild_mode", False))
         auto_discover_unblocked_programs = bool(
             self._parse_strict_bool(args, "auto_discover_unblocked_programs", False) or signal_rebuild_mode
@@ -6130,6 +6134,7 @@ class TerminatorMCPServer:
             auto_unblock_on_rl_triage=auto_unblock_on_rl_triage,
             auto_clone_targets=auto_clone_targets,
             use_api=use_api,
+            max_local_drafts_per_cycle=max_local_drafts_per_cycle,
             local_repos=local_repos,
             targets_dir=targets_dir,
             har_watch_dir=har_watch_dir,

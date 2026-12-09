@@ -830,6 +830,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     # 24/7 Autonomous Hunt -> Zero-Violation Check -> Submit -> Cooldown -> Auto-Free-Memory Flags
     parser.add_argument("--autohunt", "--auto-hunt", "--hunt-24x7", "--daemon-24x7", dest="hunt_24x7", action="store_true", default=False, help="Run the 24/7 autonomous Hunt -> Violation Check -> Submit -> Cooldown -> Auto-Free-Memory daemon using zero-cost local ModelFusion, Module 21 REA, and Kitesurf/HAR threat hunting (aliases: --auto-hunt, --hunt-24x7, --daemon-24x7)")
     parser.add_argument("--max-cycles", dest="max_cycles", type=int, default=0, help="Max 24/7 cycles to run before stopping (0 = continuous 24/7 until interrupted; default: 0)")
+    parser.add_argument("--max-local-drafts", dest="max_local_drafts", type=int, default=50, help="Maximum local review drafts (Markdown/ticket rows) staged per --autohunt cycle, decoupled from HackerOne submission caps (default: 50; range 1-500)")
     parser.add_argument("--cycle-interval", dest="cycle_interval_sec", type=float, default=300.0, help="Seconds to wait between 24/7 hunting cycles (default: 300.0)")
     parser.add_argument("--submit-cooldown", dest="submit_cooldown_sec", type=float, default=86400.0, help="Seconds of persisted cooldown after a HackerOne submission (default: 86400.0 = 24h)")
     parser.add_argument("--max-submissions-24h", dest="max_submissions_24h", type=int, default=1, help="Maximum HackerOne submissions permitted per rolling 24-hour window (default: 1)")

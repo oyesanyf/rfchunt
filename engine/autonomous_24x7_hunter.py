@@ -897,6 +897,11 @@ class Autonomous24x7Config:
     policy_text_override: str = ""
     min_severity: str = "high"
     max_reports_per_cycle: int = 3
+    # Local review-draft budget per cycle (Markdown + ticket rows only). Decoupled from
+    # HackerOne submissions, which stay governed by max_submissions_per_cycle/_24h and the
+    # 14-check Zero-Violation Gate. Previously max_reports_per_cycle (CLI default 5) capped
+    # local drafts too, so every repo produced exactly 5 drafts regardless of findings.
+    max_local_drafts_per_cycle: int = 50
     use_api: bool = False
     use_browser: bool = False
     include_ai_disclosure: bool = False
@@ -962,6 +967,7 @@ class Autonomous24x7Config:
         self.max_submissions_per_24h = max(1, int(self.max_submissions_per_24h or 1))
         self.max_submissions_per_cycle = max(1, int(self.max_submissions_per_cycle or 1))
         self.max_reports_per_cycle = max(1, int(self.max_reports_per_cycle or 1))
+        self.max_local_drafts_per_cycle = max(1, min(500, int(self.max_local_drafts_per_cycle or 50)))
         self.error_backoff_base_sec = max(0.0, float(self.error_backoff_base_sec))
         self.error_backoff_max_sec = max(self.error_backoff_base_sec, float(self.error_backoff_max_sec))
         self.max_consecutive_errors = max(0, int(self.max_consecutive_errors or 0))
@@ -1037,6 +1043,11 @@ class Autonomous24x7Config:
                     if u not in bucket:
                         bucket.append(u)
         self.program_repo_urls = norm_urls
+
+    @property
+    def effective_local_draft_cap(self) -> int:
+        """Per-cycle local review-draft ceiling (never below max_reports_per_cycle)."""
+        return max(int(self.max_reports_per_cycle), int(self.max_local_drafts_per_cycle))
 
     @property
     def effective_violation_cooldown_sec(self) -> float:
@@ -5495,13 +5506,13 @@ class Autonomous24x7Hunter:
                     )
                 )
 
-            remaining_slots = max(0, int(self.config.max_reports_per_cycle) - len(staged_map))
+            remaining_slots = max(0, int(self.config.effective_local_draft_cap) - len(staged_map))
             if remaining_slots <= 0:
                 # Never allow earlier UNRESOLVED static drafts to starve a newly discovered PROVEN_RUNTIME exploit!
                 batch_items = [tup for tup in batch_items if _is_runtime_proven(tup[0])]
                 if not batch_items:
                     return []
-                eff_max_reports = max(1, int(self.config.max_reports_per_cycle))
+                eff_max_reports = max(1, int(self.config.effective_local_draft_cap))
             else:
                 eff_max_reports = remaining_slots
 
@@ -6875,7 +6886,7 @@ class Autonomous24x7Hunter:
                             remaining_porting.append(f_cand)
 
                     if remaining_porting:
-                        rem_slots = max(0, int(self.config.max_reports_per_cycle) - len(candidate_drafts))
+                        rem_slots = max(0, int(self.config.effective_local_draft_cap) - len(candidate_drafts))
                         if rem_slots <= 0:
                             remaining_porting = [
                                 item
@@ -6890,7 +6901,7 @@ class Autonomous24x7Hunter:
                                     )
                                 )
                             ]
-                        eff_phase4_max = rem_slots if rem_slots > 0 else max(1, int(self.config.max_reports_per_cycle))
+                        eff_phase4_max = rem_slots if rem_slots > 0 else max(1, int(self.config.effective_local_draft_cap))
 
                     if remaining_porting:
                         eff_save_site_draft = bool(

@@ -731,3 +731,70 @@ def test_get_git_head_sha_pure_python_zero_subprocess(
     (r3 / ".git").mkdir(parents=True)
     (r3 / ".git" / "HEAD").write_text(sha_c.upper() + "\n", encoding="utf-8")
     assert _get_git_head_sha(r3) == sha_c
+
+
+def test_local_draft_budget_decoupled_from_submission_cap(tmp_path: Path) -> None:
+    """Regression: max_reports_per_cycle=5 previously truncated every repo to exactly 5 local drafts."""
+    targets_root = tmp_path / "targets"
+    repo = targets_root / "aws_vdp" / "s2n-tls"
+    repo.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    n_findings = 12
+    for i in range(n_findings):
+        (repo / f"handler_{i}.py").write_text(
+            "def handler(user_input: str) -> str:\n    return user_input\n",
+            encoding="utf-8",
+        )
+
+    def fake_repo_scan(*, repo: str, program_handle: str, **kwargs: Any) -> Dict[str, Any]:
+        return {
+            "verified_exploits": [
+                _make_clean_runtime_finding(
+                    rule_id=f"RFCHUNT-BUDGET-{i:03d}",
+                    file_path=str(Path(repo) / f"handler_{i}.py"),
+                    line_number=1,
+                    title=f"Verified remote auth bypass variant {i} in {program_handle}",
+                )
+                for i in range(n_findings)
+            ],
+            "deterministic_static_findings": [],
+        }
+
+    def _run(max_local: int, out_name: str) -> Dict[str, Any]:
+        cfg = Autonomous24x7Config(
+            output_dir=str(tmp_path / f"{out_name}_auto"),
+            hackerone_output_dir=str(tmp_path / f"{out_name}_h1"),
+            programs=["aws_vdp"],
+            targets_dir=str(targets_root),
+            max_reports_per_cycle=5,
+            max_local_drafts_per_cycle=max_local,
+            submission_mode="draft_only",
+            eager_drafts=True,
+            enable_auto_triage=False,
+            enable_rea=False,
+            enable_har_llm=False,
+            enable_deep_audit=False,
+            enable_poe_local_fallback=False,
+            max_cycles=1,
+            cycle_interval_sec=0.0,
+            heartbeat_interval_sec=0.0,
+            dry_run=False,
+        )
+        assert cfg.effective_local_draft_cap == max(5, max_local)
+        hunter = Autonomous24x7Hunter(
+            cfg,
+            rl_sync_fn=lambda **kw: {"status": "clean", "outcomes": [], "priors": {}},
+            repo_scan_fn=fake_repo_scan,
+            clock_fn=lambda: 1_796_730_000.0,
+        )
+        return hunter.run_once()
+
+    res_big = _run(50, "big")
+    assert res_big["status"] == "completed"
+    assert res_big["submitted_count"] == 0
+    assert len(res_big["draft_files_created"]) > 5
+    assert len(res_big["draft_files_created"]) == n_findings
+
+    # Lower local budget below max_reports_per_cycle never drops under the legacy floor of 5
+    res_small = _run(2, "small")
+    assert len(res_small["draft_files_created"]) == 5
