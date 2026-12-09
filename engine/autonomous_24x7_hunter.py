@@ -69,7 +69,7 @@ from engine.draft_triager import (
 )
 from engine.epistemic_state import EpistemicStatus
 from engine.fast_poe_escalator import escalate_candidates_fast
-from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+from engine.gmail_h1_rl_ingester import load_live_gmail_rl_priors, run_pre_hunt_h1_email_rl_sync
 from engine.hackerone_porter import (
     HackerOneAutonomousRunner,
     HackerOneCampaign,
@@ -3055,6 +3055,14 @@ class Autonomous24x7Hunter:
         eff_signal = self._get_effective_researcher_signal()
         t_root = Path(str(self.config.targets_dir).strip()) if self.config.targets_dir else None
 
+        rl_priors = load_live_gmail_rl_priors(self.output_dir.parent)
+        raw_rl_stats = rl_priors.get("program_stats") if isinstance(rl_priors.get("program_stats"), dict) else {}
+        rl_prog_stats: Dict[str, Dict[str, Any]] = {}
+        for raw_pk, raw_pv in raw_rl_stats.items():
+            norm_pk = _normalize_program_handle(raw_pk)
+            if norm_pk and isinstance(raw_pv, dict):
+                rl_prog_stats[norm_pk] = raw_pv
+
         candidates: Dict[str, Dict[str, Any]] = {}
 
         def _register_candidate(
@@ -3085,10 +3093,20 @@ class Autonomous24x7Hunter:
             )
             prev = candidates.get(h)
             merged_repos = list(self._discovered_program_repo_urls.get(h, []))
+            ps = rl_prog_stats.get(h) or {}
+            rl_pos = int(ps.get("positive", 0) or 0)
+            rl_dup = int(ps.get("duplicate", 0) or 0)
+            rl_inf = int(ps.get("informative", 0) or 0)
+            rl_na = int(ps.get("not_applicable", 0) or 0)
+            valid_dup_bonus = (1.2 * rl_dup) if rl_inf == 0 else (0.4 * rl_dup)
+            rl_score = (3.0 * rl_pos) + valid_dup_bonus - (1.5 * rl_inf) - (3.0 * rl_na)
+            rl_demoted = bool(rl_inf >= 3 and rl_pos == 0 and rl_dup == 0)
             entry = {
                 "handle": h,
                 "has_local_dir": has_local_dir,
                 "has_repos": bool(merged_repos),
+                "rl_demoted": rl_demoted,
+                "rl_score": rl_score,
                 "offers_bounties": bool(offers_bounties or (prev["offers_bounties"] if prev else False)),
                 "response_efficiency": (
                     float(response_efficiency)
@@ -3194,8 +3212,10 @@ class Autonomous24x7Hunter:
         ranked = sorted(
             candidates.values(),
             key=lambda item: (
+                0 if item.get("rl_demoted") else 1,
                 1 if item["has_local_dir"] else 0,
                 1 if item["has_repos"] else 0,
+                round(float(item.get("rl_score", 0.0)), 2),
                 1 if item["offers_bounties"] else 0,
                 float(item["response_efficiency"]),
                 -float(item["first_response_hours"]),

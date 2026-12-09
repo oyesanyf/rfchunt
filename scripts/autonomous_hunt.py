@@ -943,6 +943,56 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 target_repo_slug_by_path[str(repo_dir.resolve())] = item["repo"]
                 targets_to_audit.append((item["program"], repo_dir))
 
+    # Fallback: auto-discover local unlocked target repos under `--targets-dir` (or sibling `targets/`)
+    # when no explicit `--target`/`--repo`/`--clone-unlocked` targets were provided so scheduled or
+    # standalone runs never spin with `targets_audited: []`.
+    if not targets_to_audit and not args.embedded:
+        raw_tdir = getattr(args, "targets_dir", None)
+        cand_tdir = Path(raw_tdir).resolve() if raw_tdir else (RFCHUNT_ROOT.parent / "targets").resolve()
+        if cand_tdir.is_dir():
+            rl_demoted_programs: set[str] = set()
+            try:
+                from engine.gmail_h1_rl_ingester import load_live_gmail_rl_priors
+
+                priors = load_live_gmail_rl_priors(RFCHUNT_ROOT / "reports")
+                for pk, pv in (priors.get("program_stats") or {}).items():
+                    if (
+                        isinstance(pv, dict)
+                        and int(pv.get("informative", 0) or 0) >= 3
+                        and int(pv.get("positive", 0) or 0) == 0
+                        and int(pv.get("duplicate", 0) or 0) == 0
+                    ):
+                        rl_demoted_programs.add(str(pk).strip().lower())
+            except Exception:
+                pass
+
+            discovered_local: list[tuple[int, str, Path]] = []
+            for prog_dir in sorted(cand_tdir.iterdir()):
+                if not prog_dir.is_dir() or prog_dir.name.startswith("."):
+                    continue
+                prog_name = prog_dir.name.strip().lower()
+                if not _HANDLE_RE.match(prog_name):
+                    continue
+                eligible, _elig_r = check_program_eligibility(
+                    prog_name,
+                    eligibility_db_path=args.eligibility_db,
+                    allow_blocked=args.allow_blocked,
+                )
+                if not eligible:
+                    continue
+                priority = 1 if prog_name in rl_demoted_programs else 0
+                if (prog_dir / ".git").exists():
+                    discovered_local.append((priority, prog_name, prog_dir.resolve()))
+                else:
+                    for sub_repo in sorted(prog_dir.iterdir()):
+                        if sub_repo.is_dir() and not sub_repo.name.startswith(".") and (sub_repo / ".git").exists():
+                            discovered_local.append((priority, prog_name, sub_repo.resolve()))
+
+            discovered_local.sort(key=lambda item: (item[0], item[1], item[2].name.lower()))
+            local_budget = max(1, int(args.max_repos))
+            for _prio, prog_name, repo_path in discovered_local[:local_budget]:
+                targets_to_audit.append((prog_name, repo_path))
+
     # Stage 2 & Stage 3: Fast 3-Stage OODA + Exhaustive Multi-Engine Ensemble Audit per eligible target
     per_target_results: list[dict[str, Any]] = []
     blackboard_db = str(Path(args.blackboard_db).resolve()) if args.blackboard_db else str(out_root / "blackboard.sqlite3")
@@ -1551,6 +1601,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Local target repository directory to audit (repeatable).",
+    )
+    p.add_argument(
+        "--targets-dir",
+        dest="targets_dir",
+        default=None,
+        help="Root directory of `<program>/<repo>` local clones to auto-discover unlocked targets from (defaults to sibling `targets/` when no --target/--repo is passed).",
     )
     p.add_argument(
         "--program",

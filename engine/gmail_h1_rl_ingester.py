@@ -361,7 +361,7 @@ def classify_h1_email_outcome(subject: str, body: str, snippet: str = "") -> Tup
         outcome = "informative"
     elif re.search(r"\b(?:closed\s+(?:(?:your\s+)?report[^\n]*?)?as\s+resolved|changed\s+the\s+state[^\n]*?to\s+resolved)\b", low):
         outcome = "resolved"
-    elif re.search(r"\b(?:changed\s+the\s+state[^\n]*?to\s+triaged|triaged\s+your\s+report|status\s+changed\s+to\s+triaged)\b", low):
+    elif re.search(r"\b(?:changed\s+the\s+state[^\n]*?to\s+triaged|triaged\s+your\s+report|has\s+been\s+triaged|status\s+changed\s+to\s+triaged)\b", low):
         outcome = "triaged"
     elif re.search(r"\b(?:changed\s+the\s+state[^\n]*?to\s+needs\s+more\s+info|needs\s+more\s+info|requested\s+more\s+information\s+about\s+your\s+report)\b", low):
         outcome = "needs_more_info"
@@ -1126,15 +1126,240 @@ def fetch_hackerone_emails_from_local_path(
     return [], f"Unable to read mail path: {p}"
 
 
+def fetch_hackerone_outcomes_via_api(
+    *,
+    max_messages: int = 50,
+    timeout_sec: float = 20.0,
+    workspace_root: Optional[Union[str, Path]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Zero-plugin, strictly READ-ONLY fallback using the official HackerOne Hacker API v1
+    (`GET https://api.hackerone.com/v1/hackers/me/reports`).
+
+    When the Antigravity `gmail` plugin is unavailable (e.g., standalone CLI, headless CI,
+    or unauthenticated subprocess), pulls the researcher's own submitted report states
+    (`triaged`, `resolved`, `duplicate`, `informative`, `not-applicable`, `spam`, bounty awards)
+    directly from HackerOne using `HACKERONE_API_USERNAME` + `HACKERONE_API_TOKEN` and
+    normalizes them into `parse_gmail_h1_message()`-compatible dicts.
+    """
+    load_env_file_defaults()
+    try:
+        from engine.hackerone_porter import HackerOneApiClient
+    except Exception as exc:
+        return [], f"HackerOneApiClient unavailable: {exc}"
+
+    client = HackerOneApiClient(
+        workspace_root=Path(workspace_root) if workspace_root else REPO_ROOT,
+        timeout_sec=max(5.0, float(timeout_sec or 20.0)),
+    )
+    if not client.has_credentials:
+        return [], "HackerOne API credentials not configured (HACKERONE_API_USERNAME / HACKERONE_API_TOKEN)."
+
+    safe_max = max(1, min(100, int(max_messages or 50)))
+    page_size = min(100, max(25, safe_max))
+    collected: List[Dict[str, Any]] = []
+    page_num = 1
+
+    state_phrase_map: Dict[str, str] = {
+        "triaged": "changed the state to triaged (triaged your report)",
+        "resolved": "closed your report as resolved",
+        "duplicate": "closed your report as duplicate",
+        "informative": "closed your report as informative",
+        "not-applicable": "closed your report as not applicable",
+        "not_applicable": "closed your report as not applicable",
+        "spam": "closed your report as spam",
+        "needs-more-info": "needs more info",
+        "new": "report submitted",
+    }
+
+    try:
+        while len(collected) < safe_max and page_num <= 4:
+            data = client._request_json(
+                f"hackers/me/reports?page[size]={page_size}&page[number]={page_num}",
+                method="GET",
+            )
+            items = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                if len(collected) >= safe_max:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                rep_id = str(item.get("id") or "").strip()
+                attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+                rels = item.get("relationships") if isinstance(item.get("relationships"), dict) else {}
+                prog_rel = (rels.get("program") or {}).get("data") if isinstance(rels.get("program"), dict) else {}
+                prog_attrs = prog_rel.get("attributes") if isinstance(prog_rel, dict) and isinstance(prog_rel.get("attributes"), dict) else {}
+                prog_handle = str(
+                    prog_attrs.get("handle")
+                    or attrs.get("program_handle")
+                    or "HackerOne"
+                ).strip() or "HackerOne"
+
+                title = str(attrs.get("title") or f"Report #{rep_id}").strip()
+                raw_state = str(attrs.get("state") or "new").strip().lower()
+                bounty_awarded_at = str(attrs.get("bounty_awarded_at") or "").strip()
+                bounty_total = 0.0
+                bounties_rel = (rels.get("bounties") or {}).get("data") if isinstance(rels.get("bounties"), dict) else None
+                if isinstance(bounties_rel, list):
+                    for b in bounties_rel:
+                        if isinstance(b, dict):
+                            b_attrs = b.get("attributes") if isinstance(b.get("attributes"), dict) else {}
+                            try:
+                                bounty_total += float(b_attrs.get("amount") or 0.0)
+                            except (TypeError, ValueError):
+                                pass
+
+                phrase = state_phrase_map.get(raw_state, f"status update: {raw_state}")
+                if bounty_total > 0.0:
+                    phrase = f"awarded a bounty of ${bounty_total:.2f}; {phrase}"
+                elif bounty_awarded_at:
+                    phrase = f"bounty awarded; {phrase}"
+
+                ts_str = str(
+                    attrs.get("closed_at")
+                    or attrs.get("bounty_awarded_at")
+                    or attrs.get("triaged_at")
+                    or attrs.get("created_at")
+                    or ""
+                ).strip()
+                internal_ms = 0
+                if ts_str:
+                    try:
+                        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        internal_ms = int(dt.timestamp() * 1000)
+                    except Exception:
+                        internal_ms = 0
+
+                msg_id = f"h1api_{rep_id}_{raw_state}_{int(round(bounty_total))}" if rep_id else f"h1api_{len(collected)}"
+                subj = f"[{prog_handle}] #{rep_id}: {title}" if rep_id else f"[{prog_handle}] {title}"
+                collected.append(
+                    {
+                        "id": msg_id,
+                        "threadId": f"h1api_thread_{rep_id or len(collected)}",
+                        "internalDate": str(internal_ms),
+                        "snippet": f"HackerOne API state={raw_state}: {phrase}",
+                        "payload": {
+                            "headers": [
+                                {"name": "From", "value": "no-reply@hackerone.com"},
+                                {"name": "Subject", "value": subj},
+                                {"name": "Date", "value": ts_str},
+                            ],
+                            "body": {"data": _encode_b64url(f"{subj}\n{phrase}")},
+                        },
+                    }
+                )
+            if len(items) < page_size:
+                break
+            page_num += 1
+        return collected, None
+    except Exception as exc:
+        return [], f"HackerOne Hacker API v1 read-only outcome fallback failed: {exc}"
+
+
+def fetch_hackerone_outcomes_from_local_ticket_db(
+    ticket_store_db_path: Optional[Union[str, Path]] = None,
+    *,
+    reports_dir: Union[str, Path] = "reports",
+    max_messages: int = 50,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Zero-network, zero-plugin fallback reading terminal HackerOne outcomes already recorded
+    in local SQLite `hackerone_tickets.db` (`triaged`, `resolved`, `duplicate`, `informative`,
+    `not_applicable`, `spam`).
+    """
+    db_p = (
+        Path(ticket_store_db_path)
+        if ticket_store_db_path
+        else (Path(reports_dir) / "hackerone" / "hackerone_tickets.db")
+    )
+    if not db_p.is_file():
+        return [], f"Local ticket store not found: {db_p}"
+
+    terminal_map: Dict[str, str] = {
+        "triaged": "changed the state to triaged (triaged your report)",
+        "resolved": "closed your report as resolved",
+        "duplicate": "closed your report as duplicate",
+        "informative": "closed your report as informative",
+        "not_applicable": "closed your report as not applicable",
+        "spam": "closed your report as spam",
+    }
+    safe_max = max(1, min(100, int(max_messages or 50)))
+    try:
+        from engine.hackerone_porter import HackerOneTicketStore
+
+        store = HackerOneTicketStore(db_path=db_p)
+        tickets = store.list_tickets(limit=500)
+        out: List[Dict[str, Any]] = []
+        for t in tickets:
+            if len(out) >= safe_max:
+                break
+            st = str(t.get("state") or "").strip().lower()
+            if st not in terminal_map:
+                continue
+            prog = str(t.get("program_handle") or "HackerOne").strip() or "HackerOne"
+            rid = str(t.get("remote_report_id") or "").lstrip("#").strip()
+            did = str(t.get("draft_id") or "").strip()
+            title = str(t.get("title") or did or "Local Ticket").strip()
+            bounty_usd = float(t.get("bounty_amount_usd") or 0.0)
+            phrase = terminal_map[st]
+            if bounty_usd > 0.0:
+                phrase = f"awarded a bounty of ${bounty_usd:.2f}; {phrase}"
+            notes = str(t.get("notes") or "").strip()
+            body = f"{phrase}. {notes}".strip()
+            ref = f"#{rid}" if rid else did
+            out.append(
+                {
+                    "id": f"h1db_{did or rid}_{st}",
+                    "threadId": f"h1db_thread_{rid or did}",
+                    "internalDate": "0",
+                    "snippet": body[:200],
+                    "payload": {
+                        "headers": [
+                            {"name": "From", "value": "no-reply@hackerone.com"},
+                            {"name": "Subject", "value": f"[{prog}] {ref}: {title}"},
+                            {"name": "Date", "value": str(t.get("updated_at") or "")},
+                        ],
+                        "body": {"data": _encode_b64url(body)},
+                    },
+                }
+            )
+        if not out:
+            return [], "No terminal HackerOne outcomes recorded in local ticket store yet."
+        return out, None
+    except Exception as exc:
+        return [], f"Local ticket store outcome fallback failed: {exc}"
+
+
 def get_available_email_rl_backends(
     *,
     standalone: Optional[bool] = None,
     mail_path: Optional[Union[str, Path]] = None,
     token_file: Optional[Union[str, Path]] = None,
+    reports_dir: Union[str, Path] = "reports",
 ) -> Dict[str, Any]:
-    """Reports all available read-only HackerOne email RL transports (zero Antigravity required)."""
+    """Reports all available read-only HackerOne outcome/email RL transports (zero Antigravity required)."""
     load_env_file_defaults()
     strict_standalone = is_standalone_mode(standalone)
+
+    rep_dir = Path(reports_dir) if reports_dir else Path("reports")
+    env_mail_path = os.environ.get("RFCHUNT_MAIL_ARCHIVE_PATH", "").strip()
+    drop_dir = rep_dir / "rl_calibration" / "mail_drop"
+    drop_has_files = bool(
+        drop_dir.is_dir()
+        and any(f.is_file() and f.suffix.lower() in (".eml", ".mbox", ".json", ".jsonl") for f in drop_dir.iterdir())
+    )
+    resolved_local_path = (
+        Path(mail_path)
+        if mail_path and Path(mail_path).exists()
+        else (
+            Path(env_mail_path)
+            if env_mail_path and Path(env_mail_path).exists()
+            else (drop_dir if drop_has_files else None)
+        )
+    )
+    local_path_ready = resolved_local_path is not None
 
     imap_ready = bool(os.environ.get("RFCHUNT_IMAP_USER") and os.environ.get("RFCHUNT_IMAP_PASSWORD"))
     bundle = _load_gmail_api_token_bundle(token_file=token_file)
@@ -1142,9 +1367,21 @@ def get_available_email_rl_backends(
         bundle.get("access_token")
         or (bundle.get("refresh_token") and bundle.get("client_id") and bundle.get("client_secret"))
     )
-    local_path_ready = bool(mail_path and Path(mail_path).exists())
     gmail_cli_bin = "" if strict_standalone else find_gmail_cli_executable()
     gmail_cli_ready = bool(gmail_cli_bin)
+
+    h1_api_ready = False
+    try:
+        from engine.hackerone_porter import HackerOneApiClient
+
+        h1_api_ready = HackerOneApiClient(workspace_root=REPO_ROOT).has_credentials
+    except Exception:
+        h1_api_ready = bool(os.environ.get("HACKERONE_API_USERNAME") and os.environ.get("HACKERONE_API_TOKEN"))
+
+    cached_priors = load_live_gmail_rl_priors(rep_dir)
+    cached_state_ready = bool(
+        cached_priors.get("available") and int(cached_priors.get("total_events_ingested", 0) or 0) > 0
+    )
 
     recommended = (
         "local_archive"
@@ -1155,7 +1392,15 @@ def get_available_email_rl_backends(
             else (
                 "gmail_api"
                 if gmail_api_ready
-                else ("gmail_cli" if gmail_cli_ready else "local_archive_or_imap_setup_needed")
+                else (
+                    "gmail_cli"
+                    if gmail_cli_ready
+                    else (
+                        "hackerone_api"
+                        if h1_api_ready
+                        else ("cached_rl_state" if cached_state_ready else "local_archive_or_imap_setup_needed")
+                    )
+                )
             )
         )
     )
@@ -1164,6 +1409,15 @@ def get_available_email_rl_backends(
         "standalone_mode": strict_standalone,
         "recommended_source": recommended,
         "backends": {
+            "local_mbox_eml": {
+                "ready": True,
+                "path_provided": local_path_ready,
+                "resolved_path": str(resolved_local_path) if resolved_local_path else "",
+                "mail_drop_dir": str(drop_dir),
+                "offline_capable": True,
+                "supported_formats": [".mbox", ".eml", ".json", ".jsonl"],
+                "usage": "rfchunt --art-sync-gmail --art-mail-path <archive.mbox|dir>",
+            },
             "imap": {
                 "ready": imap_ready,
                 "readonly_enforced": "IMAP EXAMINE (select readonly=True) + BODY.PEEK[]",
@@ -1177,17 +1431,22 @@ def get_available_email_rl_backends(
                 "token_file": bundle.get("_token_file", str(DEFAULT_STANDALONE_GMAIL_TOKEN_PATH)),
                 "setup_command": "rfchunt --art-gmail-auth --art-gmail-client-secrets <client_secret.json>",
             },
-            "local_mbox_eml": {
-                "ready": True,
-                "path_provided": local_path_ready,
-                "offline_capable": True,
-                "supported_formats": [".mbox", ".eml", ".json", ".jsonl"],
-                "usage": "rfchunt --art-sync-gmail --art-mail-path <archive.mbox|dir>",
-            },
             "gmail_cli_plugin": {
                 "ready": gmail_cli_ready,
                 "disabled_by_standalone_mode": strict_standalone,
                 "optional_only": True,
+            },
+            "hackerone_api_fallback": {
+                "ready": h1_api_ready,
+                "readonly_enforced": "GET https://api.hackerone.com/v1/hackers/me/reports",
+                "requires_gmail_plugin": False,
+                "env_vars": ["HACKERONE_API_USERNAME", "HACKERONE_API_TOKEN"],
+            },
+            "cached_rl_state": {
+                "ready": cached_state_ready,
+                "state_path": str(rep_dir / "rl_calibration" / "gmail_h1_rl_state.json"),
+                "total_events_ingested": int(cached_priors.get("total_events_ingested", 0) or 0),
+                "offline_capable": True,
             },
         },
     }
@@ -1390,6 +1649,16 @@ class GmailHackerOneRLFeedbackEngine:
                     token_file=token_file,
                 )
                 source_mode = "gmail_rest_api_readonly"
+            elif chosen_source == "hackerone_api":
+                raw_msgs, fetch_err = fetch_hackerone_outcomes_via_api(max_messages=max_messages)
+                source_mode = "hackerone_api_readonly_fallback"
+            elif chosen_source == "local_db":
+                raw_msgs, fetch_err = fetch_hackerone_outcomes_from_local_ticket_db(
+                    ticket_store_db_path=ticket_store_db_path,
+                    reports_dir=self.reports_dir,
+                    max_messages=max_messages,
+                )
+                source_mode = "local_ticket_db_fallback"
             elif chosen_source == "gmail_cli":
                 if strict_standalone:
                     return {
@@ -1397,7 +1666,8 @@ class GmailHackerOneRLFeedbackEngine:
                         "source_mode": "gmail_cli_blocked_standalone",
                         "error": (
                             "gmail_cli plugin transport is disabled in --standalone / RFCHUNT_STANDALONE=1 mode. "
-                            "Use --art-mail-source imap, --art-mail-source gmail_api, or --art-mail-path <archive.mbox>."
+                            "Use --art-mail-source imap, --art-mail-source gmail_api, --art-mail-source hackerone_api, "
+                            "or --art-mail-path <archive.mbox>."
                         ),
                         "events_parsed": 0,
                         "new_events_ingested": 0,
@@ -1407,38 +1677,96 @@ class GmailHackerOneRLFeedbackEngine:
                 raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages)
                 source_mode = "gmail_cli_readonly"
             else:
-                # Auto mode: prefer standalone transports (IMAP -> Gmail REST API -> optional gmail_cli)
+                # Auto cascading multi-transport fallback (zero plugin required!):
+                #   1. Local archive / mail_drop dir (`RFCHUNT_MAIL_ARCHIVE_PATH` or `reports/rl_calibration/mail_drop/`)
+                #   2. Standalone IMAP4_SSL (EXAMINE + BODY.PEEK[])
+                #   3. Standalone Gmail REST API v1 (`gmail.readonly`)
+                #   4. Optional Antigravity `gmail` plugin CLI (cascades cleanly if unavailable or unauthenticated!)
+                #   5. Official HackerOne Hacker API v1 (`GET /v1/hackers/me/reports`) — zero email plugin needed!
+                #   6. Local SQLite `hackerone_tickets.db` terminal outcomes (offline zero-credential fallback)
                 avail = get_available_email_rl_backends(
                     standalone=strict_standalone,
                     mail_path=mail_path,
                     token_file=token_file,
+                    reports_dir=self.reports_dir,
                 )
                 backends = avail.get("backends") or {}
-                if (backends.get("imap") or {}).get("ready"):
-                    raw_msgs, fetch_err = fetch_hackerone_emails_via_imap(max_messages=max_messages)
-                    source_mode = "imap_readonly"
-                elif (backends.get("gmail_api") or {}).get("ready"):
-                    raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_api(
-                        query=query,
+                attempted_transports: List[Dict[str, str]] = []
+                raw_msgs = []
+                fetch_err = None
+                source_mode = "standalone_unconfigured"
+
+                def _try_transport(mode_name: str, fn: Any) -> bool:
+                    nonlocal raw_msgs, fetch_err, source_mode
+                    msgs, err = fn()
+                    if msgs or not err:
+                        raw_msgs = list(msgs or [])
+                        fetch_err = None
+                        source_mode = mode_name
+                        attempted_transports.append({"transport": mode_name, "status": "ok", "count": str(len(raw_msgs))})
+                        return True
+                    attempted_transports.append({"transport": mode_name, "status": "fallback", "reason": str(err)[:180]})
+                    fetch_err = err
+                    source_mode = mode_name
+                    return False
+
+                resolved_local = str((backends.get("local_mbox_eml") or {}).get("resolved_path") or "").strip()
+                succeeded = False
+                if resolved_local:
+                    succeeded = _try_transport(
+                        "local_archive_readonly",
+                        lambda: fetch_hackerone_emails_from_local_path(resolved_local, max_messages=max_messages),
+                    )
+                if not succeeded and (backends.get("imap") or {}).get("ready"):
+                    succeeded = _try_transport(
+                        "imap_readonly",
+                        lambda: fetch_hackerone_emails_via_imap(max_messages=max_messages),
+                    )
+                if not succeeded and (backends.get("gmail_api") or {}).get("ready"):
+                    succeeded = _try_transport(
+                        "gmail_rest_api_readonly",
+                        lambda: fetch_hackerone_emails_via_gmail_api(
+                            query=query,
+                            max_messages=max_messages,
+                            token_file=token_file,
+                        ),
+                    )
+                if not succeeded and not strict_standalone and (backends.get("gmail_cli_plugin") or {}).get("ready"):
+                    succeeded = _try_transport(
+                        "gmail_cli_readonly",
+                        lambda: fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages),
+                    )
+                if not succeeded and (backends.get("hackerone_api_fallback") or {}).get("ready"):
+                    succeeded = _try_transport(
+                        "hackerone_api_readonly_fallback",
+                        lambda: fetch_hackerone_outcomes_via_api(max_messages=max_messages),
+                    )
+                if not succeeded:
+                    db_msgs, db_err = fetch_hackerone_outcomes_from_local_ticket_db(
+                        ticket_store_db_path=ticket_store_db_path,
+                        reports_dir=self.reports_dir,
                         max_messages=max_messages,
-                        token_file=token_file,
                     )
-                    source_mode = "gmail_rest_api_readonly"
-                elif not strict_standalone and (backends.get("gmail_cli_plugin") or {}).get("ready"):
-                    raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages)
-                    source_mode = "gmail_cli_readonly"
-                else:
-                    raw_msgs = []
+                    if db_msgs:
+                        raw_msgs = db_msgs
+                        fetch_err = None
+                        source_mode = "local_ticket_db_fallback"
+                        attempted_transports.append({"transport": "local_ticket_db_fallback", "status": "ok", "count": str(len(db_msgs))})
+                        succeeded = True
+                    else:
+                        attempted_transports.append({"transport": "local_ticket_db_fallback", "status": "skipped", "reason": str(db_err or "")[:140]})
+
+                if not succeeded and not fetch_err:
                     fetch_err = (
-                        "No standalone HackerOne email RL transport configured. Choose any Antigravity-free option: "
-                        "(1) Set RFCHUNT_IMAP_USER + RFCHUNT_IMAP_PASSWORD (Gmail App Password) in .env.local; "
-                        "(2) Run `rfchunt --art-gmail-auth --art-gmail-client-secrets <client_secret.json>` for Gmail REST API; "
-                        "or (3) Pass `--art-mail-path <export.mbox|eml_dir>` for 100% offline ingestion."
+                        "No standalone HackerOne email/outcome RL transport configured. Choose any plugin-free option: "
+                        "(1) Configure HACKERONE_API_USERNAME + HACKERONE_API_TOKEN in .env.local for direct HackerOne API v1 sync; "
+                        "(2) Set RFCHUNT_IMAP_USER + RFCHUNT_IMAP_PASSWORD (Gmail App Password) in .env.local; "
+                        "(3) Run `rfchunt --art-gmail-auth --art-gmail-client-secrets <client_secret.json>` for Gmail REST API; "
+                        "or (4) Drop `.mbox`/`.eml`/`.json` exports in `reports/rl_calibration/mail_drop/` or pass `--art-mail-path`."
                     )
-                    source_mode = "standalone_unconfigured"
 
             if fetch_err and not raw_msgs:
-                return {
+                err_payload: Dict[str, Any] = {
                     "status": "error",
                     "source_mode": source_mode,
                     "error": fetch_err,
@@ -1447,6 +1775,9 @@ class GmailHackerOneRLFeedbackEngine:
                     "groups_exported": 0,
                     "trajectories_exported": 0,
                 }
+                if chosen_source == "auto":
+                    err_payload["attempted_transports"] = attempted_transports
+                return err_payload
 
         events: List[HackerOneEmailFeedbackEvent] = []
         for m in raw_msgs:
@@ -1622,10 +1953,10 @@ class GmailHackerOneRLFeedbackEngine:
 
 
 def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict[str, Any]:
-    """Reads persisted dynamic Gmail HackerOne RL calibration weights if present."""
+    """Reads persisted dynamic Gmail HackerOne RL calibration weights and per-program outcomes if present."""
     p = Path(reports_dir) / "rl_calibration" / "gmail_h1_rl_state.json"
     if not p.is_file():
-        return {"available": False, "dream_rsi_weight_adjustments": {}}
+        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         return {
@@ -1634,10 +1965,11 @@ def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict
             "total_events_ingested": int(data.get("total_events_ingested", 0)),
             "outcome_counts": data.get("outcome_counts") or {},
             "failure_tag_counts": data.get("failure_tag_counts") or {},
+            "program_stats": data.get("program_stats") or {},
             "dream_rsi_weight_adjustments": data.get("dream_rsi_weight_adjustments") or {},
         }
     except Exception:
-        return {"available": False, "dream_rsi_weight_adjustments": {}}
+        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}}
 
 
 def run_pre_hunt_h1_email_rl_sync(
@@ -1705,8 +2037,15 @@ def run_pre_hunt_h1_email_rl_sync(
                 "failure_tag_counts": cal_state.get("failure_tag_counts") or {},
                 "dream_rsi_weight_adjustments": weights,
             }
+        raw_status = str(sync_res.get("status") or "completed")
+        if (
+            raw_status == "error"
+            and priors.get("available")
+            and int(priors.get("total_events_ingested", 0) or 0) > 0
+        ):
+            raw_status = "cached_state_loaded"
         return {
-            "status": str(sync_res.get("status") or "completed"),
+            "status": raw_status,
             "source_mode": str(sync_res.get("source_mode") or mail_source),
             "read_only": True,
             "events_parsed": int(sync_res.get("events_parsed", 0) or 0),
@@ -1744,6 +2083,8 @@ __all__ = [
     "fetch_hackerone_emails_via_gmail_api",
     "fetch_hackerone_emails_via_gmail_cli",
     "fetch_hackerone_emails_via_imap",
+    "fetch_hackerone_outcomes_from_local_ticket_db",
+    "fetch_hackerone_outcomes_via_api",
     "find_gmail_cli_executable",
     "get_available_email_rl_backends",
     "load_live_gmail_rl_priors",

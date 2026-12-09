@@ -1301,7 +1301,7 @@ class ProgramEligibilityDB:
                 "anthropic",
                 100,
                 10000,
-                "github.com/anthropics/* (non-archived/non-fork), claude-code, claude-code-action, Python/TS Agent SDKs, Claude Desktop Extensions/MCP",
+                "github.com/anthropics/* (non-archived/non-fork), github.com/anthropics/claude-code, github.com/anthropics/claude-code-action, github.com/anthropics/claude-agent-sdk-python, github.com/anthropics/sandbox-runtime, github.com/anthropics/skills, github.com/anthropics/anthropic-sdk-python, github.com/anthropics/anthropic-sdk-typescript, github.com/anthropics/anthropic-sdk-go",
                 "Verified UNLOCKED on /reports/new (no Signal modal).",
             ),
             (
@@ -1350,7 +1350,7 @@ class ProgramEligibilityDB:
                 "ibm",
                 0,
                 0,
-                "VDP (Fast Signal): 71% response efficiency, 5,465 resolved, IBM Websites (*.ibm.com), IBM Tokens & Secrets, IBM Products",
+                "VDP (Fast Signal): 71% response efficiency, 5,465 resolved, IBM Websites (*.ibm.com), IBM Tokens & Secrets, IBM Products, github.com/IBM/mcp-context-forge, github.com/IBM/ibm-licensing-operator",
                 "Verified UNLOCKED VDP on /reports/new (covers IBM Products & *.ibm.com).",
             ),
             (
@@ -1364,8 +1364,8 @@ class ProgramEligibilityDB:
                 "aws_vdp",
                 0,
                 0,
-                "VDP (Fast Signal + Amazon CNA CVE/GHSA): 52% response efficiency, 658 resolved, github.com/aws/s2n-tls, github.com/aws/s2n-quic, github.com/aws/aws-sdk, github.com/aws/aws-cli, github.com/aws/aws-cdk, github.com/aws/amazon-vpc-cni-k8s, github.com/aws/amazon-ecs-cli, github.com/aws/amazon-ecs-agent, github.com/amazonlinux/amazon-linux-2023",
-                "Verified UNLOCKED VDP on /reports/new (open-source AWS repos, Reputation/Signal + CVE/GHSA).",
+                "VDP (Fast Signal + Amazon CNA CVE/GHSA): 52% response efficiency, 658 resolved, github.com/awslabs/mcp, github.com/strands-agents/sdk-python, github.com/aws/s2n-tls, github.com/aws/s2n-quic, github.com/aws/aws-sdk, github.com/aws/aws-cli, github.com/aws/aws-cdk, github.com/aws/amazon-vpc-cni-k8s, github.com/aws/amazon-ecs-cli, github.com/aws/amazon-ecs-agent, github.com/amazonlinux/amazon-linux-2023",
+                "Verified UNLOCKED VDP on /reports/new (open-source AWS AI/MCP & core repos, Reputation/Signal + CVE/GHSA).",
             ),
         )
         for handle, bmin, bmax, scope, notes in unlocked_entries:

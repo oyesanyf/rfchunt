@@ -57,11 +57,14 @@ _NON_PROD_TOOLING_SEGMENTS = frozenset(
         "__mocks__",
         "unit_tests",
         "integration_tests",
+        "generate",
+        "codegen",
+        "interop",
     }
 )
 _NON_PROD_TOOLING_SUBSTR_SEG_RX = re.compile(r"(?:^|[-_])(fuzz|fuzzing|bench|benching|benchmarks?)(?:$|[-_])", re.IGNORECASE)
 _NON_PROD_FILE_RX = re.compile(
-    r"(^generate[-_].*[-_]tests?\.[A-Za-z0-9]+$|[-_](?:bench|benching|fuzz|fuzzer)\.[A-Za-z0-9]+$)",
+    r"(^generate[-_].*[-_]tests?\.[A-Za-z0-9]+$|[-_](?:bench|benching|fuzz|fuzzer)\.[A-Za-z0-9]+$|^turmoil\.rs$)",
     re.IGNORECASE,
 )
 _DEV_CLI_PATH_RX = re.compile(r"(?:^|/)(?:cmds|cli)/dev/", re.IGNORECASE)
@@ -204,6 +207,28 @@ _GO_LOG_ERROR_LINE_RX = re.compile(
 )
 _PROTOCOL_OPCODE_APIKEY_RX = re.compile(
     r"\b(?:k|req|hdr|header|frame|msg)?\.?ApiKey\s*==\s*apiKey[A-Z][A-Za-z0-9_]*\b",
+)
+_K8S_INFRA_MANIFEST_RX = re.compile(
+    r"(?:kind\s*:\s*(?:DaemonSet|ClusterRole|ClusterRoleBinding|CustomResourceDefinition|NetworkAttachmentDefinition)|"
+    r"aws-k8s-cni|aws-k8s-multus|aws-node|vpc-cni|kube-proxy|amazon-ecs-agent|csi-node|calico-node|cilium)",
+    re.IGNORECASE,
+)
+_AI_AGENT_RUNTIME_CONTEXT_RX = re.compile(
+    r"\b(?:openai|anthropic|ollama|langchain|llamaindex|litellm|mcp_server|fastmcp|modelcontextprotocol|"
+    r"system_prompt|tool_use|agent_sandbox|llm_client|chat\.completions)\b",
+    re.IGNORECASE,
+)
+_NET_MAC_ADDR_CONTEXT_RX = re.compile(
+    r"\b(?:eni|eniwatcher|hardwareaddr|macaddr|mac_address|macaddress|netlink|eth\d+|networkinterface|subnet|vpc|ipv4)\b",
+    re.IGNORECASE,
+)
+_CRYPTO_HMAC_CONTEXT_RX = re.compile(
+    r"\b(?:hmac|sha256|sha512|sha1|blake2|poly1305|aes|gcm|signature|digest|secret_?key|api_?secret|verify_?mac|constant_?time)\b",
+    re.IGNORECASE,
+)
+_ASYNC_IO_LOOP_CONTEXT_RX = re.compile(
+    r"(?:\btokio::select!|\bpoll_read\b|\bpoll_accept\b|\bpoll_recv\b|\bctx\.Done\(\)|\brecv\(\)\.await\b|\bselect!\s*\{|\bAsyncRead\b)",
+    re.IGNORECASE,
 )
 
 
@@ -670,6 +695,169 @@ def _analyze_static_mcp_resource_doc_fp(lines: List[str], line_number: int, norm
                 "documentation handler returning static syntax/reference content with zero execution sinks."
             ),
         )
+    return False, "", ""
+
+
+def _analyze_k8s_infra_cni_manifest_fp(
+    lines: List[str],
+    line_number: int,
+    norm_path: str,
+    rule_up: str,
+) -> Tuple[bool, str, str]:
+    """
+    Refutes AI-sandbox / container-escape benchmark FPs (`ARXIV-AI-02-SANDBOX-ESCAPE-BENCH`,
+    `ARXIV-AI_SEC-2603_02277V3`, `ARXIV-APP_CO-2603_02277V3`) firing on Kubernetes CNI/CSI/host-agent
+    infrastructure manifests (e.g., `aws-k8s-multus.yaml` `kind: DaemonSet` with `privileged: true`)
+    or static non-AI config manifests with zero AI/LLM/MCP agent runtime context.
+    """
+    low_p = norm_path.lower()
+    if not low_p.endswith((".yaml", ".yml", ".json", ".toml", ".md")):
+        return False, "", ""
+    full_txt = "\n".join(lines[:400]) if lines else ""
+    if _AI_AGENT_RUNTIME_CONTEXT_RX.search(full_txt):
+        return False, "", ""
+    if _K8S_INFRA_MANIFEST_RX.search(full_txt) or _K8S_INFRA_MANIFEST_RX.search(norm_path):
+        return (
+            True,
+            "k8s_infra_cni_daemonset_by_design_fp",
+            (
+                f"`{norm_path}:{line_number}` is a Kubernetes cluster networking/host-agent infrastructure manifest "
+                f"(CNI/CSI/DaemonSet) requiring host privileges by design with zero AI/LLM agent sandbox context."
+            ),
+        )
+    if rule_up.startswith(("ARXIV-AI_SEC-", "ARXIV-APP_CO-", "ARXIV-AI-02-")) and low_p.endswith(
+        (".yaml", ".yml", ".toml", ".md")
+    ):
+        return (
+            True,
+            "arxiv_ai_rule_on_non_ai_manifest_fp",
+            (
+                f"`{norm_path}:{line_number}` is a non-AI configuration/manifest file with zero LLM/MCP/agent "
+                f"runtime imports; `{rule_up}` does not apply outside AI agent sandboxes."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_network_mac_address_fp(lines: List[str], line_number: int, norm_path: str) -> Tuple[bool, str, str]:
+    """Refutes non-constant-time secret comparison FPs when `mac` refers to a network interface MAC address (e.g., AWS ECS ENI)."""
+    if not lines:
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    win_txt = "\n".join(lines[max(0, idx - 15) : min(len(lines), idx + 10)])
+    if _CRYPTO_HMAC_CONTEXT_RX.search(win_txt):
+        return False, "", ""
+    if _NET_MAC_ADDR_CONTEXT_RX.search(win_txt) or _NET_MAC_ADDR_CONTEXT_RX.search(norm_path):
+        return (
+            True,
+            "network_mac_address_not_hmac_secret_fp",
+            (
+                f"`{norm_path}:{line_number}` compares a networking hardware MAC address (ENI/interface identifier), "
+                "not a cryptographic HMAC tag or secret credential."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_rudra_unsafe_rust_fp(
+    lines: List[str],
+    line_number: int,
+    norm_path: str,
+    title_low: str,
+) -> Tuple[bool, str, str]:
+    """
+    Refutes shallow `ARXIV-APPSEC-03-RUDRA-UNSAFE-RUST` FPs:
+      1. Post-initialization `Vec::set_len(...)` immediately followed by closing `}` / `Ok(...)`
+         with zero panicking calls, closures, or `?` unwinding sites after `set_len`.
+      2. `unsafe impl Send/Sync` handle structs whose pointer fields are strictly `*const Atomic*`
+         / `Pin<Arc<...>>` with no non-atomic `*mut` fields.
+    """
+    if not lines or not norm_path.lower().endswith(".rs"):
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    target_ln = lines[idx]
+
+    if "set_len" in title_low or ".set_len(" in target_ln:
+        after_lines = [ln.strip() for ln in lines[idx + 1 : min(len(lines), idx + 7)]]
+        code_after: List[str] = []
+        for aln in after_lines:
+            if not aln or aln.startswith("//"):
+                continue
+            code_after.append(aln)
+            if aln.startswith(("Ok(", "return ", "pub fn ", "fn ")):
+                break
+        tail_txt = "\n".join(code_after)
+        has_unwind = bool(re.search(r"(?:\?|\.unwrap\(|\.expect\(|panic!\(|unreachable!\()", tail_txt))
+        only_close_or_ok = bool(code_after) and all(
+            re.match(r"^(?:\}+|Ok\([^)]*\)|return\s+Ok\([^)]*\));?$", ln) for ln in code_after[:4]
+        )
+        if not has_unwind and only_close_or_ok:
+            return (
+                True,
+                "rudra_set_len_post_init_no_unwind_fp",
+                (
+                    f"`{norm_path}:{line_number}` invokes `set_len(...)` after buffer initialization completes "
+                    "and immediately exits the `unsafe` block without any subsequent panicking or unwinding call."
+                ),
+            )
+
+    if "send/sync" in title_low or "pub struct " in target_ln or "struct " in target_ln:
+        struct_win = "\n".join(lines[idx : min(len(lines), idx + 14)])
+        has_mut_ptr = bool(re.search(r"\*mut\b", struct_win))
+        has_atomic_ptr = bool(re.search(r"\*const\s+Atomic[A-Za-z0-9_]+", struct_win))
+        if has_atomic_ptr and not has_mut_ptr:
+            return (
+                True,
+                "rudra_atomic_pinned_handle_fp",
+                (
+                    f"`{norm_path}:{line_number}` stores only `*const Atomic*` pointers backed by atomic synchronization "
+                    "(no non-atomic `*mut` fields), refuting the unsynchronized raw-pointer data-race heuristic."
+                ),
+            )
+
+    return False, "", ""
+
+
+def _analyze_debug_assert_or_async_io_loop_fp(
+    lines: List[str],
+    line_number: int,
+    norm_path: str,
+    rule_up: str,
+) -> Tuple[bool, str, str]:
+    """
+    Routes non-boundary `INV-ELISION-DEBUG-ASSERT` and standard Tokio/Go async I/O event loops
+    (`INV-DEV-UNBOUNDED-LOOP`) to `hardening_pr_only` instead of polluting HackerOne drafts.
+    """
+    if not lines:
+        return False, "", ""
+    idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+    win_txt = "\n".join(lines[max(0, idx - 12) : min(len(lines), idx + 12)])
+
+    if "DEBUG-ASSERT" in rule_up:
+        if not _AUTH_SECURITY_BOUNDARY_RX.search(win_txt):
+            return (
+                True,
+                "internal_debug_assert_non_boundary",
+                (
+                    f"`{norm_path}:{line_number}` is an internal `debug_assert!` invariant check with zero "
+                    "authentication, authorization, or external trust-boundary enforcement."
+                ),
+            )
+
+    if "UNBOUNDED-LOOP" in rule_up:
+        low_p = norm_path.lower()
+        if _ASYNC_IO_LOOP_CONTEXT_RX.search(win_txt) or any(
+            tok in low_p for tok in ("/tokio/", "/socket/task/", "/io/turmoil")
+        ):
+            return (
+                True,
+                "async_io_event_loop_not_dos",
+                (
+                    f"`{norm_path}:{line_number}` is a standard async I/O or socket driver event loop "
+                    "(`tokio`/non-blocking poll), not an attacker-controlled synchronous spinloop DoS."
+                ),
+            )
+
     return False, "", ""
 
 
@@ -1430,6 +1618,77 @@ def triage_draft_candidate(
             return _reject(
                 TRIAGE_VERDICT_REFUTED_FP,
                 "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 19. Kubernetes CNI/CSI/DaemonSet infrastructure YAML or non-AI manifest flagged by Arxiv AI sandbox rules
+    checks_run.append("k8s_infra_cni_manifest_check")
+    if not is_runtime_proven and (
+        "SANDBOX-ESCAPE" in rule_up
+        or rule_up.startswith(("ARXIV-AI-02-", "ARXIV-AI_SEC-", "ARXIV-APP_CO-"))
+    ):
+        is_fp, r_code, r_expl = _analyze_k8s_infra_cni_manifest_fp(
+            src_lines or [], int(line_number or 1), norm_path, rule_up
+        )
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=src_verified,
+            )
+
+    # 20. Networking hardware MAC address (`eni`, `macAddr`) flagged as non-constant-time HMAC secret
+    checks_run.append("network_mac_address_check")
+    if (
+        not is_runtime_proven
+        and ("NON-CT-SECRET" in rule_up or cwe_up == "CWE-208")
+        and src_lines is not None
+    ):
+        is_fp, r_code, r_expl = _analyze_network_mac_address_fp(src_lines, int(line_number or 1), norm_path)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 21. Rudra Rust post-init `set_len` & `*const Atomic*` pinned handle FPs
+    checks_run.append("rudra_unsafe_rust_check")
+    if not is_runtime_proven and ("RUDRA" in rule_up or "UNSAFE-RUST" in rule_up) and src_lines is not None:
+        is_fp, r_code, r_expl = _analyze_rudra_unsafe_rust_fp(src_lines, int(line_number or 1), norm_path, title_low)
+        if is_fp:
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=True,
+            )
+
+    # 22. Internal non-boundary `debug_assert!` & async Tokio/Go socket event-loops -> hardening_pr_only
+    checks_run.append("debug_assert_and_async_io_loop_check")
+    if (
+        not is_runtime_proven
+        and ("DEBUG-ASSERT" in rule_up or "UNBOUNDED-LOOP" in rule_up)
+        and src_lines is not None
+    ):
+        is_hardening, r_code, r_expl = _analyze_debug_assert_or_async_io_loop_fp(
+            src_lines, int(line_number or 1), norm_path, rule_up
+        )
+        if is_hardening:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "hardening_pr_only",
                 r_code,
                 r_expl,
                 excerpt=excerpt,

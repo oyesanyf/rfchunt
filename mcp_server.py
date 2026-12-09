@@ -2216,6 +2216,7 @@ class TerminatorMCPServer:
                         "enable_auto_triage": {"type": "boolean", "default": True, "description": "Automatically triage candidates and drafts against real target source code (refutes FPs -> informative_prevented / triaged_out/)"},
                         "archive_triaged_fp_drafts": {"type": "boolean", "default": True, "description": "Losslessly archive refuted FP Markdown drafts into reports/hackerone/triaged_out/"},
                         "fast_race_mode": {"type": "boolean", "default": True, "description": "Fast deterministic race mode (<2 min/repo): skips slow 8B CPU LLM scan passes, runs diff-first audit & FastPoEEscalator"},
+                        "deep_semantic_mode": {"type": "boolean", "default": False, "description": "Enable full deep semantic auditing (disables fast_race_mode, enables --all + --ensemble + ModelFusion + local Ollama security models + adaptive depth=100)"},
                         "post_immediately_mid_cycle": {"type": "boolean", "default": True, "description": "Immediately post completed (triaged + PROVEN_RUNTIME + 0-violation) drafts mid-cycle"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
@@ -2291,6 +2292,7 @@ class TerminatorMCPServer:
                         "enable_auto_triage": {"type": "boolean", "default": True, "description": "Automatically triage candidates and drafts against real target source code (refutes FPs -> informative_prevented / triaged_out/)"},
                         "archive_triaged_fp_drafts": {"type": "boolean", "default": True, "description": "Losslessly archive refuted FP Markdown drafts into reports/hackerone/triaged_out/"},
                         "fast_race_mode": {"type": "boolean", "default": True, "description": "Fast deterministic race mode (<2 min/repo): skips slow 8B CPU LLM scan passes, runs diff-first audit & FastPoEEscalator"},
+                        "deep_semantic_mode": {"type": "boolean", "default": False, "description": "Enable full deep semantic auditing (disables fast_race_mode, enables --all + --ensemble + ModelFusion + local Ollama security models + adaptive depth=100)"},
                         "post_immediately_mid_cycle": {"type": "boolean", "default": True, "description": "Immediately post completed (triaged + PROVEN_RUNTIME + 0-violation) drafts mid-cycle"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": False},
@@ -6100,8 +6102,11 @@ class TerminatorMCPServer:
         stage_unresolved_local_drafts = bool(self._parse_strict_bool(args, "stage_unresolved_local_drafts", True))
         enable_auto_triage = bool(self._parse_strict_bool(args, "enable_auto_triage", True))
         archive_triaged_fp_drafts = bool(self._parse_strict_bool(args, "archive_triaged_fp_drafts", True))
-        fast_race_mode = bool(self._parse_strict_bool(args, "fast_race_mode", not enable_all_ensemble))
-        if enable_all_ensemble:
+        deep_semantic_mode = bool(self._parse_strict_bool(args, "deep_semantic_mode", False))
+        fast_race_mode = bool(
+            self._parse_strict_bool(args, "fast_race_mode", not (enable_all_ensemble or deep_semantic_mode))
+        )
+        if enable_all_ensemble or deep_semantic_mode:
             fast_race_mode = False
             enable_ensemble = True
         default_never_stop = bool(daemon_mode and enable_all_ensemble and max_cycles == 0)
