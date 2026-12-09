@@ -963,8 +963,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                         and int(pv.get("duplicate", 0) or 0) == 0
                     ):
                         rl_demoted_programs.add(str(pk).strip().lower())
-            except Exception:
-                pass
+            except (ImportError, OSError, ValueError):
+                rl_demoted_programs = set()
 
             discovered_local: list[tuple[int, str, Path]] = []
             for prog_dir in sorted(cand_tdir.iterdir()):
