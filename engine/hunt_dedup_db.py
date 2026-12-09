@@ -215,15 +215,46 @@ def compute_target_revision(target_dir: str | Path) -> tuple[str, str]:
         return "", ""
 
     if (p / ".git").exists():
+        # Fast pure-Python .git/HEAD resolution (zero subprocesses, zero Windows console flash)
+        try:
+            dot_git = p / ".git"
+            git_dir = dot_git if dot_git.is_dir() else None
+            if git_dir is None and dot_git.is_file():
+                raw_gd = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw_gd.lower().startswith("gitdir:"):
+                    cand = Path(raw_gd.split(":", 1)[1].strip())
+                    git_dir = cand if cand.is_absolute() else (p / cand).resolve(strict=False)
+            if git_dir is not None and (git_dir / "HEAD").is_file():
+                head_txt = (git_dir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
+                if re.fullmatch(r"[0-9a-fA-F]{40,64}", head_txt):
+                    return head_txt.lower(), ""
+                if head_txt.lower().startswith("ref:"):
+                    ref_name = head_txt.split(":", 1)[1].strip().replace("\\", "/")
+                    if ref_name and ".." not in ref_name.split("/"):
+                        ref_f = git_dir / ref_name
+                        if ref_f.is_file():
+                            r_sha = ref_f.read_text(encoding="utf-8", errors="ignore").strip()
+                            if re.fullmatch(r"[0-9a-fA-F]{40,64}", r_sha):
+                                return r_sha.lower(), ""
+                        packed = git_dir / "packed-refs"
+                        if packed.is_file():
+                            for ln in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                                parts = ln.strip().split()
+                                if len(parts) >= 2 and parts[1] == ref_name and re.fullmatch(r"[0-9a-fA-F]{40,64}", parts[0]):
+                                    return parts[0].lower(), ""
+        except OSError:
+            pass
         try:
             proc = subprocess.run(
-                ["git", "-C", str(p), "rev-parse", "HEAD"],
+                ["git", "-c", "core.fsmonitor=false", "-C", str(p), "rev-parse", "HEAD"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=8.0,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             sha = (proc.stdout or "").strip()
             if proc.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):

@@ -124,6 +124,7 @@ def install_requirements(python_exe: str) -> None:
     subprocess.check_call(
         [python_exe, "-m", "pip", "install", "-r", str(req_file), "pytest"],
         cwd=str(REPO_ROOT),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
     )
 
 
@@ -331,11 +332,13 @@ def install_go_tools() -> dict[str, Any]:
             [go_bin, "install", pkg],
             env=proc_env,
             cwd=str(REPO_ROOT),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
         )
         if proc.returncode == 0:
             installed.append(tool_name)

@@ -804,6 +804,7 @@ def probe_runtime_free_memory(*, check_gpu: Optional[bool] = None) -> RuntimeMem
             elif sys.platform == "darwin":
                 proc = subprocess.run(
                     ["vm_stat"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -811,6 +812,7 @@ def probe_runtime_free_memory(*, check_gpu: Optional[bool] = None) -> RuntimeMem
                     timeout=0.4,
                     check=False,
                     shell=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                 )
                 if proc.returncode == 0 and proc.stdout:
                     page_size = 4096

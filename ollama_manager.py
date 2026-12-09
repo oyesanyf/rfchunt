@@ -101,6 +101,7 @@ def get_total_memory_gb() -> float:
                 text=True,
                 timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             if proc.returncode == 0 and proc.stdout.strip().isdigit():
                 return float(int(proc.stdout.strip())) / (1024 ** 3)
@@ -190,6 +191,7 @@ def get_free_memory_gb() -> float:
                 errors="replace",
                 timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             if proc.returncode == 0 and proc.stdout:
                 page_size = 4096
@@ -630,6 +632,7 @@ class OllamaLifecycleManager:
                             stderr=subprocess.DEVNULL,
                             timeout=180,
                             check=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                         )
                         installed = cls.find_ollama_binary()
                         if installed:

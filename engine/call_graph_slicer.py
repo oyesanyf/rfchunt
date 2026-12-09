@@ -1836,6 +1836,7 @@ def detect_codeql(codeql_bin: Optional[str] = None, *, enabled: bool = False) ->
     try:
         proc = subprocess.run(
             [resolved, "version", "--format=terse"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1843,6 +1844,7 @@ def detect_codeql(codeql_bin: Optional[str] = None, *, enabled: bool = False) ->
             timeout=5,
             check=False,
             shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             version = proc.stdout.strip().splitlines()[0].strip()
@@ -2035,6 +2037,7 @@ def parse_codeql_bqrs_slices(
     try:
         proc = subprocess.run(
             [codeql_bin, "bqrs", "decode", "--format=json", str(bp)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2042,6 +2045,7 @@ def parse_codeql_bqrs_slices(
             timeout=30,
             check=False,
             shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
         )
     except Exception as exc:
         logger.debug("CodeQL BQRS decode failed: %s", exc)
@@ -2864,6 +2868,7 @@ class CallGraphSlicer:
                     try:
                         proc = subprocess.run(
                             cmd,
+                            stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
                             encoding="utf-8",
@@ -2871,6 +2876,7 @@ class CallGraphSlicer:
                             timeout=180,
                             check=False,
                             shell=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                         )
                         if proc.returncode == 0 and out_sarif.is_file():
                             cql_report.executed = True

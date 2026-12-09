@@ -160,14 +160,17 @@ def manage_os_schedule(ns: argparse.Namespace) -> int:
     """Installs or removes a native OS background schedule without touching Registry PATH."""
     task_name = str(ns.task_name or DEFAULT_TASK_NAME).strip()
     if os.name == "nt":
+        win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         if ns.uninstall_schedule:
             proc = subprocess.run(
                 ["schtasks", "/Delete", "/TN", task_name, "/F"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                creationflags=win_flags,
             )
             if proc.returncode == 0:
                 print(f"[OK] Removed Windows Scheduled Task '{task_name}'.")
@@ -185,7 +188,11 @@ def manage_os_schedule(ns: argparse.Namespace) -> int:
             run_flags.append("--headless-only")
         if ns.embedded:
             run_flags.append("--embedded")
-        task_cmd = f'"{sys.executable}" "{RFCHUNT_ROOT / "rfc_hunt_swarm.py"}" ' + " ".join(run_flags)
+        # Prefer windowless pythonw.exe for Windows Scheduled Tasks to avoid flashing DOS windows
+        py_exec = Path(sys.executable)
+        pyw_cand = py_exec.with_name("pythonw.exe")
+        sched_py = str(pyw_cand) if pyw_cand.is_file() else str(py_exec)
+        task_cmd = f'"{sched_py}" "{RFCHUNT_ROOT / "rfc_hunt_swarm.py"}" ' + " ".join(run_flags)
 
         create_cmd = [
             "schtasks",
@@ -206,18 +213,25 @@ def manage_os_schedule(ns: argparse.Namespace) -> int:
 
         proc = subprocess.run(
             create_cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
+            creationflags=win_flags,
         )
         if proc.returncode != 0:
             print(f"[ERROR] Failed to register schedule: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
             return int(proc.returncode)
         print(f"[OK] Scheduled '{task_name}' every {interval} minutes -> {task_cmd}")
         if ns.run_now:
-            subprocess.run(["schtasks", "/Run", "/TN", task_name], check=False)
+            subprocess.run(
+                ["schtasks", "/Run", "/TN", task_name],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                creationflags=win_flags,
+            )
             print(f"[OK] Triggered immediate run of '{task_name}'.")
         return 0
 

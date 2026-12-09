@@ -596,7 +596,13 @@ class ModelFusionAdapter:
                             kb = int(line.split()[1])
                             return kb / (1024 ** 2)
             elif sys.platform == "darwin":
-                out = subprocess.check_output(["vm_stat"], text=True, timeout=2)
+                out = subprocess.check_output(
+                    ["vm_stat"],
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+                )
                 page_size = 4096
                 m_ps = re.search(r"page size of (\d+) bytes", out)
                 if m_ps:

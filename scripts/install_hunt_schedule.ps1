@@ -25,7 +25,7 @@
 param(
     [string]$TaskName = "RFCHunt-Autonomous-Defensive-Hunt",
     [string]$RfcHuntRoot = "d:\harfile\rfchunt",
-    [string]$PythonExe = "python",
+    [string]$PythonExe = "pythonw.exe",
     [string]$TargetRepo = "",
     [string]$Program = "generic",
     [int]$IntervalMinutes = 60,
@@ -70,13 +70,21 @@ if ($Embedded) {
 $argList += @("--out", "`"$(Join-Path $RfcHuntRoot 'out\autonomous_hunt')`"")
 $arguments = $argList -join " "
 
-$action = New-ScheduledTaskAction -Execute $PythonExe -Argument $arguments -WorkingDirectory $RfcHuntRoot
+$resolvedPython = $PythonExe
+if ($PythonExe -ieq "python" -or $PythonExe -ieq "python.exe" -or $PythonExe -ieq "pythonw.exe") {
+    $pywCmd = Get-Command "pythonw.exe" -ErrorAction SilentlyContinue
+    if ($pywCmd) {
+        $resolvedPython = $pywCmd.Source
+    }
+}
+$action = New-ScheduledTaskAction -Execute $resolvedPython -Argument $arguments -WorkingDirectory $RfcHuntRoot
 $minutesClamped = [Math]::Max(5, $IntervalMinutes)
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes $minutesClamped) `
     -RepetitionDuration (New-TimeSpan -Days 3650)
 
 $settings = New-ScheduledTaskSettingsSet `
+    -Hidden `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `

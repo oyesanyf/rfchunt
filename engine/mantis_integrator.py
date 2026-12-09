@@ -2983,10 +2983,12 @@ print(json.dumps({{"canary_reached_sink": bool(canary_hits), "hits": canary_hits
                 proc = subprocess.run(
                     [sys.executable, "-I", "-S", harness_file],
                     cwd=tmpdir,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     last_line = proc.stdout.strip().splitlines()[-1]

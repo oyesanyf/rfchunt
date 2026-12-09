@@ -306,16 +306,19 @@ def run_step(
             "stderr_tail": "",
         }
     try:
+        win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
         proc = subprocess.run(
             list(cmd),
             cwd=str(cwd),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=max(5.0, float(timeout_sec)),
             check=False,
+            creationflags=win_flags,
         )
         return {
             "label": label,
@@ -551,10 +554,13 @@ def open_urls_in_chrome(urls: Sequence[str], *, dry_run: bool = False) -> dict[s
 
     if chrome_exe:
         try:
+            win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
             subprocess.Popen(
                 [chrome_exe, "--new-tab", *validated],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=win_flags,
             )
             return {"status": "opened_in_chrome", "chrome_exe": chrome_exe, "opened_urls": validated}
         except OSError:
@@ -1695,6 +1701,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    pause_sentinel = Path(str(args.out or "out/autonomous_hunt")) / ".pause_scheduled_hunt"
+    if (
+        not args.dry_run
+        and os.environ.get("RFCHUNT_IGNORE_PAUSE", "").strip() != "1"
+        and pause_sentinel.is_file()
+    ):
+        if args.json_out:
+            print(json.dumps({"status": "paused_by_sentinel", "sentinel": str(pause_sentinel)}))
+        return 0
 
     stop_requested = False
 

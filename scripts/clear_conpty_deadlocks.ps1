@@ -36,6 +36,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Continue"
 
+$repoRootForPause = Split-Path -Parent $PSScriptRoot
+$pauseSentinel = Join-Path $repoRootForPause "out\.pause_deadlock_watchdog"
+if ((Test-Path -LiteralPath $pauseSentinel) -and ($env:RFCHUNT_IGNORE_WATCHDOG_PAUSE -ne "1")) {
+    exit 0
+}
+
 function Write-WatchdogLog {
     param(
         [string]$Message,
@@ -207,8 +213,14 @@ function Invoke-DeadlockSweepCore {
 
     $allProcs = @(Get-CimInstance Win32_Process)
     $procByPid = @{}
+    $childrenByPpid = @{}
     foreach ($p in $allProcs) {
         $procByPid[[int]$p.ProcessId] = $p
+        $parentKey = [int]$p.ParentProcessId
+        if (-not $childrenByPpid.ContainsKey($parentKey)) {
+            $childrenByPpid[$parentKey] = @()
+        }
+        $childrenByPpid[$parentKey] += $p
     }
     $protectedPids = Get-ProtectedAncestorPids -ProcByPid $procByPid
     $clearedCount = 0
@@ -254,6 +266,22 @@ function Invoke-DeadlockSweepCore {
         $isNonInteractiveCmd = ($cmdLine -match "(?i)(-EncodedCommand|-Command|-NonInteractive|/c\s)")
         $isWatchdogSelf = ($cmdLine -match "(?i)clear_conpty_deadlocks\.ps1")
         if ($isWatchdogSelf) { continue }
+
+        # Never kill Antigravity IDE sidecars, plugin hosts, or MCP server launchers
+        # (e.g., `cmd.exe /c ... agy-node.cmd ... compose-preview / device-hub / main.mjs`).
+        $protectedSidecarPattern = '(?i)(agy-node\.cmd|sidecar_sdk|compose-preview|device-hub|mcp_server|main\.py["'']?\s+mcp|climcp|litert_mcp_server|raptor_mcp_server|language_server|antigravity[\\/]+(bin|resources)|\.gemini[\\/]+config[\\/]+plugins|chrome-devtools|main\.mjs)'
+        if ($cmdLine -match $protectedSidecarPattern) { continue }
+        $hasProtectedChild = $false
+        if ($childrenByPpid.ContainsKey($spid)) {
+            foreach ($child in $childrenByPpid[$spid]) {
+                $childCmd = [string]$child.CommandLine
+                if ($childCmd -match $protectedSidecarPattern) {
+                    $hasProtectedChild = $true
+                    break
+                }
+            }
+        }
+        if ($hasProtectedChild) { continue }
 
         $isAgentChild = $false
         foreach ($hint in $agentParentHints) {
