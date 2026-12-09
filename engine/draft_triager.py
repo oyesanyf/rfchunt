@@ -1273,7 +1273,39 @@ def triage_draft_candidate(
             checks_run=checks_run,
         )
 
-    # 1. Locale / i18n translation bundles (frequent AISCAN-001 / RTL unicode false positives)
+    # 1. Host-local workstation/agent skill files (e.g., `PREFLIGHT-SKILL-UNSAFE` on `~/.gemini/config/plugins/.../SKILL.md`)
+    checks_run.append("host_local_skill_and_osv_advisory_check")
+    if (
+        rule_up.startswith("PREFLIGHT-SKILL-")
+        or "localskilldiscovery" in scanner_low
+        or any(tok in low_path for tok in ("/.gemini/", "/.antigravity/", "/appdata/roaming/", "/appdata/local/"))
+    ):
+        return _reject(
+            TRIAGE_VERDICT_REFUTED_FP,
+            "informative_prevented",
+            "host_local_skill_not_target_vuln",
+            f"`{norm_path}` belongs to the local workstation/IDE environment (`{rule_id}`), not the HackerOne target repository.",
+        )
+
+    # 1b. Already-published public OSV/GHSA/CVE lockfile advisories (guaranteed Duplicate / OOS on HackerOne)
+    if (
+        not (str(epistemic_status or "").strip().upper() == EpistemicStatus.PROVEN_RUNTIME.value and bool(submission_eligible))
+        and (
+            rule_up.startswith(("OSV-GHSA-", "OSV-CVE-", "OSV-PYSEC-", "OSV-RUSTSEC-", "OSV-GO-"))
+            or "preflightosvexactversioncve" in scanner_low
+        )
+    ):
+        return _reject(
+            TRIAGE_VERDICT_HARDENING_ONLY,
+            "hardening_pr_only",
+            "known_public_osv_advisory_duplicate_risk",
+            (
+                f"`{rule_id}` is an already-published public OSV/GHSA/CVE dependency advisory (`{norm_path}`), "
+                "which is ineligible as a novel HackerOne vulnerability; route to a dependency-upgrade hardening PR."
+            ),
+        )
+
+    # 1c. Locale / i18n translation bundles (frequent AISCAN-001 / RTL unicode false positives)
     checks_run.append("path_locale_and_tooling")
     if any(seg in _LOCALE_SEGMENTS for seg in low_parts[:-1]) or _LOCALE_FILE_RX.match(filename):
         return _reject(

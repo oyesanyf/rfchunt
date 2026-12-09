@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict
 
 import pytest
 
@@ -219,6 +218,35 @@ def test_draft_triager_refutes_k8s_cni_yaml_codegen_interop_mac_and_rudra_fps(tm
     )
     assert res_loop.verdict == TRIAGE_VERDICT_HARDENING_ONLY
     assert res_loop.reason_code == "async_io_event_loop_not_dos"
+
+    # 7. Host-local IDE skill leak (`PREFLIGHT-SKILL-UNSAFE`) & known public OSV-GHSA advisories
+    res_skill = triage_draft_candidate(
+        draft_id="T-SKILL",
+        program_handle="rails",
+        rule_id="PREFLIGHT-SKILL-UNSAFE",
+        title="Unsafe Agent Skill Quarantined Before Loading: android-cli",
+        cwe="CWE-506",
+        scanner="LocalSkillDiscoveryAndSafetyGate",
+        file_path=r"C:\Users\oyesanyf\.gemini\config\plugins\android-cli-plugin\skills\SKILL.md",
+        line_number=1,
+        repo_path=repo,
+    )
+    assert res_skill.verdict == TRIAGE_VERDICT_REFUTED_FP
+    assert res_skill.reason_code == "host_local_skill_not_target_vuln"
+
+    res_osv = triage_draft_candidate(
+        draft_id="T-OSV",
+        program_handle="rails",
+        rule_id="OSV-GHSA-22h5-pq3x-2gf2",
+        title="Known Dependency Advisory GHSA-22h5-pq3x-2gf2 in RubyGems uri@0.13.1",
+        cwe="CWE-1395",
+        scanner="PreflightOSVExactVersionCVE",
+        file_path="Gemfile",
+        line_number=1,
+        repo_path=repo,
+    )
+    assert res_osv.verdict == TRIAGE_VERDICT_HARDENING_ONLY
+    assert res_osv.reason_code == "known_public_osv_advisory_duplicate_risk"
 
 
 def test_gmail_rl_preserves_cached_state_and_ranks_unlocked_programs(
