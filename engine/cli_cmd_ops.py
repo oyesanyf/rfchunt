@@ -1907,11 +1907,20 @@ def cmd_art_cli(args) -> bool:
         load_live_gmail_rl_priors,
     )
     from engine.openpipe_art_bridge import (
+        DAPOGrpoConfig,
         DreamReplayToArtExporter,
         OpenPipeArtBridge,
         _validate_art_backend_url,
         inspect_art_jsonl,
     )
+
+    art_algo = str(getattr(args, "art_algorithm", "dapo") or "dapo").strip().lower()
+    art_eps_low = float(getattr(args, "art_eps_low", 0.20) or 0.20)
+    art_eps_high = float(getattr(args, "art_eps_high", 0.28) or 0.28)
+    art_dapo_flag = bool(getattr(args, "art_dapo", False))
+    if art_dapo_flag:
+        art_algo = "dapo"
+    art_dynamic_sampling = bool(art_dapo_flag or art_algo == "dapo")
 
     out_dir = getattr(args, "output_dir", None) or "reports"
     traj_dir = Path(str(out_dir)) / "art_trajectories"
@@ -1985,9 +1994,17 @@ def cmd_art_cli(args) -> bool:
             from engine.dream_replay_pool import ReplayTreePool
 
             pool = ReplayTreePool.from_sqlite(getattr(args, "db", "terminator.db"))
+            dapo_cfg = DAPOGrpoConfig(
+                algorithm=art_algo,
+                eps_low=art_eps_low,
+                eps_high=art_eps_high,
+                dynamic_sampling=art_dynamic_sampling,
+            ).validate()
             exp_res = DreamReplayToArtExporter.export_trees_to_jsonl(
-                pool.trees,
+                pool.list_trees(),
                 getattr(args, "art_export_replay"),
+                dynamic_sampling=art_dapo_flag,
+                dapo_config=dapo_cfg,
             )
             art_out["replay_export"] = exp_res
             if not explicit_dataset:
@@ -2044,6 +2061,10 @@ def cmd_art_cli(args) -> bool:
                     sources=src_list,
                     exclude_nda=bool(getattr(args, "art_exclude_nda", False)),
                     remote_backend_url=getattr(args, "art_backend_url", None),
+                    rl_algorithm=art_algo,
+                    eps_low=art_eps_low,
+                    eps_high=art_eps_high,
+                    dynamic_sampling=art_dynamic_sampling,
                 )
                 art_out["gpu_handoff_bundle"] = bundle_res
                 if bundle_res.get("status") == "bundle_ready" and bundle_res.get("dataset_path"):
@@ -2083,6 +2104,10 @@ def cmd_art_cli(args) -> bool:
                         latest_jsonl,
                         remote_backend_url=getattr(args, "art_backend_url", None),
                         dry_run=is_dry_run,
+                        rl_algorithm=art_algo,
+                        eps_low=art_eps_low,
+                        eps_high=art_eps_high,
+                        dynamic_sampling=art_dynamic_sampling,
                     )
                     art_out["training"] = train_res
                     if train_res.get("status") == "error":

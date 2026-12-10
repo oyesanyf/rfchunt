@@ -32,7 +32,6 @@ import socket
 import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from engine.dream_policy_store import DreamPolicyStore
@@ -54,6 +53,15 @@ POLICY_ORDER: Tuple[str, ...] = (
     "Heuristic",
     "NoLearning",
     "DreamRSI_Learned",
+)
+
+NEXTGEN_POLICY_ORDER: Tuple[str, ...] = (
+    "Disabled",
+    "Random",
+    "Heuristic",
+    "NoLearning",
+    "DreamRSI_Learned",
+    "DreamRSI_NextGen",
 )
 
 BASELINE_NAMES: Tuple[str, ...] = (
@@ -281,7 +289,7 @@ class BenchmarkReport:
             "| Policy | Cumulative Reward (95% CI) | Vuln Rate / Budget (95% CI) | Noise Rate (95% CI) | Mean Vulns | Early Stops |",
             "| :--- | :--- | :--- | :--- | ---: | ---: |",
         ]
-        for pname in POLICY_ORDER:
+        for pname in NEXTGEN_POLICY_ORDER:
             m = self.policies.get(pname)
             if m is None:
                 continue
@@ -386,6 +394,20 @@ def _build_paired_comparisons(
             "beats_baseline": bool(r_ci.mean > 0.0),
             "statistically_significant": bool(r_ci.ci_low > 0.0),
         }
+    nextgen = policies.get("DreamRSI_NextGen")
+    if nextgen is not None:
+        n_ng = min(len(nextgen.episode_rewards), len(learned.episode_rewards))
+        ng_deltas = [nextgen.episode_rewards[i] - learned.episode_rewards[i] for i in range(n_ng)]
+        ng_v = [nextgen.episode_vuln_rates[i] - learned.episode_vuln_rates[i] for i in range(n_ng)]
+        ng_n = [nextgen.episode_noise_rates[i] - learned.episode_noise_rates[i] for i in range(n_ng)]
+        ng_r_ci = compute_confidence_interval(ng_deltas)
+        out["NextGen_vs_DreamRSI_Learned"] = {
+            "reward_delta": ng_r_ci.to_dict(),
+            "vuln_rate_delta": compute_confidence_interval(ng_v).to_dict(),
+            "noise_rate_delta": compute_confidence_interval(ng_n).to_dict(),
+            "beats_baseline": bool(ng_r_ci.mean >= 0.0),
+            "statistically_significant": bool(ng_r_ci.ci_low > 0.0),
+        }
     return out
 
 
@@ -404,6 +426,8 @@ def run_replay_benchmark(
     val_ratio: float = 0.25,
     stack_profile: Optional[str] = None,
     learned_policy: Optional[DreamPolicy] = None,
+    include_nextgen: bool = False,
+    nextgen_policy: Optional[DreamPolicy] = None,
 ) -> BenchmarkReport:
     """
     Runs the standardized 5-policy empirical RL benchmark strictly offline over
@@ -481,6 +505,31 @@ def run_replay_benchmark(
         ("NoLearning", "nolearning", frozen_baseline),
         ("DreamRSI_Learned", "policy", evolved),
     ]
+    if include_nextgen or nextgen_policy is not None:
+        if nextgen_policy is not None:
+            ng_evolved = copy.deepcopy(nextgen_policy)
+            ng_evolved.simulator_backend = BACKEND_RECORDED_REPLAY
+        else:
+            ng_opt = DreamRSIOptimizer(world_model)
+            if len(train_trees) >= 3:
+                ng_rng = random.Random(base_seed + 313)
+                ng_tr = list(train_trees)
+                ng_rng.shuffle(ng_tr)
+                n_ng_val = max(1, len(ng_tr) // 4)
+                ng_inner_tr, ng_inner_val = ng_tr[:-n_ng_val], ng_tr[-n_ng_val:]
+            else:
+                ng_inner_tr, ng_inner_val = list(train_trees), []
+            ng_evolved = ng_opt.evolve_nextgen_policy_from_replay(
+                replay_pool,
+                generations=generations,
+                population_size=population_size,
+                budget_steps=budget,
+                seed=base_seed,
+                stack_profile=resolved_stack,
+                train_trees=ng_inner_tr,
+                val_trees=ng_inner_val,
+            )
+        policy_specs.append(("DreamRSI_NextGen", "policy", ng_evolved))
 
     policy_metrics: Dict[str, PolicyBenchmarkMetrics] = {}
     for pname, mode, pol in policy_specs:
@@ -1252,7 +1301,7 @@ def run_live_lab_benchmark(
         policy_metrics: Dict[str, PolicyBenchmarkMetrics] = {}
         for pname, mode, pol in policy_specs:
             per_seed: List[List[ReplayOutcome]] = []
-            for ep_seed, (tmpl, spec_map) in zip(matched_seeds, eval_templates):
+            for ep_seed, (tmpl, spec_map) in zip(matched_seeds, eval_templates, strict=False):
                 out = _execute_live_policy_episode(
                     server,
                     safe_host,
@@ -1306,6 +1355,7 @@ def run_dream_benchmark_cli(
     stack_profile: Optional[str] = None,
     strict_offline: bool = False,
     save_policy_path: Optional[str] = None,
+    include_nextgen: bool = False,
 ) -> BenchmarkReport:
     """
     Top-level entry point wired by `rfc_hunt_swarm.py --mode dream --dream-benchmark`.
@@ -1334,6 +1384,7 @@ def run_dream_benchmark_cli(
                 generations=generations,
                 population_size=population_size,
                 stack_profile=stack_profile,
+                include_nextgen=bool(include_nextgen),
             )
         elif strict_offline:
             raise ValueError(

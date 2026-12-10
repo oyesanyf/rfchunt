@@ -55,7 +55,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-_WIN_CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
+_WIN_CREATE_NO_WINDOW: int = 0x08000000 if sys.platform == "win32" else 0
 
 ALLOWED_GENERATED_IMPORTS: FrozenSet[str] = frozenset(
     {
@@ -604,7 +604,7 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
 
     if importlib.util.find_spec("ruff") is not None:
         engines_used.append("ruff")
-        creationflags = 0x08000000 if platform.system() == "Windows" else 0
+        creationflags = 0x08000000 if sys.platform == "win32" else 0
         with tempfile.TemporaryDirectory(prefix="rfchunt_lint_") as tmpdir:
             tmp_py = Path(tmpdir) / "generated_module.py"
             tmp_py.write_text(source_code, encoding="utf-8")
@@ -739,7 +739,7 @@ def run_mypy_type_checker(
     if importlib.util.find_spec("mypy") is None:
         return _builtin_ast_strict_type_check(source_code)
 
-    creationflags = 0x08000000 if platform.system() == "Windows" else 0
+    creationflags = 0x08000000 if sys.platform == "win32" else 0
     with tempfile.TemporaryDirectory(prefix="rfchunt_mypy_") as tmpdir:
         tmp_root = Path(tmpdir)
         src_file = tmp_root / "generated_module.py"

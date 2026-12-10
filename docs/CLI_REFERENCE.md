@@ -552,7 +552,12 @@ python -u rfc_hunt_swarm.py docker-doctor --fix --include-all-wsl --plain
 | `--no-dream-rsi` | flag | `True` | Disable default Open Dream-RSI evolution cycle | `python rfc_hunt_swarm.py --all --repo . --no-dream-rsi` |
 | `--dream-rollouts`, `--rollouts` | int | `300` | Number of simulated rollouts per dream generation (default: 300) | `python rfc_hunt_swarm.py --mode dream --dream-rollouts 300` |
 | `--dream-export`, `--export` | string | `data/dream_policies.json` | Path to export evolved Dream-RSI policies | `python rfc_hunt_swarm.py --mode dream --dream-export data/dream_policies.json` |
-| `--dream-benchmark` | flag | `False` | Run 4-baseline matched-seed empirical Dream-RSI RL benchmark with 95% CIs | `python rfc_hunt_swarm.py --mode dream --dream-benchmark` |
+| `--dream-benchmark` | flag | `False` | Run 4-baseline (+ Next-Gen) matched-seed empirical Dream-RSI RL benchmark with 95% CIs | `python rfc_hunt_swarm.py --mode dream --dream-benchmark` |
+| `--dream-nextgen` | flag | `False` | Enable Next-Gen Experience-Handoff RL (ACE-RL) + R2-Flow/RSIPO skill co-evolution during Dream-RSI optimization and benchmarking | `python rfc_hunt_swarm.py --mode dream --dream-benchmark --dream-nextgen` |
+| `--art-dapo` | flag | `False` | Enable DAPO (Clip-Higher + Dynamic Sampling + Dr. GRPO zero-sum advantages + token-level loss) for OpenPipe ART export, handoff bundles, and training | `python rfc_hunt_swarm.py --mode art --art-dapo --art-train --dry-run` |
+| `--art-algorithm` | choice | `dapo` | RLVR policy optimization algorithm for OpenPipe ART export/training (`dapo`, `dr_grpo`, `grpo`) | `python rfc_hunt_swarm.py --mode art --art-algorithm dapo --art-train --dry-run` |
+| `--art-eps-low` | float | `0.20` | DAPO lower clipping epsilon | `python rfc_hunt_swarm.py --mode art --art-eps-low 0.20 --art-train --dry-run` |
+| `--art-eps-high` | float | `0.28` | DAPO Clip-Higher upper clipping epsilon | `python rfc_hunt_swarm.py --mode art --art-eps-high 0.28 --art-train --dry-run` |
 | `--dream-seeds` | int | `10` | Number of matched episode seeds for --dream-benchmark (default: 10) | `python rfc_hunt_swarm.py --mode dream --dream-seeds 10` |
 | `--dream-budget` | int | `40` | Step budget per episode for --dream-benchmark (default: 40) | `python rfc_hunt_swarm.py --mode dream --dream-budget 40` |
 | `--dream-live-lab`, `--live-lab` | flag | `False` | Run --dream-benchmark against local loopback 127.0.0.1 TestLabServer (zero external traffic) | `python rfc_hunt_swarm.py --mode dream --dream-live-lab` |

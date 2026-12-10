@@ -355,6 +355,8 @@ def load_verified_art_groups(
     *,
     allow_nda: bool = True,
     reject_secrets: bool = True,
+    dynamic_sampling: bool = False,
+    min_reward_spread: float = 1e-6,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     groups: List[Dict[str, Any]] = []
     stats = {
@@ -362,6 +364,8 @@ def load_verified_art_groups(
         "grpo_multi_rollout_groups": 0,
         "single_rollout_groups": 0,
         "nda_groups": 0,
+        "zero_variance_groups_dropped": 0,
+        "single_rollout_groups_dropped": 0,
     }
     with open(jsonl_path, "r", encoding="utf-8") as fh:
         for line_no, line in enumerate(fh, 1):
@@ -418,12 +422,48 @@ def load_verified_art_groups(
                             clean_metrics[str(mk)] = mf
                 trajs.append({**t, "reward": rw, "metrics": clean_metrics})
             if trajs:
+                if dynamic_sampling:
+                    if len(trajs) < 2:
+                        stats["single_rollout_groups_dropped"] += 1
+                        continue
+                    r_vals = [float(x["reward"]) for x in trajs]
+                    if (max(r_vals) - min(r_vals)) <= max(0.0, float(min_reward_spread)):
+                        stats["zero_variance_groups_dropped"] += 1
+                        continue
                 if len(trajs) >= 2:
                     stats["grpo_multi_rollout_groups"] += 1
                 else:
                     stats["single_rollout_groups"] += 1
                 groups.append({**obj, "trajectories": trajs})
     return groups, stats
+
+
+def _compute_group_advantages(rewards: List[float], *, algorithm: str) -> List[float]:
+    """Computes Dr. GRPO zero-sum centered advantages (`dapo`/`dr_grpo`) or classic GRPO z-score."""
+    if not rewards:
+        return []
+    mean_r = sum(rewards) / float(len(rewards))
+    centered = [r - mean_r for r in rewards]
+    if algorithm in ("dapo", "dr_grpo"):
+        return [round(c, 8) for c in centered]
+    var = sum(c * c for c in centered) / float(len(rewards))
+    std = math.sqrt(var)
+    if std <= 1e-9:
+        return [0.0 for _ in rewards]
+    return [round(c / std, 8) for c in centered]
+
+
+def _validate_rl_args(algorithm: str, eps_low: float, eps_high: float) -> Tuple[str, float, float]:
+    algo = str(algorithm or "dapo").strip().lower()
+    if algo not in ("dapo", "dr_grpo", "grpo"):
+        raise ValueError(f"Unsupported --rl-algorithm {algorithm!r}; expected 'dapo', 'dr_grpo', or 'grpo'.")
+    lo = float(eps_low)
+    hi = float(eps_high)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError("--eps-low and --eps-high must be finite floats.")
+    if not (0.0 < lo < 1.0) or not (lo <= hi < 1.0):
+        raise ValueError(f"Invalid Clip-Higher bounds: require 0 < eps_low <= eps_high < 1.0 (got {lo}, {hi}).")
+    return algo, lo, hi
 
 
 async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
@@ -449,10 +489,23 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
     try:
+        rl_algo, eps_low, eps_high = _validate_rl_args(
+            getattr(args, "rl_algorithm", "dapo"),
+            getattr(args, "eps_low", 0.20),
+            getattr(args, "eps_high", 0.28),
+        )
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+
+    use_dynamic_sampling = bool(getattr(args, "dynamic_sampling", False))
+    use_token_level_loss = bool(getattr(args, "token_level_loss", True))
+
+    try:
         raw_groups, stats = load_verified_art_groups(
             jp,
             allow_nda=not is_remote,
             reject_secrets=True,
+            dynamic_sampling=use_dynamic_sampling,
         )
     except (ValueError, PermissionError) as exc:
         return {"status": "error", "error": str(exc)}
@@ -460,10 +513,23 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
     if not raw_groups:
         return {
             "status": "skipped_empty",
+            "rl_algorithm": rl_algo,
+            "clip_low": round(1.0 - eps_low, 6),
+            "clip_high": round(1.0 + eps_high, 6),
+            "dynamic_sampling": use_dynamic_sampling,
+            "token_level_loss": use_token_level_loss,
             "groups_loaded": 0,
             "trajectories_loaded": 0,
             **stats,
         }
+
+    # Compute Dr. GRPO / GRPO group advantages and verify zero-sum invariant for dapo/dr_grpo
+    max_abs_sum = 0.0
+    for grp in raw_groups:
+        advs = _compute_group_advantages([float(t["reward"]) for t in grp["trajectories"]], algorithm=rl_algo)
+        max_abs_sum = max(max_abs_sum, abs(sum(advs)))
+        for traj_obj, adv_val in zip(grp["trajectories"], advs, strict=True):
+            traj_obj.setdefault("metrics", {})["group_advantage"] = float(adv_val)
 
     traj_total = sum(len(g["trajectories"]) for g in raw_groups)
     tier_cfg = _resolve_tier_hyperparams(args.mode, int(args.lora_rank))
@@ -472,6 +538,12 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
         return {
             "status": "dry_run_validated",
             "mode": args.mode,
+            "rl_algorithm": rl_algo,
+            "clip_low": round(1.0 - eps_low, 6),
+            "clip_high": round(1.0 + eps_high, 6),
+            "dynamic_sampling": use_dynamic_sampling,
+            "token_level_loss": use_token_level_loss,
+            "dr_grpo_zero_sum_max_abs": round(max_abs_sum, 9),
             "project": args.project,
             "model_name": args.model_name,
             "base_model": args.base_model,
@@ -540,6 +612,11 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
     return {
         "status": "completed",
         "mode": args.mode,
+        "rl_algorithm": rl_algo,
+        "clip_low": round(1.0 - eps_low, 6),
+        "clip_high": round(1.0 + eps_high, 6),
+        "dynamic_sampling": use_dynamic_sampling,
+        "token_level_loss": use_token_level_loss,
         "project": args.project,
         "model_name": args.model_name,
         "base_model": args.base_model,
@@ -553,7 +630,7 @@ async def _run_art_grpo(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main(argv: List[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RFCHunt Isolated OpenPipe ART GRPO Trainer Worker")
+    parser = argparse.ArgumentParser(description="RFCHunt Isolated OpenPipe ART DAPO/Dr.GRPO/GRPO Trainer Worker")
     parser.add_argument("--jsonl", required=True, help="Path to scrubbed RFCHunt `.art.jsonl` file")
     parser.add_argument("--mode", default="local_gpu_grpo_standard")
     parser.add_argument("--project", default="rfchunt-verifiable-rl")
@@ -561,6 +638,13 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--base-model", default="Qwen/Qwen2.5-7B-Instruct")
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lr", type=float, default=5e-6)
+    parser.add_argument("--rl-algorithm", choices=["dapo", "dr_grpo", "grpo"], default="dapo", help="RLVR policy optimization algorithm (dapo|dr_grpo|grpo)")
+    parser.add_argument("--eps-low", type=float, default=0.20, help="DAPO lower clip epsilon (default: 0.20)")
+    parser.add_argument("--eps-high", type=float, default=0.28, help="DAPO Clip-Higher upper clip epsilon (default: 0.28)")
+    parser.add_argument("--dynamic-sampling", dest="dynamic_sampling", action="store_true", default=False, help="Drop zero-variance / single-rollout groups prior to training")
+    parser.add_argument("--no-dynamic-sampling", dest="dynamic_sampling", action="store_false", help="Disable DAPO Dynamic Sampling group filtering")
+    parser.add_argument("--token-level-loss", dest="token_level_loss", action="store_true", default=True, help="Use DAPO token-level policy gradient loss normalization")
+    parser.add_argument("--no-token-level-loss", dest="token_level_loss", action="store_false", help="Disable token-level policy gradient loss normalization")
     parser.add_argument("--backend-url", default=None)
     parser.add_argument("--dry-run", action="store_true", default=False, help="Validate JSONL, airlock, and backend config without starting GPU training")
     args = parser.parse_args(argv)

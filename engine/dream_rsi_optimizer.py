@@ -16,6 +16,12 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from engine.dream_nextgen_rl import (
+    ProtocolExperiencePlaybook,
+    ProtocolPlaybookCurator,
+    ProtocolSkillLibrary,
+    ProtocolTraceReflector,
+)
 from engine.dream_replay_pool import (
     BACKEND_RECORDED_REPLAY,
     BACKEND_SYNTHETIC_FALLBACK,
@@ -80,6 +86,12 @@ class DreamPolicy:
     stack_profile: str = "generic"
     simulator_backend: str = BACKEND_RECORDED_REPLAY
     val_fitness_score: float = 0.0
+    # Next-Gen RL/RSI controls (Experience-Handoff + R^2 Flow/RSIPO skill co-evolution)
+    skill_weights: Dict[str, float] = field(default_factory=dict)
+    playbook: Dict[str, Any] = field(default_factory=dict)
+    skill_library: Dict[str, Any] = field(default_factory=dict)
+    eb_shrinkage_tau2: float = 2.0
+    enable_nextgen_rl: bool = False
 
     def score_intent_priority(
         self,
@@ -123,6 +135,24 @@ class DreamPolicy:
         prio_term = math.tanh(float(base_priority) / 25.0) * 1.5
         noise_penalty = float(self.delta_aggressiveness) * float(branch_noise_count) * 1.25
 
+        nextgen_bonus = 0.0
+        if self.enable_nextgen_rl:
+            if isinstance(self.playbook, dict) and self.playbook:
+                pb_obj = ProtocolExperiencePlaybook.from_dict(self.playbook)
+                nextgen_bonus += pb_obj.score_node_adjustment(
+                    mutator_family=mutator_family,
+                    domain=dom_key,
+                    stack_profile=self.stack_profile,
+                )
+            if isinstance(self.skill_library, dict) and self.skill_library:
+                sk_lib = ProtocolSkillLibrary.from_dict(self.skill_library)
+                nextgen_bonus += sk_lib.score_arm_skill_boost(
+                    mutator_family=mutator_family,
+                    stack_profile=self.stack_profile,
+                    domain=dom_key,
+                    skill_weights=self.skill_weights or None,
+                )
+
         return (
             2.5 * mut_score
             + 2.0 * src_w
@@ -131,6 +161,7 @@ class DreamPolicy:
             + hint_bonus
             + norm_bonus
             + prio_term
+            + nextgen_bonus
             - noise_penalty
         )
 
@@ -153,6 +184,11 @@ class DreamPolicy:
             "stack_profile": str(self.stack_profile or "generic"),
             "simulator_backend": str(self.simulator_backend or BACKEND_RECORDED_REPLAY),
             "val_fitness_score": round(float(self.val_fitness_score), 4),
+            "skill_weights": {str(k): round(float(v), 6) for k, v in (self.skill_weights or {}).items()},
+            "playbook": dict(self.playbook or {}),
+            "skill_library": dict(self.skill_library or {}),
+            "eb_shrinkage_tau2": round(float(self.eb_shrinkage_tau2), 4),
+            "enable_nextgen_rl": bool(self.enable_nextgen_rl),
         }
 
     @classmethod
@@ -202,6 +238,15 @@ class DreamPolicy:
             stack_profile=str(data.get("stack_profile", "generic") or "generic"),
             simulator_backend=str(data.get("simulator_backend", BACKEND_RECORDED_REPLAY) or BACKEND_RECORDED_REPLAY),
             val_fitness_score=float(data.get("val_fitness_score", 0.0)),
+            skill_weights={
+                str(k): float(v)
+                for k, v in (data.get("skill_weights") or {}).items()
+                if isinstance(v, (int, float))
+            },
+            playbook=dict(data.get("playbook") or {}) if isinstance(data.get("playbook"), dict) else {},
+            skill_library=dict(data.get("skill_library") or {}) if isinstance(data.get("skill_library"), dict) else {},
+            eb_shrinkage_tau2=_clamp(float(data.get("eb_shrinkage_tau2", 2.0) or 2.0), 0.05, 25.0),
+            enable_nextgen_rl=bool(data.get("enable_nextgen_rl", False)),
         )
 
 
@@ -730,6 +775,163 @@ class DreamRSIOptimizer:
             "promotions_accepted": promotions_accepted,
             "promotions_rejected": promotions_rejected,
             "rsi_gain": round(promoted_policy.rsi_gain, 4),
+        }
+        return self.active_policy
+
+    def evolve_nextgen_policy_from_replay(
+        self,
+        replay_pool: Optional[ReplayTreePool] = None,
+        *,
+        generations: int = 5,
+        population_size: int = 12,
+        budget_steps: int = 50,
+        seed: int = 42,
+        val_ratio: float = 0.25,
+        stack_profile: Optional[str] = None,
+        eval_seeds_per_tree: int = 1,
+        train_trees: Optional[Sequence[DiscoveryTree]] = None,
+        val_trees: Optional[Sequence[DiscoveryTree]] = None,
+        h1_rl_priors: Optional[Dict[str, Any]] = None,
+        prior_tau2: float = 2.0,
+    ) -> DreamPolicy:
+        """
+        Executes Dream-RSI upgraded with:
+          1. Base CEM meta-policy optimization over `tr_trees` with held-out gating.
+          2. R^2 Flow + RSIPO `ProtocolSkillLibrary` extraction (zero-noise verifier gate
+             + Flow-Share deduplication + Empirical Bayes shrinkage).
+          3. ACE-RL `ProtocolTraceReflector` + `ProtocolPlaybookCurator` held-out promotion
+             gate (promotes playbook + skill co-evolution strictly iff held-out validation
+             reward improves or stays non-degrading).
+        """
+        pool = replay_pool if replay_pool is not None else self.world_model.replay_pool
+        resolved_stack = stack_profile or getattr(self.world_model, "server_signature", "generic") or "generic"
+
+        if train_trees is not None:
+            tr_trees = list(train_trees)
+            vl_trees = list(val_trees) if val_trees is not None else []
+        else:
+            filtered = pool.list_trees(stack_profile=resolved_stack if resolved_stack != "generic" else None)
+            if len(filtered) >= 2:
+                tr_trees, vl_trees = pool.split_train_val(
+                    val_ratio=val_ratio,
+                    seed=seed,
+                    stack_profile=resolved_stack if resolved_stack != "generic" else None,
+                )
+            else:
+                tr_trees, vl_trees = pool.split_train_val(val_ratio=val_ratio, seed=seed)
+
+        base_pol = self.evolve_meta_policy_from_replay(
+            pool,
+            generations=generations,
+            population_size=population_size,
+            budget_steps=budget_steps,
+            seed=seed,
+            val_ratio=val_ratio,
+            stack_profile=resolved_stack,
+            eval_seeds_per_tree=eval_seeds_per_tree,
+            train_trees=tr_trees,
+            val_trees=vl_trees,
+        )
+        if not tr_trees:
+            return base_pol
+
+        # 1. Extract R^2 Flow + RSIPO verified protocol skills strictly from training trees
+        skill_lib = ProtocolSkillLibrary()
+        skill_stats = skill_lib.extract_from_trees(tr_trees, prior_tau2=prior_tau2)
+        skill_weights = skill_lib.to_skill_weights()
+
+        # 2. Reflect ACE-RL protocol playbook strictly from training trees (+ optional H1 priors)
+        inc_pb = ProtocolExperiencePlaybook(version=0, stack_profile=resolved_stack, origin="baseline_empty")
+        cand_pb = ProtocolTraceReflector.reflect_from_trees(
+            tr_trees,
+            stack_profile=resolved_stack,
+            prior_playbook=inc_pb,
+            h1_rl_priors=h1_rl_priors,
+            prior_tau2=prior_tau2,
+        )
+
+        gate_trees = vl_trees if vl_trees else tr_trees
+        gate_seed = int(seed) + 5003
+
+        def _eval_with_playbook(pb: ProtocolExperiencePlaybook) -> float:
+            test_pol = copy.deepcopy(base_pol)
+            test_pol.enable_nextgen_rl = bool(pb.rules or pb.arm_eb_estimates or skill_lib.skills)
+            test_pol.playbook = pb.to_dict()
+            test_pol.skill_library = skill_lib.to_dict()
+            test_pol.skill_weights = dict(skill_weights)
+            test_pol.eb_shrinkage_tau2 = float(prior_tau2)
+            return self.evaluate_policy_on_trees(
+                test_pol,
+                gate_trees,
+                replay_pool=pool,
+                budget_steps=budget_steps,
+                seed=gate_seed,
+                eval_seeds_per_tree=eval_seeds_per_tree,
+            )["mean_reward"]
+
+        promoted_pb, curation_rep = ProtocolPlaybookCurator.curate_and_promote(
+            incumbent=inc_pb,
+            candidates=[cand_pb],
+            eval_fn=_eval_with_playbook,
+            min_gain=0.0,
+        )
+
+        # Evaluate candidate with skills + curated playbook vs plain base_pol on held-out gate
+        base_gate_score = self.evaluate_policy_on_trees(
+            base_pol,
+            gate_trees,
+            replay_pool=pool,
+            budget_steps=budget_steps,
+            seed=gate_seed,
+            eval_seeds_per_tree=eval_seeds_per_tree,
+        )["mean_reward"]
+
+        nextgen_pol = copy.deepcopy(base_pol)
+        nextgen_pol.enable_nextgen_rl = True
+        nextgen_pol.playbook = promoted_pb.to_dict()
+        nextgen_pol.skill_library = skill_lib.to_dict()
+        nextgen_pol.skill_weights = dict(skill_weights)
+        nextgen_pol.eb_shrinkage_tau2 = float(prior_tau2)
+        ng_gate_metrics = self.evaluate_policy_on_trees(
+            nextgen_pol,
+            gate_trees,
+            replay_pool=pool,
+            budget_steps=budget_steps,
+            seed=gate_seed,
+            eval_seeds_per_tree=eval_seeds_per_tree,
+        )
+        ng_gate_score = ng_gate_metrics["mean_reward"]
+
+        # Fail-closed non-degradation gate: only activate Next-Gen overlay if >= base_pol on gate_trees
+        if ng_gate_score >= base_gate_score - 1e-6:
+            if vl_trees:
+                nextgen_pol.val_fitness_score = ng_gate_score
+            nextgen_pol.simulated_yield = ng_gate_metrics["mean_vuln_rate"]
+            nextgen_pol.false_positive_rate = ng_gate_metrics["mean_noise_rate"]
+            chosen = nextgen_pol
+            nextgen_promoted = True
+        else:
+            chosen = copy.deepcopy(base_pol)
+            chosen.enable_nextgen_rl = False
+            chosen.playbook = promoted_pb.to_dict()
+            chosen.skill_library = skill_lib.to_dict()
+            chosen.skill_weights = dict(skill_weights)
+            nextgen_promoted = False
+
+        self.active_policy = chosen
+        self.last_evolution_report = {
+            **self.last_evolution_report,
+            "nextgen_rl": {
+                "enabled": True,
+                "nextgen_promoted": nextgen_promoted,
+                "base_gate_score": round(base_gate_score, 4),
+                "nextgen_gate_score": round(ng_gate_score, 4),
+                "gate_delta": round(ng_gate_score - base_gate_score, 4),
+                "skill_extraction": skill_stats,
+                "playbook_curation": curation_rep,
+                "playbook_rule_count": len(promoted_pb.rules),
+                "verified_skill_count": len(skill_lib),
+            },
         }
         return self.active_policy
 

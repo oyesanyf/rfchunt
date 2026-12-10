@@ -1570,6 +1570,8 @@ class TerminatorMCPServer:
                         "require_code_repo": {"type": "boolean", "default": True},
                         "evolve": {"type": "boolean", "default": True},
                         "use_rl": {"type": "boolean", "default": False, "description": "Optimize synthesized detectors with Dream-RSI RL (arXiv:2609.14858)."},
+                        "use_nextgen_rl": {"type": "boolean", "default": False, "description": "Use Next-Gen Experience-Handoff RL (ACE-RL) + R2-Flow/RSIPO + DAPO/Dr.GRPO optimization when arxiv-to-code PR #4 is available."},
+                        "strategy": {"type": "string", "description": "Optional arxiv-to-code PR #3 PaperPipelineStrategy override (e.g. 'autoresearch', 'standard')."},
                         "verify_panel": {"type": "boolean", "default": False, "description": "Run ModelFusion Panel-of-Models verification (glm4:9b + qwen2.5:7b -> Judge glm4:9b)."},
                         "panel_size": {"type": "integer", "default": 2},
                         "auto_repair": {"type": "boolean", "default": True, "description": "Run iterative Auto-Repair retry loop (Ruff + mypy --strict + 310-property fuzzing + pytest + Ollama patcher)."},
@@ -2007,14 +2009,18 @@ class TerminatorMCPServer:
             {
                 "name": "export_art_trajectories",
                 "description": (
-                    "[Export OpenPipe ART GRPO Trajectories] Converts recorded RFCHunt SQLite/Dream-RSI replay "
+                    "[Export OpenPipe ART DAPO/Dr.GRPO/GRPO Trajectories] Converts recorded RFCHunt SQLite/Dream-RSI replay "
                     "trees into secret-scrubbed OpenPipe ART v0.5.24 `.art.jsonl` TrajectoryGroups scored strictly "
-                    "by RFCHunt's deterministic oracles (offline-safe, zero LLM-as-a-judge)."
+                    "by RFCHunt's deterministic oracles (offline-safe, zero LLM-as-a-judge, supports DAPO Dynamic Sampling & Dr. GRPO advantages)."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "output_path": {"type": "string", "default": "reports/art_trajectories/dream_replay_export.art.jsonl"},
+                        "algorithm": {"type": "string", "enum": ["dapo", "dr_grpo", "grpo"], "default": "dapo"},
+                        "eps_low": {"type": "number", "default": 0.20},
+                        "eps_high": {"type": "number", "default": 0.28},
+                        "dynamic_sampling": {"type": "boolean", "default": False},
                     },
                 },
             },
@@ -4620,6 +4626,8 @@ class TerminatorMCPServer:
             require_code_repo = bool(self._parse_strict_bool(args, "require_code_repo", True))
             evolve = bool(self._parse_strict_bool(args, "evolve", True))
             use_rl = bool(self._parse_strict_bool(args, "use_rl", False))
+            use_nextgen_rl = bool(self._parse_strict_bool(args, "use_nextgen_rl", False))
+            strategy = self._parse_strict_str(args, "strategy", None, allow_empty=True) or None
             verify_panel = bool(self._parse_strict_bool(args, "verify_panel", False))
             panel_size = int(self._parse_strict_int(args, "panel_size", 2, min_val=2, max_val=7) or 2)
             auto_repair = bool(self._parse_strict_bool(args, "auto_repair", True))
@@ -4634,6 +4642,8 @@ class TerminatorMCPServer:
                 require_code_repo=require_code_repo,
                 evolve=evolve,
                 use_rl=use_rl,
+                use_nextgen_rl=use_nextgen_rl,
+                strategy=strategy,
                 verify_panel=verify_panel,
                 panel_size=panel_size,
                 auto_repair=auto_repair,
@@ -5155,7 +5165,7 @@ class TerminatorMCPServer:
         elif name == "export_art_trajectories":
             self._reject_shell_execution(args)
             from engine.dream_replay_pool import ReplayTreePool
-            from engine.openpipe_art_bridge import DreamReplayToArtExporter
+            from engine.openpipe_art_bridge import DAPOGrpoConfig, DreamReplayToArtExporter
 
             out_path = self._parse_strict_str(
                 args,
@@ -5163,8 +5173,23 @@ class TerminatorMCPServer:
                 "reports/art_trajectories/dream_replay_export.art.jsonl",
                 allow_empty=False,
             ) or "reports/art_trajectories/dream_replay_export.art.jsonl"
+            algo = self._parse_strict_str(args, "algorithm", "dapo", allow_empty=False) or "dapo"
+            eps_low = float(self._parse_strict_float(args, "eps_low", 0.20, min_val=0.01, max_val=0.95) or 0.20)
+            eps_high = float(self._parse_strict_float(args, "eps_high", 0.28, min_val=0.01, max_val=0.99) or 0.28)
+            dyn_sampling = bool(self._parse_strict_bool(args, "dynamic_sampling", False))
+            dapo_cfg = DAPOGrpoConfig(
+                algorithm=algo,
+                eps_low=eps_low,
+                eps_high=eps_high,
+                dynamic_sampling=dyn_sampling,
+            ).validate()
             pool = ReplayTreePool.from_sqlite(self.db_path)
-            return DreamReplayToArtExporter.export_trees_to_jsonl(pool.trees, out_path)
+            return DreamReplayToArtExporter.export_trees_to_jsonl(
+                pool.list_trees(),
+                out_path,
+                dynamic_sampling=dyn_sampling,
+                dapo_config=dapo_cfg,
+            )
 
         elif name == "art_sync_gmail_hackerone_rl":
             self._reject_shell_execution(args)
