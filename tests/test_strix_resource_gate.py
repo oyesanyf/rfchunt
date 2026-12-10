@@ -229,7 +229,7 @@ def test_unified_resource_budget_and_conditional_docker_auto_provision() -> None
         assert prof_name in RESOURCE_BUDGET_PROFILES
 
     # Low-resource laptop: docker_runtime is cleanly resource_gated (never force-installs Docker!)
-    low_res = {"total_ram_gb": 7.9, "free_ram_gb": 1.8, "cpu_count": 2, "free_disk_gb": 6.0, "docker_daemon": False}
+    low_res = {"total_ram_gb": 7.9, "free_ram_gb": 1.8, "free_vram_gb": 0.0, "cpu_count": 2, "free_disk_gb": 6.0, "docker_daemon": False}
     low_eval = evaluate_resource_budget("docker_runtime", resources=low_res)
     assert low_eval["eligible"] is False
     assert any("insufficient_free_ram" in r for r in low_eval["reasons"])
@@ -241,7 +241,7 @@ def test_unified_resource_budget_and_conditional_docker_auto_provision() -> None
     assert dk_low["docker_ready"] is False
 
     # High-resource workstation (32 GB RAM, 16 GB free, 8 CPUs, 120 GB disk) unlocks every profile!
-    high_res = {"total_ram_gb": 32.0, "free_ram_gb": 16.0, "cpu_count": 8, "free_disk_gb": 120.0, "docker_daemon": True}
+    high_res = {"total_ram_gb": 32.0, "free_ram_gb": 16.0, "free_vram_gb": 24.0, "cpu_count": 8, "free_disk_gb": 120.0, "docker_daemon": True}
     for prof_name in RESOURCE_BUDGET_PROFILES:
         ev = evaluate_resource_budget(prof_name, resources=high_res, docker_daemon=True)
         assert ev["eligible"] is True, f"{prof_name} should unlock on high-resource host: {ev}"

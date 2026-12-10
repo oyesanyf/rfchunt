@@ -871,11 +871,16 @@ def scan_repository_ts_auth_edge(
     repo_path: Union[str, Path],
     *,
     max_files: int = 2500,
+    include_semantic: bool = False,
+    scan_profile: str = "general",
 ) -> List[Dict[str, Any]]:
     """
     Scans a TypeScript/JavaScript repository for all 7 auth & edge structural
     invariant classes, enriching findings with cross-file ingress/exfiltration
     chains (`@better-auth/expo`, `/api/rpc` `worldEnv` ingress) when present.
+
+    When `include_semantic=True`, also runs `scan_repository_semantic_boundaries`
+    across the repository and merges unique semantic boundary findings.
     """
     root = Path(repo_path).resolve(strict=False)
     if not root.is_dir():
@@ -914,4 +919,50 @@ def scan_repository_ts_auth_edge(
 
     sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     raw_findings.sort(key=lambda x: (sev_rank.get(x.severity.upper(), 9), x.rel_path, x.line_number))
-    return [f.to_dict() for f in raw_findings]
+    results = [f.to_dict() for f in raw_findings]
+
+    if include_semantic:
+        from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+        sem_res = scan_repository_semantic_boundaries(
+            root,
+            scan_profile=scan_profile,
+            max_files=max_files,
+        )
+        seen = {
+            (str(d.get("rule_id")), str(d.get("file_path", "")).replace("\\", "/").lower(), int(d.get("line_number") or 0))
+            for d in results
+        }
+        for sf in sem_res.get("findings") or []:
+            key = (
+                str(sf.get("rule_id")),
+                str(sf.get("file_path", "")).replace("\\", "/").lower(),
+                int(sf.get("line_number") or 0),
+            )
+            if key not in seen:
+                seen.add(key)
+                results.append(sf)
+        results.sort(
+            key=lambda d: (
+                sev_rank.get(str(d.get("severity", "INFO")).upper(), 9),
+                str(d.get("file_path", "")).lower(),
+                int(d.get("line_number") or 0),
+            )
+        )
+
+    return results
+
+
+def scan_repository_ts_auth_and_semantic(
+    repo_path: Union[str, Path],
+    *,
+    scan_profile: str = "general",
+    max_files: int = 2500,
+) -> List[Dict[str, Any]]:
+    """Convenience entrypoint combining TS auth-edge rules with generalized semantic boundary detectors."""
+    return scan_repository_ts_auth_edge(
+        repo_path,
+        max_files=max_files,
+        include_semantic=True,
+        scan_profile=scan_profile,
+    )

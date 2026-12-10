@@ -857,8 +857,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "description": "Analyze JavaScript bundles for hidden API/GraphQL/OIDC endpoints, DOM/postMessage sinks, source map leaks, and scoped recon clustering.",
         "inputSchema": {
             "type": "object",
-            "required": ["bundles"],
             "properties": {
+                "folder": {"type": "string", "description": "Optional local repository/folder to discover JS bundles (alias for bundles discovery)"},
                 "bundles": {"type": "array", "items": {"type": "object"}},
                 "program_handle": {"type": "string"},
                 "eligibility_db_path": {"type": "string"},
@@ -1332,6 +1332,30 @@ class BugBountyMCPServer:
             from engine.ml_diff_and_recon_ranker import JavaScriptBundleAnalyzer
 
             bundles = list(args.get("bundles") or [])
+            folder_str = str(args.get("folder") or args.get("repo_path") or args.get("repo") or "").strip()
+            if not bundles and folder_str:
+                root_p = Path(folder_str).resolve(strict=False)
+                if root_p.is_dir():
+                    skip_d = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+                    for dp, dns, fns in os.walk(root_p):
+                        dns[:] = [d for d in dns if d not in skip_d and not d.startswith(".")]
+                        for fn in fns:
+                            if fn.lower().endswith((".js", ".mjs")):
+                                fp = Path(dp) / fn
+                                try:
+                                    if fp.stat().st_size <= 512_000:
+                                        bundles.append(
+                                            {
+                                                "url": str(fp.relative_to(root_p)),
+                                                "content": fp.read_text(encoding="utf-8", errors="replace"),
+                                            }
+                                        )
+                                except OSError:
+                                    continue
+                                if len(bundles) >= 30:
+                                    break
+                        if len(bundles) >= 30:
+                            break
             compliance_ctx = None
             prog_h = str(args.get("program_handle") or "").strip()
             if prog_h:

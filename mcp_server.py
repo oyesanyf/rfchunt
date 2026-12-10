@@ -1007,18 +1007,23 @@ class TerminatorMCPServer:
                         "enable_stride": {"type": "boolean", "description": "Enable/force Module 26 STRIDE threat modeling (default: auto-generate when repo has no threat model)"},
                         "stride_diagrams": {"type": "array", "items": {"type": "string"}, "description": "Optional architecture diagram paths to ingest into STRIDE analysis"},
                         "stride_write_repo": {"type": "boolean", "default": False, "description": "Also write generated THREAT_MODEL.md into target repository root"},
+                        "enable_money_toolkit": {"type": "boolean", "default": False, "description": "Enable M7 8-tool money-making bug bounty toolkit on authorized remote hosts"},
+                        "money_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of M7 toolkit adapter names"},
+                        "zap_intensity": {"type": "string", "enum": ["baseline", "passive", "full", "intense"], "default": "intense"},
                     },
                 },
             },
             {
                 "name": "run_ensemble_scan",
-                "description": "[Intelligent Zero-Skip Free OSS Ensemble (--ensemble)] Runs all 100% free local OSS scanners (Trivy, TruffleHog --no-verification, Infisical CLI, Semgrep OSS, NVIDIA SkillSpector, Cloudflare Coverage Ledger, Comp-AI Compliance Control Mapper) with mathematical zero-dropped-findings accounting proof.",
+                "description": "[Intelligent Zero-Skip Free OSS Ensemble (--ensemble)] Runs all 100% free local OSS scanners (Trivy, TruffleHog --no-verification, Infisical CLI, Semgrep OSS, NVIDIA SkillSpector, Cloudflare Coverage Ledger, Comp-AI Compliance Control Mapper, M1 Semantic Boundaries, M4 GraphQL/JS-Delta, M5 Three-Engine PHI, M7 Money Toolkit) with mathematical zero-dropped-findings accounting proof.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "folder": {"type": "string", "description": "Local code folder or cloned repository path to audit (alias for repo)"},
                         "repo": {"type": "string", "description": "Repository or directory path to audit"},
                         "path": {"type": "string", "description": "Specific file or folder path to audit"},
+                        "host": {"type": "string", "description": "Optional authorized remote target host/URL for M7 live adapters"},
+                        "har_path": {"type": "string", "description": "Optional HAR 1.2 file path for Two-Account BOLA HAR replay"},
                         "ensemble_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of free ensemble tools"},
                         "enable_diff_review": {"type": "boolean", "default": False},
                         "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
@@ -1027,6 +1032,9 @@ class TerminatorMCPServer:
                         "apk_path": {"type": "string", "description": "Optional explicit path to an Android .apk/.xapk/.apks/.aab file"},
                         "android_package": {"type": "string", "description": "Optional Android package name to pull from an authorized USB ADB device"},
                         "authorized": {"type": "boolean", "default": False},
+                        "enable_money_toolkit": {"type": "boolean", "default": False},
+                        "money_tools": {"type": "array", "items": {"type": "string"}},
+                        "zap_intensity": {"type": "string", "enum": ["baseline", "passive", "full", "intense"], "default": "intense"},
                         "enable_compliance_map": {"type": "boolean", "default": True},
                         "output_dir": {"type": "string", "default": "reports"},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default) or 'hackerone'"},
@@ -1484,12 +1492,19 @@ class TerminatorMCPServer:
             },
             {
                 "name": "rfchunt_provision_tools",
-                "description": "[Dynamic Tool Provisioner] Checks installation status or dynamically installs all external RFCHunt dependencies (aiscan, RAPTOR, ProjectDiscovery httpx/katana/nuclei, BaaRai/ARTEX, morluto/rea rea-agents CLI, Semgrep, Python deps, Ollama runtime & abliterated models, RFC corpus cache).",
+                "description": (
+                    "[Dynamic Tool Provisioner] Checks installation status or dynamically installs all external RFCHunt "
+                    "dependencies into repo-local tools/ (D:\\harfile\\rfchunt\\tools) alongside core tools (aiscan, RAPTOR, "
+                    "ProjectDiscovery httpx/katana/nuclei, BaaRai/ARTEX, rea-agents, Semgrep, Python deps, Ollama runtime & "
+                    "abliterated models, RFC corpus cache) AND all 20 M7 Money Toolkit binaries/libraries "
+                    "(interactsh_client, subfinder, dnsx, naabu, alterx, gau, anew, notify, bbscope, ffuf, kiterunner, "
+                    "x8, arjun, h2_single_packet, smap, dalfox, owasp_zap, frida_tools, objection, playwright_dom)."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "install_missing": {"type": "boolean", "default": False, "description": "If true (and online/allowed), dynamically install missing tools; if false, report status only"},
-                        "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of tool IDs (e.g. aiscan, raptor, httpx, katana, nuclei, artex, rea_agents, semgrep, python_deps, ollama, ollama_models, rfc_cache)"},
+                        "install_missing": {"type": "boolean", "default": False, "description": "If true (and online/allowed), dynamically install missing core and M7 Money Toolkit tools into tools/; if false, report status only"},
+                        "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of tool IDs (core: aiscan, raptor, httpx, katana, nuclei, artex, rea_agents, semgrep, python_deps, ollama, ollama_models, rfc_cache; M7 money toolkit: interactsh_client, subfinder, dnsx, naabu, alterx, gau, anew, notify, bbscope, ffuf, kiterunner, x8, arjun, h2_single_packet, smap, dalfox, owasp_zap, frida_tools, objection, playwright_dom)"},
                         "include_docker": {"type": "boolean", "default": True, "description": "Include Docker container images (danielcuthbert/raptor:latest, projectdiscovery/*)"},
                         "include_models": {"type": "boolean", "default": True, "description": "Include Ollama abliterated ModelFusion models"},
                         "force": {"type": "boolean", "default": False, "description": "Re-install even if already cached"},
@@ -2224,6 +2239,7 @@ class TerminatorMCPServer:
                         "fast_race_mode": {"type": "boolean", "default": True, "description": "Fast deterministic race mode (<2 min/repo): skips slow 8B CPU LLM scan passes, runs diff-first audit & FastPoEEscalator"},
                         "deep_semantic_mode": {"type": "boolean", "default": False, "description": "Enable full deep semantic auditing (disables fast_race_mode, enables --all + --ensemble + ModelFusion + local Ollama security models + adaptive depth=100)"},
                         "post_immediately_mid_cycle": {"type": "boolean", "default": True, "description": "Immediately post completed (triaged + PROVEN_RUNTIME + 0-violation) drafts mid-cycle"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "hackerone", "description": "Scan profile ('hackerone' or 'general')"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
                     },
@@ -2601,11 +2617,11 @@ class TerminatorMCPServer:
             },
             {
                 "name": "analyze_js_bundles",
-                "description": "[JavaScriptBundleAnalyzer] Extracts hidden API/GraphQL/OIDC endpoints, DOM/postMessage sinks, source map leaks, and scoped recon clusters from JS bundles.",
+                "description": "[JavaScriptBundleAnalyzer] Extracts hidden API/GraphQL/OIDC endpoints, DOM/postMessage sinks, source map leaks, and scoped recon clusters from JS bundles or a local folder.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["bundles"],
                     "properties": {
+                        "folder": {"type": "string", "description": "Optional local repository/folder path to discover JS bundles (alias for bundles discovery)"},
                         "bundles": {"type": "array", "items": {"type": "object"}},
                         "program_handle": {"type": "string"},
                         "eligibility_db_path": {"type": "string"},
@@ -2680,6 +2696,99 @@ class TerminatorMCPServer:
                         "seed": {"type": "integer", "default": 42},
                         "update_rules": {"type": "boolean"},
                         "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+            {
+                "name": "run_semantic_boundary_audit",
+                "description": "[M1 Multi-Language Semantic & Trust-Boundary Audit] Scans repositories across Python, Go, Rust, Ruby, Java, PHP, C#, and JS/TS for parser parity, token/JWT/session bypasses, redirect/proxy smuggling, raw secret logging, and SQL/command taint sinks.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                        "repo_path": {"type": "string", "default": "."},
+                        "path": {"type": "string"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                    },
+                },
+            },
+            {
+                "name": "monitor_js_bundle_delta",
+                "description": "[M4 JS Bundle Delta Monitor] Beautifies JS bundles, extracts API/GraphQL/OIDC routes & DOM sinks, and tracks changes against persisted snapshots.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                        "repo_path": {"type": "string", "default": "."},
+                        "bundles": {"type": "array", "items": {"type": "object"}},
+                        "program_handle": {"type": "string", "default": ""},
+                        "output_dir": {"type": "string", "default": "reports"},
+                    },
+                },
+            },
+            {
+                "name": "run_post_auth_bola_diff",
+                "description": "[M4 Two-Account Post-Auth BOLA/IDOR Diff] Analyzes HAR 1.2 recordings and runs optional authorized multi-trial differential replay across auth profiles.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local folder/HAR path alias"},
+                        "har_path": {"type": "string"},
+                        "host": {"type": "string"},
+                        "port": {"type": "integer", "default": 443},
+                        "use_tls": {"type": "boolean", "default": True},
+                        "auth_profile": {"type": "string"},
+                        "authorized": {"type": "boolean", "default": False},
+                        "allow_live_replay": {"type": "boolean", "default": False},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                    },
+                },
+            },
+            {
+                "name": "audit_openapi_graphql_schema",
+                "description": "[M4 GraphQL & OpenAPI Schema Authorization Auditor] Audits GraphQL SDL schemas and OpenAPI/Swagger specs for missing field/mutation authz, introspection exposure, and unauthenticated admin operations.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                        "repo_path": {"type": "string", "default": "."},
+                        "schema_path": {"type": "string"},
+                        "schema_text": {"type": "string"},
+                    },
+                },
+            },
+            {
+                "name": "run_money_toolkit_stage",
+                "description": "[M7 8-Tool Money-Making Bug Bounty Toolkit + OWASP ZAP] Runs authorization-gated live bounty stages (OWASP ZAP intense/autorun, Interactsh, DeltaRecon, APIFuzz, H2Race, Frida, OriginInfra, PlaywrightDOM).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository/context folder alias"},
+                        "host": {"type": "string"},
+                        "target": {"type": "string", "description": "Target host or URL (alias for host)"},
+                        "target_url": {"type": "string", "description": "Target URL (alias for host)"},
+                        "tools": {"type": "array", "items": {"type": "string"}},
+                        "authorized": {"type": "boolean", "default": False},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                        "zap_approach": {"type": "string", "default": "autorun"},
+                        "zap_mode": {"type": "string", "default": "passive"},
+                        "zap_intensity": {"type": "string", "enum": ["baseline", "passive", "full", "intense"], "default": "intense"},
+                    },
+                },
+            },
+            {
+                "name": "run_h2_race_probe",
+                "description": "[M7 HTTP/2 Single-Packet Race Probe] Authorization-gated multi-trial HTTP/2 single-packet concurrency & H3 Alt-Svc prober.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string"},
+                        "port": {"type": "integer", "default": 443},
+                        "use_tls": {"type": "boolean", "default": True},
+                        "authorized": {"type": "boolean", "default": False},
+                        "path": {"type": "string", "default": "/"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
                     },
                 },
             },
@@ -3374,6 +3483,9 @@ class TerminatorMCPServer:
                     enable_pe_audit=enable_pe_audit,
                     pe_include_host_audit=pe_include_host_audit,
                     pe_include_yara=pe_include_yara,
+                    enable_money_toolkit=bool(self._parse_strict_bool(args, "enable_money_toolkit", False)),
+                    money_tools=self._parse_str_list(args, "money_tools", None),
+                    zap_intensity=str(self._parse_strict_str(args, "zap_intensity", "intense") or "intense"),
                     workspace_root=explicit_ws_root,
                     confine_reports_to_workspace_root=explicit_out_ws,
                 )
@@ -3412,19 +3524,44 @@ class TerminatorMCPServer:
 
         elif name == "run_ensemble_scan":
             self._reject_shell_execution(args)
-            TargetAuthorizationGate.check_rate_limit()
             from engine.ensemble_orchestrator import EnsembleOrchestrator
 
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
             folder_arg = self._parse_strict_str(args, "folder", None)
             repo = self._parse_strict_str(args, "repo", None) or folder_arg
             path = self._parse_strict_str(args, "path", None)
             raw_target = str(repo or path or ".")
-            if "\x00" in raw_target:
-                raise ValueError("Invalid target path containing NUL byte.")
-            resolved = os.path.abspath(raw_target)
+            resolved = self._validate_mcp_scan_path(
+                raw_target,
+                workspace_root=explicit_ws_root,
+                allow_directory=True,
+            )
             if not os.path.exists(resolved):
                 return {"error": f"Target path does not exist: {resolved}"}
-            reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            remote_host = self._parse_strict_str(args, "host", None, allow_empty=True) or None
+            har_path_arg = self._parse_strict_str(args, "har_path", None, allow_empty=True) or None
+            if har_path_arg is not None:
+                har_path_arg = self._validate_mcp_scan_path(
+                    har_path_arg,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                )
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            if remote_host is not None:
+                self._authorize_mcp_target(
+                    remote_host,
+                    port=None,
+                    use_tls=None,
+                    authorized=authorized,
+                )
+            else:
+                TargetAuthorizationGate.check_rate_limit()
+            raw_reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            reports_dir = self._validate_mcp_output_dir(
+                raw_reports_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
             ensemble_tools = self._parse_str_list(args, "ensemble_tools", None)
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
             enable_strix = bool(self._parse_strict_bool(args, "enable_strix", False))
@@ -3432,7 +3569,9 @@ class TerminatorMCPServer:
             enable_dlh = self._parse_strict_bool(args, "enable_droid_llm_hunter", None)
             apk_path = self._parse_strict_str(args, "apk_path", None, allow_empty=True) or None
             android_package = self._parse_strict_str(args, "android_package", None, allow_empty=True) or None
-            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            enable_money_toolkit = bool(self._parse_strict_bool(args, "enable_money_toolkit", False))
+            money_tools = self._parse_str_list(args, "money_tools", None)
+            zap_intensity = str(self._parse_strict_str(args, "zap_intensity", "intense") or "intense")
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
             from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
 
@@ -3463,6 +3602,11 @@ class TerminatorMCPServer:
                     scan_profile=eff_scan_profile,
                     program_meta=raw_program_meta,
                     policy_text=policy_text_arg,
+                    host=remote_host,
+                    har_path=har_path_arg,
+                    enable_money_toolkit=enable_money_toolkit,
+                    money_tools=money_tools,
+                    zap_intensity=zap_intensity,
                 )
 
         elif name == "run_formal_verification":
@@ -4547,7 +4691,7 @@ class TerminatorMCPServer:
 
         elif name == "rfchunt_provision_tools":
             self._reject_shell_execution(args)
-            from engine.tool_provisioner import ToolProvisioner
+            from engine.tool_provisioner import MONEY_TOOLKIT_TOOL_IDS, TOOL_CATALOG, ToolProvisioner
 
             install_missing = bool(self._parse_strict_bool(args, "install_missing", False))
             include_docker = bool(self._parse_strict_bool(args, "include_docker", True))
@@ -4561,18 +4705,39 @@ class TerminatorMCPServer:
                 tool_ids = [str(x).strip() for x in raw_tools if str(x).strip()]
 
             prov = ToolProvisioner()
+            effective_ids = tool_ids
+            if effective_ids is None and install_missing:
+                effective_ids = [
+                    spec.tool_id
+                    for spec in TOOL_CATALOG
+                    if (spec.default_in_setup or (include_docker and spec.category == "docker"))
+                    and (include_models or spec.tool_id != "ollama_models")
+                    and (include_docker or spec.category != "docker")
+                ]
+                for m7_id in MONEY_TOOLKIT_TOOL_IDS:
+                    if m7_id not in effective_ids:
+                        effective_ids.append(m7_id)
+
             if install_missing and not prov.is_offline_or_blocked():
-                return prov.ensure_all(
-                    tool_ids=tool_ids,
+                res = prov.ensure_all(
+                    tool_ids=effective_ids,
                     include_docker=include_docker,
                     include_models=include_models,
                     force=force,
                 )
-            statuses = prov.check_all_statuses(tool_ids=tool_ids)
+                if isinstance(res, dict):
+                    res.setdefault("tools_dir", str(getattr(prov, "tools_dir", "")))
+                    res.setdefault("bin_dir", str(getattr(prov, "bin_dir", "")))
+                    res.setdefault("money_toolkit_tool_ids", list(MONEY_TOOLKIT_TOOL_IDS))
+                return res
+            statuses = prov.check_all_statuses(tool_ids=effective_ids)
             return {
                 "offline_or_test_mode": prov.is_offline_or_blocked(),
                 "total": len(statuses),
                 "installed_count": sum(1 for s in statuses.values() if s.installed),
+                "tools_dir": str(getattr(prov, "tools_dir", "")),
+                "bin_dir": str(getattr(prov, "bin_dir", "")),
+                "money_toolkit_tool_ids": list(MONEY_TOOLKIT_TOOL_IDS),
                 "tools": {k: v.to_dict() for k, v in statuses.items()},
             }
 
@@ -5371,6 +5536,7 @@ class TerminatorMCPServer:
             from engine.har_threat_hunter import HarThreatHunter
             from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
 
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
             har_path = (
                 self._parse_strict_str(args, "har_path", None, allow_empty=False)
                 if args.get("har_path") is not None
@@ -5386,11 +5552,21 @@ class TerminatorMCPServer:
             )
             if not har_path:
                 raise ValueError("Parameter 'har_path' (or 'folder') is required and must be a non-empty file path.")
+            har_path = self._validate_mcp_scan_path(
+                har_path,
+                workspace_root=explicit_ws_root,
+                allow_directory=False,
+            )
 
-            reports_dir = (
+            raw_reports_dir = (
                 self._parse_strict_str(args, "reports_dir", None, allow_empty=True)
                 or self._parse_strict_str(args, "output_dir", "reports", allow_empty=True)
                 or "reports"
+            )
+            reports_dir = self._validate_mcp_output_dir(
+                raw_reports_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
             )
             enable_rea = bool(self._parse_strict_bool(args, "enable_rea", True))
             enable_llm = bool(self._parse_strict_bool(args, "enable_llm", False))
@@ -5810,6 +5986,12 @@ class TerminatorMCPServer:
                     workspace_root=explicit_ws_root,
                     allow_directory=False,
                 )
+            if name == "analyze_js_bundles" and forwarded_args.get("folder"):
+                forwarded_args["folder"] = self._validate_mcp_scan_path(
+                    str(forwarded_args["folder"]),
+                    workspace_root=explicit_ws_root,
+                    allow_directory=True,
+                )
             elif name == "sync_hackerone_directory" and forwarded_args.get("snapshot_json"):
                 forwarded_args["snapshot_json"] = self._validate_mcp_scan_path(
                     str(forwarded_args["snapshot_json"]),
@@ -5953,6 +6135,12 @@ class TerminatorMCPServer:
                     workspace_root=explicit_ws_root,
                     allow_directory=False,
                 )
+            if name == "analyze_js_bundles" and forwarded_args.get("folder"):
+                forwarded_args["folder"] = self._validate_mcp_scan_path(
+                    str(forwarded_args["folder"]),
+                    workspace_root=explicit_ws_root,
+                    allow_directory=True,
+                )
             elif name == "sync_hackerone_directory" and forwarded_args.get("snapshot_json"):
                 forwarded_args["snapshot_json"] = self._validate_mcp_scan_path(
                     str(forwarded_args["snapshot_json"]),
@@ -6009,6 +6197,279 @@ class TerminatorMCPServer:
                 seed=int(seed if seed is not None else 42),
                 update_rules=update_rules,
             )
+
+        elif name == "run_semantic_boundary_audit":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            raw_target = (
+                self._parse_strict_str(args, "folder", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo_path", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo", None, allow_empty=False)
+                or self._parse_strict_str(args, "path", None, allow_empty=False)
+                or "."
+            )
+            target_path = self._validate_mcp_scan_path(
+                raw_target,
+                workspace_root=explicit_ws_root,
+                allow_directory=True,
+            )
+            if not os.path.exists(target_path):
+                return {"error": f"Target path does not exist: {target_path}"}
+            eff_profile = str(self._parse_strict_str(args, "scan_profile", "general") or "general").strip().lower()
+            res = scan_repository_semantic_boundaries(target_path, scan_profile=eff_profile)
+            return self._attach_formal_papers(
+                res,
+                target_root=target_path,
+                scan_profile=eff_profile,
+                tool_name="run_semantic_boundary_audit",
+            )
+
+        elif name == "monitor_js_bundle_delta":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.ml_diff_and_recon_ranker import JSBundleDeltaMonitor
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            raw_target = (
+                self._parse_strict_str(args, "folder", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo_path", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo", None, allow_empty=False)
+                or "."
+            )
+            target_path = self._validate_mcp_scan_path(
+                raw_target,
+                workspace_root=explicit_ws_root,
+                allow_directory=True,
+            )
+            raw_out = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            reports_dir = self._validate_mcp_output_dir(
+                raw_out,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            bundles = list(args.get("bundles") or []) if isinstance(args.get("bundles"), list) else []
+            if not bundles and Path(target_path).is_dir():
+                root_p = Path(target_path)
+                skip_d = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+                for dp, dns, fns in os.walk(root_p):
+                    dns[:] = [d for d in dns if d not in skip_d and not d.startswith(".")]
+                    for fn in fns:
+                        if fn.lower().endswith((".js", ".mjs")):
+                            fp = Path(dp) / fn
+                            try:
+                                if fp.stat().st_size <= 512_000:
+                                    bundles.append(
+                                        {
+                                            "url": str(fp.relative_to(root_p)),
+                                            "content": fp.read_text(encoding="utf-8", errors="replace"),
+                                        }
+                                    )
+                            except OSError:
+                                continue
+                            if len(bundles) >= 30:
+                                break
+                    if len(bundles) >= 30:
+                        break
+            prog_h = self._parse_strict_str(args, "program_handle", Path(target_path).name, allow_empty=True) or Path(target_path).name
+            mon = JSBundleDeltaMonitor(db_path=str(Path(reports_dir) / "js_bundle_delta.db"))
+            res = mon.observe_bundles(bundles, program_handle=prog_h) if (bundles and hasattr(mon, "observe_bundles")) else {"status": "no_js_bundles", "findings": []}
+            return res
+
+        elif name == "run_post_auth_bola_diff":
+            self._reject_shell_execution(args)
+            from engine.h2_live_authz import TwoAccountAuthzDiffer, resolve_auth_profiles_from_cli
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            har_path_arg = (
+                self._parse_strict_str(args, "har_path", None, allow_empty=False)
+                or self._parse_strict_str(args, "folder", None, allow_empty=False)
+            )
+            if har_path_arg is not None:
+                har_path_arg = self._validate_mcp_scan_path(
+                    har_path_arg,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                )
+            host_arg = (
+                self._parse_strict_str(args, "host", None, allow_empty=True)
+                or self._parse_strict_str(args, "target", None, allow_empty=True)
+                or self._parse_strict_str(args, "target_url", None, allow_empty=True)
+                or None
+            )
+            port_val = int(self._parse_strict_int(args, "port", 443, min_val=1, max_val=65535) or 443)
+            use_tls = bool(self._parse_strict_bool(args, "use_tls", True))
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            allow_live_replay = bool(self._parse_strict_bool(args, "allow_live_replay", False))
+            eff_profile = str(self._parse_strict_str(args, "scan_profile", "general") or "general").strip().lower()
+            clean_host = "localhost"
+            if host_arg is not None:
+                clean_host, port_val, use_tls = self._authorize_mcp_target(
+                    host_arg,
+                    port=port_val,
+                    use_tls=use_tls,
+                    authorized=authorized,
+                )
+            else:
+                TargetAuthorizationGate.check_rate_limit()
+            auth_prof_arg = self._parse_strict_str(args, "auth_profile", None, allow_empty=True)
+            auth_profiles = None
+            if auth_prof_arg:
+                validated_aps = [
+                    self._validate_mcp_scan_path(p.strip(), workspace_root=explicit_ws_root, allow_directory=False)
+                    for p in auth_prof_arg.split(",")
+                    if p.strip()
+                ]
+                auth_profiles = resolve_auth_profiles_from_cli(",".join(validated_aps))
+            differ = TwoAccountAuthzDiffer(
+                host=clean_host,
+                port=port_val,
+                use_tls=use_tls,
+                auth_profiles=auth_profiles,
+                authorized=bool(host_arg and authorized),
+            )
+            if har_path_arg and Path(har_path_arg).is_file():
+                return differ.analyze_har_and_replay(
+                    har_path_arg,
+                    allow_live_replay=bool(allow_live_replay and host_arg and authorized),
+                    scan_profile=eff_profile,
+                )
+            if host_arg and authorized:
+                return differ.run_differential_audit()
+            return {"status": "skipped:no_har_or_authorized_host", "findings": [], "scan_profile": eff_profile}
+
+        elif name == "audit_openapi_graphql_schema":
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+            from engine.api_jwt_sdjwt_auditor import audit_graphql_schema
+
+            schema_text = self._parse_strict_str(args, "schema_text", None, allow_empty=True)
+            schema_path_arg = self._parse_strict_str(args, "schema_path", None, allow_empty=False)
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            if schema_text is not None:
+                findings = audit_graphql_schema(schema_text, file_path="inline.graphql")
+                return {"status": "completed", "schemas_checked": 1, "findings_count": len(findings), "findings": findings}
+            if schema_path_arg is not None:
+                sp = Path(
+                    self._validate_mcp_scan_path(schema_path_arg, workspace_root=explicit_ws_root, allow_directory=False)
+                )
+                findings = audit_graphql_schema(sp.read_text(encoding="utf-8", errors="replace"), file_path=str(sp))
+                return {"status": "completed", "schemas_checked": 1, "findings_count": len(findings), "findings": findings}
+            raw_target = (
+                self._parse_strict_str(args, "folder", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo_path", None, allow_empty=False)
+                or "."
+            )
+            root_p = Path(
+                self._validate_mcp_scan_path(raw_target, workspace_root=explicit_ws_root, allow_directory=True)
+            )
+            skip_d = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+            findings = []
+            schemas_checked = 0
+            if root_p.is_dir():
+                for dp, dns, fns in os.walk(root_p):
+                    dns[:] = [d for d in dns if d not in skip_d and not d.startswith(".")]
+                    for fn in fns:
+                        low = fn.lower()
+                        if low.endswith((".graphql", ".gql")) or (
+                            ("openapi" in low or "swagger" in low) and low.endswith((".json", ".yaml", ".yml"))
+                        ):
+                            fp = Path(dp) / fn
+                            schemas_checked += 1
+                            try:
+                                out = audit_graphql_schema(fp.read_text(encoding="utf-8", errors="replace"), file_path=str(fp))
+                                if isinstance(out, list):
+                                    findings.extend(out)
+                            except OSError:
+                                continue
+                            if schemas_checked >= 50:
+                                break
+                    if schemas_checked >= 50:
+                        break
+            return {
+                "status": "completed",
+                "target_path": str(root_p),
+                "schemas_checked": schemas_checked,
+                "findings_count": len(findings),
+                "findings": findings,
+            }
+
+        elif name == "run_money_toolkit_stage":
+            self._reject_shell_execution(args)
+            from engine.money_toolkit_wrappers import run_money_toolkit
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            folder_arg = self._parse_strict_str(args, "folder", None, allow_empty=True)
+            if folder_arg is not None:
+                self._validate_mcp_scan_path(folder_arg, workspace_root=explicit_ws_root, allow_directory=True)
+            raw_out = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            validated_out = self._validate_mcp_output_dir(
+                raw_out,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            host_arg = (
+                self._parse_strict_str(args, "host", None, allow_empty=True)
+                or self._parse_strict_str(args, "target", None, allow_empty=True)
+                or self._parse_strict_str(args, "target_url", None, allow_empty=True)
+                or None
+            )
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            tools_list = self._parse_str_list(args, "tools", None)
+            eff_profile = str(self._parse_strict_str(args, "scan_profile", "general") or "general").strip().lower()
+            zap_approach = str(self._parse_strict_str(args, "zap_approach", "autorun") or "autorun")
+            zap_mode = str(self._parse_strict_str(args, "zap_mode", "passive") or "passive")
+            zap_intensity = str(self._parse_strict_str(args, "zap_intensity", "intense") or "intense")
+            if not host_arg:
+                TargetAuthorizationGate.check_rate_limit()
+                return {
+                    "status": "skipped:no_live_target",
+                    "ok": True,
+                    "scan_profile": eff_profile,
+                    "findings": [],
+                    "dropped_count": 0,
+                }
+            self._authorize_mcp_target(host_arg, port=None, use_tls=None, authorized=authorized)
+            if not authorized:
+                raise PermissionError("Explicit authorized=True is required for run_money_toolkit_stage.")
+            return run_money_toolkit(
+                target=host_arg,
+                tools=tools_list,
+                authorized=True,
+                scan_profile=eff_profile,
+                out_dir=Path(validated_out) / "money_toolkit",
+                zap_approach=zap_approach,
+                zap_mode=zap_mode,
+                zap_intensity=zap_intensity,
+            )
+
+        elif name == "run_h2_race_probe":
+            self._reject_shell_execution(args)
+            from engine.h2_live_authz import H2SinglePacketRaceProber
+
+            host_arg = self._parse_strict_str(args, "host", None, allow_empty=False)
+            if not host_arg:
+                raise ValueError("Parameter 'host' is required for run_h2_race_probe.")
+            port_val = int(self._parse_strict_int(args, "port", 443, min_val=1, max_val=65535) or 443)
+            use_tls = bool(self._parse_strict_bool(args, "use_tls", True))
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            clean_host, port_val, use_tls = self._authorize_mcp_target(
+                host_arg,
+                port=port_val,
+                use_tls=use_tls,
+                authorized=authorized,
+            )
+            if not authorized:
+                raise PermissionError("Explicit authorized=True is required for run_h2_race_probe.")
+            prober = H2SinglePacketRaceProber(
+                host=clean_host,
+                port=port_val,
+                use_tls=use_tls,
+                authorized=True,
+            )
+            return prober.run_single_packet_race_probe()
 
         raise ValueError(f"Unknown tool: {name}")
 
@@ -6096,6 +6557,9 @@ class TerminatorMCPServer:
         sub_mode = (self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only").strip().lower()
         if sub_mode not in VALID_SUBMISSION_MODES:
             raise ValueError(f"Parameter 'submission_mode' must be one of {list(VALID_SUBMISSION_MODES)}.")
+        scan_profile_arg = (self._parse_strict_str(args, "scan_profile", "hackerone") or "hackerone").strip().lower()
+        if scan_profile_arg not in ("general", "hackerone"):
+            scan_profile_arg = "hackerone"
         pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
         delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api") or "api").strip().lower()
         if delivery_mode not in VALID_DELIVERY_MODES:
@@ -6186,6 +6650,7 @@ class TerminatorMCPServer:
             burst_interval_sec=burst_interval_sec,
             max_idle_interval_sec=max_idle_interval_sec,
             force_ollama=True,
+            scan_profile=scan_profile_arg,
             cool_off_mode=cool_off,
             submission_mode=sub_mode,
             pre_authorized_submit=pre_auth,

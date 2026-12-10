@@ -96,6 +96,38 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "smatch_static",
     "psalm_taint",
     "patch_delta_reproducer",
+    # M1 / M4 / M5 / M7 orthogonal non-LLM oracles
+    "owasp_zap_dast",
+    "runtime_oob_interactsh",
+    "delta_recon_suite",
+    "api_route_param_fuzz",
+    "h2_single_packet_race",
+    "mobile_frida_guard",
+    "origin_infra_search",
+    "dalfox_dom_verifier",
+    "playwright_dom_canary",
+    "semantic_boundary_ast",
+    "graphql_openapi_authz",
+    "js_bundle_delta",
+    "two_account_har_bola",
+    "presidio_pii",
+    "gliner_pii",
+    "redactx_phi",
+})
+
+RUNTIME_PROOF_ORACLE_IDS = frozenset({
+    "runtime_poe_container",
+    "runtime_poe_local_sandbox",
+    "runtime_3trial_wire",
+    "runtime_http_traffic_bound",
+    "owasp_zap_dast",
+    "runtime_oob_interactsh",
+    "h2_single_packet_race",
+    "dalfox_dom_verifier",
+    "playwright_dom_canary",
+    "two_account_har_bola",
+    "mobile_frida_guard",
+    "patch_delta_reproducer",
 })
 
 # Static triage-only verifiers that identify suspicious paths but NEVER alone prove runtime exploitability
@@ -437,18 +469,29 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
 
     # Infer independent oracles from concrete non-LLM provenance
     scanner = str(finding.get("scanner") or "").strip()
+    tool_source = str(finding.get("tool_source") or "").strip()
+    engine_name = str(finding.get("engine") or "").strip()
+    src_combined_l = f"{scanner} {tool_source} {engine_name}".strip().lower()
     scanner_l = scanner.lower()
-    if finding.get("z3_witness") or finding.get("z3_status") in ("sat", "unsat") or "z3" in scanner_l:
+    if finding.get("z3_witness") or finding.get("z3_status") in ("sat", "unsat") or "z3" in src_combined_l:
         indep.append("z3_smt")
     po_dict = finding.get("proof_oracle")
     if isinstance(po_dict, dict):
         po_oid = str(po_dict.get("independent_oracle_id") or "").strip()
         if po_oid and not is_correlated_oracle_name(po_oid):
             indep.append(po_oid)
-    if finding.get("lean4_verified") or "lean4" in scanner_l:
+    if finding.get("lean4_verified") or "lean4" in src_combined_l:
         indep.append("lean4_kernel")
-    if "formalpapers" in scanner_l or "formal_papers" in scanner_l:
+    if "formalpapers" in src_combined_l or "formal_papers" in src_combined_l:
         indep.append("formal_papers_source_audit")
+    for phi_eng in finding.get("phi_engines_used") or []:
+        pl = str(phi_eng or "").strip().lower()
+        if "presidio" in pl:
+            indep.append("presidio_pii")
+        elif "gliner" in pl:
+            indep.append("gliner_pii")
+        elif "redactx" in pl:
+            indep.append("redactx_phi")
     _v_mode = str(finding.get("verification_mode") or "").strip().lower()
     if str(finding.get("poe_verification_status") or "").lower() == "verified" or (
         int(finding.get("poe_level") or 0) >= 3
@@ -461,13 +504,20 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
     _live_wire_scanners = (
         "LiveH2DesyncProber",
         "TwoAccountAuthzDiffer",
+        "RFCHunt-TwoAccountAuthzDiffer",
         "H2SinglePacketRaceProber",
         "StatefulBusinessLogicProber",
         "DeepRepoAudit-LiveProxyFuzz",
+        "owasp_zap",
+        "interactsh_client",
+        "h2_single_packet",
+        "headless_dom_postmessage",
+        "dalfox",
+        "playwright_dom",
     )
     _is_flaky = has_flaky_reproduction(finding)
     if not _is_flaky:
-        if scanner in _live_wire_scanners and int(finding.get("poe_level") or 0) >= 3:
+        if (scanner in _live_wire_scanners or tool_source in _live_wire_scanners or engine_name in _live_wire_scanners) and int(finding.get("poe_level") or 0) >= 3:
             indep.append("runtime_3trial_wire")
         if (_safe_int_opt(finding.get("differential_trials_passed")) or 0) >= 3:
             indep.append("runtime_3trial_wire")
@@ -483,30 +533,64 @@ def _extract_oracles_from_finding(finding: Dict[str, Any]) -> tuple[List[str], L
         ):
             indep.append("runtime_http_traffic_bound")
 
-    # Classify scanner if not purely LLM/speculative
+    # Classify scanner / tool_source / engine if not purely LLM/speculative
     ev_lane = str(finding.get("evidence_lane") or "").upper()
+    active_src = tool_source or scanner or engine_name
+    active_src_l = active_src.lower()
     if ev_lane == "LLM_HEURISTIC" or finding.get("llm_only") is True:
-        if scanner and not any(scanner_l in c.lower() for c in corr):
-            corr.append(f"llm_{scanner}" if not scanner_l.startswith("llm_") else scanner)
-    elif scanner and scanner_l not in _CORRELATED_ONLY_SCANNERS and not is_correlated_oracle_name(scanner):
-        if "semgrep" in scanner_l:
+        if active_src and not any(active_src_l in c.lower() for c in corr):
+            corr.append(f"llm_{active_src}" if not active_src_l.startswith("llm_") else active_src)
+    elif src_combined_l and scanner_l not in _CORRELATED_ONLY_SCANNERS and not is_correlated_oracle_name(active_src):
+        if "semgrep" in src_combined_l:
             indep.append("semgrep_native")
-        elif "trivy" in scanner_l:
+        elif "trivy" in src_combined_l:
             indep.append("trivy_native")
-        elif "trufflehog" in scanner_l:
+        elif "trufflehog" in src_combined_l:
             indep.append("trufflehog_native")
-        elif "infisical" in scanner_l:
+        elif "infisical" in src_combined_l:
             indep.append("infisical_native")
-        elif "bumblebee" in scanner_l:
+        elif "bumblebee" in src_combined_l:
             indep.append("bumblebee_threat_intel")
-        elif "aiscan" in scanner_l:
+        elif "aiscan" in src_combined_l:
             indep.append("aiscan_native")
-        elif "raptor" in scanner_l:
+        elif "raptor" in src_combined_l:
             indep.append("raptor_native")
-        elif "codeql" in scanner_l:
+        elif "codeql" in src_combined_l:
             indep.append("codeql_native")
-        elif "verificationinversion" in scanner_l:
+        elif "verificationinversion" in src_combined_l:
             indep.append("ast_invariant")
+        elif "owasp_zap" in src_combined_l or "zap_dast" in src_combined_l:
+            indep.append("owasp_zap_dast")
+        elif "interactsh" in src_combined_l or "oob_interactsh" in src_combined_l:
+            indep.append("runtime_oob_interactsh")
+        elif "delta_recon" in src_combined_l:
+            indep.append("delta_recon_suite")
+        elif "api_route_param_fuzz" in src_combined_l or any(t in src_combined_l for t in ("kiterunner", "ffuf", "arjun", "x8")):
+            indep.append("api_route_param_fuzz")
+        elif "h2_single_packet" in src_combined_l or "h2singlepacket" in src_combined_l:
+            indep.append("h2_single_packet_race")
+        elif "mobile_frida" in src_combined_l or "frida" in src_combined_l or "objection" in src_combined_l:
+            indep.append("mobile_frida_guard")
+        elif "origin_infra" in src_combined_l or "smap" in src_combined_l or "clouddanglingasset" in src_combined_l:
+            indep.append("origin_infra_search")
+        elif "dalfox" in src_combined_l:
+            indep.append("dalfox_dom_verifier")
+        elif "playwright" in src_combined_l or "headless_dom" in src_combined_l:
+            indep.append("playwright_dom_canary")
+        elif "semanticboundary" in src_combined_l or "semantic_boundar" in src_combined_l or "tsauthedge" in src_combined_l:
+            indep.append("semantic_boundary_ast")
+        elif "graphql" in src_combined_l or "openapi" in src_combined_l or "api_jwt_sdjwt" in src_combined_l:
+            indep.append("graphql_openapi_authz")
+        elif "js_bundle_delta" in src_combined_l or "jsbundle" in src_combined_l:
+            indep.append("js_bundle_delta")
+        elif "twoaccountauthz" in src_combined_l or "har_bola" in src_combined_l or "statefulbusinesslogic" in src_combined_l or "harthreathunter" in src_combined_l:
+            indep.append("two_account_har_bola")
+        elif "presidio" in src_combined_l:
+            indep.append("presidio_pii")
+        elif "gliner" in src_combined_l:
+            indep.append("gliner_pii")
+        elif "redactx" in src_combined_l:
+            indep.append("redactx_phi")
         elif ev_lane == "DETERMINISTIC_STATIC":
             indep.append("ast_rule")
 
@@ -668,9 +752,17 @@ def derive_epistemic_status(
         or finding.get("poc_verified_runtime") is True
         or bool(finding.get("is_verified"))
     )
+    _has_rt_oracle = bool(set(indep) & RUNTIME_PROOF_ORACLE_IDS)
+    _prior_rt_claim = (
+        prior_ep_raw == EpistemicStatus.PROVEN_RUNTIME.value
+        and poe_level >= 3
+        and _has_rt_oracle
+        and not flaky_repro
+    )
     rt_executed = (not ev_static_triage) and (not ev_large_alloc_unverified) and bool(
         runtime_poe_verified
         or ev_rt_reproduced
+        or _prior_rt_claim
         or finding.get("runtime_poe_executed") is True
         or finding.get("runtime_poe_verified") is True
         or poe_status_str == "verified"
@@ -681,6 +773,7 @@ def derive_epistemic_status(
     rt_passed = (not flaky_repro) and (not ev_static_triage) and (not ev_large_alloc_unverified) and bool(
         runtime_poe_verified
         or ev_rt_reproduced
+        or _prior_rt_claim
         or finding.get("runtime_poe_passed") is True
         or finding.get("runtime_poe_verified") is True
         or poe_status_str == "verified"
@@ -1000,10 +1093,184 @@ def enrich_sarif_result_epistemic(sarif_result: Dict[str, Any], finding: Dict[st
     return sarif_result
 
 
+def merge_findings_monotonic(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Losslessly merges `incoming` into `existing` under strict monotonic epistemic dominance:
+      - `PROVEN_RUNTIME` > `PROVEN_STATIC_INVARIANT` > `UNRESOLVED` (> `REFUTED` across tools).
+      - An incoming `UNRESOLVED` or LLM-only finding NEVER lowers an existing `PROVEN_RUNTIME`
+        or `PROVEN_STATIC_INVARIANT` finding or its `severity`/`confidence`.
+      - An opposing `REFUTED` verdict from another tool is recorded in `dissenting_tool_verdicts`
+        without erasing an active (`PROVEN_RUNTIME` / `PROVEN_STATIC_INVARIANT` / `UNRESOLVED`) finding.
+      - Unions `corroborating_scanners`, `independent_oracles`, `correlated_oracles`,
+        `satisfied_checks`, `tool_verdicts`, and `contributing_evidence`.
+    """
+    _ep_dom = {
+        EpistemicStatus.PROVEN_RUNTIME.value: 3,
+        EpistemicStatus.PROVEN_STATIC_INVARIANT.value: 2,
+        EpistemicStatus.UNRESOLVED.value: 1,
+        EpistemicStatus.REFUTED.value: 0,
+    }
+    _sev_dom = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+
+    def _effective_ep(d: Dict[str, Any]) -> str:
+        raw_ep = str(d.get("epistemic_status") or "").strip().upper()
+        if raw_ep in _ep_dom:
+            return raw_ep
+        if d.get("false_positive") is True:
+            return EpistemicStatus.REFUTED.value
+        indep_l, _ = _extract_oracles_from_finding(d)
+        if int(d.get("poe_level") or 0) >= 3 and indep_l and not has_flaky_reproduction(d):
+            return EpistemicStatus.PROVEN_RUNTIME.value
+        return EpistemicStatus.UNRESOLVED.value
+
+    ep_a = _effective_ep(existing)
+    ep_b = _effective_ep(incoming)
+
+    # Pick dominant base record (stronger epistemic state wins; tie breaks on severity then poe_level)
+    sev_a_s = str(existing.get("severity") or "INFO").strip().upper()
+    sev_b_s = str(incoming.get("severity") or "INFO").strip().upper()
+    rank_a = (_ep_dom.get(ep_a, 1), _sev_dom.get(sev_a_s, 0), int(existing.get("poe_level") or 0))
+    rank_b = (_ep_dom.get(ep_b, 1), _sev_dom.get(sev_b_s, 0), int(incoming.get("poe_level") or 0))
+
+    primary, secondary = (existing, incoming) if rank_a >= rank_b else (incoming, existing)
+    winner_ep = ep_a if rank_a >= rank_b else ep_b
+    merged = dict(primary)
+
+    # Preserve highest severity & confidence monotonically
+    if _sev_dom.get(sev_b_s, 0) > _sev_dom.get(sev_a_s, 0):
+        merged["severity"] = incoming.get("severity")
+        if "severity_upper" in merged or "severity_upper" in incoming:
+            merged["severity_upper"] = sev_b_s
+    elif "severity" in existing:
+        merged["severity"] = existing["severity"]
+
+    conf_a = _safe_float_opt(existing.get("confidence"))
+    conf_b = _safe_float_opt(incoming.get("confidence"))
+    if conf_a is not None or conf_b is not None:
+        merged["confidence"] = max(c for c in (conf_a, conf_b) if c is not None)
+    econf_a = _safe_float_opt(existing.get("ensemble_confidence"))
+    econf_b = _safe_float_opt(incoming.get("ensemble_confidence"))
+    if econf_a is not None or econf_b is not None:
+        merged["ensemble_confidence"] = max(c for c in (econf_a, econf_b) if c is not None)
+
+    if winner_ep != EpistemicStatus.REFUTED.value:
+        merged["poe_level"] = max(int(existing.get("poe_level") or 0), int(incoming.get("poe_level") or 0))
+        merged["false_positive"] = False
+
+    # Union scanners, oracles, satisfied checks, evidence, and tool verdicts
+    scanners: List[str] = []
+    for src_d in (existing, incoming):
+        for s_item in src_d.get("corroborating_scanners") or []:
+            if str(s_item or "").strip():
+                scanners.append(str(s_item).strip())
+        for k_s in ("scanner", "tool_source"):
+            sv = str(src_d.get(k_s) or "").strip()
+            if sv:
+                scanners.append(sv)
+    merged["corroborating_scanners"] = _dedupe_str_list(scanners)
+
+    indep_a, corr_a = _extract_oracles_from_finding(existing)
+    indep_b, corr_b = _extract_oracles_from_finding(incoming)
+    merged_indep = _dedupe_str_list(indep_a + indep_b)
+    merged_corr = _dedupe_str_list(corr_a + corr_b)
+
+    sat_checks: List[str] = []
+    for src_d in (existing, incoming):
+        sat_checks.extend(src_d.get("satisfied_checks") or [])
+        sj = src_d.get("status_justification")
+        if isinstance(sj, dict):
+            sat_checks.extend(sj.get("satisfied_checks") or [])
+    merged_sat = _dedupe_str_list(sat_checks)
+
+    ev_items: List[str] = []
+    for src_d in (existing, incoming):
+        for ce in src_d.get("contributing_evidence") or []:
+            if str(ce or "").strip():
+                ev_items.append(str(ce).strip())
+        for ek in ("evidence", "evidence_quote", "poc_output"):
+            ev_s = str(src_d.get(ek) or "").strip()
+            if ev_s:
+                ev_items.append(ev_s[:400])
+    merged["contributing_evidence"] = _dedupe_str_list(ev_items)[:25]
+
+    def _make_verdict_row(src_d: Dict[str, Any], ep_val: str) -> Dict[str, Any]:
+        return {
+            "scanner": str(src_d.get("tool_source") or src_d.get("scanner") or "unknown").strip(),
+            "rule_id": str(src_d.get("rule_id") or src_d.get("id") or "").strip(),
+            "epistemic_status": ep_val,
+            "severity": str(src_d.get("severity") or "INFO").strip().upper(),
+            "poe_level": int(src_d.get("poe_level") or 0),
+            "reason": str(src_d.get("summary") or src_d.get("description") or src_d.get("title") or "")[:240],
+        }
+
+    verdicts: List[Dict[str, Any]] = []
+    seen_verdict_keys: set[tuple[str, str, str]] = set()
+    for src_d, ep_val in ((existing, ep_a), (incoming, ep_b)):
+        for existing_v in src_d.get("tool_verdicts") or []:
+            if isinstance(existing_v, dict):
+                vk = (
+                    str(existing_v.get("scanner") or ""),
+                    str(existing_v.get("rule_id") or ""),
+                    str(existing_v.get("epistemic_status") or ""),
+                )
+                if vk not in seen_verdict_keys:
+                    seen_verdict_keys.add(vk)
+                    verdicts.append(dict(existing_v))
+        row_v = _make_verdict_row(src_d, ep_val)
+        rk = (row_v["scanner"], row_v["rule_id"], row_v["epistemic_status"])
+        if rk not in seen_verdict_keys:
+            seen_verdict_keys.add(rk)
+            verdicts.append(row_v)
+    merged["tool_verdicts"] = verdicts
+
+    # Record dissenting REFUTED verdicts without erasing an active winner
+    dissents: List[Dict[str, Any]] = []
+    seen_diss_keys: set[tuple[str, str]] = set()
+    for src_d in (existing, incoming):
+        for dv in src_d.get("dissenting_tool_verdicts") or []:
+            if isinstance(dv, dict):
+                dk = (str(dv.get("scanner") or ""), str(dv.get("rule_id") or ""))
+                if dk not in seen_diss_keys:
+                    seen_diss_keys.add(dk)
+                    dissents.append(dict(dv))
+    if winner_ep != EpistemicStatus.REFUTED.value:
+        for src_d, ep_val in ((existing, ep_a), (incoming, ep_b)):
+            if ep_val == EpistemicStatus.REFUTED.value:
+                d_row = _make_verdict_row(src_d, ep_val)
+                dk = (d_row["scanner"], d_row["rule_id"])
+                if dk not in seen_diss_keys:
+                    seen_diss_keys.add(dk)
+                    dissents.append(d_row)
+    if dissents:
+        merged["dissenting_tool_verdicts"] = dissents
+
+    # Preserve winner epistemic status + unified justification monotonically
+    merged["epistemic_status"] = winner_ep
+    merged["independent_oracles"] = merged_indep
+    merged["correlated_oracles"] = merged_corr
+    merged["satisfied_checks"] = merged_sat
+
+    prim_j = dict(primary.get("status_justification") or {}) if isinstance(primary.get("status_justification"), dict) else {}
+    sec_j = dict(secondary.get("status_justification") or {}) if isinstance(secondary.get("status_justification"), dict) else {}
+    merged["status_justification"] = StatusJustification(
+        epistemic_status=winner_ep,
+        satisfied_checks=merged_sat,
+        failed_checks=list(prim_j.get("failed_checks") or []) if winner_ep == EpistemicStatus.REFUTED.value else [],
+        missing_evidence=[] if winner_ep == EpistemicStatus.PROVEN_RUNTIME.value else _dedupe_str_list(prim_j.get("missing_evidence") or []),
+        independent_oracles=merged_indep,
+        correlated_oracles=merged_corr,
+        axiom_dependencies=_dedupe_str_list(list(prim_j.get("axiom_dependencies") or []) + list(sec_j.get("axiom_dependencies") or [])),
+        megatheorem_dependencies=_dedupe_str_list(list(prim_j.get("megatheorem_dependencies") or []) + list(sec_j.get("megatheorem_dependencies") or [])),
+    ).to_dict()
+
+    return merged
+
+
 __all__ = [
     "ALL_EPISTEMIC_STATUSES",
     "EpistemicStatus",
     "INDEPENDENT_ORACLE_KINDS",
+    "RUNTIME_PROOF_ORACLE_IDS",
     "StatusJustification",
     "attach_epistemic_metadata",
     "can_promote_to_proven_runtime",
@@ -1014,4 +1281,5 @@ __all__ = [
     "is_correlated_oracle_name",
     "is_strictly_reproducible",
     "map_legacy_label_to_epistemic",
+    "merge_findings_monotonic",
 ]

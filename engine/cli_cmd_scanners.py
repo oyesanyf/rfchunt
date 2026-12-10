@@ -2285,6 +2285,16 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
 
     trace_fn = (lambda msg: print(msg, file=sys.stderr, flush=True)) if as_json else (lambda msg: print(msg, flush=True))
     eff_scan_profile, eff_program_meta, eff_policy_text = _resolve_cli_scan_profile(args)
+    host_arg = getattr(args, "host", None)
+    authorized_arg = bool(getattr(args, "authorized", False))
+    if host_arg:
+        from engine.safe_network_validator import parse_host_and_port, validate_and_authorize_target
+
+        c_host, _, _ = parse_host_and_port(str(host_arg), default_port=443, use_tls=getattr(args, "tls", None))
+        ok_auth, auth_reason = validate_and_authorize_target(c_host, authorized=authorized_arg)
+        if not ok_auth:
+            print(f"[!] Target authorization error for {host_arg}: {auth_reason}", file=(sys.stderr if as_json else sys.stdout))
+            sys.exit(1)
     orch = EnsembleOrchestrator(reports_dir=str(out_dir), on_trace=trace_fn)
     res = orch.run_standalone(
         str(repo),
@@ -2300,7 +2310,7 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         enable_droid_llm_hunter=getattr(args, "enable_droid_llm_hunter", None),
         apk_path=getattr(args, "apk_path", None),
         android_package=getattr(args, "android_package", None),
-        authorized=bool(getattr(args, "authorized", False)),
+        authorized=authorized_arg,
         enable_cloudflare_audit=not bool(getattr(args, "no_cloudflare_audit", False)),
         enable_compliance_map=not bool(getattr(args, "no_compliance_map", False)),
         hybrid_panel=bool(getattr(args, "hybrid_panel", False)),
@@ -2308,6 +2318,11 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         scan_profile=eff_scan_profile,
         program_meta=eff_program_meta,
         policy_text=eff_policy_text,
+        host=str(host_arg) if host_arg else None,
+        har_path=getattr(args, "har_path", None) or getattr(args, "import_har", None),
+        enable_money_toolkit=bool(getattr(args, "enable_money_toolkit", False)),
+        money_tools=_resolve_money_tools_from_args(args),
+        zap_intensity=str(getattr(args, "zap_intensity", "intense") or "intense"),
     )
 
     if getattr(args, "art_log_trajectories", False):
@@ -2720,6 +2735,9 @@ def cmd_all(args):
             "enable_pe_audit": not bool(getattr(args, "no_pe_audit", False)),
             "pe_include_host_audit": bool(getattr(args, "pe_include_host_audit", False)),
             "pe_include_yara": bool(getattr(args, "pe_include_yara", True)),
+            "enable_money_toolkit": bool(getattr(args, "enable_money_toolkit", False)),
+            "money_tools": _resolve_money_tools_from_args(args),
+            "zap_intensity": str(getattr(args, "zap_intensity", "intense") or "intense"),
             "hybrid": is_hybrid,
             "export_archive": eff_export_archive,
             "archive_path": eff_archive_path,
@@ -4626,9 +4644,339 @@ def cmd_fast_ooda(args) -> int:
     return 0
 
 
+def _resolve_local_folder_arg(args: Any) -> str:
+    return str(
+        getattr(args, "folder", None)
+        or getattr(args, "repo", None)
+        or getattr(args, "raptor_target", None)
+        or getattr(args, "path", None)
+        or getattr(args, "target_arg", None)
+        or "."
+    )
+
+
+def _resolve_money_tools_from_args(args: Any) -> Optional[List[str]]:
+    selected: List[str] = []
+    if getattr(args, "zap_proxy", None):
+        selected.append("owasp_zap")
+    if getattr(args, "enable_interactsh", False):
+        selected.append("interactsh_client")
+    if getattr(args, "enable_h2_race", False):
+        selected.append("h2_single_packet")
+    if getattr(args, "enable_mobile_frida", False):
+        selected.append("mobile_frida_guard")
+    if getattr(args, "enable_dom_xss", False):
+        selected.append("headless_dom_postmessage")
+    return selected or None
+
+
+def cmd_semantic_audit(args: Any) -> Dict[str, Any]:
+    """Run M1 generalized multi-language semantic & trust-boundary detectors on `--folder`."""
+    from engine.cli_render import render_json, render_kv_panel
+    from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    folder = _resolve_local_folder_arg(args)
+    if not os.path.exists(folder):
+        err = {"status": "error", "error": f"Target folder does not exist: {folder}"}
+        if as_json:
+            render_json(err)
+            return err
+        print(f"[!] Target folder does not exist: {folder}")
+        sys.exit(1)
+
+    eff_profile, _, _ = _resolve_cli_scan_profile(args)
+    res = scan_repository_semantic_boundaries(folder, scan_profile=eff_profile)
+    res.setdefault("scan_profile", eff_profile)
+    res.setdefault("target_path", str(Path(folder).resolve(strict=False)))
+    if as_json:
+        render_json(res)
+        return res
+    render_kv_panel(
+        "RFCHunt M1 Semantic & Trust-Boundary Audit (--semantic-audit)",
+        {
+            "Target Folder": res.get("target_path", folder),
+            "Scan Profile": eff_profile,
+            "Files Scanned": res.get("files_scanned", 0),
+            "Findings": res.get("findings_count", len(res.get("findings") or [])),
+        },
+        plain=plain,
+    )
+    return res
+
+
+def cmd_js_delta(args: Any) -> Dict[str, Any]:
+    """Run M4 JS bundle beautifier, endpoint extractor & AST diff monitor on `--folder`."""
+    from engine.cli_render import render_json, render_kv_panel
+    from engine.ml_diff_and_recon_ranker import JSBundleDeltaMonitor
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    folder = _resolve_local_folder_arg(args)
+    root = Path(folder).resolve(strict=False)
+    if not root.exists():
+        err = {"status": "error", "error": f"Target folder does not exist: {folder}"}
+        if as_json:
+            render_json(err)
+            return err
+        print(f"[!] Target folder does not exist: {folder}")
+        sys.exit(1)
+
+    skip_dirs = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+    bundles: List[Dict[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fn in filenames:
+            low = fn.lower()
+            if low.endswith((".js", ".mjs")):
+                fp = Path(dirpath) / fn
+                try:
+                    if fp.stat().st_size <= 512_000:
+                        bundles.append(
+                            {
+                                "url": str(fp.relative_to(root)),
+                                "content": fp.read_text(encoding="utf-8", errors="replace"),
+                            }
+                        )
+                except OSError:
+                    continue
+                if len(bundles) >= 40:
+                    break
+        if len(bundles) >= 40:
+            break
+
+    out_dir = Path(str(getattr(args, "output_dir", None) or "reports"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mon = JSBundleDeltaMonitor(db_path=str(out_dir / "js_bundle_delta.db"))
+    res = mon.observe_bundles(bundles, program_handle=root.name) if (bundles and hasattr(mon, "observe_bundles")) else {"status": "no_js_bundles", "findings": []}
+    res.setdefault("target_path", str(root))
+    res.setdefault("bundles_checked", len(bundles))
+    if as_json:
+        render_json(res)
+        return res
+    render_kv_panel(
+        "RFCHunt M4 JS Bundle Delta Monitor (--js-delta)",
+        {
+            "Target Folder": str(root),
+            "Bundles Checked": len(bundles),
+            "Findings": len(res.get("findings") or []),
+        },
+        plain=plain,
+    )
+    return res
+
+
+def cmd_authz_diff(args: Any) -> Dict[str, Any]:
+    """Run M4 Two-Account BOLA/IDOR differential replay & HAR authorization audit."""
+    from engine.cli_render import render_json, render_kv_panel
+    from engine.h2_live_authz import TwoAccountAuthzDiffer, resolve_auth_profiles_from_cli
+    from engine.safe_network_validator import parse_host_and_port, validate_and_authorize_target
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    eff_profile, _, _ = _resolve_cli_scan_profile(args)
+    har_file = getattr(args, "har_path", None) or getattr(args, "import_har", None)
+    host_arg = getattr(args, "host", None)
+    authorized_arg = bool(getattr(args, "authorized", False))
+
+    clean_host = "localhost"
+    port_val = 443
+    use_tls = True
+    if host_arg:
+        clean_host, port_val, use_tls = parse_host_and_port(
+            str(host_arg),
+            default_port=getattr(args, "port", None) or 443,
+            use_tls=getattr(args, "tls", None),
+        )
+        ok_auth, reason = validate_and_authorize_target(clean_host, authorized=authorized_arg)
+        if not ok_auth:
+            err = {"status": "blocked_authorization", "error": reason, "target": clean_host}
+            if as_json:
+                render_json(err)
+            else:
+                print(f"[!] Target authorization error for {host_arg}: {reason}")
+            sys.exit(1)
+
+    auth_prof_raw = getattr(args, "auth_profile", None)
+    auth_profiles = resolve_auth_profiles_from_cli(auth_prof_raw) if auth_prof_raw else None
+    differ = TwoAccountAuthzDiffer(
+        host=clean_host,
+        port=port_val,
+        use_tls=use_tls,
+        auth_profiles=auth_profiles,
+        authorized=bool(host_arg and authorized_arg),
+    )
+    if har_file and Path(str(har_file)).is_file():
+        res = differ.analyze_har_and_replay(
+            str(har_file),
+            allow_live_replay=bool(host_arg and authorized_arg),
+            scan_profile=eff_profile,
+        )
+    elif host_arg and authorized_arg:
+        res = differ.run_differential_audit()
+    else:
+        res = {
+            "status": "skipped:no_har_or_authorized_host",
+            "findings": [],
+            "scan_profile": eff_profile,
+        }
+    if as_json:
+        render_json(res)
+        return res
+    render_kv_panel(
+        "RFCHunt M4 Two-Account BOLA/IDOR Diff (--authz-diff)",
+        {
+            "Host": host_arg or "(offline HAR)",
+            "HAR File": har_file or "-",
+            "Scan Profile": eff_profile,
+            "Status": res.get("status", "completed"),
+            "Findings": len(res.get("findings") or []),
+        },
+        plain=plain,
+    )
+    return res
+
+
+def cmd_graphql_audit(args: Any) -> Dict[str, Any]:
+    """Run M4 GraphQL & OpenAPI schema authorization auditor on `--folder`."""
+    from engine.api_jwt_sdjwt_auditor import audit_graphql_schema
+    from engine.cli_render import render_json, render_kv_panel
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    folder = _resolve_local_folder_arg(args)
+    root = Path(folder).resolve(strict=False)
+    if not root.exists():
+        err = {"status": "error", "error": f"Target folder does not exist: {folder}"}
+        if as_json:
+            render_json(err)
+            return err
+        print(f"[!] Target folder does not exist: {folder}")
+        sys.exit(1)
+
+    skip_dirs = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+    findings: List[Dict[str, Any]] = []
+    schemas_checked = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fn in filenames:
+            low = fn.lower()
+            if low.endswith((".graphql", ".gql")) or (
+                ("openapi" in low or "swagger" in low) and low.endswith((".json", ".yaml", ".yml"))
+            ):
+                fp = Path(dirpath) / fn
+                schemas_checked += 1
+                try:
+                    raw = fp.read_text(encoding="utf-8", errors="replace")
+                    out = audit_graphql_schema(raw, file_path=str(fp))
+                    if isinstance(out, list):
+                        findings.extend(out)
+                except OSError:
+                    continue
+                if schemas_checked >= 60:
+                    break
+        if schemas_checked >= 60:
+            break
+
+    res = {
+        "status": "completed",
+        "target_path": str(root),
+        "schemas_checked": schemas_checked,
+        "findings_count": len(findings),
+        "findings": findings,
+    }
+    if as_json:
+        render_json(res)
+        return res
+    render_kv_panel(
+        "RFCHunt M4 GraphQL/OpenAPI Schema Audit (--graphql-audit)",
+        {
+            "Target Folder": str(root),
+            "Schemas Checked": schemas_checked,
+            "Findings": len(findings),
+        },
+        plain=plain,
+    )
+    return res
+
+
+def cmd_money_toolkit(args: Any) -> Dict[str, Any]:
+    """Run M7 8-tool money-making bug bounty toolkit + OWASP ZAP on authorized `--host`."""
+    from engine.cli_render import render_json, render_kv_panel
+    from engine.money_toolkit_wrappers import run_money_toolkit
+    from engine.safe_network_validator import parse_host_and_port, validate_and_authorize_target
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    host_arg = getattr(args, "host", None)
+    authorized_arg = bool(getattr(args, "authorized", False))
+    eff_profile, _, _ = _resolve_cli_scan_profile(args)
+    out_dir = Path(str(getattr(args, "output_dir", None) or "reports")) / "money_toolkit"
+
+    if not host_arg:
+        res = {
+            "status": "skipped:no_live_target",
+            "findings": [],
+            "scan_profile": eff_profile,
+        }
+        if as_json:
+            render_json(res)
+            return res
+        render_kv_panel(
+            "RFCHunt M7 Money-Making Toolkit (--money-toolkit)",
+            {"Status": "skipped:no_live_target (pass --host <url> --authorized)"},
+            plain=plain,
+        )
+        return res
+
+    clean_host, _, _ = parse_host_and_port(
+        str(host_arg),
+        default_port=getattr(args, "port", None) or 443,
+        use_tls=getattr(args, "tls", None),
+    )
+    ok_auth, reason = validate_and_authorize_target(clean_host, authorized=authorized_arg)
+    if not ok_auth or not authorized_arg:
+        err = {
+            "status": "skipped:authorization_required",
+            "error": reason or "--authorized is required for live money-toolkit probes",
+            "target": clean_host,
+        }
+        if as_json:
+            render_json(err)
+        else:
+            print(f"[!] Authorization required for --money-toolkit on {host_arg}: {err['error']}")
+        sys.exit(1)
+
+    res = run_money_toolkit(
+        target=str(host_arg),
+        tools=_resolve_money_tools_from_args(args),
+        authorized=True,
+        scan_profile=eff_profile,
+        out_dir=out_dir,
+        zap_approach="daemon" if getattr(args, "zap_proxy", None) else "autorun",
+        zap_intensity=str(getattr(args, "zap_intensity", "intense") or "intense"),
+    )
+    if as_json:
+        render_json(res)
+        return res
+    render_kv_panel(
+        "RFCHunt M7 Money-Making Toolkit (--money-toolkit)",
+        {
+            "Target": str(host_arg),
+            "ZAP Intensity": str(getattr(args, "zap_intensity", "intense") or "intense"),
+            "Scan Profile": eff_profile,
+            "Status": res.get("status", "completed"),
+            "Findings": len(res.get("findings") or []),
+        },
+        plain=plain,
+    )
+    return res
+
+
 register_cli_commands({
     name: globals()[name]
-    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_autonomous_hunt', 'cmd_fast_ooda', 'cmd_mantis', 'cmd_pe_audit', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+    for name in ['cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_authz_diff', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_graphql_audit', 'cmd_har_hunt', 'cmd_js_delta', 'cmd_kitesurf', 'cmd_autonomous_hunt', 'cmd_fast_ooda', 'cmd_mantis', 'cmd_money_toolkit', 'cmd_pe_audit', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_semantic_audit', 'cmd_stride', 'cmd_verify_evidence']
 })
 
-__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_har_hunt', 'cmd_kitesurf', 'cmd_autonomous_hunt', 'cmd_fast_ooda', 'cmd_mantis', 'cmd_pe_audit', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_stride', 'cmd_verify_evidence']
+__all__ = ['_run_all_aixcc_extensions', 'cmd_aiscan', 'cmd_all', 'cmd_artex', 'cmd_artex_loop', 'cmd_authz_diff', 'cmd_call_graph_slice', 'cmd_deep_audit', 'cmd_ensemble', 'cmd_formal', 'cmd_fuzz_bridge', 'cmd_graphql_audit', 'cmd_har_hunt', 'cmd_js_delta', 'cmd_kitesurf', 'cmd_autonomous_hunt', 'cmd_fast_ooda', 'cmd_mantis', 'cmd_money_toolkit', 'cmd_pe_audit', 'cmd_poc', 'cmd_poe_verify', 'cmd_pqc_cbom', 'cmd_prompt_smuggle', 'cmd_proxy_har_capture', 'cmd_raptor', 'cmd_replicator_harness', 'cmd_replicator_shield', 'cmd_sandbox_invariants', 'cmd_semantic_audit', 'cmd_stride', 'cmd_verify_evidence']

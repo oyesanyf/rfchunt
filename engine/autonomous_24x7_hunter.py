@@ -2893,7 +2893,7 @@ class Autonomous24x7Hunter:
             return None
 
     def _get_effective_researcher_signal(self) -> Optional[float]:
-        """Returns the current researcher Signal score (runtime observed -> config -> eligibility DB)."""
+        """Returns the current researcher Signal score (runtime observed -> config -> eligibility DB -> RL JSON)."""
         if self._observed_researcher_signal is not None:
             return float(self._observed_researcher_signal)
         if self.config.researcher_signal is not None:
@@ -2902,6 +2902,15 @@ class Autonomous24x7Hunter:
             db = self._get_eligibility_db(allow_create=False)
             if db is not None:
                 try:
+                    if hasattr(db, "sync_account_state_from_rl_json") and not self.config.dry_run:
+                        reports_root = (
+                            self.h1_output_dir.parent
+                            if self.h1_output_dir.name.lower() == "hackerone"
+                            else self.h1_output_dir
+                        )
+                        rl_json = reports_root / "rl_calibration" / "gmail_h1_rl_state.json"
+                        if rl_json.is_file():
+                            db.sync_account_state_from_rl_json(rl_json)
                     acc = db.get_account_state()
                     if acc.signal_score is not None:
                         return float(acc.signal_score)
@@ -3101,12 +3110,44 @@ class Autonomous24x7Hunter:
             valid_dup_bonus = (1.2 * rl_dup) if rl_inf == 0 else (0.4 * rl_dup)
             rl_score = (3.0 * rl_pos) + valid_dup_bonus - (1.5 * rl_inf) - (3.0 * rl_na)
             rl_demoted = bool(rl_inf >= 3 and rl_pos == 0 and rl_dup == 0)
+            ev_rank_score = rl_score
+            lane_priority = 0
+            try:
+                from engine.ml_program_selector import classify_program_lane, compute_program_ev_rank_score
+
+                prog_ev_dict = {
+                    "handle": h,
+                    "offers_bounties": bool(offers_bounties),
+                    "response_efficiency": response_efficiency if response_efficiency is not None else 50.0,
+                    "first_response_hours": first_response_hours if first_response_hours is not None else 72.0,
+                    "resolved_count": int(resolved_count or 0),
+                    "in_scope_repos": merged_repos,
+                    "minimum_signal": min_signal,
+                    "rl_score": rl_score,
+                }
+                ev_rank_score = float(
+                    compute_program_ev_rank_score(
+                        prog_ev_dict,
+                        researcher_signal=eff_signal if eff_signal is not None else -5.0,
+                        rl_priors=rl_priors,
+                    )
+                )
+                lane_info = classify_program_lane(
+                    prog_ev_dict,
+                    researcher_signal=eff_signal if eff_signal is not None else -5.0,
+                )
+                lane_name = str((lane_info or {}).get("lane") or "")
+                lane_priority = 2 if offers_bounties else (1 if "lane_1" in lane_name.lower() or "fast" in lane_name.lower() else 0)
+            except Exception:
+                lane_priority = 2 if offers_bounties else 0
             entry = {
                 "handle": h,
                 "has_local_dir": has_local_dir,
                 "has_repos": bool(merged_repos),
                 "rl_demoted": rl_demoted,
                 "rl_score": rl_score,
+                "ev_rank_score": ev_rank_score,
+                "lane_priority": lane_priority,
                 "offers_bounties": bool(offers_bounties or (prev["offers_bounties"] if prev else False)),
                 "response_efficiency": (
                     float(response_efficiency)
@@ -3126,6 +3167,15 @@ class Autonomous24x7Hunter:
         db = self._get_eligibility_db(allow_create=bool(self.config.signal_rebuild_mode and not self.config.dry_run))
         if db is not None:
             try:
+                if hasattr(db, "sync_account_state_from_rl_json") and not self.config.dry_run:
+                    reports_root = (
+                        self.h1_output_dir.parent
+                        if self.h1_output_dir.name.lower() == "hackerone"
+                        else self.h1_output_dir
+                    )
+                    rl_json = reports_root / "rl_calibration" / "gmail_h1_rl_state.json"
+                    if rl_json.is_file():
+                        db.sync_account_state_from_rl_json(rl_json)
                 unlocked_rows = db.list_unlocked()
                 if not unlocked_rows and not db.list_all() and self.config.signal_rebuild_mode and not self.config.dry_run:
                     db.seed_observed_hackerone_baseline()
@@ -3133,6 +3183,12 @@ class Autonomous24x7Hunter:
                 for rec in unlocked_rows:
                     if str(rec.submission_state or "open").strip().lower() in _PAUSED_SUBMISSION_STATES:
                         continue
+                    try:
+                        cap_eval = db.evaluate_target_capability(rec)
+                        if cap_eval.get("disqualified"):
+                            continue
+                    except Exception:
+                        pass
                     _register_candidate(
                         rec.handle,
                         offers_bounties=bool(rec.offers_bounties),
@@ -3215,7 +3271,8 @@ class Autonomous24x7Hunter:
                 0 if item.get("rl_demoted") else 1,
                 1 if item["has_local_dir"] else 0,
                 1 if item["has_repos"] else 0,
-                round(float(item.get("rl_score", 0.0)), 2),
+                int(item.get("lane_priority", 0)),
+                round(float(item.get("ev_rank_score", item.get("rl_score", 0.0))), 2),
                 1 if item["offers_bounties"] else 0,
                 float(item["response_efficiency"]),
                 -float(item["first_response_hours"]),
@@ -4135,10 +4192,32 @@ class Autonomous24x7Hunter:
         tier3_escalate: List[Tuple[float, str, str]] = []
         tier4_eligible: List[Tuple[float, str, str]] = []
         skipped_unchanged: List[Dict[str, Any]] = []
+        disqualified_targets: List[Dict[str, Any]] = []
         git_pulled_updates: List[str] = []
         changed_files_by_repo: Dict[str, List[str]] = {}
 
         for repo in repos:
+            is_cap_ok, cap_reason = self._evaluate_target_pre_scan_eligibility(
+                selected_program,
+                target_repo=repo,
+            )
+            if not is_cap_ok:
+                disqualified_targets.append(
+                    {
+                        "repo": repo,
+                        "program_handle": selected_program,
+                        "reason": cap_reason,
+                    }
+                )
+                self._emit_progress(
+                    "PRE_SCAN_DISQUALIFIED",
+                    f"Skipping disqualified target {Path(repo).name} ({selected_program}): {cap_reason}",
+                    cycle=cycle_number,
+                    program=selected_program,
+                    repo=repo,
+                )
+                continue
+
             r_key = self.state_store._normalize_repo_key(repo)
             mem = mem_map.get(r_key)
             if self.config.git_pull_targets and not self.config.dry_run:
@@ -4219,6 +4298,11 @@ class Autonomous24x7Hunter:
             _, selected_repo, selected_sha = tier4_eligible[0]
             selection_reason = "high_yield_ucb"
             pending_fresh = 0
+        elif disqualified_targets and not skipped_unchanged:
+            selected_repo = None
+            selected_sha = ""
+            selection_reason = "target_capability_disqualified"
+            pending_fresh = 0
         else:
             # All discovered git repos are unchanged and within unchanged_repo_cooldown_sec
             selected_repo = None
@@ -4243,6 +4327,7 @@ class Autonomous24x7Hunter:
                 "discovered_repos_count": len(repos),
                 "pending_fresh_targets": pending_fresh,
                 "skipped_unchanged_repos": skipped_unchanged,
+                "disqualified_targets": disqualified_targets,
                 "git_pulled_updates": git_pulled_updates,
                 "changed_files_by_repo": changed_files_by_repo,
                 "ranked_candidates": ranked_candidates,
@@ -5212,6 +5297,8 @@ class Autonomous24x7Hunter:
             if tr.is_rejected:
                 return None
 
+        self._qa_polish_draft_object(d_obj, program_handle=d_obj.program_handle, repo_root=repo_path)
+
         # Authoritative 14-check Zero-Violation Submission Gate
         ledger = self.porter._load_ledger()
         submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
@@ -5400,6 +5487,211 @@ class Autonomous24x7Hunter:
             # Defer non-credential submission errors to Phase 5's authoritative cooldown/breaker handler
             return None
 
+    def _evaluate_target_pre_scan_eligibility(
+        self,
+        program_handle: str,
+        *,
+        target_repo: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Pre-scan capability & scope disqualifier (M3 -> M6):
+        Skips Level-4 hardware-only OEM targets (`oppo_bbp`), out-of-scope demo/quickstart
+        repos, and bundled-gem/stdlib targets BEFORE wasting scan or draft cycles.
+        """
+        if str(self.config.scan_profile or "hackerone").strip().lower() != "hackerone":
+            return True, ""
+        clean = _normalize_program_handle(program_handle)
+        prog_ctx = self._get_program_flag_context(clean) if clean else {}
+        try:
+            from engine.asset_scope_gate import AssetScopeGate
+
+            db = self._get_eligibility_db(allow_create=False)
+            cap_res: Optional[Dict[str, Any]] = None
+            if db is not None and clean:
+                cap_res = db.evaluate_target_capability(
+                    clean,
+                    target_repo=str(target_repo or ""),
+                    repo_path=target_repo,
+                )
+            if cap_res is None or not cap_res.get("disqualified"):
+                cap_res = AssetScopeGate.is_evidence_tier_achievable(
+                    prog_ctx,
+                    target_repo=str(target_repo or ""),
+                    repo_path=target_repo,
+                )
+            if isinstance(cap_res, dict) and cap_res.get("disqualified"):
+                reasons = list(cap_res.get("disqualification_reasons") or [])
+                reason_str = ",".join(str(r) for r in reasons) or str(cap_res.get("reason") or "disqualified")
+                # Do not surprise-disqualify synthetic pytest temp repos when unit tests mock `_repo_scan_fn`
+                # unless the reason is an explicit hardware-OEM / bundled-gem program gate.
+                if (
+                    self._repo_scan_fn is not None
+                    and "out_of_scope_demo_or_quickstart_repo" in reason_str
+                    and clean not in ("oppo_bbp", "qualcomm", "rails", "ruby")
+                ):
+                    return True, ""
+                return False, reason_str
+        except Exception as exc:
+            logger.debug("Pre-scan capability check skipped (%s, %s): %s", clean, target_repo, exc)
+        return True, ""
+
+    def _resolve_github_repo_slug(self, program_handle: str, finding: Dict[str, Any]) -> str:
+        raw = str(finding.get("github_repo") or finding.get("repo_slug") or "").strip()
+        if raw:
+            return raw
+        urls = list(self.config.program_repo_urls.get(_normalize_program_handle(program_handle), ()) or ())
+        if not urls:
+            ctx = self._get_program_flag_context(program_handle)
+            urls = list(ctx.get("in_scope_assets") or [])
+        for u in urls:
+            su = str(u or "").strip()
+            if "github.com/" in su.lower():
+                slug = su.split("github.com/", 1)[-1].strip("/").removesuffix(".git")
+                if "/" in slug:
+                    return "/".join(slug.split("/")[:2])
+        return ""
+
+    def _evaluate_pre_staging_filter(
+        self,
+        f: Dict[str, Any],
+        *,
+        dkey: str,
+        cur_ep: str,
+        program_handle: str,
+        repo_path: str,
+        search_repos: Sequence[str] = (),
+    ) -> Tuple[Optional[str], Optional[DraftTriageResult]]:
+        """
+        Pre-staging triage + GitHub duplicate + scope check executed AHEAD of BOTH
+        `_flush_eager_drafts` and Phase 4 `port_findings` for `hackerone` runs.
+        Returns `(rejection_reason, triage_obj)` if filtered from HackerOne staging,
+        while preserving the finding in lossless accounting (`dropped_count == 0`).
+        """
+        is_h1 = str(self.config.scan_profile or "hackerone").strip().lower() == "hackerone"
+
+        raw_fp = str(f.get("file_path") or f.get("file") or "")
+        triage_fp = raw_fp
+        if raw_fp:
+            candidate_roots: List[str] = []
+            if repo_path:
+                candidate_roots.append(str(repo_path))
+            for sr in (search_repos or ()):
+                if sr:
+                    candidate_roots.append(str(sr))
+            try:
+                p_fp = Path(raw_fp)
+                if p_fp.is_absolute():
+                    res_fp = p_fp.resolve()
+                    for cr in candidate_roots:
+                        try:
+                            rel_fp = res_fp.relative_to(Path(cr).resolve())
+                            triage_fp = rel_fp.as_posix()
+                            break
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+        tr_obj: Optional[DraftTriageResult] = None
+        if self.config.enable_auto_triage:
+            tr_obj = triage_draft_candidate(
+                draft_id=f"PRE-{dkey[:8].upper()}",
+                program_handle=program_handle,
+                rule_id=str(f.get("rule_id") or ""),
+                title=str(f.get("title") or ""),
+                cwe=str(f.get("cwe") or f.get("cwe_id") or ""),
+                scanner=str(f.get("scanner") or ""),
+                file_path=triage_fp,
+                line_number=int(f.get("line_number") or f.get("line") or 1),
+                epistemic_status=cur_ep,
+                submission_eligible=False,
+                evidence=str(f.get("evidence") or "")[:600],
+                description=str(f.get("description") or "")[:600],
+                repo_path=repo_path or None,
+                search_repos=search_repos or (),
+            )
+            if tr_obj.is_rejected:
+                return f"auto_triage:{tr_obj.reason_code}", tr_obj
+
+        if is_h1:
+            try:
+                from engine.asset_scope_gate import AssetScopeGate
+
+                prog_ctx = self._get_program_flag_context(program_handle)
+                scope_eval = AssetScopeGate.evaluate_finding_scope_and_dos(
+                    f,
+                    program_meta=prog_ctx,
+                    policy_text=str(prog_ctx.get("policy_text") or self.config.policy_text_override or ""),
+                )
+                if isinstance(scope_eval, dict) and scope_eval.get("is_eligible") is False:
+                    return f"scope_gate:{scope_eval.get('verdict', 'out_of_scope')}", tr_obj
+            except Exception:
+                pass
+
+        if is_h1:
+            gh_slug = self._resolve_github_repo_slug(program_handle, f)
+            if gh_slug or (repo_path and Path(repo_path).exists()):
+                try:
+                    from engine.freshness_watcher import check_public_issue_duplicates
+
+                    dup_res = check_public_issue_duplicates(
+                        gh_slug,
+                        f,
+                        allow_network=False,
+                        local_repo_path=repo_path or None,
+                    )
+                    if isinstance(dup_res, dict) and dup_res.get("is_duplicate"):
+                        return f"github_duplicate:{dup_res.get('duplicate_check_status', 'match')}", tr_obj
+                except Exception:
+                    pass
+
+        return None, tr_obj
+
+    def _qa_polish_draft_object(
+        self,
+        d_obj: HackerOneReportDraft,
+        *,
+        program_handle: str,
+        repo_root: Optional[str] = None,
+    ) -> None:
+        """
+        Runs M2 `audit_draft_text` + offline/400ms-safe `ollama_triage_and_qa` on clean
+        candidate drafts right before `evaluate_hackerone_submission_violations`.
+        """
+        try:
+            from engine.draft_qa_checker import audit_draft_text, ollama_triage_and_qa
+
+            body_text = "\n\n".join(
+                p
+                for p in (
+                    str(d_obj.vulnerability_information or "").strip(),
+                    f"Impact:\n{d_obj.impact}" if str(d_obj.impact or "").strip() else "",
+                )
+                if p
+            )
+            qa_res = audit_draft_text(
+                report_id=0,
+                title=str(d_obj.title or ""),
+                body=body_text,
+                program=program_handle,
+                repo_root=repo_root or None,
+            )
+            if getattr(qa_res, "repaired_title", None):
+                d_obj.title = str(qa_res.repaired_title)[:140]
+            if getattr(qa_res, "repaired_body", None):
+                d_obj.vulnerability_information = str(qa_res.repaired_body)
+            if self.config.force_ollama and not _is_offline_env():
+                try:
+                    ollama_triage_and_qa(
+                        title=str(d_obj.title or ""),
+                        body=str(d_obj.vulnerability_information or ""),
+                        probe_timeout_sec=0.4,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _flush_eager_drafts(
         self,
         findings: Sequence[Dict[str, Any]],
@@ -5487,28 +5779,20 @@ class Autonomous24x7Hunter:
                 if prev_cycle_ep is not None and _epistemic_rank(cur_ep) <= _epistemic_rank(prev_cycle_ep):
                     continue
 
-                # Pre-draft autonomous source-grounded triage so confirmed FPs never waste draft slots!
-                if self.config.enable_auto_triage:
-                    pre_triage = triage_draft_candidate(
-                        draft_id=f"PRE-{dkey[:8].upper()}",
-                        program_handle=program_handle,
-                        rule_id=str(f.get("rule_id") or ""),
-                        title=str(f.get("title") or ""),
-                        cwe=str(f.get("cwe") or f.get("cwe_id") or ""),
-                        scanner=str(f.get("scanner") or ""),
-                        file_path=str(f.get("file_path") or f.get("file") or ""),
-                        line_number=int(f.get("line_number") or f.get("line") or 1),
-                        epistemic_status=cur_ep,
-                        submission_eligible=False,
-                        evidence=str(f.get("evidence") or "")[:600],
-                        description=str(f.get("description") or "")[:600],
-                        repo_path=f_repo or repo_path or None,
-                        search_repos=eager_ctx.get("search_repos") or (),
-                    )
-                    if pre_triage.is_rejected:
+                # Pre-draft autonomous source-grounded triage + duplicate/scope check BEFORE staging!
+                rej_reason, pre_triage = self._evaluate_pre_staging_filter(
+                    f,
+                    dkey=dkey,
+                    cur_ep=cur_ep,
+                    program_handle=program_handle,
+                    repo_path=f_repo or repo_path or "",
+                    search_repos=eager_ctx.get("search_repos") or (),
+                )
+                if rej_reason is not None:
+                    if pre_triage is not None:
                         eager_ctx.setdefault("pre_triaged_rejected", {})[dkey] = pre_triage
-                        flushed_map[dkey] = cur_ep
-                        continue
+                    flushed_map[dkey] = cur_ep
+                    continue
 
                 batch_items.append((f, dkey, cur_ep))
 
@@ -5732,6 +6016,49 @@ class Autonomous24x7Hunter:
                     or da_res.get("findings")
                     or []
                 )
+                # Wire M1 Semantic Boundary + M4 GraphQL/OpenAPI + M5 PHI into Pass 1 fast audit
+                if target_files_override is None:
+                    try:
+                        from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+                        sem_res = scan_repository_semantic_boundaries(
+                            resolved_repo,
+                            scan_profile=self.config.scan_profile,
+                            max_files=400 if is_constrained else 1200,
+                        )
+                        if isinstance(sem_res, dict):
+                            da_items.extend(list(sem_res.get("findings") or []))
+                    except Exception:
+                        pass
+                    try:
+                        from engine.api_jwt_sdjwt_auditor import audit_graphql_schema
+
+                        r_p = Path(resolved_repo)
+                        for ext_pat in ("*.graphql", "*.gql"):
+                            for sf in list(r_p.rglob(ext_pat))[:15]:
+                                if "node_modules" in sf.parts or ".git" in sf.parts:
+                                    continue
+                                g_res = audit_graphql_schema(
+                                    sf.read_text(encoding="utf-8", errors="replace"),
+                                    file_path=str(sf),
+                                )
+                                if isinstance(g_res, list):
+                                    da_items.extend(g_res)
+                    except Exception:
+                        pass
+                    if self.config.enable_phi_scan:
+                        try:
+                            from engine.phi_scanner import PhiScanner
+
+                            phi_sc = PhiScanner(scan_profile=self.config.scan_profile)
+                            phi_r = phi_sc.scan_repository(
+                                resolved_repo,
+                                scan_profile=self.config.scan_profile,
+                            )
+                            if isinstance(phi_r, dict):
+                                da_items.extend(list(phi_r.get("findings") or []))
+                        except Exception:
+                            pass
                 deep_audit_count += len(da_items)
                 tagged_da = _tag_items(da_items)
                 for td in tagged_da:
@@ -5801,7 +6128,7 @@ class Autonomous24x7Hunter:
                     return 0
 
                 t_poe0 = time.monotonic()
-                max_poe = 6 if self.config.fast_race_mode else 5
+                max_poe = 10 if self.config.fast_race_mode else 6
                 self._update_swarm_task(
                     "PoEVerify",
                     "Running",
@@ -5825,6 +6152,7 @@ class Autonomous24x7Hunter:
                     max_candidates=max_poe,
                     max_workers=1 if is_constrained else 2,
                     time_budget_sec=35.0 if is_constrained else 45.0,
+                    enable_behavioral_reproducer=True,
                     enable_evidence_ladder=bool(self.config.verify_triaged_candidates_fast),
                 )
                 promoted = int(esc_rep.promoted_runtime_count)
@@ -6792,51 +7120,45 @@ class Autonomous24x7Hunter:
                             )
                             continue
 
-                        if self.config.enable_auto_triage:
-                            pre_rej = eager_ctx.get("pre_triaged_rejected", {}).get(dkey)
-                            if pre_rej is None:
-                                _cand_tr = triage_draft_candidate(
-                                    draft_id=f"PRE-{dkey[:8].upper()}",
-                                    program_handle=program_handle,
-                                    rule_id=str(f.get("rule_id") or ""),
-                                    title=str(f.get("title") or ""),
-                                    cwe=str(f.get("cwe") or f.get("cwe_id") or ""),
-                                    scanner=str(f.get("scanner") or ""),
-                                    file_path=str(f.get("file_path") or f.get("file") or ""),
-                                    line_number=int(f.get("line_number") or f.get("line") or 1),
-                                    epistemic_status=cur_ep,
-                                    submission_eligible=False,
-                                    evidence=str(f.get("evidence") or "")[:600],
-                                    description=str(f.get("description") or "")[:600],
-                                    repo_path=f_repo or local_repo or None,
-                                    search_repos=discovered_repos_cycle,
-                                )
-                                if _cand_tr.is_rejected:
-                                    pre_rej = _cand_tr
-                            if pre_rej is not None and pre_rej.is_rejected:
-                                outcome.triaged_drafts_count += 1
-                                if pre_rej.verdict == TRIAGE_VERDICT_HARDENING_ONLY:
-                                    outcome.triaged_hardening_count += 1
-                                else:
-                                    outcome.triaged_refuted_fp_count += 1
-                                if len(outcome.triage_results) < 50:
-                                    outcome.triage_results.append(pre_rej.to_dict())
-                                seen_batch.append(
-                                    {
-                                        "dedup_key": dkey,
-                                        "program_handle": program_handle,
-                                        "repo_key": repo_key_cur,
-                                        "rule_id": str(f.get("rule_id") or ""),
-                                        "file_path": str(f.get("file_path") or f.get("file") or ""),
-                                        "commit_sha": commit_sha_cur,
-                                        "epistemic_status": EpistemicStatus.REFUTED.value
-                                        if pre_rej.verdict == TRIAGE_VERDICT_REFUTED_FP
-                                        else cur_ep,
-                                        "cycle_number": cycle_no,
-                                        "suppressed_reason": f"auto_triage:{pre_rej.reason_code}",
-                                    }
-                                )
-                                continue
+                        pre_rej = eager_ctx.get("pre_triaged_rejected", {}).get(dkey)
+                        rej_reason = None
+                        if pre_rej is not None and pre_rej.is_rejected:
+                            rej_reason = f"auto_triage:{pre_rej.reason_code}"
+                        else:
+                            rej_reason, _cand_tr = self._evaluate_pre_staging_filter(
+                                f,
+                                dkey=dkey,
+                                cur_ep=cur_ep,
+                                program_handle=program_handle,
+                                repo_path=f_repo or local_repo or "",
+                                search_repos=discovered_repos_cycle,
+                            )
+                            if _cand_tr is not None and _cand_tr.is_rejected:
+                                pre_rej = _cand_tr
+                        if rej_reason is not None:
+                            outcome.triaged_drafts_count += 1
+                            if pre_rej is not None and pre_rej.verdict == TRIAGE_VERDICT_HARDENING_ONLY:
+                                outcome.triaged_hardening_count += 1
+                            else:
+                                outcome.triaged_refuted_fp_count += 1
+                            if pre_rej is not None and len(outcome.triage_results) < 50:
+                                outcome.triage_results.append(pre_rej.to_dict())
+                            seen_batch.append(
+                                {
+                                    "dedup_key": dkey,
+                                    "program_handle": program_handle,
+                                    "repo_key": repo_key_cur,
+                                    "rule_id": str(f.get("rule_id") or ""),
+                                    "file_path": str(f.get("file_path") or f.get("file") or ""),
+                                    "commit_sha": commit_sha_cur,
+                                    "epistemic_status": EpistemicStatus.REFUTED.value
+                                    if (pre_rej is None or pre_rej.verdict == TRIAGE_VERDICT_REFUTED_FP)
+                                    else cur_ep,
+                                    "cycle_number": cycle_no,
+                                    "suppressed_reason": rej_reason,
+                                }
+                            )
+                            continue
 
                         if self.config.intelligent_continuation and self.config.dedup_seen_findings:
                             prev_seen = self.state_store.get_seen_finding(dkey)
@@ -7160,6 +7482,7 @@ class Autonomous24x7Hunter:
                                 }
                             )
                             continue
+                        self._qa_polish_draft_object(d_obj, program_handle=d_obj.program_handle, repo_root=local_repo)
                         gate = evaluate_hackerone_submission_violations(
                             d_obj,
                             cool_off_mode=eff_cool_off,

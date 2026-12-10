@@ -18,9 +18,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 import urllib.error
@@ -33,6 +35,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_API_BASE = "https://api.github.com"
 DEFAULT_FRESHNESS_HOURS = 72
@@ -390,6 +394,12 @@ class FreshnessStateStore:
                     first_seen_at TEXT NOT NULL,
                     PRIMARY KEY (repo, sha)
                 );
+                CREATE TABLE IF NOT EXISTS response_cache (
+                    url TEXT PRIMARY KEY,
+                    etag TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -412,6 +422,41 @@ class FreshnessStateStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO etag_cache (url, etag, updated_at) VALUES (?, ?, ?)",
                 (url, etag, now),
+            )
+            self._conn.commit()
+
+        self._run_with_retry(_set)
+
+    def get_cached_response(self, url: str) -> tuple[str | None, Any | None]:
+        def _get() -> tuple[str | None, Any | None]:
+            row = self._conn.execute(
+                "SELECT etag, payload_json FROM response_cache WHERE url = ?", (url,)
+            ).fetchone()
+            if not row:
+                return None, None
+            etag_val = str(row[0]) if row[0] else None
+            try:
+                payload = json.loads(str(row[1]))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                payload = None
+            return etag_val, payload
+
+        return self._run_with_retry(_get)
+
+    def set_cached_response(self, url: str, etag: str | None, payload: Any) -> None:
+        now = datetime.now(UTC).isoformat()
+        etag_str = str(etag or "")
+        payload_str = json.dumps(payload, ensure_ascii=False)
+
+        def _set() -> None:
+            if etag_str:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO etag_cache (url, etag, updated_at) VALUES (?, ?, ?)",
+                    (url, etag_str, now),
+                )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO response_cache (url, etag, payload_json, updated_at) VALUES (?, ?, ?, ?)",
+                (url, etag_str, payload_str, now),
             )
             self._conn.commit()
 
@@ -515,9 +560,15 @@ class FreshnessWatcher:
     def _now(self) -> datetime:
         return self._now_override or datetime.now(UTC)
 
-    def _get_json(self, path: str) -> tuple[Any | None, bool, str | None]:
+    def _get_json(
+        self,
+        path: str,
+        *,
+        max_retries: int = 2,
+        max_retry_wait_sec: float = 5.0,
+    ) -> tuple[Any | None, bool, str | None]:
         """
-        Fetches JSON from `api_base + path` with ETag caching.
+        Fetches JSON from `api_base + path` with ETag caching and HTTP 429 `Retry-After` backoff.
         Returns `(payload, was_304_cache_hit, error_message)`.
         """
         url = f"{self.api_base}{path}"
@@ -531,20 +582,40 @@ class FreshnessWatcher:
         if cached_etag:
             headers["If-None-Match"] = cached_etag
 
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                etag = resp.headers.get("ETag")
-                if etag:
-                    self.store.set_etag(url, etag)
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw), False, None
-        except urllib.error.HTTPError as exc:
-            if exc.code == 304:
-                return None, True, None
-            return None, False, f"HTTP {exc.code} on {path}"
-        except Exception as exc:  # noqa: BLE001
-            return None, False, f"Request failed on {path}: {exc}"
+        attempts = max(1, int(max_retries) + 1)
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    etag = resp.headers.get("ETag")
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    parsed = json.loads(raw)
+                    self.store.set_cached_response(url, etag, parsed)
+                    return parsed, False, None
+            except urllib.error.HTTPError as exc:
+                if exc.code == 304:
+                    _, cached_payload = self.store.get_cached_response(url)
+                    return cached_payload, True, None
+                is_rate_limit = exc.code == 429 or (
+                    exc.code == 403
+                    and (
+                        exc.headers.get("Retry-After") is not None
+                        or str(exc.headers.get("X-RateLimit-Remaining") or "").strip() == "0"
+                    )
+                )
+                if is_rate_limit and attempt + 1 < attempts:
+                    ra_raw = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        wait_s = float(ra_raw) if ra_raw is not None else (0.25 * (2**attempt))
+                    except (TypeError, ValueError):
+                        wait_s = 0.25 * (2**attempt)
+                    wait_s = max(0.01, min(float(max_retry_wait_sec), wait_s))
+                    time.sleep(wait_s)
+                    continue
+                return None, False, f"HTTP {exc.code} on {path}"
+            except Exception as exc:  # noqa: BLE001
+                return None, False, f"Request failed on {path}: {exc}"
+        return None, False, f"Exhausted retries on {path}"
 
     def _scan_target(
         self,
@@ -762,7 +833,7 @@ class FreshnessWatcher:
         skip_seen: bool = True,
         mark_returned_seen: bool = False,
         eligibility_db: Any = None,
-        ml_rank: bool = False,
+        ml_rank: bool = True,
     ) -> FreshnessRunReport:
         active: list[WatchTarget] = []
         for t in targets:
@@ -1646,4 +1717,594 @@ class AsyncFreshnessPoller:
             else:
                 await asyncio.sleep(eff_interval)
         return reports
+
+
+# ---------------------------------------------------------------------------
+# Fresh-Delta Prioritization & Pre-Draft Public GitHub Issue/PR/GHSA Dedup
+# ---------------------------------------------------------------------------
+
+_DEDUP_STOP_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "via",
+        "when",
+        "without",
+        "allows",
+        "allow",
+        "enables",
+        "enable",
+        "missing",
+        "issue",
+        "bug",
+        "flaw",
+        "defect",
+        "vulnerability",
+        "security",
+        "report",
+        "finding",
+        "code",
+        "file",
+        "line",
+        "function",
+        "check",
+        "bypass",
+        "error",
+        "handler",
+        "request",
+        "response",
+        "server",
+        "client",
+        "user",
+        "users",
+        "data",
+        "direct",
+        "unpinned",
+        "token",
+        "tokens",
+        "access",
+        "endpoint",
+        "endpoints",
+        "configuration",
+        "config",
+        "enforcement",
+        "container",
+        "service",
+        "services",
+        "cloud",
+        "public",
+        "private",
+        "local",
+        "remote",
+        "default",
+        "invalid",
+        "unsafe",
+        "unvalidated",
+        "unauthenticated",
+        "arbitrary",
+        "potential",
+        "exposed",
+        "exposure",
+        "header",
+        "headers",
+        "query",
+        "route",
+        "routes",
+        "input",
+        "output",
+        "value",
+        "values",
+        "field",
+        "fields",
+        "param",
+        "params",
+        "admin",
+        "omits",
+        "omit",
+        "omitted",
+    }
+)
+
+_FIX_COMMIT_OR_PR_RX = re.compile(
+    r"\b(?:fix(?:ed|es|ing)?|patch(?:ed)?|prevent(?:ed|s)?|guard|validat(?:e|ion|ing)|"
+    r"sanitiz(?:e|ation)|harden(?:ing|ed)?|resolve[ds]?|cve-\d{4}-\d+|ghsa-[a-z0-9-]+)\b",
+    re.IGNORECASE,
+)
+_CVE_GHSA_ID_RX = re.compile(r"\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})\b", re.IGNORECASE)
+
+
+def _normalize_github_repo_slug(github_repo: str) -> str:
+    raw = str(github_repo or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if host != "github.com":
+            return ""
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) < 2:
+            return ""
+        raw = f"{parts[0]}/{parts[1].removesuffix('.git')}"
+    else:
+        raw = raw.strip("/").removesuffix(".git")
+    return _validate_repo_slug(raw)
+
+
+def _extract_dedup_anchors(finding: dict[str, Any]) -> dict[str, Any]:
+    fp = str(finding.get("file_path") or finding.get("file") or finding.get("asset_identifier") or "").replace("\\", "/").strip()
+    clean_fp = fp.split("(", 1)[0].split("@", 1)[0].strip()
+    basename = Path(clean_fp).name.lower() if clean_fp and not clean_fp.startswith(("http://", "https://")) else ""
+    symbol = str(finding.get("function_name") or finding.get("symbol") or "").strip().lower()
+    cwe = str(finding.get("cwe") or finding.get("cwe_id") or finding.get("weakness_cwe") or "").strip().upper()
+    title = str(finding.get("title") or "")
+    desc = str(finding.get("description") or "")[:1200]
+    ev = str(finding.get("evidence") or "")[:800]
+    rule_id = str(finding.get("rule_id") or "")
+    blob = f"{title} {desc} {ev} {rule_id}"
+    advisory_ids = {m.group(0).upper() for m in _CVE_GHSA_ID_RX.finditer(blob)}
+    raw_toks = re.findall(r"[a-z0-9_.:-]{4,}", f"{title} {desc[:400]}".lower())
+    sig_tokens = [
+        t
+        for t in dict.fromkeys(raw_toks)
+        if t not in _DEDUP_STOP_WORDS and not t.isdigit() and t != basename
+    ]
+    return {
+        "file_path": clean_fp,
+        "file_basename": basename,
+        "symbol": symbol,
+        "cwe": cwe,
+        "advisory_ids": advisory_ids,
+        "tokens": sig_tokens[:25],
+    }
+
+
+def _match_text_against_anchors(
+    text: str,
+    anchors: dict[str, Any],
+) -> tuple[bool, int, list[str]]:
+    low = str(text or "").lower()
+    if not low:
+        return False, 0, []
+    reasons: list[str] = []
+    # 1. Exact advisory ID match (CVE / GHSA)
+    text_advs = {m.group(0).upper() for m in _CVE_GHSA_ID_RX.finditer(text)}
+    adv_overlap = anchors["advisory_ids"] & text_advs
+    if adv_overlap:
+        reasons.append(f"advisory:{','.join(sorted(adv_overlap))}")
+        return True, 10, reasons
+
+    file_base = anchors["file_basename"]
+    sym = anchors["symbol"]
+    cwe = anchors["cwe"].lower()
+    text_tok_set = set(re.findall(r"[a-z0-9_.:-]{4,}", low))
+    base_hit = bool(file_base and len(file_base) >= 4 and file_base in low)
+    sym_hit = bool(sym and len(sym) >= 4 and (sym in text_tok_set or re.search(rf"\b{re.escape(sym)}\b", low)))
+    cwe_hit = bool(cwe and cwe in low)
+
+    matched_toks = [t for t in anchors["tokens"] if t in text_tok_set]
+    if base_hit:
+        reasons.append(f"file:{file_base}")
+    if sym_hit:
+        reasons.append(f"symbol:{sym}")
+    if cwe_hit:
+        reasons.append(f"cwe:{cwe}")
+    if matched_toks:
+        reasons.append(f"tokens:{','.join(matched_toks[:4])}")
+
+    if (base_hit or sym_hit) and (len(matched_toks) >= 1 or cwe_hit or (base_hit and sym_hit)):
+        return True, 3 + len(matched_toks), reasons
+    if len(matched_toks) >= 2:
+        return True, len(matched_toks), reasons
+    return False, 0, []
+
+
+def prioritize_fresh_deltas(
+    candidates: Sequence[FreshCandidate | dict[str, Any]],
+    *,
+    max_age_hours: float = 72.0,
+    program_scores: dict[str, float] | None = None,
+    repo_stars_map: dict[str, int] | None = None,
+    include_stale: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Prioritizes `<24h-72h` commits, merged PRs, and releases via `CommitDiffRanker`.
+    Fresh `<24h` and `<=72h` code deltas rank ahead of older targets; items older than
+    `max_age_hours` are excluded by default (unless `include_stale=True`, in which case
+    they are ranked below fresh deltas).
+    """
+    from engine.ml_diff_and_recon_ranker import CommitDiffRanker
+
+    dict_cands: list[dict[str, Any]] = []
+    for c in candidates:
+        d = c.to_dict() if isinstance(c, FreshCandidate) else dict(c)
+        age_h = float(d.get("age_hours", 24.0) or 0.0)
+        if not include_stale and age_h > float(max_age_hours):
+            continue
+        d["freshness_bucket"] = (
+            "FRESH_24H"
+            if age_h <= 24.0
+            else ("FRESH_72H" if age_h <= float(max_age_hours) else "STALE_GT_72H")
+        )
+        dict_cands.append(d)
+
+    if not dict_cands:
+        return []
+
+    ranker = CommitDiffRanker()
+    ranked = ranker.rank_candidates(
+        dict_cands,
+        program_scores=program_scores,
+        repo_stars_map=repo_stars_map,
+    )
+    ranked.sort(
+        key=lambda x: (
+            0 if float(x.get("age_hours", 999.0)) <= float(max_age_hours) else 1,
+            0 if float(x.get("age_hours", 999.0)) <= 24.0 else 1,
+            -float(x.get("ml_priority_score", 0.0)),
+            float(x.get("age_hours", 999.0)),
+        )
+    )
+    for idx, row in enumerate(ranked, start=1):
+        row["delta_rank"] = idx
+    return ranked
+
+
+def check_public_issue_duplicates(
+    github_repo: str,
+    finding: dict[str, Any],
+    *,
+    allow_network: bool = False,
+    cache_db_path: str | Path | None = None,
+    local_repo_path: str | Path | None = None,
+    api_base: str = DEFAULT_API_BASE,
+    token: str | None = None,
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    max_retries: int = 2,
+    max_retry_wait_sec: float = 5.0,
+) -> dict[str, Any]:
+    """
+    Pre-draft duplicate & upstream-patch detector checking:
+      1. Offline local `git log` history (when `local_repo_path` is provided),
+      2. Cached SQLite ETag / GitHub API payload index (`cache_db_path`, works offline),
+      3. Authorized GitHub REST API lookups (`https://api.github.com` or validated loopback
+         test server) with `If-None-Match` ETag caching and HTTP 429 `Retry-After` backoff.
+
+    Strictly skips ALL network calls when `allow_network=False` or `RFCHUNT_OFFLINE=1`.
+    Returns:
+      {
+          "duplicate_check_status": "CLEAR" | "UPSTREAM_MATCH_FOUND" | "HOLD_CROSS_REPORT_DUPLICATE" | "HOLD_LIKELY_PATCHED_UPSTREAM",
+          "matched_refs": [...],
+          "is_duplicate": bool,
+          ...
+      }
+    """
+    anchors = _extract_dedup_anchors(finding)
+    repo_slug = _normalize_github_repo_slug(github_repo) if github_repo else ""
+    offline_env = str(os.environ.get("RFCHUNT_OFFLINE") or "").strip().lower() in ("1", "true", "yes")
+    net_enabled = bool(allow_network and not offline_env and repo_slug)
+
+    cross_dup_refs: list[str] = []
+    patched_refs: list[str] = []
+    upstream_issue_refs: list[str] = []
+    checked_sources: list[str] = []
+    etag_cache_hits = 0
+    network_calls = 0
+
+    def _add_ref(bucket: list[str], ref: str) -> None:
+        if ref and ref not in bucket:
+            bucket.append(ref)
+
+    # 1. Offline local `git log` inspection (shallow-clone & bulk-root-commit safe)
+    if local_repo_path is not None and str(local_repo_path).strip():
+        root = Path(local_repo_path).resolve(strict=False)
+        if (root / ".git").exists():
+            checked_sources.append("local_git_log")
+            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            is_shallow_repo = (root / ".git" / "shallow").is_file()
+            head_commit_count: int | None = None
+            try:
+                cnt_proc = subprocess.run(
+                    ["git", "-C", str(root), "rev-list", "--count", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                    shell=False,
+                    creationflags=cf,
+                    check=False,
+                )
+                if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
+                    head_commit_count = int(cnt_proc.stdout.strip())
+            except (OSError, subprocess.SubprocessError, ValueError):
+                head_commit_count = None
+
+            if not is_shallow_repo:
+                try:
+                    sh_proc = subprocess.run(
+                        ["git", "-C", str(root), "rev-parse", "--is-shallow-repository"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=5,
+                        shell=False,
+                        creationflags=cf,
+                        check=False,
+                    )
+                    if sh_proc.returncode == 0 and sh_proc.stdout.strip().lower() == "true":
+                        is_shallow_repo = True
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    logger.debug("shallow repository check skipped: %s", exc)
+
+            parsed_commits: list[tuple[str, str, str, int]] = []
+            eligible_sha10: set[str] = set()
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), "log", "-n", "30", "--shortstat", "--format=RFCHUNT_LOG|%H|%P|%ct|%s"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    shell=False,
+                    creationflags=cf,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    cur_entry: list[Any] | None = None
+                    for raw_ln in proc.stdout.splitlines():
+                        if raw_ln.startswith("RFCHUNT_LOG|"):
+                            if cur_entry is not None:
+                                parsed_commits.append(
+                                    (cur_entry[0], cur_entry[1], cur_entry[2], cur_entry[3])
+                                )
+                            parts = raw_ln.split("|", 4)
+                            if len(parts) >= 5:
+                                cur_entry = [parts[1].strip(), parts[2].strip(), parts[4].strip(), 0]
+                            else:
+                                cur_entry = None
+                        elif cur_entry is not None:
+                            m_files = re.search(r"\b(\d+)\s+files?\s+changed\b", raw_ln)
+                            if m_files:
+                                cur_entry[3] = int(m_files.group(1))
+                    if cur_entry is not None:
+                        parsed_commits.append(
+                            (cur_entry[0], cur_entry[1], cur_entry[2], cur_entry[3])
+                        )
+            except (OSError, subprocess.SubprocessError, ValueError):
+                parsed_commits = []
+
+            def _is_shallow_or_bulk_root(parents_str: str, files_changed: int) -> bool:
+                if files_changed > 100:
+                    return True
+                has_parent = bool(parents_str.strip())
+                if not has_parent:
+                    if is_shallow_repo:
+                        return True
+                    if head_commit_count is not None and head_commit_count <= 1 and files_changed > 1:
+                        return True
+                return False
+
+            for full_sha, parents_str, subj, files_changed in parsed_commits:
+                if _is_shallow_or_bulk_root(parents_str, files_changed):
+                    continue
+                sha10 = full_sha[:10]
+                eligible_sha10.add(sha10)
+                matched, _, _ = _match_text_against_anchors(subj, anchors)
+                if matched and _FIX_COMMIT_OR_PR_RX.search(subj):
+                    _add_ref(patched_refs, f"git:{sha10}:{subj[:90]}")
+
+            try:
+                from engine.dedup_gate import inspect_local_git_history
+
+                git_hist = inspect_local_git_history(
+                    str(root),
+                    anchors["file_path"],
+                    line_number=int(finding.get("line_number") or finding.get("line") or 0),
+                )
+                for hit in git_hist.recent_security_commits:
+                    hit_sha10, _, hit_subj = hit.partition(":")
+                    hit_sha10 = hit_sha10.strip()
+                    hit_subj = hit_subj.strip()
+                    if parsed_commits and hit_sha10 not in eligible_sha10:
+                        continue
+                    matched_hit, _, _ = _match_text_against_anchors(hit_subj or hit, anchors)
+                    if matched_hit:
+                        _add_ref(patched_refs, f"git:{hit}")
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("local git history inspection skipped: %s", exc)
+
+    # 2. Cached ETag index + optional authorized GitHub REST API lookup
+    store: FreshnessStateStore | None = None
+    if cache_db_path is not None and str(cache_db_path).strip():
+        store = FreshnessStateStore(cache_db_path)
+
+    try:
+        if repo_slug:
+            endpoints: list[tuple[str, str]] = [
+                ("issues", f"/repos/{repo_slug}/issues?state=all&sort=updated&direction=desc&per_page=30"),
+                ("advisories", f"/repos/{repo_slug}/security-advisories?per_page=20"),
+            ]
+            rel_fp = anchors["file_path"].lstrip("/")
+            if rel_fp and "/" in rel_fp and not rel_fp.lower().startswith(("c:/", "d:/")):
+                endpoints.append(
+                    ("commits", f"/repos/{repo_slug}/commits?path={urllib.parse.quote(rel_fp)}&per_page=10")
+                )
+
+            eff_base = str(api_base or DEFAULT_API_BASE).rstrip("/")
+            eff_token = token if token is not None else load_github_token()
+
+            if net_enabled:
+                from engine.safe_network_validator import (
+                    is_explicit_loopback_host,
+                    validate_target_host,
+                )
+
+                parsed_base = urllib.parse.urlparse(eff_base)
+                host = (parsed_base.hostname or "").lower()
+                if parsed_base.scheme.lower() not in ("http", "https") or not host:
+                    raise ValueError(f"Invalid api_base URL: {eff_base!r}")
+                is_loopback = is_explicit_loopback_host(host)
+                if not is_loopback and eff_base != DEFAULT_API_BASE:
+                    raise PermissionError(f"Refusing non-GitHub API base for duplicate pre-check: {eff_base!r}")
+                ok_host, reason = validate_target_host(host, allow_private=is_loopback)
+                if not ok_host:
+                    raise PermissionError(f"Unsafe api_base rejected: {reason}")
+
+            def _fetch_or_cache(path: str) -> Any | None:
+                nonlocal etag_cache_hits, network_calls
+                url = f"{eff_base}{path}"
+                if not net_enabled:
+                    if store is not None:
+                        _, cached_payload = store.get_cached_response(url)
+                        if cached_payload is not None:
+                            checked_sources.append("sqlite_etag_cache_offline")
+                            etag_cache_hits += 1
+                            return cached_payload
+                    return None
+
+                headers = {
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "RFCHunt-PublicIssueDedup/1.0",
+                }
+                if eff_token:
+                    headers["Authorization"] = f"Bearer {eff_token}"
+                cached_etag = store.get_etag(url) if store is not None else None
+                if cached_etag:
+                    headers["If-None-Match"] = cached_etag
+
+                checked_sources.append("github_rest_api")
+                attempts = max(1, int(max_retries) + 1)
+                for attempt in range(attempts):
+                    network_calls += 1
+                    req = urllib.request.Request(url, headers=headers, method="GET")
+                    try:
+                        with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
+                            resp_etag = resp.headers.get("ETag") or ""
+                            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            if store is not None:
+                                store.set_cached_response(url, resp_etag, payload)
+                            return payload
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 304:
+                            etag_cache_hits += 1
+                            if store is not None:
+                                _, cached_payload = store.get_cached_response(url)
+                                return cached_payload
+                            return None
+                        is_rl = exc.code == 429 or (
+                            exc.code == 403
+                            and (
+                                (exc.headers and exc.headers.get("Retry-After") is not None)
+                                or (exc.headers and str(exc.headers.get("X-RateLimit-Remaining") or "").strip() == "0")
+                            )
+                        )
+                        if is_rl and attempt + 1 < attempts:
+                            ra_raw = exc.headers.get("Retry-After") if exc.headers else None
+                            try:
+                                wait_s = float(ra_raw) if ra_raw is not None else (0.25 * (2**attempt))
+                            except (TypeError, ValueError):
+                                wait_s = 0.25 * (2**attempt)
+                            time.sleep(max(0.01, min(float(max_retry_wait_sec), wait_s)))
+                            continue
+                        return None
+                    except (urllib.error.URLError, json.JSONDecodeError, OSError, TimeoutError, ValueError):
+                        return None
+                return None
+
+            for kind, path in endpoints:
+                data = _fetch_or_cache(path)
+                if not data:
+                    continue
+                items = data.get("items", data) if isinstance(data, dict) else data
+                if not isinstance(items, list):
+                    continue
+                if kind == "issues":
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        num = item.get("number")
+                        st = str(item.get("state") or "open").lower()
+                        title = str(item.get("title") or "")
+                        body = str(item.get("body") or "")[:600]
+                        labels = " ".join(
+                            str(lb.get("name") if isinstance(lb, dict) else lb)
+                            for lb in (item.get("labels") or [])
+                        )
+                        matched, _, _ = _match_text_against_anchors(f"{title}\n{body}\n{labels}", anchors)
+                        if not matched:
+                            continue
+                        is_pr = isinstance(item.get("pull_request"), dict) or "/pull/" in str(item.get("html_url") or "")
+                        if is_pr:
+                            merged_at = (item.get("pull_request") or {}).get("merged_at") if isinstance(item.get("pull_request"), dict) else None
+                            if merged_at or st == "closed" or _FIX_COMMIT_OR_PR_RX.search(title):
+                                _add_ref(patched_refs, f"pr#{num} ({st}): {title[:90]}")
+                            else:
+                                _add_ref(upstream_issue_refs, f"pr#{num} ({st}): {title[:90]}")
+                        elif "duplicate" in labels.lower() or "duplicate" in title.lower():
+                            _add_ref(cross_dup_refs, f"issue#{num} ({st}): {title[:90]}")
+                        elif st == "closed" and _FIX_COMMIT_OR_PR_RX.search(f"{title} {body}"):
+                            _add_ref(patched_refs, f"issue#{num} ({st}): {title[:90]}")
+                        else:
+                            _add_ref(upstream_issue_refs, f"issue#{num} ({st}): {title[:90]}")
+                elif kind == "advisories":
+                    for adv in items:
+                        if not isinstance(adv, dict):
+                            continue
+                        ghsa_id = str(adv.get("ghsa_id") or "")
+                        cve_id = str(adv.get("cve_id") or "")
+                        summary = str(adv.get("summary") or "")
+                        desc = str(adv.get("description") or "")[:600]
+                        matched, _, _ = _match_text_against_anchors(
+                            f"{ghsa_id} {cve_id} {summary}\n{desc}",
+                            anchors,
+                        )
+                        if not matched:
+                            continue
+                        label = f"{ghsa_id or cve_id}: {summary[:90]}".strip(": ")
+                        if str(adv.get("state") or "").lower() == "published":
+                            _add_ref(patched_refs, label)
+                        else:
+                            _add_ref(upstream_issue_refs, label)
+                elif kind == "commits":
+                    for cm in items:
+                        if not isinstance(cm, dict):
+                            continue
+                        sha_s = str(cm.get("sha") or "")[:10]
+                        msg = str(((cm.get("commit") or {}).get("message")) or "").splitlines()[0].strip()
+                        matched, _, _ = _match_text_against_anchors(msg, anchors)
+                        if matched and _FIX_COMMIT_OR_PR_RX.search(msg) and sha_s:
+                            _add_ref(patched_refs, f"commit:{sha_s}: {msg[:90]}")
+    finally:
+        if store is not None:
+            store.close()
+
+    if cross_dup_refs:
+        status = "HOLD_CROSS_REPORT_DUPLICATE"
+    elif patched_refs:
+        status = "HOLD_LIKELY_PATCHED_UPSTREAM"
+    elif upstream_issue_refs:
+        status = "UPSTREAM_MATCH_FOUND"
+    else:
+        status = "CLEAR"
+
+    matched_refs = cross_dup_refs + patched_refs + upstream_issue_refs
+    return {
+        "duplicate_check_status": status,
+        "matched_refs": matched_refs,
+        "is_duplicate": status != "CLEAR",
+        "github_repo": repo_slug,
+        "etag_cache_hits": etag_cache_hits,
+        "network_calls": network_calls,
+        "network_allowed": net_enabled,
+        "checked_sources": sorted(set(checked_sources)),
+    }
 

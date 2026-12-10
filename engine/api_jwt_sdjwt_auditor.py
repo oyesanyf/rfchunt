@@ -67,7 +67,7 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 _CODE_EXTS: frozenset[str] = frozenset(
     {".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".java", ".kt", ".rb", ".rs"}
 )
-_SPEC_EXTS: frozenset[str] = frozenset({".yaml", ".yml", ".json"})
+_SPEC_EXTS: frozenset[str] = frozenset({".yaml", ".yml", ".json", ".graphql", ".gql"})
 _MAX_FILE_BYTES = 1_048_576
 
 _SENSITIVE_OPENAPI_PATHS: tuple[str, ...] = (
@@ -99,6 +99,7 @@ def _make_finding(
     noise = False if is_live else is_non_production_noise(file_path)
     meta = dict(metadata or {})
     meta["non_production_noise"] = noise
+    line_no = max(1, int(line))
     return {
         "engine": "api_jwt_sdjwt",
         "rule_id": rule_id,
@@ -107,8 +108,10 @@ def _make_finding(
         "severity": severity,
         "confidence": confidence,
         "file_path": file_path,
-        "line": max(1, int(line)),
+        "line": line_no,
+        "line_number": line_no,
         "summary": summary,
+        "description": summary,
         "deterministic": True,
         "confirmed": True,
         "non_production_noise": noise,
@@ -310,7 +313,156 @@ def _audit_code_file(rel_path: str, text: str) -> list[dict[str, Any]]:
                 f"SD-JWT `~` split in {rel_path} misses verification for: {', '.join(missing_parts)}.",
             )
 
+    # 6. Embedded GraphQL schemas & server configuration checks
+    findings.extend(GraphQLSchemaAuthAuditor().audit_embedded_code(rel_path, text))
+
     return findings
+
+
+_OPENAPI_PRIVILEGED_FIELDS: frozenset[str] = frozenset(
+    {
+        "role",
+        "roles",
+        "is_admin",
+        "isadmin",
+        "admin",
+        "tenant_id",
+        "tenantid",
+        "org_id",
+        "orgid",
+        "organization_id",
+        "permissions",
+        "scopes",
+        "plan",
+        "tier",
+        "verified",
+        "is_verified",
+        "balance",
+        "credits",
+        "subscription_tier",
+    }
+)
+
+_OPENAPI_TENANT_PARAM_NAMES: frozenset[str] = frozenset(
+    {
+        "tenant_id",
+        "tenantid",
+        "org_id",
+        "orgid",
+        "organization_id",
+        "workspace_id",
+        "workspaceid",
+        "account_id",
+        "accountid",
+        "x-tenant-id",
+        "x-org-id",
+    }
+)
+
+_OPENAPI_PUBLIC_SKIP_MARKERS: tuple[str, ...] = (
+    "/health",
+    "/healthz",
+    "/ready",
+    "/metrics",
+    "/login",
+    "/logout",
+    "/auth",
+    "/oauth",
+    "/token",
+    "/register",
+    "/signup",
+    "/public",
+    "/.well-known",
+    "/openapi",
+    "/swagger",
+)
+
+
+def _resolve_openapi_schema(
+    schema_obj: Any,
+    doc: dict[str, Any],
+    *,
+    seen: set[str] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(schema_obj, dict):
+        return {}
+    ref = schema_obj.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        visited = set(seen or set())
+        if ref in visited:
+            return {}
+        visited.add(ref)
+        cur: Any = doc
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                return {}
+        if isinstance(cur, dict):
+            merged = dict(cur)
+            for k, v in schema_obj.items():
+                if k != "$ref" and k not in merged:
+                    merged[k] = v
+            return _resolve_openapi_schema(merged, doc, seen=visited)
+        return {}
+    return schema_obj
+
+
+def _collect_openapi_schema_props(
+    schema_obj: Any,
+    doc: dict[str, Any],
+    *,
+    depth: int = 0,
+) -> tuple[dict[str, dict[str, Any]], bool | None]:
+    if depth > 4:
+        return {}, None
+    resolved = _resolve_openapi_schema(schema_obj, doc)
+    if not resolved:
+        return {}, None
+    props: dict[str, dict[str, Any]] = {}
+    add_props: bool | None = (
+        resolved.get("additionalProperties")
+        if isinstance(resolved.get("additionalProperties"), bool)
+        else None
+    )
+    raw_props = resolved.get("properties")
+    if isinstance(raw_props, dict):
+        for pk, pv in raw_props.items():
+            pv_res = _resolve_openapi_schema(pv, doc) if isinstance(pv, dict) else {}
+            props[str(pk)] = pv_res
+    for sub_list_key in ("allOf", "oneOf", "anyOf"):
+        sub_list = resolved.get(sub_list_key)
+        if isinstance(sub_list, list):
+            for sub in sub_list:
+                sub_p, sub_ap = _collect_openapi_schema_props(sub, doc, depth=depth + 1)
+                props.update(sub_p)
+                if sub_ap is True:
+                    add_props = True
+                elif sub_ap is False and add_props is None:
+                    add_props = False
+    return props, add_props
+
+
+def _extract_openapi_param_names(path_str: str, path_item: dict[str, Any], op: dict[str, Any], doc: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for m in re.finditer(r"\{([A-Za-z0-9_.-]+)\}", path_str):
+        names.add(m.group(1).strip().lower())
+    for raw_p in list(path_item.get("parameters") or []) + list(op.get("parameters") or []):
+        p_obj = _resolve_openapi_schema(raw_p, doc) if isinstance(raw_p, dict) else {}
+        pname = str(p_obj.get("name") or "").strip().lower()
+        if pname:
+            names.add(pname)
+    return names
+
+
+def _openapi_prefix_group(route_str: str) -> str:
+    segs = [s for s in str(route_str or "/").split("/") if s and not (s.startswith("{") and s.endswith("}"))]
+    if len(segs) >= 2 and segs[0].lower() in ("api", "v1", "v2", "v3"):
+        return "/" + "/".join(segs[:2]).lower()
+    if segs:
+        return "/" + segs[0].lower()
+    return "/"
 
 
 def _audit_openapi_spec(rel_path: str, text: str) -> list[dict[str, Any]]:
@@ -325,6 +477,8 @@ def _audit_openapi_spec(rel_path: str, text: str) -> list[dict[str, Any]]:
 
     if not isinstance(doc, dict):
         return findings
+    if "__schema" in doc or (isinstance(doc.get("data"), dict) and "__schema" in doc["data"]):
+        findings.extend(GraphQLSchemaAuthAuditor().audit_introspection(doc, file_path=rel_path))
     if "openapi" not in doc and "swagger" not in doc:
         return findings
 
@@ -422,44 +576,830 @@ def _audit_openapi_spec(rel_path: str, text: str) -> list[dict[str, Any]]:
 
     top_security = doc.get("security")
     has_top_sec = isinstance(top_security, list) and len(top_security) > 0
+    tenant_group_ops: dict[str, list[dict[str, Any]]] = {}
 
     for route_path, path_item in paths.items():
         if not isinstance(path_item, dict):
             continue
         route_str = str(route_path)
-        is_sensitive_route = any(route_str.lower().startswith(p) or p in route_str.lower() for p in _SENSITIVE_OPENAPI_PATHS)
+        route_low = route_str.lower()
+        is_sensitive_route = any(route_low.startswith(p) or p in route_low for p in _SENSITIVE_OPENAPI_PATHS)
+        is_admin_route = "/admin" in route_low or "/internal" in route_low
+        is_public_skip = any(mk in route_low for mk in _OPENAPI_PUBLIC_SKIP_MARKERS)
+
         for verb in ("post", "put", "patch", "delete", "get"):
             op = path_item.get(verb)
             if not isinstance(op, dict):
                 continue
-            if verb == "get" and not is_sensitive_route:
-                continue
-            op_sec = op.get("security")
-            explicitly_open = isinstance(op_sec, list) and len(op_sec) == 0
-            inherits_none = op_sec is None and not has_top_sec
-            if explicitly_open or inherits_none:
-                line_no = 1
-                for idx, ln in enumerate(lines, start=1):
-                    if route_str in ln:
-                        line_no = idx
+
+            line_no = _find_line(route_str, "paths")
+
+            # 1. Missing Auth Check
+            if not (verb == "get" and not is_sensitive_route):
+                op_sec = op.get("security")
+                explicitly_open = isinstance(op_sec, list) and len(op_sec) == 0
+                inherits_none = op_sec is None and not has_top_sec
+                if explicitly_open or inherits_none:
+                    findings.append(
+                        _make_finding(
+                            rule_id="OPENAPI-AUTH-MISSING-006",
+                            title=f"Unauthenticated OpenAPI operation `{verb.upper()} {route_str}`",
+                            cwe="CWE-306",
+                            severity="HIGH" if is_sensitive_route else "MEDIUM",
+                            confidence=0.84,
+                            file_path=rel_path,
+                            line=line_no,
+                            summary=(
+                                f"OpenAPI operation `{verb.upper()} {route_str}` in {rel_path} "
+                                f"{'sets `security: []`' if explicitly_open else 'omits security schemes'}."
+                            ),
+                            metadata={"route": route_str, "method": verb.upper()},
+                        )
+                    )
+
+            # 2. BOPLA / Mass-Assignment Check on POST/PUT/PATCH requestBody schemas
+            if verb in ("post", "put", "patch") and not is_admin_route and not is_public_skip:
+                req_schemas: list[Any] = []
+                rb = op.get("requestBody")
+                if isinstance(rb, dict):
+                    content = rb.get("content")
+                    if isinstance(content, dict):
+                        for media_spec in content.values():
+                            if isinstance(media_spec, dict) and isinstance(media_spec.get("schema"), dict):
+                                req_schemas.append(media_spec["schema"])
+                for raw_param in list(path_item.get("parameters") or []) + list(op.get("parameters") or []):
+                    if isinstance(raw_param, dict) and str(raw_param.get("in") or "").lower() == "body" and isinstance(raw_param.get("schema"), dict):
+                        req_schemas.append(raw_param["schema"])
+
+                for raw_sch in req_schemas:
+                    props, add_props = _collect_openapi_schema_props(raw_sch, doc)
+                    writable_priv = sorted(
+                        pk
+                        for pk, pv in props.items()
+                        if pk.strip().lower() in _OPENAPI_PRIVILEGED_FIELDS
+                        and not bool(pv.get("readOnly", False))
+                    )
+                    is_update_sensitive = verb in ("put", "patch") and any(
+                        tok in route_low for tok in ("user", "account", "profile", "member", "org", "tenant", "billing")
+                    )
+                    if writable_priv:
+                        findings.append(
+                            _make_finding(
+                                rule_id="OPENAPI-BOPLA-MASS-ASSIGN-008",
+                                title=f"OpenAPI BOPLA: Privileged writable field(s) `{', '.join(writable_priv)}` in `{verb.upper()} {route_str}`",
+                                cwe="CWE-915",
+                                severity="HIGH",
+                                confidence=0.86,
+                                file_path=rel_path,
+                                line=line_no,
+                                summary=(
+                                    f"OpenAPI `{verb.upper()} {route_str}` requestBody schema exposes privileged writable "
+                                    f"field(s) ({', '.join(writable_priv)}) without `readOnly: true`."
+                                ),
+                                metadata={"route": route_str, "method": verb.upper(), "writable_fields": writable_priv},
+                            )
+                        )
                         break
+                    if (verb in ("put", "patch")) and (add_props is True or (add_props is None and is_update_sensitive and props)):
+                        findings.append(
+                            _make_finding(
+                                rule_id="OPENAPI-BOPLA-MASS-ASSIGN-008",
+                                title=f"OpenAPI BOPLA: Unrestricted `additionalProperties` on `{verb.upper()} {route_str}`",
+                                cwe="CWE-915",
+                                severity="MEDIUM",
+                                confidence=0.80,
+                                file_path=rel_path,
+                                line=line_no,
+                                summary=(
+                                    f"OpenAPI `{verb.upper()} {route_str}` update schema allows arbitrary/unrestricted "
+                                    f"`additionalProperties` (missing `additionalProperties: false`)."
+                                ),
+                                metadata={"route": route_str, "method": verb.upper(), "additionalProperties": add_props},
+                            )
+                        )
+                        break
+
+            # 3. Collect sibling operations for tenant-scope parameter parity
+            if not is_admin_route and not is_public_skip:
+                param_names = _extract_openapi_param_names(route_str, path_item, op, doc)
+                has_tenant = any(pn in _OPENAPI_TENANT_PARAM_NAMES for pn in param_names)
+                prefix = _openapi_prefix_group(route_str)
+                tenant_group_ops.setdefault(prefix, []).append(
+                    {
+                        "route": route_str,
+                        "method": verb.upper(),
+                        "line": line_no,
+                        "has_tenant": has_tenant,
+                    }
+                )
+
+    for prefix, ops in tenant_group_ops.items():
+        scoped = [o for o in ops if o["has_tenant"]]
+        unscoped = [o for o in ops if not o["has_tenant"]]
+        if len(scoped) >= 2 and unscoped:
+            for missing_op in unscoped:
                 findings.append(
                     _make_finding(
-                        rule_id="OPENAPI-AUTH-MISSING-006",
-                        title=f"Unauthenticated OpenAPI operation `{verb.upper()} {route_str}`",
-                        cwe="CWE-306",
-                        severity="HIGH" if is_sensitive_route else "MEDIUM",
-                        confidence=0.84,
+                        rule_id="OPENAPI-TENANT-SCOPE-MISSING-009",
+                        title=f"Missing tenant-scope parameter on sibling OpenAPI route `{missing_op['method']} {missing_op['route']}`",
+                        cwe="CWE-639",
+                        severity="HIGH",
+                        confidence=0.83,
                         file_path=rel_path,
-                        line=line_no,
+                        line=missing_op["line"],
                         summary=(
-                            f"OpenAPI operation `{verb.upper()} {route_str}` in {rel_path} "
-                            f"{'sets `security: []`' if explicitly_open else 'omits security schemes'}."
+                            f"OpenAPI `{missing_op['method']} {missing_op['route']}` under `{prefix}` omits tenant/org "
+                            f"scoping parameter enforced by {len(scoped)} sibling operations."
                         ),
-                        metadata={"route": route_str, "method": verb.upper()},
+                        metadata={
+                            "route": missing_op["route"],
+                            "method": missing_op["method"],
+                            "prefix_group": prefix,
+                            "scoped_siblings": len(scoped),
+                        },
                     )
                 )
+
     return findings
+
+
+# ---------------------------------------------------------------------------
+# GraphQL Schema & Introspection Authorization Auditor (`InQL`-style)
+# ---------------------------------------------------------------------------
+
+_GQL_AUTH_DIRECTIVES: tuple[str, ...] = (
+    "@auth",
+    "@requireauth",
+    "@authenticated",
+    "@isauthenticated",
+    "@hasrole",
+    "@hasscope",
+    "@authorize",
+    "@permission",
+    "@shield",
+    "@private",
+    "@admin",
+    "@redact",
+    "@internal",
+)
+
+_GQL_SCOPE_DIRECTIVES: tuple[str, ...] = (
+    "@owner",
+    "@self",
+    "@tenant",
+    "@tenantscope",
+    "@orgscope",
+    "@hasrole",
+    "@hasscope",
+    "@authorize",
+    "@permission",
+    "@shield",
+)
+
+_GQL_IDOR_PARAM_NAMES: frozenset[str] = frozenset(
+    {
+        "id",
+        "userid",
+        "user_id",
+        "accountid",
+        "account_id",
+        "tenantid",
+        "tenant_id",
+        "orgid",
+        "org_id",
+        "organizationid",
+        "organization_id",
+        "customerid",
+        "customer_id",
+        "patientid",
+        "patient_id",
+        "orderid",
+        "order_id",
+    }
+)
+
+_GQL_SENSITIVE_FIELDS: frozenset[str] = frozenset(
+    {
+        "passwordhash",
+        "password_hash",
+        "password",
+        "secret",
+        "apisecret",
+        "api_secret",
+        "clientsecret",
+        "client_secret",
+        "token",
+        "accesstoken",
+        "access_token",
+        "refreshtoken",
+        "refresh_token",
+        "apikey",
+        "api_key",
+        "privatekey",
+        "private_key",
+        "ssn",
+        "mrn",
+        "dob",
+        "creditcard",
+        "credit_card",
+    }
+)
+
+_GQL_SENSITIVE_QUERY_HINTS: tuple[str, ...] = (
+    "admin",
+    "user",
+    "account",
+    "tenant",
+    "org",
+    "billing",
+    "invoice",
+    "payment",
+    "secret",
+    "token",
+    "key",
+    "audit",
+    "patient",
+    "medical",
+    "order",
+    "export",
+)
+
+_GQL_PUBLIC_FIELD_EXEMPTIONS: frozenset[str] = frozenset(
+    {
+        "health",
+        "healthcheck",
+        "ping",
+        "version",
+        "status",
+        "login",
+        "signin",
+        "logout",
+        "register",
+        "signup",
+        "publicconfig",
+        "refreshsession",
+        "requestpasswordreset",
+    }
+)
+
+_GQL_TYPE_BLOCK_RX = re.compile(
+    r"""(?:extend\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:implements\s+[^{@]+)?([^\{]*)\{""",
+    re.MULTILINE,
+)
+
+_GQL_EMBEDDED_BLOCK_RX = re.compile(
+    r"""(?:gql|graphql)\s*`\s*([\s\S]*?)`|"""
+    r"""buildSchema\s*\(\s*["'`]([\s\S]*?)["'`]\s*\)|"""
+    r"""typeDefs\s*[:=]\s*(?:""" + r'''"""''' + r"""([\s\S]*?)""" + r'''"""''' + r"""|'''([\s\S]*?)'''|`([\s\S]*?)`)""",
+    re.IGNORECASE,
+)
+
+
+def _strip_gql_type_name(raw_type: str) -> tuple[str, bool]:
+    t = str(raw_type or "").strip()
+    is_list = "[" in t
+    base = t.replace("[", "").replace("]", "").replace("!", "").strip()
+    return base, is_list
+
+
+def _unwrap_introspection_type(type_ref: Any) -> tuple[str, str, bool]:
+    cur = type_ref
+    is_list = False
+    depth = 0
+    while isinstance(cur, dict) and depth < 8:
+        kind = str(cur.get("kind") or "").upper()
+        if kind == "LIST":
+            is_list = True
+        if cur.get("name"):
+            return str(cur["name"]), kind, is_list
+        cur = cur.get("ofType")
+        depth += 1
+    return "", "", is_list
+
+
+class GraphQLSchemaAuthAuditor:
+    """
+    `InQL`-style GraphQL SDL, embedded JS/TS/Python schema string, and introspection JSON
+    (`__schema.types`, `queryType`, `mutationType`) authorization & DoS auditor.
+    """
+
+    def _has_directive(self, text_or_list: str | Sequence[str], markers: tuple[str, ...]) -> bool:
+        blob = " ".join(str(x) for x in text_or_list).lower() if not isinstance(text_or_list, str) else text_or_list.lower()
+        return any(mk in blob for mk in markers)
+
+    def audit_sdl(self, sdl_text: str, *, file_path: str = "schema.graphql", line_offset: int = 0) -> list[dict[str, Any]]:
+        findings: list[dict[str, Any]] = []
+        src = str(sdl_text or "")
+        if "type " not in src and "schema " not in src:
+            return findings
+
+        parsed_types: dict[str, dict[str, Any]] = {}
+
+        # Extract type blocks with brace matching
+        for m in _GQL_TYPE_BLOCK_RX.finditer(src):
+            type_name = m.group(1)
+            type_hdr_attrs = m.group(2) or ""
+            open_brace_idx = m.end() - 1
+            depth = 0
+            end_idx = len(src)
+            for idx in range(open_brace_idx, len(src)):
+                ch = src[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = idx
+                        break
+            body = src[open_brace_idx + 1 : end_idx]
+            type_start_line = src[: m.start()].count("\n") + 1 + line_offset
+            type_has_auth = self._has_directive(type_hdr_attrs, _GQL_AUTH_DIRECTIVES)
+
+            # Parse fields inside body
+            fields_list: list[dict[str, Any]] = []
+            body_lines = body.splitlines()
+            body_start_line = src[: open_brace_idx + 1].count("\n") + 1 + line_offset
+
+            i = 0
+            while i < len(body_lines):
+                raw_ln = body_lines[i]
+                stripped = raw_ln.strip()
+                if not stripped or stripped.startswith("#"):
+                    i += 1
+                    continue
+
+                prev_comment = ""
+                if i > 0 and body_lines[i - 1].strip().startswith("#"):
+                    prev_comment = body_lines[i - 1].strip()
+
+                # Accumulate multi-line field signature if parentheses remain open
+                stmt = stripped
+                stmt_line = body_start_line + i
+                while stmt.count("(") > stmt.count(")") and (i + 1) < len(body_lines):
+                    i += 1
+                    stmt += " " + body_lines[i].strip()
+
+                fm = re.match(
+                    r"""^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:\s*([A-Za-z0-9_\[\]!]+)(.*)$""",
+                    stmt,
+                )
+                if fm:
+                    fname = fm.group(1)
+                    args_str = fm.group(2) or ""
+                    ret_type_raw = fm.group(3)
+                    trailing = fm.group(4) or ""
+                    ret_base, ret_is_list = _strip_gql_type_name(ret_type_raw)
+
+                    arg_names: list[str] = []
+                    for arg_part in args_str.split(","):
+                        am = re.match(r"""^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:""", arg_part)
+                        if am:
+                            arg_names.append(am.group(1))
+
+                    dir_blob = f"{type_hdr_attrs} {trailing} {prev_comment}"
+                    fields_list.append(
+                        {
+                            "name": fname,
+                            "args": arg_names,
+                            "return_type": ret_base,
+                            "is_list": ret_is_list,
+                            "line": stmt_line,
+                            "has_auth": type_has_auth or self._has_directive(dir_blob, _GQL_AUTH_DIRECTIVES),
+                            "has_scope": self._has_directive(dir_blob, _GQL_SCOPE_DIRECTIVES)
+                            or any(kw in dir_blob.lower() for kw in ("owner", "tenant", "currentuser", "self")),
+                        }
+                    )
+                i += 1
+
+            entry = parsed_types.setdefault(type_name, {"line": type_start_line, "fields": []})
+            entry["fields"].extend(fields_list)
+
+        # Evaluate Rules (a), (b), (c), (d)
+        for type_name, tinfo in parsed_types.items():
+            is_query = type_name == "Query"
+            is_mutation = type_name == "Mutation"
+
+            for fld in tinfo["fields"]:
+                fname = fld["name"]
+                fname_low = fname.lower()
+                line_no = fld["line"]
+
+                # (a) Unauthenticated Mutations / Sensitive Queries
+                if is_mutation and fname_low not in _GQL_PUBLIC_FIELD_EXEMPTIONS and not fld["has_auth"]:
+                    findings.append(
+                        _make_finding(
+                            rule_id="GRAPHQL-AUTH-MISSING-001",
+                            title=f"Unauthenticated GraphQL mutation `Mutation.{fname}`",
+                            cwe="CWE-306",
+                            severity="HIGH",
+                            confidence=0.88,
+                            file_path=file_path,
+                            line=line_no,
+                            summary=f"GraphQL mutation `Mutation.{fname}` in {file_path} lacks an auth directive/guard (`@auth`, `@requireAuth`, `@hasRole`).",
+                            metadata={"type": type_name, "field": fname, "kind": "mutation"},
+                        )
+                    )
+                elif (
+                    is_query
+                    and fname_low not in _GQL_PUBLIC_FIELD_EXEMPTIONS
+                    and not fld["has_auth"]
+                    and any(h in fname_low for h in _GQL_SENSITIVE_QUERY_HINTS)
+                ):
+                    findings.append(
+                        _make_finding(
+                            rule_id="GRAPHQL-AUTH-MISSING-001",
+                            title=f"Unauthenticated sensitive GraphQL query `Query.{fname}`",
+                            cwe="CWE-306",
+                            severity="MEDIUM",
+                            confidence=0.82,
+                            file_path=file_path,
+                            line=line_no,
+                            summary=f"Sensitive GraphQL query `Query.{fname}` in {file_path} lacks an auth directive/guard.",
+                            metadata={"type": type_name, "field": fname, "kind": "query"},
+                        )
+                    )
+
+                # (b) Horizontal IDOR / Tenant-Param Patterns
+                if is_query or is_mutation:
+                    idor_args = [a for a in fld["args"] if a.lower() in _GQL_IDOR_PARAM_NAMES]
+                    if idor_args and fname_low not in _GQL_PUBLIC_FIELD_EXEMPTIONS and not fld["has_scope"]:
+                        findings.append(
+                            _make_finding(
+                                rule_id="GRAPHQL-IDOR-PARAM-002",
+                                title=f"GraphQL horizontal IDOR / missing ownership scope on `{type_name}.{fname}({', '.join(idor_args)})`",
+                                cwe="CWE-639",
+                                severity="HIGH",
+                                confidence=0.84,
+                                file_path=file_path,
+                                line=line_no,
+                                summary=(
+                                    f"GraphQL operation `{type_name}.{fname}` accepts identifier parameter(s) "
+                                    f"`{', '.join(idor_args)}` without explicit ownership/tenant scope directive (`@owner`, `@tenantScope`, `@hasRole`)."
+                                ),
+                                metadata={"type": type_name, "field": fname, "idor_params": idor_args},
+                            )
+                        )
+
+                # (c) Field-Level Sensitive Leaks on Object Types
+                if (
+                    not is_query
+                    and not is_mutation
+                    and type_name != "Subscription"
+                    and fname_low in _GQL_SENSITIVE_FIELDS
+                    and not fld["has_auth"]
+                ):
+                    findings.append(
+                        _make_finding(
+                            rule_id="GRAPHQL-FIELD-LEAK-003",
+                            title=f"Sensitive field `{type_name}.{fname}` exposed without auth/redaction directive",
+                            cwe="CWE-200",
+                            severity="HIGH",
+                            confidence=0.89,
+                            file_path=file_path,
+                            line=line_no,
+                            summary=(
+                                f"GraphQL object field `{type_name}.{fname}` exposes sensitive credential/PII/PHI data "
+                                f"without `@auth`, `@admin`, or `@redact` protection."
+                            ),
+                            metadata={"type": type_name, "field": fname},
+                        )
+                    )
+
+        # (d) Unbounded Nested List Depth / Cyclic Amplification DoS
+        obj_types = {k for k in parsed_types if k not in ("Query", "Mutation", "Subscription")}
+        adj: dict[str, list[tuple[str, bool, int]]] = {}
+        for tname, tinfo in parsed_types.items():
+            edges: list[tuple[str, bool, int]] = []
+            for fld in tinfo["fields"]:
+                rt = fld["return_type"]
+                if rt in obj_types:
+                    edges.append((rt, bool(fld["is_list"]), int(fld["line"])))
+            adj[tname] = edges
+
+        reported_dos = False
+        for start in parsed_types:
+            if reported_dos:
+                break
+            stack: list[tuple[str, list[str], int, int]] = [(start, [start], 0, parsed_types[start]["line"])]
+            while stack:
+                cur, path, list_edges, first_line = stack.pop()
+                for nxt, is_lst, eline in adj.get(cur, []):
+                    new_list_edges = list_edges + (1 if is_lst else 0)
+                    if nxt in path and new_list_edges >= 1:
+                        findings.append(
+                            _make_finding(
+                                rule_id="GRAPHQL-DOS-BATCH-DEPTH-004",
+                                title=f"GraphQL cyclic nested list amplification path (`{' -> '.join(path + [nxt])}`)",
+                                cwe="CWE-400",
+                                severity="MEDIUM",
+                                confidence=0.85,
+                                file_path=file_path,
+                                line=eline or first_line,
+                                summary=(
+                                    f"GraphQL schema contains cyclic list nesting (`{' -> '.join(path + [nxt])}`), "
+                                    f"enabling exponential alias/depth DoS unless query depth & cost limiters are enforced."
+                                ),
+                                metadata={"cycle": path + [nxt]},
+                            )
+                        )
+                        reported_dos = True
+                        break
+                    if len(path) < 4 and nxt not in path:
+                        if new_list_edges >= 2 and len(path) >= 2:
+                            findings.append(
+                                _make_finding(
+                                    rule_id="GRAPHQL-DOS-BATCH-DEPTH-004",
+                                    title=f"GraphQL unbounded nested list chain (`{' -> '.join(path + [nxt])}`)",
+                                    cwe="CWE-400",
+                                    severity="MEDIUM",
+                                    confidence=0.80,
+                                    file_path=file_path,
+                                    line=eline or first_line,
+                                    summary=(
+                                        f"GraphQL schema exposes multi-level nested list traversal (`{' -> '.join(path + [nxt])}`) "
+                                        f"vulnerable to nested query/alias amplification without depth/cost caps."
+                                    ),
+                                    metadata={"chain": path + [nxt]},
+                                )
+                            )
+                            reported_dos = True
+                            break
+                        stack.append((nxt, path + [nxt], new_list_edges, eline or first_line))
+                if reported_dos:
+                    break
+
+        return findings
+
+    def audit_introspection(self, doc_or_str: dict[str, Any] | str, *, file_path: str = "introspection.json") -> list[dict[str, Any]]:
+        if isinstance(doc_or_str, str):
+            try:
+                doc = json.loads(doc_or_str)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return []
+        else:
+            doc = doc_or_str
+        if not isinstance(doc, dict):
+            return []
+        schema = doc.get("__schema")
+        if not isinstance(schema, dict) and isinstance(doc.get("data"), dict):
+            schema = doc["data"].get("__schema")
+        if not isinstance(schema, dict):
+            return []
+
+        raw_types = schema.get("types")
+        if not isinstance(raw_types, list):
+            return []
+
+        query_type = str(((schema.get("queryType") or {}).get("name")) or "Query")
+        mutation_type = str(((schema.get("mutationType") or {}).get("name")) or "Mutation")
+        types_by_name: dict[str, dict[str, Any]] = {}
+        for t in raw_types:
+            if isinstance(t, dict) and t.get("name") and not str(t["name"]).startswith("__"):
+                types_by_name[str(t["name"])] = t
+
+        findings: list[dict[str, Any]] = []
+        adj: dict[str, list[tuple[str, bool]]] = {}
+
+        for tname, tobj in types_by_name.items():
+            if str(tobj.get("kind") or "OBJECT").upper() != "OBJECT":
+                continue
+            is_query = tname == query_type
+            is_mutation = tname == mutation_type
+            edges: list[tuple[str, bool]] = []
+
+            for fld in tobj.get("fields") or []:
+                if not isinstance(fld, dict):
+                    continue
+                fname = str(fld.get("name") or "")
+                fname_low = fname.lower()
+                desc = str(fld.get("description") or "")
+                dirs = [str(d.get("name") or "") for d in (fld.get("directives") or []) if isinstance(d, dict)]
+                dir_blob = " ".join(["@" + d for d in dirs] + [desc])
+                has_auth = self._has_directive(dir_blob, _GQL_AUTH_DIRECTIVES) or ("requires auth" in desc.lower() or "authenticated" in desc.lower())
+                has_scope = self._has_directive(dir_blob, _GQL_SCOPE_DIRECTIVES) or any(
+                    kw in desc.lower() for kw in ("owner", "tenant", "scoped to current")
+                )
+
+                if is_mutation and fname_low not in _GQL_PUBLIC_FIELD_EXEMPTIONS and not has_auth:
+                    findings.append(
+                        _make_finding(
+                            rule_id="GRAPHQL-AUTH-MISSING-001",
+                            title=f"Unauthenticated GraphQL mutation `{tname}.{fname}` (introspection)",
+                            cwe="CWE-306",
+                            severity="HIGH",
+                            confidence=0.87,
+                            file_path=file_path,
+                            line=1,
+                            summary=f"Introspected GraphQL mutation `{tname}.{fname}` in {file_path} lacks documented/directive authorization.",
+                            metadata={"type": tname, "field": fname, "kind": "mutation"},
+                        )
+                    )
+                elif (
+                    is_query
+                    and fname_low not in _GQL_PUBLIC_FIELD_EXEMPTIONS
+                    and not has_auth
+                    and any(h in fname_low for h in _GQL_SENSITIVE_QUERY_HINTS)
+                ):
+                    findings.append(
+                        _make_finding(
+                            rule_id="GRAPHQL-AUTH-MISSING-001",
+                            title=f"Unauthenticated sensitive GraphQL query `{tname}.{fname}` (introspection)",
+                            cwe="CWE-306",
+                            severity="MEDIUM",
+                            confidence=0.82,
+                            file_path=file_path,
+                            line=1,
+                            summary=f"Introspected sensitive GraphQL query `{tname}.{fname}` lacks authorization guards.",
+                            metadata={"type": tname, "field": fname, "kind": "query"},
+                        )
+                    )
+
+                if is_query or is_mutation:
+                    arg_names = [str(a.get("name") or "") for a in (fld.get("args") or []) if isinstance(a, dict)]
+                    idor_args = [a for a in arg_names if a.lower() in _GQL_IDOR_PARAM_NAMES]
+                    if idor_args and fname_low not in _GQL_PUBLIC_FIELD_EXEMPTIONS and not has_scope:
+                        findings.append(
+                            _make_finding(
+                                rule_id="GRAPHQL-IDOR-PARAM-002",
+                                title=f"GraphQL horizontal IDOR / missing ownership scope on `{tname}.{fname}({', '.join(idor_args)})`",
+                                cwe="CWE-639",
+                                severity="HIGH",
+                                confidence=0.84,
+                                file_path=file_path,
+                                line=1,
+                                summary=f"Introspected operation `{tname}.{fname}` takes `{', '.join(idor_args)}` without ownership/tenant scope.",
+                                metadata={"type": tname, "field": fname, "idor_params": idor_args},
+                            )
+                        )
+
+                if (
+                    not is_query
+                    and not is_mutation
+                    and tname != "Subscription"
+                    and fname_low in _GQL_SENSITIVE_FIELDS
+                    and not has_auth
+                ):
+                    findings.append(
+                        _make_finding(
+                            rule_id="GRAPHQL-FIELD-LEAK-003",
+                            title=f"Sensitive field `{tname}.{fname}` exposed in GraphQL schema",
+                            cwe="CWE-200",
+                            severity="HIGH",
+                            confidence=0.88,
+                            file_path=file_path,
+                            line=1,
+                            summary=f"Introspected GraphQL object field `{tname}.{fname}` exposes sensitive data without auth/redaction.",
+                            metadata={"type": tname, "field": fname},
+                        )
+                    )
+
+                rt_name, _, rt_is_list = _unwrap_introspection_type(fld.get("type"))
+                if rt_name in types_by_name and rt_name not in (query_type, mutation_type):
+                    edges.append((rt_name, rt_is_list))
+            adj[tname] = edges
+
+        reported = False
+        for start in adj:
+            if reported:
+                break
+            stack: list[tuple[str, list[str], int]] = [(start, [start], 0)]
+            while stack:
+                cur, path, list_cnt = stack.pop()
+                for nxt, is_lst in adj.get(cur, []):
+                    nl = list_cnt + (1 if is_lst else 0)
+                    if (nxt in path and nl >= 1) or (nl >= 2 and len(path) >= 2):
+                        findings.append(
+                            _make_finding(
+                                rule_id="GRAPHQL-DOS-BATCH-DEPTH-004",
+                                title=f"GraphQL nested/cyclic list amplification path (`{' -> '.join(path + [nxt])}`)",
+                                cwe="CWE-400",
+                                severity="MEDIUM",
+                                confidence=0.83,
+                                file_path=file_path,
+                                line=1,
+                                summary=f"Introspected schema permits nested/cyclic list expansion (`{' -> '.join(path + [nxt])}`) risking alias/depth DoS.",
+                                metadata={"path": path + [nxt]},
+                            )
+                        )
+                        reported = True
+                        break
+                    if len(path) < 4 and nxt not in path:
+                        stack.append((nxt, path + [nxt], nl))
+                if reported:
+                    break
+
+        return findings
+
+    def audit_embedded_code(self, file_path: str, code_text: str) -> list[dict[str, Any]]:
+        findings: list[dict[str, Any]] = []
+        src = str(code_text or "")
+        for m in _GQL_EMBEDDED_BLOCK_RX.finditer(src):
+            block = next((g for g in m.groups() if g is not None), "")
+            if not block.strip() or ("type " not in block and "schema " not in block):
+                continue
+            line_off = src[: m.start()].count("\n")
+            findings.extend(self.audit_sdl(block, file_path=file_path, line_offset=line_off))
+
+        has_gql_server = bool(
+            re.search(
+                r"\b(?:ApolloServer|createYoga|graphqlHTTP|GraphQLSchema|strawberry\.Schema|graphene\.Schema)\b",
+                src,
+            )
+        )
+        if has_gql_server:
+            allows_batch = bool(re.search(r"allowBatchedHttpRequests\s*:\s*true", src, re.IGNORECASE))
+            has_depth_or_cost = bool(
+                re.search(
+                    r"(?:depthLimit|maxDepth|costLimit|queryComplexity|QueryDepthLimiter|validationRules)",
+                    src,
+                    re.IGNORECASE,
+                )
+            )
+            if allows_batch or not has_depth_or_cost:
+                pos = 0
+                m_srv = re.search(
+                    r"\b(?:ApolloServer|createYoga|graphqlHTTP|GraphQLSchema|strawberry\.Schema|graphene\.Schema)\b",
+                    src,
+                )
+                if m_srv:
+                    pos = m_srv.start()
+                findings.append(
+                    _make_finding(
+                        rule_id="GRAPHQL-DOS-BATCH-DEPTH-004",
+                        title="GraphQL server enables batching or omits query depth/cost limiters",
+                        cwe="CWE-400",
+                        severity="MEDIUM",
+                        confidence=0.81,
+                        file_path=file_path,
+                        line=src[:pos].count("\n") + 1,
+                        summary=(
+                            f"GraphQL server configuration in {file_path} "
+                            f"{'enables `allowBatchedHttpRequests: true`' if allows_batch else 'lacks depth/complexity validation rules'}."
+                        ),
+                        metadata={"allowBatchedHttpRequests": allows_batch, "has_depth_or_cost_limit": has_depth_or_cost},
+                    )
+                )
+        return findings
+
+    def audit(
+        self,
+        schema_or_path: str | Path | dict[str, Any],
+        *,
+        file_path: str = "schema.graphql",
+    ) -> list[dict[str, Any]]:
+        if isinstance(schema_or_path, dict):
+            return self.audit_introspection(schema_or_path, file_path=file_path)
+        if isinstance(schema_or_path, Path) or (
+            isinstance(schema_or_path, str)
+            and "\n" not in schema_or_path
+            and len(schema_or_path) < 400
+            and Path(schema_or_path).exists()
+        ):
+            p = Path(schema_or_path)
+            if p.is_dir():
+                out: list[dict[str, Any]] = []
+                for walk_root, dirs, fnames in os.walk(p):
+                    dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+                    for fn in sorted(fnames):
+                        fp = Path(walk_root) / fn
+                        ext = fp.suffix.lower()
+                        if ext in (".graphql", ".gql", ".json") or ext in _CODE_EXTS:
+                            try:
+                                txt = fp.read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                continue
+                            rel = fp.relative_to(p).as_posix()
+                            if ext in (".graphql", ".gql"):
+                                out.extend(self.audit_sdl(txt, file_path=rel))
+                            elif ext == ".json" and '"__schema"' in txt:
+                                out.extend(self.audit_introspection(txt, file_path=rel))
+                            elif ext in _CODE_EXTS:
+                                out.extend(self.audit_embedded_code(rel, txt))
+                return out
+            if p.is_file():
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                rel_fp = file_path if file_path != "schema.graphql" else p.name
+                if p.suffix.lower() == ".json":
+                    return self.audit_introspection(txt, file_path=rel_fp)
+                if p.suffix.lower() in _CODE_EXTS:
+                    return self.audit_embedded_code(rel_fp, txt)
+                return self.audit_sdl(txt, file_path=rel_fp)
+
+        raw = str(schema_or_path or "")
+        if raw.lstrip().startswith("{") and '"__schema"' in raw:
+            return self.audit_introspection(raw, file_path=file_path)
+        if any(tok in raw for tok in ("gql`", "graphql`", "buildSchema(", "ApolloServer", "createYoga")):
+            return self.audit_embedded_code(file_path, raw)
+        return self.audit_sdl(raw, file_path=file_path)
+
+
+def audit_graphql_schema(
+    schema_or_path: str | Path | dict[str, Any],
+    *,
+    file_path: str = "schema.graphql",
+) -> list[dict[str, Any]]:
+    """Public entrypoint auditing GraphQL SDL, embedded schema code, or introspection JSON."""
+    return GraphQLSchemaAuthAuditor().audit(schema_or_path, file_path=file_path)
 
 
 def _which_is_unmocked() -> bool:
@@ -1328,7 +2268,11 @@ def audit_api_and_jwt(
             text = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return []
-        return _audit_openapi_spec(rel, text) if is_spec else _audit_code_file(rel, text)
+        if is_spec:
+            if fpath.suffix.lower() in (".graphql", ".gql"):
+                return GraphQLSchemaAuthAuditor().audit_sdl(text, file_path=rel)
+            return _audit_openapi_spec(rel, text)
+        return _audit_code_file(rel, text)
 
     max_workers = min(8, max(2, os.cpu_count() or 4))
     findings: list[dict[str, Any]] = []

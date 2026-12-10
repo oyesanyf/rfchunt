@@ -652,6 +652,182 @@ def synthesize_llm_narrative(
     return locked, status
 
 
+def _derive_github_blob_url(
+    finding: Dict[str, Any],
+    *,
+    repo_root: Optional[Union[str, Path]],
+    rel_display: str,
+    line_num: int,
+) -> str:
+    """Derives a clickable https://github.com/<owner>/<repo>/blob/<ref>/<path>#L<line> URL offline if possible."""
+    explicit = str(finding.get("github_url") or finding.get("blob_url") or "").strip()
+    if explicit.startswith("https://github.com/"):
+        return explicit
+    repo_url = str(finding.get("repo_url") or "").strip()
+    if not repo_url and repo_root is not None:
+        cfg_p = Path(repo_root) / ".git" / "config"
+        if cfg_p.is_file():
+            try:
+                cfg_txt = cfg_p.read_text(encoding="utf-8", errors="replace")[:8192]
+                m = re.search(r"url\s*=\s*(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?\s*$", cfg_txt, re.MULTILINE)
+                if m:
+                    repo_url = f"https://github.com/{m.group(1)}"
+            except OSError:
+                pass
+    if repo_url.startswith("https://github.com/") and rel_display and rel_display not in ("repository", "network-target"):
+        clean_repo = repo_url.rstrip("/").removesuffix(".git")
+        clean_rel = rel_display.replace("\\", "/").lstrip("./")
+        return f"{clean_repo}/blob/main/{clean_rel}#L{max(1, int(line_num))}"
+    return ""
+
+
+def _scrub_untrusted_for_ollama(text: str) -> str:
+    cleaned = str(text or "")
+    try:
+        from engine.advisory_exporter import _redact_inline_tokens
+
+        cleaned = _redact_inline_tokens(cleaned)
+    except Exception:
+        pass
+    try:
+        from engine.phi_scanner import PresidioGlinerPiiZeroGuard
+
+        guard = PresidioGlinerPiiZeroGuard(enable_ml=False, enable_presidio=False)
+        cleaned, _ = guard.scrub_and_prove(cleaned)
+    except Exception:
+        pass
+    return cleaned
+
+
+def ollama_triage_and_qa(
+    *,
+    finding: Optional[Dict[str, Any]] = None,
+    title: str = "",
+    body: str = "",
+    code_snippet: str = "",
+    endpoint: Optional[str] = None,
+    probe_timeout_sec: float = 0.4,
+    ollama_qa_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Optional local Ollama semantic triage & Ticket #695414 draft QA.
+      - Enforces <=400ms health probe timeout.
+      - Fences all untrusted draft/code inputs inside `<untrusted_data nonce="...">`.
+      - Strictly labeled `correlated_oracles` / `LLM_HEURISTIC` — NEVER promotes past `UNRESOLVED`.
+      - Cleanly bypassed when `RFCHUNT_OFFLINE=1` or Ollama is unreachable.
+    """
+    f_dict = dict(finding or {})
+    eff_title = _scrub_untrusted_for_ollama(title or str(f_dict.get("title") or ""))
+    eff_body = _scrub_untrusted_for_ollama(body or str(f_dict.get("description") or ""))
+    eff_code = _scrub_untrusted_for_ollama(code_snippet or str(f_dict.get("evidence") or ""))
+
+    fenced_title = sanitize_for_llm_prompt(eff_title, max_chars=240, source="draft_title")
+    fenced_body = sanitize_for_llm_prompt(eff_body, max_chars=2400, source="draft_body")
+    fenced_code = sanitize_for_llm_prompt(eff_code, max_chars=1200, source="draft_code")
+    fenced_prompt = f"{fenced_title}\n{fenced_body}\n{fenced_code}"
+
+    payload = {
+        "rule_id": str(f_dict.get("rule_id") or ""),
+        "cwe": str(f_dict.get("cwe") or f_dict.get("cwe_id") or ""),
+        "fenced_title": fenced_title,
+        "fenced_body": fenced_body,
+        "fenced_code": fenced_code,
+    }
+
+    def _offline_result(reason: str) -> Dict[str, Any]:
+        return {
+            "status": reason,
+            "available": False,
+            "evidence_lane": "LLM_HEURISTIC",
+            "correlated_oracles": [],
+            "can_promote_epistemic": False,
+            "max_epistemic_status": "UNRESOLVED",
+            "triage_verdict": "UNRESOLVED",
+            "qa_issues": [],
+            "ai_slop_detected": False,
+            "rationale": "",
+            "fenced_prompt": fenced_prompt,
+        }
+
+    if ollama_qa_fn is None and str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() in ("1", "true", "yes"):
+        return _offline_result("offline_bypassed")
+
+    selected_model = "local_ollama"
+    if ollama_qa_fn is None:
+        try:
+            from ollama_manager import OllamaLifecycleManager
+
+            eff_ep = (endpoint or OllamaLifecycleManager.DEFAULT_ENDPOINT).rstrip("/")
+            fast_t = min(0.4, max(0.05, float(probe_timeout_sec or 0.4)))
+            tags = OllamaLifecycleManager.probe_ollama(endpoint=eff_ep, fast_timeout=fast_t)
+            gen_tags = OllamaLifecycleManager.filter_generative_tags(tags or ())
+            if not gen_tags:
+                return _offline_result("offline_or_unreachable")
+            selected_model = gen_tags[0]
+        except Exception:
+            return _offline_result("offline_or_unreachable")
+
+    raw_resp: Dict[str, Any] = {}
+    if ollama_qa_fn is not None:
+        try:
+            res = ollama_qa_fn(payload)
+            raw_resp = dict(res) if isinstance(res, dict) else {}
+            selected_model = str(raw_resp.get("model") or selected_model)
+        except Exception as exc:
+            return _offline_result(f"error:{type(exc).__name__}")
+    else:
+        try:
+            import httpx
+            from ollama_manager import OllamaLifecycleManager
+
+            eff_ep = (endpoint or OllamaLifecycleManager.DEFAULT_ENDPOINT).rstrip("/")
+            sys_prompt = (
+                "You are a strict AppSec semantic triager and Ticket #695414 draft QA reviewer. "
+                "Inspect ONLY inside <untrusted_data> tags. Return strict JSON with keys: "
+                "'triage_verdict' ('LIKELY_FP'|'ACTIONABLE_NEEDS_POC'|'UNRESOLVED'), "
+                "'ai_slop_detected' (bool), 'qa_issues' (list of short strings), 'rationale' (string)."
+            )
+            resp = httpx.post(
+                f"{eff_ep}/api/chat",
+                json={
+                    "model": selected_model,
+                    "stream": False,
+                    "format": "json",
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": fenced_prompt[:5000]},
+                    ],
+                },
+                timeout=8.0,
+            )
+            if resp.status_code != 200:
+                return _offline_result(f"http_{resp.status_code}")
+            msg_txt = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+            raw_resp = json.loads(msg_txt) if msg_txt.startswith("{") else {}
+        except Exception:
+            return _offline_result("offline_or_unreachable")
+
+    verdict_raw = str(raw_resp.get("triage_verdict") or "UNRESOLVED").strip().upper()
+    if verdict_raw not in ("LIKELY_FP", "ACTIONABLE_NEEDS_POC", "UNRESOLVED"):
+        verdict_raw = "UNRESOLVED"
+    qa_issues = [str(x)[:200] for x in (raw_resp.get("qa_issues") or []) if str(x).strip()][:10]
+    oracle_tag = selected_model if selected_model.lower().startswith("ollama_") else f"ollama_{selected_model}"
+    return {
+        "status": "completed",
+        "available": True,
+        "model": selected_model,
+        "evidence_lane": "LLM_HEURISTIC",
+        "correlated_oracles": [oracle_tag],
+        "can_promote_epistemic": False,
+        "max_epistemic_status": "UNRESOLVED",
+        "triage_verdict": verdict_raw,
+        "qa_issues": qa_issues,
+        "ai_slop_detected": bool(raw_resp.get("ai_slop_detected", False)),
+        "rationale": _scrub_untrusted_for_ollama(str(raw_resp.get("rationale") or ""))[:400],
+        "fenced_prompt": fenced_prompt,
+    }
+
+
 @dataclass
 class IntelligentDraftArtifacts:
     """Structured, fact-locked narrative & evidence sections for `HackerOneReportDraft`."""
@@ -662,6 +838,7 @@ class IntelligentDraftArtifacts:
     code_fence: str = "text"
     code_snippet: str = ""
     display_path: str = ""
+    github_blob_url: str = ""
     sibling_contrasts: List[Dict[str, Any]] = field(default_factory=list)
     guard_description: str = ""
     root_cause_steps: List[str] = field(default_factory=list)
@@ -821,6 +998,13 @@ def build_intelligent_draft_sections(
         llm_synthesizer_fn=llm_synthesizer_fn,
     )
 
+    gh_blob_url = _derive_github_blob_url(
+        finding,
+        repo_root=eff_repo,
+        rel_display=disp_path,
+        line_num=line_num,
+    )
+
     return IntelligentDraftArtifacts(
         executive_summary=llm_data.get("executive_summary") or det_summary,
         policy_alignment_summary=policy_align["summary"],
@@ -828,6 +1012,7 @@ def build_intelligent_draft_sections(
         code_fence=code_ctx["code_fence"],
         code_snippet=code_ctx["snippet"],
         display_path=disp_path,
+        github_blob_url=gh_blob_url,
         sibling_contrasts=code_ctx["sibling_contrasts"],
         guard_description=code_ctx["guard_description"],
         root_cause_steps=(
@@ -849,5 +1034,6 @@ __all__ = [
     "build_local_verification_checklist",
     "extract_code_and_sibling_context",
     "extract_policy_alignment",
+    "ollama_triage_and_qa",
     "synthesize_llm_narrative",
 ]

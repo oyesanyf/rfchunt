@@ -38,6 +38,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from engine.acdso_bridge import (
@@ -45,11 +46,13 @@ from engine.acdso_bridge import (
     generalized_pareto_front,
     select_pareto_knee,
 )
+from engine.asset_scope_gate import normalize_local_capabilities
 from engine.program_eligibility_db import (
     AccountSignalState,
     HuntOutcomeRecord,
     ProgramEligibilityDB,
     ProgramEligibilityRecord,
+    load_gmail_h1_rl_state,
 )
 
 TIER1_FEATURE_NAMES: tuple[str, ...] = (
@@ -229,24 +232,39 @@ def classify_program_lane(
     rec: ProgramEligibilityRecord,
     *,
     min_efficiency_pct: float = 80.0,
+    signal_rebuild_min_efficiency_pct: float | None = None,
+    low_signal_regime: bool = False,
+    strict_efficiency_floor: bool = False,
 ) -> tuple[str, str]:
     """
     Fail-closed HackerOne lane classifier:
       - `BLOCKED` if not `UNLOCKED` or `submission_state != 'open'`
-      - `DEFERRED_LOW_EFFICIENCY` if `response_efficiency_pct < min_efficiency_pct`
-      - `LANE_1_VDP_FAST_SIGNAL` for non-monetary VDPs (reputation/Signal lift)
+      - `DEFERRED_LOW_EFFICIENCY` if `response_efficiency_pct < effective_efficiency_floor`
+      - `LANE_1_VDP_FAST_SIGNAL` for non-monetary VDPs (reputation/Signal lift; uses
+        `signal_rebuild_min_efficiency_pct` during Signal-rebuild regime unless `strict_efficiency_floor=True`)
       - `LANE_2_BBP_HIGH_EV` for paid public bug bounty programs
     """
     if rec.status != "UNLOCKED":
         return "BLOCKED", f"status={rec.status}"
     if (rec.submission_state or "open").strip().lower() != "open":
         return "BLOCKED", f"submission_state={rec.submission_state}"
-    if rec.response_efficiency_pct is not None and float(rec.response_efficiency_pct) < float(min_efficiency_pct):
+    is_paid = bool(rec.offers_bounties or (rec.bounty_max_usd is not None and int(rec.bounty_max_usd) > 0))
+    is_vdp_target = not is_paid
+
+    eff_floor = float(min_efficiency_pct)
+    if (
+        low_signal_regime
+        and not strict_efficiency_floor
+        and is_vdp_target
+        and signal_rebuild_min_efficiency_pct is not None
+    ):
+        eff_floor = min(eff_floor, float(signal_rebuild_min_efficiency_pct))
+
+    if rec.response_efficiency_pct is not None and float(rec.response_efficiency_pct) < eff_floor:
         return (
             "DEFERRED_LOW_EFFICIENCY",
-            f"response_efficiency={rec.response_efficiency_pct:.1f}% < {min_efficiency_pct:.0f}%",
+            f"response_efficiency={rec.response_efficiency_pct:.1f}% < {eff_floor:.0f}%",
         )
-    is_paid = bool(rec.offers_bounties or (rec.bounty_max_usd is not None and int(rec.bounty_max_usd) > 0))
     if rec.is_vdp and not is_paid:
         return "LANE_1_VDP_FAST_SIGNAL", "unlocked_vdp_fast_signal"
     if not is_paid:
@@ -325,8 +343,17 @@ class ProgramFeatureExtractor:
         rec: ProgramEligibilityRecord,
         *,
         min_efficiency_pct: float = 80.0,
+        signal_rebuild_min_efficiency_pct: float | None = None,
+        low_signal_regime: bool = False,
+        strict_efficiency_floor: bool = False,
     ) -> ExtractedProgramFeatures:
-        lane, lane_reason = classify_program_lane(rec, min_efficiency_pct=min_efficiency_pct)
+        lane, lane_reason = classify_program_lane(
+            rec,
+            min_efficiency_pct=min_efficiency_pct,
+            signal_rebuild_min_efficiency_pct=signal_rebuild_min_efficiency_pct,
+            low_signal_regime=low_signal_regime,
+            strict_efficiency_floor=strict_efficiency_floor,
+        )
 
         # 1. Freshness decay from launch date (newest launches boosted)
         launch_dt = _parse_iso_utc(rec.launched_at_utc)
@@ -1022,25 +1049,172 @@ _PROGRAM_OBJ_DIRECTIONS: tuple[bool, ...] = (
 _PROGRAM_OBJ_SCALES: tuple[float, ...] = (0.05, 0.25, 0.25, 0.20, 0.08, 0.08)
 
 
+def compute_program_ev_rank_score(
+    rec: ProgramEligibilityRecord,
+    *,
+    ef: ExtractedProgramFeatures,
+    account_state: AccountSignalState,
+    surv_72h: float,
+    local_capabilities: dict[str, Any] | None = None,
+    rl_program_stats: dict[str, Any] | None = None,
+    all_records: Sequence[ProgramEligibilityRecord] = (),
+    capability_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Generalized Signal-Aware Dual-Lane Ranking Objective:
+      `RankScore(P) = ExpectedCashEV(P) * (1 - P_dup(P)) * P(Triaged | LocalCapabilities, P)`
+
+    - For paid BBPs: `ExpectedCashEV(P)` reflects expected valid payout from bounty bounds.
+    - For Signal-rebuild VDPs when `signal_score < +1.0` (or unestablished): `ExpectedCashEV(P)`
+      models the dynamic Signal-unlock option value of unlocking higher-tier paid BBPs.
+    - `P_dup(P)` blends Cox 72h survival hazard, resolved-count saturation prior, and empirical
+      duplicate collision rate from `gmail_h1_rl_state.json`.
+    - `P(Triaged | LocalCapabilities, P)` is `0.0` if disqualified by `evaluate_target_capability`,
+      and otherwise models local source/API/mobile auditability, program response efficiency +
+      latency, RoE compatibility, and historical RL positive-vs-Informative/NA posterior.
+    """
+    caps = normalize_local_capabilities(local_capabilities)
+    low_signal = (
+        (not account_state.signal_established)
+        or (account_state.signal_score is None)
+        or (float(account_state.signal_score) < 1.0)
+    )
+    is_paid = bool(rec.offers_bounties or (rec.bounty_max_usd is not None and int(rec.bounty_max_usd) > 0))
+
+    # 1. ExpectedCashEV(P)
+    signal_option_value = 0.0
+    if is_paid:
+        bmin = max(1.0, float(rec.bounty_min_usd or 50.0))
+        bmax = max(bmin, float(rec.bounty_max_usd or bmin))
+        expected_cash_ev = round(
+            max(bmin, min(bmax, 0.25 * bmax + 0.75 * math.sqrt(bmin * bmax))),
+            2,
+        )
+    elif low_signal:
+        blocked_paid = [
+            r
+            for r in all_records
+            if r.status == "BLOCKED_SIGNAL"
+            and (r.signal_required is None or float(r.signal_required) <= 2.0)
+        ]
+        if blocked_paid:
+            est_vals = [
+                max(500.0, float(r.bounty_max_usd or 2000.0) * 0.35)
+                for r in blocked_paid[:10]
+            ]
+            avg_unlock_val = sum(est_vals) / float(len(est_vals))
+        else:
+            avg_unlock_val = 1500.0
+        cur_sig = float(account_state.signal_score) if account_state.signal_score is not None else -1.0
+        gap_to_one = max(1.0, 1.0 - cur_sig)
+        signal_option_value = round(max(180.0, min(1600.0, avg_unlock_val / math.sqrt(gap_to_one))), 2)
+        expected_cash_ev = signal_option_value
+    else:
+        expected_cash_ev = 10.0
+
+    # 2. P_dup(P)
+    p_dup_surv = max(0.01, min(0.95, 1.0 - float(surv_72h)))
+    sat_log = max(0.0, float(ef.feature_map.get("saturation_log", 0.0) or 0.0))
+    res_cnt = max(0, int(rec.resolved_count or 0))
+    if sat_log > 0.0:
+        p_dup_sat = min(0.55, 0.08 + 0.14 * sat_log)
+    elif res_cnt <= 10:
+        p_dup_sat = 0.08
+    elif res_cnt <= 50:
+        p_dup_sat = 0.18
+    elif res_cnt <= 250:
+        p_dup_sat = 0.28
+    else:
+        p_dup_sat = 0.38
+
+    prog_st = (rl_program_stats or {}).get(rec.handle.lower())
+    if isinstance(prog_st, dict) and int(prog_st.get("total", 0) or 0) > 0:
+        tot_ev = max(1, int(prog_st.get("total", 0) or 0))
+        dup_ev = max(0, int(prog_st.get("duplicate", 0) or 0))
+        p_dup_rl = (dup_ev + 0.5) / (tot_ev + 3.0)
+        p_dup = 0.45 * p_dup_surv + 0.30 * p_dup_sat + 0.25 * p_dup_rl
+    else:
+        p_dup = 0.60 * p_dup_surv + 0.40 * p_dup_sat
+    p_dup = round(max(0.05, min(0.92, p_dup)), 4)
+
+    # 3. P(Triaged | LocalCapabilities, P) — Bayesian Beta-Binomial posterior over prior & RL outcomes
+    if capability_result is not None and capability_result.get("disqualified"):
+        p_triaged = 0.0
+    else:
+        has_repos = rec.source_repo_count > 0 or len(rec.in_scope_repos) > 0
+        has_web_api = (rec.api_asset_count + rec.wildcard_count + rec.domain_count + rec.ai_asset_count) > 0
+        if has_repos:
+            asset_match = 0.90 if caps["has_static_semantic_scanners"] else 0.55
+        elif has_web_api:
+            asset_match = 0.72 if caps["has_authorized_live_web"] else 0.48
+        elif rec.mobile_asset_count > 0:
+            asset_match = 0.55 if caps["has_mobile_emulator"] else 0.22
+        else:
+            asset_match = 0.45
+
+        eff_norm = (float(rec.response_efficiency_pct) / 100.0) if rec.response_efficiency_pct is not None else 0.65
+        lat_h = float(rec.first_response_hours) if rec.first_response_hours is not None else 48.0
+        speed_norm = 1.0 / (1.0 + max(0.0, lat_h) / 48.0)
+        responsiveness = 0.70 * eff_norm + 0.30 * speed_norm
+
+        roe_factor = 0.80 if (rec.roe_automated_prohibited and not has_repos) else 1.0
+        gs_bonus = 1.06 if (rec.gold_standard or rec.fast_payments) else 1.0
+        prior_triaged = max(0.05, min(0.95, asset_match * responsiveness * roe_factor * gs_bonus))
+
+        if isinstance(prog_st, dict):
+            pos_ev = max(0, int(prog_st.get("positive", 0) or 0))
+            inf_ev = max(0, int(prog_st.get("informative", 0) or 0))
+            na_ev = max(0, int(prog_st.get("not_applicable", 0) or 0))
+            if (pos_ev + inf_ev + na_ev) > 0:
+                prior_strength = 3.0
+                # N/A outcomes destroy Signal (-10), so weight them 3x against triage yield
+                raw_pt = (prior_strength * prior_triaged + pos_ev) / float(
+                    prior_strength + pos_ev + inf_ev + 3.0 * na_ev
+                )
+            else:
+                raw_pt = prior_triaged
+        else:
+            raw_pt = prior_triaged
+
+        p_triaged = round(max(0.02, min(0.95, raw_pt)), 4)
+
+    rank_score = round(expected_cash_ev * (1.0 - p_dup) * p_triaged, 4)
+    return {
+        "rank_score": rank_score,
+        "expected_cash_ev_usd": expected_cash_ev,
+        "signal_option_value_usd": signal_option_value,
+        "p_dup": p_dup,
+        "p_triaged": p_triaged,
+        "is_paid_bbp": is_paid,
+        "low_signal_regime": low_signal,
+    }
+
+
 def rank_hackerone_programs(
     *,
     eligibility_db: ProgramEligibilityDB | None = None,
     db_path: str | None = None,
     min_efficiency_pct: float = 80.0,
+    signal_rebuild_min_efficiency_pct: float = 50.0,
+    strict_efficiency_floor: bool = False,
     preset: str | None = None,
     capacity: int = 6,
     budget_minutes: float = 120.0,
     include_deferred: bool = False,
     deterministic_bandit: bool = True,
+    local_capabilities: dict[str, Any] | None = None,
+    rl_state_path: str | Path | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    End-to-end ACDSO-adapted ML HackerOne program ranking & portfolio optimization.
+    End-to-end Signal-Aware ML HackerOne program ranking & portfolio optimization.
     Auto-selects `signal_fast` preset when Signal is unestablished or < 1.0,
     excludes `BLOCKED_SIGNAL`/`PAUSED`/`NOT_FOUND` programs fail-closed,
-    deprioritizes `<80%` response efficiency programs, computes Cox anti-saturation
-    survival, generalized 6-objective Pareto knee, online contextual bandit bonus,
-    and Two-Phase Reserved-Quota Knapsack daily hunt plan.
+    disqualifies Level-4 hardware-blocked/out-of-scope targets pre-scan,
+    admits fast-triage Signal-rebuild VDPs (`>= signal_rebuild_min_efficiency_pct`
+    by default during Signal-rebuild unless `strict_efficiency_floor=True`),
+    ranks unlocked programs via `RankScore(P) = ExpectedCashEV(P) * (1 - P_dup(P)) *
+    P(Triaged | LocalCapabilities, P)`, and computes Two-Phase Reserved-Quota Knapsack.
     """
     db = eligibility_db if eligibility_db is not None else ProgramEligibilityDB(db_path=db_path)
     all_records = db.list_all()
@@ -1048,8 +1222,14 @@ def rank_hackerone_programs(
         db.seed_observed_hackerone_baseline(now=now)
         all_records = db.list_all()
 
+    if rl_state_path is not None:
+        db.sync_account_state_from_rl_json(rl_state_path, now=now)
+    rl_state = load_gmail_h1_rl_state(rl_state_path)
+    rl_program_stats = rl_state.get("program_stats") if isinstance(rl_state.get("program_stats"), dict) else {}
+
     account_state = db.get_account_state()
     outcomes = db.list_hunt_outcomes(limit=1000)
+    caps = normalize_local_capabilities(local_capabilities)
 
     low_signal = (not account_state.signal_established) or (account_state.signal_score is None) or (float(account_state.signal_score) < 1.0)
     eff_preset = (preset or ("signal_fast" if low_signal else "balanced")).strip().lower()
@@ -1061,7 +1241,13 @@ def rank_hackerone_programs(
     records_by_handle: dict[str, ProgramEligibilityRecord] = {}
     for rec in all_records:
         records_by_handle[rec.handle.lower()] = rec
-        extracted_all[rec.handle.lower()] = extractor.extract(rec, min_efficiency_pct=min_efficiency_pct)
+        extracted_all[rec.handle.lower()] = extractor.extract(
+            rec,
+            min_efficiency_pct=min_efficiency_pct,
+            signal_rebuild_min_efficiency_pct=signal_rebuild_min_efficiency_pct,
+            low_signal_regime=low_signal,
+            strict_efficiency_floor=strict_efficiency_floor,
+        )
 
     # Fit survival model & 3-tier curriculum LTR on observed hunt_outcomes
     surv_model = ProgramSurvivalModel()
@@ -1085,9 +1271,12 @@ def rank_hackerone_programs(
         [1.0 if account_state.signal_established else 0.0, sig_ratio, 0.55, 0.45]
     )
 
-    # Filter unlocked candidates (always exclude BLOCKED; optionally include DEFERRED_LOW_EFFICIENCY)
+    # Filter unlocked candidates (always exclude BLOCKED and hardware/capability-disqualified;
+    # optionally include DEFERRED_LOW_EFFICIENCY)
     active_handles: list[str] = []
     deferred_programs: list[dict[str, Any]] = []
+    disqualified_targets: list[dict[str, Any]] = []
+    capability_by_handle: dict[str, dict[str, Any]] = {}
     blocked_summary: list[dict[str, Any]] = []
     for h, ef in extracted_all.items():
         rec = records_by_handle[h]
@@ -1104,6 +1293,20 @@ def rank_hackerone_programs(
                     }
                 )
             continue
+        cap_res = db.evaluate_target_capability(rec, local_capabilities=caps)
+        capability_by_handle[h] = cap_res
+        if cap_res.get("disqualified"):
+            disqualified_targets.append(
+                {
+                    "handle": rec.handle,
+                    "reason": cap_res.get("reason"),
+                    "disqualification_reasons": cap_res.get("disqualification_reasons") or [],
+                    "required_evidence_tier": cap_res.get("required_evidence_tier"),
+                    "achievable_evidence_tier": cap_res.get("achievable_evidence_tier"),
+                    "recommended_action": cap_res.get("recommended_action"),
+                }
+            )
+            continue
         if ef.lane == "DEFERRED_LOW_EFFICIENCY":
             deferred_programs.append(
                 {
@@ -1116,7 +1319,7 @@ def rank_hackerone_programs(
                 continue
         active_handles.append(h)
 
-    # Fallback: if zero programs met >=80% efficiency, include deferred unlocked programs so output is never empty
+    # Fallback: if zero programs met efficiency floor, include non-disqualified deferred unlocked programs
     if not active_handles and deferred_programs:
         active_handles = [d["handle"].lower() for d in deferred_programs]
 
@@ -1129,6 +1332,16 @@ def rank_hackerone_programs(
         ltr_score, attributions = ranker.score_and_explain(ef)
         surv_72h = surv_model.predict_fresh_survival(ef.tier1_vector, window_hours=72.0)
         ts_bonus = bandit.program_thompson_bonus(h, deterministic=deterministic_bandit)
+        ev_info = compute_program_ev_rank_score(
+            rec,
+            ef=ef,
+            account_state=account_state,
+            surv_72h=surv_72h,
+            local_capabilities=caps,
+            rl_program_stats=rl_program_stats,
+            all_records=all_records,
+            capability_result=capability_by_handle.get(h),
+        )
         expected_val = round(0.55 * ltr_score + 0.30 * surv_72h + 0.15 * ts_bonus, 6)
 
         launch_staleness_log = math.log1p(max(0.0, ef.launch_age_days))
@@ -1150,6 +1363,7 @@ def rank_hackerone_programs(
             directions=_PROGRAM_OBJ_DIRECTIONS,
             raw_metrics={
                 "expected_value": expected_val,
+                "rank_score": ev_info["rank_score"],
                 "launch_age_days": ef.launch_age_days,
                 "resolved_count": rec.resolved_count,
                 "first_response_hours": rec.first_response_hours,
@@ -1180,6 +1394,13 @@ def rank_hackerone_programs(
             "survival_72h": round(surv_72h, 5),
             "thompson_bonus": ts_bonus,
             "expected_value": expected_val,
+            "rank_score": ev_info["rank_score"],
+            "expected_cash_ev_usd": ev_info["expected_cash_ev_usd"],
+            "signal_option_value_usd": ev_info["signal_option_value_usd"],
+            "p_dup": ev_info["p_dup"],
+            "p_triaged": ev_info["p_triaged"],
+            "ev_router_breakdown": ev_info,
+            "capability_check": capability_by_handle.get(h, {"eligible": True, "disqualified": False}),
             "estimated_scan_minutes": ef.estimated_scan_minutes,
             "feature_attributions": attributions,
             "objectives": list(cand.objectives),
@@ -1206,22 +1427,32 @@ def rank_hackerone_programs(
         )
         knee_scores = {**all_scores, **front_scores}
 
+    max_log_ev = max(
+        [signed_log1p(float(row["rank_score"])) for row in prelim_rows.values()] or [1.0]
+    )
+    if max_log_ev <= 1e-9:
+        max_log_ev = 1.0
+
     ranked: list[dict[str, Any]] = []
     portfolio_inputs: list[PortfolioItem] = []
     for h, row in prelim_rows.items():
         k_score = float(knee_scores.get(row["handle"], row["expected_value"]))
         is_front = row["handle"] in front_names
-        # Slight bonus for Pareto-optimal members so non-dominated programs rise cleanly
-        combined = round(0.60 * row["expected_value"] + 0.35 * k_score + (0.05 if is_front else 0.0), 6)
+        ev_norm = signed_log1p(float(row["rank_score"])) / max_log_ev
+        combined = round(
+            0.45 * ev_norm + 0.30 * row["expected_value"] + 0.20 * k_score + (0.05 if is_front else 0.0),
+            6,
+        )
         row["pareto_optimal"] = is_front
         row["pareto_knee_score"] = round(k_score, 6)
+        row["ev_rank_norm"] = round(ev_norm, 6)
         row["combined_rank_score"] = combined
         ranked.append(row)
         portfolio_inputs.append(
             PortfolioItem(
                 handle=row["handle"],
                 lane=row["lane"],
-                expected_value=combined,
+                expected_value=float(row["rank_score"]) if float(row["rank_score"]) > 0.0 else combined,
                 scan_cost_minutes=float(row["estimated_scan_minutes"]),
                 pareto_knee_score=round(k_score, 6),
                 survival_72h=float(row["survival_72h"]),
@@ -1231,7 +1462,14 @@ def rank_hackerone_programs(
             )
         )
 
-    ranked.sort(key=lambda r: (-r["combined_rank_score"], -r["expected_value"], r["handle"]))
+    ranked.sort(
+        key=lambda r: (
+            -float(r["rank_score"]),
+            -float(r["combined_rank_score"]),
+            -float(r["expected_value"]),
+            r["handle"],
+        )
+    )
     for idx, r in enumerate(ranked, start=1):
         r["rank"] = idx
 
@@ -1256,6 +1494,10 @@ def rank_hackerone_programs(
         "schema": "rfchunt.ml_program_selection.v1",
         "preset": eff_preset,
         "min_efficiency_pct": float(min_efficiency_pct),
+        "signal_rebuild_min_efficiency_pct": float(signal_rebuild_min_efficiency_pct),
+        "strict_efficiency_floor": bool(strict_efficiency_floor),
+        "signal_rebuild_regime": bool(low_signal),
+        "local_capabilities": caps,
         "account_state": account_state.to_dict(),
         "ltr_curriculum_tier": ranker.tier_active,
         "ltr_cv_ndcg_prior": ranker.cv_ndcg_prior,
@@ -1269,6 +1511,7 @@ def rank_hackerone_programs(
         "ranked_programs": ranked,
         "daily_hunt_portfolio": portfolio,
         "deferred_low_efficiency": deferred_programs,
+        "disqualified_targets": disqualified_targets,
         "closest_blocked_to_unlock": blocked_summary[:10],
         "ai_in_scope_programs": [r["handle"] for r in ranked if r["ai_in_scope"]],
     }
@@ -1286,6 +1529,7 @@ __all__ = [
     "ProgramSurvivalModel",
     "classify_program_lane",
     "compute_empirical_bayes_yield",
+    "compute_program_ev_rank_score",
     "compute_unlock_distance",
     "concordance_index",
     "ndcg_at_k",

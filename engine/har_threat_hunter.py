@@ -987,10 +987,40 @@ class HarThreatHunter:
             source_label=source_label,
         )
 
+        # Stage (c2): Defensive PHI/PII Impact Amplification & Zero-Leakage Scrubbing
+        combined_pre_gate: List[Dict[str, Any]] = list(det_findings + rea_findings + llm_findings)
+        phi_amplification: Dict[str, Any] = {
+            "amplified_count": 0,
+            "zero_leakage_verified": True,
+            "backend": "none",
+        }
+        try:
+            from engine.phi_scanner import PhiScanner
+
+            amp_fn = getattr(PhiScanner, "amplify_authz_or_har_impact", None)
+            if callable(amp_fn) and combined_pre_gate:
+                try:
+                    amp_res = amp_fn(combined_pre_gate, scan_profile=self.scan_profile or "general")
+                except TypeError:
+                    amp_res = PhiScanner(enable_ml=False, enable_presidio=False).amplify_authz_or_har_impact(
+                        combined_pre_gate,
+                        scan_profile=self.scan_profile or "general",
+                    )
+                if isinstance(amp_res, dict) and isinstance(amp_res.get("findings"), list):
+                    combined_pre_gate = list(amp_res["findings"])
+                    phi_amplification = {
+                        "amplified_count": _safe_int(amp_res.get("amplified_count"), 0),
+                        "zero_leakage_verified": bool(amp_res.get("zero_leakage_verified", True)),
+                        "quarantine_proofs": list(amp_res.get("quarantine_proofs") or []),
+                        "backend": "PhiScanner.amplify_authz_or_har_impact",
+                    }
+        except Exception as exc:
+            logger.debug("Defensive PhiScanner amplification skipped: %s", exc)
+
         # Stage (d): Epistemic Metadata + Lossless ScanAccuracyGate + Reports
         raw_findings: List[Dict[str, Any]] = [
             attach_epistemic_metadata(dict(item))
-            for item in (det_findings + rea_findings + llm_findings)
+            for item in combined_pre_gate
         ]
 
         gate_out = ScanAccuracyGate.apply_to_findings(
@@ -1026,6 +1056,7 @@ class HarThreatHunter:
             "ipc_channels": ipc_channels,
             "rea_summary": rea_summary,
             "llm_analysis": llm_analysis,
+            "phi_amplification": phi_amplification,
             "scan_profile": gate_summary.get("scan_profile"),
             "dropped_count": accounting_proof["dropped_count"],
             "accounting_proof": accounting_proof,
@@ -1559,6 +1590,48 @@ class HarThreatHunter:
                             ),
                             dedupe_tag=f"endpoint:priv:{url_path}",
                         )
+
+            # ------------------------------------------------------------------
+            # 8. HAR-PHI-EXPOSURE (CWE-359) — Zero-Leakage HIPAA PHI/PII Check
+            # ------------------------------------------------------------------
+            if 200 <= status < 300 and resp_text and not is_binary and len(resp_text) <= 250_000:
+                try:
+                    from engine.phi_scanner import PresidioGlinerPiiZeroGuard
+
+                    phi_guard = PresidioGlinerPiiZeroGuard(enable_ml=False, enable_presidio=False)
+                    phi_entities = phi_guard.detect_entities(resp_text)
+                    high_signal_phi = [
+                        e for e in phi_entities
+                        if e.entity_type in ("SSN", "MRN", "NPI", "MBI", "PAN", "DEA", "PATIENT_NAME", "DOB", "ICD10")
+                    ]
+                    if high_signal_phi:
+                        scrubbed_phi, phi_proof = phi_guard.scrub_and_prove(resp_text[:1200], entities=high_signal_phi)
+                        etypes = sorted({e.entity_type for e in high_signal_phi})
+                        has_crit = any(e.entity_type in ("SSN", "MRN", "PAN", "MBI") for e in high_signal_phi) or len(high_signal_phi) >= 2
+                        phi_f = self._make_har_finding(
+                            rule_id="HAR-PHI-EXPOSURE",
+                            title=f"Unredacted HIPAA PHI/PII ({', '.join(etypes[:4])}) Exposed in HTTP Response",
+                            severity="CRITICAL" if has_crit else "HIGH",
+                            cwe="CWE-359",
+                            entry_url=entry_url,
+                            method=method,
+                            entry_idx=idx,
+                            description=(
+                                f"HTTP {status} response on `{safe_entry_url}` contained validated HIPAA PHI/PII "
+                                f"({', '.join(etypes)}), zero-knowledge redacted to commitments."
+                            ),
+                            evidence=_scrub_secrets(scrubbed_phi)[:240],
+                            remediation="Enforce server-side authorization and field-level PHI redaction before returning API payloads.",
+                            capability_class="PHI_EXPOSURE",
+                            source_label=source_label,
+                            extra_key=f"phi:{','.join(etypes)}",
+                        )
+                        phi_f["phi_entity_types"] = etypes
+                        phi_f["zk_commitments"] = [e.zk_commitment for e in high_signal_phi[:10]]
+                        phi_f["zero_leakage_verified"] = phi_proof.zero_leakage_verified
+                        _add(phi_f, dedupe_tag=f"phi:{','.join(etypes)}")
+                except Exception:
+                    pass
 
         return findings
 

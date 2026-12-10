@@ -2663,6 +2663,7 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         burst_interval_sec=burst_interval_sec,
         max_idle_interval_sec=max_idle_interval_sec,
         force_ollama=True,
+        scan_profile=str(getattr(args, "scan_profile", None) or "hackerone"),
         researcher_username=str(getattr(args, "hackerone_username", "") or ""),
         policy_text_override=policy_text,
         min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),

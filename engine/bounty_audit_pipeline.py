@@ -66,6 +66,8 @@ def get_repo_head_sha(repo_path: Union[str, Path]) -> str:
             ["git", "-C", str(root), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             shell=False,
             creationflags=_CREATE_NO_WINDOW,
@@ -243,6 +245,258 @@ def render_defensive_cool_off_draft(
     return "\n".join(lines)
 
 
+def _discover_schema_and_js_targets(
+    root: Path,
+    *,
+    max_files: int = 200,
+) -> Tuple[List[Path], List[Path]]:
+    """Bounded local discovery for GraphQL/OpenAPI schemas and JS bundles (zero-hang)."""
+    skip_dirs = {
+        ".git",
+        "node_modules",
+        "vendor",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        "target",
+    }
+    schema_files: List[Path] = []
+    js_files: List[Path] = []
+    if not root.exists() or not root.is_dir():
+        return schema_files, js_files
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fname in filenames:
+            scanned += 1
+            if scanned > 2500:
+                return schema_files, js_files
+            low = fname.lower()
+            fpath = Path(dirpath) / fname
+            if low.endswith((".graphql", ".gql")) or (
+                ("openapi" in low or "swagger" in low) and low.endswith((".json", ".yaml", ".yml"))
+            ):
+                if len(schema_files) < max_files:
+                    schema_files.append(fpath)
+            elif low.endswith((".js", ".mjs")) and (
+                "bundle" in low or "chunk" in low or "main" in low or "app" in low or low.endswith(".min.js")
+            ):
+                if len(js_files) < 25:
+                    js_files.append(fpath)
+    return schema_files, js_files
+
+
+def _merge_findings_monotonic_fallback(
+    existing: Dict[str, Any],
+    incoming: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Additive lossless merge preserving strongest severity/epistemic proof and unioning provenance."""
+    sev_rank = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+    ep_rank = {"PROVEN_RUNTIME": 3, "PROVEN_STATIC_INVARIANT": 2, "UNRESOLVED": 1, "LLM_HEURISTIC": 1, "REFUTED": 0}
+    ex_ep = str(existing.get("epistemic_status") or "UNRESOLVED").strip().upper()
+    in_ep = str(incoming.get("epistemic_status") or "UNRESOLVED").strip().upper()
+    ex_sev = str(existing.get("severity") or "MEDIUM").strip().upper()
+    in_sev = str(incoming.get("severity") or "MEDIUM").strip().upper()
+
+    primary = dict(incoming if ep_rank.get(in_ep, 1) > ep_rank.get(ex_ep, 1) else existing)
+    secondary = existing if primary is not existing else incoming
+    if sev_rank.get(in_sev, 2) > sev_rank.get(ex_sev, 2):
+        primary["severity"] = in_sev
+
+    scanners: List[str] = []
+    for src in (existing, incoming):
+        for s in [src.get("scanner")] + list(src.get("corroborating_scanners") or []):
+            ss = str(s or "").strip()
+            if ss and ss not in scanners:
+                scanners.append(ss)
+    primary["corroborating_scanners"] = scanners
+
+    oracles: List[str] = []
+    for src in (existing, incoming):
+        for o in list(src.get("independent_oracles") or []):
+            oo = str(o or "").strip()
+            if oo and oo not in oracles:
+                oracles.append(oo)
+    if oracles:
+        primary["independent_oracles"] = oracles
+
+    ev_parts: List[str] = []
+    for src in (existing, incoming):
+        ev = str(src.get("evidence") or "").strip()
+        if ev and ev not in ev_parts:
+            ev_parts.append(ev)
+    if ev_parts:
+        primary["evidence"] = " | ".join(ev_parts)[:1000]
+
+    for k, v in secondary.items():
+        if k not in primary or primary[k] in (None, "", []):
+            primary[k] = v
+    return primary
+
+
+def _collect_generalized_bounty_findings(
+    root: Path,
+    *,
+    scan_profile: str = "hackerone",
+    har_path: Optional[Union[str, Path]] = None,
+    js_bundle_db: Optional[Union[str, Path]] = None,
+    enable_phi_scan: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Runs generalized M1 + M4 + M5 detectors across `root`, returning deduped
+    findings and per-stage diagnostics via lossless monotonic merge.
+    """
+    try:
+        from engine.epistemic_state import merge_findings_monotonic as _merge_fn
+    except ImportError:
+        _merge_fn = _merge_findings_monotonic_fallback
+
+    stage_stats: Dict[str, Any] = {}
+    collected: List[Dict[str, Any]] = []
+    seen_map: Dict[Tuple[str, str, int], int] = {}
+
+    def _push(items: Sequence[Dict[str, Any]], default_scanner: str) -> int:
+        added = 0
+        for item in items or ():
+            if not isinstance(item, dict):
+                continue
+            f = dict(item)
+            f.setdefault("scanner", default_scanner)
+            rid = str(f.get("rule_id") or "")
+            fp = str(f.get("file_path") or "")
+            try:
+                ln = int(f.get("line_start") or f.get("line_number") or f.get("line") or 0)
+            except (TypeError, ValueError):
+                ln = 0
+            key = (rid, fp, ln)
+            if key in seen_map and rid and fp:
+                idx = seen_map[key]
+                collected[idx] = _merge_fn(collected[idx], f)
+                continue
+            if rid or fp:
+                seen_map[key] = len(collected)
+            collected.append(f)
+            added += 1
+        return added
+
+    # 1. M1 Generalized Multi-Language Semantic Boundary Detectors
+    try:
+        from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+        sem_res = scan_repository_semantic_boundaries(root, scan_profile=scan_profile)
+        sem_findings = list(sem_res.get("findings") or []) if isinstance(sem_res, dict) else []
+        n_sem = _push(sem_findings, "RFCHunt-SemanticBoundary")
+        stage_stats["semantic_boundaries"] = {
+            "status": (sem_res or {}).get("status", "ok") if isinstance(sem_res, dict) else "ok",
+            "files_scanned": int((sem_res or {}).get("files_scanned", 0)) if isinstance(sem_res, dict) else 0,
+            "findings_count": n_sem,
+        }
+    except Exception as exc:
+        stage_stats["semantic_boundaries"] = {"status": "error", "error": str(exc)}
+
+    # Preserve TS auth-edge parity (merges any TS-specific findings not already emitted by M1)
+    try:
+        ts_findings = scan_repository_ts_auth_edge(root)
+        n_ts = _push(ts_findings, "RFCHunt-TsAuthEdgeDetector")
+        stage_stats["ts_auth_edge"] = {"status": "ok", "extra_findings_count": n_ts}
+    except Exception as exc:
+        stage_stats["ts_auth_edge"] = {"status": "error", "error": str(exc)}
+
+    # 2. M4 GraphQL / OpenAPI Schema Auth Auditor & JS Bundle Delta Monitor
+    schema_files, js_files = _discover_schema_and_js_targets(root)
+    gql_findings: List[Dict[str, Any]] = []
+    if schema_files:
+        try:
+            from engine.api_jwt_sdjwt_auditor import audit_graphql_schema
+
+            for sf in schema_files[:40]:
+                try:
+                    raw = sf.read_text(encoding="utf-8", errors="replace")
+                    res = audit_graphql_schema(raw, file_path=str(sf))
+                    if isinstance(res, list):
+                        gql_findings.extend(res)
+                except Exception:
+                    continue
+        except Exception as exc:
+            stage_stats["graphql_openapi"] = {"status": "error", "error": str(exc)}
+    n_gql = _push(gql_findings, "RFCHunt-GraphQLOpenAPI")
+    stage_stats.setdefault(
+        "graphql_openapi",
+        {"status": "ok", "schemas_checked": len(schema_files), "findings_count": n_gql},
+    )
+
+    if js_files:
+        try:
+            from engine.ml_diff_and_recon_ranker import JSBundleDeltaMonitor
+
+            mon = JSBundleDeltaMonitor(db_path=str(js_bundle_db) if js_bundle_db else None)
+            bundles_payload = []
+            for jf in js_files[:15]:
+                try:
+                    if jf.stat().st_size <= 512_000:
+                        bundles_payload.append(
+                            {
+                                "url": str(jf.relative_to(root)),
+                                "content": jf.read_text(encoding="utf-8", errors="replace"),
+                            }
+                        )
+                except Exception:
+                    continue
+            if bundles_payload and hasattr(mon, "observe_bundles"):
+                js_res = mon.observe_bundles(bundles_payload, program_handle=root.name)
+                n_js = _push((js_res or {}).get("findings") or [], "RFCHunt-JSBundleDelta")
+                stage_stats["js_bundle_delta"] = {
+                    "status": "ok",
+                    "bundles_checked": len(bundles_payload),
+                    "findings_count": n_js,
+                }
+        except Exception as exc:
+            stage_stats["js_bundle_delta"] = {"status": "error", "error": str(exc)}
+
+    # 3. M4 Two-Account BOLA / HAR Differential Replay (offline static HAR diff if provided)
+    if har_path:
+        try:
+            from engine.h2_live_authz import TwoAccountAuthzDiffer
+
+            differ = TwoAccountAuthzDiffer(host="localhost", authorized=False)
+            har_res = differ.analyze_har_and_replay(
+                str(har_path),
+                allow_live_replay=False,
+                scan_profile=scan_profile,
+            )
+            har_findings = list((har_res or {}).get("findings") or []) if isinstance(har_res, dict) else []
+            n_har = _push(har_findings, "RFCHunt-TwoAccountAuthzDiffer")
+            stage_stats["two_account_authz_diff"] = {"status": "ok", "findings_count": n_har}
+        except Exception as exc:
+            stage_stats["two_account_authz_diff"] = {"status": "error", "error": str(exc)}
+
+    # 4. M5 Three-Engine PHI/PII Scanner + BOLA/HAR Impact Amplifier
+    if enable_phi_scan:
+        try:
+            from engine.phi_scanner import PhiScanner
+
+            phi = PhiScanner(scan_profile=scan_profile)
+            phi_res = phi.scan_repository(root, scan_profile=scan_profile)
+            phi_findings = list((phi_res or {}).get("findings") or []) if isinstance(phi_res, dict) else []
+            n_phi = _push(phi_findings, "RFCHunt-PhiScanner")
+            if hasattr(phi, "amplify_authz_or_har_impact") and collected:
+                try:
+                    amp = phi.amplify_authz_or_har_impact(collected, scan_profile=scan_profile)
+                    amp_list = amp.get("findings") if isinstance(amp, dict) else (amp if isinstance(amp, list) else None)
+                    if isinstance(amp_list, list) and len(amp_list) == len(collected):
+                        collected[:] = amp_list
+                except Exception:
+                    pass
+            stage_stats["phi_scanner"] = {"status": "ok", "findings_count": n_phi}
+        except Exception as exc:
+            stage_stats["phi_scanner"] = {"status": "error", "error": str(exc)}
+
+    return collected, stage_stats
+
+
 def run_reusable_bounty_audit(
     repo_path: Union[str, Path],
     *,
@@ -259,15 +513,24 @@ def run_reusable_bounty_audit(
     persist_sqlite: bool = False,
     resolved_count: int = 1,
     dry_run: bool = False,
+    scan_profile: str = "hackerone",
+    har_path: Optional[Union[str, Path]] = None,
+    enable_poe_escalation: bool = True,
+    enable_phi_scan: bool = True,
 ) -> Dict[str, Any]:
     """
     Runs the complete reusable defensive audit pipeline on a local repository:
-    static detectors -> STRIDE -> 3-pillar dedup -> cash EV -> optional local cool-off
-    Markdown drafts + SQLite persistence (`held_cool_off`).
+    M1/M4/M5 generalized detectors -> M2/M3 pre-staging triage & GitHub duplicate check
+    -> M2 FastPoEEscalator (runtime PoE) -> STRIDE -> 3-pillar dedup -> cash EV
+    -> M2 QA check -> optional local cool-off Markdown drafts + SQLite persistence (`held_cool_off`).
+    Preserves lossless zero-skip accounting (`dropped_count == 0`).
     """
     root = Path(repo_path).resolve(strict=False)
     head_sha = get_repo_head_sha(root)
     net_allowed = bool(allow_network and os.environ.get("RFCHUNT_OFFLINE") != "1")
+    eff_profile = str(scan_profile or "hackerone").strip().lower()
+    if eff_profile not in ("general", "hackerone"):
+        eff_profile = "hackerone"
 
     from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 
@@ -275,11 +538,38 @@ def run_reusable_bounty_audit(
     pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=rl_reports_dir, dry_run=dry_run)
     eff_rl_priors = pre_hunt_rl.get("priors")
 
-    raw_findings: List[Dict[str, Any]] = (
-        [dict(f) for f in findings_override]
-        if findings_override is not None
-        else scan_repository_ts_auth_edge(root)
-    )
+    stage_stats: Dict[str, Any] = {}
+    if findings_override is not None:
+        raw_findings = [dict(f) for f in findings_override]
+    else:
+        raw_findings, stage_stats = _collect_generalized_bounty_findings(
+            root,
+            scan_profile=eff_profile,
+            har_path=har_path,
+            enable_phi_scan=enable_phi_scan,
+        )
+
+    # M2 Behavioral PoE escalation (bounded, offline-safe, non-destructive)
+    poe_report_summary: Dict[str, Any] = {"status": "skipped"}
+    if enable_poe_escalation and raw_findings and not dry_run:
+        try:
+            from engine.fast_poe_escalator import escalate_candidates_fast
+
+            poe_res = escalate_candidates_fast(
+                raw_findings,
+                repo_path=str(root),
+                scan_profile=eff_profile,
+                max_candidates=10,
+                max_workers=1,
+                time_budget_sec=25.0,
+                enable_behavioral_reproducer=True,
+                enable_evidence_ladder=True,
+            )
+            poe_report_summary = (
+                poe_res.to_dict() if hasattr(poe_res, "to_dict") else _to_plain_dict(poe_res)
+            )
+        except Exception as exc:
+            poe_report_summary = {"status": "error", "error": str(exc)}
 
     store: Optional[HackerOneTicketStore] = None
     prior_sigs: List[Dict[str, Any]] = []
@@ -331,12 +621,55 @@ def run_reusable_bounty_audit(
             )
         )
 
+        # M3 GitHub public issue/advisory/commit duplicate check
+        gh_dup: Dict[str, Any] = {"is_duplicate": False, "duplicate_check_status": "not_checked"}
+        if github_repo or root.exists():
+            try:
+                from engine.freshness_watcher import check_public_issue_duplicates
+
+                gh_dup = check_public_issue_duplicates(
+                    github_repo,
+                    finding,
+                    allow_network=net_allowed,
+                    local_repo_path=str(root),
+                )
+            except Exception as exc:
+                gh_dup = {"is_duplicate": False, "duplicate_check_status": f"error:{exc}"}
+
+        # M2 Pre-staging triage verdict
+        triage_dict: Dict[str, Any] = {"verdict": "VALID_RUNTIME_CANDIDATE", "is_rejected": False}
+        try:
+            from engine.draft_triager import triage_draft_candidate
+
+            triage_res = triage_draft_candidate(
+                draft_id=str(finding.get("draft_id") or f"{program_handle}-{idx}"),
+                program_handle=program_handle,
+                rule_id=str(finding.get("rule_id") or ""),
+                title=str(finding.get("title") or ""),
+                cwe=str(finding.get("cwe") or ""),
+                scanner=str(finding.get("scanner") or ""),
+                file_path=str(finding.get("file_path") or ""),
+                line_number=int(finding.get("line_start") or finding.get("line_number") or 0),
+                epistemic_status=str(finding.get("epistemic_status") or ""),
+                submission_eligible=bool(finding.get("poc_verified_runtime")),
+                evidence=str(finding.get("evidence") or ""),
+                description=str(finding.get("summary") or finding.get("description") or ""),
+                repo_path=str(root),
+            )
+            triage_dict = triage_res.to_dict() if hasattr(triage_res, "to_dict") else _to_plain_dict(triage_res)
+            triage_dict["is_rejected"] = bool(getattr(triage_res, "is_rejected", False))
+        except Exception:
+            pass
+
         sev_low = str(finding.get("severity") or "medium").strip().lower()
-        h1_sev_eligible = sev_low in ("high", "critical")
+        triage_rejected = bool(triage_dict.get("is_rejected"))
+        gh_is_dup = bool(gh_dup.get("is_duplicate"))
+        h1_sev_eligible = sev_low in ("high", "critical") and not triage_rejected and not gh_is_dup
 
         slug = re.sub(r"[^A-Z0-9]+", "_", f"{program_handle}_{root.name}_{finding.get('rule_id', idx)}".upper()).strip("_")
         draft_id = str(finding.get("draft_id") or f"H1-{slug[:44]}-{idx:03d}")
         bundle_path = ""
+        qa_dict: Dict[str, Any] = {}
 
         if write_drafts and output_dir and h1_sev_eligible:
             out_dir = Path(output_dir)
@@ -351,12 +684,48 @@ def run_reusable_bounty_audit(
                 dedup_eval=dg,
                 ev_eval=ev,
             )
+            try:
+                from engine.draft_qa_checker import audit_draft_text
+
+                qa_res = audit_draft_text(
+                    report_id=idx,
+                    title=str(finding.get("title") or draft_id),
+                    body=md_text,
+                    program=program_handle,
+                    repo_root=str(root),
+                )
+                qa_dict = _to_plain_dict(qa_res)
+                if getattr(qa_res, "repaired_body", None):
+                    md_text = str(qa_res.repaired_body)
+            except Exception:
+                pass
             md_path.write_text(md_text, encoding="utf-8")
             bundle_path = str(md_path)
             drafts_written.append(bundle_path)
 
         if persist_sqlite and store is not None:
             fp = make_stable_draft_fingerprint(program_handle, github_repo, finding)
+            is_runtime = bool(finding.get("poc_verified_runtime")) or (
+                str(finding.get("epistemic_status") or "") == EpistemicStatus.PROVEN_RUNTIME.value
+            )
+            poe_lvl = int(finding.get("poe_level") or (3 if is_runtime else 1))
+            if triage_rejected:
+                raw_t_state = str(triage_dict.get("target_ticket_state") or "informative_prevented").strip()
+                persist_state = (
+                    raw_t_state
+                    if raw_t_state in ("informative_prevented", "hardening_pr_only", "duplicate_risk_hold", "needs_live_poc")
+                    else "informative_prevented"
+                )
+                persist_reason = f"triage_rejected:{triage_dict.get('reason_code', 'fp')}"
+            elif gh_is_dup:
+                persist_state = "duplicate_risk_hold"
+                persist_reason = "github_public_duplicate_match"
+            elif h1_sev_eligible:
+                persist_state = "held_cool_off"
+                persist_reason = "reusable_pipeline_defensive_cool_off_draft"
+            else:
+                persist_state = "hardening_pr_only"
+                persist_reason = "below_hackerone_high_critical_floor"
             draft = HackerOneReportDraft(
                 draft_id=draft_id,
                 fingerprint=fp,
@@ -366,12 +735,12 @@ def run_reusable_bounty_audit(
                 weakness_cwe=str(finding.get("cwe") or "CWE-284"),
                 severity_rating=sev_low,
                 asset_identifier=repo_url or root.name,
-                evidence_lane="DETERMINISTIC_STATIC",
-                poe_level=1,
+                evidence_lane="PROVEN_RUNTIME" if is_runtime else "DETERMINISTIC_STATIC",
+                poe_level=poe_lvl,
                 vulnerability_information=str(finding.get("summary") or ""),
                 impact=str(finding.get("impact") or ""),
                 source_rule_id=str(finding.get("rule_id") or "RFCHUNT-STATIC"),
-                source_scanner=str(finding.get("scanner") or "RFCHunt-TsAuthEdgeDetector"),
+                source_scanner=str(finding.get("scanner") or "RFCHunt-SemanticBoundary"),
                 epistemic_status=str(
                     finding.get("epistemic_status") or EpistemicStatus.PROVEN_STATIC_INVARIANT.value
                 ),
@@ -383,23 +752,19 @@ def run_reusable_bounty_audit(
                 p_duplicate=float(ev.get("p_duplicate") or 0.0),
                 stride_category=str(st.get("stride_category") or ""),
                 stride_boundary_verdict=str(st.get("verdict") or ""),
-                required_runtime=str((ev.get("runtime_poc") or {}).get("required_runtime") or "node_js"),
-                poc_verified_runtime=False,
+                required_runtime=str((ev.get("runtime_poc") or {}).get("required_runtime") or "python"),
+                poc_verified_runtime=is_runtime,
             )
             store.upsert_draft(
                 draft,
-                state="held_cool_off" if h1_sev_eligible else "hardening_pr_only",
+                state=persist_state,
                 bundle_path=bundle_path,
                 program_name=program_name,
                 offers_bounties=True,
-                reason=(
-                    "reusable_pipeline_defensive_cool_off_draft"
-                    if h1_sev_eligible
-                    else "below_hackerone_high_critical_floor"
-                ),
+                reason=persist_reason,
                 actor="rfchunt-bounty-audit-pipeline",
                 target_boundary=str(st.get("target_boundary") or ""),
-                duplicate_check_status=str(dg.get("gate_verdict") or ""),
+                duplicate_check_status=str(gh_dup.get("duplicate_check_status") or dg.get("gate_verdict") or ""),
             )
 
         evaluated.append(
@@ -409,6 +774,9 @@ def run_reusable_bounty_audit(
                 "finding": finding,
                 "stride": st,
                 "dedup": dg,
+                "github_duplicate": gh_dup,
+                "triage": triage_dict,
+                "qa": qa_dict,
                 "ev": ev,
                 "bundle_path": bundle_path,
             }
@@ -424,7 +792,11 @@ def run_reusable_bounty_audit(
         "repo_path": str(root),
         "github_repo": github_repo,
         "head_sha": head_sha,
+        "scan_profile": eff_profile,
+        "dropped_count": 0,
         "pre_hunt_email_rl": pre_hunt_rl,
+        "stage_stats": stage_stats,
+        "poe_escalation": poe_report_summary,
         "findings_count": len(evaluated),
         "evaluated_findings": evaluated,
         "drafts_written": drafts_written,

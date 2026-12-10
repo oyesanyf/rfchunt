@@ -49,7 +49,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -85,6 +85,68 @@ _GITHUB_BLOB_URL_RE = re.compile(
 _REPO_SLUG_RE = re.compile(
     r"`([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`"
 )
+_NON_REPO_SLUG_PREFIXES = frozenset(
+    {
+        "application",
+        "text",
+        "image",
+        "audio",
+        "video",
+        "font",
+        "multipart",
+        "message",
+        "model",
+        "api",
+        "auth",
+        "v1",
+        "v2",
+        "src",
+        "app",
+        "lib",
+        "pkg",
+        "cmd",
+        "internal",
+        "engine",
+        "tests",
+        "test",
+        "spec",
+        "routes",
+        "handlers",
+        "controllers",
+        "models",
+        "services",
+        "utils",
+        "scripts",
+        "config",
+    }
+)
+_SOURCE_FILE_EXT_RE = re.compile(
+    r"\.(?:py|js|jsx|ts|tsx|mjs|cjs|go|rs|c|h|cc|cpp|hpp|java|kt|rb|php|cs|swift|sql|sh|yaml|yml|json|toml|md|txt)$",
+    re.IGNORECASE,
+)
+_AI_SLOP_FILLER_RE = re.compile(
+    r"(?:\b(?:in\s+theory|theoretically\s+possible|could\s+potentially\s+allow\s+an\s+attacker|"
+    r"may\s+or\s+may\s+not\s+be\s+exploitable|without\s+verifying\s+whether|"
+    r"based\s+on\s+static\s+analysis\s+alone|as\s+an\s+ai(?:\s+language\s+model)?|"
+    r"as\s+a\s+language\s+model|placeholder\s+proof\s+of\s+concept|insert\s+payload\s+here|"
+    r"todo:\s*verify|hypothetical\s+impact|assuming\s+untrusted\s+input\s+reaches|"
+    r"it\s+is\s+worth\s+noting\s+that)\b)",
+    re.IGNORECASE,
+)
+_RAW_SECRET_OR_KEY_RE = re.compile(
+    r"(?:-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----|"
+    r"\b(?:sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{24,}|"
+    r"AKIA[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33}|xox[baprs]-[0-9A-Za-z-]{10,48})\b|"
+    r"\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._-]{16,})",
+    re.IGNORECASE,
+)
+_RAW_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
+_CLAIMED_SYMBOL_RE = re.compile(
+    r"\b(?:function|method|handler|endpoint|def|class)\s+`([A-Za-z_][A-Za-z0-9_]{2,64})`",
+    re.IGNORECASE,
+)
+_ASSET_FILE_CITE_RE = re.compile(r"-\s+\*\*Asset / File\*\*:\s*`([^`]+?)(?::(\d+))?`")
+_FILE_CITE_RE = re.compile(r"\bFile:\s*`([^`]+?)(?::(\d+))?`", re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"(```[^\n]*\n)(.*?)(\n```)", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"(`+)([^`\n]+?)\1")
 _NUMBERED_CODE_LINE_RE = re.compile(r"^\s*(\d{1,5})\s*:\s?(.*)$")
@@ -412,6 +474,145 @@ def auto_repair_markdown(title: str, body: str) -> Tuple[str, str, List[str]]:
     return repaired_title, repaired, changes
 
 
+def _check_raw_phi_or_secrets(title: str, body: str) -> List[str]:
+    """Detects unredacted secrets, private keys, or raw HIPAA PHI in draft title/body."""
+    hits: List[str] = []
+    combined = f"{title}\n{body}"
+    if _RAW_SECRET_OR_KEY_RE.search(combined):
+        hits.append("raw_secret_or_private_key")
+    if _RAW_SSN_RE.search(combined):
+        hits.append("raw_ssn")
+    try:
+        from engine.phi_scanner import PresidioGlinerPiiZeroGuard
+
+        guard = PresidioGlinerPiiZeroGuard(enable_ml=False, enable_presidio=False)
+        for label, txt in (("title", title), ("body", body)):
+            if not txt:
+                continue
+            scrubbed, proof = guard.scrub_and_prove(txt)
+            if scrubbed != txt and getattr(proof, "redacted_count", 0) > 0:
+                tag = f"phi_guard_{label}"
+                if tag not in hits:
+                    hits.append(tag)
+    except Exception:
+        pass
+    return hits
+
+
+def _verify_local_repo_citations(body: str, repo_root: Union[str, Path]) -> List[QADefect]:
+    """Verifies cited relative files, numbered lines, and named symbols exist verbatim inside `repo_root`."""
+    defects: List[QADefect] = []
+    root = Path(repo_root)
+    if not root.is_dir():
+        return defects
+    try:
+        root_res = root.resolve(strict=True)
+    except OSError:
+        return defects
+
+    cited_files: List[Tuple[str, int]] = []
+    for rx in (_ASSET_FILE_CITE_RE, _FILE_CITE_RE):
+        for m in rx.finditer(body):
+            rel = m.group(1).strip().replace("\\", "/")
+            ln = int(m.group(2) or 1)
+            if rel and rel not in ("repository", "network-target") and not rel.startswith(("http://", "https://")):
+                cited_files.append((rel, ln))
+
+    if not cited_files:
+        return defects
+
+    primary_text: Optional[str] = None
+    primary_rel = ""
+    for rel, ln in cited_files:
+        clean_rel = rel.lstrip("./").lstrip("/")
+        try:
+            cand = (root_res / clean_rel).resolve(strict=True)
+            if not cand.is_relative_to(root_res) or not cand.is_file():
+                raise FileNotFoundError(clean_rel)
+            if primary_text is None:
+                primary_text = cand.read_text(encoding="utf-8", errors="replace")
+                primary_rel = clean_rel
+                src_lines = primary_text.splitlines()
+                if ln > max(1, len(src_lines) + 5):
+                    defects.append(
+                        QADefect(
+                            code="QA_LOCAL_SYMBOL_OR_LINE_NOT_FOUND",
+                            severity="CRITICAL",
+                            message=f"Cited line {clean_rel}:{ln} exceeds file length ({len(src_lines)} lines).",
+                            auto_fixable=False,
+                            sample=f"{clean_rel}:{ln}",
+                            line_hint=ln,
+                        )
+                    )
+        except (OSError, FileNotFoundError, ValueError):
+            defects.append(
+                QADefect(
+                    code="QA_LOCAL_SYMBOL_OR_LINE_NOT_FOUND",
+                    severity="CRITICAL",
+                    message=f"Cited source file `{rel}` does not exist inside `{root_res.name}`.",
+                    auto_fixable=False,
+                    sample=rel,
+                    line_hint=ln,
+                )
+            )
+
+    if primary_text is not None:
+        src_lines = primary_text.splitlines()
+        norm_src = [_normalize_code_for_match(x) for x in src_lines]
+        for is_fence, seg in _split_fenced_segments(body):
+            if not is_fence:
+                continue
+            clean_seg = _unescape_entities(seg, include_amp=True)
+            for raw_ln in clean_seg.splitlines()[1:-1]:
+                nm = _NUMBERED_CODE_LINE_RE.match(raw_ln)
+                if not nm:
+                    continue
+                ln_no = int(nm.group(1))
+                quoted = _normalize_code_for_match(nm.group(2))
+                if not quoted or quoted in ("{", "}", "};", "...", "return;"):
+                    continue
+                if ln_no < 1 or ln_no > len(src_lines):
+                    defects.append(
+                        QADefect(
+                            code="QA_LOCAL_SYMBOL_OR_LINE_NOT_FOUND",
+                            severity="CRITICAL",
+                            message=f"Quoted line `{primary_rel}:{ln_no}` is out of bounds (max {len(src_lines)}).",
+                            auto_fixable=False,
+                            sample=f"L{ln_no}: {quoted[:80]}",
+                            line_hint=ln_no,
+                        )
+                    )
+                    break
+                win = norm_src[max(0, ln_no - 4) : min(len(norm_src), ln_no + 3)]
+                if not any(quoted in cand or cand in quoted for cand in win if cand):
+                    defects.append(
+                        QADefect(
+                            code="QA_LOCAL_SYMBOL_OR_LINE_NOT_FOUND",
+                            severity="CRITICAL",
+                            message=f"Quoted line `{primary_rel}:{ln_no}` does not match verbatim source in repository.",
+                            auto_fixable=False,
+                            sample=f"L{ln_no}: {quoted[:80]}",
+                            line_hint=ln_no,
+                        )
+                    )
+                    break
+
+        for sym_m in _CLAIMED_SYMBOL_RE.finditer(body):
+            sym = sym_m.group(1)
+            if sym not in primary_text:
+                defects.append(
+                    QADefect(
+                        code="QA_LOCAL_SYMBOL_OR_LINE_NOT_FOUND",
+                        severity="CRITICAL",
+                        message=f"Cited symbol `{sym}` was not found verbatim in `{primary_rel}`.",
+                        auto_fixable=False,
+                        sample=sym,
+                    )
+                )
+                break
+    return defects
+
+
 def audit_draft_text(
     *,
     report_id: int,
@@ -420,6 +621,7 @@ def audit_draft_text(
     program: str = "",
     state: str = "Draft",
     base_url: str = DEFAULT_HACKERONE_BASE_URL,
+    repo_root: Optional[Union[str, Path]] = None,
 ) -> QAReportResult:
     """Run all deterministic offline QA rules + generate auto-repaired text."""
     defects: List[QADefect] = []
@@ -524,16 +726,23 @@ def audit_draft_text(
             )
         )
 
-    # 5. Required report sections
+    # 5. Required report sections (aligned with build_hackerone_report_draft & synthesize_llm_narrative)
     low_body = body.lower()
     missing_sections: List[str] = []
-    if not re.search(r"(?:^|\n)#{1,3}\s*(?:summary|overview|vulnerability\s+summary)", low_body):
+    if not re.search(r"(?:^|\n)#{1,3}\s*(?:executive\s+summary|vulnerability\s+summary|summary|overview)", low_body):
         missing_sections.append("Summary")
-    if not re.search(r"(?:^|\n)#{1,3}\s*(?:steps\s+to\s+reproduce|reproduction|verification|proof\s+of\s+concept|poc)", low_body):
-        missing_sections.append("Reproduction/Verification")
-    if not re.search(r"(?:^|\n)#{1,3}\s*(?:recommended\s+remediation|remediation|fix|mitigation)", low_body):
+    if not re.search(
+        r"(?:^|\n)#{1,3}\s*(?:steps\s+to\s+reproduce(?:\s*\(poc\))?|reproduction|verification(?:\s+breakdown)?|"
+        r"proof\s+of\s+concept|poc|runtime\s+verification\s+status)",
+        low_body,
+    ):
+        missing_sections.append("Verification")
+    if not re.search(
+        r"(?:^|\n)#{1,3}\s*(?:recommended\s+remediation|remediation(?:\s+guidance)?|recommended\s+fix|fix|mitigation)",
+        low_body,
+    ):
         missing_sections.append("Remediation")
-    if not re.search(r"(?:^|\n)#{1,3}\s*(?:impact|security\s+impact)", low_body):
+    if not re.search(r"(?:^|\n)#{1,3}\s*(?:security\s+impact|impact)", low_body):
         missing_sections.append("Impact")
     if missing_sections:
         defects.append(
@@ -546,11 +755,19 @@ def audit_draft_text(
             )
         )
 
-    # 6. Clickable GitHub URL check when referencing repo/branch/source
+    # 6. Clickable GitHub URL check when referencing repo/branch/commit/upstream-path
     gh_urls = _extract_github_blob_urls(body)
+    slug_matches = [
+        m.group(1)
+        for m in _REPO_SLUG_RE.finditer(body)
+        if m.group(1).split("/", 1)[0].lower() not in _NON_REPO_SLUG_PREFIXES
+        and not _SOURCE_FILE_EXT_RE.search(m.group(1))
+    ]
+    is_local_draft_card = bool(_ASSET_FILE_CITE_RE.search(body))
     has_repo_ref = bool(
-        _REPO_SLUG_RE.search(body)
-        or re.search(r"\b(?:branch|commit|vendor/|lib/|src/|packages/)\b", body)
+        slug_matches
+        or re.search(r"\b(?:branch|commit|vendor/|packages/)\b", body)
+        or (not is_local_draft_card and re.search(r"\b(?:lib/|src/)\b", body))
     )
     if has_repo_ref and not gh_urls and "https://github.com/" not in body:
         defects.append(
@@ -561,6 +778,39 @@ def audit_draft_text(
                 auto_fixable=False,
             )
         )
+
+    # 6b. Ticket #695414 Anti-AI-Slop filler / speculative boilerplate guard
+    slop_m = _AI_SLOP_FILLER_RE.search(f"{title}\n{body}")
+    if slop_m:
+        defects.append(
+            QADefect(
+                code="QA_AI_SLOP_FILLER",
+                severity="HIGH",
+                message=(
+                    f"Ticket #695414 quality gate rejected speculative/AI-filler phrase `{slop_m.group(0)}`; "
+                    "replace with concrete verified facts and reproduction evidence."
+                ),
+                auto_fixable=False,
+                sample=slop_m.group(0),
+            )
+        )
+
+    # 6c. Zero raw PHI / secrets exposure check
+    phi_secret_hits = _check_raw_phi_or_secrets(title, body)
+    if phi_secret_hits:
+        defects.append(
+            QADefect(
+                code="QA_RAW_PHI_OR_SECRET_EXPOSED",
+                severity="CRITICAL",
+                message=f"Draft contains unredacted raw PHI or secret material ({', '.join(phi_secret_hits)}).",
+                auto_fixable=False,
+                sample=", ".join(phi_secret_hits),
+            )
+        )
+
+    # 6d. Local repository symbol/file/line verbatim verification when `repo_root` is provided
+    if repo_root is not None:
+        defects.extend(_verify_local_repo_citations(body, repo_root))
 
     # 7. Omitted cited line ranges
     defects.extend(_check_omitted_line_ranges(body))
@@ -960,12 +1210,19 @@ def assert_qa_passed(
     *,
     report_id: int = 0,
     program: str = "",
+    repo_root: Optional[Union[str, Path]] = None,
 ) -> QAReportResult:
     """
     Pre-staging hard QA gate: returns QAReportResult and raises ValueError if any
     CRITICAL or HIGH defect remains unfixed.
     """
-    res = audit_draft_text(report_id=report_id, title=title, body=body, program=program)
+    res = audit_draft_text(
+        report_id=report_id,
+        title=title,
+        body=body,
+        program=program,
+        repo_root=repo_root,
+    )
     if res.blocking_defect_count > 0:
         codes = ", ".join(sorted({d.code for d in res.defects if d.severity in ("CRITICAL", "HIGH")}))
         raise ValueError(
@@ -1171,3 +1428,27 @@ class DraftQAChecker:
                 out_edit_queue=out_edit_queue,
             )
         )
+
+
+def ollama_triage_and_qa(
+    *,
+    finding: Optional[Dict[str, Any]] = None,
+    title: str = "",
+    body: str = "",
+    code_snippet: str = "",
+    endpoint: Optional[str] = None,
+    probe_timeout_sec: float = 0.4,
+    ollama_qa_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Delegates to `engine.hackerone_draft_intel.ollama_triage_and_qa` for unified local QA."""
+    from engine.hackerone_draft_intel import ollama_triage_and_qa as _impl
+
+    return _impl(
+        finding=finding,
+        title=title,
+        body=body,
+        code_snippet=code_snippet,
+        endpoint=endpoint,
+        probe_timeout_sec=probe_timeout_sec,
+        ollama_qa_fn=ollama_qa_fn,
+    )

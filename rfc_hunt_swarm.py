@@ -2199,19 +2199,24 @@ from engine.cli_cmd_scanners import (  # noqa: E402
     cmd_all,
     cmd_artex,
     cmd_artex_loop,
+    cmd_authz_diff,
     cmd_call_graph_slice,
     cmd_deep_audit,
     cmd_ensemble,
     cmd_formal,
     cmd_fuzz_bridge,
+    cmd_graphql_audit,
     cmd_har_hunt,
+    cmd_js_delta,
     cmd_kitesurf,
     cmd_mantis,
+    cmd_money_toolkit,
     cmd_poc,
     cmd_poe_verify,
     cmd_prompt_smuggle,
     cmd_raptor,
     cmd_sandbox_invariants,
+    cmd_semantic_audit,
     cmd_stride,
 )
 from engine.cli_cmd_pipeline import (  # noqa: E402
@@ -2301,7 +2306,26 @@ if __name__ == "__main__":
         from revenue_cli import REVENUE_SUBCOMMANDS, maybe_dispatch_revenue_cli
 
         _is_rev_subcmd = bool(_cli_argv) and (_cli_argv[0] in REVENUE_SUBCOMMANDS)
-        if _is_rev_subcmd or _has_embedded or not _has_all_flag:
+        _core_swarm_flags = (
+            "--ensemble",
+            "--folder",
+            "--strix",
+            "--enable-strix",
+            "--dry-run",
+            "--scan-profile",
+            "--semantic-audit",
+            "--js-delta",
+            "--authz-diff",
+            "--graphql-audit",
+            "--money-toolkit",
+            "--enable-money-toolkit",
+            "--zap-intensity",
+        )
+        _has_core_swarm_override = (not _is_rev_subcmd) and any(
+            (a in _core_swarm_flags) or any(a.startswith(flag + "=") for flag in _core_swarm_flags)
+            for a in _cli_argv
+        )
+        if not _has_core_swarm_override and (_is_rev_subcmd or _has_embedded or not _has_all_flag):
             _rev_rc = maybe_dispatch_revenue_cli(_cli_argv)
             if _rev_rc is not None:
                 raise SystemExit(_rev_rc)

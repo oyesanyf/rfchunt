@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+import gzip
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -61,10 +62,13 @@ logger = logging.getLogger("terminator.tools")
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 REPO_ROOT: Path = Path(__file__).resolve().parent.parent
-LOCAL_BIN_DIR: Path = REPO_ROOT / "bin"
 LOCAL_TOOLS_DIR: Path = REPO_ROOT / "tools"
+LOCAL_TOOLS_BIN_DIR: Path = LOCAL_TOOLS_DIR / "bin"
+LOCAL_BIN_DIR: Path = LOCAL_TOOLS_BIN_DIR
+LOCAL_LEGACY_BIN_DIR: Path = REPO_ROOT / "bin"
 LOCAL_NPM_PREFIX: Path = LOCAL_TOOLS_DIR / "npm"
 LOCAL_CARGO_ROOT: Path = LOCAL_TOOLS_DIR / "cargo"
+LOCAL_GO_ROOT: Path = LOCAL_TOOLS_DIR / "go"
 
 GITHUB_API_HEADERS = {
     "User-Agent": "RFCHunt-ToolProvisioner/1.0",
@@ -144,13 +148,104 @@ GITHUB_RELEASE_TOOLS: Dict[str, Dict[str, str]] = {
         "binary": "bumblebee",
         "url": "https://github.com/perplexityai/bumblebee",
     },
+    # 8 Money-Making Tools (Workstream R5 / M7)
+    "interactsh_client": {
+        "repo": "projectdiscovery/interactsh",
+        "binary": "interactsh-client",
+        "url": "https://github.com/projectdiscovery/interactsh",
+    },
+    "subfinder": {
+        "repo": "projectdiscovery/subfinder",
+        "binary": "subfinder",
+        "url": "https://github.com/projectdiscovery/subfinder",
+    },
+    "dnsx": {
+        "repo": "projectdiscovery/dnsx",
+        "binary": "dnsx",
+        "url": "https://github.com/projectdiscovery/dnsx",
+    },
+    "naabu": {
+        "repo": "projectdiscovery/naabu",
+        "binary": "naabu",
+        "url": "https://github.com/projectdiscovery/naabu",
+    },
+    "alterx": {
+        "repo": "projectdiscovery/alterx",
+        "binary": "alterx",
+        "url": "https://github.com/projectdiscovery/alterx",
+    },
+    "gau": {
+        "repo": "lc/gau",
+        "binary": "gau",
+        "url": "https://github.com/lc/gau",
+    },
+    "anew": {
+        "repo": "tomnomnom/anew",
+        "binary": "anew",
+        "url": "https://github.com/tomnomnom/anew",
+    },
+    "notify": {
+        "repo": "projectdiscovery/notify",
+        "binary": "notify",
+        "url": "https://github.com/projectdiscovery/notify",
+    },
+    "bbscope": {
+        "repo": "sw33tLie/bbscope",
+        "binary": "bbscope",
+        "url": "https://github.com/sw33tLie/bbscope",
+    },
+    "ffuf": {
+        "repo": "ffuf/ffuf",
+        "binary": "ffuf",
+        "url": "https://github.com/ffuf/ffuf",
+    },
+    "kiterunner": {
+        "repo": "assetnote/kiterunner",
+        "binary": "kr",
+        "url": "https://github.com/assetnote/kiterunner",
+    },
+    "x8": {
+        "repo": "Sh1Yo/x8",
+        "binary": "x8",
+        "url": "https://github.com/Sh1Yo/x8",
+    },
+    "smap": {
+        "repo": "s0md3v/smap",
+        "binary": "smap",
+        "url": "https://github.com/s0md3v/smap",
+    },
+    "dalfox": {
+        "repo": "hahwul/dalfox",
+        "binary": "dalfox",
+        "url": "https://github.com/hahwul/dalfox",
+    },
 }
+
+TOOL_BINARY_STEM_OVERRIDES: Dict[str, str] = {
+    "interactsh_client": "interactsh-client",
+    "kiterunner": "kr",
+}
+
+ZAP_DOCKER_IMAGE: str = "ghcr.io/zaproxy/zaproxy:stable"
 
 GO_INSTALL_TARGETS: Dict[str, str] = {
     "httpx": "github.com/projectdiscovery/httpx/cmd/httpx@latest",
     "katana": "github.com/projectdiscovery/katana/cmd/katana@latest",
     "nuclei": "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
     "bumblebee": "github.com/perplexityai/bumblebee/cmd/bumblebee@latest",
+    "interactsh_client": "github.com/projectdiscovery/interactsh/v1/cmd/interactsh-client@latest",
+    "subfinder": "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+    "dnsx": "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+    "naabu": "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+    "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@latest",
+    "gau": "github.com/lc/gau/v2/cmd/gau@latest",
+    "anew": "github.com/tomnomnom/anew@latest",
+    "notify": "github.com/projectdiscovery/notify/cmd/notify@latest",
+    "bbscope": "github.com/sw33tLie/bbscope@latest",
+    "ffuf": "github.com/ffuf/ffuf/v2@latest",
+    "kiterunner": "github.com/assetnote/kiterunner/cmd/kiterunner@latest",
+    "smap": "github.com/s0md3v/smap/cmd/smap@latest",
+    "dalfox": "github.com/hahwul/dalfox/v2@latest",
 }
 
 PROJECTDISCOVERY_DOCKER_IMAGES: Tuple[Tuple[str, str], ...] = (
@@ -404,7 +499,196 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         required_for_core=False,
         default_in_setup=False,
     ),
+    # 8 Money-Making Tools (Workstream R5 / M7)
+    ToolSpec(
+        "owasp_zap",
+        "OWASP ZAP Interactive Web/API Proxy & python-owasp-zap-v2.4",
+        "binary",
+        "Free OWASP ZAP CLI/JAR/Daemon proxy + python-owasp-zap-v2.4 (zapv2) + ghcr.io/zaproxy/zaproxy:stable Docker fallback",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "interactsh_client",
+        "ProjectDiscovery interactsh-client OOB Callback Client",
+        "binary",
+        "Out-of-Band DNS/HTTP interaction client (`interactsh-client`) for authorized blind SSRF/XXE/webhook proof",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "subfinder",
+        "ProjectDiscovery subfinder",
+        "binary",
+        "Fast passive subdomain enumeration CLI",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "dnsx",
+        "ProjectDiscovery dnsx",
+        "binary",
+        "Fast multi-purpose DNS resolution & CNAME verification toolkit",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "naabu",
+        "ProjectDiscovery naabu",
+        "binary",
+        "Fast port discovery CLI (connect-scan / passive mode on Windows)",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "alterx",
+        "ProjectDiscovery alterx",
+        "binary",
+        "Customizable subdomain permutation & wordlist generator",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "gau",
+        "lc/gau (GetAllUrls) Historical URL Collector",
+        "binary",
+        "Fetches known URLs from AlienVault OTX, Wayback Machine, and Common Crawl",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "anew",
+        "tomnomnom/anew Delta Line Appender",
+        "binary",
+        "Appends only net-new lines for delta-only recon pipelines",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "notify",
+        "ProjectDiscovery notify",
+        "binary",
+        "Streaming alert dispatcher for net-new recon findings",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "bbscope",
+        "sw33tLie/bbscope Bug Bounty Scope Collector",
+        "binary",
+        "HackerOne/Bugcrowd/Intigriti program scope extractor CLI",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "ffuf",
+        "ffuf/ffuf Fast Web & API Fuzzer",
+        "binary",
+        "High-speed authorized HTTP route & parameter fuzzer",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "kiterunner",
+        "Assetnote Kiterunner (kr) API Endpoint Fuzzer",
+        "binary",
+        "Contextual API route discovery CLI (`kr`) paired with tools/wordlists/",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "x8",
+        "Sh1Yo/x8 Hidden Parameter Discovery Suite",
+        "binary",
+        "Fast hidden HTTP query/header/body parameter discovery binary",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "arjun",
+        "s0md3v/Arjun HTTP Parameter Discovery",
+        "python",
+        "Pin-safe Python HTTP parameter discovery suite",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "h2_single_packet",
+        "HTTP/2 Single-Packet Race & Concurrency Engine",
+        "python",
+        "Built-in Python h2 / engine/h2_framing.py synchronized last-byte concurrency tester",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "frida_tools",
+        "Frida Mobile Runtime Instrumentation (Isolated Venv)",
+        "python",
+        "frida-tools inside isolated tools/mobile-frida-venv/ (preserves Python 3.14 & mcp==1.30.0)",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "objection",
+        "SensePost Objection Mobile Runtime Explorer (Isolated Venv)",
+        "python",
+        "objection inside isolated tools/mobile-frida-venv/ paired with USB-only ADB guard",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "smap",
+        "s0md3v/smap Shodan-Backed Passive Port & Service Mapper",
+        "binary",
+        "Passive origin-IP & exposed service enumeration via Shodan InternetDB",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "dalfox",
+        "hahwul/dalfox Parameter & DOM XSS Analyzer",
+        "binary",
+        "DOM/reflected XSS verification CLI paired with Playwright postMessage verifier",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
+    ToolSpec(
+        "playwright_dom",
+        "Playwright Headless DOM-XSS / postMessage / CSPT Verifier",
+        "python",
+        "Headless browser canary verifier for postMessage listeners, CSPT, and DOM sinks",
+        required_for_core=False,
+        default_in_setup=True,
+    ),
 )
+
+MONEY_TOOLKIT_LIGHT_TOOL_IDS: Tuple[str, ...] = (
+    "interactsh_client",
+    "subfinder",
+    "dnsx",
+    "naabu",
+    "alterx",
+    "gau",
+    "anew",
+    "notify",
+    "bbscope",
+    "ffuf",
+    "kiterunner",
+    "x8",
+    "arjun",
+    "h2_single_packet",
+    "smap",
+    "dalfox",
+)
+
+MONEY_TOOLKIT_HEAVY_TOOL_IDS: Tuple[str, ...] = (
+    "owasp_zap",
+    "frida_tools",
+    "objection",
+    "playwright_dom",
+)
+
+MONEY_TOOLKIT_TOOL_IDS: Tuple[str, ...] = MONEY_TOOLKIT_LIGHT_TOOL_IDS + MONEY_TOOLKIT_HEAVY_TOOL_IDS
 
 ALL_TOOL_IDS: Tuple[str, ...] = tuple(spec.tool_id for spec in TOOL_CATALOG)
 ENSEMBLE_FREE_TOOL_IDS: Tuple[str, ...] = (
@@ -528,7 +812,7 @@ def _detect_os_arch_tokens() -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
         sys_name = platform.system().lower()
         machine = platform.machine().lower()
     if sys_name.startswith("win"):
-        os_tokens = ("windows", "win64", "win32", "win")
+        os_tokens = ("windows", "win64", "win32", "win", "windown")
     elif sys_name == "darwin":
         os_tokens = ("darwin", "macos", "osx")
     else:
@@ -548,35 +832,73 @@ def _detect_os_arch_tokens() -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
 def _select_release_asset(
     assets: List[Dict[str, Any]],
     *,
-    preferred_exts: Tuple[str, ...] = (".zip", ".tar.gz", ".tgz"),
+    preferred_exts: Optional[Tuple[str, ...]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Selects the GitHub release asset matching host OS and CPU architecture via whole tokens."""
     os_tokens, arch_tokens = _detect_os_arch_tokens()
-    best: Optional[Tuple[int, Dict[str, Any]]] = None
-    for asset in assets:
-        name = str(asset.get("name") or "")
-        low = name.lower()
-        if any(skip in low for skip in ("checksum", "sha256", ".sig", ".pem", ".cdx.json", ".sbom", ".msi", ".deb", ".rpm", ".apk", ".dmg", ".pkg")):
-            continue
-        if not any(low.endswith(ext) for ext in preferred_exts):
-            continue
-        parts = set(re.split(r"[-_.]", low))
-        if not parts.intersection(os_tokens):
-            continue
-        if not parts.intersection(arch_tokens):
-            continue
-        score = 10
-        if low.endswith(".zip") and os_tokens[0] == "windows":
-            score += 5
-        elif low.endswith((".tar.gz", ".tgz")) and os_tokens[0] != "windows":
-            score += 3
-        if os_tokens[0] in parts:
-            score += 4
-        if arch_tokens[0] in parts:
-            score += 2
-        if best is None or score > best[0]:
-            best = (score, asset)
-    return best[1] if best else None
+    if preferred_exts is None:
+        preferred_exts = (
+            (".zip", ".tar.gz", ".tgz", ".gz", ".exe")
+            if os_tokens[0] == "windows"
+            else (".zip", ".tar.gz", ".tgz", ".gz")
+        )
+
+    def _pick(
+        require_arch: bool,
+        *,
+        allowed_arch_tokens: Tuple[str, ...] = arch_tokens,
+    ) -> Optional[Dict[str, Any]]:
+        local_conflicting = (
+            {"386", "x86", "32bit", "arm64", "aarch64", "armv7", "armv6", "s390x", "ppc64le"}
+            - set(allowed_arch_tokens)
+        )
+        best: Optional[Tuple[int, Dict[str, Any]]] = None
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            low = name.lower()
+            if any(
+                skip in low
+                for skip in (
+                    "checksum", "sha256", ".sig", ".pem", ".cdx.json", ".sbom",
+                    ".msi", ".deb", ".rpm", ".apk", ".dmg", ".pkg", ".asc",
+                    "installer", "setup",
+                )
+            ):
+                continue
+            if not any(low.endswith(ext) for ext in preferred_exts):
+                continue
+            parts = set(re.split(r"[-_.]", low)) | set(re.split(r"[-.]", low))
+            if "x86_64" in low:
+                parts.add("x86_64")
+            if not parts.intersection(os_tokens):
+                continue
+            has_arch = bool(parts.intersection(allowed_arch_tokens)) or (
+                "win64" in parts and "amd64" in allowed_arch_tokens
+            )
+            if require_arch and not has_arch:
+                continue
+            if not require_arch and parts.intersection(local_conflicting):
+                continue
+            score = 10
+            if low.endswith(".zip") and os_tokens[0] == "windows":
+                score += 5
+            elif low.endswith((".tar.gz", ".tgz")):
+                score += 3 if os_tokens[0] != "windows" else 2
+            elif low.endswith(".gz"):
+                score += 1
+            if os_tokens[0] in parts:
+                score += 4
+            if allowed_arch_tokens and allowed_arch_tokens[0] in parts:
+                score += 2
+            if best is None or score > best[0]:
+                best = (score, asset)
+        return best[1] if best else None
+
+    picked = _pick(require_arch=True) or _pick(require_arch=False)
+    if picked is None and os_tokens[0] == "windows" and arch_tokens[0] == "amd64":
+        # Windows x64 hosts run 32-bit x86 binaries natively via WoW64 (e.g. Sh1Yo/x8 `x86-windown-x8.zip`)
+        picked = _pick(require_arch=True, allowed_arch_tokens=("x86", "386", "32bit"))
+    return picked
 
 
 def _is_python_httpx_binary(candidate: Path) -> bool:
@@ -648,18 +970,33 @@ def _extract_single_binary_from_archive(
     binary_stem: str,
     dest_dir: Path,
 ) -> Path:
-    """Safely extracts `binary_stem(.exe)` from `.zip` or `.tar.gz` bytes into `dest_dir`."""
+    """Safely extracts `binary_stem(.exe)` from `.zip`, `.tar.gz`, `.tgz`, or `.gz` bytes into `dest_dir`."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    stem_l = binary_stem.lower()
     target_names = (
-        {f"{binary_stem.lower()}.exe", binary_stem.lower()}
+        {f"{stem_l}.exe", stem_l}
         if os.name == "nt"
-        else {binary_stem.lower()}
+        else {stem_l}
     )
+    alt_stems = {stem_l}
+    if stem_l == "kr":
+        alt_stems.add("kiterunner")
     out_name = f"{binary_stem}.exe" if os.name == "nt" else binary_stem
     dest_path = dest_dir / out_name
 
+    def _matches_fuzzy(leaf: str) -> bool:
+        if any(leaf.endswith(ext) for ext in (".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".sha256", ".sig")):
+            return False
+        base = leaf[:-4] if leaf.endswith(".exe") else leaf
+        if base in alt_stems:
+            return True
+        if os.name == "nt" and not leaf.endswith(".exe"):
+            return False
+        return any(base.startswith(f"{s}-") or base.startswith(f"{s}_") or base.endswith(f"-{s}") for s in alt_stems)
+
     low = archive_name.lower()
     if low.endswith(".zip"):
+        fallback_entry: Optional[str] = None
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
             for info in zf.infolist():
                 if info.is_dir():
@@ -672,9 +1009,17 @@ def _extract_single_binary_from_archive(
                     if os.name != "nt":
                         dest_path.chmod(dest_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     return dest_path
+                if fallback_entry is None and _matches_fuzzy(leaf):
+                    fallback_entry = info.filename
+            if fallback_entry is not None:
+                dest_path.write_bytes(zf.read(fallback_entry))
+                if os.name != "nt":
+                    dest_path.chmod(dest_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                return dest_path
         raise FileNotFoundError(f"Binary {binary_stem!r} not found inside zip archive {archive_name!r}")
 
     if low.endswith((".tar.gz", ".tgz")):
+        fallback_bytes: Optional[bytes] = None
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
             for member in tf.getmembers():
                 if not member.isfile():
@@ -690,7 +1035,29 @@ def _extract_single_binary_from_archive(
                     if os.name != "nt":
                         dest_path.chmod(dest_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     return dest_path
+                if fallback_bytes is None and _matches_fuzzy(leaf):
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        fallback_bytes = fobj.read()
+        if fallback_bytes is not None:
+            dest_path.write_bytes(fallback_bytes)
+            if os.name != "nt":
+                dest_path.chmod(dest_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return dest_path
         raise FileNotFoundError(f"Binary {binary_stem!r} not found inside tar archive {archive_name!r}")
+
+    if low.endswith(".gz"):
+        raw_bin = gzip.decompress(archive_bytes)
+        dest_path.write_bytes(raw_bin)
+        if os.name != "nt":
+            dest_path.chmod(dest_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return dest_path
+
+    if low.endswith(".exe") and os.name == "nt":
+        if not archive_bytes:
+            raise ValueError(f"Empty executable download: {archive_name!r}")
+        dest_path.write_bytes(archive_bytes)
+        return dest_path
 
     raise ValueError(f"Unsupported archive format: {archive_name!r}")
 
@@ -703,6 +1070,7 @@ class ToolProvisioner:
     """
 
     _process_lock = threading.RLock()
+    _mobile_venv_lock = threading.Lock()
     _attempted_installs: Dict[Tuple[str, str], ToolStatus] = {}
 
     def __init__(
@@ -710,38 +1078,48 @@ class ToolProvisioner:
         *,
         repo_root: Optional[Path] = None,
         raptor_root: Optional[Path] = None,
+        bin_dir: Optional[Path] = None,
         on_trace: Optional[Callable[[str], None]] = None,
         allow_in_tests: bool = False,
     ) -> None:
         self.repo_root = Path(repo_root) if repo_root else REPO_ROOT
-        self.bin_dir = self.repo_root / "bin"
         self.tools_dir = self.repo_root / "tools"
+        self.bin_dir = Path(bin_dir) if bin_dir else (self.tools_dir / "bin")
+        self.legacy_bin_dir = self.repo_root / "bin"
         self.npm_prefix = self.tools_dir / "npm"
         self.cargo_root = self.tools_dir / "cargo"
+        self.go_root = self.tools_dir / "go"
         self.raptor_root = Path(raptor_root) if raptor_root else resolve_default_raptor_root(self.repo_root)
         self.cloudflare_skill_root = self.tools_dir / "cloudflare-security-audit-skill"
         self.bumblebee_root = self.tools_dir / "bumblebee"
         self.formal_papers_root = self.tools_dir / "formal-papers"
+        self.wordlists_dir = self.tools_dir / "wordlists"
+        self.mobile_frida_venv = self.tools_dir / "mobile-frida-venv"
         self.on_trace = on_trace
         self.allow_in_tests = bool(allow_in_tests)
 
         # Register existing local tool dirs into process-scoped PATH if they exist
+        # (legacy_bin_dir registered before bin_dir so tools/bin ends up first in PATH)
         py_bin_dir = Path(sys.executable).resolve().parent
         py_scripts_dir = py_bin_dir / ("Scripts" if os.name == "nt" else "bin")
         elan_home_env = os.environ.get("ELAN_HOME", "").strip()
         elan_bin_dir = (Path(elan_home_env) / "bin") if elan_home_env else (Path.home() / ".elan" / "bin")
+        frida_venv_bin = self.mobile_frida_venv / ("Scripts" if os.name == "nt" else "bin")
         for existing_dir in (
-            self.bin_dir,
             py_scripts_dir,
             py_bin_dir,
             elan_bin_dir,
             Path.home() / ".elan" / "bin",
             self.tools_dir / "codeql",
+            frida_venv_bin,
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
+            self.go_root / "bin",
             Path.home() / "go" / "bin",
             Path.home() / ".pdtm" / "go" / "bin",
             self.npm_prefix / "node_modules" / ".bin",
+            self.legacy_bin_dir,
+            self.bin_dir,
         ):
             if existing_dir.is_dir():
                 register_process_bin_dir(existing_dir)
@@ -757,21 +1135,53 @@ class ToolProvisioner:
     def is_offline_or_blocked(self) -> bool:
         return is_automated_or_offline_env(allow_in_tests=self.allow_in_tests)
 
+    def migrate_legacy_binaries_to_tools(self, *, overwrite: bool = False) -> Dict[str, Any]:
+        """
+        Idempotently copies binaries from legacy `bin/` into unified `tools/bin/`
+        without deleting `bin/` so all callers stay backward compatible.
+        """
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        migrated: List[str] = []
+        skipped: List[str] = []
+        if self.legacy_bin_dir.is_dir():
+            for src in sorted(self.legacy_bin_dir.iterdir()):
+                if not src.is_file():
+                    continue
+                dst = self.bin_dir / src.name
+                if dst.exists() and not overwrite:
+                    skipped.append(src.name)
+                    continue
+                shutil.copy2(src, dst)
+                migrated.append(src.name)
+        if self.bin_dir.is_dir():
+            register_process_bin_dir(self.bin_dir)
+        return {
+            "tools_bin_dir": str(self.bin_dir),
+            "legacy_bin_dir": str(self.legacy_bin_dir),
+            "migrated": migrated,
+            "skipped": skipped,
+        }
+
     # ------------------------------------------------------------------
     # Binary / Tool Discovery Helpers (Pure Inspection)
     # ------------------------------------------------------------------
 
     def find_binary(self, tool_stem: str) -> Optional[Path]:
-        """Searches repo-local bin/, Python Scripts/, tools/codeql, cargo/go dirs, D:\\tools, and process PATH."""
-        exe_names = (f"{tool_stem}.exe", tool_stem) if os.name == "nt" else (tool_stem,)
+        """Searches tools/bin/ first, legacy bin/ second, Python Scripts/, tools/codeql, mobile-frida-venv, cargo/go dirs, D:\\tools, and process PATH."""
+        resolved_stem = TOOL_BINARY_STEM_OVERRIDES.get(tool_stem, tool_stem)
+        exe_names = (f"{resolved_stem}.exe", resolved_stem) if os.name == "nt" else (resolved_stem,)
         py_bin_dir = Path(sys.executable).resolve().parent
+        frida_venv_bin = self.mobile_frida_venv / ("Scripts" if os.name == "nt" else "bin")
         search_dirs: List[Path] = [
             self.bin_dir,
+            self.legacy_bin_dir,
             py_bin_dir / ("Scripts" if os.name == "nt" else "bin"),
             py_bin_dir,
             self.tools_dir / "codeql",
+            frida_venv_bin,
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
+            self.go_root / "bin",
             Path.home() / "go" / "bin",
             Path.home() / ".pdtm" / "go" / "bin",
             self.npm_prefix / "node_modules" / ".bin",
@@ -956,6 +1366,162 @@ class ToolProvisioner:
                 path_or_source=str(bin_path) if bin_path else None,
                 method="binary" if bin_path else "missing",
                 detail=f"Found binary at {bin_path}" if bin_path else f"{tool_id} binary not found",
+            )
+
+        if tool_id in (
+            "interactsh_client",
+            "subfinder",
+            "dnsx",
+            "naabu",
+            "alterx",
+            "gau",
+            "anew",
+            "notify",
+            "bbscope",
+            "ffuf",
+            "kiterunner",
+            "x8",
+            "smap",
+            "dalfox",
+        ):
+            stem = TOOL_BINARY_STEM_OVERRIDES.get(tool_id, tool_id)
+            bin_path = self.find_binary(stem)
+            if bin_path is None and tool_id == "gau":
+                bin_path = self.find_binary("waybackurls")
+            if bin_path is None and tool_id == "kiterunner":
+                bin_path = self.find_binary("kiterunner")
+            wordlists_ready = (self.wordlists_dir / "api_routes.txt").is_file()
+            wl_note = f"; wordlists={'ok' if wordlists_ready else 'none'}" if tool_id in ("ffuf", "kiterunner", "x8") else ""
+            return ToolStatus(
+                tool_id=tool_id,
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=bin_path is not None,
+                path_or_source=str(bin_path) if bin_path else None,
+                method="binary" if bin_path else "missing",
+                detail=(
+                    f"Found {stem} at {bin_path}{wl_note}"
+                    if bin_path
+                    else f"{stem} binary not found (install into bin/ via ensure_money_toolkit{wl_note})"
+                ),
+            )
+
+        if tool_id == "owasp_zap":
+            zap_info = self._discover_zap_installation()
+            has_zapv2 = importlib.util.find_spec("zapv2") is not None
+            docker_img = self._docker_image_id(ZAP_DOCKER_IMAGE) if allow_probes else None
+            native_ok = bool(zap_info.get("found"))
+            installed = bool(native_ok or docker_img or has_zapv2)
+            path_src = (
+                zap_info.get("jar_path")
+                or zap_info.get("cli_path")
+                or (ZAP_DOCKER_IMAGE if docker_img else None)
+                or (sys.executable if has_zapv2 else None)
+            )
+            method = (
+                str(zap_info.get("mode") or "native_zap")
+                if native_ok
+                else ("docker" if docker_img else ("zapv2_only" if has_zapv2 else "missing"))
+            )
+            detail_parts = [
+                f"native_zap={'ok' if native_ok else 'missing'}",
+                f"zapv2={'ok' if has_zapv2 else 'missing'}",
+                f"docker={'ok' if docker_img else 'unchecked/missing'}",
+            ]
+            if zap_info.get("zap_home"):
+                detail_parts.append(f"zap_home={zap_info['zap_home']}")
+            return ToolStatus(
+                tool_id="owasp_zap",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(path_src) if path_src else None,
+                method=method,
+                detail=", ".join(detail_parts),
+            )
+
+        if tool_id == "arjun":
+            has_pkg = importlib.util.find_spec("arjun") is not None
+            bin_path = self.find_binary("arjun")
+            installed = bool(has_pkg or bin_path)
+            return ToolStatus(
+                tool_id="arjun",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(bin_path) if bin_path else (sys.executable if has_pkg else None),
+                method="binary" if bin_path else ("pip" if has_pkg else "python_fallback"),
+                detail="Arjun parameter discovery ready" if installed else "arjun not installed (pure-Python fallback active)",
+            )
+
+        if tool_id == "h2_single_packet":
+            has_h2 = importlib.util.find_spec("h2") is not None
+            has_framing = (self.repo_root / "engine" / "h2_framing.py").is_file() or (
+                importlib.util.find_spec("engine.h2_framing") is not None
+            )
+            installed = bool(has_h2 and has_framing)
+            ver = None
+            if has_h2:
+                try:
+                    ver = importlib.metadata.version("h2")
+                except Exception:
+                    ver = "installed"
+            return ToolStatus(
+                tool_id="h2_single_packet",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(self.repo_root / "engine" / "h2_framing.py") if has_framing else None,
+                version=ver,
+                method="builtin_h2" if installed else "missing",
+                detail="Built-in h2 + engine/h2_framing.py single-packet race engine ready" if installed else "h2 package missing",
+            )
+
+        if tool_id in ("frida_tools", "objection"):
+            exe_stem = "frida" if tool_id == "frida_tools" else "objection"
+            mod_name = "frida_tools" if tool_id == "frida_tools" else "objection"
+            venv_bin_dir = self.mobile_frida_venv / ("Scripts" if os.name == "nt" else "bin")
+            venv_py = venv_bin_dir / ("python.exe" if os.name == "nt" else "python")
+            venv_exe = None
+            for cand_name in ((f"{exe_stem}.exe", exe_stem) if os.name == "nt" else (exe_stem,)):
+                p = venv_bin_dir / cand_name
+                if p.is_file():
+                    venv_exe = p
+                    break
+            host_exe = venv_exe or self.find_binary(exe_stem)
+            has_mod = importlib.util.find_spec(mod_name) is not None
+            installed = bool(host_exe is not None or has_mod)
+            return ToolStatus(
+                tool_id=tool_id,
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(host_exe) if host_exe else (str(venv_py) if venv_py.is_file() else (sys.executable if has_mod else None)),
+                method="isolated_uv_venv" if venv_exe is not None else ("binary" if host_exe else ("pip" if has_mod else "missing")),
+                detail=(
+                    f"{exe_stem} ready at {host_exe}"
+                    if host_exe
+                    else (f"{mod_name} installed globally" if has_mod else f"Not installed in {self.mobile_frida_venv}")
+                ),
+            )
+
+        if tool_id == "playwright_dom":
+            has_pw = importlib.util.find_spec("playwright") is not None
+            ver = None
+            if has_pw:
+                try:
+                    ver = importlib.metadata.version("playwright")
+                except Exception:
+                    ver = "installed"
+            return ToolStatus(
+                tool_id="playwright_dom",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=has_pw,
+                path_or_source=sys.executable if has_pw else None,
+                version=ver,
+                method="pip" if has_pw else "missing",
+                detail=f"Playwright {ver} DOM/postMessage verifier ready" if has_pw else "playwright not installed",
             )
 
         if tool_id == "cisco_mcp_scanner":
@@ -1556,22 +2122,48 @@ class ToolProvisioner:
             installed_now=True,
         )
 
-    def _install_go_tool(self, tool_id: str) -> Optional[ToolStatus]:
+    def _find_go_binary(self) -> Optional[str]:
         go_bin = shutil.which("go")
+        if go_bin:
+            return go_bin
+        exe_s = ".exe" if os.name == "nt" else ""
+        cands: List[Path] = [self.go_root / "bin" / f"go{exe_s}"]
+        if os.name == "nt":
+            cands.extend([Path(r"C:\Program Files\Go\bin\go.exe"), Path(r"C:\Go\bin\go.exe")])
+        else:
+            cands.extend([Path("/usr/local/go/bin/go"), Path("/usr/bin/go")])
+        for cand in cands:
+            if cand.is_file():
+                return str(cand)
+        return None
+
+    def _install_go_tool(self, tool_id: str) -> Optional[ToolStatus]:
+        go_bin = self._find_go_binary()
         pkg_target = GO_INSTALL_TARGETS.get(tool_id)
         if not go_bin or not pkg_target:
             return None
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.go_root.mkdir(parents=True, exist_ok=True)
+        (self.go_root / "cache").mkdir(parents=True, exist_ok=True)
+        go_env = dict(os.environ)
+        go_env["GOBIN"] = str(self.bin_dir.resolve())
+        go_env["GOPATH"] = str(self.go_root.resolve())
+        go_env["GOCACHE"] = str((self.go_root / "cache").resolve())
         self._trace(f"[*] Installing {tool_id} via `go install {pkg_target}`...")
-        proc = _run_quiet_subprocess([go_bin, "install", "-v", pkg_target], timeout=600)
+        proc = _run_quiet_subprocess([go_bin, "install", "-v", pkg_target], timeout=600, env=go_env)
         if proc.returncode != 0:
+            self._trace(f"[!] go install {tool_id} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-200:]}")
             return None
-        for cand_dir in (Path.home() / "go" / "bin", Path.home() / ".pdtm" / "go" / "bin"):
+        for cand_dir in (self.bin_dir, self.go_root / "bin", Path.home() / "go" / "bin", Path.home() / ".pdtm" / "go" / "bin"):
             if cand_dir.is_dir():
                 register_process_bin_dir(cand_dir)
-        found = self.find_binary(tool_id)
+        stem = TOOL_BINARY_STEM_OVERRIDES.get(tool_id, tool_id)
+        found = self.find_binary(stem)
+        if found is None and tool_id == "kiterunner":
+            found = self.find_binary("kiterunner")
         if found:
-            self.bin_dir.mkdir(parents=True, exist_ok=True)
-            copied = self.bin_dir / found.name
+            target_name = f"{stem}.exe" if (os.name == "nt" and not stem.endswith(".exe")) else stem
+            copied = self.bin_dir / target_name
             if not copied.exists():
                 shutil.copy2(found, copied)
                 register_process_bin_dir(self.bin_dir)
@@ -1586,6 +2178,182 @@ class ToolProvisioner:
                 installed_now=True,
             )
         return None
+
+    def _install_kiterunner(self) -> ToolStatus:
+        """Installs Assetnote Kiterunner (`kr`) into `tools/bin/` via release, `go install`, or shallow `git clone` + `go build`."""
+        spec_name = "Assetnote Kiterunner (kr) API Endpoint Fuzzer"
+        self.ensure_api_wordlists()
+        errors: List[str] = []
+        try:
+            res = self._install_github_release_binary("kiterunner")
+            res.display_name = spec_name
+            return res
+        except Exception as exc:
+            errors.append(f"release: {exc}")
+
+        go_res = self._install_go_tool("kiterunner")
+        if go_res is not None:
+            go_res.display_name = spec_name
+            return go_res
+
+        go_bin = self._find_go_binary()
+        git_bin = shutil.which("git")
+        if go_bin and git_bin:
+            kr_src = self.tools_dir / "src" / "kiterunner"
+            kr_src.parent.mkdir(parents=True, exist_ok=True)
+            if not (kr_src / "go.mod").is_file():
+                self._trace(f"[*] Cloning assetnote/kiterunner into {kr_src}...")
+                p_clone = _run_quiet_subprocess(
+                    [git_bin, "clone", "--depth", "1", "https://github.com/assetnote/kiterunner.git", str(kr_src)],
+                    timeout=300,
+                )
+                if p_clone.returncode != 0:
+                    errors.append(f"git clone: {(p_clone.stderr or p_clone.stdout).strip()[-180:]}")
+            if (kr_src / "go.mod").is_file():
+                self.bin_dir.mkdir(parents=True, exist_ok=True)
+                self.go_root.mkdir(parents=True, exist_ok=True)
+                (self.go_root / "cache").mkdir(parents=True, exist_ok=True)
+                out_name = "kr.exe" if os.name == "nt" else "kr"
+                out_bin = self.bin_dir / out_name
+                go_env = dict(os.environ)
+                go_env["GOPATH"] = str(self.go_root.resolve())
+                go_env["GOCACHE"] = str((self.go_root / "cache").resolve())
+                self._trace(f"[*] Building Kiterunner into {out_bin} via `go build ./cmd/kiterunner`...")
+                p_build = _run_quiet_subprocess(
+                    [go_bin, "build", "-o", str(out_bin), "./cmd/kiterunner"],
+                    cwd=kr_src,
+                    env=go_env,
+                    timeout=600,
+                )
+                if p_build.returncode == 0 and out_bin.is_file():
+                    register_process_bin_dir(self.bin_dir)
+                    return ToolStatus(
+                        tool_id="kiterunner",
+                        display_name=spec_name,
+                        category="binary",
+                        installed=True,
+                        path_or_source=str(out_bin),
+                        method="go_build_src",
+                        detail=f"Built kr binary into {out_bin}",
+                        installed_now=True,
+                    )
+                errors.append(f"go build: {(p_build.stderr or p_build.stdout).strip()[-200:]}")
+        else:
+            errors.append(f"go_or_git_missing (go={bool(go_bin)}, git={bool(git_bin)})")
+
+        return ToolStatus(
+            tool_id="kiterunner",
+            display_name=spec_name,
+            category="binary",
+            installed=False,
+            method="failed",
+            detail="Kiterunner unavailable (ffuf + pure-Python API route fuzzer fallback remains active)",
+            error="; ".join(errors),
+        )
+
+    def _install_cargo_tool(
+        self,
+        tool_id: str,
+        crate_name: str,
+        *,
+        git_url: Optional[str] = None,
+    ) -> Optional[ToolStatus]:
+        cargo_bin = shutil.which("cargo") or (
+            str(Path.home() / ".cargo" / "bin" / ("cargo.exe" if os.name == "nt" else "cargo"))
+            if (Path.home() / ".cargo" / "bin" / ("cargo.exe" if os.name == "nt" else "cargo")).is_file()
+            else None
+        )
+        if not cargo_bin:
+            return None
+        self.cargo_root.mkdir(parents=True, exist_ok=True)
+        cargo_env = dict(os.environ)
+        cargo_env["CARGO_BUILD_JOBS"] = "2"
+        cargo_env.setdefault("CARGO_TARGET_DIR", str((self.cargo_root / "target").resolve()))
+
+        attempts: List[Tuple[str, List[str]]] = [
+            (
+                f"cargo install --locked {crate_name}",
+                [cargo_bin, "install", "--locked", crate_name, "--root", str(self.cargo_root)],
+            )
+        ]
+        if git_url:
+            attempts.append(
+                (
+                    f"cargo install --locked --git {git_url}",
+                    [cargo_bin, "install", "--locked", "--git", git_url, "--root", str(self.cargo_root)],
+                )
+            )
+
+        used_label = ""
+        built_ok = False
+        for label, argv in attempts:
+            self._trace(f"[*] Building/installing {tool_id} via `{label}`...")
+            try:
+                proc = _run_quiet_subprocess(argv, timeout=1800, env=cargo_env)
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._trace(f"[!] {label} raised exception: {exc}")
+                continue
+            if proc.returncode == 0:
+                built_ok = True
+                used_label = label
+                break
+            self._trace(f"[!] {label} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-200:]}")
+        if not built_ok:
+            return None
+
+        cargo_bin_dir = self.cargo_root / "bin"
+        register_process_bin_dir(cargo_bin_dir)
+        found = self.find_binary(tool_id)
+        if not found:
+            exe_name = f"{tool_id}.exe" if os.name == "nt" else tool_id
+            cand = cargo_bin_dir / exe_name
+            if cand.is_file():
+                found = cand
+        if found:
+            self.bin_dir.mkdir(parents=True, exist_ok=True)
+            dest = self.bin_dir / found.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if not dest.exists():
+                shutil.copy2(found, dest)
+            register_process_bin_dir(self.bin_dir)
+            return ToolStatus(
+                tool_id=tool_id,
+                display_name=tool_id,
+                category="binary",
+                installed=True,
+                path_or_source=str(dest),
+                method="cargo_install",
+                detail=f"Installed via {used_label}",
+                installed_now=True,
+            )
+        return None
+
+    def _install_x8(self) -> ToolStatus:
+        """Installs `Sh1Yo/x8` into `tools/bin/` via GitHub release or `cargo install --locked` / `--git`."""
+        spec_name = "Sh1Yo/x8 Hidden Parameter Discovery Suite"
+        self.ensure_api_wordlists()
+        errors: List[str] = []
+        try:
+            res = self._install_github_release_binary("x8")
+            res.display_name = spec_name
+            return res
+        except Exception as exc:
+            errors.append(f"release: {exc}")
+
+        cargo_res = self._install_cargo_tool("x8", "x8", git_url="https://github.com/Sh1Yo/x8.git")
+        if cargo_res is not None:
+            cargo_res.display_name = spec_name
+            return cargo_res
+
+        return ToolStatus(
+            tool_id="x8",
+            display_name=spec_name,
+            category="binary",
+            installed=False,
+            method="failed",
+            detail="x8 unavailable (arjun + pure-Python parameter discovery fallback remains active)",
+            error="; ".join(errors),
+        )
 
     def _install_aiscan(self) -> ToolStatus:
         spec_name = "haasonsaas/aiscan Rust Scanner"
@@ -1980,7 +2748,7 @@ class ToolProvisioner:
                 display_name=spec_name,
                 category="docker",
                 installed=True,
-                newly_installed=install_res.newly_installed,
+                installed_now=install_res.installed_now,
                 path_or_source=str(strix_bin) if strix_bin else install_res.path_or_source,
                 method="pip+docker",
                 detail=f"Installed strix-agent (Docker + resources verified: {res_eval['resources']})",
@@ -2115,10 +2883,19 @@ class ToolProvisioner:
                 detail="All packages already installed",
             )
         self._trace(f"[*] Installing missing Python packages via pip: {', '.join(missing)}")
-        proc = _run_quiet_subprocess(
-            [sys.executable, "-m", "pip", "install", "-q", *missing],
-            timeout=600,
-        )
+        constraint_file = self._build_pin_constraint_file()
+        try:
+            cmd: List[str] = [sys.executable, "-m", "pip", "install", "-q"]
+            if constraint_file is not None:
+                cmd.extend(["-c", str(constraint_file)])
+            cmd.extend(missing)
+            proc = _run_quiet_subprocess(cmd, timeout=600)
+        finally:
+            if constraint_file is not None:
+                try:
+                    constraint_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         importlib.invalidate_caches()
         still_missing = [
             pip_spec for mod_name, pip_spec in packages if importlib.util.find_spec(mod_name) is None
@@ -2554,10 +3331,19 @@ class ToolProvisioner:
     def _install_skillspector(self) -> ToolStatus:
         spec_name = "NVIDIA SkillSpector Skill Auditor"
         self._trace(f"[*] Attempting best-effort install of NVIDIA SkillSpector ({SKILLSPECTOR_REPO_URL})...")
-        proc = _run_quiet_subprocess(
-            [sys.executable, "-m", "pip", "install", "-q", f"git+{SKILLSPECTOR_REPO_URL}"],
-            timeout=300,
-        )
+        constraint_file = self._build_pin_constraint_file()
+        try:
+            cmd: List[str] = [sys.executable, "-m", "pip", "install", "-q"]
+            if constraint_file is not None:
+                cmd.extend(["-c", str(constraint_file)])
+            cmd.append(f"git+{SKILLSPECTOR_REPO_URL}")
+            proc = _run_quiet_subprocess(cmd, timeout=300)
+        finally:
+            if constraint_file is not None:
+                try:
+                    constraint_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         importlib.invalidate_caches()
         has_pkg = importlib.util.find_spec("skillspector") is not None
         bin_path = self.find_binary("skillspector")
@@ -2955,6 +3741,424 @@ class ToolProvisioner:
         )
 
     # ------------------------------------------------------------------
+    # 8 Money-Making Tools Provisioners (Workstream R5 / M7)
+    # ------------------------------------------------------------------
+
+    def _discover_zap_installation(self) -> Dict[str, Any]:
+        """Auto-discovers native OWASP ZAP CLI, JAR, and Java runtime without mutating Registry/PATH."""
+        is_win = os.name == "nt" or sys.platform == "win32"
+        cli_names = ("zap.bat", "zap.sh", "zaproxy") if is_win else ("zap.sh", "zaproxy", "zap")
+        search_roots: List[Path] = []
+        zap_home_env = os.environ.get("ZAP_HOME", "").strip()
+        if zap_home_env:
+            search_roots.append(Path(zap_home_env))
+        search_roots.extend([
+            self.tools_dir / "zap",
+            self.tools_dir / "zaproxy",
+        ])
+        if is_win:
+            pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+            local_app = Path(os.environ.get("LOCALAPPDATA", "")) if os.environ.get("LOCALAPPDATA") else None
+            search_roots.extend([
+                pf / "ZAP" / "Zed Attack Proxy",
+                pf / "Zed Attack Proxy",
+                pf86 / "ZAP" / "Zed Attack Proxy",
+                pf86 / "Zed Attack Proxy",
+            ])
+            if local_app:
+                search_roots.extend([
+                    local_app / "Programs" / "ZAP",
+                    local_app / "Programs" / "ZAP" / "Zed Attack Proxy",
+                ])
+            search_roots.append(Path.home() / "ZAP")
+        else:
+            search_roots.extend([
+                Path("/Applications/ZAP.app/Contents/Java"),
+                Path("/Applications/OWASP ZAP.app/Contents/Java"),
+                Path("/usr/share/zaproxy"),
+                Path("/opt/zaproxy"),
+                Path.home() / "ZAP",
+            ])
+
+        cli_path: Optional[Path] = None
+        jar_path: Optional[Path] = None
+        zap_home: Optional[Path] = None
+
+        for root in search_roots:
+            if not root.is_dir():
+                continue
+            for cname in cli_names:
+                cand = root / cname
+                if cand.is_file():
+                    cli_path = cand.resolve()
+                    zap_home = root.resolve()
+                    break
+            jars = sorted(root.glob("zap-*.jar"), reverse=True)
+            if not jars and (root / "ZAP.jar").is_file():
+                jars = [root / "ZAP.jar"]
+            if jars:
+                jar_path = jars[0].resolve()
+                zap_home = zap_home or root.resolve()
+            if cli_path is not None or jar_path is not None:
+                break
+
+        if cli_path is None:
+            for cname in cli_names:
+                w = shutil.which(cname)
+                if w:
+                    p = Path(w).resolve()
+                    cli_path = p
+                    zap_home = zap_home or p.parent
+                    if jar_path is None:
+                        jars = sorted(p.parent.glob("zap-*.jar"), reverse=True)
+                        if jars:
+                            jar_path = jars[0].resolve()
+                    break
+
+        java_cands: List[Path] = []
+        exe_s = ".exe" if is_win else ""
+        if zap_home is not None:
+            java_cands.extend([
+                zap_home / "jre" / "bin" / f"java{exe_s}",
+                zap_home / "jbr" / "bin" / f"java{exe_s}",
+            ])
+        if os.environ.get("JAVA_HOME"):
+            java_cands.append(Path(os.environ["JAVA_HOME"]) / "bin" / f"java{exe_s}")
+        try:
+            from engine.android_studio_bridge import discover_android_studio_toolchain
+
+            tc = discover_android_studio_toolchain(repo_root=self.repo_root)
+            if tc.java_exe:
+                java_cands.append(Path(tc.java_exe))
+        except Exception:
+            pass
+        w_java = shutil.which("java")
+        if w_java:
+            java_cands.append(Path(w_java))
+        java_exe = next((str(p) for p in java_cands if p.is_file()), None)
+
+        mode = "missing"
+        if jar_path is not None and java_exe is not None:
+            mode = "jar_java"
+        elif cli_path is not None:
+            mode = "native_cli"
+        return {
+            "found": bool((jar_path is not None and java_exe is not None) or cli_path is not None),
+            "mode": mode,
+            "cli_path": str(cli_path) if cli_path else None,
+            "jar_path": str(jar_path) if jar_path else None,
+            "java_exe": java_exe,
+            "zap_home": str(zap_home) if zap_home else None,
+        }
+
+    @staticmethod
+    def _parse_version_prefix(ver: str) -> Optional[Tuple[int, ...]]:
+        m = re.match(r"^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(ver or ""))
+        if not m:
+            return None
+        return tuple(int(g) for g in m.groups() if g is not None)
+
+    def _build_pin_constraint_file(self) -> Path:
+        """
+        Writes a temporary pip constraints file preserving `mcp` 1.x (`<2.0.0`,
+        defaulting to `mcp==1.30.0` when missing/out-of-range) and
+        `opentelemetry-api>=1.37` (defaulting to `>=1.45.2` when missing/older).
+        """
+        pins: List[str] = []
+
+        mcp_ver: Optional[str] = None
+        try:
+            mcp_ver = importlib.metadata.version("mcp")
+        except Exception:
+            mcp_ver = None
+        mcp_parts = self._parse_version_prefix(mcp_ver or "")
+        if mcp_ver and mcp_parts is not None and (1, 29) <= mcp_parts[:2] < (2, 0):
+            pins.append(f"mcp=={mcp_ver}")
+        else:
+            pins.append("mcp==1.30.0")
+
+        otel_api_ver: Optional[str] = None
+        try:
+            otel_api_ver = importlib.metadata.version("opentelemetry-api")
+        except Exception:
+            otel_api_ver = None
+        otel_api_parts = self._parse_version_prefix(otel_api_ver or "")
+        if otel_api_ver and otel_api_parts is not None and otel_api_parts[:2] >= (1, 37):
+            pins.append(f"opentelemetry-api=={otel_api_ver}")
+        else:
+            pins.append("opentelemetry-api>=1.45.2")
+
+        try:
+            otel_sdk_ver = importlib.metadata.version("opentelemetry-sdk")
+            otel_sdk_parts = self._parse_version_prefix(otel_sdk_ver or "")
+            if otel_sdk_ver and otel_sdk_parts is not None and otel_sdk_parts[:2] >= (1, 37):
+                pins.append(f"opentelemetry-sdk=={otel_sdk_ver}")
+        except Exception:
+            pass
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="rfchunt_pins_",
+            suffix=".txt",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            tf.write("\n".join(pins) + "\n")
+            return Path(tf.name)
+
+    def _install_python_packages_constrained(
+        self,
+        packages: Sequence[Tuple[str, str]],
+        tool_id: str,
+        display_name: str,
+    ) -> ToolStatus:
+        """Installs Python packages via pip while preserving mcp==1.30.0 and opentelemetry-api pins."""
+        missing = [
+            pip_spec for mod_name, pip_spec in packages if importlib.util.find_spec(mod_name) is None
+        ]
+        if not missing:
+            return ToolStatus(
+                tool_id=tool_id,
+                display_name=display_name,
+                category="python",
+                installed=True,
+                path_or_source=sys.executable,
+                method="pip",
+                detail="All packages already installed",
+            )
+        constraint_file = self._build_pin_constraint_file()
+        try:
+            cmd: List[str] = [sys.executable, "-m", "pip", "install", "-q"]
+            if constraint_file is not None:
+                cmd.extend(["-c", str(constraint_file)])
+            cmd.extend(missing)
+            self._trace(f"[*] Pin-safe pip install for {tool_id}: {', '.join(missing)}")
+            proc = _run_quiet_subprocess(cmd, timeout=600)
+        finally:
+            if constraint_file is not None:
+                try:
+                    constraint_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        importlib.invalidate_caches()
+        still_missing = [
+            pip_spec for mod_name, pip_spec in packages if importlib.util.find_spec(mod_name) is None
+        ]
+        installed = len(still_missing) == 0
+        return ToolStatus(
+            tool_id=tool_id,
+            display_name=display_name,
+            category="python",
+            installed=installed,
+            path_or_source=sys.executable if installed else None,
+            method="pip_constrained" if proc.returncode == 0 else "pip_partial",
+            detail=f"Installed {len(missing) - len(still_missing)}/{len(missing)} packages (pins preserved)",
+            installed_now=len(still_missing) < len(missing),
+            error=(proc.stderr or proc.stdout)[-240:] if not installed else None,
+        )
+
+    def _install_owasp_zap(self) -> ToolStatus:
+        """Installs python-owasp-zap-v2.4 (pin-safe) and checks/provisions native OWASP ZAP or Docker fallback."""
+        spec_name = "OWASP ZAP Interactive Web/API Proxy & python-owasp-zap-v2.4"
+        zapv2_res = self._install_python_packages_constrained(
+            [("zapv2", "python-owasp-zap-v2.4>=0.0.21")],
+            "owasp_zap",
+            spec_name,
+        )
+        zap_info = self._discover_zap_installation()
+        if not zap_info.get("found") and not self.is_offline_or_blocked():
+            # Best-effort GitHub cross-platform portable ZAP extraction into tools/zap/
+            try:
+                release = self._http_get_json("https://api.github.com/repos/zaproxy/zaproxy/releases/latest", timeout=20.0)
+                assets = release.get("assets") or []
+                cand = next(
+                    (
+                        a for a in assets
+                        if "crossplatform" in str(a.get("name", "")).lower()
+                        and str(a.get("name", "")).lower().endswith(".zip")
+                        and a.get("browser_download_url")
+                    ),
+                    None,
+                )
+                if cand:
+                    self._trace(f"[*] Downloading portable OWASP ZAP archive: {cand['name']}...")
+                    raw = self._http_download_bytes(str(cand["browser_download_url"]), timeout=300.0)
+                    zap_dir = self.tools_dir / "zap"
+                    self._safe_extract_zip_bytes(raw, zap_dir)
+                    # Flatten single top-level ZAP_* directory if needed
+                    sub_dirs = [d for d in zap_dir.iterdir() if d.is_dir() and d.name.upper().startswith("ZAP_")]
+                    if sub_dirs and not any(zap_dir.glob("zap-*.jar")):
+                        inner = sub_dirs[0]
+                        for item in inner.iterdir():
+                            dst = zap_dir / item.name
+                            if not dst.exists():
+                                shutil.move(str(item), str(dst))
+                    zap_info = self._discover_zap_installation()
+            except Exception as exc:
+                self._trace(f"[!] Portable ZAP download skipped/failed: {exc}")
+
+        if not zap_info.get("found") and self._docker_available() and self._docker_daemon_responsive():
+            self._install_docker_image(ZAP_DOCKER_IMAGE, "owasp_zap", spec_name)
+
+        st = self.check_tool_status("owasp_zap", allow_probes=not self.is_offline_or_blocked())
+        st.installed_now = bool(zapv2_res.installed_now or st.installed)
+        if not st.installed and zapv2_res.error:
+            st.error = zapv2_res.error
+        return st
+
+    def _install_mobile_frida_tools(self, tool_id: str) -> ToolStatus:
+        """
+        Provisions `frida-tools` and `objection` inside an isolated repo-local `uv` venv
+        (`tools/mobile-frida-venv/`) so Python 3.14 and pinned `mcp==1.30.0` / `opentelemetry-api>=1.45.2`
+        are never mutated.
+        """
+        from engine.standalone_runtime import resolve_python_script_executable
+
+        spec_name = (
+            "Frida Mobile Runtime Instrumentation (Isolated Venv)"
+            if tool_id == "frida_tools"
+            else "SensePost Objection Mobile Runtime Explorer (Isolated Venv)"
+        )
+        venv_dir = self.mobile_frida_venv
+        venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+        venv_py = venv_bin / ("python.exe" if os.name == "nt" else "python")
+        exe_s = ".exe" if os.name == "nt" else ""
+        try:
+            with self._mobile_venv_lock:
+                self.tools_dir.mkdir(parents=True, exist_ok=True)
+                uv_found = resolve_python_script_executable(
+                    "uv",
+                    repo_root=self.repo_root,
+                    extra_dirs=(
+                        Path.home() / ".local" / "bin",
+                        Path.home() / ".cargo" / "bin",
+                        Path(r"C:\Users\oyesanyf\AppData\Local\Python\pythoncore-3.14-64\Scripts"),
+                    ),
+                )
+                uv_bin = str(uv_found) if uv_found else (shutil.which("uv") or "")
+                if not venv_py.is_file():
+                    if uv_bin:
+                        self._trace("[*] Creating isolated uv venv at tools/mobile-frida-venv/...")
+                        p_venv = _run_quiet_subprocess([uv_bin, "venv", "--seed", str(venv_dir)], timeout=180)
+                        if p_venv.returncode != 0:
+                            raise RuntimeError(f"uv venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
+                    else:
+                        p_venv = _run_quiet_subprocess([sys.executable, "-m", "venv", str(venv_dir)], timeout=180)
+                        if p_venv.returncode != 0:
+                            raise RuntimeError(f"python -m venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
+
+                pkgs = ["frida-tools", "objection"]
+                if uv_bin:
+                    self._trace("[*] Installing frida-tools & objection inside tools/mobile-frida-venv/ via uv...")
+                    p_ins = _run_quiet_subprocess(
+                        [uv_bin, "pip", "install", "--python", str(venv_py), *pkgs],
+                        timeout=600,
+                    )
+                else:
+                    # Seed pip if an existing uv-created venv lacks pip
+                    if not (venv_bin / f"pip{exe_s}").is_file():
+                        _run_quiet_subprocess([str(venv_py), "-m", "ensurepip", "--upgrade"], timeout=120)
+                    constraint_file = self._build_pin_constraint_file()
+                    try:
+                        cmd = [str(venv_py), "-m", "pip", "install", "-q"]
+                        if constraint_file is not None:
+                            cmd.extend(["-c", str(constraint_file)])
+                        cmd.extend(pkgs)
+                        p_ins = _run_quiet_subprocess(cmd, timeout=600)
+                    finally:
+                        if constraint_file is not None:
+                            try:
+                                constraint_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                if p_ins.returncode != 0:
+                    raise RuntimeError((p_ins.stderr or p_ins.stdout).strip()[-240:])
+                register_process_bin_dir(venv_bin)
+            st = self.check_tool_status(tool_id, allow_probes=False)
+            st.installed_now = st.installed
+            return st
+        except Exception as exc:
+            return ToolStatus(
+                tool_id=tool_id,
+                display_name=spec_name,
+                category="python",
+                installed=False,
+                method="failed",
+                error=str(exc),
+            )
+
+    def _install_playwright_dom(self) -> ToolStatus:
+        """Installs pin-safe `playwright` and Chromium browser binary when online."""
+        spec_name = "Playwright Headless DOM-XSS / postMessage / CSPT Verifier"
+        st = self._install_python_packages_constrained(
+            [("playwright", "playwright>=1.45.0")],
+            "playwright_dom",
+            spec_name,
+        )
+        if st.installed and not self.is_offline_or_blocked():
+            _run_quiet_subprocess([sys.executable, "-m", "playwright", "install", "chromium"], timeout=600)
+        return st
+
+    def ensure_api_wordlists(self) -> Path:
+        """Ensures curated API route & parameter discovery wordlists exist under `tools/wordlists/`."""
+        self.wordlists_dir.mkdir(parents=True, exist_ok=True)
+        routes_path = self.wordlists_dir / "api_routes.txt"
+        params_path = self.wordlists_dir / "api_params.txt"
+        if not routes_path.is_file() or routes_path.stat().st_size == 0:
+            routes_path.write_text(
+                "\n".join([
+                    "api", "api/v1", "api/v2", "api/v1/users", "api/v1/user", "api/v1/me",
+                    "api/v1/admin", "api/v1/accounts", "api/v1/tenants", "api/v1/tokens",
+                    "api/v1/keys", "api/v1/webhooks", "api/v1/settings", "api/v1/billing",
+                    "api/v1/export", "api/v1/import", "api/v1/debug", "api/v1/health",
+                    "api/v2/users", "api/v2/admin", "graphql", "graphiql", "api/graphql",
+                    "swagger.json", "openapi.json", "v3/api-docs", "api-docs",
+                    ".well-known/openid-configuration", ".well-known/jwks.json",
+                    "oauth/token", "oauth/authorize", "auth/login", "auth/sso", "auth/refresh",
+                    "internal/metrics", "actuator/health", "actuator/env", "debug/vars",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+        if not params_path.is_file() or params_path.stat().st_size == 0:
+            params_path.write_text(
+                "\n".join([
+                    "id", "user_id", "userId", "account_id", "accountId", "tenant_id", "tenantId",
+                    "org_id", "orgId", "role", "is_admin", "admin", "scope", "permissions",
+                    "redirect", "redirect_uri", "next", "url", "callback", "returnUrl",
+                    "token", "api_key", "debug", "format", "fields", "include", "expand",
+                    "filter", "sort", "limit", "offset", "cursor", "dry_run", "preview",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+        return self.wordlists_dir
+
+    def ensure_money_toolkit(
+        self,
+        *,
+        include_heavy: bool = True,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Provisions all 8 money-making tool groups into gitignored `bin/`, `tools/`,
+        `tools/wordlists/`, and `tools/mobile-frida-venv/` while preserving `mcp==1.30.0`
+        and `opentelemetry-api>=1.45.2` and respecting `RFCHUNT_OFFLINE=1`.
+        """
+        wordlists_path = self.ensure_api_wordlists()
+        selected_ids = list(MONEY_TOOLKIT_TOOL_IDS if include_heavy else MONEY_TOOLKIT_LIGHT_TOOL_IDS)
+        summary = self.ensure_all(
+            tool_ids=selected_ids,
+            include_docker=False,
+            include_models=False,
+            auto_fix_docker=False,
+            force=force,
+        )
+        summary["toolkit"] = "money_making_8"
+        summary["include_heavy"] = bool(include_heavy)
+        summary["wordlists_dir"] = str(wordlists_path)
+        return summary
+
+    # ------------------------------------------------------------------
     # Public Provisioning Entrypoints
     # ------------------------------------------------------------------
 
@@ -3034,6 +4238,51 @@ class ToolProvisioner:
                         method="failed",
                         error=str(exc),
                     )
+        elif tool_id == "kiterunner":
+            res = self._install_kiterunner()
+        elif tool_id == "x8":
+            res = self._install_x8()
+        elif tool_id in (
+            "interactsh_client",
+            "subfinder",
+            "dnsx",
+            "naabu",
+            "alterx",
+            "gau",
+            "anew",
+            "notify",
+            "bbscope",
+            "ffuf",
+            "smap",
+            "dalfox",
+        ):
+            if tool_id == "ffuf":
+                self.ensure_api_wordlists()
+            try:
+                res = self._install_github_release_binary(tool_id)
+            except Exception as exc:
+                go_res = self._install_go_tool(tool_id)
+                if go_res is not None:
+                    res = go_res
+                else:
+                    res = ToolStatus(
+                        tool_id=tool_id,
+                        display_name=tool_id,
+                        category="binary",
+                        installed=False,
+                        method="failed",
+                        error=str(exc),
+                    )
+        elif tool_id == "owasp_zap":
+            res = self._install_owasp_zap()
+        elif tool_id == "arjun":
+            res = self._install_python_packages_constrained([("arjun", "arjun>=2.2.0")], "arjun", "s0md3v/Arjun HTTP Parameter Discovery")
+        elif tool_id == "h2_single_packet":
+            res = self._install_python_packages_constrained([("h2", "h2>=4.1.0")], "h2_single_packet", "HTTP/2 Single-Packet Race & Concurrency Engine")
+        elif tool_id in ("frida_tools", "objection"):
+            res = self._install_mobile_frida_tools(tool_id)
+        elif tool_id == "playwright_dom":
+            res = self._install_playwright_dom()
         elif tool_id == "skillspector":
             res = self._install_skillspector()
         elif tool_id == "cloudflare_audit_skill":
@@ -3111,8 +4360,15 @@ class ToolProvisioner:
                 "total": len(statuses),
                 "installed_count": sum(1 for s in statuses.values() if s.installed),
                 "newly_installed_count": 0,
+                "tools_dir": str(self.tools_dir),
+                "bin_dir": str(self.bin_dir),
                 "tools": {k: v.to_dict() for k, v in statuses.items()},
             }
+
+        if self.legacy_bin_dir.is_dir():
+            self.migrate_legacy_binaries_to_tools(overwrite=False)
+        if tool_ids is None or any(tid in requested for tid in ("ffuf", "kiterunner", "x8")):
+            self.ensure_api_wordlists()
 
         docker_wsl_health: Optional[Dict[str, Any]] = None
         if include_docker and auto_fix_docker and sys.platform.startswith("win"):
@@ -3168,6 +4424,7 @@ class ToolProvisioner:
             "total": len(ordered),
             "installed_count": sum(1 for v in ordered.values() if v.get("installed")),
             "newly_installed_count": sum(1 for v in ordered.values() if v.get("installed_now")),
+            "tools_dir": str(self.tools_dir),
             "bin_dir": str(self.bin_dir),
             "tools": ordered,
         }
@@ -3185,6 +4442,9 @@ class ToolProvisioner:
     ) -> Dict[str, Any]:
         """Auto-provisions EVERY free local/OSS tool required for `--all` and `--essmble` / `--ensemble`."""
         ids = list(ENSEMBLE_FREE_TOOL_IDS)
+        for tid in MONEY_TOOLKIT_TOOL_IDS:
+            if tid not in ids:
+                ids.append(tid)
         if include_models:
             ids.extend(["ollama", "ollama_models"])
         if include_docker and self._docker_available():
@@ -3272,3 +4532,16 @@ def autoprovision_everything(
 def get_all_tool_statuses(*, allow_probes: Optional[bool] = None) -> Dict[str, Dict[str, Any]]:
     prov = get_tool_provisioner()
     return {k: v.to_dict() for k, v in prov.check_all_statuses(allow_probes=allow_probes).items()}
+
+
+def ensure_money_toolkit(
+    *,
+    include_heavy: bool = True,
+    allow_in_tests: bool = False,
+    force: bool = False,
+    on_trace: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    return get_tool_provisioner(allow_in_tests=allow_in_tests, on_trace=on_trace).ensure_money_toolkit(
+        include_heavy=include_heavy,
+        force=force,
+    )

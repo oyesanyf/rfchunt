@@ -41,11 +41,42 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from engine.epistemic_state import (
     EpistemicStatus,
+    RUNTIME_PROOF_ORACLE_IDS,
+    _extract_oracles_from_finding,
     attach_epistemic_metadata,
     derive_epistemic_status,
+    has_flaky_reproduction,
 )
 
 MAX_VERIFY_BYTES = 512 * 1024
+
+_PYTHON_SUPPORTED_EXTS = frozenset({".py", ".pyw"})
+_RUNTIME_OR_DAST_SOURCES_LOWER = frozenset({
+    "owasp_zap",
+    "interactsh_client",
+    "delta_recon_suite",
+    "api_route_param_fuzz",
+    "h2_single_packet",
+    "mobile_frida_guard",
+    "origin_infra_search",
+    "headless_dom_postmessage",
+    "dalfox",
+    "playwright_dom",
+    "rfchunt-twoaccountauthzdiffer",
+    "rfchunt-moneytoolkit",
+    "twoaccountauthzdiffer",
+    "liveh2desyncprober",
+    "h2singlepacketraceprober",
+    "deeprepoaudit-liveproxyfuzz",
+    "clouddanglingassetchecker",
+    "statefulbusinesslogicprober",
+    "jsbundledeltamonitor",
+    "api_jwt_sdjwt",
+    "api_jwt_sdjwt_auditor",
+    "harthreathunter",
+})
+_NON_SOURCE_PREFIXES = ("http://", "https://", "ws://", "wss://", "pkg:")
+_NON_SOURCE_TOKENS = frozenset({"network-target", "unknown", "n/a", "repo", "har-capture", "har"})
 
 _COMMENT_LINE_RX = re.compile(r"^\s*(#|//|/\*|\*|--|<!--|'''|\"\"\")")
 _UNTRUSTED_SOURCE_RX = re.compile(
@@ -136,9 +167,11 @@ class ClaimVerificationResult:
     sanitizer_found: bool = False
     cwe: str = ""
     reason: str = ""
+    status: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "status": self.status or self.epistemic_status,
             "epistemic_status": self.epistemic_status,
             "satisfied_checks": list(self.satisfied_checks),
             "failed_checks": list(self.failed_checks),
@@ -180,11 +213,48 @@ def _normalize_cwe(finding: Dict[str, Any]) -> str:
     return ""
 
 
+def _is_runtime_proven_immune(finding: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    ep = str(finding.get("epistemic_status") or "").strip().upper()
+    if ep != EpistemicStatus.PROVEN_RUNTIME.value or has_flaky_reproduction(finding):
+        return False, []
+    indep, _ = _extract_oracles_from_finding(finding)
+    rt_oracles = [o for o in indep if o in RUNTIME_PROOF_ORACLE_IDS]
+    if rt_oracles:
+        return True, rt_oracles
+    return False, []
+
+
+def _is_non_source_target(finding: Dict[str, Any], repo_root: Optional[Union[str, Path]]) -> bool:
+    for k in ("tool_source", "scanner", "engine"):
+        src = str(finding.get(k) or "").strip().lower()
+        if src in _RUNTIME_OR_DAST_SOURCES_LOWER:
+            return True
+    t_type = str(finding.get("target_type") or "").strip().lower()
+    if t_type in ("url", "har", "network", "domain", "package", "purl"):
+        return True
+    raw_fp = str(finding.get("file_path") or finding.get("file") or finding.get("path") or "").strip()
+    low_fp = raw_fp.lower()
+    if not raw_fp or low_fp.startswith(_NON_SOURCE_PREFIXES) or low_fp in _NON_SOURCE_TOKENS or low_fp.endswith(".har"):
+        return True
+    clean_fp = raw_fp.split("::", 1)[0]
+    m_ln = re.match(r"^([A-Za-z]:[\\/].+|[^:]+):(\d{1,6})$", clean_fp)
+    if m_ln:
+        clean_fp = m_ln.group(1).strip()
+    cand = Path(clean_fp)
+    if cand.is_dir():
+        return True
+    if repo_root is not None and not cand.is_absolute():
+        if (Path(repo_root) / cand).resolve(strict=False).is_dir():
+            return True
+    return False
+
+
 def _resolve_target_file(finding: Dict[str, Any], repo_root: Optional[Union[str, Path]]) -> Optional[Path]:
     raw = str(
         finding.get("file_path") or finding.get("file") or finding.get("path") or ""
     ).strip()
-    if not raw or raw.lower().startswith(("http://", "https://")) or raw in ("network-target", "unknown", "N/A", "repo"):
+    low = raw.lower()
+    if not raw or low.startswith(_NON_SOURCE_PREFIXES) or low in _NON_SOURCE_TOKENS:
         return None
     raw = raw.split("::", 1)[0]
     m_ln = re.match(r"^([A-Za-z]:[\\/].+|[^:]+):(\d{1,6})$", raw)
@@ -291,20 +361,44 @@ class ClaimPreconditionVerifier:
         repo_root: Optional[Union[str, Path]] = None,
     ) -> ClaimVerificationResult:
         cwe = _normalize_cwe(finding)
-        raw_fp = str(finding.get("file_path") or finding.get("file") or finding.get("path") or "").strip()
-        line_no = _extract_line_number(finding)
+        orig_ep = str(finding.get("epistemic_status") or "").strip().upper()
+        if orig_ep not in (
+            EpistemicStatus.PROVEN_RUNTIME.value,
+            EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+            EpistemicStatus.UNRESOLVED.value,
+            EpistemicStatus.REFUTED.value,
+        ):
+            orig_ep = EpistemicStatus.UNRESOLVED.value
 
-        # Non-filesystem/network findings cannot be AST-verified locally -> keep UNRESOLVED unless runtime verified
-        if not raw_fp or raw_fp.lower().startswith(("http://", "https://")) or raw_fp in ("network-target", "unknown", "N/A", "repo"):
+        # 1. Runtime-Proof Immunity: PROVEN_RUNTIME findings with an independent runtime oracle are immune
+        rt_immune, rt_oracles = _is_runtime_proven_immune(finding)
+        if rt_immune:
             return ClaimVerificationResult(
-                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+                satisfied_checks=["runtime_proven_immune"],
+                failed_checks=[],
+                missing_evidence=[],
+                independent_oracles=rt_oracles,
+                cwe=cwe,
+                reason="Runtime-proven finding with independent runtime oracle is immune to static AST negation.",
+                status="skipped_runtime_proven_immune",
+            )
+
+        # 2. Directory / Live URL / PURL / HAR / DAST non-source guard
+        if _is_non_source_target(finding, repo_root):
+            return ClaimVerificationResult(
+                epistemic_status=orig_ep,
                 satisfied_checks=[],
                 failed_checks=[],
-                missing_evidence=["no_local_source_file", "runtime_poe_not_executed"],
+                missing_evidence=[],
                 independent_oracles=[],
                 cwe=cwe,
-                reason="Finding does not cite a verifiable local source file.",
+                reason="Finding targets a non-source URL, directory, PURL, HAR, or DAST/runtime tool output.",
+                status="not_applicable_non_source",
             )
+
+        raw_fp = str(finding.get("file_path") or finding.get("file") or finding.get("path") or "").strip()
+        line_no = _extract_line_number(finding)
 
         resolved = _resolve_target_file(finding, repo_root)
         if resolved is None or not resolved.is_file():
@@ -319,6 +413,19 @@ class ClaimPreconditionVerifier:
                 sanitizer_found=False,
                 cwe=cwe,
                 reason=f"Cited file '{raw_fp}' does not exist on disk.",
+            )
+
+        # 3. Unsupported Language Non-Refutation: Python AST checks must NEVER falsely refute Go/Rust/TS/Ruby/Java/GraphQL/OpenAPI
+        if resolved.suffix.lower() not in _PYTHON_SUPPORTED_EXTS:
+            return ClaimVerificationResult(
+                epistemic_status=orig_ep,
+                satisfied_checks=["file_exists"],
+                failed_checks=[],
+                missing_evidence=[],
+                independent_oracles=[],
+                cwe=cwe,
+                reason=f"Unsupported language ({resolved.suffix or 'unknown'}) for Python AST precondition verifier; preserving original verdict.",
+                status="not_applicable_language",
             )
 
         try:
@@ -1220,12 +1327,19 @@ class ClaimPreconditionVerifier:
         out: List[Dict[str, Any]] = []
         for f in findings:
             item = dict(f)
-            # Only run AST claim verification when a local file path is present
             c_res = cls.verify_claim(item, repo_root=repo_root)
+            item["claim_verification"] = c_res.to_dict()
+            if c_res.status in (
+                "skipped_runtime_proven_immune",
+                "not_applicable_non_source",
+                "not_applicable_language",
+            ):
+                # Non-negation invariant: return runtime-proven, non-source, or unsupported-language findings untouched
+                out.append(item)
+                continue
             if c_res.counter_evidence_line is not None:
                 item["counter_evidence_line"] = c_res.counter_evidence_line
                 item["counter_evidence_snippet"] = c_res.counter_evidence_snippet
-            item["claim_verification"] = c_res.to_dict()
             attach_epistemic_metadata(item, claim_result=c_res)
             out.append(item)
         return out

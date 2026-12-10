@@ -273,6 +273,30 @@ RESOURCE_BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "docker_required": False,
         "description": "Full google-deepmind/formal-papers Mathlib/TauCeti/PaperLib prebuilt .olean cache verification (never compiled from source on <=8 GB RAM)",
     },
+    "owasp_zap": {
+        "min_total_ram_gb": 8.0,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 2.0,
+        "docker_required": False,
+        "description": "OWASP ZAP autorun/daemon DAST scanner (never statically excluded; dynamic RAM/CPU/disk gated)",
+    },
+    "api_fuzz": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 1.0,
+        "docker_required": False,
+        "description": "API route/parameter schema fuzzer (GraphQL/OpenAPI/REST)",
+    },
+    "playwright_dom": {
+        "min_total_ram_gb": 8.0,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 1.5,
+        "docker_required": False,
+        "description": "Headless Playwright DOM XSS & postMessage sink verifier",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: dict[str, str] = {
@@ -849,6 +873,10 @@ class IntelligentEnsemblePlanner:
         enable_droid_llm_hunter: bool | None = None,
         apk_path: str | None = None,
         android_package: str | None = None,
+        host: str | None = None,
+        authorized: bool = False,
+        enable_money_toolkit: bool = False,
+        scan_profile: str = "general",
     ) -> dict[str, Any]:
         root = Path(target_path).resolve()
         files = _walk_target_files(root) if root.exists() else []
@@ -1046,12 +1074,70 @@ class IntelligentEnsemblePlanner:
             )
         )
 
+        # M1/M4/M5 Generalized Multi-Language, API/JS-Delta, & Three-Engine PHI Scanners
+        tool_specs.extend(
+            [
+                (
+                    "semantic_boundaries",
+                    True,
+                    "M1 generalized multi-language semantic boundary detector (Python, Go, Rust, Ruby, Java, PHP, C#, JS/TS).",
+                ),
+                (
+                    "graphql_openapi_authz",
+                    True,
+                    "M4 GraphQL/OpenAPI schema authorization & Two-Account BOLA HAR replay auditor.",
+                ),
+                (
+                    "js_bundle_delta",
+                    True,
+                    "M4 JS bundle beauty/AST diff monitor (new API routes, sourcemaps, sink changes).",
+                ),
+                (
+                    "phi_three_engine",
+                    True,
+                    "M5 3-engine HIPAA Safe Harbor PHI/PII detector (Presidio + GLiNER + RedactX) with BOLA/HAR amplification.",
+                ),
+            ]
+        )
+
+        # M7 8 Money-Making Tool Adapters + Umbrella (always registered, authorization & host gated)
+        has_live_host = bool(str(host or "").strip())
+        m7_active_default = bool(enable_money_toolkit and has_live_host and authorized)
+        m7_tool_ids = (
+            ("money_toolkit", "M7 unified money-making toolkit umbrella (ZAP, Interactsh, DeltaRecon, APIFuzz, H2Race, Frida, OriginInfra, PlaywrightDOM)."),
+            ("owasp_zap", "M7 OWASP ZAP CLI/daemon DAST scanner."),
+            ("interactsh_client", "M7 Interactsh out-of-band callback verifier."),
+            ("delta_recon", "M7 subdomain/endpoint delta recon wrapper (subfinder/dnsx/httpx/katana)."),
+            ("api_fuzz", "M7 Schemathesis/OpenAPI/GraphQL parameter & BOLA fuzzer."),
+            ("h2_single_packet", "M7 HTTP/2 single-packet race condition prober."),
+            ("mobile_frida", "M7 Frida/Objection Android SSL-pinning & dynamic inspection wrapper."),
+            ("origin_infra", "M7 origin IP & cloud bucket dangling-asset passive verifier."),
+            ("playwright_dom", "M7 Playwright headless DOM XSS & postMessage verifier."),
+        )
+        for m7_id, m7_desc in m7_tool_ids:
+            tool_specs.append((m7_id, m7_active_default, m7_desc))
+
         for tid, default_on, rationale in tool_specs:
             enabled, reason = _should_enable(tid, default_on=default_on)
             strix_requested = bool(enable_strix or (allow_subset is not None and "strix" in allow_subset))
             if tid == "strix" and strix_requested and not capabilities.strix_resource_eligible:
                 enabled = False
                 reason = "gated_insufficient_resources:" + ",".join(capabilities.strix_resource_reasons or ["docker_or_ram"])
+            if tid in ("money_toolkit", "owasp_zap", "interactsh_client", "delta_recon", "api_fuzz", "h2_single_packet", "mobile_frida", "origin_infra", "playwright_dom"):
+                if tid in disabled:
+                    enabled = False
+                    reason = "explicitly_disabled_by_flag"
+                elif not has_live_host:
+                    enabled = False
+                    reason = "no_live_target"
+                elif not authorized:
+                    enabled = False
+                    reason = "authorization_required"
+                elif tid in RESOURCE_BUDGET_PROFILES:
+                    m7_budget = capabilities.resource_budgets.get(tid) or evaluate_resource_budget(tid)
+                    if not m7_budget.get("eligible", True):
+                        enabled = False
+                        reason = "gated_insufficient_resources:" + ",".join(m7_budget.get("reasons") or ["ram_or_disk"])
             if tid == "droid_llm_hunter":
                 if enable_droid_llm_hunter is False:
                     enabled = False
@@ -3731,6 +3817,327 @@ class StrixAdapter:
             }
 
 
+class SemanticBoundaryAdapter:
+    """M1 Generalized Multi-Language Semantic & Trust-Boundary Scanner Adapter."""
+
+    SCANNER_NAME = "RFCHunt-SemanticBoundary"
+
+    @classmethod
+    def run(cls, target_path: str, *, scan_profile: str = "general") -> dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            from engine.semantic_boundary_detectors import (
+                scan_repository_semantic_boundaries,
+            )
+
+            res = scan_repository_semantic_boundaries(target_path, scan_profile=scan_profile)
+            findings = list(res.get("findings") or []) if isinstance(res, dict) else []
+            return {
+                "tool_id": "semantic_boundaries",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "native_python_semantic_ast",
+                "files_scanned": int((res or {}).get("files_scanned", 0)) if isinstance(res, dict) else 0,
+                "findings_by_family": (res or {}).get("findings_by_family") or {},
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "semantic_boundaries",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "native_python_semantic_ast",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class GraphQLOpenAPIAuthzAdapter:
+    """M4 GraphQL/OpenAPI Schema Authorization & HAR Two-Account BOLA Replay Adapter."""
+
+    SCANNER_NAME = "RFCHunt-GraphQL-OpenAPI-Authz"
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        har_path: str | None = None,
+        scan_profile: str = "general",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        findings: list[dict[str, Any]] = []
+        schemas_checked = 0
+        try:
+            root = Path(target_path)
+            skip_dirs = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+            if root.is_dir():
+                from engine.api_jwt_sdjwt_auditor import audit_graphql_schema
+
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+                    for fn in filenames:
+                        low = fn.lower()
+                        if low.endswith((".graphql", ".gql")) or (
+                            ("openapi" in low or "swagger" in low) and low.endswith((".json", ".yaml", ".yml"))
+                        ):
+                            fp = Path(dirpath) / fn
+                            schemas_checked += 1
+                            try:
+                                raw = fp.read_text(encoding="utf-8", errors="replace")
+                                res = audit_graphql_schema(raw, file_path=str(fp))
+                                if isinstance(res, list):
+                                    findings.extend(res)
+                            except OSError:
+                                continue
+                            if schemas_checked >= 40:
+                                break
+                    if schemas_checked >= 40:
+                        break
+            if har_path and Path(har_path).is_file():
+                from engine.h2_live_authz import TwoAccountAuthzDiffer
+
+                differ = TwoAccountAuthzDiffer(host="localhost", authorized=False)
+                har_res = differ.analyze_har_and_replay(
+                    str(har_path),
+                    allow_live_replay=False,
+                    scan_profile=scan_profile,
+                )
+                if isinstance(har_res, dict):
+                    findings.extend(har_res.get("findings") or [])
+            return {
+                "tool_id": "graphql_openapi_authz",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "native_python_api_authz",
+                "schemas_checked": schemas_checked,
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "graphql_openapi_authz",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "native_python_api_authz",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class JSBundleDeltaAdapter:
+    """M4 JS Bundle Beautifier, Route Extractor & Delta Monitor Adapter."""
+
+    SCANNER_NAME = "RFCHunt-JSBundleDelta"
+
+    @classmethod
+    def run(cls, target_path: str, *, reports_dir: Path | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            from engine.ml_diff_and_recon_ranker import JSBundleDeltaMonitor
+
+            root = Path(target_path)
+            skip_dirs = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+            bundles: list[dict[str, str]] = []
+            if root.is_dir():
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+                    for fn in filenames:
+                        low = fn.lower()
+                        if low.endswith((".js", ".mjs")) and (
+                            "bundle" in low or "chunk" in low or "main" in low or "app" in low or low.endswith(".min.js")
+                        ):
+                            fp = Path(dirpath) / fn
+                            try:
+                                if fp.stat().st_size <= 512_000:
+                                    bundles.append(
+                                        {
+                                            "url": str(fp.relative_to(root)),
+                                            "content": fp.read_text(encoding="utf-8", errors="replace"),
+                                        }
+                                    )
+                            except OSError:
+                                continue
+                            if len(bundles) >= 20:
+                                break
+                    if len(bundles) >= 20:
+                        break
+            if not bundles:
+                return {
+                    "tool_id": "js_bundle_delta",
+                    "scanner": cls.SCANNER_NAME,
+                    "status": "executed_native",
+                    "mode": "native_python_js_delta",
+                    "bundles_checked": 0,
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+            db_p = (Path(reports_dir) / "js_bundle_delta.db") if reports_dir else None
+            mon = JSBundleDeltaMonitor(db_path=str(db_p) if db_p else None)
+            res = mon.observe_bundles(bundles, program_handle=root.name) if hasattr(mon, "observe_bundles") else {}
+            findings = list((res or {}).get("findings") or []) if isinstance(res, dict) else []
+            return {
+                "tool_id": "js_bundle_delta",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "native_python_js_delta",
+                "bundles_checked": len(bundles),
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "js_bundle_delta",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "native_python_js_delta",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class PhiThreeEngineAdapter:
+    """M5 Three-Engine HIPAA Safe Harbor PHI/PII Scanner Adapter (Presidio + GLiNER + RedactX)."""
+
+    SCANNER_NAME = "RFCHunt-PHI-ThreeEngine"
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        reports_dir: Path | None = None,
+        scan_profile: str = "general",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            from engine.phi_scanner import PhiScanner
+
+            scanner = PhiScanner(scan_profile=scan_profile)
+            out_dir = (Path(reports_dir) / "phi_redacted") if reports_dir else None
+            res = scanner.scan_repository(
+                target_path,
+                output_dir=out_dir,
+                write_redacted_copies=False,
+                scan_profile=scan_profile,
+            )
+            findings = list((res or {}).get("findings") or []) if isinstance(res, dict) else []
+            return {
+                "tool_id": "phi_three_engine",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "native_python_presidio_gliner_redactx",
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "phi_three_engine",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "native_python_presidio_gliner_redactx",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class MoneyToolkitAdapter:
+    """M7 Authorization-Gated Money-Making Bug Bounty Toolkit Adapter (8 tools + OWASP ZAP)."""
+
+    SCANNER_NAME = "RFCHunt-MoneyToolkit"
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        host: str | None = None,
+        authorized: bool = False,
+        tools: Sequence[str] | None = None,
+        scan_profile: str = "general",
+        reports_dir: Path | None = None,
+        zap_intensity: str = "intense",
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if not str(host or "").strip():
+            return {
+                "tool_id": "money_toolkit",
+                "scanner": cls.SCANNER_NAME,
+                "status": "skipped:no_live_target",
+                "mode": "host_required",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        if not authorized:
+            return {
+                "tool_id": "money_toolkit",
+                "scanner": cls.SCANNER_NAME,
+                "status": "skipped:authorization_required",
+                "mode": "auth_required",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        try:
+            from engine.money_toolkit_wrappers import run_money_toolkit
+
+            _m7_alias = {
+                "delta_recon": "delta_recon_suite",
+                "api_fuzz": "api_route_param_fuzz",
+                "mobile_frida": "mobile_frida_guard",
+                "origin_infra": "origin_infra_search",
+                "playwright_dom": "headless_dom_postmessage",
+            }
+            mapped_tools = [_m7_alias.get(str(t), str(t)) for t in (tools or ())] or None
+            res = run_money_toolkit(
+                target=host or target_path,
+                tools=mapped_tools,
+                authorized=True,
+                scan_profile=scan_profile,
+                out_dir=(Path(reports_dir) / "money_toolkit") if reports_dir else None,
+                zap_intensity=zap_intensity,
+            )
+            findings = list((res or {}).get("findings") or []) if isinstance(res, dict) else []
+            return {
+                "tool_id": "money_toolkit",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "authorized_live_dast",
+                "toolkit_result": res,
+                "orchestration_stages": dict((res or {}).get("orchestration_stages") or {}) if isinstance(res, dict) else {},
+                "tool_isolation_summary": dict((res or {}).get("tool_isolation_summary") or {}) if isinstance(res, dict) else {},
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
+            return {
+                "tool_id": "money_toolkit",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "authorized_live_dast",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
 class ScannerRegistry:
     """Declarative registry of ALL RFCHunt & OSS native scanners composable in `--all` and `--ensemble` (no tool left behind)."""
 
@@ -3761,6 +4168,19 @@ class ScannerRegistry:
         RegisteredScanner("pyrit_eval", "Microsoft PyRIT Defensive Eval (Loopback Opt-In)", "MIT", "llm_safety_eval", False),
         RegisteredScanner("strix", "Strix Autonomous Security Agent (Docker + Resource-Gated Opt-In)", "Apache-2.0", "autonomous_agent_dast", False),
         RegisteredScanner("droid_llm_hunter", "Conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter Android APK/Manifest)", "MIT", "android_mobile_sast", False),
+        RegisteredScanner("semantic_boundaries", "M1 Generalized Multi-Language Semantic & Trust-Boundary Detector", "Apache-2.0", "semantic_sast", True),
+        RegisteredScanner("graphql_openapi_authz", "M4 GraphQL/OpenAPI Schema Auth & Two-Account BOLA HAR Differ", "Apache-2.0", "api_authz", True),
+        RegisteredScanner("js_bundle_delta", "M4 JS Bundle AST Diff & Secret/Endpoint Monitor", "Apache-2.0", "js_delta", True),
+        RegisteredScanner("phi_three_engine", "M5 Three-Engine HIPAA Safe Harbor PHI/PII Detector (Presidio + GLiNER + RedactX)", "Apache-2.0", "phi_privacy", True),
+        RegisteredScanner("money_toolkit", "M7 8-Tool Money-Making Bug Bounty Toolkit + OWASP ZAP (Authorized Host Only)", "Apache-2.0", "live_bounty_dast", False),
+        RegisteredScanner("owasp_zap", "M7 OWASP ZAP Autorun/Daemon DAST Scanner (Authorized + Resource-Gated)", "Apache-2.0", "live_bounty_dast", False),
+        RegisteredScanner("interactsh_client", "M7 ProjectDiscovery Interactsh OOB Callback Verifier (Authorized Only)", "MIT", "live_bounty_dast", False),
+        RegisteredScanner("delta_recon", "M7 Live Subdomain/Endpoint Delta Recon Suite (Authorized Only)", "MIT", "live_bounty_dast", False),
+        RegisteredScanner("api_fuzz", "M7 Schemathesis API/OpenAPI/GraphQL Fuzzer (Authorized + Resource-Gated)", "MIT", "live_bounty_dast", False),
+        RegisteredScanner("h2_single_packet", "M7 HTTP/2 Single-Packet Race Prober (Authorized Only)", "Apache-2.0", "live_bounty_dast", False),
+        RegisteredScanner("mobile_frida", "M7 Frida/Objection Dynamic Mobile Guard (Authorized Only)", "Apache-2.0", "mobile_dast", False),
+        RegisteredScanner("origin_infra", "M7 Origin IP & Cloud Dangling Asset Passive Verifier (Authorized Only)", "Apache-2.0", "live_bounty_dast", False),
+        RegisteredScanner("playwright_dom", "M7 Playwright Headless DOM XSS & postMessage Verifier (Authorized + Resource-Gated)", "Apache-2.0", "live_bounty_dast", False),
     )
 
     def __init__(self) -> None:
@@ -3833,7 +4253,12 @@ class EnsembleConsensusEngine:
             scanner = str(item.get("scanner") or "RFCHunt")
             sev = _normalize_severity(item.get("severity"), "MEDIUM")
             cwe = str(item.get("cwe") or item.get("cwe_id") or "CWE-20").strip().upper()
-            fpath = str(item.get("file_path") or item.get("file") or target_root)
+            raw_fp_in = str(item.get("file_path") or item.get("file") or "").strip()
+            if raw_fp_in:
+                fpath = raw_fp_in
+            else:
+                raw_target_in = str(item.get("target") or item.get("url") or item.get("endpoint") or "").strip()
+                fpath = raw_target_in if raw_target_in else target_root
             try:
                 line_no = max(1, int(item.get("line_number") or item.get("line") or 1))
             except (TypeError, ValueError):
@@ -3886,11 +4311,28 @@ class EnsembleConsensusEngine:
             proximity_clusters.append((rel_fp, cwe, cur_group))
 
         clusters_out: list[dict[str, Any]] = []
+        _ep_order = {
+            "REFUTED": 0,
+            "UNRESOLVED": 1,
+            "LLM_HEURISTIC": 1,
+            "PROVEN_STATIC_INVARIANT": 2,
+            "PROVEN_RUNTIME": 3,
+        }
         for c_idx, (rel_fp, cwe, member_indices) in enumerate(proximity_clusters, start=1):
             cid = f"CLUSTER-{c_idx:04d}"
-            scanners = sorted({preserved[i]["scanner"] for i in member_indices})
+            active_indices = [
+                i
+                for i in member_indices
+                if str(preserved[i].get("epistemic_status") or "").upper() != "REFUTED"
+                and str(preserved[i].get("evidence_lane") or "").upper() != "REFUTED"
+            ]
+            refuted_indices = [i for i in member_indices if i not in active_indices]
+            eval_indices = active_indices if active_indices else member_indices
+
+            scanners = sorted({preserved[i]["scanner"] for i in eval_indices})
+            refuted_scanners = sorted({preserved[i]["scanner"] for i in refuted_indices})
             corroboration_count = len(scanners)
-            lanes = {preserved[i]["evidence_lane"] for i in member_indices}
+            lanes = {preserved[i]["evidence_lane"] for i in eval_indices}
             has_verified = "VERIFIED_EXPLOIT" in lanes
             has_static = "DETERMINISTIC_STATIC" in lanes
 
@@ -3903,11 +4345,30 @@ class EnsembleConsensusEngine:
             else:
                 conf = "ANALYST_REVIEW"
 
-            top_sev_score = max(_SEVERITY_WEIGHT.get(preserved[i]["severity"], 20) for i in member_indices)
+            top_sev_score = max(_SEVERITY_WEIGHT.get(preserved[i]["severity"], 20) for i in eval_indices)
             corroboration_bonus = min(15, (corroboration_count - 1) * 8)
             cwe_bonus = 5 if cwe in _HIGH_RISK_CWES else 0
             lane_adj = 5 if has_verified else (0 if has_static else -12)
             priority = max(1, min(100, top_sev_score + corroboration_bonus + cwe_bonus + lane_adj))
+
+            strongest_ep = max(
+                (str(preserved[i].get("epistemic_status") or "UNRESOLVED").upper() for i in eval_indices),
+                key=lambda s: _ep_order.get(s, 1),
+            )
+            non_negation_proof = {
+                "active_scanners": scanners,
+                "refuted_scanners": refuted_scanners,
+                "strongest_epistemic_status": strongest_ep,
+                "negated_count": 0,
+            }
+            refuted_siblings = [
+                {
+                    "ensemble_finding_id": preserved[i]["ensemble_finding_id"],
+                    "scanner": preserved[i]["scanner"],
+                    "rule_id": preserved[i]["rule_id"],
+                }
+                for i in refuted_indices
+            ]
 
             member_ids = [preserved[i]["ensemble_finding_id"] for i in member_indices]
             min_line = min(int(preserved[i]["line_number"]) for i in member_indices)
@@ -3918,6 +4379,9 @@ class EnsembleConsensusEngine:
                 preserved[i]["corroboration_count"] = corroboration_count
                 preserved[i]["ensemble_confidence"] = conf
                 preserved[i]["priority_score"] = priority
+                preserved[i]["non_negation_proof"] = dict(non_negation_proof)
+                if refuted_siblings:
+                    preserved[i]["refuted_siblings"] = list(refuted_siblings)
 
             clusters_out.append({
                 "consensus_cluster_id": cid,
@@ -3930,6 +4394,8 @@ class EnsembleConsensusEngine:
                 "priority_score": priority,
                 "constituent_finding_ids": member_ids,
                 "constituent_count": len(member_ids),
+                "refuted_siblings": refuted_siblings,
+                "non_negation_proof": non_negation_proof,
             })
 
         clusters_out.sort(key=lambda c: (-int(c["priority_score"]), -int(c["corroboration_count"]), c["consensus_cluster_id"]))
@@ -4043,26 +4509,40 @@ ENGINE_WEIGHTS: dict[str, float] = {
     "lean4": 0.95,
     "linux_poc": 0.95,
     "z3_formal": 0.92,
+    "interactsh_client": 0.92,
     "trufflehog": 0.90,
+    "h2_single_packet": 0.90,
+    "playwright_dom": 0.88,
     "zizmor": 0.86,
+    "mobile_frida": 0.86,
+    "phi_three_engine": 0.86,
+    "owasp_zap": 0.85,
+    "money_toolkit": 0.85,
     "api_jwt_sdjwt": 0.84,
+    "dalfox": 0.84,
+    "semantic_boundaries": 0.84,
+    "graphql_openapi_authz": 0.84,
     "actionlint": 0.82,
     "parity_auditor": 0.82,
+    "api_fuzz": 0.82,
     "gha_agent": 0.80,
     "mobile_mobsf": 0.78,
+    "delta_recon": 0.78,
+    "js_bundle_delta": 0.78,
     "ai_infra_guard": 0.76,
+    "origin_infra": 0.76,
+    "pe_magika": 0.74,
     "js_bundle": 0.72,
     "raptor": 0.72,
-    "mantis": 0.68,
-    "aiscan": 0.65,
-    "web_llm": 0.66,
     "atlas_llm": 0.70,
+    "rea": 0.70,
+    "mantis": 0.68,
+    "smuggling": 0.68,
+    "web_llm": 0.66,
+    "aiscan": 0.65,
     "gha_llm": 0.65,
     "artex": 0.64,
-    "pe_magika": 0.74,
-    "rea": 0.70,
     "slicer": 0.62,
-    "smuggling": 0.68,
 }
 
 # Disposition priority order (lower number = higher priority in final report)
@@ -4874,9 +5354,16 @@ class EnsembleConsensusVoter:
 
         clusters: list[EnsembleCluster] = []
         for fp, members in grouped.items():
-            # Determine deterministic / Lean 4 witness presence and LLM dissent
+            # Determine deterministic / non-LLM independent witness presence and LLM dissent
+            _protected_non_llm = frozenset({
+                "lean4", "linux_poc", "z3_formal", "trufflehog", "zizmor", "actionlint",
+                "api_jwt_sdjwt", "parity_auditor", "pe_magika", "semantic_boundaries",
+                "phi_three_engine", "graphql_openapi_authz", "js_bundle_delta",
+                "owasp_zap", "interactsh_client", "h2_single_packet", "playwright_dom",
+                "dalfox", "delta_recon", "api_fuzz", "mobile_frida", "origin_infra", "money_toolkit",
+            })
             has_deterministic_confirmed = any(
-                (m.deterministic or m.engine.lower() in ("lean4", "linux_poc")) and m.confirmed
+                (m.deterministic or m.engine.lower() in _protected_non_llm) and m.confirmed
                 for m in members
             )
             lean_verified = any(m.engine.lower() == "lean4" and m.confirmed for m in members)
@@ -4925,15 +5412,22 @@ class EnsembleConsensusVoter:
                     poc_target_os = "linux"
 
             req_os = next((m.target_os_required for m in members if m.target_os_required), "")
-            tm_verdict = evaluate_vendor_threat_model(
-                title=primary.title,
-                summary=" ".join(m.summary for m in members if m.summary),
-                file_path=primary.file_path,
-                program=self.program,
-                poc_verified=poc_verified,
-                poc_target_os=poc_target_os,
-                target_os_required=req_os,
-            )
+            # Evaluate threat-model PER confirmed member so Tool B's noise/example phrasing never negates Tool A!
+            tm_pool = [m for m in members if m.confirmed] or list(members)
+            tm_verdicts = [
+                evaluate_vendor_threat_model(
+                    title=m.title,
+                    summary=m.summary or "",
+                    file_path=m.file_path,
+                    program=self.program,
+                    poc_verified=bool(poc_verified or _coerce_strict_bool(getattr(m, "poc_verified", False))),
+                    poc_target_os=poc_target_os,
+                    target_os_required=m.target_os_required or req_os,
+                )
+                for m in tm_pool
+            ]
+            passing_tm = [v for v in tm_verdicts if v.passed]
+            tm_verdict = passing_tm[0] if passing_tm else tm_verdicts[0]
 
             # Production noise check (preserves Lean 4 deterministic confirmations and poc_verified=True)
             try:
@@ -5680,6 +6174,11 @@ class EnsembleOrchestrator:
         use_native_binaries: bool | None = None,
         scan_profile: str = "general",
         policy_text: str = "",
+        host: str | None = None,
+        har_path: str | None = None,
+        enable_money_toolkit: bool = False,
+        money_tools: Sequence[str] | None = None,
+        zap_intensity: str = "intense",
     ) -> dict[str, Any]:
         """Executes all enabled native & local defensive tools in bounded parallel."""
         t0 = time.monotonic()
@@ -5693,6 +6192,14 @@ class EnsembleOrchestrator:
 
                 prov = ToolProvisioner(on_trace=self.on_trace)
                 prov_ids = ["aiscan", "trivy", "trufflehog", "infisical", "semgrep", "bumblebee", "cloudflare_audit_skill"]
+                try:
+                    from engine.tool_provisioner import MONEY_TOOLKIT_TOOL_IDS
+
+                    for m7_id in MONEY_TOOLKIT_TOOL_IDS:
+                        if m7_id not in prov_ids:
+                            prov_ids.append(m7_id)
+                except (ImportError, AttributeError, TypeError) as exc:
+                    logger.debug("M7 money toolkit provisioning discovery skipped: %s", exc)
                 # Resource-conditional Docker & Strix auto-provisioning on hosts with sufficient RAM/CPU/disk
                 docker_budget = evaluate_resource_budget("docker_runtime", target_path=target_path)
                 if docker_budget["eligible"] and enable_strix:
@@ -5729,6 +6236,10 @@ class EnsembleOrchestrator:
             enable_droid_llm_hunter=enable_droid_llm_hunter,
             apk_path=apk_path,
             android_package=android_package,
+            host=host,
+            authorized=authorized,
+            enable_money_toolkit=enable_money_toolkit,
+            scan_profile=scan_profile,
         )
 
         enabled_ids = {s["tool_id"] for s in plan["scheduled_scanners"] if s["enabled"]}
@@ -5821,6 +6332,78 @@ class EnsembleOrchestrator:
                 offline=is_offline,
                 auto_install=bool(auto_install and not is_offline),
             )
+        if "semantic_boundaries" in enabled_ids:
+            tasks["semantic_boundaries"] = lambda: SemanticBoundaryAdapter.run(
+                target_path,
+                scan_profile=scan_profile,
+            )
+        if "graphql_openapi_authz" in enabled_ids:
+            tasks["graphql_openapi_authz"] = lambda: GraphQLOpenAPIAuthzAdapter.run(
+                target_path,
+                har_path=har_path,
+                scan_profile=scan_profile,
+            )
+        if "js_bundle_delta" in enabled_ids:
+            tasks["js_bundle_delta"] = lambda: JSBundleDeltaAdapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+            )
+        if "phi_three_engine" in enabled_ids:
+            tasks["phi_three_engine"] = lambda: PhiThreeEngineAdapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+                scan_profile=scan_profile,
+            )
+        _m7_adapter_alias = {
+            "delta_recon": "delta_recon_suite",
+            "api_fuzz": "api_route_param_fuzz",
+            "mobile_frida": "mobile_frida_guard",
+            "origin_infra": "origin_infra_search",
+            "playwright_dom": "headless_dom_postmessage",
+        }
+        if "money_toolkit" in enabled_ids:
+            tasks["money_toolkit"] = lambda: MoneyToolkitAdapter.run(
+                target_path,
+                host=host,
+                authorized=authorized,
+                tools=money_tools,
+                scan_profile=scan_profile,
+                reports_dir=self.reports_dir,
+                zap_intensity=zap_intensity,
+            )
+        else:
+            _req_m7_norm = (
+                {
+                    _m7_adapter_alias.get(str(t).strip(), str(t).strip())
+                    for t in money_tools
+                    if str(t).strip()
+                }
+                if money_tools
+                else None
+            )
+            for _m7_adapter_id in (
+                "owasp_zap",
+                "interactsh_client",
+                "delta_recon",
+                "api_fuzz",
+                "h2_single_packet",
+                "mobile_frida",
+                "origin_infra",
+                "playwright_dom",
+            ):
+                if _m7_adapter_id in enabled_ids:
+                    _mapped_m7 = _m7_adapter_alias.get(_m7_adapter_id, _m7_adapter_id)
+                    if _req_m7_norm is not None and _mapped_m7 not in _req_m7_norm and _m7_adapter_id not in _req_m7_norm:
+                        continue
+                    tasks[_m7_adapter_id] = (lambda _tid=_m7_adapter_id: MoneyToolkitAdapter.run(
+                        target_path,
+                        host=host,
+                        authorized=authorized,
+                        tools=[_tid],
+                        scan_profile=scan_profile,
+                        reports_dir=self.reports_dir,
+                        zap_intensity=zap_intensity,
+                    ))
 
         for s_entry in plan["scheduled_scanners"]:
             tid = s_entry["tool_id"]
@@ -6242,6 +6825,11 @@ class EnsembleOrchestrator:
         program_meta: dict[str, Any] | None = None,
         policy_text: str = "",
         _skip_pre_hunt_rl_sync: bool = False,
+        host: str | None = None,
+        har_path: str | None = None,
+        enable_money_toolkit: bool = False,
+        money_tools: Sequence[str] | None = None,
+        zap_intensity: str = "intense",
     ) -> dict[str, Any]:
         """Runs the complete standalone `--ensemble` workflow wrapping all native binaries with zero findings dropped."""
         from engine.scan_accuracy_gate import (
@@ -6285,6 +6873,11 @@ class EnsembleOrchestrator:
             use_native_binaries=use_native_binaries,
             scan_profile=effective_scan_profile,
             policy_text=policy_text,
+            host=host,
+            har_path=har_path,
+            enable_money_toolkit=enable_money_toolkit,
+            money_tools=money_tools,
+            zap_intensity=zap_intensity,
         )
         finalized = self.finalize_lossless_artifacts(
             all_raw_findings=run_res.get("findings") or [],
@@ -6913,6 +7506,27 @@ class EnsembleOrchestrator:
                 },
             )
 
+        def _run_semantic_boundaries() -> tuple[str, list[EngineFinding], dict[str, Any]]:
+            if not root.is_dir():
+                return ("semantic_boundaries", [], {"status": "skipped_non_dir"})
+            res = SemanticBoundaryAdapter.run(str(root), scan_profile="general")
+            out = [_finding_from_dict(item, default_engine="semantic_boundaries") for item in (res.get("findings") or ())]
+            return ("semantic_boundaries", out, {"status": res.get("status", "completed"), "findings": len(out)})
+
+        def _run_graphql_openapi() -> tuple[str, list[EngineFinding], dict[str, Any]]:
+            if not root.is_dir():
+                return ("graphql_openapi_authz", [], {"status": "skipped_non_dir"})
+            res = GraphQLOpenAPIAuthzAdapter.run(str(root), scan_profile="general")
+            out = [_finding_from_dict(item, default_engine="graphql_openapi_authz") for item in (res.get("findings") or ())]
+            return ("graphql_openapi_authz", out, {"status": res.get("status", "completed"), "findings": len(out)})
+
+        def _run_phi_three_engine() -> tuple[str, list[EngineFinding], dict[str, Any]]:
+            if not root.is_dir():
+                return ("phi_three_engine", [], {"status": "skipped_non_dir"})
+            res = PhiThreeEngineAdapter.run(str(root), scan_profile="general")
+            out = [_finding_from_dict(item, default_engine="phi_three_engine") for item in (res.get("findings") or ())]
+            return ("phi_three_engine", out, {"status": res.get("status", "completed"), "findings": len(out)})
+
         tasks = [_run_zizmor, _run_actionlint, _run_gha_agent_auditor]
         if not gha_only:
             tasks.extend(
@@ -6928,6 +7542,9 @@ class EnsembleOrchestrator:
                     _run_parity_auditor,
                     _run_z3_formal,
                     _run_js_bundle_analyzer,
+                    _run_semantic_boundaries,
+                    _run_graphql_openapi,
+                    _run_phi_three_engine,
                 ]
             )
 
@@ -8862,12 +9479,16 @@ __all__ = [
     "EnsembleOrchestrator",
     "EnsembleReport",
     "EnsembleWhiteboard",
+    "GraphQLOpenAPIAuthzAdapter",
     "InfisicalScanAdapter",
     "IntelligentEnsemblePlanner",
+    "JSBundleDeltaAdapter",
     "Lean4FormalVerifierAdapter",
     "LocalDiffSecurityReviewer",
     "MantisNativeAdapter",
+    "MoneyToolkitAdapter",
     "PhiNativeAdapter",
+    "PhiThreeEngineAdapter",
     "PqcCbomNativeAdapter",
     "ProjectDiscoveryHostNativeAdapter",
     "PyritDefensiveEvalAdapter",
@@ -8878,6 +9499,7 @@ __all__ = [
     "RuntimeCapabilities",
     "RuntimeCapabilityProbe",
     "ScannerRegistry",
+    "SemanticBoundaryAdapter",
     "SemgrepNativeAdapter",
     "SharedWhiteboard",
     "SkillSpectorAdapter",

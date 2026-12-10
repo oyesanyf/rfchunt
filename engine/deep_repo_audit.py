@@ -1234,6 +1234,27 @@ def run_trust_boundary_review(
     arxiv_findings: List[Dict[str, Any]] = []
     l30d_summary: Dict[str, Any] = {"status": "skipped_diff_fast_pass" if diff_scoped else "disabled", "findings_count": 0}
     l30d_findings: List[Dict[str, Any]] = []
+    sem_summary: Dict[str, Any] = {"status": "disabled", "findings_count": 0}
+    sem_findings: List[Dict[str, Any]] = []
+
+    try:
+        from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+        sem_res = scan_repository_semantic_boundaries(
+            root,
+            target_files=target_files if diff_scoped else None,
+            scan_profile=scan_profile,
+        )
+        sem_findings = list(sem_res.get("findings") or [])
+        sem_summary = {
+            "status": sem_res.get("status", "completed"),
+            "files_scanned": sem_res.get("files_scanned", 0),
+            "routes_discovered": sem_res.get("routes_discovered", 0),
+            "findings_count": len(sem_findings),
+            "findings_by_family": sem_res.get("findings_by_family", {}),
+        }
+    except Exception as exc:
+        sem_summary = {"status": "error", "error": str(exc), "findings_count": 0}
     if not diff_scoped:
         try:
             cg_slicer = CallGraphSlicer(max_depth=6, max_slices=20)
@@ -1327,7 +1348,7 @@ def run_trust_boundary_review(
         (str(d.get("rule_id")), str(d.get("file_path", "")).replace("\\", "/").lower(), int(d.get("line_number") or 0))
         for d in serialized_findings
     }
-    for extra_f in [*vi_findings, *arxiv_findings, *l30d_findings]:
+    for extra_f in [*vi_findings, *arxiv_findings, *l30d_findings, *sem_findings]:
         v_key = (
             str(extra_f.get("rule_id")),
             str(extra_f.get("file_path", "")).replace("\\", "/").lower(),
@@ -1375,6 +1396,7 @@ def run_trust_boundary_review(
         "verification_inversion": vi_summary,
         "arxiv_research_detectors": arxiv_summary,
         "last30days_security_skills": l30d_summary,
+        "semantic_boundaries": sem_summary,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
     }
 

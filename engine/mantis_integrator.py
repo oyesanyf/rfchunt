@@ -4509,6 +4509,9 @@ def run_unified_all_scans(
     enable_pe_audit: bool = True,
     pe_include_host_audit: bool = False,
     pe_include_yara: bool = True,
+    enable_money_toolkit: bool = False,
+    money_tools: Optional[Sequence[str]] = None,
+    zap_intensity: str = "intense",
     workspace_root: Optional[Union[str, Path]] = None,
     confine_reports_to_workspace_root: bool = True,
 ) -> Dict[str, Any]:
@@ -5287,6 +5290,11 @@ def run_unified_all_scans(
                     use_native_binaries=not (offline_or_ci or _approval_deny or in_test_env or (enable_external_scanners is False)),
                     scan_profile=effective_scan_profile,
                     policy_text=policy_text,
+                    host=clean_host if has_remote else None,
+                    har_path=har_path or import_har,
+                    enable_money_toolkit=bool(enable_money_toolkit),
+                    money_tools=money_tools,
+                    zap_intensity=zap_intensity,
                 )
             except Exception as exc:
                 return {"status": "error", "error": str(exc), "runtime_capabilities": {}, "planner": {}, "scanners": {}, "total_findings": 0, "findings": []}
@@ -5365,11 +5373,13 @@ def run_unified_all_scans(
                     gliner_model=phi_model,
                     enable_ml=bool(phi_enable_ml) and not offline_or_ci,
                     enable_presidio=bool(phi_enable_ml) and not offline_or_ci,
+                    scan_profile=effective_scan_profile,
                 )
                 return scanner.scan_repository(
                     scan_root,
                     output_dir=str(out_dir),
                     write_redacted_copies=bool(phi_redact),
+                    scan_profile=effective_scan_profile,
                 )
             except Exception as exc:
                 return {"status": "error", "zero_leakage_enforced": True, "total_findings": 0, "findings": [], "error": str(exc)}

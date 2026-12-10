@@ -108,6 +108,11 @@ ALL_MODES = [
     "pe-audit", "pe_audit", "pe-dotnet", "pe_dotnet",
     "fast-ooda", "fast_ooda", "autonomous-hunt", "autonomous_hunt",
     "autoresearch",
+    "semantic-audit", "semantic_audit",
+    "js-delta", "js_delta",
+    "authz-diff", "authz_diff",
+    "graphql-audit", "graphql_audit",
+    "money-toolkit", "money_toolkit",
 ]
 
 
@@ -912,6 +917,17 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--no-live-job-object", dest="no_live_job_object", action="store_true", default=False, help="Skip live Win32 JobObject child-process termination test during `replicator-harness`")
     parser.add_argument("--formal", "--formal-verify", "--lean", "--lean4", "--z3", dest="enable_formal_flag", action="store_true", default=False, help="Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder")
     parser.add_argument("--stride", "--threat-model", dest="enable_stride_flag", action="store_true", default=False, help="Run standalone Dynamic STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees report on --folder")
+    parser.add_argument("--semantic-audit", dest="enable_semantic_audit", action="store_true", default=False, help="Run M1 generalized multi-language semantic & trust-boundary audit (Python, Go, Rust, Ruby, Java, PHP, C#, JS/TS) on --folder")
+    parser.add_argument("--js-delta", dest="enable_js_delta", action="store_true", default=False, help="Run M4 JS bundle beautifier, endpoint extractor & AST delta monitor on --folder")
+    parser.add_argument("--authz-diff", dest="enable_authz_diff", action="store_true", default=False, help="Run M4 Two-Account BOLA/IDOR differential replay & HAR authorization audit (uses --har and --auth-profile)")
+    parser.add_argument("--graphql-audit", dest="enable_graphql_audit", action="store_true", default=False, help="Run M4 GraphQL & OpenAPI schema authorization audit on --folder")
+    parser.add_argument("--money-toolkit", "--enable-money-toolkit", dest="enable_money_toolkit", action="store_true", default=False, help="Run M7 8-tool bug bounty toolkit & OWASP ZAP stage on authorized --host")
+    parser.add_argument("--zap-proxy", dest="zap_proxy", type=str, default=None, help="Optional OWASP ZAP daemon proxy/API URL (e.g. http://127.0.0.1:8080)")
+    parser.add_argument("--interactsh", dest="enable_interactsh", action="store_true", default=False, help="Include Interactsh OOB callback verifier in --money-toolkit (requires --authorized)")
+    parser.add_argument("--h2-race", dest="enable_h2_race", action="store_true", default=False, help="Include HTTP/2 single-packet race condition prober in --money-toolkit (requires --authorized)")
+    parser.add_argument("--mobile-frida", dest="enable_mobile_frida", action="store_true", default=False, help="Include Frida/Objection dynamic mobile inspection wrapper in --money-toolkit")
+    parser.add_argument("--dom-xss", dest="enable_dom_xss", action="store_true", default=False, help="Include Playwright headless DOM XSS & postMessage verifier in --money-toolkit")
+    parser.add_argument("--zap-intensity", dest="zap_intensity", choices=["baseline", "passive", "full", "intense"], default="intense", help="OWASP ZAP scan intensity mode (baseline|passive|full|intense; default: intense)")
     parser.add_argument("--diff-review", dest="enable_diff_review", action="store_true", default=False, help="Opt-in git diff security review (Claude CLI / local Ollama MIT rubric)")
     parser.add_argument("--codex-review", dest="enable_codex_review", action="store_true", default=False, help="Opt-in OpenAI Codex / OpenAI-compatible security review adapter")
     parser.add_argument("--pyrit-eval", dest="enable_pyrit_eval", action="store_true", default=False, help="Opt-in defensive loopback/local LLM prompt-safety evaluation hook (MIT PyRIT)")
@@ -1621,7 +1637,7 @@ def _normalize_all_positional_target(
             break
         if tok.startswith("-"):
             opt_key = tok.split("=", 1)[0]
-            if opt_key in ("--all", "--run-all", "--all-scans", "--hunt", "--fast-ooda", "--ensemble", "--essemble", "--essample", "--swarm", "--stride"):
+            if opt_key in ("--all", "--run-all", "--all-scans", "--hunt", "--fast-ooda", "--ensemble", "--essemble", "--essample", "--swarm", "--stride", "--semantic-audit", "--js-delta", "--authz-diff", "--graphql-audit", "--money-toolkit"):
                 has_all_flag = True
             elif opt_key == "--mode":
                 if "=" in tok:

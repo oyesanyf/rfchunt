@@ -31,7 +31,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -623,6 +623,157 @@ class DraftSubmitTrackerDB:
         return out
 
 
+_NON_SUBMITTABLE_LOCAL_STATES = frozenset(
+    {
+        "needs_live_poc",
+        "hardening_pr_only",
+        "informative_prevented",
+        "duplicate_risk_hold",
+        "do_not_submit",
+    }
+)
+
+
+def evaluate_local_staged_draft_readiness(
+    drafts: Sequence[Any],
+    *,
+    require_runtime_poc: bool = True,
+    verify_qa: bool = True,
+    repo_root: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates readiness of locally staged HackerOne drafts (`HackerOneReportDraft` or
+    `HackerOneTicketStore` ticket dicts), cleanly distinguishing:
+      - `CLEAN_READY_FOR_HUMAN_REVIEW` (`violation_count == 0`, `PROVEN_RUNTIME`, QA clean, `auto_submit=False`)
+      - `NEEDS_LIVE_POC` (`needs_live_poc`)
+      - `HARDENING_PR_ONLY` (`hardening_pr_only`)
+      - `INFORMATIVE_PREVENTED` (`informative_prevented`)
+      - `DUPLICATE_RISK_HOLD` (`duplicate_risk_hold`)
+      - `QA_BLOCKED`
+    Never blocks valid clean runtime-proven drafts and never auto-submits.
+    """
+    items: List[Dict[str, Any]] = []
+    clean_drafts: List[Dict[str, Any]] = []
+    counts = {
+        "clean_drafts_count": 0,
+        "needs_live_poc_count": 0,
+        "hardening_pr_only_count": 0,
+        "informative_prevented_count": 0,
+        "duplicate_risk_hold_count": 0,
+        "qa_blocked_count": 0,
+    }
+
+    for raw in drafts or ():
+        if isinstance(raw, dict):
+            get = raw.get
+        else:
+            get = lambda k, default=None: getattr(raw, k, default)
+
+        draft_id = str(get("draft_id") or get("id") or "")
+        program = str(get("program_handle") or get("program") or "")
+        title = str(get("title") or "")
+        body = str(get("vulnerability_information") or get("body") or "")
+        impact = str(get("impact") or "")
+        ep = str(get("epistemic_status") or "").strip().upper()
+        st = str(get("state") or get("target_ticket_state") or "").strip().lower()
+        route = str(get("recommended_route") or "").strip().lower()
+        poe_lvl = int(get("poe_level") or 0)
+        poc_rt = bool(get("poc_verified_runtime", False))
+        raw_vc = get("submission_violation_count")
+        vc = int(raw_vc) if raw_vc is not None else None
+        raw_can = get("submission_eligible")
+
+        if st == "informative_prevented" or ep == "REFUTED":
+            bucket = "INFORMATIVE_PREVENTED"
+            counts["informative_prevented_count"] += 1
+            can_submit = False
+            reason = f"refuted_or_informative ({st or ep})"
+        elif st == "hardening_pr_only" or route in ("github_pr", "hardening_pr_only"):
+            bucket = "HARDENING_PR_ONLY"
+            counts["hardening_pr_only_count"] += 1
+            can_submit = False
+            reason = f"non_boundary_hardening ({st or route})"
+        elif st == "duplicate_risk_hold":
+            bucket = "DUPLICATE_RISK_HOLD"
+            counts["duplicate_risk_hold_count"] += 1
+            can_submit = False
+            reason = "duplicate_risk_hold"
+        else:
+            is_runtime_proven = bool(
+                ep == "PROVEN_RUNTIME" or (poc_rt and poe_lvl >= 3)
+            )
+            if (require_runtime_poc and not is_runtime_proven) or st == "needs_live_poc":
+                bucket = "NEEDS_LIVE_POC"
+                counts["needs_live_poc_count"] += 1
+                can_submit = False
+                reason = f"missing_live_runtime_poc (epistemic={ep or 'UNRESOLVED'}, poe_level={poe_lvl})"
+            elif vc is not None and vc > 0:
+                bucket = "NEEDS_LIVE_POC"
+                counts["needs_live_poc_count"] += 1
+                can_submit = False
+                reason = f"submission_violations={vc}"
+            elif raw_can is False and vc is None:
+                bucket = "NEEDS_LIVE_POC"
+                counts["needs_live_poc_count"] += 1
+                can_submit = False
+                reason = "submission_eligible_false"
+            else:
+                qa_defects: List[str] = []
+                if verify_qa and body:
+                    from engine.draft_qa_checker import audit_draft_text
+
+                    full_body = body if "## security impact" in body.lower() or not impact else f"{body}\n\n## Security Impact\n{impact}"
+                    qa_res = audit_draft_text(
+                        report_id=0,
+                        title=title,
+                        body=full_body,
+                        program=program,
+                        repo_root=repo_root,
+                    )
+                    qa_defects = [
+                        d.code
+                        for d in qa_res.defects
+                        if d.severity in ("CRITICAL", "HIGH") and not d.auto_fixable
+                    ]
+                if qa_defects:
+                    bucket = "QA_BLOCKED"
+                    counts["qa_blocked_count"] += 1
+                    can_submit = False
+                    reason = f"qa_blocking_defects:{','.join(sorted(set(qa_defects)))}"
+                else:
+                    bucket = "CLEAN_READY_FOR_HUMAN_REVIEW"
+                    counts["clean_drafts_count"] += 1
+                    can_submit = True
+                    reason = "clean_runtime_proven_zero_violations_human_review_only"
+
+        entry = {
+            "draft_id": draft_id,
+            "program_handle": program,
+            "title": title,
+            "readiness": bucket,
+            "can_submit": can_submit,
+            "auto_submit": False,
+            "staged_for_human_review": True,
+            "violation_count": 0 if can_submit else (vc if vc is not None else 1),
+            "epistemic_status": ep,
+            "state": st,
+            "reason": reason,
+        }
+        items.append(entry)
+        if can_submit:
+            clean_drafts.append(entry)
+
+    return {
+        "status": "completed",
+        "total_evaluated": len(items),
+        "auto_submitted": 0,
+        "staged_for_human_review_only": True,
+        **counts,
+        "clean_drafts": clean_drafts,
+        "items": items,
+    }
+
+
 def _priority_sort_key(d: TrackedDraft) -> Tuple[int, int, int, int]:
     """Lower tuple sorts first (highest priority first)."""
     tier_score = _TIER_SCORE.get(d.payout_tier.upper(), 10)
@@ -957,10 +1108,16 @@ class DraftSubmitChecker:
         recommended: List[Dict[str, Any]] = []
         if account_status == "CLEARED" and remaining_today > 0:
             # Prefer verified READY_TO_SUBMIT drafts; fall back to top priority drafts if probe-only cleared.
-            # Hard QA Phase gate: NEVER recommend any draft with an unresolved QA failure.
+            # Hard QA Phase & Local Readiness gate: NEVER recommend drafts with QA failures or non-submittable states.
             _qa_blocked = {"FAIL", "NEEDS_SOURCE_EDIT", "AUTO_FIXED_PENDING_PUSH"}
             pool = ready_drafts if ready_drafts else sorted(drafts, key=_priority_sort_key)
-            eligible_pool = [d for d in pool if str(d.qa_status or "UNCHECKED").upper() not in _qa_blocked]
+            eligible_pool = [
+                d
+                for d in pool
+                if str(d.qa_status or "UNCHECKED").upper() not in _qa_blocked
+                and str(d.substate or "").strip().lower() not in _NON_SUBMITTABLE_LOCAL_STATES
+                and str(d.state or "").strip().lower() not in _NON_SUBMITTABLE_LOCAL_STATES
+            ]
             for d in eligible_pool[:remaining_today]:
                 recommended.append(
                     {
@@ -1008,3 +1165,18 @@ class DraftSubmitChecker:
             md_path.write_text(render_ready_markdown(summary, drafts), encoding="utf-8")
 
         return summary
+
+    def evaluate_local_drafts_readiness(
+        self,
+        drafts: Sequence[Any],
+        *,
+        require_runtime_poc: bool = True,
+        verify_qa: bool = True,
+        repo_root: Optional[Union[str, Path]] = None,
+    ) -> Dict[str, Any]:
+        return evaluate_local_staged_draft_readiness(
+            drafts,
+            require_runtime_poc=require_runtime_poc,
+            verify_qa=verify_qa,
+            repo_root=repo_root,
+        )

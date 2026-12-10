@@ -49,22 +49,78 @@ _NON_PROD_TOOLING_SEGMENTS = frozenset(
         "benchmark",
         "examples",
         "example",
+        "sample",
+        "samples",
+        "demo",
+        "demos",
+        "quickstart",
+        "quickstarts",
         "docs",
         "doc",
         "fixtures",
+        "fixture",
+        "__fixtures__",
         "testdata",
+        "test",
+        "tests",
         "__tests__",
         "__mocks__",
+        "mock",
+        "mocks",
         "unit_tests",
         "integration_tests",
+        "e2e",
+        "spec",
+        "specs",
         "generate",
         "codegen",
         "interop",
     }
 )
-_NON_PROD_TOOLING_SUBSTR_SEG_RX = re.compile(r"(?:^|[-_])(fuzz|fuzzing|bench|benching|benchmarks?)(?:$|[-_])", re.IGNORECASE)
+_NON_PROD_TOOLING_SUBSTR_SEG_RX = re.compile(
+    r"(?:^|[-_])(fuzz|fuzzing|bench|benching|benchmarks?|quickstart|quickstarts)(?:$|[-_])",
+    re.IGNORECASE,
+)
 _NON_PROD_FILE_RX = re.compile(
-    r"(^generate[-_].*[-_]tests?\.[A-Za-z0-9]+$|[-_](?:bench|benching|fuzz|fuzzer)\.[A-Za-z0-9]+$|^turmoil\.rs$)",
+    r"(^generate[-_].*[-_]tests?\.[A-Za-z0-9]+$|[-_](?:bench|benching|fuzz|fuzzer|test)\.[A-Za-z0-9]+$"
+    r"|^test_[^/]+\.py$|\.(?:spec|test)\.[A-Za-z0-9]+$|^turmoil\.rs$)",
+    re.IGNORECASE,
+)
+_LOCKFILE_ONLY_NAMES = frozenset(
+    {
+        "gemfile",
+        "gemfile.lock",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "npm-shrinkwrap.json",
+        "cargo.lock",
+        "poetry.lock",
+        "pipfile.lock",
+        "composer.lock",
+        "go.sum",
+        "uv.lock",
+    }
+)
+_CRYPTO_TLS_FFI_PATH_OR_CTX_RX = re.compile(
+    r"(?:s2n[-_]?tls|s2n[-_]?quic|\bs2n_[a-z0-9_]+|boringssl|openssl|aws[-_]?lc|libssl|libcrypto|"
+    r"(?:^|/)(?:tls|ssl|crypto|cipher|ffi|bindings?)(?:/|[-_])|tls[-_]?ffi|crypto[-_]?ffi)",
+    re.IGNORECASE,
+)
+_CRYPTO_TLS_FFI_STATIC_RULE_RX = re.compile(
+    r"(?:NON[-_]?CT|CWE-208|CWE-119|CWE-120|CWE-125|CWE-190|CWE-248|CWE-400|CWE-770|CWE-787|CWE-1284|"
+    r"UNBOUNDED[-_]?NUMERIC|BOUNDS|ALLOC|RUDRA|UNSAFE[-_]?RUST|CONSTANT[-_]?TIME|TIMING|FFI|PANIC)",
+    re.IGNORECASE,
+)
+_NETWORK_BOUNDARY_INGRESS_RX = re.compile(
+    r"(?:\b(?:http|https|fastapi|flask|django|express|axum|actix|gin|echo|router|endpoint|controller|"
+    r"handle_request|serve_http|untrusted_header|req\.body|req\.query|request\.headers)\b)",
+    re.IGNORECASE,
+)
+_TRADEOFF_DISCLAIMER_RX = re.compile(
+    r"(?:\b(?:by\s+design|intentional(?:ly)?|documented\s+(?:trade[- ]?off|limitation|behavior|exception)|"
+    r"known\s+limitation|non[- ]?goal|not\s+(?:a\s+)?security\s+boundary|threat\s+model\s+(?:excludes|note|assumption)|"
+    r"explicitly\s+documented|accepted\s+risk)\b)",
     re.IGNORECASE,
 )
 _DEV_CLI_PATH_RX = re.compile(r"(?:^|/)(?:cmds|cli)/dev/", re.IGNORECASE)
@@ -947,10 +1003,68 @@ def _strip_pytest_ancestors(parts: Sequence[str]) -> List[str]:
     out: List[str] = []
     for seg in parts:
         low = seg.lower()
-        if low.startswith("pytest-") or low in ("tmp", "temp", "appdata", "local"):
+        if low.startswith(("pytest-", "pytest_")) or low in ("tmp", "temp", "appdata", "local"):
             continue
         out.append(seg)
     return out
+
+
+def _compute_repo_relative_norm(
+    file_path: str,
+    *,
+    repo_path: Optional[Union[str, Path]] = None,
+    search_repos: Sequence[Union[str, Path]] = (),
+) -> Tuple[str, str, bool]:
+    """
+    Returns `(raw_norm_path, effective_norm_path, is_inside_repo)`.
+
+    When `file_path` is inside `repo_path` or `search_repos` (including Windows
+    `AppData\\Local\\Temp\\pytest_*` test directories), `effective_norm_path` is
+    stripped to the repo-relative path so ancestor host/temp directories never
+    trigger workstation-local or non-production path false rejections.
+    """
+    raw_norm = _norm_rel_path(file_path)
+    raw_clean = re.sub(r":\d+$", "", str(file_path or "").strip()).strip()
+    roots: List[Path] = []
+    if repo_path:
+        roots.append(Path(repo_path))
+    for sr in search_repos or ():
+        if sr:
+            roots.append(Path(sr))
+
+    if raw_clean and roots:
+        cand_p = Path(raw_clean)
+        if cand_p.is_absolute():
+            try:
+                cand_res = cand_p.resolve(strict=False)
+                for root in roots:
+                    try:
+                        root_res = Path(root).resolve(strict=False)
+                        if cand_res.is_relative_to(root_res):
+                            rel_s = str(cand_res.relative_to(root_res)).replace("\\", "/")
+                            if rel_s and rel_s != ".":
+                                return raw_norm, rel_s, True
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            # Normalized prefix fallback (handles differing case/symlinks)
+            raw_low = raw_norm.rstrip("/")
+            for root in roots:
+                root_norm = str(root).replace("\\", "/").strip().rstrip("/")
+                if root_norm and raw_low.lower().startswith(root_norm.lower() + "/"):
+                    rel_s = raw_norm[len(root_norm) + 1 :]
+                    if rel_s:
+                        return raw_norm, rel_s, True
+        else:
+            rel_s = raw_norm
+            while rel_s.startswith("./"):
+                rel_s = rel_s[2:]
+            rel_s = rel_s.lstrip("/")
+            if not raw_norm.startswith(("/", "~")):
+                return raw_norm, rel_s, True
+
+    return raw_norm, raw_norm, False
 
 
 def _resolve_source_file(
@@ -1212,6 +1326,121 @@ class DraftTriageResult:
         return asdict(self)
 
 
+def _analyze_crypto_tls_ffi_non_boundary(
+    lines: Optional[List[str]],
+    line_number: int,
+    norm_path: str,
+    rule_up: str,
+    cwe_up: str,
+    title_low: str,
+    evidence: str,
+    description: str,
+) -> Tuple[bool, str, str]:
+    """
+    Refutes generic C/C++/Rust crypto/TLS FFI static warnings (`s2n-tls`, `s2n-quic`,
+    boringssl/openssl wrappers, constant-time/allocation/bounds warnings lacking
+    untrusted-input reachability across a network/HTTP boundary).
+    """
+    low_p = norm_path.lower()
+    is_c_rust = low_p.endswith((".c", ".h", ".cpp", ".cc", ".hpp", ".rs"))
+    ctx_blob = "\n".join([norm_path, title_low, evidence[:600], description[:600]])
+    if not _CRYPTO_TLS_FFI_PATH_OR_CTX_RX.search(ctx_blob):
+        return False, "", ""
+    rule_blob = f"{rule_up} {cwe_up} {title_low}"
+    if not (is_c_rust or _CRYPTO_TLS_FFI_STATIC_RULE_RX.search(rule_blob)):
+        return False, "", ""
+
+    win_txt = ""
+    if lines:
+        idx = max(0, min(len(lines) - 1, int(line_number or 1) - 1))
+        win_txt = "\n".join(lines[max(0, idx - 12) : min(len(lines), idx + 13)])
+
+    combined_code_ctx = f"{win_txt}\n{evidence[:600]}\n{description[:600]}"
+    if _NETWORK_BOUNDARY_INGRESS_RX.search(combined_code_ctx):
+        return False, "", ""
+
+    if _CRYPTO_TLS_FFI_STATIC_RULE_RX.search(rule_blob) or any(
+        tok in ctx_blob.lower() for tok in ("s2n-tls", "s2n-quic", "s2n_", "boringssl", "openssl", "constant-time", "constant_time", "ffi")
+    ):
+        return (
+            True,
+            "crypto_tls_ffi_non_boundary_static_warning",
+            (
+                f"`{norm_path}:{line_number}` is a static C/C++/Rust crypto/TLS/FFI warning (`{rule_up or cwe_up}`) "
+                "lacking proven untrusted-input reachability across an external network boundary."
+            ),
+        )
+    return False, "", ""
+
+
+def _analyze_documented_security_tradeoff(
+    *,
+    repo_path: Optional[Union[str, Path]],
+    src_lines: Optional[List[str]],
+    line_number: int,
+    norm_path: str,
+    title: str,
+    evidence: str,
+    description: str,
+) -> Tuple[bool, str, str]:
+    """
+    Checks inline threat-model comments near `line_number` and `SECURITY.md` / threat model docs
+    for explicit documented security tradeoffs / non-goals matching the cited file or symbol.
+    """
+    candidates_tokens: set[str] = set()
+    base_name = Path(norm_path).name.lower()
+    if len(base_name) >= 4:
+        candidates_tokens.add(base_name)
+    for tok in re.findall(r"`([A-Za-z0-9_.:/-]{4,64})`", f"{title} {description} {evidence}"):
+        candidates_tokens.add(tok.lower())
+    for tok in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]{5,48})\b", title):
+        low = tok.lower()
+        if low not in {"security", "vulnerability", "warning", "static", "finding", "issue", "bypass", "missing"}:
+            candidates_tokens.add(low)
+
+    if src_lines:
+        idx = max(0, min(len(src_lines) - 1, int(line_number or 1) - 1))
+        win_txt = "\n".join(src_lines[max(0, idx - 15) : min(len(src_lines), idx + 10)])
+        m_inline = _TRADEOFF_DISCLAIMER_RX.search(win_txt)
+        if m_inline:
+            return (
+                True,
+                "explicitly_documented_security_tradeoff",
+                (
+                    f"`{norm_path}:{line_number}` is covered by an explicit inline threat-model / design tradeoff "
+                    f"disclaimer (`{m_inline.group(0)}`)."
+                ),
+            )
+
+    if repo_path is not None:
+        root = Path(repo_path)
+        for doc_rel in ("SECURITY.md", "docs/SECURITY.md", "THREAT_MODEL.md", "docs/THREAT_MODEL.md", "docs/threat-model.md"):
+            doc_p = root / doc_rel
+            if not doc_p.is_file():
+                continue
+            try:
+                if doc_p.stat().st_size > 128 * 1024:
+                    continue
+                doc_txt = doc_p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for para in re.split(r"\r?\n\s*\r?\n", doc_txt):
+                m_tr = _TRADEOFF_DISCLAIMER_RX.search(para)
+                if not m_tr:
+                    continue
+                para_low = para.lower()
+                if any(tok in para_low for tok in candidates_tokens):
+                    return (
+                        True,
+                        "explicitly_documented_security_tradeoff",
+                        (
+                            f"`{norm_path}:{line_number}` matches an explicitly documented security tradeoff / "
+                            f"non-goal in `{doc_rel}` (`{m_tr.group(0)}`)."
+                        ),
+                    )
+    return False, "", ""
+
+
 def triage_draft_candidate(
     *,
     draft_id: str,
@@ -1228,6 +1457,10 @@ def triage_draft_candidate(
     description: str = "",
     repo_path: Optional[Union[str, Path]] = None,
     search_repos: Sequence[Union[str, Path]] = (),
+    program_meta: Optional[Dict[str, Any]] = None,
+    policy_text: str = "",
+    proof_oracle: Optional[Dict[str, Any]] = None,
+    proof_oracle_status: str = "",
 ) -> DraftTriageResult:
     """
     Runs deterministic source-grounded autonomous triage on a draft candidate.
@@ -1239,9 +1472,15 @@ def triage_draft_candidate(
       - `PASSED_NEEDS_LIVE_POC` (`needs_live_poc`).
     """
     checks_run: List[str] = []
-    norm_path = _norm_rel_path(file_path)
+    raw_norm_path, norm_path, is_inside_repo = _compute_repo_relative_norm(
+        file_path,
+        repo_path=repo_path,
+        search_repos=search_repos,
+    )
     low_path = norm_path.lower()
-    path_parts = _strip_pytest_ancestors([p for p in norm_path.split("/") if p])
+    raw_low_path = raw_norm_path.lower()
+    split_parts = [p for p in norm_path.split("/") if p]
+    path_parts = split_parts if is_inside_repo else _strip_pytest_ancestors(split_parts)
     low_parts = [p.lower() for p in path_parts]
     filename = path_parts[-1] if path_parts else ""
     rule_up = str(rule_id or "").strip().upper()
@@ -1275,10 +1514,23 @@ def triage_draft_candidate(
 
     # 1. Host-local workstation/agent skill files (e.g., `PREFLIGHT-SKILL-UNSAFE` on `~/.gemini/config/plugins/.../SKILL.md`)
     checks_run.append("host_local_skill_and_osv_advisory_check")
+    has_ide_skill_path = (
+        any(tok in low_path for tok in ("/.gemini/", "/.antigravity/"))
+        or low_path.startswith((".gemini/", ".antigravity/"))
+        or any(tok in raw_low_path for tok in ("/.gemini/", "/.antigravity/"))
+    )
+    has_outside_appdata_path = (
+        not is_inside_repo
+        and (
+            "/appdata/roaming/" in raw_low_path
+            or ("/appdata/local/" in raw_low_path and "/appdata/local/temp/" not in raw_low_path)
+        )
+    )
     if (
         rule_up.startswith("PREFLIGHT-SKILL-")
         or "localskilldiscovery" in scanner_low
-        or any(tok in low_path for tok in ("/.gemini/", "/.antigravity/", "/appdata/roaming/", "/appdata/local/"))
+        or has_ide_skill_path
+        or has_outside_appdata_path
     ):
         return _reject(
             TRIAGE_VERDICT_REFUTED_FP,
@@ -1288,20 +1540,43 @@ def triage_draft_candidate(
         )
 
     # 1b. Already-published public OSV/GHSA/CVE lockfile advisories (guaranteed Duplicate / OOS on HackerOne)
+    is_lockfile_path = filename.lower() in _LOCKFILE_ONLY_NAMES
+    is_advisory_rule_or_scanner = (
+        rule_up.startswith(("OSV-", "GHSA-", "PYSEC-", "RUSTSEC-", "CVE-"))
+        or "preflightosvexactversioncve" in scanner_low
+        or ("trivy" in scanner_low and is_lockfile_path)
+        or (is_lockfile_path and any(tok in f"{rule_up} {title_low}" for tok in ("osv", "ghsa", "cve-", "advisory", "dependency", "outdated")))
+    )
     if (
         not (str(epistemic_status or "").strip().upper() == EpistemicStatus.PROVEN_RUNTIME.value and bool(submission_eligible))
-        and (
-            rule_up.startswith(("OSV-GHSA-", "OSV-CVE-", "OSV-PYSEC-", "OSV-RUSTSEC-", "OSV-GO-"))
-            or "preflightosvexactversioncve" in scanner_low
-        )
+        and is_advisory_rule_or_scanner
     ):
         return _reject(
             TRIAGE_VERDICT_HARDENING_ONLY,
             "hardening_pr_only",
             "known_public_osv_advisory_duplicate_risk",
             (
-                f"`{rule_id}` is an already-published public OSV/GHSA/CVE dependency advisory (`{norm_path}`), "
+                f"`{rule_id}` is an already-published public OSV/GHSA/CVE or lockfile dependency advisory (`{norm_path}`), "
                 "which is ineligible as a novel HackerOne vulnerability; route to a dependency-upgrade hardening PR."
+            ),
+        )
+
+    # 1b-bis. Dolev-Yao / ProofOracle refuted or explicitly REFUTED epistemic status
+    checks_run.append("proof_oracle_and_dolev_yao_refutation_check")
+    po_dict = proof_oracle if isinstance(proof_oracle, dict) else {}
+    po_st_norm = str(proof_oracle_status or po_dict.get("status") or "").strip().upper()
+    ep_up_early = str(epistemic_status or EpistemicStatus.UNRESOLVED.value).strip().upper()
+    if (
+        ep_up_early == EpistemicStatus.REFUTED.value
+        or po_st_norm in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER")
+    ):
+        return _reject(
+            TRIAGE_VERDICT_REFUTED_FP,
+            "informative_prevented",
+            "proof_oracle_or_dolev_yao_refuted",
+            (
+                f"Candidate `{rule_id}` at `{norm_path}:{line_number}` was refuted by formal oracle / "
+                f"Dolev-Yao verification (`epistemic_status={ep_up_early}`, `proof_oracle={po_st_norm or 'REFUTED'}`)."
             ),
         )
 
@@ -1315,10 +1590,21 @@ def triage_draft_candidate(
             f"Target file `{norm_path}` is an i18n/localization string bundle, not executable security logic.",
         )
 
-    # 2. Non-production fuzzing, benchmarking, tooling, and test-vector generator scripts
+    # 2. Non-production fuzzing, benchmarking, tooling, demo/quickstart, and test-vector generator scripts
     dir_parts = low_parts[:-1]
+    repo_dir_name = Path(repo_path).name.lower() if repo_path else ""
+    is_demo_repo = bool(
+        repo_dir_name
+        and (
+            repo_dir_name in _NON_PROD_TOOLING_SEGMENTS
+            or bool(_NON_PROD_TOOLING_SUBSTR_SEG_RX.search(repo_dir_name))
+            or repo_dir_name.endswith(("-demo", "-demos", "-examples", "-samples"))
+            or repo_dir_name.startswith(("demo-", "example-", "sample-"))
+        )
+    )
     if (
-        any(seg in _NON_PROD_TOOLING_SEGMENTS or _NON_PROD_TOOLING_SUBSTR_SEG_RX.search(seg) for seg in dir_parts)
+        is_demo_repo
+        or any(seg in _NON_PROD_TOOLING_SEGMENTS or _NON_PROD_TOOLING_SUBSTR_SEG_RX.search(seg) for seg in dir_parts)
         or _NON_PROD_FILE_RX.search(filename)
         or (
             "tools" in dir_parts
@@ -1725,6 +2011,114 @@ def triage_draft_candidate(
                 r_expl,
                 excerpt=excerpt,
                 src_verified=True,
+            )
+
+    # 23. Generic C/C++/Rust crypto/TLS FFI static warnings (`s2n-tls`, `s2n-quic`, boringssl/openssl wrappers)
+    #     lacking untrusted-input reachability across a network boundary -> hardening_pr_only
+    checks_run.append("crypto_tls_ffi_non_boundary_check")
+    if not is_runtime_proven:
+        is_crypto_fp, r_code, r_expl = _analyze_crypto_tls_ffi_non_boundary(
+            src_lines,
+            int(line_number or 1),
+            norm_path,
+            rule_up,
+            cwe_up,
+            title_low,
+            evidence,
+            description,
+        )
+        if is_crypto_fp:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "hardening_pr_only",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=src_verified,
+            )
+
+    # 24. Out-of-scope bundled stdlib/gems or non-prod OSS repos when program metadata excludes them
+    checks_run.append("program_asset_scope_and_bundled_gem_check")
+    if not is_runtime_proven:
+        eff_prog_meta = dict(program_meta or {})
+        if program_handle and "handle" not in eff_prog_meta:
+            eff_prog_meta["handle"] = program_handle
+        if policy_text and "policy_text" not in eff_prog_meta:
+            eff_prog_meta["policy_text"] = policy_text
+        synth_finding = {
+            "rule_id": rule_id,
+            "title": title,
+            "cwe": cwe,
+            "scanner": scanner,
+            "file_path": file_path,
+            "description": description,
+            "evidence": evidence,
+            "program_handle": program_handle,
+        }
+        try:
+            from engine.asset_scope_gate import AssetScopeGate
+
+            bundled_hit = AssetScopeGate.check_bundled_gem_exclusion(synth_finding, eff_prog_meta)
+            if bundled_hit is not None:
+                return _reject(
+                    TRIAGE_VERDICT_REFUTED_FP,
+                    "informative_prevented",
+                    "out_of_scope_bundled_gem_or_stdlib",
+                    (
+                        f"`{norm_path}` maps to excluded bundled gem/stdlib `{bundled_hit.get('matched_gem')}` "
+                        f"under program `{program_handle}`."
+                    ),
+                    excerpt=excerpt,
+                    src_verified=src_verified,
+                )
+            oss_hit = AssetScopeGate.check_oss_dev_framework_exclusion(synth_finding, eff_prog_meta)
+            if oss_hit is not None:
+                return _reject(
+                    TRIAGE_VERDICT_REFUTED_FP,
+                    "informative_prevented",
+                    "out_of_scope_oss_dev_framework",
+                    f"`{norm_path}` is an open-source dev/research framework outside production program scope (`{program_handle}`).",
+                    excerpt=excerpt,
+                    src_verified=src_verified,
+                )
+        except Exception:
+            pass
+
+        oos_assets = [str(x).strip().lower() for x in (eff_prog_meta.get("out_of_scope_assets") or eff_prog_meta.get("excluded_repos") or []) if str(x).strip()]
+        repo_name_low = Path(repo_path).name.lower() if repo_path else ""
+        if oos_assets and any(
+            oos in low_path or (repo_name_low and oos.rstrip("/").endswith(repo_name_low))
+            for oos in oos_assets
+        ):
+            return _reject(
+                TRIAGE_VERDICT_REFUTED_FP,
+                "informative_prevented",
+                "out_of_scope_program_metadata_exclusion",
+                f"`{norm_path}` is explicitly excluded by program metadata (`out_of_scope_assets`) for `{program_handle}`.",
+                excerpt=excerpt,
+                src_verified=src_verified,
+            )
+
+    # 25. Explicitly documented tradeoffs (`SECURITY.md` / threat model notes / inline disclaimers)
+    checks_run.append("documented_security_tradeoff_check")
+    if not is_runtime_proven:
+        is_tradeoff, r_code, r_expl = _analyze_documented_security_tradeoff(
+            repo_path=repo_path,
+            src_lines=src_lines,
+            line_number=int(line_number or 1),
+            norm_path=norm_path,
+            title=title,
+            evidence=evidence,
+            description=description,
+        )
+        if is_tradeoff:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "hardening_pr_only",
+                r_code,
+                r_expl,
+                excerpt=excerpt,
+                src_verified=src_verified,
             )
 
     # Passed all deterministic refutation checks!

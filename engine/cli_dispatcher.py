@@ -71,11 +71,11 @@ _OPS_CMDS = frozenset({
     "cmd_vulns",
 })
 _SCANNER_CMDS = frozenset({
-    "cmd_aiscan", "cmd_all", "cmd_artex", "cmd_artex_loop", "cmd_call_graph_slice",
-    "cmd_autonomous_hunt", "cmd_deep_audit", "cmd_ensemble", "cmd_fast_ooda", "cmd_pe_audit", "cmd_formal", "cmd_fuzz_bridge", "cmd_har_hunt",
-    "cmd_kitesurf", "cmd_mantis", "cmd_poc", "cmd_poe_verify", "cmd_proxy_har_capture",
+    "cmd_aiscan", "cmd_all", "cmd_artex", "cmd_artex_loop", "cmd_authz_diff", "cmd_call_graph_slice",
+    "cmd_autonomous_hunt", "cmd_deep_audit", "cmd_ensemble", "cmd_fast_ooda", "cmd_pe_audit", "cmd_formal", "cmd_fuzz_bridge", "cmd_graphql_audit", "cmd_har_hunt",
+    "cmd_js_delta", "cmd_kitesurf", "cmd_mantis", "cmd_money_toolkit", "cmd_poc", "cmd_poe_verify", "cmd_proxy_har_capture",
     "cmd_verify_evidence", "cmd_replicator_shield", "cmd_replicator_harness",
-    "cmd_prompt_smuggle", "cmd_raptor", "cmd_sandbox_invariants", "cmd_stride",
+    "cmd_prompt_smuggle", "cmd_raptor", "cmd_sandbox_invariants", "cmd_semantic_audit", "cmd_stride",
 })
 _PIPELINE_CMDS = frozenset({
     "cmd_archive", "cmd_auto", "cmd_caldera", "cmd_cascade", "cmd_chains", "cmd_chunk",
@@ -133,6 +133,11 @@ _MODE_ALIASES = {
     "pe_dotnet": "pe-audit",
     "fast_ooda": "fast-ooda",
     "autonomous_hunt": "autonomous-hunt",
+    "semantic_audit": "semantic-audit",
+    "js_delta": "js-delta",
+    "authz_diff": "authz-diff",
+    "graphql_audit": "graphql-audit",
+    "money_toolkit": "money-toolkit",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -165,6 +170,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "kitesurf_crawl", "kitesurf_cdp", "har_path", "har_out", "capture_har", "har_hunt",
     "hunt_24x7", "reclaim_memory",
     "enable_pe_audit", "enable_autonomous_hunt", "enable_fast_ooda", "start_modelfusion",
+    "enable_semantic_audit", "enable_js_delta", "enable_authz_diff", "enable_graphql_audit", "enable_money_toolkit",
 )
 
 
@@ -491,6 +497,26 @@ def _dispatch_mode_commands(
         _dispatch_lazy_cmd("cmd_stride", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
 
+    if (getattr(args, "enable_semantic_audit", False) or active_mode == "semantic-audit") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_semantic_audit", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_js_delta", False) or active_mode == "js-delta") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_js_delta", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_authz_diff", False) or active_mode == "authz-diff") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_authz_diff", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_graphql_audit", False) or active_mode == "graphql-audit") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_graphql_audit", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
+    if (getattr(args, "enable_money_toolkit", False) or active_mode == "money-toolkit") and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_money_toolkit", args, check_main_shim=(caller_profile == "main"))
+        return True, False, False
+
     if (getattr(args, "enable_replicator_shield_flag", False) or active_mode in ("replicator-shield", "replicator_shield")) and not getattr(args, "run_all_scans", False):
         _dispatch_lazy_cmd("cmd_replicator_shield", args, check_main_shim=(caller_profile == "main"))
         return True, False, False
@@ -809,6 +835,8 @@ def _dispatch_mode_commands(
                 "enable_artex", "enable_prompt_smuggle", "enable_raptor",
                 "raptor_status", "raptor_findings", "raptor_setup",
                 "harness2_report", "dream_benchmark", "enable_rea_only",
+                "enable_semantic_audit", "enable_js_delta", "enable_authz_diff",
+                "enable_graphql_audit", "enable_money_toolkit",
             )
         )
     ):

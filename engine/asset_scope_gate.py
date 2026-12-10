@@ -175,6 +175,49 @@ _KERNEL_LARGE_ALLOC_ONLY_RX = re.compile(
     re.IGNORECASE,
 )
 
+_OEM_HARDWARE_PROGRAM_HANDLES = frozenset(
+    {
+        "oppo_bbp",
+        "coloros",
+        "oneplus",
+        "qualcomm",
+        "mediatek",
+        "xiaomi",
+        "samsung_mobile",
+        "samsung",
+        "vivo",
+        "realme",
+        "huawei",
+        "google-vrp-kernel",
+    }
+)
+
+_DEMO_QUICKSTART_SLUG_RX = re.compile(
+    r"(?:^|[/_.-])(?:quickstart|quickstarts|demo|demos|sample|samples|example|examples|"
+    r"tutorial|tutorials|playground|workshop|starter[-_]?kit|boilerplate)(?:$|[/_.-])",
+    re.IGNORECASE,
+)
+
+_OSS_ENTERPRISE_DISCLOSURE_HINTS = (
+    "disclosure",
+    "servicenow",
+)
+
+
+def normalize_local_capabilities(local_capabilities: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Normalizes local verification capability flags (fail-closed on physical OEM hardware)."""
+    caps = dict(local_capabilities or {})
+    has_hw = bool(caps.get("has_physical_oem_device", False))
+    has_kasan = bool(caps.get("has_kasan_dmesg", has_hw))
+    return {
+        "has_physical_oem_device": has_hw,
+        "has_kasan_dmesg": has_kasan,
+        "has_static_semantic_scanners": bool(caps.get("has_static_semantic_scanners", True)),
+        "has_local_runtime_harness": bool(caps.get("has_local_runtime_harness", True)),
+        "has_authorized_live_web": bool(caps.get("has_authorized_live_web", False)),
+        "has_mobile_emulator": bool(caps.get("has_mobile_emulator", False)),
+    }
+
 
 @dataclass
 class AssetScopeVerdict:
@@ -629,9 +672,190 @@ class AssetScopeGate:
             "recommended_action": "proceed",
         }
 
+    @classmethod
+    def is_evidence_tier_achievable(
+        cls,
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        local_capabilities: Optional[Dict[str, Any]] = None,
+        target_repo: str = "",
+        repo_path: Optional[Union[str, Path]] = None,
+        finding: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Pre-scan capability & scope disqualifier (M3 -> M6 Contract).
+
+        Determines whether a target program/repository can realistically produce a
+        triage-eligible report given local capabilities BEFORE spending scan/draft compute:
+          1. Disqualifies Level-4 physical-hardware-only targets (`oppo_bbp` / Android kernel drivers)
+             when physical on-device KASAN/dmesg logs are unavailable locally.
+          2. Disqualifies out-of-scope demo/quickstart/example/sample repositories.
+          3. Disqualifies Ruby bundled gems / stdlib modules excluded by program policy.
+          4. Disqualifies non-production OSS repos on enterprise prod-only disclosure programs.
+          5. Disqualifies deprecated/archived local checkouts.
+        """
+        prog = dict(program_meta or {})
+        caps = normalize_local_capabilities(local_capabilities)
+        handle = str(prog.get("handle") or (finding or {}).get("program_handle") or "").strip().lower()
+        policy_text = str(prog.get("policy_text") or prog.get("scope_summary") or prog.get("notes") or "")
+        policy_low = policy_text.lower()
+
+        achievable_tier = (
+            4
+            if (caps["has_physical_oem_device"] or caps["has_kasan_dmesg"])
+            else (3 if caps["has_local_runtime_harness"] else 2)
+        )
+
+        # Normalize declared in-scope repos
+        raw_in_repos = prog.get("in_scope_repos_json") or prog.get("in_scope_repos") or []
+        if isinstance(raw_in_repos, str):
+            try:
+                in_scope_repos = [str(x).strip() for x in json.loads(raw_in_repos) if str(x or "").strip()]
+            except Exception:
+                in_scope_repos = []
+        else:
+            in_scope_repos = [str(x).strip() for x in raw_in_repos if str(x or "").strip()]
+
+        norm_target_repo = str(target_repo or "").strip()
+        if not norm_target_repo and repo_path is not None:
+            norm_target_repo = Path(repo_path).name
+        target_slug = norm_target_repo.rstrip("/").removesuffix(".git").lower()
+        if "github.com/" in target_slug:
+            target_slug = target_slug.split("github.com/", 1)[-1]
+
+        finding_blob = " ".join(
+            [
+                str((finding or {}).get("asset_identifier") or ""),
+                str((finding or {}).get("file_path") or (finding or {}).get("file") or ""),
+                str((finding or {}).get("title") or ""),
+                str((finding or {}).get("description") or "")[:800],
+            ]
+        )
+        combined_ctx = f"{handle} {norm_target_repo} {finding_blob}".strip()
+
+        disq_reasons: List[str] = []
+        recommended_action = "proceed"
+
+        # 1. Level-4 Physical Hardware Requirement check
+        explicit_min_std = prog.get("min_evidence_standard")
+        has_non_hw_surface = bool(
+            int(prog.get("wildcard_count") or 0) > 0
+            or int(prog.get("api_asset_count") or 0) > 0
+            or int(prog.get("ai_asset_count") or 0) > 0
+        )
+        is_oem_handle = handle in _OEM_HARDWARE_PROGRAM_HANDLES or any(
+            h in handle for h in ("oppo", "qualcomm", "mediatek", "samsung_mobile", "oneplus", "xiaomi", "vivo", "realme")
+        )
+        is_kernel_target = bool(_KERNEL_FILE_OR_CTX_RX.search(f"{norm_target_repo} {finding_blob}"))
+        if explicit_min_std is not None and int(explicit_min_std) >= 4:
+            required_tier = 4
+        elif (is_oem_handle and not has_non_hw_surface) or is_kernel_target:
+            required_tier = 4
+        else:
+            required_tier = 3
+
+        if required_tier >= 4 and achievable_tier < 4:
+            disq_reasons.append("level4_physical_hardware_required_unavailable_locally")
+            recommended_action = "skip_pre_scan"
+
+        # 2. Out-of-scope demo / quickstart / example / sample repository check
+        if norm_target_repo and _DEMO_QUICKSTART_SLUG_RX.search(target_slug):
+            explicitly_listed = any(
+                target_slug == r.rstrip("/").removesuffix(".git").lower().split("github.com/")[-1]
+                for r in in_scope_repos
+                if "*" not in r
+            )
+            if not explicitly_listed:
+                disq_reasons.append("out_of_scope_demo_or_quickstart_repo")
+                if recommended_action == "proceed":
+                    recommended_action = "skip_pre_scan"
+
+        # 3. Ruby bundled gem / stdlib exclusion
+        bundled_gem = cls.detect_ruby_bundled_gem(
+            combined_ctx,
+            program_handle=handle,
+            policy_text=policy_text,
+        )
+        if bundled_gem:
+            disq_reasons.append(f"bundled_gem_stdlib_out_of_scope:{bundled_gem}")
+            recommended_action = "upstream_github_security_advisory"
+
+        # 4. Non-prod OSS repo exclusion on enterprise prod-infra disclosure programs
+        requires_prod_infra = (
+            any(h in handle for h in _OSS_ENTERPRISE_DISCLOSURE_HINTS)
+            or "production infrastructure" in policy_low
+            or "customer-facing" in policy_low
+            or bool(prog.get("requires_prod_infra"))
+        )
+        if requires_prod_infra and norm_target_repo:
+            in_scope_match = any(
+                target_slug.endswith(r.rstrip("/").removesuffix(".git").lower().split("github.com/")[-1])
+                for r in in_scope_repos
+            )
+            has_prod_proof = bool((finding or {}).get("verified_prod_deployment")) or bool(
+                _PROD_INFRA_PROOF_RX.search(finding_blob)
+            )
+            if not in_scope_match and not has_prod_proof:
+                disq_reasons.append("non_prod_oss_repo_out_of_scope")
+                if recommended_action == "proceed":
+                    recommended_action = "github_hardening_pr"
+
+        # 5. Local repo deprecation/archival/out-of-scope check when checkout exists on disk
+        if repo_path is not None and Path(repo_path).is_dir():
+            asset_v = cls.evaluate_asset(
+                repo_path,
+                prog,
+                github_repo=norm_target_repo,
+            )
+            if asset_v.verdict == "ASSET_DEPRECATED_OR_ARCHIVED":
+                disq_reasons.append("deprecated_or_archived_asset")
+                if recommended_action == "proceed":
+                    recommended_action = "skip_pre_scan"
+            elif asset_v.verdict == "ASSET_OUT_OF_SCOPE" and in_scope_repos:
+                disq_reasons.append("asset_not_in_declared_scope")
+                if recommended_action == "proceed":
+                    recommended_action = "skip_pre_scan"
+            elif asset_v.verdict == "ASSET_BUNDLED_GEM_OUT_OF_SCOPE":
+                if not any(r.startswith("bundled_gem_stdlib_out_of_scope") for r in disq_reasons):
+                    disq_reasons.append("bundled_gem_stdlib_out_of_scope")
+                recommended_action = "upstream_github_security_advisory"
+        elif in_scope_repos and norm_target_repo:
+            # Explicit in-scope repo list check even without local directory
+            matched_repo = any(
+                target_slug == r.rstrip("/").removesuffix(".git").lower().split("github.com/")[-1]
+                or target_slug.endswith("/" + r.rstrip("/").removesuffix(".git").lower().split("github.com/")[-1])
+                or (
+                    r.rstrip("/").lower().endswith("/*")
+                    and target_slug.startswith(
+                        r.rstrip("/").lower().split("github.com/")[-1][:-1]
+                    )
+                )
+                for r in in_scope_repos
+            )
+            if not matched_repo and not _DEMO_QUICKSTART_SLUG_RX.search(target_slug):
+                disq_reasons.append("asset_not_in_declared_scope")
+                if recommended_action == "proceed":
+                    recommended_action = "skip_pre_scan"
+
+        achievable = len(disq_reasons) == 0
+        reason = "qualified" if achievable else disq_reasons[0]
+        return {
+            "achievable": achievable,
+            "eligible": achievable,
+            "disqualified": not achievable,
+            "reason": reason,
+            "disqualification_reasons": disq_reasons,
+            "required_evidence_tier": required_tier,
+            "achievable_evidence_tier": achievable_tier,
+            "target_category": "kernel_oem_hardware" if required_tier >= 4 else "runtime_or_source",
+            "recommended_action": recommended_action,
+            "local_capabilities": caps,
+        }
+
 
 __all__ = [
     "AssetScopeGate",
     "AssetScopeVerdict",
     "RUBY_BUNDLED_GEMS",
+    "normalize_local_capabilities",
 ]

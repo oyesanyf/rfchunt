@@ -489,9 +489,56 @@ class AccountSignalState:
     daily_submissions_count: int = 0
     daily_submissions_date_utc: str = ""
     updated_at_utc: str = ""
+    reputation_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+DEFAULT_GMAIL_RL_STATE_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "reports"
+    / "rl_calibration"
+    / "gmail_h1_rl_state.json"
+)
+
+
+def load_gmail_h1_rl_state(rl_state_path: str | Path | None = None) -> dict[str, Any]:
+    """
+    Safely loads `reports/rl_calibration/gmail_h1_rl_state.json` (or explicit path).
+    Gracefully returns `{"available": False, ...}` if the file is absent or unreadable.
+    """
+    candidates: list[Path] = []
+    if rl_state_path is not None and str(rl_state_path).strip():
+        candidates.append(Path(str(rl_state_path).strip()))
+    else:
+        env_p = os.environ.get("RFCHUNT_GMAIL_RL_STATE", "").strip()
+        if env_p:
+            candidates.append(Path(env_p))
+        else:
+            candidates.append(DEFAULT_GMAIL_RL_STATE_PATH)
+
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            return {
+                **data,
+                "available": True,
+                "state_path": str(p),
+            }
+    return {
+        "available": False,
+        "state_path": str(candidates[0]) if candidates else "",
+        "outcome_counts": {},
+        "failure_tag_counts": {},
+        "program_stats": {},
+        "dream_rsi_weight_adjustments": {},
+    }
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -652,16 +699,23 @@ class ProgramEligibilityDB:
                     trial_reports_remaining INTEGER NOT NULL DEFAULT 0,
                     daily_submissions_count INTEGER NOT NULL DEFAULT 0,
                     daily_submissions_date_utc TEXT NOT NULL DEFAULT '',
-                    updated_at_utc TEXT NOT NULL DEFAULT ''
+                    updated_at_utc TEXT NOT NULL DEFAULT '',
+                    reputation_score REAL
                 );
                 """
             )
+            acct_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(account_state)").fetchall()
+            }
+            if "reputation_score" not in acct_cols:
+                conn.execute("ALTER TABLE account_state ADD COLUMN reputation_score REAL;")
             conn.execute(
                 """
                 INSERT OR IGNORE INTO account_state (
                     id, signal_established, signal_score, trial_reports_remaining,
-                    daily_submissions_count, daily_submissions_date_utc, updated_at_utc
-                ) VALUES (1, 0, NULL, 0, 0, '', '');
+                    daily_submissions_count, daily_submissions_date_utc, updated_at_utc, reputation_score
+                ) VALUES (1, 0, NULL, 0, 0, '', '', NULL);
                 """
             )
 
@@ -1208,6 +1262,8 @@ class ProgramEligibilityDB:
             row = conn.execute("SELECT * FROM account_state WHERE id = 1").fetchone()
         if row is None:
             return AccountSignalState()
+        keys = set(row.keys())
+        rep_val = row["reputation_score"] if "reputation_score" in keys else None
         return AccountSignalState(
             signal_established=bool(row["signal_established"]),
             signal_score=float(row["signal_score"]) if row["signal_score"] is not None else None,
@@ -1215,6 +1271,7 @@ class ProgramEligibilityDB:
             daily_submissions_count=int(row["daily_submissions_count"] or 0),
             daily_submissions_date_utc=str(row["daily_submissions_date_utc"] or ""),
             updated_at_utc=str(row["updated_at_utc"] or ""),
+            reputation_score=float(rep_val) if rep_val is not None else None,
         )
 
     def update_account_state(
@@ -1222,6 +1279,7 @@ class ProgramEligibilityDB:
         *,
         signal_established: bool | None = None,
         signal_score: float | None = None,
+        reputation_score: float | None = None,
         trial_reports_remaining: int | None = None,
         now: datetime | None = None,
     ) -> AccountSignalState:
@@ -1230,6 +1288,7 @@ class ProgramEligibilityDB:
         eff_sig = cur.signal_score if signal_score is None else float(signal_score)
         if eff_sig is not None and signal_established is None:
             eff_est = True
+        eff_rep = cur.reputation_score if reputation_score is None else float(reputation_score)
         eff_trials = cur.trial_reports_remaining if trial_reports_remaining is None else max(0, int(trial_reports_remaining))
         ts_iso = _utc_now(now).isoformat()
         with contextlib.closing(self._connect()) as conn, conn:
@@ -1238,13 +1297,147 @@ class ProgramEligibilityDB:
                     UPDATE account_state
                     SET signal_established = ?,
                         signal_score = ?,
+                        reputation_score = ?,
                         trial_reports_remaining = ?,
                         updated_at_utc = ?
                     WHERE id = 1
                     """,
-                (1 if eff_est else 0, eff_sig, eff_trials, ts_iso),
+                (1 if eff_est else 0, eff_sig, eff_rep, eff_trials, ts_iso),
             )
         return self.get_account_state()
+
+    def sync_account_state_from_rl_json(
+        self,
+        rl_state_path: str | Path | None = None,
+        *,
+        signal_score: float | None = None,
+        reputation_score: float | None = None,
+        signal_established: bool | None = None,
+        trial_reports_remaining: int | None = None,
+        derive_signal_from_outcomes: bool = False,
+        now: datetime | None = None,
+    ) -> AccountSignalState:
+        """
+        Syncs `AccountSignalState` from live account overrides and/or `gmail_h1_rl_state.json`.
+        Gracefully preserves existing DB defaults if the JSON file is absent or unreadable.
+        """
+        rl_data = load_gmail_h1_rl_state(rl_state_path)
+        eff_sig = float(signal_score) if signal_score is not None else None
+        eff_rep = float(reputation_score) if reputation_score is not None else None
+        eff_est = signal_established
+        eff_trials = trial_reports_remaining
+
+        if rl_data.get("available"):
+            acct_block = rl_data.get("account_state") if isinstance(rl_data.get("account_state"), dict) else {}
+            if eff_sig is None:
+                raw_sig = acct_block.get("signal_score", rl_data.get("signal_score"))
+                if raw_sig is not None and not isinstance(raw_sig, bool):
+                    try:
+                        eff_sig = float(raw_sig)
+                    except (TypeError, ValueError):
+                        eff_sig = None
+            if eff_rep is None:
+                raw_rep = acct_block.get(
+                    "reputation_score",
+                    acct_block.get("reputation", rl_data.get("reputation_score", rl_data.get("reputation"))),
+                )
+                if raw_rep is not None and not isinstance(raw_rep, bool):
+                    try:
+                        eff_rep = float(raw_rep)
+                    except (TypeError, ValueError):
+                        eff_rep = None
+            if eff_est is None and "signal_established" in acct_block:
+                eff_est = bool(acct_block["signal_established"])
+            if eff_trials is None and acct_block.get("trial_reports_remaining") is not None:
+                try:
+                    eff_trials = max(0, int(acct_block["trial_reports_remaining"]))
+                except (TypeError, ValueError):
+                    eff_trials = None
+
+            if eff_sig is None and derive_signal_from_outcomes:
+                oc = rl_data.get("outcome_counts") if isinstance(rl_data.get("outcome_counts"), dict) else {}
+                pos = int(oc.get("bounty_awarded", 0) or 0) + int(oc.get("resolved", 0) or 0) + int(oc.get("triaged", 0) or 0)
+                na = int(oc.get("not_applicable", 0) or 0)
+                inf = int(oc.get("informative", 0) or 0)
+                dup = int(oc.get("duplicate", 0) or 0)
+                tot_scored = pos + na + inf + dup
+                if tot_scored > 0:
+                    est_sig = (7.0 * pos - 10.0 * na - 1.5 * inf) / float(max(1, pos + na + max(1, inf // 4)))
+                    eff_sig = round(max(-10.0, min(7.0, est_sig)), 2)
+
+        if eff_sig is None and eff_rep is None and eff_est is None and eff_trials is None:
+            return self.get_account_state()
+
+        return self.update_account_state(
+            signal_established=eff_est,
+            signal_score=eff_sig,
+            reputation_score=eff_rep,
+            trial_reports_remaining=eff_trials,
+            now=now,
+        )
+
+    def evaluate_target_capability(
+        self,
+        handle_or_record: str | ProgramEligibilityRecord,
+        *,
+        local_capabilities: dict[str, Any] | None = None,
+        target_repo: str = "",
+        repo_path: str | Path | None = None,
+        finding: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Pre-Scan Target Disqualifier (M3 -> M6 Contract).
+        Evaluates whether a program and optional repository/finding can achieve its
+        required evidence tier given `local_capabilities` BEFORE scanning or staging drafts.
+        """
+        from engine.asset_scope_gate import AssetScopeGate, normalize_local_capabilities
+
+        caps = normalize_local_capabilities(local_capabilities)
+        if isinstance(handle_or_record, ProgramEligibilityRecord):
+            rec = handle_or_record
+        else:
+            norm_h = str(handle_or_record or "").strip().lower()
+            rec = self.get(norm_h)
+            if rec is None:
+                return {
+                    "handle": norm_h,
+                    "eligible": False,
+                    "disqualified": True,
+                    "reason": "unknown_or_missing_program",
+                    "disqualification_reasons": ["unknown_or_missing_program"],
+                    "required_evidence_tier": 3,
+                    "achievable_evidence_tier": 4 if caps["has_physical_oem_device"] else 3,
+                    "target_category": "unknown",
+                    "recommended_action": "skip_pre_scan",
+                    "local_capabilities": caps,
+                }
+
+        if rec.status != "UNLOCKED" or (rec.submission_state or "open").strip().lower() != "open":
+            reason = f"program_not_unlocked:{rec.status}:{(rec.submission_state or 'open').strip().lower()}"
+            return {
+                "handle": rec.handle,
+                "eligible": False,
+                "disqualified": True,
+                "reason": reason,
+                "disqualification_reasons": [reason],
+                "required_evidence_tier": 3,
+                "achievable_evidence_tier": 4 if caps["has_physical_oem_device"] else 3,
+                "target_category": "blocked",
+                "recommended_action": "skip_pre_scan",
+                "local_capabilities": caps,
+            }
+
+        cap_res = AssetScopeGate.is_evidence_tier_achievable(
+            rec.to_dict(),
+            local_capabilities=caps,
+            target_repo=target_repo,
+            repo_path=repo_path,
+            finding=finding,
+        )
+        return {
+            "handle": rec.handle,
+            **cap_res,
+        }
 
     def can_submit_today(self, *, max_per_day: int = 2, now: datetime | None = None) -> tuple[bool, int]:
         """Returns `(allowed, remaining_slots)` enforcing safe daily submission pacing."""

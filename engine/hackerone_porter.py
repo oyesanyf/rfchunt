@@ -1396,6 +1396,7 @@ class HackerOneReportDraft:
     poc_verified_runtime: bool = False
     recommended_route: str = ""
     scope_match_status: str = "manual_verify_required"  # in_scope | out_of_scope | manual_verify_required
+    duplicate_check_status: str = ""
     ai_disclosure_included: bool = False
     markdown_path: str = ""
     created_at: str = field(default_factory=_utc_now_iso)
@@ -1620,7 +1621,7 @@ def evaluate_hackerone_submission_violations(
         passed.append("hackerone_route_allowed")
 
     # 10. Duplicate / Already Submitted Guard
-    dup_norm = str(duplicate_check_status or "").strip().upper()
+    dup_norm = str(duplicate_check_status or getattr(draft, "duplicate_check_status", "") or "").strip().upper()
     fp_set = {str(x).strip() for x in (submitted_fingerprints or ()) if str(x).strip()}
     if dup_norm in (
         "UPSTREAM_MATCH_FOUND",
@@ -5120,6 +5121,8 @@ class HackerOnePorter:
         _skip_pre_hunt_rl_sync: bool = False,
         eligibility_db: Optional[Any] = None,
         enforce_eligibility: bool = False,
+        github_repo: str = "",
+        public_issue_cache_db: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """
         Full `--hackerone` porting pipeline with:
@@ -5255,6 +5258,77 @@ class HackerOnePorter:
                 deduped_eligible.append(f_item)
             eligible = deduped_eligible
 
+        # Pre-draft public GitHub issue / PR / GHSA / local git log duplicate check
+        if eligible:
+            from engine.freshness_watcher import check_public_issue_duplicates
+
+            default_gh_repo = str(github_repo or "").strip()
+            if not default_gh_repo:
+                for cand_repo in list((campaign.policy_rules or {}).get("in_scope_repos") or []) + list(
+                    campaign.in_scope_assets or []
+                ):
+                    pair = _extract_repo_slug_from_url(str(cand_repo))
+                    if pair is not None:
+                        default_gh_repo = pair[1]
+                        break
+
+            default_cache_p = Path(public_issue_cache_db) if public_issue_cache_db is not None else (
+                self.output_dir / "public_issue_dedup_cache.db"
+            )
+            eff_cache_arg: Optional[Path] = (
+                default_cache_p if (not dry_run or default_cache_p.is_file()) else None
+            )
+
+            non_pub_dup_eligible: List[Dict[str, Any]] = []
+            for f_item in eligible:
+                item_repo = str(f_item.get("github_repo") or f_item.get("repo") or "").strip()
+                if not item_repo:
+                    pair = _extract_repo_slug_from_url(str(f_item.get("asset_identifier") or ""))
+                    item_repo = pair[1] if pair is not None else default_gh_repo
+                pub_dup = check_public_issue_duplicates(
+                    item_repo,
+                    f_item,
+                    allow_network=bool(allow_network_dup_check and not dry_run),
+                    cache_db_path=eff_cache_arg,
+                    local_repo_path=repo_path,
+                )
+                dup_st_pub = str(pub_dup.get("duplicate_check_status") or "CLEAR")
+                if pub_dup.get("is_duplicate") or dup_st_pub != "CLEAR":
+                    reason_tag = f"public_issue_duplicate:{dup_st_pub}"
+                    rejected.append(
+                        {
+                            "rule_id": f_item.get("rule_id"),
+                            "reason": reason_tag,
+                            "public_issue_dedup": pub_dup,
+                        }
+                    )
+                    if not dry_run:
+                        held_draft = build_hackerone_report_draft(
+                            f_item,
+                            campaign,
+                            include_ai_disclosure=include_ai_disclosure,
+                            cool_off_mode=eff_cool_off,
+                            repo_path=repo_path,
+                            policy_rules=rules_obj,
+                            enable_intelligent_llm=False,
+                            dry_run=dry_run,
+                        )
+                        held_draft.recommended_route = "duplicate_risk_hold"
+                        held_draft.duplicate_check_status = dup_st_pub
+                        self.ticket_store.upsert_draft(
+                            held_draft,
+                            state="duplicate_risk_hold",
+                            program_name=campaign.name,
+                            offers_bounties=campaign.offers_bounties,
+                            reason=f"{reason_tag}: {'; '.join(pub_dup.get('matched_refs') or [])[:180]}",
+                            duplicate_check_status=dup_st_pub,
+                        )
+                    continue
+                non_pub_dup_eligible.append(
+                    {**f_item, "_public_issue_dedup": pub_dup}
+                )
+            eligible = non_pub_dup_eligible
+
         # Precision STRIDE + Cash EV calibration pass
         program_meta: Dict[str, Any] = {
             "offers_bounties": True if campaign.offers_bounties else True,
@@ -5282,6 +5356,7 @@ class HackerOnePorter:
                     cool_off_active=eff_cool_off,
                     allow_network_dup_check=allow_network_dup_check,
                     prior_signatures=filtered_sigs,
+                    local_repo_path=str(repo_path) if repo_path else None,
                     dry_run=dry_run,
                     rl_priors=eff_rl_priors,
                 )
@@ -5376,6 +5451,7 @@ class HackerOnePorter:
                 draft.recommended_route = str(ev_dict.get("recommended_route") or "")
                 target_boundary = str(sv.get("target_boundary") or "")
                 dup_status = str(dr.get("status") or "")
+                draft.duplicate_check_status = dup_status
                 poc_cmd = str(rp.get("recommended_command") or "")
                 if draft.epistemic_status == EpistemicStatus.UNRESOLVED.value or not draft.poc_verified_runtime:
                     ticket_state = "needs_live_poc"
@@ -6139,6 +6215,39 @@ class HackerOneAutonomousRunner:
                     }
                 )
                 continue
+
+            if eff_elig_db is not None and eff_elig_db.get(camp.handle) is not None:
+                cap_check = eff_elig_db.evaluate_target_capability(
+                    camp.handle,
+                    repo_path=local_repo_path,
+                )
+                if cap_check.get("disqualified"):
+                    program_results.append(
+                        {
+                            "program_handle": camp.handle,
+                            "eligible": False,
+                            "status": "disqualified_pre_scan",
+                            "campaign": camp.to_dict(),
+                            "capability_check": cap_check,
+                            "roe_compliance": {
+                                "safe_harbor_status": "disqualified_by_capability_gate",
+                                "live_scan_policy_decision": f"DISQUALIFIED_PRE_SCAN:{cap_check.get('reason')}",
+                            },
+                            "audit_actions": [
+                                {
+                                    "action": "disqualified_pre_scan",
+                                    "program_handle": camp.handle,
+                                    "reason": cap_check.get("reason"),
+                                }
+                            ],
+                            "port_result": {
+                                "status": "disqualified_pre_scan",
+                                "eligible_drafts_count": 0,
+                                "drafts": [],
+                            },
+                        }
+                    )
+                    continue
 
             rules = parse_hackerone_program_policy(
                 camp.handle,
