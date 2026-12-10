@@ -47,7 +47,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlparse
 
 from engine.artex_bridge import (

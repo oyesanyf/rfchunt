@@ -83,6 +83,46 @@ _SENSITIVE_OPENAPI_PATHS: tuple[str, ...] = (
 )
 
 
+_FINDING_KEY_ALIASES: dict[str, str] = {
+    "line_number": "line",
+    "description": "summary",
+}
+
+
+class _ApiAuditFindingDict(dict[str, Any]):
+    """
+    `dict` subclass whose actual stored keys match `EngineFinding.__init__` kwargs
+    (`line`, `summary`, etc.) so `EngineFinding(**f)` unpacks cleanly without
+    unexpected-keyword errors, while transparently aliasing `line_number` -> `line`
+    and `description` -> `summary` on key lookup / `in` / `.get()`.
+    """
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        alias = _FINDING_KEY_ALIASES.get(key) if isinstance(key, str) else None
+        return super().__contains__(alias) if alias is not None else False
+
+    def __getitem__(self, key: str) -> Any:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        alias = _FINDING_KEY_ALIASES.get(key)
+        if alias is not None and super().__contains__(alias):
+            return super().__getitem__(alias)
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        alias = _FINDING_KEY_ALIASES.get(key)
+        if alias is not None and super().__contains__(alias):
+            return super().__getitem__(alias)
+        return default
+
+    def copy(self) -> _ApiAuditFindingDict:
+        return _ApiAuditFindingDict(self)
+
+
 def _make_finding(
     *,
     rule_id: str,
@@ -100,23 +140,23 @@ def _make_finding(
     meta = dict(metadata or {})
     meta["non_production_noise"] = noise
     line_no = max(1, int(line))
-    return {
-        "engine": "api_jwt_sdjwt",
-        "rule_id": rule_id,
-        "title": title,
-        "cwe": cwe,
-        "severity": severity,
-        "confidence": confidence,
-        "file_path": file_path,
-        "line": line_no,
-        "line_number": line_no,
-        "summary": summary,
-        "description": summary,
-        "deterministic": True,
-        "confirmed": True,
-        "non_production_noise": noise,
-        "metadata": meta,
-    }
+    return _ApiAuditFindingDict(
+        {
+            "engine": "api_jwt_sdjwt",
+            "rule_id": rule_id,
+            "title": title,
+            "cwe": cwe,
+            "severity": severity,
+            "confidence": confidence,
+            "file_path": file_path,
+            "line": line_no,
+            "summary": summary,
+            "deterministic": True,
+            "confirmed": True,
+            "non_production_noise": noise,
+            "metadata": meta,
+        }
+    )
 
 
 def _audit_code_file(rel_path: str, text: str) -> list[dict[str, Any]]:

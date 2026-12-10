@@ -1258,7 +1258,11 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
     ready_to_click_submit: list[dict[str, Any]] = []
     staged_browser_drafts: list[dict[str, Any]] = []
 
-    draft_dirs = [cycle_dir, RFCHUNT_ROOT / "reports" / "hackerone"]
+    draft_dirs = (
+        [cycle_dir]
+        if getattr(args, "embedded", False)
+        else [cycle_dir, RFCHUNT_ROOT / "reports" / "hackerone"]
+    )
     program_by_draft_path: dict[str, str] = {}
     for tr in per_target_results:
         prog_h = str(tr.get("program") or "").strip()
@@ -1270,10 +1274,17 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
 
     seen_md: set[Path] = set()
     qa_status_by_path: dict[str, str] = {}
+    qa_checker = None
+    if not args.dry_run and not args.skip_qa_drafts:
+        from engine.draft_qa_checker import DraftQAChecker, DraftQATrackerDB
+
+        qa_db = DraftQATrackerDB(cycle_dir / "cycle_qa_tracker.sqlite3")
+        qa_checker = DraftQAChecker(db=qa_db)
+
     for d_root in draft_dirs:
         if not d_root.is_dir():
             continue
-        for md_path in sorted(d_root.rglob("*.md")):
+        for md_idx, md_path in enumerate(sorted(d_root.rglob("*.md"))):
             if is_non_draft_markdown(md_path, base_dir=d_root):
                 continue
             if md_path in seen_md:
@@ -1292,7 +1303,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 draft_violations.append({"file": str(md_path), "violations": v_list})
 
             qa_passed = len(v_list) == 0
-            if not args.skip_qa_drafts:
+            if not args.skip_qa_drafts and qa_checker is not None:
                 eff_prog = validate_program_handle(
                     program_by_draft_path.get(str(md_path.resolve()), args.program)
                 )
@@ -1318,14 +1329,48 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 ]
                 if args.embedded:
                     qa_cmd.append("--no-verify-sources")
-                qa_step = run_step(
-                    f"stage5_qa_draft:{md_path.name}",
-                    qa_cmd,
-                    cwd=RFCHUNT_ROOT,
-                    env=env,
-                    timeout_sec=60.0,
-                    dry_run=args.dry_run,
-                )
+                t_qa = time.monotonic()
+                try:
+                    summary = qa_checker.audit_snapshots(
+                        [
+                            {
+                                "id": md_idx + 1,
+                                "title": md_path.stem,
+                                "team_handle": eff_prog,
+                                "state": "Draft",
+                                "vulnerability_information": md_text,
+                            }
+                        ],
+                        verify_sources=not bool(args.embedded),
+                        out_md=str(cycle_dir / "cycle_qa_audit.md"),
+                        out_edit_queue=str(cycle_dir / "cycle_qa_edit_queue.json"),
+                    )
+                    if summary.results:
+                        md_path.write_text(summary.results[0].repaired_body, encoding="utf-8")
+                    qa_rc = 0 if summary.passed_count == summary.total_audited else 1
+                    qa_step = {
+                        "label": f"stage5_qa_draft:{md_path.name}",
+                        "status": "ok" if qa_rc == 0 else "failed",
+                        "exit_code": qa_rc,
+                        "duration_sec": round(time.monotonic() - t_qa, 2),
+                        "command": qa_cmd,
+                        "stdout_tail": (
+                            f"audited={summary.total_audited} pass={summary.passed_count} "
+                            f"defects={summary.total_defects}"
+                        ),
+                        "stderr_tail": "",
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    qa_rc = 1
+                    qa_step = {
+                        "label": f"stage5_qa_draft:{md_path.name}",
+                        "status": "failed",
+                        "exit_code": 1,
+                        "duration_sec": round(time.monotonic() - t_qa, 2),
+                        "command": qa_cmd,
+                        "stdout_tail": "",
+                        "stderr_tail": str(exc)[-2000:],
+                    }
                 steps.append(qa_step)
                 # Re-scan after auto-repair so repaired HTML entities are cleared
                 try:

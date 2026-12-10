@@ -2307,7 +2307,6 @@ if __name__ == "__main__":
 
         _is_rev_subcmd = bool(_cli_argv) and (_cli_argv[0] in REVENUE_SUBCOMMANDS)
         _core_swarm_flags = (
-            "--ensemble",
             "--folder",
             "--strix",
             "--enable-strix",
@@ -2319,6 +2318,11 @@ if __name__ == "__main__":
             "--graphql-audit",
             "--money-toolkit",
             "--enable-money-toolkit",
+            "--zap-proxy",
+            "--interactsh",
+            "--h2-race",
+            "--mobile-frida",
+            "--dom-xss",
             "--zap-intensity",
         )
         _has_core_swarm_override = (not _is_rev_subcmd) and any(

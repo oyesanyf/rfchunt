@@ -214,6 +214,7 @@ class StatefulProtocolSequenceEngine:
                 return report
 
             start_t = time.time()
+            err3_msg = ""
             try:
                 acquire_rate_limit(lim)
                 sock.sendall(canary_request)
@@ -224,6 +225,7 @@ class StatefulProtocolSequenceEngine:
                 status3 = framed3.status_code
                 latency3 = time.time() - start_t
             except Exception as e:
+                err3_msg = str(e)
                 resp3 = b""
                 status3 = 0
                 latency3 = time.time() - start_t
@@ -236,7 +238,7 @@ class StatefulProtocolSequenceEngine:
                     received_bytes=resp3,
                     status_code=status3,
                     latency=latency3,
-                    socket_error=framed3.error if framed3 else str(e),
+                    socket_error=framed3.error if framed3 else err3_msg,
                 )
             )
 

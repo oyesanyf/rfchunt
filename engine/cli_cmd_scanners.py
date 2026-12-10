@@ -4202,7 +4202,7 @@ def _validate_cli_output_dir(
 def _validate_export_sarif_path(
     export_sarif_arg: Any,
     *,
-    reports_dir: Union[str, Path],
+    reports_dir: str | Path,
     workspace_root: Optional[Path] = None,
 ) -> Path:
     """

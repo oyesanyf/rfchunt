@@ -904,6 +904,17 @@ python -u rfc_hunt_swarm.py docker-doctor --fix --include-all-wsl --plain
 | `--no-live-job-object` | flag | `False` | Skip live Win32 JobObject child-process termination test during `replicator-harness` | `python rfc_hunt_swarm.py --all --repo . --no-live-job-object` |
 | `--formal`, `--formal-verify`, `--lean`, `--lean4`, `--z3` | flag | `False` | Run standalone Z3 SMT + Lean 4 formal security verification suite on --folder | `python rfc_hunt_swarm.py --all --repo . --formal` |
 | `--stride`, `--threat-model` | flag | `False` | Run standalone Dynamic STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees report on --folder | `python rfc_hunt_swarm.py --stride --repo . --dry-run` |
+| `--semantic-audit` | flag | `False` | Run M1 generalized multi-language semantic & trust-boundary audit (Python, Go, Rust, Ruby, Java, PHP, C#, JS/TS) on --folder | `python rfc_hunt_swarm.py --semantic-audit --folder . --scan-profile general` |
+| `--js-delta` | flag | `False` | Run M4 JS bundle beautifier, endpoint extractor & AST delta monitor on --folder | `python rfc_hunt_swarm.py --js-delta --folder .` |
+| `--authz-diff` | flag | `False` | Run M4 Two-Account BOLA/IDOR differential replay & HAR authorization audit (uses --har and --auth-profile) | `python rfc_hunt_swarm.py --authz-diff --har session.har --folder .` |
+| `--graphql-audit` | flag | `False` | Run M4 GraphQL & OpenAPI schema authorization audit on --folder | `python rfc_hunt_swarm.py --graphql-audit --folder .` |
+| `--money-toolkit`, `--enable-money-toolkit` | flag | `False` | Run M7 8-tool bug bounty toolkit & OWASP ZAP stage on authorized --host | `python rfc_hunt_swarm.py --money-toolkit --folder . --host 127.0.0.1 --authorized` |
+| `--zap-proxy` | string | `None` | Optional OWASP ZAP daemon proxy/API URL (e.g. `http://127.0.0.1:8080`) | `python rfc_hunt_swarm.py --money-toolkit --host 127.0.0.1 --authorized --zap-proxy http://127.0.0.1:8080` |
+| `--interactsh` | flag | `False` | Include Interactsh OOB callback verifier in --money-toolkit (requires --authorized) | `python rfc_hunt_swarm.py --money-toolkit --host 127.0.0.1 --authorized --interactsh` |
+| `--h2-race` | flag | `False` | Include HTTP/2 single-packet race condition prober in --money-toolkit (requires --authorized) | `python rfc_hunt_swarm.py --money-toolkit --host 127.0.0.1 --authorized --h2-race` |
+| `--mobile-frida` | flag | `False` | Include Frida/Objection dynamic mobile inspection wrapper in --money-toolkit | `python rfc_hunt_swarm.py --money-toolkit --folder . --mobile-frida` |
+| `--dom-xss` | flag | `False` | Include Playwright headless DOM XSS & postMessage verifier in --money-toolkit | `python rfc_hunt_swarm.py --money-toolkit --host 127.0.0.1 --authorized --dom-xss` |
+| `--zap-intensity` | choice | `intense` | OWASP ZAP scan intensity mode (`baseline`, `passive`, `full`, `intense`; default: `intense`) | `python rfc_hunt_swarm.py --money-toolkit --host 127.0.0.1 --authorized --zap-intensity intense` |
 | `--diff-review` | flag | `False` | Opt-in git diff security review (Claude CLI / local Ollama MIT rubric) | `python rfc_hunt_swarm.py --all --repo . --diff-review` |
 | `--codex-review` | flag | `False` | Opt-in OpenAI Codex / OpenAI-compatible security review adapter | `python rfc_hunt_swarm.py --all --repo . --codex-review` |
 | `--pyrit-eval` | flag | `False` | Opt-in defensive loopback/local LLM prompt-safety evaluation hook (MIT PyRIT) | `python rfc_hunt_swarm.py --all --repo . --pyrit-eval` |

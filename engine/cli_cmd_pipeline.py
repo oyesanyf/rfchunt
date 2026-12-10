@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Any, Dict, List
@@ -922,7 +923,7 @@ def cmd_rea(args):
             payload = validate_tool_output_with_formal_papers(
                 payload,
                 target_root=str(target_path) if target_path else None,
-                reports_dir=_Path(str(reports_dir)),
+                reports_dir=Path(str(reports_dir)),
                 tool_name="rea_surface",
             )
     except (PermissionError, ValueError) as exc:
