@@ -25,6 +25,7 @@ roots = [
   "HttpFramingInvariants",
   "MeetSemilatticeInvariants",
   "MerkleAuditInvariants",
+  "NextGenRLInvariants",
   "ProofOracleInvariants",
   "ReplicatorContainmentInvariants",
   "RogueGuardrailInvariants",

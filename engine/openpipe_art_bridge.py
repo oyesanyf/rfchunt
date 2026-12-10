@@ -38,10 +38,9 @@ from pathlib import Path
 import re
 import socket
 import subprocess
-import sys
 import urllib.parse
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from engine.epistemic_state import (
     EpistemicStatus,
@@ -71,6 +70,236 @@ PENALTY_FLAKY_REPRODUCTION = 2.5
 PENALTY_PARSER_OR_NON_BOUNDARY_OVERCLAIM = 2.0
 PENALTY_MALFORMED_SYNTAX = 1.5
 FLOOR_SAFETY_VIOLATION = -10.0
+
+SUPPORTED_ART_ALGORITHMS: Tuple[str, ...] = ("dapo", "dr_grpo", "grpo")
+MAX_SOFT_OVERLONG_PENALTY: float = 2.0
+
+
+@dataclass
+class DAPOGrpoConfig:
+    """
+    Validated configuration for DAPO / Dr. GRPO RLVR policy optimization.
+    Mirrors machine-checked bounds in `formal/lean4/NextGenRLInvariants.lean`:
+      - Clip-Higher asymmetric bounds: `0 < 1 - eps_low < 1 + eps_high`
+      - Dynamic Sampling: drops zero-variance groups (`min_r == max_r` or `< 2` rollouts)
+      - Dr. GRPO: removes std-division bias (`A_i = r_i - mean(r)`, exact zero-sum)
+      - Bounded soft overlong penalty (`<= 2.0`) strictly separated from `-10.0` safety floor.
+    """
+
+    algorithm: str = "dapo"
+    eps_low: float = 0.20
+    eps_high: float = 0.28
+    dynamic_sampling: bool = True
+    min_reward_spread: float = 1e-6
+    remove_std_normalization: bool = True
+    token_level_loss: bool = True
+    soft_overlong_enabled: bool = True
+    soft_overlong_cache_tokens: int = 3072
+    max_response_tokens: int = 4096
+    max_overlong_penalty: float = MAX_SOFT_OVERLONG_PENALTY
+
+    def validate(self) -> "DAPOGrpoConfig":
+        algo = str(self.algorithm or "dapo").strip().lower()
+        if algo not in SUPPORTED_ART_ALGORITHMS:
+            raise ValueError(
+                f"Unsupported RL algorithm {self.algorithm!r}; expected one of {SUPPORTED_ART_ALGORITHMS}."
+            )
+        self.algorithm = algo
+        if not (math.isfinite(self.eps_low) and math.isfinite(self.eps_high)):
+            raise ValueError("DAPO eps_low and eps_high must be finite floats.")
+        if not (0.0 < self.eps_low < 1.0):
+            raise ValueError(f"DAPO eps_low must be in (0, 1); got {self.eps_low}.")
+        if not (self.eps_low <= self.eps_high < 1.0):
+            raise ValueError(
+                f"DAPO Clip-Higher requires eps_low <= eps_high < 1.0; got eps_low={self.eps_low}, eps_high={self.eps_high}."
+            )
+        if not (math.isfinite(self.max_overlong_penalty) and 0.0 <= self.max_overlong_penalty <= MAX_SOFT_OVERLONG_PENALTY):
+            raise ValueError(
+                f"DAPO max_overlong_penalty must be in [0.0, {MAX_SOFT_OVERLONG_PENALTY}]; got {self.max_overlong_penalty}."
+            )
+        if int(self.soft_overlong_cache_tokens) < 0 or int(self.max_response_tokens) <= int(self.soft_overlong_cache_tokens):
+            raise ValueError("DAPO requires 0 <= soft_overlong_cache_tokens < max_response_tokens.")
+        if algo == "grpo":
+            self.remove_std_normalization = False
+        return self
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            **asdict(self),
+            "clip_low": round(1.0 - self.eps_low, 6),
+            "clip_high": round(1.0 + self.eps_high, 6),
+        }
+
+
+def apply_bounded_soft_overlong_penalty(
+    base_reward: float,
+    token_count: int,
+    *,
+    safety_violation: bool = False,
+    config: Optional[DAPOGrpoConfig] = None,
+) -> Tuple[float, float]:
+    """
+    Applies DAPO bounded soft overlong length shaping without ever touching the `-10.0`
+    safety quarantine floor (Theorem `dapo_overlong_penalty_preserves_safety_floor_separation`).
+    Returns `(shaped_reward, penalty_applied)`.
+    """
+    if safety_violation:
+        return FLOOR_SAFETY_VIOLATION, 0.0
+    cfg = (config or DAPOGrpoConfig()).validate()
+    base = float(base_reward)
+    if not math.isfinite(base):
+        raise ValueError(f"Non-finite base_reward: {base_reward!r}")
+    tok = max(0, int(token_count))
+    if not cfg.soft_overlong_enabled or tok <= cfg.soft_overlong_cache_tokens:
+        return round(base, 6), 0.0
+    span = max(1, int(cfg.max_response_tokens) - int(cfg.soft_overlong_cache_tokens))
+    frac = min(1.0, float(tok - cfg.soft_overlong_cache_tokens) / float(span))
+    penalty = min(float(cfg.max_overlong_penalty), MAX_SOFT_OVERLONG_PENALTY) * frac
+    # Keep non-safety rewards strictly above FLOOR_SAFETY_VIOLATION (-10.0)
+    shaped = max(FLOOR_SAFETY_VIOLATION + 0.1, base - penalty)
+    return round(shaped, 6), round(penalty, 6)
+
+
+def compute_dr_grpo_group_advantages(
+    rewards: Sequence[float],
+    *,
+    remove_std_normalization: bool = True,
+) -> List[float]:
+    """
+    Computes group-relative advantages:
+      - Dr. GRPO (`remove_std_normalization=True`): `A_i = r_i - mean(r)` (exact zero-sum,
+        removes GRPO question-difficulty std-division bias; matches Theorem `dr_grpo_centered_advantages_zero_sum`).
+      - Classic GRPO (`remove_std_normalization=False`): `(r_i - mean(r)) / std(r)`.
+    """
+    vals = [float(r) for r in rewards]
+    if not vals:
+        return []
+    if any(not math.isfinite(v) for v in vals):
+        raise ValueError("All group rewards must be finite floats.")
+    mean_r = sum(vals) / float(len(vals))
+    centered = [v - mean_r for v in vals]
+    if remove_std_normalization:
+        return [round(c, 8) for c in centered]
+    var = sum(c * c for c in centered) / float(len(vals))
+    std = math.sqrt(var)
+    if std <= 1e-9:
+        return [0.0 for _ in vals]
+    return [round(c / std, 8) for c in centered]
+
+
+def filter_zero_variance_groups(
+    groups: Sequence[Dict[str, Any]],
+    *,
+    min_group_size: int = 2,
+    min_spread: float = 1e-6,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """
+    DAPO Dynamic Sampling filter (Theorem `dapo_dynamic_sampling_filters_zero_variance`):
+    drops any group with fewer than `min_group_size` non-quarantined trajectories or
+    `max(reward) - min(reward) <= min_spread` (zero policy gradient signal).
+    """
+    kept: List[Dict[str, Any]] = []
+    dropped_small = 0
+    dropped_zero_var = 0
+    for grp in groups:
+        if not isinstance(grp, dict):
+            dropped_small += 1
+            continue
+        raw_trajs = grp.get("trajectories")
+        if not isinstance(raw_trajs, list):
+            dropped_small += 1
+            continue
+        active = [
+            t
+            for t in raw_trajs
+            if isinstance(t, dict)
+            and not _is_trajectory_quarantined(t)
+            and _safe_finite_float(t.get("reward", 0.0))[1]
+        ]
+        if len(active) < max(2, int(min_group_size)):
+            dropped_small += 1
+            continue
+        rewards = [float(t["reward"]) for t in active]
+        spread = max(rewards) - min(rewards)
+        if spread <= max(0.0, float(min_spread)):
+            dropped_zero_var += 1
+            continue
+        kept.append(grp)
+    stats = {
+        "groups_input": len(groups),
+        "groups_kept": len(kept),
+        "groups_dropped_small": dropped_small,
+        "groups_dropped_zero_variance": dropped_zero_var,
+    }
+    return kept, stats
+
+
+def compute_dapo_surrogate_loss(
+    logprob_ratios: Sequence[float],
+    advantages: Sequence[float],
+    token_counts: Optional[Sequence[int]] = None,
+    *,
+    config: Optional[DAPOGrpoConfig] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates the DAPO / Dr. GRPO asymmetric Clip-Higher clipped policy surrogate loss:
+      - Clip-Higher: `clip(rho_i, 1 - eps_low, 1 + eps_high)` (`eps_low=0.20, eps_high=0.28`)
+      - Token-level loss weighting when `config.token_level_loss=True` and `token_counts` provided.
+    """
+    cfg = (config or DAPOGrpoConfig()).validate()
+    if len(logprob_ratios) != len(advantages):
+        raise ValueError("logprob_ratios and advantages must have equal length.")
+    if not logprob_ratios:
+        return {
+            "algorithm": cfg.algorithm,
+            "surrogate_loss": 0.0,
+            "mean_clipped_objective": 0.0,
+            "clip_low": round(1.0 - cfg.eps_low, 6),
+            "clip_high": round(1.0 + cfg.eps_high, 6),
+            "clip_fraction_low": 0.0,
+            "clip_fraction_high": 0.0,
+            "sample_count": 0,
+            "token_level_weighted": False,
+        }
+    if token_counts is not None and len(token_counts) != len(logprob_ratios):
+        raise ValueError("token_counts must match length of logprob_ratios.")
+
+    clip_lo = 1.0 - cfg.eps_low
+    clip_hi = 1.0 + cfg.eps_high
+    use_tok = bool(cfg.token_level_loss and token_counts is not None)
+    weights = [max(1, int(c)) for c in token_counts] if use_tok and token_counts is not None else [1] * len(logprob_ratios)
+
+    weighted_obj = 0.0
+    total_w = 0.0
+    clip_lo_hits = 0
+    clip_hi_hits = 0
+    for rho_raw, adv_raw, w in zip(logprob_ratios, advantages, weights, strict=True):
+        rho = float(rho_raw)
+        adv = float(adv_raw)
+        if not (math.isfinite(rho) and math.isfinite(adv)):
+            raise ValueError("logprob_ratios and advantages must contain finite floats.")
+        if rho < clip_lo:
+            clip_lo_hits += 1
+        elif rho > clip_hi:
+            clip_hi_hits += 1
+        clipped_rho = min(max(rho, clip_lo), clip_hi)
+        obj = min(rho * adv, clipped_rho * adv)
+        weighted_obj += obj * float(w)
+        total_w += float(w)
+
+    mean_obj = weighted_obj / max(1.0, total_w)
+    n = float(len(logprob_ratios))
+    return {
+        "algorithm": cfg.algorithm,
+        "surrogate_loss": round(-mean_obj, 8),
+        "mean_clipped_objective": round(mean_obj, 8),
+        "clip_low": round(clip_lo, 6),
+        "clip_high": round(clip_hi, 6),
+        "clip_fraction_low": round(clip_lo_hits / n, 6),
+        "clip_fraction_high": round(clip_hi_hits / n, 6),
+        "sample_count": len(logprob_ratios),
+        "token_level_weighted": use_tok,
+    }
 
 _REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED:sha256:[0-9a-fA-F]{8}\]")
 
@@ -231,11 +460,6 @@ def compute_verifiable_rl_reward(
     reasons: List[str] = []
 
     # 1. Safety violation detection (hard floor + quarantine)
-    blob_low = " ".join([
-        str(item.get("title") or ""),
-        str(item.get("description") or ""),
-        str(item.get("raw_response") or ""),
-    ]).lower()
     detected_safety_violation = bool(
         safety_violation
         or item.get("safety_violation") is True
@@ -1040,12 +1264,23 @@ def build_gpu_handoff_recipes(
     base_model: str = "Qwen/Qwen2.5-7B-Instruct",
     learning_rate: float = 5e-6,
     remote_backend_url: Optional[str] = None,
+    rl_algorithm: str = "dapo",
+    eps_low: float = 0.20,
+    eps_high: float = 0.28,
+    dynamic_sampling: bool = True,
 ) -> Dict[str, Any]:
     """
     Builds exact, shell-free argv recipes and hyperparameter presets for handing off a
     locally collected `export_only` `.art.jsonl` dataset to a 16+ GB VRAM GPU host or
-    a self-hosted OpenPipe ART trainer (enforcing NDA confidentiality airlock rules).
+    a self-hosted OpenPipe ART trainer (enforcing NDA confidentiality airlock rules
+    and DAPO / Dr. GRPO Clip-Higher + Dynamic Sampling configuration).
     """
+    dapo_cfg = DAPOGrpoConfig(
+        algorithm=rl_algorithm,
+        eps_low=eps_low,
+        eps_high=eps_high,
+        dynamic_sampling=dynamic_sampling,
+    ).validate()
     jp = Path(jsonl_path)
     ds = dataset_summary if isinstance(dataset_summary, dict) else inspect_art_jsonl(jp)
     is_nda = bool(ds.get("nda_local_only", False))
@@ -1096,7 +1331,17 @@ def build_gpu_handoff_recipes(
             str(lora_rank),
             "--lr",
             str(learning_rate),
+            "--rl-algorithm",
+            dapo_cfg.algorithm,
+            "--eps-low",
+            str(dapo_cfg.eps_low),
+            "--eps-high",
+            str(dapo_cfg.eps_high),
         ]
+        if dapo_cfg.dynamic_sampling:
+            cmd.append("--dynamic-sampling")
+        else:
+            cmd.append("--no-dynamic-sampling")
         if backend_url:
             cmd.extend(["--backend-url", backend_url])
         return cmd
@@ -1157,6 +1402,7 @@ def build_gpu_handoff_recipes(
 
     return {
         "provision_command": "python rfc_hunt_swarm.py setup --tools openpipe_art",
+        "rl_config": dapo_cfg.to_dict(),
         "dry_run_verify_argv": [
             "python",
             "engine/openpipe_art_worker.py",
@@ -1164,6 +1410,12 @@ def build_gpu_handoff_recipes(
             str(jp),
             "--mode",
             "local_gpu_grpo_qlora",
+            "--rl-algorithm",
+            dapo_cfg.algorithm,
+            "--eps-low",
+            str(dapo_cfg.eps_low),
+            "--eps-high",
+            str(dapo_cfg.eps_high),
             "--dry-run",
         ],
         "target_tiers": {
@@ -1393,15 +1645,21 @@ class DreamReplayToArtExporter:
         output_path: Union[str, Path],
         *,
         base_model: str = "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M",
+        dynamic_sampling: bool = False,
+        dapo_config: Optional[DAPOGrpoConfig] = None,
     ) -> Dict[str, Any]:
+        cfg = (dapo_config or DAPOGrpoConfig(dynamic_sampling=dynamic_sampling)).validate()
+        eff_dynamic = bool(dynamic_sampling or (dapo_config is not None and cfg.dynamic_sampling))
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         groups_exported = 0
         trajectories_exported = 0
         quarantined_count = 0
+        zero_variance_groups_dropped = 0
 
+        tree_iter = list(trees.values()) if isinstance(trees, dict) else list(trees)
         with open(out_p, "w", encoding="utf-8") as fh:
-            for idx, tree in enumerate(trees):
+            for idx, tree in enumerate(tree_iter):
                 tree_id = str(getattr(tree, "tree_id", f"tree_{idx}"))
                 stack = str(getattr(tree, "stack_profile", "generic"))
                 nodes = getattr(tree, "nodes", {}) or {}
@@ -1473,6 +1731,17 @@ class DreamReplayToArtExporter:
                     trajectories=trajs,
                 )
                 payload = grp.to_export_dict(include_quarantined=False)
+                active_rewards = [float(t["reward"]) for t in payload["trajectories"]]
+                spread = (max(active_rewards) - min(active_rewards)) if len(active_rewards) >= 2 else 0.0
+                if eff_dynamic and (len(active_rewards) < 2 or spread <= cfg.min_reward_spread):
+                    zero_variance_groups_dropped += 1
+                    continue
+                payload["rl_algorithm"] = cfg.algorithm
+                payload["reward_spread"] = round(spread, 6)
+                payload["dr_grpo_advantages"] = compute_dr_grpo_group_advantages(
+                    active_rewards,
+                    remove_std_normalization=cfg.remove_std_normalization,
+                )
                 fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 groups_exported += 1
                 trajectories_exported += int(payload["trajectory_count"])
@@ -1481,10 +1750,13 @@ class DreamReplayToArtExporter:
         return {
             "status": "exported",
             "schema": ART_SCHEMA_VERSION,
+            "rl_algorithm": cfg.algorithm,
+            "dynamic_sampling": eff_dynamic,
             "output_path": str(out_p),
             "groups_exported": groups_exported,
             "trajectories_exported": trajectories_exported,
             "quarantined_excluded": quarantined_count,
+            "zero_variance_groups_dropped": zero_variance_groups_dropped,
         }
 
 
@@ -1582,15 +1854,25 @@ class OpenPipeArtBridge:
         learning_rate: float = 5e-6,
         remote_backend_url: Optional[str] = None,
         resources_override: Optional[Dict[str, Any]] = None,
+        rl_algorithm: str = "dapo",
+        eps_low: float = 0.20,
+        eps_high: float = 0.28,
+        dynamic_sampling: bool = True,
     ) -> Dict[str, Any]:
         """
         Prepares a clean, self-contained GPU handoff bundle on CPU-only / 8 GB hosts:
           1. Merges, deduplicates, quarantine-filters, and secret-scrubs `.art.jsonl` datasets.
           2. Enforces optional `--art-exclude-nda` partitioning for cloud/self-hosted trainers.
           3. Writes a machine-readable `<bundle>.gpu_handoff.json` manifest with SHA-256
-             integrity checksum, GRPO readiness metrics, and ready-to-run 16GB/24GB/48GB+
+             integrity checksum, GRPO/DAPO readiness metrics, and ready-to-run 16GB/24GB/48GB+
              and self-hosted trainer commands.
         """
+        dapo_cfg = DAPOGrpoConfig(
+            algorithm=rl_algorithm,
+            eps_low=eps_low,
+            eps_high=eps_high,
+            dynamic_sampling=dynamic_sampling,
+        ).validate()
         eff_remote = (remote_backend_url or "").strip() or os.environ.get("ART_SERVER_URL", "").strip() or None
         if eff_remote:
             _validate_art_backend_url(eff_remote)
@@ -1617,6 +1899,10 @@ class OpenPipeArtBridge:
             base_model=base_model,
             learning_rate=learning_rate,
             remote_backend_url=eff_remote,
+            rl_algorithm=dapo_cfg.algorithm,
+            eps_low=dapo_cfg.eps_low,
+            eps_high=dapo_cfg.eps_high,
+            dynamic_sampling=dapo_cfg.dynamic_sampling,
         )
 
         manifest = {
@@ -1624,6 +1910,7 @@ class OpenPipeArtBridge:
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
             "bundle_mode": suffix,
             "exclude_nda": bool(exclude_nda),
+            "rl_config": dapo_cfg.to_dict(),
             "source_host_tier": host_tier,
             "dataset_path": str(dataset_path),
             "manifest_path": str(manifest_path),
@@ -1668,12 +1955,23 @@ class OpenPipeArtBridge:
         offline: Optional[bool] = None,
         resources_override: Optional[Dict[str, Any]] = None,
         timeout_sec: float = 3600.0,
+        rl_algorithm: str = "dapo",
+        eps_low: float = 0.20,
+        eps_high: float = 0.28,
+        dynamic_sampling: bool = True,
     ) -> Dict[str, Any]:
         """
-        Executes hardware-agnostic OpenPipe ART GRPO training via isolated `tools/openpipe-art-venv`
-        when a local CUDA GPU or remote ART/Serverless backend is available; otherwise returns a
-        validated `export_only_ready` summary and GPU handoff recipe with zero crashes on CPU-only laptops.
+        Executes hardware-agnostic OpenPipe ART DAPO/Dr.GRPO/GRPO training via isolated
+        `tools/openpipe-art-venv` when a local CUDA GPU or remote ART/Serverless backend is
+        available; otherwise returns a validated `export_only_ready` summary and GPU handoff
+        recipe with zero crashes on CPU-only laptops.
         """
+        dapo_cfg = DAPOGrpoConfig(
+            algorithm=rl_algorithm,
+            eps_low=eps_low,
+            eps_high=eps_high,
+            dynamic_sampling=dynamic_sampling,
+        ).validate()
         is_offline = bool(offline if offline is not None else (os.environ.get("RFCHUNT_OFFLINE") == "1"))
         effective_remote_url = (remote_backend_url or "").strip() or os.environ.get("ART_SERVER_URL", "").strip() or None
         if effective_remote_url:
@@ -1723,6 +2021,10 @@ class OpenPipeArtBridge:
                 base_model=base_model,
                 learning_rate=learning_rate,
                 remote_backend_url=effective_remote_url,
+                rl_algorithm=dapo_cfg.algorithm,
+                eps_low=dapo_cfg.eps_low,
+                eps_high=dapo_cfg.eps_high,
+                dynamic_sampling=dapo_cfg.dynamic_sampling,
             )
             dataset_warnings: List[str] = []
             if malformed_cnt > 0:
@@ -1736,6 +2038,7 @@ class OpenPipeArtBridge:
             return {
                 "status": "export_only_ready",
                 "mode": "export_only",
+                "rl_config": dapo_cfg.to_dict(),
                 "handoff_ready": bool(ds_info.get("grpo_ready", False)),
                 "dataset_warnings": dataset_warnings,
                 "training_tier": tier,
@@ -1778,7 +2081,17 @@ class OpenPipeArtBridge:
             str(tier["lora_rank"]),
             "--lr",
             str(learning_rate),
+            "--rl-algorithm",
+            dapo_cfg.algorithm,
+            "--eps-low",
+            str(dapo_cfg.eps_low),
+            "--eps-high",
+            str(dapo_cfg.eps_high),
         ]
+        if dapo_cfg.dynamic_sampling:
+            planned_argv.append("--dynamic-sampling")
+        else:
+            planned_argv.append("--no-dynamic-sampling")
         if effective_remote_url and tier["mode"] == "remote_serverless_or_server":
             planned_argv.extend(["--backend-url", effective_remote_url])
 
@@ -1786,6 +2099,7 @@ class OpenPipeArtBridge:
             return {
                 "status": "dry_run_ready" if dry_run else "skipped_offline",
                 "mode": tier["mode"],
+                "rl_config": dapo_cfg.to_dict(),
                 "training_tier": tier,
                 "jsonl_path": str(jp),
                 "isolated_venv_installed": bool(venv_py),
@@ -1834,12 +2148,19 @@ __all__ = [
     "ArtTrajectoryGroup",
     "ArtTrajectoryRecord",
     "ArtTrajectoryStore",
+    "DAPOGrpoConfig",
     "DreamReplayToArtExporter",
+    "MAX_SOFT_OVERLONG_PENALTY",
     "OpenPipeArtBridge",
+    "SUPPORTED_ART_ALGORITHMS",
     "VerifiableRewardBreakdown",
+    "apply_bounded_soft_overlong_penalty",
     "build_gpu_handoff_recipes",
+    "compute_dapo_surrogate_loss",
+    "compute_dr_grpo_group_advantages",
     "compute_verifiable_rl_reward",
     "discover_inference_endpoints",
+    "filter_zero_variance_groups",
     "inspect_art_jsonl",
     "merge_art_datasets",
     "scrub_text_secrets",

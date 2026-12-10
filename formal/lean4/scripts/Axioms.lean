@@ -41,6 +41,7 @@ def rfchuntRootModules : Array Name := #[
   `HttpFramingInvariants,
   `MeetSemilatticeInvariants,
   `MerkleAuditInvariants,
+  `NextGenRLInvariants,
   `ProofOracleInvariants,
   `ReplicatorContainmentInvariants,
   `RogueGuardrailInvariants,

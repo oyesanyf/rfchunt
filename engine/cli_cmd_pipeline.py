@@ -1390,6 +1390,7 @@ def cmd_dream(args):
         num_seeds = max(2, int(getattr(args, "dream_seeds", 10) or 10))
         budget_steps = max(1, int(getattr(args, "dream_budget", 40) or 40))
         live_lab = bool(getattr(args, "dream_live_lab", False))
+        include_nextgen = bool(getattr(args, "dream_nextgen", False))
         _bench_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
         with _bench_ctx:
             report = run_dream_benchmark_cli(
@@ -1401,6 +1402,7 @@ def cmd_dream(args):
                 stack_profile=stack_profile,
                 strict_offline=bool(os.environ.get("RFCHUNT_OFFLINE") == "1" and not live_lab),
                 save_policy_path=export_path if export_path else None,
+                include_nextgen=include_nextgen,
             )
         if as_json:
             render_json(report.to_dict())
@@ -1408,6 +1410,7 @@ def cmd_dream(args):
         print(report.format_markdown_table())
         return
 
+    use_nextgen = bool(getattr(args, "dream_nextgen", False))
     _dream_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
     with _dream_ctx:
         print(f"[*] Initializing Dream-RSI World Model from {db_path}...")
@@ -1418,21 +1421,60 @@ def cmd_dream(args):
         optimizer = DreamRSIOptimizer(model)
         store = DreamPolicyStore(storage_path=export_path)
 
-        print(f"[*] Executing {generations} generations of off-policy dreaming ({rollouts} rollouts each)...")
-        evolved_history = []
-        for _ in range(generations):
-            evolved = optimizer.evolve_policy_generation(rollouts_per_candidate=rollouts)
-            if stack_profile:
-                evolved.stack_profile = str(stack_profile)
-            store.save_policy(evolved)
-            evolved_history.append(evolved.to_dict())
-            gain_str = f"+{evolved.rsi_gain * 100:.1f}%" if evolved.rsi_gain > 0 else "0.0%"
-            backend = getattr(evolved, "simulator_backend", "synthetic_heuristic_fallback")
-            val_fit = float(getattr(evolved, "val_fitness_score", 0.0) or 0.0)
-            print(
-                f"  [Gen {evolved.generation}] Backend: {backend} | Fitness: {evolved.fitness_score:.2f} "
-                f"| Val: {val_fit:.2f} | RSI Gain: {gain_str} | Yield: {evolved.simulated_yield:.1%}"
-            )
+        nextgen_artifacts: Dict[str, Any] = {}
+        if use_nextgen:
+            from engine.dream_replay_pool import ReplayTreePool
+
+            pool = ReplayTreePool.from_sqlite(db_path)
+            if len(pool) >= 1:
+                print(
+                    f"[*] Executing Next-Gen Experience-Handoff RL + R2-Flow/RSIPO evolution "
+                    f"across {len(pool)} replay trees ({generations} generations)..."
+                )
+                evolved = optimizer.evolve_nextgen_policy_from_replay(
+                    pool,
+                    generations=generations,
+                    stack_profile=stack_profile,
+                )
+                store.save_policy(evolved)
+                evolved_history = [evolved.to_dict()]
+                nextgen_artifacts = dict(optimizer.last_evolution_report.get("nextgen_rl") or {})
+                pb_dict = evolved.playbook if isinstance(evolved.playbook, dict) else {}
+                pb_ver = int(pb_dict.get("version", 0) or 0)
+                pb_rules = len(pb_dict.get("rules") or [])
+                gain_str = f"+{evolved.rsi_gain * 100:.1f}%" if evolved.rsi_gain > 0 else "0.0%"
+                print(
+                    f"  [NextGen Gen {evolved.generation}] Playbook v{pb_ver} "
+                    f"({pb_rules} rules) | Skills: {len(evolved.skill_weights)} "
+                    f"| Fitness: {evolved.fitness_score:.2f} | Val: {evolved.val_fitness_score:.2f} "
+                    f"| RSI Gain: {gain_str}"
+                )
+            else:
+                print("[*] No persisted replay trees found; running standard off-policy dreaming with Next-Gen metadata...")
+                evolved_history = []
+                for _ in range(generations):
+                    evolved = optimizer.evolve_policy_generation(rollouts_per_candidate=rollouts)
+                    evolved.enable_nextgen_rl = True
+                    if stack_profile:
+                        evolved.stack_profile = str(stack_profile)
+                    store.save_policy(evolved)
+                    evolved_history.append(evolved.to_dict())
+        else:
+            print(f"[*] Executing {generations} generations of off-policy dreaming ({rollouts} rollouts each)...")
+            evolved_history = []
+            for _ in range(generations):
+                evolved = optimizer.evolve_policy_generation(rollouts_per_candidate=rollouts)
+                if stack_profile:
+                    evolved.stack_profile = str(stack_profile)
+                store.save_policy(evolved)
+                evolved_history.append(evolved.to_dict())
+                gain_str = f"+{evolved.rsi_gain * 100:.1f}%" if evolved.rsi_gain > 0 else "0.0%"
+                backend = getattr(evolved, "simulator_backend", "synthetic_heuristic_fallback")
+                val_fit = float(getattr(evolved, "val_fitness_score", 0.0) or 0.0)
+                print(
+                    f"  [Gen {evolved.generation}] Backend: {backend} | Fitness: {evolved.fitness_score:.2f} "
+                    f"| Val: {val_fit:.2f} | RSI Gain: {gain_str} | Yield: {evolved.simulated_yield:.1%}"
+                )
 
         summary = store.export_summary(stack_profile=stack_profile)
         print(f"\n[+] Dream-RSI Optimization Complete. Policies saved to {export_path}.")
@@ -1441,7 +1483,10 @@ def cmd_dream(args):
 
     if as_json:
         from engine.cli_render import render_json
-        render_json({"summary": summary, "generations": evolved_history})
+        out_obj: Dict[str, Any] = {"summary": summary, "generations": evolved_history}
+        if nextgen_artifacts:
+            out_obj["nextgen"] = nextgen_artifacts
+        render_json(out_obj)
 
 
 def cmd_caldera(args):

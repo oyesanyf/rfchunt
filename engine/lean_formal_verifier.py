@@ -608,8 +608,14 @@ def verify_lean_workspace(
             modules.append(audit_lean_file(lean_file))
 
     total_theorems = sum(len(m.theorems) for m in modules)
-    lean_bin = shutil.which("lean")
-    lake_bin = shutil.which("lake")
+    elan_bin = Path.home() / ".elan" / "bin"
+    exe_ext = ".exe" if os.name == "nt" else ""
+    lean_bin = shutil.which("lean") or (
+        str(elan_bin / f"lean{exe_ext}") if (elan_bin / f"lean{exe_ext}").is_file() else None
+    )
+    lake_bin = shutil.which("lake") or (
+        str(elan_bin / f"lake{exe_ext}") if (elan_bin / f"lake{exe_ext}").is_file() else None
+    )
 
     if not modules or any(not m.clean_proofs for m in modules):
         integrity_diags = _collect_integrity_diagnostics(modules, rfchunt_pkg)

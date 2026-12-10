@@ -6,10 +6,15 @@ on:
     paths:
       - "formal/lean4/**"
       - "engine/lean_formal_verifier.py"
+      - "engine/dream_nextgen_rl.py"
+      - "engine/dream_rsi_optimizer.py"
+      - "engine/openpipe_art_bridge.py"
       - "engine/ensemble_orchestrator.py"
       - "engine/mitre_atlas_stix.py"
       - "engine/atlas_llm_evaluator.py"
       - "tests/test_lean_formal_verifier.py"
+      - "tests/test_dream_nextgen_rl_and_dapo.py"
+      - "tests/e2e_formal_scope_gha/**"
       - "tests/test_ensemble_orchestrator.py"
       - "tests/test_mitre_atlas_stix.py"
       - "tests/test_atlas_llm_evaluator.py"
@@ -18,10 +23,15 @@ on:
     paths:
       - "formal/lean4/**"
       - "engine/lean_formal_verifier.py"
+      - "engine/dream_nextgen_rl.py"
+      - "engine/dream_rsi_optimizer.py"
+      - "engine/openpipe_art_bridge.py"
       - "engine/ensemble_orchestrator.py"
       - "engine/mitre_atlas_stix.py"
       - "engine/atlas_llm_evaluator.py"
       - "tests/test_lean_formal_verifier.py"
+      - "tests/test_dream_nextgen_rl_and_dapo.py"
+      - "tests/e2e_formal_scope_gha/**"
       - "tests/test_ensemble_orchestrator.py"
       - "tests/test_mitre_atlas_stix.py"
       - "tests/test_atlas_llm_evaluator.py"
@@ -49,6 +59,9 @@ jobs:
           lake build
           lake build rfchunt-lean-oracle
           lake exe module-system
+          lake exe axioms
+          lake exe kernel-check --forbid-new-axioms --module NextGenRLInvariants --module ArtRewardInvariants
+          lake exe runLinter
 
       - name: Set up Python and Verify Hybrid Bridge
         uses: actions/setup-python@v5

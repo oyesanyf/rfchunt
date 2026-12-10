@@ -611,7 +611,7 @@ class ArxivSecurityBridge:
                 synthesize_production_python_code,
             )
 
-            return {
+            api_dict: Dict[str, Callable[..., Any]] = {
                 "auto_repair_generated_code": auto_repair_generated_code,
                 "run_dream_rsi_rl_optimization": run_dream_rsi_rl_optimization,
                 "evaluate_python_candidate": evaluate_python_candidate,
@@ -629,6 +629,30 @@ class ArxivSecurityBridge:
                 "run_model_panel_verification": run_model_panel_verification,
                 "synthesize_production_python_code": synthesize_production_python_code,
             }
+            # Optional arxiv-to-code PR #3 (autoresearch) & PR #4 (Next-Gen RL + DAPO/Dr.GRPO) hooks
+            try:
+                from arxiv_to_code.autoresearch_engine import (  # type: ignore
+                    PaperPipelineStrategy,
+                    run_autoresearch_paper_pipeline,
+                )
+
+                api_dict["PaperPipelineStrategy"] = PaperPipelineStrategy
+                api_dict["run_autoresearch_paper_pipeline"] = run_autoresearch_paper_pipeline
+            except Exception:
+                pass
+            try:
+                from arxiv_to_code.dream_rsi_engine import (  # type: ignore
+                    run_nextgen_rl_rsi_optimization,
+                )
+                from arxiv_to_code.rlvr_dapo_grpo import (  # type: ignore
+                    export_rlvr_dapo_dataset,
+                )
+
+                api_dict["run_nextgen_rl_rsi_optimization"] = run_nextgen_rl_rsi_optimization
+                api_dict["export_rlvr_dapo_dataset"] = export_rlvr_dapo_dataset
+            except Exception:
+                pass
+            return api_dict
         except Exception:
             return None
 
@@ -743,7 +767,9 @@ class ArxivSecurityBridge:
         evolve: bool = True,
         output_dir: Optional[Path] = None,
         use_rl: bool = False,
+        use_nextgen_rl: bool = False,
         rl_cycles: int = 2,
+        strategy: Optional[Any] = None,
         verify_panel: bool = False,
         panel_size: int = 2,
         panel_models: Optional[List[str]] = None,
@@ -846,9 +872,18 @@ class ArxivSecurityBridge:
                 det_checks_summary: Dict[str, Any] = {}
 
                 if api is not None:
-                    extractions, _ = api["extract_grounded_breakouts"](paper)
-                    rank_info = api["compute_article_rank"](paper, extractions)
-                    py_bundle = api["synthesize_production_python_code"](paper, extractions)
+                    try:
+                        extractions, _ = api["extract_grounded_breakouts"](paper, strategy=strategy)
+                    except TypeError:
+                        extractions, _ = api["extract_grounded_breakouts"](paper)
+                    try:
+                        rank_info = api["compute_article_rank"](paper, extractions, strategy=strategy)
+                    except TypeError:
+                        rank_info = api["compute_article_rank"](paper, extractions)
+                    try:
+                        py_bundle = api["synthesize_production_python_code"](paper, extractions, strategy=strategy)
+                    except TypeError:
+                        py_bundle = api["synthesize_production_python_code"](paper, extractions)
                     py_code = py_bundle["production_python_code"]
                     code_stage = "synthesized"
                     if evolve:
@@ -871,8 +906,13 @@ class ArxivSecurityBridge:
                         fitness = float(eval_m.total_fitness)
                         tests_str = f"{eval_m.tests_passed}/{eval_m.tests_total}"
 
-                    if use_rl and "run_dream_rsi_rl_optimization" in api:
-                        rl_rep = api["run_dream_rsi_rl_optimization"](
+                    if (use_rl or use_nextgen_rl) and "run_dream_rsi_rl_optimization" in api:
+                        rl_fn = (
+                            api["run_nextgen_rl_rsi_optimization"]
+                            if (use_nextgen_rl and "run_nextgen_rl_rsi_optimization" in api)
+                            else api["run_dream_rsi_rl_optimization"]
+                        )
+                        rl_rep = rl_fn(
                             seed_python_code=final_code,
                             arxiv_id=arxiv_id,
                             rl_cycles=max(1, int(rl_cycles)),
@@ -889,7 +929,7 @@ class ArxivSecurityBridge:
                             final_code = rl_rep["champion_candidate"]["source_code"]
                             fitness = rl_fit
                             tests_str = f"{rl_rep['champion_metrics']['tests_passed']}/{rl_rep['champion_metrics']['tests_total']}"
-                            code_stage = "rl_dream_rsi_champion"
+                            code_stage = "rl_nextgen_champion" if use_nextgen_rl else "rl_dream_rsi_champion"
 
                     if verify_panel and "run_model_panel_verification" in api:
                         ver_res = api["run_model_panel_verification"](
