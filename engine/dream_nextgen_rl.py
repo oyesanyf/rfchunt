@@ -25,11 +25,18 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from engine.dream_replay_pool import DiscoveryTree, ReplayNode
+from engine.harness2_engine import LeakFirewall
+from engine.scan_accuracy_gate import (
+    SCAN_PROFILE_GENERAL,
+    SCAN_PROFILE_HACKERONE,
+    resolve_scan_profile,
+)
 
 # =============================================================================
 # 1. RSIPO Empirical Bayes Shrinkage (arXiv:2610.15772)
@@ -177,6 +184,9 @@ class ProtocolExperiencePlaybook:
         arm = str(mutator_family or "").strip()
         dom = str(domain or "").strip().lower()
         stk = str(stack_profile or "generic").strip().lower() or "generic"
+        pb_stk = str(self.stack_profile or "generic").strip().lower() or "generic"
+        if pb_stk in _PROFILE_NAMES and pb_stk != stk:
+            return 0.0
         delta = 0.0
 
         for rule in self.rules:
@@ -692,7 +702,325 @@ class ProtocolSkillLibrary:
         return cls(skills=parsed)
 
 
+# =============================================================================
+# 4. Harness² Experience Bridge (Profile-Partitioned ACE-RL + c6 SKILL.md Export)
+# =============================================================================
+
+_PROFILE_NAMES = frozenset({SCAN_PROFILE_GENERAL, SCAN_PROFILE_HACKERONE})
+_NEG_CUE_MARKERS = (
+    "avoid",
+    "abstain",
+    "keep_base",
+    "false positive",
+    "false-positive",
+    "suppress",
+    "noise",
+    "reject",
+)
+
+
+def _sanitize_single_line(text: str, *, max_len: int = 200) -> str:
+    cleaned = re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def _derive_harness2_arm(item: Mapping[str, Any]) -> str:
+    for key in ("mutator_family", "arm", "rule_id", "category"):
+        raw = str(item.get(key) or "").strip()
+        if raw:
+            return raw[:80]
+    dom = str(item.get("domain") or "").strip()
+    cue = str(item.get("cue") or "").strip()
+    if dom:
+        slug_dom = re.sub(r"[^A-Za-z0-9_]+", "_", dom.upper()).strip("_")
+        if slug_dom:
+            return f"H2_{slug_dom}"[:80]
+    if cue:
+        digest = hashlib.sha256(cue.encode("utf-8")).hexdigest()[:8].upper()
+        return f"H2_CUE_{digest}"
+    return "HARNESS2_AUDIT"
+
+
+def _normalize_skill_slug(raw_id: str, domain: str, fallback_idx: int) -> str:
+    base = f"{raw_id}_{domain}" if domain else raw_id
+    cleaned = re.sub(r"[^a-z0-9_\-]+", "_", str(base).lower()).strip("_-")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"rl_{fallback_idx}_{cleaned}".strip("_")
+    return cleaned[:48]
+
+
+class Harness2ExperienceBridge:
+    """
+    Bidirectional bridge between Harness² Experience Libraries (`cue`/`lesson`/`evidence`)
+    and Dream-RSI Next-Gen RL (`ProtocolExperiencePlaybook` + `ProtocolSkillLibrary`),
+    strictly partitioned by `scan_profile` (`general` vs `hackerone`) and guarded by
+    `LeakFirewall` and the Lean-4-checked zero-noise / Empirical-Bayes invariants.
+    """
+
+    @staticmethod
+    def ingest_harness2_lessons(
+        lessons: Sequence[Mapping[str, Any]],
+        *,
+        scan_profile: str = SCAN_PROFILE_GENERAL,
+        prior_playbook: ProtocolExperiencePlaybook | None = None,
+        prior_tau2: float = 2.0,
+    ) -> ProtocolExperiencePlaybook:
+        eff_profile = resolve_scan_profile(scan_profile)
+
+        # Fail-closed LeakFirewall inspection across all raw input records before ingestion
+        leak_tree: dict[str, str] = {}
+        for idx, rec in enumerate(lessons):
+            if not isinstance(rec, Mapping):
+                raise TypeError(f"Harness² lesson at index {idx} must be a mapping")
+            for k, v in rec.items():
+                leak_tree[f"lesson_{idx}/{k}"] = "" if v is None else str(v)
+        if leak_tree:
+            LeakFirewall.assert_tree_clean(leak_tree)
+
+        arm_scores: dict[str, list[float]] = {}
+        arm_domains: dict[str, dict[str, int]] = {}
+        arm_actions: dict[str, list[str]] = {}
+        arm_cues: dict[str, list[str]] = {}
+        arm_lessons: dict[str, list[str]] = {}
+        arm_evidences: dict[str, list[str]] = {}
+        arm_tasks: dict[str, set[str]] = {}
+
+        for idx, rec in enumerate(lessons):
+            rec_prof_raw = rec.get("scan_profile")
+            if rec_prof_raw is not None and str(rec_prof_raw).strip():
+                rec_prof = resolve_scan_profile(str(rec_prof_raw))
+                if rec_prof != eff_profile:
+                    # Strictly partition profiles: never ingest cross-profile lessons
+                    continue
+
+            cue = str(rec.get("cue") or "").strip()
+            lesson_txt = str(rec.get("lesson") or "").strip()
+            evidence_txt = str(rec.get("evidence") or "").strip()
+            if not cue and not lesson_txt:
+                continue
+
+            raw_score = rec.get("contrast_score", 0.0)
+            try:
+                c_score = float(raw_score)
+            except (TypeError, ValueError):
+                c_score = 0.0
+            if not math.isfinite(c_score):
+                c_score = 0.0
+
+            arm = _derive_harness2_arm(rec)
+            arm_scores.setdefault(arm, []).append(c_score)
+            dom = str(rec.get("domain") or "").strip().lower()
+            if dom:
+                arm_domains.setdefault(arm, {})
+                arm_domains[arm][dom] = arm_domains[arm].get(dom, 0) + 1
+
+            explicit_act = str(rec.get("action") or "").strip().lower()
+            if explicit_act in ("prefer", "avoid"):
+                arm_actions.setdefault(arm, []).append(explicit_act)
+
+            if cue:
+                arm_cues.setdefault(arm, []).append(cue)
+            if lesson_txt:
+                arm_lessons.setdefault(arm, []).append(lesson_txt)
+            if evidence_txt:
+                arm_evidences.setdefault(arm, []).append(evidence_txt)
+            tid = str(rec.get("task") or rec.get("task_id") or f"h2-{idx + 1}").strip()
+            if tid:
+                arm_tasks.setdefault(arm, set()).add(tid)
+
+        all_scores = [s for vals in arm_scores.values() for s in vals]
+        prior_same_profile = (
+            prior_playbook is not None
+            and str(prior_playbook.stack_profile or "").strip().lower() == eff_profile
+        )
+        if all_scores:
+            global_mean, _ = compute_sample_mean_var(all_scores)
+        elif prior_same_profile and prior_playbook and prior_playbook.arm_eb_estimates:
+            prior_vals = [float(v) for v in prior_playbook.arm_eb_estimates.values() if math.isfinite(float(v))]
+            global_mean, _ = compute_sample_mean_var(prior_vals) if prior_vals else (0.0, 4.0)
+        else:
+            global_mean = 0.0
+
+        eb_estimates: dict[str, float] = {}
+        rules: list[ProtocolPlaybookRule] = []
+        seen_arms: set[str] = set()
+
+        for rule_idx, (arm, scores) in enumerate(sorted(arm_scores.items()), start=1):
+            seen_arms.add(arm)
+            s_mean, s_var = compute_sample_mean_var(scores)
+            eb_val, eb_w = empirical_bayes_shrinkage(
+                sample_mean=s_mean,
+                sample_var=s_var,
+                n=len(scores),
+                prior_mean=global_mean,
+                prior_tau2=prior_tau2,
+            )
+            eb_estimates[arm] = eb_val
+            dom_counts = arm_domains.get(arm, {})
+            top_dom = max(dom_counts.items(), key=lambda kv: kv[1])[0] if dom_counts else ""
+
+            explicit_acts = arm_actions.get(arm, [])
+            joined_lessons = " ".join(arm_lessons.get(arm, [])).lower()
+            if explicit_acts:
+                avoid_cnt = sum(1 for a in explicit_acts if a == "avoid")
+                action = "avoid" if avoid_cnt > len(explicit_acts) / 2.0 else "prefer"
+            elif eb_val < 0.0 or (eb_val <= 0.0 and any(tok in joined_lessons for tok in _NEG_CUE_MARKERS)):
+                action = "avoid"
+            else:
+                action = "prefer"
+
+            cue_sample = (arm_cues.get(arm) or [""])[0]
+            les_sample = (arm_lessons.get(arm) or [""])[0]
+            evi_sample = (arm_evidences.get(arm) or [""])[0]
+            rationale_parts = [p for p in (les_sample, cue_sample, evi_sample) if p]
+            rationale = " | ".join(rationale_parts) if rationale_parts else f"Harness² EB={eb_val:+.2f}"
+
+            conf = min(0.95, 0.45 + 0.35 * eb_w + 0.05 * min(4, len(scores)))
+            rules.append(
+                ProtocolPlaybookRule(
+                    rule_id=f"h2-{eff_profile}-{rule_idx}",
+                    stack_profile=eff_profile,
+                    mutator_family=arm,
+                    domain=top_dom,
+                    action=action,
+                    rationale=rationale,
+                    confidence=conf,
+                    evidence_count=len(scores),
+                    eb_reward_estimate=eb_val,
+                    source_tree_ids=sorted(arm_tasks.get(arm, set())),
+                ).clamp_safe()
+            )
+
+        # Carry forward same-profile rules from prior_playbook without ever leaking opposite profile
+        if prior_playbook is not None:
+            for prev_rule in prior_playbook.rules:
+                prev_stk = str(prev_rule.stack_profile or "").strip().lower()
+                if prev_stk in _PROFILE_NAMES and prev_stk != eff_profile:
+                    continue
+                if prev_stk != eff_profile and str(prior_playbook.stack_profile or "").strip().lower() != eff_profile:
+                    continue
+                if prev_rule.mutator_family not in seen_arms:
+                    rules.append(
+                        ProtocolPlaybookRule(
+                            rule_id=prev_rule.rule_id,
+                            stack_profile=eff_profile,
+                            mutator_family=prev_rule.mutator_family,
+                            domain=prev_rule.domain,
+                            action=prev_rule.action,
+                            rationale=prev_rule.rationale,
+                            confidence=prev_rule.confidence,
+                            evidence_count=prev_rule.evidence_count,
+                            eb_reward_estimate=prev_rule.eb_reward_estimate,
+                            source_tree_ids=list(prev_rule.source_tree_ids),
+                        ).clamp_safe()
+                    )
+                    if prev_rule.mutator_family not in eb_estimates:
+                        eb_estimates[prev_rule.mutator_family] = float(prev_rule.eb_reward_estimate)
+
+        next_ver = (prior_playbook.version + 1) if prior_same_profile and prior_playbook is not None else 1
+        return ProtocolExperiencePlaybook(
+            version=next_ver,
+            stack_profile=eff_profile,
+            origin=f"harness2_experience_bridge:{eff_profile}",
+            val_fitness_score=0.0,
+            rules=rules,
+            arm_eb_estimates=eb_estimates,
+        )
+
+    @staticmethod
+    def export_playbook_to_harness2_skills(
+        playbook: ProtocolExperiencePlaybook,
+        skill_lib: ProtocolSkillLibrary,
+        *,
+        scan_profile: str = SCAN_PROFILE_GENERAL,
+    ) -> dict[str, str]:
+        eff_profile = resolve_scan_profile(scan_profile)
+
+        # Strictly isolate playbook rules to the requested scan_profile
+        pb_profile_raw = str(playbook.stack_profile or "").strip().lower()
+        pb_compatible = pb_profile_raw not in _PROFILE_NAMES or pb_profile_raw == eff_profile
+        matching_rules: list[ProtocolPlaybookRule] = []
+        if pb_compatible:
+            for r in playbook.rules:
+                r_stk = str(r.stack_profile or "").strip().lower()
+                if r_stk in _PROFILE_NAMES and r_stk != eff_profile:
+                    continue
+                matching_rules.append(r)
+
+        exported: dict[str, str] = {}
+        used_names: set[str] = set()
+        sorted_skills = sorted(
+            skill_lib.skills.values(),
+            key=lambda s: (-float(s.eb_shrunk_value), str(s.skill_id)),
+        )
+
+        for idx, sk in enumerate(sorted_skills, start=1):
+            if not admit_protocol_skill_gate(
+                sk.verified_vuln_hits,
+                sk.verified_chain_hits,
+                sk.noise_hits,
+            ):
+                continue
+
+            sk_stk = str(sk.stack_profile or "").strip().lower()
+            if sk_stk in _PROFILE_NAMES and sk_stk != eff_profile:
+                continue
+
+            sname = _normalize_skill_slug(sk.skill_id, sk.domain, idx)
+            if sname in used_names:
+                sname = f"{sname[:40]}_{idx}"
+            used_names.add(sname)
+
+            seq_text = " -> ".join(sk.mutator_sequence) if sk.mutator_sequence else "GENERIC_PROBE"
+            dom_label = sk.domain or "general_security"
+            desc = _sanitize_single_line(
+                f"executing verified {eff_profile} {dom_label} chain ({seq_text})",
+                max_len=160,
+            )
+
+            rel_rules = [
+                r
+                for r in matching_rules
+                if r.mutator_family in sk.mutator_sequence
+                or (not r.domain or r.domain == sk.domain.lower())
+            ]
+
+            body_lines = [
+                "---",
+                f"name: {sname}",
+                f"description: {desc}",
+                "---",
+                f"# Protocol Skill: {sname}",
+                "",
+                f"- **Scan Profile**: `{eff_profile}`",
+                f"- **Domain**: `{dom_label}`",
+                f"- **Mutator Sequence**: `{seq_text}`",
+                f"- **Verified Hits**: vuln={int(sk.verified_vuln_hits)}, chain={int(sk.verified_chain_hits)}, noise=0",
+                f"- **Empirical Bayes Score**: `{float(sk.eb_shrunk_value):.4f}` (n={int(sk.sample_count)})",
+                "",
+                "## Operational Guidance",
+                f"- Execute verified sequence `{seq_text}` under strict `{eff_profile}` profile boundaries.",
+                "- Maintain lossless accounting (`dropped_count == 0`) and zero-noise admission.",
+            ]
+            if rel_rules:
+                body_lines.append("")
+                body_lines.append("## Playbook Rules")
+                for r in rel_rules[:6]:
+                    body_lines.append(
+                        f"- [{r.action.upper()}] `{r.mutator_family}` (EB={float(r.eb_reward_estimate):+.2f}, "
+                        f"conf={float(r.confidence):.2f}): {_sanitize_single_line(r.rationale, max_len=200)}"
+                    )
+
+            exported[f"skills/{sname}/SKILL.md"] = "\n".join(body_lines) + "\n"
+
+        if exported:
+            LeakFirewall.assert_tree_clean(exported)
+        return exported
+
+
 __all__ = [
+    "Harness2ExperienceBridge",
     "ProtocolExperiencePlaybook",
     "ProtocolPlaybookCurator",
     "ProtocolPlaybookRule",

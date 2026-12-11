@@ -39,20 +39,122 @@ from rfc_fetcher import RFCFetcher
 def cmd_harness2(args):
     """
     Executes Google Research Harness² Recursive Agent Harnessing (arXiv:2610.14224)
-    in standalone or report mode.
+    in standalone protocol, local-folder security harness, or report mode.
     """
-    from engine.harness2_engine import Harness2ProtocolEngine, RFCHUNT_SURFACE
+    from pathlib import Path
+
+    from engine.cli_render import render_json
+    from engine.harness2_engine import (
+        RFCHUNT_AGENT_SURFACE,
+        Harness2SecurityHarnessEngine,
+        LeakFirewall,
+    )
     from engine.safe_network_validator import validate_and_authorize_target
+    from engine.scan_accuracy_gate import resolve_scan_profile
+
+    json_mode = bool(getattr(args, "as_json", False) or getattr(args, "json", False))
+    target_folder = (
+        getattr(args, "harness2_target_folder", None)
+        or getattr(args, "folder", None)
+        or getattr(args, "repo", None)
+    )
 
     t_host = getattr(args, "host", None) or getattr(args, "target", None) or "127.0.0.1"
     ok, reason = validate_and_authorize_target(t_host, authorized=getattr(args, "authorized", False))
     if not ok:
-        print(f"[!] Target authorization error for {t_host}: {reason}")
+        if json_mode:
+            render_json({"ok": False, "error": f"Target authorization error for {t_host}: {reason}"})
+        else:
+            print(f"[!] Target authorization error for {t_host}: {reason}")
         sys.exit(1)
 
     runs_root = getattr(args, "harness2_runs_dir", None) or getattr(args, "runs_dir", None) or "runs/harness2"
     t_port = getattr(args, "port", 8080) or 8080
     show_report = bool(getattr(args, "harness2_report", False) or getattr(args, "report", False))
+
+    if target_folder is not None and not show_report:
+        resolved_folder = Path(str(target_folder)).resolve()
+        if not resolved_folder.is_dir():
+            err_msg = f"Target folder does not exist or is not a directory: {target_folder}"
+            if json_mode:
+                render_json({"ok": False, "error": err_msg})
+            else:
+                print(f"[!] {err_msg}")
+            sys.exit(1)
+
+        raw_profile = getattr(args, "harness2_profile", None) or getattr(args, "scan_profile", None) or "general"
+        eff_profile = resolve_scan_profile(raw_profile)
+        k = max(1, int(getattr(args, "harness2_k", None) or getattr(args, "k", None) or 1))
+        raw_h2_mode = getattr(args, "harness2_mode", None) or getattr(args, "mode", None) or "parallel"
+        req_mode = raw_h2_mode if raw_h2_mode in ("parallel", "sequential", "agg", "seq", "both") else "parallel"
+        modes_to_run = ["parallel", "sequential"] if req_mode == "both" else [req_mode]
+        raw_domain = getattr(args, "harness2_domain", None) or getattr(args, "domain", None) or "auto"
+        sec_domain = (
+            f"repo_security_{eff_profile}"
+            if raw_domain == "auto"
+            else LeakFirewall.scrub_text(raw_domain, replacement="redacted")
+        )
+        folder_label = LeakFirewall.scrub_text(resolved_folder.name or "repository", replacement="redacted")
+        task_id = f"SEC-{folder_label}-{eff_profile}"
+
+        db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
+        try:
+            sec_engine = Harness2SecurityHarnessEngine(
+                runs_root=runs_root,
+                surface=RFCHUNT_AGENT_SURFACE,
+                scan_profile=eff_profile,
+                target_host=t_host,
+                target_port=t_port,
+                target_folder=str(resolved_folder),
+            )
+            mode_results: list[dict] = []
+            for mode in modes_to_run:
+                res = sec_engine.run_mode(mode=mode, task_id=task_id, k=k, domain=sec_domain)
+                res_dict = res.to_dict()
+                db.save_harness2_run(res_dict)
+                mode_results.append(res_dict)
+
+            if json_mode:
+                primary = mode_results[0] if mode_results else {}
+                render_json(
+                    {
+                        "ok": True,
+                        "engine": "Harness2SecurityHarnessEngine",
+                        "target_folder": str(resolved_folder),
+                        "scan_profile": eff_profile,
+                        "runs_root": str(sec_engine.runs_root),
+                        "dropped_count": 0,
+                        "task_id": primary.get("task_id", task_id),
+                        "domain": primary.get("domain", sec_domain),
+                        "mode": primary.get("mode", modes_to_run[0]),
+                        "k": k,
+                        "adopted_label": primary.get("adopted_label"),
+                        "leak_firewall_clean": primary.get("leak_firewall_clean"),
+                        "library_dir": primary.get("library_dir"),
+                        "ledger": primary.get("ledger"),
+                        "experience": primary.get("experience"),
+                        "modes": mode_results,
+                    }
+                )
+            else:
+                print(f"\n{'='*78}")
+                print("  HARNESS² SECURITY HARNESS AUDIT (GENERALIZED LOCAL REPOSITORY)")
+                print(f"  Target Folder : {resolved_folder}")
+                print(f"  Scan Profile  : {eff_profile}")
+                print(f"{'='*78}")
+                for res_dict in mode_results:
+                    l_dict = res_dict.get("ledger") or {}
+                    exp_dict = res_dict.get("experience") or {}
+                    print(f"  [+] Task ID            : {res_dict.get('task_id')}")
+                    print(f"  [+] Recursion Mode     : {res_dict.get('mode')} (k={res_dict.get('k')})")
+                    print(f"  [+] Adopted Candidate  : {res_dict.get('adopted_label')} (LeakFirewall Clean: {res_dict.get('leak_firewall_clean')})")
+                    print(f"  [+] Budget Verified    : {l_dict.get('budget_verified')} (R={l_dict.get('actual_rollouts')}/{l_dict.get('expected_rollouts')}, P={l_dict.get('actual_sessions')}/{l_dict.get('expected_sessions')})")
+                    print(f"  [+] Cue / Lesson       : {exp_dict.get('cue')} | {exp_dict.get('lesson')}")
+                    print(f"  [+] Library Dir        : {res_dict.get('library_dir')}")
+                    print(f"{'='*78}\n")
+        finally:
+            db.close()
+        return
 
     db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
     try:

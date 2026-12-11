@@ -297,6 +297,14 @@ RESOURCE_BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "docker_required": False,
         "description": "Headless Playwright DOM XSS & postMessage sink verifier",
     },
+    "harness2_reflection": {
+        "min_total_ram_gb": 4.0,
+        "min_free_ram_gb": 0.25,
+        "min_cpu_cores": 1,
+        "min_free_disk_gb": 0.25,
+        "docker_required": False,
+        "description": "Harness² anonymized lossless experience reflection scoped to effective_scan_profile",
+    },
 }
 
 CONDITIONAL_RESOURCE_GATED_TOOLS: dict[str, str] = {
@@ -6565,6 +6573,7 @@ class EnsembleOrchestrator:
         scan_profile: str = "general",
         program_meta: dict[str, Any] | None = None,
         policy_text: str = "",
+        enable_harness2_reflection: bool = False,
     ) -> dict[str, Any]:
         """
         Runs lossless consensus across ALL raw findings (zero dropped), writes:
@@ -6779,6 +6788,80 @@ class EnsembleOrchestrator:
             if compliance_evidence.get("artifact_path"):
                 report_files["compliance_evidence_json"] = str(compliance_evidence["artifact_path"])
 
+        # 5. Optional Harness² anonymized experience reflection (zero severity mutation, dropped_count == 0)
+        harness2_reflection: dict[str, Any] = {"status": "disabled", "recorded": False}
+        if enable_harness2_reflection:
+            budget = evaluate_resource_budget("harness2_reflection", target_path=target_root)
+            if not budget.get("allowed", True):
+                harness2_reflection = {
+                    "status": "deferred_resource_budget",
+                    "recorded": False,
+                    "scan_profile": effective_scan_profile,
+                    "budget_reasons": list(budget.get("reasons") or []),
+                }
+            else:
+                from engine.harness2_engine import (
+                    RFCHUNT_SURFACE,
+                    Harness2SecurityHarnessEngine,
+                    LeakFirewall,
+                    Library,
+                )
+
+                def _scrub_h2(text: str) -> str:
+                    return LeakFirewall.scrub_text(str(text or ""), replacement="[REDACTED]")
+
+                rule_ids: list[str] = []
+                for item in preserved:
+                    rid = str(item.get("rule_id") or item.get("category") or "").strip()
+                    if rid and rid not in rule_ids:
+                        rule_ids.append(rid)
+                repo_label = _scrub_h2(Path(target_root).name or "repository")
+                rules_preview = _scrub_h2(", ".join(rule_ids[:5]) if rule_ids else "consensus_invariants")
+                experience = {
+                    "cue": f"When running ensemble consensus on `{repo_label}` under `{effective_scan_profile}` profile",
+                    "lesson": (
+                        f"Preserve lossless zero-skip accounting (dropped_count=0) across {rules_preview} "
+                        f"and enforce `{effective_scan_profile}` accuracy boundaries without altering severities."
+                    ),
+                    "evidence": (
+                        f"Preserved {len(preserved)} findings (dropped_count={accounting_proof.get('dropped_count', 0)}) "
+                        f"across {len(consensus['consensus_clusters'])} clusters under `{effective_scan_profile}`."
+                    ),
+                }
+                LeakFirewall.assert_tree_clean({f"experience/{k}": v for k, v in experience.items()})
+
+                lib_root = self.reports_dir / "harness2_library"
+                h2_eng = Harness2SecurityHarnessEngine(
+                    runs_root=lib_root,
+                    surface=RFCHUNT_SURFACE,
+                    scan_profile=effective_scan_profile,
+                )
+                adopted_tree = h2_eng.build_base_harness("ensemble_consensus")
+                LeakFirewall.assert_tree_clean(adopted_tree)
+                lib = Library.for_profile(
+                    lib_root,
+                    scan_profile=effective_scan_profile,
+                    domain="ensemble_consensus",
+                    surface=RFCHUNT_SURFACE,
+                )
+                edir = lib.record(
+                    f"ensemble_{repo_label}_{effective_scan_profile}",
+                    adopted_tree,
+                    experience,
+                    picked_label=f"{effective_scan_profile}_ensemble",
+                    contrast_score=float(len(preserved)),
+                    confidence=1.0 if preserved else 0.0,
+                )
+                harness2_reflection = {
+                    "status": "recorded",
+                    "recorded": True,
+                    "scan_profile": effective_scan_profile,
+                    "library_dir": str(lib.dir),
+                    "entry_dir": str(edir),
+                    "leak_firewall_clean": True,
+                    "experience": experience,
+                }
+
         return {
             "scan_profile": effective_scan_profile,
             "hackerone_gates_applied": hackerone_gates_applied,
@@ -6795,6 +6878,7 @@ class EnsembleOrchestrator:
             "all_findings": preserved,
             "coverage_ledger": coverage_ledger,
             "compliance_evidence": compliance_evidence,
+            "harness2_reflection": harness2_reflection,
             "report_files": report_files,
         }
 
@@ -6830,6 +6914,7 @@ class EnsembleOrchestrator:
         enable_money_toolkit: bool = False,
         money_tools: Sequence[str] | None = None,
         zap_intensity: str = "intense",
+        enable_harness2_reflection: bool = False,
     ) -> dict[str, Any]:
         """Runs the complete standalone `--ensemble` workflow wrapping all native binaries with zero findings dropped."""
         from engine.scan_accuracy_gate import (
@@ -6888,6 +6973,7 @@ class EnsembleOrchestrator:
             scan_profile=effective_scan_profile,
             program_meta=program_meta,
             policy_text=policy_text,
+            enable_harness2_reflection=enable_harness2_reflection,
         )
         out = {
             **run_res,

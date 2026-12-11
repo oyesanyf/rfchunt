@@ -2792,6 +2792,24 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "run_harness2_security_audit",
+                "description": "[M4 Harness² Generalized Security Audit] Runs Harness2SecurityHarnessEngine Propose-Probe-Compose recursion over a local folder with strict 'general' vs 'hackerone' profile isolation and LeakFirewall protection.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                        "repo_path": {"type": "string", "default": "."},
+                        "repo": {"type": "string"},
+                        "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "mode": {"type": "string", "enum": ["parallel", "sequential"], "default": "parallel"},
+                        "k": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
+                        "domain": {"type": "string", "default": "auto"},
+                        "runs_dir": {"type": "string", "default": "reports/harness2_security"},
+                        "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -6470,6 +6488,114 @@ class TerminatorMCPServer:
                 authorized=True,
             )
             return prober.run_single_packet_race_probe()
+
+        elif name == "run_harness2_security_audit":
+            import tempfile as _tempfile
+
+            from engine.harness2_engine import (
+                RFCHUNT_AGENT_SURFACE,
+                Harness2SecurityHarnessEngine,
+                LeakFirewall,
+            )
+            from engine.scan_accuracy_gate import resolve_scan_profile
+
+            self._reject_shell_execution(args)
+            TargetAuthorizationGate.check_rate_limit()
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            raw_target = (
+                self._parse_strict_str(args, "folder", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo_path", None, allow_empty=False)
+                or self._parse_strict_str(args, "repo", None, allow_empty=False)
+                or "."
+            )
+            target_path = self._validate_mcp_scan_path(
+                raw_target,
+                workspace_root=explicit_ws_root,
+                allow_directory=True,
+            )
+            if not os.path.isdir(target_path):
+                raise ValueError(f"Target folder does not exist or is not a directory: {target_path}")
+
+            raw_profile = self._parse_strict_str(args, "scan_profile", "general", allow_empty=False) or "general"
+            eff_profile = resolve_scan_profile(raw_profile)
+
+            mode = (self._parse_strict_str(args, "mode", "parallel", allow_empty=False) or "parallel").strip().lower()
+            if mode not in {"parallel", "sequential"}:
+                raise ValueError(f"Unsupported mode {mode!r}; expected 'parallel' or 'sequential'.")
+
+            k = self._parse_strict_int(args, "k", 1, min_val=1, max_val=3)
+            if k is None:
+                k = 1
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
+            raw_domain = self._parse_strict_str(args, "domain", "auto", allow_empty=False) or "auto"
+            sec_domain = (
+                f"repo_security_{eff_profile}"
+                if raw_domain == "auto"
+                else LeakFirewall.scrub_text(raw_domain, replacement="redacted")
+            )
+
+            raw_runs_dir = (
+                self._parse_strict_str(args, "runs_dir", "reports/harness2_security", allow_empty=False)
+                or "reports/harness2_security"
+            )
+            validated_runs_dir = self._validate_mcp_output_dir(
+                raw_runs_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            runs_base = self._resolve_reports_base(validated_runs_dir)
+
+            folder_label = LeakFirewall.scrub_text(Path(target_path).name or "repository", replacement="redacted")
+            task_id = f"MCP-{folder_label}-{eff_profile}"
+            if dry_run:
+                with _tempfile.TemporaryDirectory(prefix="rfchunt_h2_dryrun_") as tmp_runs:
+                    sec_engine = Harness2SecurityHarnessEngine(
+                        runs_root=tmp_runs,
+                        surface=RFCHUNT_AGENT_SURFACE,
+                        scan_profile=eff_profile,
+                        target_folder=target_path,
+                    )
+                    res = sec_engine.run_mode(mode=mode, task_id=task_id, k=k, domain=sec_domain)
+                    res_dict = res.to_dict()
+            else:
+                sec_engine = Harness2SecurityHarnessEngine(
+                    runs_root=runs_base,
+                    surface=RFCHUNT_AGENT_SURFACE,
+                    scan_profile=eff_profile,
+                    target_folder=target_path,
+                )
+                res = sec_engine.run_mode(mode=mode, task_id=task_id, k=k, domain=sec_domain)
+                res_dict = res.to_dict()
+
+            payload = {
+                "ok": bool(res.ok),
+                "engine": "Harness2SecurityHarnessEngine",
+                "scan_profile": eff_profile,
+                "hackerone_gates_applied": eff_profile == "hackerone",
+                "dropped_count": 0,
+                "zero_findings_dropped": True,
+                "target_folder": target_path,
+                "mode": res.mode,
+                "k": res.k,
+                "domain": res.domain,
+                "dry_run": dry_run,
+                "persisted": not dry_run,
+                "runs_dir": str(runs_base),
+                "adopted_label": res.adopted_label,
+                "leak_firewall_clean": res.leak_firewall_clean,
+                "library_dir": None if dry_run else res.library_dir,
+                "ledger": res_dict.get("ledger"),
+                "experience": res_dict.get("experience"),
+                "result": {**res_dict, "library_dir": None if dry_run else res_dict.get("library_dir")},
+            }
+            return self._attach_formal_papers(
+                payload,
+                target_root=target_path,
+                reports_dir=None if dry_run else str(runs_base),
+                scan_profile=eff_profile,
+                tool_name="run_harness2_security_audit",
+            )
 
         raise ValueError(f"Unknown tool: {name}")
 

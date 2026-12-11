@@ -62,6 +62,10 @@ ARCHITECTURE IN RFCHUNT:
      - Persists adopted c1..c8 trees, INDEX.md, and EXPERIENCE.md (cue, lesson, evidence)
        under runs/harness2/<run_tag>/<mode>/<domain>/ to guide future unseen RFCs.
 
+  4. Local Folder Security Harnessing (--harness2-target-folder & --harness2-profile):
+     - Audits local repositories via Harness2SecurityHarnessEngine with strict
+       'general' (all severities, zero H1 exclusions) vs 'hackerone' (5 H1 gates) profiles.
+
 EXAMPLES:
 ---------
   1. Run Parallel Harness² Recursion (k=2 -> R=8 rollouts, P=6 stages) on RFC 9112:
@@ -70,10 +74,14 @@ EXAMPLES:
   2. Run Sequential Harness² Recursion (k=2 depth rounds) on RFC 9113 (H2 Translation):
      python -u rfc_hunt_swarm.py harness2 --rfc 9113 --harness2-k 2 --harness2-mode sequential
 
-  3. View Historical Harness² Runs, Ledger Verification & Learned Domain Lessons:
+  3. Run Harness² Security Audit on a Local Folder with General or HackerOne Profile:
+     python -u rfc_hunt_swarm.py harness2 --harness2-target-folder . --harness2-profile general --harness2-k 1 --json
+     python -u rfc_hunt_swarm.py harness2 --harness2-target-folder ./app --harness2-profile hackerone --harness2-k 1
+
+  4. View Historical Harness² Runs, Ledger Verification & Learned Domain Lessons:
      python -u rfc_hunt_swarm.py harness2 --harness2-report
 
-  4. Run Full Terminator Swarm with Harness² Active:
+  5. Run Full Terminator Swarm with Harness² Active:
      python -u rfc_hunt_swarm.py --mode terminator --host 127.0.0.1 --port 3030 --harness2 --harness2-k 1
 ===============================================================================
 """
@@ -536,6 +544,21 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--harness2-domain", "--domain", dest="harness2_domain", type=str, default="auto", help="Protocol domain for Harness² experience library (e.g. http11_framing, h2_translation, tls13_pqc, auto)")
     parser.add_argument("--harness2-runs-dir", "--runs-dir", dest="harness2_runs_dir", type=str, default="runs/harness2", help="Output directory for persisted Harness² domain libraries, INDEX.md, and EXPERIENCE.md (default: runs/harness2)")
     parser.add_argument("--harness2-report", "--report", dest="harness2_report", action="store_true", help="Display historical Harness² recursion runs, R=4k/P=3k ledger verification, and learned domain lessons")
+    parser.add_argument(
+        "--harness2-profile",
+        dest="harness2_profile",
+        type=str,
+        choices=["general", "hackerone"],
+        default="general",
+        help="Scan profile for Harness² security auditing ('general' preserves all severities; 'hackerone' applies H1 gates; default: general). Example: python rfc_hunt_swarm.py harness2 --harness2-target-folder . --harness2-profile general",
+    )
+    parser.add_argument(
+        "--harness2-target-folder",
+        dest="harness2_target_folder",
+        type=str,
+        default=None,
+        help="Target local repository or folder path for Harness² security auditing via Harness2SecurityHarnessEngine. Example: python rfc_hunt_swarm.py harness2 --harness2-target-folder . --harness2-profile general",
+    )
 
     # RAPTOR Autonomous Offensive/Defensive Research Framework Integration
     # Credit: Gadi Evron, Daniel Cuthbert, Thomas Dullien (Halvar Flake)

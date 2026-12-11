@@ -43,15 +43,23 @@ and NEVER generates exploit payloads.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+
+from engine.harness2_engine import LeakFirewall
+from engine.scan_accuracy_gate import (
+    SCAN_PROFILE_GENERAL,
+    SCAN_PROFILE_HACKERONE,
+    resolve_scan_profile,
+)
 
 try:
     import httpx
@@ -1576,3 +1584,254 @@ def ollama_triage_and_qa(
         probe_timeout_sec=probe_timeout_sec,
         ollama_qa_fn=ollama_qa_fn,
     )
+
+
+_SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+_RUBRIC_PENALTY = {"CRITICAL": 0.35, "HIGH": 0.20, "MEDIUM": 0.10, "LOW": 0.05}
+
+_QA_DEFECT_LESSONS: dict[str, str] = {
+    "QA_HTML_ENTITY_IN_CODE": (
+        "Run auto_repair_markdown or unescape HTML entities inside fenced blocks and inline code spans before staging."
+    ),
+    "QA_HTML_ENTITY_IN_PROSE": (
+        "Decode stray HTML entities in Markdown prose outside code spans."
+    ),
+    "QA_FUNNY_OR_CONTROL_CHARS": (
+        "Strip ASCII control characters, U+FFFD replacement glyphs, and cp1252 mojibake with UTF-8 encoding discipline."
+    ),
+    "QA_UNBALANCED_CODE_FENCE": (
+        "Ensure every opening triple-backtick code fence has a matching closing fence."
+    ),
+    "QA_TITLE_LENGTH_OR_TRUNCATION": (
+        "Keep report titles non-empty, untruncated, and within the 150-character limit."
+    ),
+    "QA_MISSING_REQUIRED_SECTIONS": (
+        "Include all required headings: Summary, Verification/Steps to Reproduce, Impact, and Remediation."
+    ),
+    "QA_MISSING_CLICKABLE_GITHUB_URL": (
+        "Include a pinned clickable https://github.com/<owner>/<repo>/blob/<sha>/<file> URL when citing repository paths."
+    ),
+    "QA_AI_SLOP_FILLER": (
+        "Remove speculative filler phrases and report only concrete verified facts and deterministic evidence."
+    ),
+    "QA_RAW_PHI_OR_SECRET_EXPOSED": (
+        "Redact all private keys, bearer tokens, API secrets, and raw PHI before saving or exporting reports."
+    ),
+    "QA_LOCAL_SYMBOL_OR_LINE_NOT_FOUND": (
+        "Verify every cited relative file path, numbered code line, and symbol verbatim against the local repository."
+    ),
+    "QA_OMITTED_CITED_LINE_RANGE": (
+        "Include all advertised line ranges inside code blocks or mark selected excerpts explicitly."
+    ),
+    "QA_MISSING_REQUIRED_ARCHIVE": (
+        "Attach a valid local verification archive (.zip or .tar.gz) when targeting programs requiring archive uploads."
+    ),
+    "QA_MISSING_RUNTIME_TRACE": (
+        "Attach end-to-end runtime CLI/SDK trace output when targeting programs requiring runtime execution traces."
+    ),
+    "QA_NETLINK_SELINUX_OVERCLAIM": (
+        "Qualify Android NETLINK_GENERIC reachability claims with SELinux netlink_generic_socket policy boundaries."
+    ),
+    "QA_NLA_LEN_MISSING_HDRLEN": (
+        "Account for NLA_HDRLEN (4 bytes) / nla_len(nla) when analyzing Netlink attribute bounds."
+    ),
+    "QA_STRNCPY_ZEROED_BSS_NITPICK": (
+        "Verify whether static [MAX+1] buffers are zero-initialized before flagging strncpy NUL-termination."
+    ),
+}
+
+
+def _synthesize_body_from_finding(item: Mapping[str, Any]) -> str:
+    """Build deterministic Markdown only from non-empty finding fields without masking missing sections."""
+    sections: list[str] = []
+    summary = str(item.get("summary") or item.get("description") or "").strip()
+    if summary:
+        sections.append(f"## Summary\n\n{summary}")
+    evidence = str(item.get("evidence") or item.get("reproducer") or item.get("proof_evidence") or "").strip()
+    file_path = str(item.get("file_path") or item.get("file") or "").strip()
+    line_no = item.get("line_start") or item.get("line_number") or item.get("line")
+    if evidence or file_path:
+        loc = f"- **Asset / File**: `{file_path}:{line_no}`\n" if file_path and line_no else (
+            f"- **Asset / File**: `{file_path}`\n" if file_path else ""
+        )
+        ev_block = f"```\n{evidence}\n```" if evidence else ""
+        sections.append(f"## Verification\n\n{loc}{ev_block}".strip())
+    impact = str(item.get("impact") or "").strip()
+    if impact:
+        sections.append(f"## Impact\n\n{impact}")
+    remediation = str(item.get("remediation") or "").strip()
+    if remediation:
+        sections.append(f"## Remediation\n\n{remediation}")
+    return "\n\n".join(sections)
+
+
+class QAFlywheelAutorater:
+    """
+    Eval Quality Flywheel & Autorater Calibration for `draft_qa_checker.py`.
+
+    Evaluates batches of `general` audit findings or `hackerone` report drafts via
+    `audit_draft_text`, clusters recurring defects (`loss_clusters`), computes strict
+    calibration metrics without relaxing blocking QA gates, and emits deterministic
+    `{cue, lesson, evidence}` improvement cues for Harness² `Library` ingestion.
+    """
+
+    @classmethod
+    def evaluate_report_batch(
+        cls,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        scan_profile: str = SCAN_PROFILE_HACKERONE,
+        repo_root: str | Path | None = None,
+    ) -> dict[str, Any]:
+        eff_profile = resolve_scan_profile(scan_profile)
+        results: list[QAReportResult] = []
+        rubric_scores: list[float] = []
+        status_counts: dict[str, int] = {
+            "PASS": 0,
+            "AUTO_FIXED_PENDING_PUSH": 0,
+            "NEEDS_SOURCE_EDIT": 0,
+            "FAIL": 0,
+        }
+
+        cluster_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for idx, raw_item in enumerate(items, start=1):
+            if not isinstance(raw_item, Mapping):
+                raise TypeError(f"QAFlywheelAutorater item at index {idx - 1} must be a mapping")
+            raw_id = raw_item.get("report_id")
+            if raw_id is None or str(raw_id).strip() == "":
+                raw_id = raw_item.get("id")
+            display_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else str(idx)
+            try:
+                rid = (
+                    int(raw_id)
+                    if raw_id is not None and not isinstance(raw_id, bool)
+                    else idx
+                )
+            except (TypeError, ValueError):
+                rid = idx
+            title = str(raw_item.get("title") or "")
+            if "body" in raw_item:
+                body = str(raw_item.get("body") or "")
+            elif "vulnerability_information" in raw_item:
+                body = str(raw_item.get("vulnerability_information") or "")
+            else:
+                body = _synthesize_body_from_finding(raw_item)
+
+            program = (
+                ""
+                if eff_profile == SCAN_PROFILE_GENERAL
+                else str(raw_item.get("program") or raw_item.get("program_handle") or raw_item.get("team_handle") or "")
+            )
+            state = str(raw_item.get("state") or ("GeneralAudit" if eff_profile == SCAN_PROFILE_GENERAL else "Draft"))
+            item_repo_root = raw_item.get("repo_root") if raw_item.get("repo_root") is not None else repo_root
+
+            res = audit_draft_text(
+                report_id=rid,
+                title=title,
+                body=body,
+                program=program,
+                state=state,
+                repo_root=item_repo_root,
+                attachments=raw_item.get("attachments"),
+                has_runtime_trace=raw_item.get("has_runtime_trace"),
+            )
+            results.append(res)
+            status_counts[res.qa_status] = status_counts.get(res.qa_status, 0) + 1
+
+            penalty = sum(_RUBRIC_PENALTY.get(str(d.severity).upper(), 0.05) for d in res.defects)
+            score = round(max(0.0, 1.0 - penalty), 4)
+            rubric_scores.append(score)
+
+            for defect in res.defects:
+                d_code = str(defect.code or "QA_UNKNOWN")
+                d_sev = str(defect.severity or "HIGH").upper()
+                key = (d_code, d_sev)
+                bucket = cluster_buckets.setdefault(
+                    key,
+                    {
+                        "code": d_code,
+                        "severity": d_sev,
+                        "count": 0,
+                        "affected_reports": set(),
+                        "auto_fixable": True,
+                        "sample_messages": [],
+                        "sample_snippets": [],
+                    },
+                )
+                bucket["count"] += 1
+                bucket["affected_reports"].add(display_id)
+                bucket["auto_fixable"] = bool(bucket["auto_fixable"] and defect.auto_fixable)
+                msg = str(defect.message or "").strip()
+                if msg and msg not in bucket["sample_messages"] and len(bucket["sample_messages"]) < 3:
+                    bucket["sample_messages"].append(msg[:200])
+                samp = str(defect.sample or "").strip()
+                if samp and samp not in bucket["sample_snippets"] and len(bucket["sample_snippets"]) < 3:
+                    bucket["sample_snippets"].append(samp[:120])
+
+        total = len(results)
+        pass_rate = round(sum(1 for r in results if r.qa_status == "PASS") / float(total), 4) if total else 0.0
+        auto_fixed_rate = round(sum(1 for r in results if r.auto_fix_applied) / float(total), 4) if total else 0.0
+        blocking_defect_rate = (
+            round(sum(1 for r in results if r.blocking_defect_count > 0) / float(total), 4) if total else 0.0
+        )
+        mean_rubric_score = round(sum(rubric_scores) / float(total), 4) if total else 0.0
+
+        sorted_buckets = sorted(
+            cluster_buckets.values(),
+            key=lambda b: (-int(b["count"]), _SEVERITY_RANK.get(b["severity"], 9), str(b["code"])),
+        )
+        loss_clusters: list[dict[str, Any]] = []
+        improvement_cues: list[dict[str, str]] = []
+
+        for bucket in sorted_buckets:
+            affected = sorted(bucket["affected_reports"])
+            code = str(bucket["code"])
+            sev = str(bucket["severity"])
+            cnt = int(bucket["count"])
+            loss_clusters.append(
+                {
+                    "code": code,
+                    "severity": sev,
+                    "count": cnt,
+                    "affected_reports": affected,
+                    "auto_fixable": bool(bucket["auto_fixable"]),
+                    "sample_messages": list(bucket["sample_messages"]),
+                    "sample_snippets": list(bucket["sample_snippets"]),
+                }
+            )
+            lesson = _QA_DEFECT_LESSONS.get(
+                code,
+                f"Resolve recurring `{code}` ({sev}) quality defects before staging reports.",
+            )
+            cue_entry = {
+                "cue": f"When validating `{eff_profile}` security reports for `{code}` ({sev})",
+                "lesson": lesson,
+                "evidence": (
+                    f"Observed {cnt} `{code}` ({sev}) defect(s) across "
+                    f"{len(affected)}/{total} report(s) under `{eff_profile}` profile."
+                ),
+            }
+            improvement_cues.append(cue_entry)
+
+        if improvement_cues:
+            LeakFirewall.assert_tree_clean(
+                {
+                    f"cue_{i}/{k}": v
+                    for i, cue_obj in enumerate(improvement_cues)
+                    for k, v in cue_obj.items()
+                }
+            )
+
+        return {
+            "scan_profile": eff_profile,
+            "total_evaluated": total,
+            "pass_rate": pass_rate,
+            "auto_fixed_rate": auto_fixed_rate,
+            "blocking_defect_rate": blocking_defect_rate,
+            "mean_rubric_score": mean_rubric_score,
+            "status_counts": status_counts,
+            "loss_clusters": loss_clusters,
+            "improvement_cues": improvement_cues,
+            "results": [r.to_dict() for r in results],
+        }

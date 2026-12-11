@@ -29,19 +29,24 @@ import json
 import os
 import re
 import subprocess
-import sys
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from engine.cash_bounty_tuner import score_finding_cash_ev
 from engine.dedup_gate import evaluate_dedup_gate
 from engine.epistemic_state import EpistemicStatus
 from engine.hackerone_porter import HackerOneReportDraft, HackerOneTicketStore
+from engine.scan_accuracy_gate import (
+    SCAN_PROFILE_GENERAL,
+    SCAN_PROFILE_HACKERONE,
+    ScanAccuracyGate,
+    resolve_scan_profile,
+)
 from engine.stride_engine import DynamicStrideThreatEngine
 from engine.ts_auth_edge_detectors import scan_repository_ts_auth_edge
-
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -238,7 +243,7 @@ def render_defensive_cool_off_draft(
             "",
             f"- **Dedup Verdict**: `{dedup_eval.get('gate_verdict', '')}` (congestion=`{dedup_eval.get('congestion_score', 0.0)}` `{dedup_eval.get('congestion_tier', '')}`, freshness=`{dedup_eval.get('freshness_tier', '')}`, local cross-report similarity=`{dedup_eval.get('cross_report_similarity', 0.0)}`)",
             f"- **Dedup Rationale**: {dedup_eval.get('rationale', '')}",
-            f"- **Pre-Submission Requirement**: Run a local defensive unit test verifying the invariant violation and fix on the latest target release before considering any disclosure after cool-off.",
+            "- **Pre-Submission Requirement**: Run a local defensive unit test verifying the invariant violation and fix on the latest target release before considering any disclosure after cool-off.",
             "",
         ]
     )
@@ -497,48 +502,174 @@ def _collect_generalized_bounty_findings(
     return collected, stage_stats
 
 
+def _scrub_leak_markers(text: str, markers: Sequence[str]) -> str:
+    cleaned = str(text or "")
+    for marker in markers:
+        if marker:
+            cleaned = re.sub(re.escape(marker), "[SCRUBBED]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _record_harness2_audit_reflection(
+    *,
+    root: Path,
+    eff_profile: str,
+    evaluated: Sequence[dict[str, Any]],
+    output_dir: str | Path | None,
+    harness2_runs_dir: str | Path | None,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """
+    Records an anonymized, verdict-scrubbed Harness² experience entry into the
+    profile-isolated `Library` (`general` vs `hackerone`) without leaking
+    benchmark verdicts, bounty payouts, or triage outcomes.
+    """
+    from engine.harness2_engine import (
+        RFCHUNT_SURFACE,
+        Harness2SecurityHarnessEngine,
+        LeakFirewall,
+        Library,
+    )
+
+    lib_root = (
+        Path(harness2_runs_dir)
+        if harness2_runs_dir is not None
+        else (Path(output_dir) / "harness2_library" if output_dir else Path("reports") / "harness2_library")
+    )
+    domain = "security_audit"
+
+    rule_ids: list[str] = []
+    cwes: list[str] = []
+    actionable_cnt = 0
+    h1_eligible_cnt = 0
+    for item in evaluated:
+        f = item.get("finding") or {}
+        rid = str(f.get("rule_id") or "").strip()
+        if rid and rid not in rule_ids:
+            rule_ids.append(rid)
+        cwe = str(f.get("cwe") or "").strip()
+        if cwe and cwe not in cwes:
+            cwes.append(cwe)
+        if item.get("general_actionable"):
+            actionable_cnt += 1
+        if item.get("hackerone_eligible"):
+            h1_eligible_cnt += 1
+
+    rules_preview = ", ".join(rule_ids[:4]) if rule_ids else "semantic_boundary_invariants"
+    cwes_preview = ", ".join(cwes[:4]) if cwes else "CWE-284"
+    scrubbed_rules = _scrub_leak_markers(rules_preview, LeakFirewall.DEFAULT_LEAK_MARKERS)
+    scrubbed_cwes = _scrub_leak_markers(cwes_preview, LeakFirewall.DEFAULT_LEAK_MARKERS)
+    repo_label = _scrub_leak_markers(root.name or "repository", LeakFirewall.DEFAULT_LEAK_MARKERS)
+
+    experience = {
+        "cue": (
+            f"When auditing repository `{repo_label}` under `{eff_profile}` profile "
+            f"covering {scrubbed_cwes}"
+        ),
+        "lesson": (
+            f"Prioritize verified structural patterns ({scrubbed_rules}) while preserving "
+            f"dropped_count == 0 and `{eff_profile}` profile isolation."
+        ),
+        "evidence": (
+            f"Evaluated {len(evaluated)} findings under `{eff_profile}` "
+            f"(general_actionable={actionable_cnt}, hackerone_eligible={h1_eligible_cnt}, dropped_count=0)."
+        ),
+    }
+    LeakFirewall.assert_tree_clean({f"experience/{k}": v for k, v in experience.items()})
+
+    if dry_run:
+        return {
+            "status": "dry_run_skipped",
+            "recorded": False,
+            "scan_profile": eff_profile,
+            "leak_firewall_clean": True,
+            "experience": experience,
+        }
+
+    eng = Harness2SecurityHarnessEngine(
+        runs_root=lib_root,
+        surface=RFCHUNT_SURFACE,
+        scan_profile=eff_profile,
+    )
+    adopted_tree = eng.build_base_harness(domain)
+    LeakFirewall.assert_tree_clean(adopted_tree)
+
+    lib = Library.for_profile(
+        lib_root,
+        scan_profile=eff_profile,
+        domain=domain,
+        surface=RFCHUNT_SURFACE,
+    )
+    task_id = f"audit_{repo_label}_{eff_profile}"
+    edir = lib.record(
+        task_id,
+        adopted_tree,
+        experience,
+        picked_label=f"{eff_profile}_flywheel",
+        contrast_score=float(actionable_cnt),
+        confidence=round(min(1.0, actionable_cnt / float(max(1, len(evaluated)))), 4)
+        if evaluated
+        else 0.0,
+    )
+    return {
+        "status": "recorded",
+        "recorded": True,
+        "scan_profile": eff_profile,
+        "library_dir": str(lib.dir),
+        "entry_dir": str(edir),
+        "leak_firewall_clean": True,
+        "experience": experience,
+    }
+
+
 def run_reusable_bounty_audit(
-    repo_path: Union[str, Path],
+    repo_path: str | Path,
     *,
     github_repo: str = "",
     program_handle: str = "vercel",
     program_name: str = "Vercel Open Source Bug Bounty",
     submit_url: str = "https://hackerone.com/vercel/reports/new",
-    db_path: Optional[Union[str, Path]] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    findings_override: Optional[Sequence[Dict[str, Any]]] = None,
+    db_path: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    findings_override: Sequence[dict[str, Any]] | None = None,
     allow_network: bool = False,
     cool_off_active: bool = True,
     write_drafts: bool = False,
     persist_sqlite: bool = False,
     resolved_count: int = 1,
     dry_run: bool = False,
-    scan_profile: str = "hackerone",
-    har_path: Optional[Union[str, Path]] = None,
+    scan_profile: str | None = "hackerone",
+    har_path: str | Path | None = None,
     enable_poe_escalation: bool = True,
     enable_phi_scan: bool = True,
-) -> Dict[str, Any]:
+    enable_harness2_reflection: bool = False,
+    harness2_runs_dir: str | Path | None = None,
+) -> dict[str, Any]:
     """
     Runs the complete reusable defensive audit pipeline on a local repository:
     M1/M4/M5 generalized detectors -> M2/M3 pre-staging triage & GitHub duplicate check
-    -> M2 FastPoEEscalator (runtime PoE) -> STRIDE -> 3-pillar dedup -> cash EV
-    -> M2 QA check -> optional local cool-off Markdown drafts + SQLite persistence (`held_cool_off`).
+    -> M2 FastPoEEscalator (runtime PoE) -> ScanAccuracyGate -> (under `hackerone` profile)
+    STRIDE -> 3-pillar dedup -> cash EV -> M2 QA check -> optional local cool-off Markdown
+    drafts + SQLite persistence (`held_cool_off`), or (under `general` profile) lossless
+    general security audit preserving all severities without HackerOne policy demotions.
     Preserves lossless zero-skip accounting (`dropped_count == 0`).
     """
     root = Path(repo_path).resolve(strict=False)
     head_sha = get_repo_head_sha(root)
     net_allowed = bool(allow_network and os.environ.get("RFCHUNT_OFFLINE") != "1")
-    eff_profile = str(scan_profile or "hackerone").strip().lower()
-    if eff_profile not in ("general", "hackerone"):
-        eff_profile = "hackerone"
+    eff_profile = resolve_scan_profile("hackerone" if scan_profile is None else scan_profile)
 
-    from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+    if eff_profile == SCAN_PROFILE_HACKERONE:
+        from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
 
-    rl_reports_dir = Path(output_dir).parent if output_dir else Path("reports")
-    pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=rl_reports_dir, dry_run=dry_run)
-    eff_rl_priors = pre_hunt_rl.get("priors")
+        rl_reports_dir = Path(output_dir).parent if output_dir else Path("reports")
+        pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=rl_reports_dir, dry_run=dry_run)
+        eff_rl_priors = pre_hunt_rl.get("priors")
+    else:
+        pre_hunt_rl = {"status": "skipped_general_profile", "ran": False}
+        eff_rl_priors = None
 
-    stage_stats: Dict[str, Any] = {}
+    stage_stats: dict[str, Any] = {}
     if findings_override is not None:
         raw_findings = [dict(f) for f in findings_override]
     else:
@@ -550,7 +681,7 @@ def run_reusable_bounty_audit(
         )
 
     # M2 Behavioral PoE escalation (bounded, offline-safe, non-destructive)
-    poe_report_summary: Dict[str, Any] = {"status": "skipped"}
+    poe_report_summary: dict[str, Any] = {"status": "skipped"}
     if enable_poe_escalation and raw_findings and not dry_run:
         try:
             from engine.fast_poe_escalator import escalate_candidates_fast
@@ -568,13 +699,13 @@ def run_reusable_bounty_audit(
             poe_report_summary = (
                 poe_res.to_dict() if hasattr(poe_res, "to_dict") else _to_plain_dict(poe_res)
             )
-        except Exception as exc:
+        except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
             poe_report_summary = {"status": "error", "error": str(exc)}
 
-    store: Optional[HackerOneTicketStore] = None
-    prior_sigs: List[Dict[str, Any]] = []
-    program_meta: Optional[Dict[str, Any]] = None
-    if db_path:
+    store: HackerOneTicketStore | None = None
+    prior_sigs: list[dict[str, Any]] = []
+    program_meta: dict[str, Any] | None = None
+    if eff_profile == SCAN_PROFILE_HACKERONE and db_path:
         store = HackerOneTicketStore(str(db_path))
         if hasattr(store, "list_prior_signatures"):
             prior_sigs = list(store.list_prior_signatures())
@@ -585,192 +716,253 @@ def run_reusable_bounty_audit(
                 None,
             )
 
-    stride = DynamicStrideThreatEngine()
-    spec = stride.extract_target_threat_model_spec(str(root))
-    stride_model = {"target_threat_model_spec": _to_plain_dict(spec)}
+    # Profile-aware lossless ScanAccuracyGate (zero HackerOne demotions in `general`)
+    accuracy_res = ScanAccuracyGate.apply_to_findings(
+        raw_findings,
+        target_root=str(root) if root.exists() else None,
+        program_meta=program_meta if eff_profile == SCAN_PROFILE_HACKERONE else None,
+        scan_profile=eff_profile,
+    )
+    raw_findings = list(accuracy_res.get("findings") or raw_findings)
+    scan_accuracy_summary = dict(accuracy_res.get("summary") or {})
+
+    stride: DynamicStrideThreatEngine | None = None
+    stride_model: dict[str, Any] = {}
+    if eff_profile == SCAN_PROFILE_HACKERONE:
+        stride = DynamicStrideThreatEngine()
+        spec = stride.extract_target_threat_model_spec(str(root))
+        stride_model = {"target_threat_model_spec": _to_plain_dict(spec)}
     repo_url = f"https://github.com/{github_repo}" if github_repo else ""
 
-    evaluated: List[Dict[str, Any]] = []
-    drafts_written: List[str] = []
+    evaluated: list[dict[str, Any]] = []
+    drafts_written: list[str] = []
 
     for idx, finding in enumerate(raw_findings, start=1):
-        st = _to_plain_dict(stride.evaluate_finding_against_threat_model(finding, stride_model))
-        dg = _to_plain_dict(
-            evaluate_dedup_gate(
-                finding,
-                program_handle=program_handle,
-                resolved_count=resolved_count,
-                prior_signatures=prior_sigs,
-                local_repo_path=str(root),
-                repo_url=repo_url,
-                allow_network=net_allowed,
-                dry_run=dry_run,
-            )
+        ep_upper = str(finding.get("epistemic_status") or "").strip().upper()
+        tier_upper = str(finding.get("accuracy_tier") or "").strip().upper()
+        is_refuted = (
+            ep_upper == EpistemicStatus.REFUTED.value
+            or tier_upper == "REFUTED_INACCURATE"
         )
-        ev = _to_plain_dict(
-            score_finding_cash_ev(
-                finding,
-                program_meta=program_meta,
-                stride_model=stride_model,
-                cool_off_active=cool_off_active,
-                allow_network_dup_check=False,
-                prior_signatures=prior_sigs,
-                local_repo_path=str(root),
-                dry_run=dry_run,
-                rl_priors=eff_rl_priors,
-            )
-        )
+        general_actionable = not is_refuted
 
-        # M3 GitHub public issue/advisory/commit duplicate check
-        gh_dup: Dict[str, Any] = {"is_duplicate": False, "duplicate_check_status": "not_checked"}
-        if github_repo or root.exists():
-            try:
-                from engine.freshness_watcher import check_public_issue_duplicates
-
-                gh_dup = check_public_issue_duplicates(
-                    github_repo,
-                    finding,
-                    allow_network=net_allowed,
-                    local_repo_path=str(root),
-                )
-            except Exception as exc:
-                gh_dup = {"is_duplicate": False, "duplicate_check_status": f"error:{exc}"}
-
-        # M2 Pre-staging triage verdict
-        triage_dict: Dict[str, Any] = {"verdict": "VALID_RUNTIME_CANDIDATE", "is_rejected": False}
-        try:
-            from engine.draft_triager import triage_draft_candidate
-
-            triage_res = triage_draft_candidate(
-                draft_id=str(finding.get("draft_id") or f"{program_handle}-{idx}"),
-                program_handle=program_handle,
-                rule_id=str(finding.get("rule_id") or ""),
-                title=str(finding.get("title") or ""),
-                cwe=str(finding.get("cwe") or ""),
-                scanner=str(finding.get("scanner") or ""),
-                file_path=str(finding.get("file_path") or ""),
-                line_number=int(finding.get("line_start") or finding.get("line_number") or 0),
-                epistemic_status=str(finding.get("epistemic_status") or ""),
-                submission_eligible=bool(finding.get("poc_verified_runtime")),
-                evidence=str(finding.get("evidence") or ""),
-                description=str(finding.get("summary") or finding.get("description") or ""),
-                repo_path=str(root),
-            )
-            triage_dict = triage_res.to_dict() if hasattr(triage_res, "to_dict") else _to_plain_dict(triage_res)
-            triage_dict["is_rejected"] = bool(getattr(triage_res, "is_rejected", False))
-        except Exception:
-            pass
-
-        sev_low = str(finding.get("severity") or "medium").strip().lower()
-        triage_rejected = bool(triage_dict.get("is_rejected"))
-        gh_is_dup = bool(gh_dup.get("is_duplicate"))
-        h1_sev_eligible = sev_low in ("high", "critical") and not triage_rejected and not gh_is_dup
-
-        slug = re.sub(r"[^A-Z0-9]+", "_", f"{program_handle}_{root.name}_{finding.get('rule_id', idx)}".upper()).strip("_")
+        slug = re.sub(
+            r"[^A-Z0-9]+",
+            "_",
+            f"{program_handle}_{root.name}_{finding.get('rule_id', idx)}".upper(),
+        ).strip("_")
         draft_id = str(finding.get("draft_id") or f"H1-{slug[:44]}-{idx:03d}")
         bundle_path = ""
-        qa_dict: Dict[str, Any] = {}
+        qa_dict: dict[str, Any] = {}
 
-        if write_drafts and output_dir and h1_sev_eligible:
-            out_dir = Path(output_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            md_path = out_dir / f"DRAFT_{slug[:56]}_{idx:03d}.md"
-            md_text = render_defensive_cool_off_draft(
-                finding,
-                program_name=program_name,
-                github_repo=github_repo,
-                head_sha=head_sha,
-                stride_eval=st,
-                dedup_eval=dg,
-                ev_eval=ev,
+        if eff_profile != SCAN_PROFILE_HACKERONE:
+            # General security scan profile: zero HackerOne gating, drafting, or SQLite bounty tickets
+            st = {
+                "verdict": "SKIPPED_GENERAL_PROFILE",
+                "crosses_trust_boundary": True,
+                "scan_profile": SCAN_PROFILE_GENERAL,
+            }
+            dg = {
+                "gate_verdict": "GENERAL_AUDIT",
+                "scan_profile": SCAN_PROFILE_GENERAL,
+            }
+            gh_dup = {
+                "is_duplicate": False,
+                "duplicate_check_status": "skipped_general_profile",
+            }
+            triage_dict = {
+                "verdict": "SKIPPED_GENERAL_PROFILE",
+                "is_rejected": False,
+            }
+            ev = {
+                "cash_ev_usd": 0.0,
+                "expected_payout_usd": 0.0,
+                "p_valid": 0.0,
+                "p_duplicate": 0.0,
+                "scan_profile": SCAN_PROFILE_GENERAL,
+            }
+            h1_sev_eligible = False
+        else:
+            assert stride is not None
+            st = _to_plain_dict(stride.evaluate_finding_against_threat_model(finding, stride_model))
+            dg = _to_plain_dict(
+                evaluate_dedup_gate(
+                    finding,
+                    program_handle=program_handle,
+                    resolved_count=resolved_count,
+                    prior_signatures=prior_sigs,
+                    local_repo_path=str(root),
+                    repo_url=repo_url,
+                    allow_network=net_allowed,
+                    dry_run=dry_run,
+                )
             )
+            ev = _to_plain_dict(
+                score_finding_cash_ev(
+                    finding,
+                    program_meta=program_meta,
+                    stride_model=stride_model,
+                    cool_off_active=cool_off_active,
+                    allow_network_dup_check=False,
+                    prior_signatures=prior_sigs,
+                    local_repo_path=str(root),
+                    dry_run=dry_run,
+                    rl_priors=eff_rl_priors,
+                )
+            )
+
+            # M3 GitHub public issue/advisory/commit duplicate check
+            gh_dup = {"is_duplicate": False, "duplicate_check_status": "not_checked"}
+            if github_repo or root.exists():
+                try:
+                    from engine.freshness_watcher import check_public_issue_duplicates
+
+                    gh_dup = check_public_issue_duplicates(
+                        github_repo,
+                        finding,
+                        allow_network=net_allowed,
+                        local_repo_path=str(root),
+                    )
+                except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
+                    gh_dup = {"is_duplicate": False, "duplicate_check_status": f"error:{exc}"}
+
+            # M2 Pre-staging triage verdict
+            triage_dict = {"verdict": "VALID_RUNTIME_CANDIDATE", "is_rejected": False}
             try:
-                from engine.draft_qa_checker import audit_draft_text
+                from engine.draft_triager import triage_draft_candidate
 
-                qa_res = audit_draft_text(
-                    report_id=idx,
+                triage_res = triage_draft_candidate(
+                    draft_id=str(finding.get("draft_id") or f"{program_handle}-{idx}"),
+                    program_handle=program_handle,
+                    rule_id=str(finding.get("rule_id") or ""),
+                    title=str(finding.get("title") or ""),
+                    cwe=str(finding.get("cwe") or ""),
+                    scanner=str(finding.get("scanner") or ""),
+                    file_path=str(finding.get("file_path") or ""),
+                    line_number=int(finding.get("line_start") or finding.get("line_number") or 0),
+                    epistemic_status=str(finding.get("epistemic_status") or ""),
+                    submission_eligible=bool(finding.get("poc_verified_runtime")),
+                    evidence=str(finding.get("evidence") or ""),
+                    description=str(finding.get("summary") or finding.get("description") or ""),
+                    repo_path=str(root),
+                )
+                triage_dict = triage_res.to_dict() if hasattr(triage_res, "to_dict") else _to_plain_dict(triage_res)
+                triage_dict["is_rejected"] = bool(getattr(triage_res, "is_rejected", False))
+            except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
+                triage_dict["triage_error"] = str(exc)
+
+            sev_low = str(finding.get("severity") or "medium").strip().lower()
+            triage_rejected = bool(triage_dict.get("is_rejected"))
+            gh_is_dup = bool(gh_dup.get("is_duplicate"))
+            h1_sev_eligible = (
+                sev_low in ("high", "critical")
+                and not triage_rejected
+                and not gh_is_dup
+                and not is_refuted
+            )
+
+            if write_drafts and output_dir and h1_sev_eligible:
+                out_dir = Path(output_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                md_path = out_dir / f"DRAFT_{slug[:56]}_{idx:03d}.md"
+                md_text = render_defensive_cool_off_draft(
+                    finding,
+                    program_name=program_name,
+                    github_repo=github_repo,
+                    head_sha=head_sha,
+                    stride_eval=st,
+                    dedup_eval=dg,
+                    ev_eval=ev,
+                )
+                try:
+                    from engine.draft_qa_checker import audit_draft_text
+
+                    qa_res = audit_draft_text(
+                        report_id=idx,
+                        title=str(finding.get("title") or draft_id),
+                        body=md_text,
+                        program=program_handle,
+                        repo_root=str(root),
+                    )
+                    qa_dict = _to_plain_dict(qa_res)
+                    if getattr(qa_res, "repaired_body", None):
+                        md_text = str(qa_res.repaired_body)
+                except (ImportError, RuntimeError, ValueError, TypeError, OSError) as exc:
+                    qa_dict = {"status": "error", "error": str(exc)}
+                md_path.write_text(md_text, encoding="utf-8")
+                bundle_path = str(md_path)
+                drafts_written.append(bundle_path)
+
+            if persist_sqlite and store is not None:
+                fp = make_stable_draft_fingerprint(program_handle, github_repo, finding)
+                is_runtime = bool(finding.get("poc_verified_runtime")) or (
+                    str(finding.get("epistemic_status") or "") == EpistemicStatus.PROVEN_RUNTIME.value
+                )
+                poe_lvl = int(finding.get("poe_level") or (3 if is_runtime else 1))
+                if triage_rejected:
+                    raw_t_state = str(triage_dict.get("target_ticket_state") or "informative_prevented").strip()
+                    persist_state = (
+                        raw_t_state
+                        if raw_t_state in ("informative_prevented", "hardening_pr_only", "duplicate_risk_hold", "needs_live_poc")
+                        else "informative_prevented"
+                    )
+                    persist_reason = f"triage_rejected:{triage_dict.get('reason_code', 'fp')}"
+                elif gh_is_dup:
+                    persist_state = "duplicate_risk_hold"
+                    persist_reason = "github_public_duplicate_match"
+                elif h1_sev_eligible:
+                    persist_state = "held_cool_off"
+                    persist_reason = "reusable_pipeline_defensive_cool_off_draft"
+                else:
+                    persist_state = "hardening_pr_only"
+                    persist_reason = "below_hackerone_high_critical_floor"
+                draft = HackerOneReportDraft(
+                    draft_id=draft_id,
+                    fingerprint=fp,
+                    program_handle=program_handle,
+                    submit_url=submit_url,
                     title=str(finding.get("title") or draft_id),
-                    body=md_text,
-                    program=program_handle,
-                    repo_root=str(root),
+                    weakness_cwe=str(finding.get("cwe") or "CWE-284"),
+                    severity_rating=sev_low,
+                    asset_identifier=repo_url or root.name,
+                    evidence_lane="PROVEN_RUNTIME" if is_runtime else "DETERMINISTIC_STATIC",
+                    poe_level=poe_lvl,
+                    vulnerability_information=str(finding.get("summary") or ""),
+                    impact=str(finding.get("impact") or ""),
+                    source_rule_id=str(finding.get("rule_id") or "RFCHUNT-STATIC"),
+                    source_scanner=str(finding.get("scanner") or "RFCHunt-SemanticBoundary"),
+                    epistemic_status=str(
+                        finding.get("epistemic_status") or EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+                    ),
+                    draft_only_cool_off=True,
+                    site_draft_saved=False,
+                    cash_ev_usd=float(ev.get("cash_ev_usd") or 0.0),
+                    expected_payout_usd=float(ev.get("expected_payout_usd") or 0.0),
+                    p_valid=float(ev.get("p_valid") or 0.0),
+                    p_duplicate=float(ev.get("p_duplicate") or 0.0),
+                    stride_category=str(st.get("stride_category") or ""),
+                    stride_boundary_verdict=str(st.get("verdict") or ""),
+                    required_runtime=str((ev.get("runtime_poc") or {}).get("required_runtime") or "python"),
+                    poc_verified_runtime=is_runtime,
                 )
-                qa_dict = _to_plain_dict(qa_res)
-                if getattr(qa_res, "repaired_body", None):
-                    md_text = str(qa_res.repaired_body)
-            except Exception:
-                pass
-            md_path.write_text(md_text, encoding="utf-8")
-            bundle_path = str(md_path)
-            drafts_written.append(bundle_path)
-
-        if persist_sqlite and store is not None:
-            fp = make_stable_draft_fingerprint(program_handle, github_repo, finding)
-            is_runtime = bool(finding.get("poc_verified_runtime")) or (
-                str(finding.get("epistemic_status") or "") == EpistemicStatus.PROVEN_RUNTIME.value
-            )
-            poe_lvl = int(finding.get("poe_level") or (3 if is_runtime else 1))
-            if triage_rejected:
-                raw_t_state = str(triage_dict.get("target_ticket_state") or "informative_prevented").strip()
-                persist_state = (
-                    raw_t_state
-                    if raw_t_state in ("informative_prevented", "hardening_pr_only", "duplicate_risk_hold", "needs_live_poc")
-                    else "informative_prevented"
+                store.upsert_draft(
+                    draft,
+                    state=persist_state,
+                    bundle_path=bundle_path,
+                    program_name=program_name,
+                    offers_bounties=True,
+                    reason=persist_reason,
+                    actor="rfchunt-bounty-audit-pipeline",
+                    target_boundary=str(st.get("target_boundary") or ""),
+                    duplicate_check_status=str(gh_dup.get("duplicate_check_status") or dg.get("gate_verdict") or ""),
                 )
-                persist_reason = f"triage_rejected:{triage_dict.get('reason_code', 'fp')}"
-            elif gh_is_dup:
-                persist_state = "duplicate_risk_hold"
-                persist_reason = "github_public_duplicate_match"
-            elif h1_sev_eligible:
-                persist_state = "held_cool_off"
-                persist_reason = "reusable_pipeline_defensive_cool_off_draft"
-            else:
-                persist_state = "hardening_pr_only"
-                persist_reason = "below_hackerone_high_critical_floor"
-            draft = HackerOneReportDraft(
-                draft_id=draft_id,
-                fingerprint=fp,
-                program_handle=program_handle,
-                submit_url=submit_url,
-                title=str(finding.get("title") or draft_id),
-                weakness_cwe=str(finding.get("cwe") or "CWE-284"),
-                severity_rating=sev_low,
-                asset_identifier=repo_url or root.name,
-                evidence_lane="PROVEN_RUNTIME" if is_runtime else "DETERMINISTIC_STATIC",
-                poe_level=poe_lvl,
-                vulnerability_information=str(finding.get("summary") or ""),
-                impact=str(finding.get("impact") or ""),
-                source_rule_id=str(finding.get("rule_id") or "RFCHUNT-STATIC"),
-                source_scanner=str(finding.get("scanner") or "RFCHunt-SemanticBoundary"),
-                epistemic_status=str(
-                    finding.get("epistemic_status") or EpistemicStatus.PROVEN_STATIC_INVARIANT.value
-                ),
-                draft_only_cool_off=True,
-                site_draft_saved=False,
-                cash_ev_usd=float(ev.get("cash_ev_usd") or 0.0),
-                expected_payout_usd=float(ev.get("expected_payout_usd") or 0.0),
-                p_valid=float(ev.get("p_valid") or 0.0),
-                p_duplicate=float(ev.get("p_duplicate") or 0.0),
-                stride_category=str(st.get("stride_category") or ""),
-                stride_boundary_verdict=str(st.get("verdict") or ""),
-                required_runtime=str((ev.get("runtime_poc") or {}).get("required_runtime") or "python"),
-                poc_verified_runtime=is_runtime,
-            )
-            store.upsert_draft(
-                draft,
-                state=persist_state,
-                bundle_path=bundle_path,
-                program_name=program_name,
-                offers_bounties=True,
-                reason=persist_reason,
-                actor="rfchunt-bounty-audit-pipeline",
-                target_boundary=str(st.get("target_boundary") or ""),
-                duplicate_check_status=str(gh_dup.get("duplicate_check_status") or dg.get("gate_verdict") or ""),
-            )
 
         evaluated.append(
             {
                 "draft_id": draft_id,
                 "hackerone_eligible": h1_sev_eligible,
+                "general_actionable": general_actionable,
+                "scan_profile": eff_profile,
                 "finding": finding,
                 "stride": st,
                 "dedup": dg,
@@ -788,12 +980,26 @@ def run_reusable_bounty_audit(
         allow_network=net_allowed,
     )
 
+    if enable_harness2_reflection:
+        harness2_reflection = _record_harness2_audit_reflection(
+            root=root,
+            eff_profile=eff_profile,
+            evaluated=evaluated,
+            output_dir=output_dir,
+            harness2_runs_dir=harness2_runs_dir,
+            dry_run=dry_run,
+        )
+    else:
+        harness2_reflection = {"status": "disabled", "recorded": False}
+
     return {
         "repo_path": str(root),
         "github_repo": github_repo,
         "head_sha": head_sha,
         "scan_profile": eff_profile,
+        "hackerone_gates_applied": eff_profile == SCAN_PROFILE_HACKERONE,
         "dropped_count": 0,
+        "scan_accuracy_summary": scan_accuracy_summary,
         "pre_hunt_email_rl": pre_hunt_rl,
         "stage_stats": stage_stats,
         "poe_escalation": poe_report_summary,
@@ -801,10 +1007,11 @@ def run_reusable_bounty_audit(
         "evaluated_findings": evaluated,
         "drafts_written": drafts_written,
         "upstream_github_summary": upstream,
+        "harness2_reflection": harness2_reflection,
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="RFCHunt Reusable Local Bug Bounty Static Audit, STRIDE, Dedup & Cool-Off Draft Pipeline"
     )
@@ -817,6 +1024,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--allow-network", action="store_true", help="Enable read-only GitHub API advisory/PR lookup")
     parser.add_argument("--write-drafts", action="store_true", help="Write strictly defensive local Markdown drafts")
     parser.add_argument("--persist-sqlite", action="store_true", help="Upsert held_cool_off drafts into SQLite")
+    parser.add_argument(
+        "--scan-profile",
+        choices=["general", "hackerone"],
+        default="hackerone",
+        help="Scan policy profile ('hackerone' default for bounty audit, or 'general' for lossless non-bounty audit)",
+    )
     parser.add_argument("--json-out", default="", help="Optional path to write full JSON summary")
     args = parser.parse_args(argv)
 
@@ -831,6 +1044,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cool_off_active=True,
         write_drafts=args.write_drafts,
         persist_sqlite=args.persist_sqlite,
+        scan_profile=args.scan_profile,
     )
     if args.json_out:
         out_p = Path(args.json_out)
