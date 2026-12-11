@@ -1978,8 +1978,11 @@ _SECRET_INJECT_CTX_RE = re.compile(
     re.IGNORECASE,
 )
 _OUTBOUND_HDR_MUTATE_RE = re.compile(
-    r"""(?:headers\s*\[\s*['"](?:authorization|x-api-key|x-amz-|cookie)['"]|headers\.set\s*\(\s*['"](?:authorization|x-api-key)['"]|sigv4|sign_request|hmac\.new)""",
+    r"""(?:headers\s*\[\s*['"](?:authorization|x-api-key|x-amz-|cookie)['"]|headers\.set\s*\(\s*['"](?:authorization|x-api-key)['"]|\bsign_request\s*\(|\bhmac\.new\s*\()""",
     re.IGNORECASE,
+)
+_DECL_OR_IMPORT_LINE_RE = re.compile(
+    r"""^\s*(?:import\s+|from\s+\S+\s+import\s+|export\s+(?:type|interface|const\s+[A-Z0-9_]+\s*=\s*['"]|const\s+\w+\s*=\s*z\.enum)|(?:const|let|var)\s+\w+\s*=\s*z\.enum\b|type\s+\w+\s*=|interface\s+\w+\b)"""
 )
 _PINNING_HOST_RE = re.compile(r"\b(allowed_hosts|inject_hosts|injectHosts|host_allowlist|pinned_host|is_allowed_host|match_host)\b", re.IGNORECASE)
 _PINNING_SCHEME_RE = re.compile(r"""(?:https://|scheme\s*==\s*['"]https['"]|protocol\s*===\s*['"]https:['"])""", re.IGNORECASE)
@@ -2022,14 +2025,20 @@ def _scan_proxy_egress_file(
     lines = cleaned.splitlines()
     raw_lines = text.splitlines()
 
-    # 1. SEM-PROXY-SECRET-LEAK-009
-    if _SECRET_INJECT_CTX_RE.search(cleaned) and _OUTBOUND_HDR_MUTATE_RE.search(cleaned):
+    # 1. SEM-PROXY-SECRET-LEAK-009 (skip imports/type/enum/const-literal declarations)
+    code_only_lines = [ln for ln in lines if not _DECL_OR_IMPORT_LINE_RE.match(ln)]
+    code_only_text = "\n".join(code_only_lines)
+    if _SECRET_INJECT_CTX_RE.search(code_only_text) and _OUTBOUND_HDR_MUTATE_RE.search(code_only_text):
         has_host_pin = bool(_PINNING_HOST_RE.search(cleaned))
         has_scheme_pin = bool(_PINNING_SCHEME_RE.search(cleaned))
         has_method_pin = bool(_PINNING_METHOD_RE.search(cleaned))
         if not (has_host_pin and has_scheme_pin and has_method_pin):
             line_no = next(
-                (i for i, l in enumerate(lines, 1) if _OUTBOUND_HDR_MUTATE_RE.search(l)),
+                (
+                    i
+                    for i, l in enumerate(lines, 1)
+                    if not _DECL_OR_IMPORT_LINE_RE.match(l) and _OUTBOUND_HDR_MUTATE_RE.search(l)
+                ),
                 1,
             )
             missing_pins = [
@@ -2896,9 +2905,15 @@ def _scan_cloud_iam_file(
     text: str,
     *,
     scan_profile: str,
+    lang: str = "config",
 ) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
-    lines = text.splitlines()
+    if lang in ("python", "ruby", "config"):
+        cleaned = _strip_hash_comments_preserve_lines(text)
+    else:
+        cleaned = _strip_c_comments_preserve_lines(text)
+    lines = cleaned.splitlines()
+    raw_lines = text.splitlines()
 
     # 1. Broad IAM PassRole / wildcard Action + Resource:* without Condition
     for idx, ln in enumerate(lines, 1):
@@ -2925,9 +2940,9 @@ def _scan_cloud_iam_file(
                 return findings
 
     # 2. Wildcard Trust Policy Principal without Condition
-    m_tp = _TRUST_PRINCIPAL_STAR_RE.search(text)
+    m_tp = _TRUST_PRINCIPAL_STAR_RE.search(cleaned)
     if m_tp:
-        ln_no = text[: m_tp.start()].count("\n") + 1
+        ln_no = cleaned[: m_tp.start()].count("\n") + 1
         win = "\n".join(lines[max(0, ln_no - 4) : min(len(lines), ln_no + 12)])
         if not _IAM_CONDITION_RE.search(win):
             findings.append(
@@ -2941,7 +2956,7 @@ def _scan_cloud_iam_file(
                     title=f"IAM trust policy allows wildcard Principal `*` without Condition in {rel_path}:{ln_no}",
                     summary="IAM assume-role trust policy specifies wildcard `Principal: '*'` without `aws:SourceAccount`, `aws:SourceArn`, or `sts:ExternalId` conditions.",
                     impact="Allows arbitrary external AWS accounts/principals to assume the role.",
-                    evidence=lines[ln_no - 1].strip(),
+                    evidence=raw_lines[ln_no - 1].strip() if ln_no - 1 < len(raw_lines) else lines[ln_no - 1].strip(),
                     remediation="Restrict `Principal` to explicit account/service principals and add `aws:SourceArn`/`sts:ExternalId` conditions.",
                     scan_profile=scan_profile,
                     keywords=["cloud", "iam", "trust-policy"],
@@ -3136,7 +3151,7 @@ def scan_repository_semantic_boundaries(
         all_call_sites.extend(c_st)
 
         # 5. Cloud / IAM rules inside source code (boto3 / CDK / SDK)
-        all_findings.extend(_scan_cloud_iam_file(fp, rel_posix, text, scan_profile=eff_profile))
+        all_findings.extend(_scan_cloud_iam_file(fp, rel_posix, text, scan_profile=eff_profile, lang=lang))
 
     # Cross-route parity across all extracted routes in the repository
     all_findings.extend(_evaluate_cross_route_parity(all_routes, scan_profile=eff_profile))
