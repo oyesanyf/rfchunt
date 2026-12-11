@@ -657,6 +657,7 @@ def evaluate_local_staged_draft_readiness(
     counts = {
         "clean_drafts_count": 0,
         "needs_live_poc_count": 0,
+        "needs_required_archive_count": 0,
         "hardening_pr_only_count": 0,
         "informative_prevented_count": 0,
         "duplicate_risk_hold_count": 0,
@@ -682,6 +683,8 @@ def evaluate_local_staged_draft_readiness(
         raw_vc = get("submission_violation_count")
         vc = int(raw_vc) if raw_vc is not None else None
         raw_can = get("submission_eligible")
+        attachments = get("attachments") or ()
+        has_runtime_trace = get("has_runtime_trace")
 
         if st == "informative_prevented" or ep == "REFUTED":
             bucket = "INFORMATIVE_PREVENTED"
@@ -718,33 +721,58 @@ def evaluate_local_staged_draft_readiness(
                 can_submit = False
                 reason = "submission_eligible_false"
             else:
-                qa_defects: List[str] = []
-                if verify_qa and body:
-                    from engine.draft_qa_checker import audit_draft_text
+                from engine.draft_qa_checker import (
+                    audit_draft_text,
+                    check_program_submission_requirements,
+                )
 
-                    full_body = body if "## security impact" in body.lower() or not impact else f"{body}\n\n## Security Impact\n{impact}"
-                    qa_res = audit_draft_text(
-                        report_id=0,
-                        title=title,
-                        body=full_body,
-                        program=program,
-                        repo_root=repo_root,
-                    )
-                    qa_defects = [
-                        d.code
-                        for d in qa_res.defects
-                        if d.severity in ("CRITICAL", "HIGH") and not d.auto_fixable
-                    ]
-                if qa_defects:
-                    bucket = "QA_BLOCKED"
-                    counts["qa_blocked_count"] += 1
+                req_defects = check_program_submission_requirements(
+                    program,
+                    attachments=attachments,
+                    has_runtime_trace=has_runtime_trace,
+                )
+                if any(d.code == "QA_MISSING_REQUIRED_ARCHIVE" for d in req_defects):
+                    bucket = "NEEDS_REQUIRED_ARCHIVE"
+                    counts["needs_required_archive_count"] += 1
                     can_submit = False
-                    reason = f"qa_blocking_defects:{','.join(sorted(set(qa_defects)))}"
+                    reason = (
+                        f"missing_required_archive (program={program or 'unknown'}; "
+                        "direct upload required before HackerOne submission)"
+                    )
                 else:
-                    bucket = "CLEAN_READY_FOR_HUMAN_REVIEW"
-                    counts["clean_drafts_count"] += 1
-                    can_submit = True
-                    reason = "clean_runtime_proven_zero_violations_human_review_only"
+                    qa_defects: List[str] = [
+                        d.code for d in req_defects if d.severity in ("CRITICAL", "HIGH")
+                    ]
+                    if verify_qa and body:
+                        full_body = (
+                            body
+                            if "## security impact" in body.lower() or not impact
+                            else f"{body}\n\n## Security Impact\n{impact}"
+                        )
+                        qa_res = audit_draft_text(
+                            report_id=0,
+                            title=title,
+                            body=full_body,
+                            program=program,
+                            repo_root=repo_root,
+                            attachments=attachments,
+                            has_runtime_trace=has_runtime_trace,
+                        )
+                        qa_defects.extend(
+                            d.code
+                            for d in qa_res.defects
+                            if d.severity in ("CRITICAL", "HIGH") and not d.auto_fixable
+                        )
+                    if qa_defects:
+                        bucket = "QA_BLOCKED"
+                        counts["qa_blocked_count"] += 1
+                        can_submit = False
+                        reason = f"qa_blocking_defects:{','.join(sorted(set(qa_defects)))}"
+                    else:
+                        bucket = "CLEAN_READY_FOR_HUMAN_REVIEW"
+                        counts["clean_drafts_count"] += 1
+                        can_submit = True
+                        reason = "clean_runtime_proven_zero_violations_human_review_only"
 
         entry = {
             "draft_id": draft_id,

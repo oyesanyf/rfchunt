@@ -65,6 +65,119 @@ DEFAULT_QA_EDIT_QUEUE_JSON = Path("reports/ensemble_hunt/qa_edit_queue.json")
 DEFAULT_HACKERONE_BASE_URL = "https://hackerone.com"
 HACKERONE_MAX_TITLE_LEN = 150
 
+ALLOWED_ARCHIVE_EXTENSIONS: Tuple[str, ...] = (
+    ".zip",
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar",
+    ".rar",
+    ".7z",
+)
+
+# Per-program mandatory HackerOne submission requirements (preventing automated
+# "Needs More Info" bounces such as Vercel OSS missing-archive auto-checks).
+PROGRAM_SUBMISSION_REQUIREMENTS: Dict[str, Dict[str, Any]] = {
+    "vercel": {
+        "requires_archive_attachment": True,
+        "allowed_archive_exts": ALLOWED_ARCHIVE_EXTENSIONS,
+        "external_links_forbidden_for_poc": True,
+        "requires_runtime_trace": False,
+        "signal_gate": 1.0,
+        "reason": (
+            "Vercel open-source reports require a directly uploaded verification archive "
+            "(.zip, .tar.gz, .rar, .7z); external links are rejected and auto-moved to Needs More Info."
+        ),
+    },
+    "ibm": {
+        "requires_archive_attachment": False,
+        "requires_runtime_trace": True,
+        "signal_gate": None,
+        "reason": (
+            "IBM triage requires end-to-end runtime/CLI/SDK trace output "
+            "(standalone unit/sanitizer calls are insufficient)."
+        ),
+    },
+    "anthropic": {
+        "requires_archive_attachment": False,
+        "requires_runtime_trace": False,
+        "signal_gate": None,
+        "reason": (
+            "Anthropic paid cash program has zero Signal gate and does not enforce an "
+            "automated verification-archive attachment check."
+        ),
+    },
+}
+
+
+def normalize_program_handle(program: str) -> str:
+    """Normalize a HackerOne program name/handle for requirement lookups."""
+    norm = (program or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if norm.startswith("vercel"):
+        return "vercel"
+    if norm.startswith("ibm"):
+        return "ibm"
+    if norm.startswith("anthropic"):
+        return "anthropic"
+    return norm
+
+
+def _is_valid_archive_attachment(item: Union[str, Path]) -> bool:
+    """Return True iff `item` points to an existing local archive with an allowed extension."""
+    path = Path(item)
+    low_name = path.name.lower()
+    if not any(low_name.endswith(ext) for ext in ALLOWED_ARCHIVE_EXTENSIONS):
+        return False
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def check_program_submission_requirements(
+    program: str,
+    *,
+    attachments: Optional[Sequence[Union[str, Path]]] = None,
+    has_runtime_trace: Optional[bool] = None,
+) -> List[QADefect]:
+    """Check program-specific mandatory HackerOne submission prerequisites."""
+    key = normalize_program_handle(program)
+    req = PROGRAM_SUBMISSION_REQUIREMENTS.get(key)
+    if not req:
+        return []
+
+    defects: List[QADefect] = []
+    if req.get("requires_archive_attachment"):
+        valid_archives = [
+            str(a) for a in (attachments or ()) if _is_valid_archive_attachment(a)
+        ]
+        if not valid_archives:
+            defects.append(
+                QADefect(
+                    code="QA_MISSING_REQUIRED_ARCHIVE",
+                    severity="CRITICAL",
+                    message=(
+                        f"Program `{key}` requires a directly uploaded local archive "
+                        f"({', '.join(ALLOWED_ARCHIVE_EXTENSIONS[:4])}, etc.). "
+                        f"External links do not satisfy this gate. {req['reason']}"
+                    ),
+                    auto_fixable=False,
+                    sample=f"program={key}",
+                )
+            )
+    if req.get("requires_runtime_trace") and has_runtime_trace is False:
+        defects.append(
+            QADefect(
+                code="QA_MISSING_RUNTIME_TRACE",
+                severity="HIGH",
+                message=f"Program `{key}` requires end-to-end runtime trace output. {req['reason']}",
+                auto_fixable=False,
+                sample=f"program={key}",
+            )
+        )
+    return defects
+
 _HTML_ENTITY_MAP: Dict[str, str] = {
     "&lt;": "<",
     "&gt;": ">",
@@ -622,6 +735,8 @@ def audit_draft_text(
     state: str = "Draft",
     base_url: str = DEFAULT_HACKERONE_BASE_URL,
     repo_root: Optional[Union[str, Path]] = None,
+    attachments: Optional[Sequence[Union[str, Path]]] = None,
+    has_runtime_trace: Optional[bool] = None,
 ) -> QAReportResult:
     """Run all deterministic offline QA rules + generate auto-repaired text."""
     defects: List[QADefect] = []
@@ -811,6 +926,15 @@ def audit_draft_text(
     # 6d. Local repository symbol/file/line verbatim verification when `repo_root` is provided
     if repo_root is not None:
         defects.extend(_verify_local_repo_citations(body, repo_root))
+
+    # 6e. Program-specific mandatory submission requirements (e.g. Vercel OSS archive gate)
+    defects.extend(
+        check_program_submission_requirements(
+            program,
+            attachments=attachments,
+            has_runtime_trace=has_runtime_trace,
+        )
+    )
 
     # 7. Omitted cited line ranges
     defects.extend(_check_omitted_line_ranges(body))
