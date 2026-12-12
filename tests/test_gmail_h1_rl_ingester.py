@@ -332,3 +332,88 @@ def test_dec2026_rails_servicenow_oppo_email_rules_and_rl_weights(tmp_path):
     adj = res["dream_rsi_weight_adjustments"]
     assert adj["trusted_datastore_weight"] == 0.6
     assert adj["kernel_mitigation_weight"] == 0.75
+
+
+def test_parse_private_program_invitation_and_nda_isolation(tmp_path):
+    from engine.gmail_h1_rl_ingester import (
+        GmailHackerOneRLFeedbackEngine,
+        parse_h1_private_invitation,
+    )
+
+    hrb_msg = {
+        "id": "msg_hrb_01",
+        "threadId": "th_hrb_01",
+        "internalDate": "1797084114000",
+        "from": "HackerOne <no-reply@hackerone.com>",
+        "subject": "HRB Tax Group, Inc. has invited you to their HackerOne program",
+        "date": "Sat, 12 Dec 2026 14:01:54 +0000",
+        "body": (
+            "Hi researcher,\n\n"
+            "You have been invited to a private program by HRB Tax Group, Inc. (/hrblock).\n"
+            "Act now! Your exclusive invite expires on Sat, Dec 26, 2026 @ 02:01PM.\n"
+            "View invitation (https://hackerone.com/invitations/75642f35eee59a141d34e267795f4ec2)\n"
+        ),
+    }
+    inv = parse_h1_private_invitation(hrb_msg)
+    assert inv is not None
+    assert inv.source_platform == "hackerone"
+    assert inv.program_name == "HRB Tax Group, Inc."
+    assert inv.program_handle == "hrblock"
+    assert inv.invitation_url == "https://hackerone.com/invitations/75642f35eee59a141d34e267795f4ec2"
+    assert "Dec 26, 2026" in inv.expires_at
+    assert inv.nda_local_only is True
+
+    # GitHub private repo collaborator invitation
+    gh_msg = {
+        "id": "msg_gh_01",
+        "threadId": "th_gh_01",
+        "internalDate": "1797084200000",
+        "from": "GitHub <noreply@github.com>",
+        "subject": "acme-sec invited you to acme/private-vault",
+        "date": "Sat, 12 Dec 2026 14:03:20 +0000",
+        "body": (
+            "@acme-sec has invited you to collaborate on the acme/private-vault repository.\n"
+            "https://github.com/acme/private-vault/invitations\n"
+        ),
+    }
+    gh_inv = parse_h1_private_invitation(gh_msg)
+    assert gh_inv is not None
+    assert gh_inv.source_platform == "github"
+    assert gh_inv.github_repos == ["acme/private-vault"]
+    assert gh_inv.invitation_url == "https://github.com/acme/private-vault/invitations"
+
+    # Spoofed third-party sender MUST be rejected
+    spoof_msg = {
+        "id": "msg_spoof_01",
+        "from": "attacker@evil.example.com",
+        "subject": "ACME has invited you to their HackerOne program",
+        "body": "https://hackerone.com/invitations/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }
+    assert parse_h1_private_invitation(spoof_msg) is None
+
+    # Syncing mixed invite + triage report keeps private invite STRICTLY out of OpenPipe ART RL JSONL
+    triage_msg = {
+        "id": "msg_triage_01",
+        "threadId": "th_triage_01",
+        "from": "ibm_sec (via HackerOne) <no-reply@hackerone.com>",
+        "subject": "[ibm] #4243918: Verified boundary issue",
+        "body": "ibm_sec changed the state of your report to Triaged.",
+    }
+    eng = GmailHackerOneRLFeedbackEngine(reports_dir=tmp_path)
+    res1 = eng.sync_and_export(messages_override=[hrb_msg, gh_msg, triage_msg], offline=True)
+    assert res1["status"] == "completed"
+    assert res1["events_parsed"] == 1
+    assert res1["private_invitations_count"] == 2
+    assert res1["new_private_invitations_count"] == 2
+    assert res1["art_jsonl_path"]
+    art_text = (tmp_path / "art_trajectories" / res1["art_jsonl_path"].split("\\")[-1].split("/")[-1]).read_text(encoding="utf-8")
+    assert "HRB Tax Group" not in art_text
+    assert "hrblock" not in art_text
+    assert "75642f35eee59a141d34e267795f4ec2" not in art_text
+    assert "acme/private-vault" not in art_text
+
+    # Re-running sync deduplicates previously seen private invitations
+    res2 = eng.sync_and_export(messages_override=[hrb_msg, gh_msg, triage_msg], offline=True)
+    assert res2["private_invitations_count"] == 2
+    assert res2["new_private_invitations_count"] == 0
+

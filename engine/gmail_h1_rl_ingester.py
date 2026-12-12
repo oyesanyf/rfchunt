@@ -88,6 +88,30 @@ _BOUNTY_USD_RX = re.compile(
     re.IGNORECASE,
 )
 _PROGRAM_SUBJECT_RX = re.compile(r"^\[([^\]]{2,64})\]\s*", re.IGNORECASE)
+_H1_INVITE_SUBJECT_RX = re.compile(
+    r"^(?P<program>.{2,100}?)\s+has\s+invited\s+you\s+to\s+their\s+HackerOne\s+program\b",
+    re.IGNORECASE,
+)
+_H1_INVITE_BODY_PROG_RX = re.compile(
+    r"invited\s+to\s+a\s+private\s+program\s+by\s+(?P<program>[^\n(]{2,100}?)(?:\s*\(/(?P<handle>[a-zA-Z0-9._-]{2,64})\)|\s*\((?P<prog_url>https://hackerone\.com/(?P<url_handle>[a-zA-Z0-9._-]{2,64}))\))",
+    re.IGNORECASE,
+)
+_H1_INVITE_URL_RX = re.compile(
+    r"https://hackerone\.com/invitations/[A-Za-z0-9_-]{8,128}",
+    re.IGNORECASE,
+)
+_H1_INVITE_EXPIRES_RX = re.compile(
+    r"(?:exclusive\s+invite\s+expires\s+on|invitation\s+expires\s+(?:in|on))\s+(?P<exp>[^\n.]{4,80})",
+    re.IGNORECASE,
+)
+_GH_REPO_INVITE_URL_RX = re.compile(
+    r"https://github\.com/(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/invitations\b",
+    re.IGNORECASE,
+)
+_GH_REPO_URL_RX = re.compile(
+    r"https://github\.com/(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:[/?#\s)]|$)",
+    re.IGNORECASE,
+)
 
 _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
@@ -319,6 +343,138 @@ def _extract_headers_map(payload: Dict[str, Any]) -> Dict[str, str]:
 
 
 @dataclass
+class HackerOnePrivateInvite:
+    """Normalized, strictly local-only private program or repository invitation alert."""
+
+    message_id: str
+    thread_id: str
+    source_platform: str
+    program_name: str
+    program_handle: str
+    invitation_url: str
+    expires_at: str
+    received_at: str
+    internal_date_ms: int
+    github_repos: List[str] = field(default_factory=list)
+    status: str = "pending_review"
+    nda_local_only: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def parse_h1_private_invitation(msg: Dict[str, Any]) -> Optional[HackerOnePrivateInvite]:
+    """
+    Deterministically extracts a HackerOne private-program invitation or GitHub
+    private-repository collaborator invitation from a read-only Gmail message.
+    Strictly authenticates the sender domain (`@hackerone.com` or `@github.com`),
+    pins invitation URLs to official domains, and NEVER auto-accepts invitations.
+    """
+    if not isinstance(msg, dict):
+        return None
+    msg_id = str(msg.get("id") or "").strip()
+    thread_id = str(msg.get("threadId") or msg_id).strip()
+    snippet = str(msg.get("snippet") or "").strip()
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    headers = _extract_headers_map(payload)
+
+    sender = headers.get("from") or str(msg.get("from") or "")
+    subject = headers.get("subject") or str(msg.get("subject") or "")
+    date_hdr = headers.get("date") or str(msg.get("date") or "")
+    body = _extract_body_from_payload(payload) or str(msg.get("body") or "") or snippet
+
+    sender_low = sender.lower()
+    is_h1 = bool(re.search(r"@(?:[a-z0-9-]+\.)*hackerone\.com\b", sender_low))
+    is_gh = bool(re.search(r"@(?:[a-z0-9-]+\.)*github\.com\b", sender_low))
+    if not (is_h1 or is_gh):
+        return None
+
+    try:
+        internal_ms = int(msg.get("internalDate") or 0)
+    except (TypeError, ValueError):
+        internal_ms = 0
+
+    combined = f"{subject}\n{snippet}\n{body}"
+
+    if is_h1:
+        m_subj = _H1_INVITE_SUBJECT_RX.search(subject)
+        m_body = _H1_INVITE_BODY_PROG_RX.search(combined)
+        m_url = _H1_INVITE_URL_RX.search(combined)
+        if not (m_subj or m_body or m_url):
+            return None
+
+        program_name = ""
+        program_handle = ""
+        if m_body:
+            program_name = (m_body.group("program") or "").strip()
+            program_handle = (m_body.group("handle") or m_body.group("url_handle") or "").strip().lower()
+        if not program_name and m_subj:
+            program_name = (m_subj.group("program") or "").strip()
+        if not program_handle and program_name:
+            program_handle = re.sub(r"[^a-z0-9._-]+", "_", program_name.lower()).strip("_")[:64]
+        if not program_name:
+            program_name = program_handle or "HackerOne Private Program"
+
+        m_exp = _H1_INVITE_EXPIRES_RX.search(combined)
+        expires_at = (m_exp.group("exp") or "").strip(" .") if m_exp else ""
+        invite_url = m_url.group(0).strip() if m_url else ""
+
+        gh_repos: List[str] = []
+        seen_gh: set[str] = set()
+        for m_gh in _GH_REPO_URL_RX.finditer(combined):
+            slug = (m_gh.group("slug") or "").strip().rstrip(".,;:")
+            low_slug = slug.lower()
+            if slug and low_slug not in seen_gh and not low_slug.startswith(("features/", "orgs/", "settings/")):
+                seen_gh.add(low_slug)
+                gh_repos.append(slug)
+
+        return HackerOnePrivateInvite(
+            message_id=msg_id or hashlib.sha256(f"h1inv:{program_handle}:{invite_url}".encode("utf-8")).hexdigest()[:12],
+            thread_id=thread_id,
+            source_platform="hackerone",
+            program_name=program_name[:120],
+            program_handle=program_handle[:64],
+            invitation_url=invite_url,
+            expires_at=expires_at[:96],
+            received_at=date_hdr[:96],
+            internal_date_ms=internal_ms,
+            github_repos=gh_repos,
+            status="pending_review",
+            nda_local_only=True,
+        )
+
+    # GitHub private repository collaborator invitation
+    if is_gh:
+        m_gh_inv = _GH_REPO_INVITE_URL_RX.search(combined)
+        if not m_gh_inv and "invited you to collaborate" not in combined.lower():
+            return None
+        slug = m_gh_inv.group("slug").strip() if m_gh_inv else ""
+        if not slug:
+            m_any = _GH_REPO_URL_RX.search(combined)
+            slug = m_any.group("slug").strip() if m_any else ""
+        if not slug:
+            return None
+        invite_url = m_gh_inv.group(0).strip() if m_gh_inv else f"https://github.com/{slug}/invitations"
+        handle = slug.split("/")[-1].strip().lower()[:64]
+        return HackerOnePrivateInvite(
+            message_id=msg_id or hashlib.sha256(f"ghinv:{slug}".encode("utf-8")).hexdigest()[:12],
+            thread_id=thread_id,
+            source_platform="github",
+            program_name=slug[:120],
+            program_handle=handle,
+            invitation_url=invite_url,
+            expires_at="",
+            received_at=date_hdr[:96],
+            internal_date_ms=internal_ms,
+            github_repos=[slug],
+            status="pending_review",
+            nda_local_only=True,
+        )
+
+    return None
+
+
+@dataclass
 class HackerOneEmailFeedbackEvent:
     """Normalized, secret-scrubbed HackerOne email feedback event for dynamic RL."""
 
@@ -483,31 +639,32 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
 
 
 def find_gmail_cli_executable() -> str:
-    """Finds the connected Antigravity `gmail` plugin CLI binary without mutating PATH."""
+    """
+    Finds the connected Antigravity `gmail` plugin CLI binary without mutating PATH.
+    Always prefers the authenticated `gmail` shim on `PATH` (e.g. `plugin_cli_shims`)
+    over direct binary paths so Antigravity's OAuth credentials & policy checks work.
+    """
+    for cand in ("gmail", "gmail.cmd", "gmail.exe", "gmail_go.exe", "gmail_go"):
+        found = shutil.which(cand)
+        if found:
+            return found
+
     user_home = Path.home()
-    # Prefer direct native .exe binaries first on Windows so subprocess timeouts terminate
-    # cleanly without leaving a cmd.exe batch wrapper grandchild holding stdout pipes open.
+    # Fallback to standard Antigravity plugin paths when no PATH shim is present
+    standard_paths = [
+        user_home / ".gemini" / "antigravity" / "bin" / "gmail.cmd",
+        user_home / ".gemini" / "config" / "plugins" / "gmail" / "skills" / "gmail" / "scripts" / "gmail.cmd",
+    ]
+    for p in standard_paths:
+        if p.is_file():
+            return str(p)
+
     plugin_bin_dir = user_home / ".gemini" / "antigravity" / "plugin_data" / "gmail" / "bin"
     if plugin_bin_dir.is_dir():
         native_exes = sorted(plugin_bin_dir.glob("gmail*.exe"), reverse=True)
         for p in native_exes:
             if p.is_file():
                 return str(p)
-
-    for cand in ("gmail.exe", "gmail_go.exe", "gmail", "gmail.cmd", "gmail_go"):
-        found = shutil.which(cand)
-        if found:
-            return found
-
-    # Fallback to standard Antigravity plugin paths
-    standard_paths = [
-        user_home / ".gemini" / "antigravity" / "bin" / "gmail.cmd",
-        user_home / ".gemini" / "config" / "plugins" / "gmail" / "skills" / "gmail" / "scripts" / "gmail.cmd",
-        user_home / ".gemini" / "antigravity" / "plugin_data" / "gmail" / "bin" / "gmail-1017793813.exe",
-    ]
-    for p in standard_paths:
-        if p.is_file():
-            return str(p)
 
     return ""
 
@@ -530,7 +687,7 @@ def fetch_hackerone_emails_via_gmail_cli(
 
     safe_max = max(1, min(100, int(max_messages or 30)))
     safe_query = str(query or "from:hackerone.com").strip()
-    if "hackerone" not in safe_query.lower():
+    if "hackerone" not in safe_query.lower() and not safe_query.lower().startswith("from:github.com"):
         safe_query = f"from:hackerone.com ({safe_query})"
 
     cf = CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -890,7 +1047,7 @@ def fetch_hackerone_emails_via_gmail_api(
 
     safe_max = max(1, min(100, int(max_messages or 30)))
     safe_query = str(query or "from:hackerone.com").strip()
-    if "hackerone" not in safe_query.lower():
+    if "hackerone" not in safe_query.lower() and not safe_query.lower().startswith("from:github.com"):
         safe_query = f"from:hackerone.com ({safe_query})"
 
     def _api_get(path_and_query: str, tok: str) -> Dict[str, Any]:
@@ -1500,6 +1657,7 @@ class GmailHackerOneRLFeedbackEngine:
             "total_events_ingested": 0,
             "dream_rsi_weight_adjustments": {},
             "recent_events": [],
+            "private_invitations": [],
         }
 
     def _compute_dynamic_weight_adjustments(self, state: Dict[str, Any]) -> Dict[str, float]:
@@ -1596,6 +1754,7 @@ class GmailHackerOneRLFeedbackEngine:
         mail_path: Optional[Union[str, Path]] = None,
         token_file: Optional[Union[str, Path]] = None,
         standalone: Optional[bool] = None,
+        include_private_invites: bool = True,
     ) -> Dict[str, Any]:
         """
         Ingests HackerOne emails from ANY standalone read-only source (`imap`, `gmail_api`,
@@ -1783,13 +1942,56 @@ class GmailHackerOneRLFeedbackEngine:
                     "new_events_ingested": 0,
                     "groups_exported": 0,
                     "trajectories_exported": 0,
+                    "private_invitations": list(self._load_state().get("private_invitations") or []),
+                    "new_private_invitations": [],
                 }
                 if chosen_source == "auto":
                     err_payload["attempted_transports"] = attempted_transports
                 return err_payload
 
+        # Supplement with a targeted read-only private-invitation query when live Gmail transport
+        # succeeded so recent private HackerOne/GitHub invites are never pushed off page 1 by triage mail.
+        if (
+            include_private_invites
+            and messages_override is None
+            and not is_offline
+            and source_mode in ("gmail_cli_readonly", "gmail_rest_api_readonly")
+        ):
+            seen_raw_ids = {str(m.get("id") or "") for m in raw_msgs if isinstance(m, dict) and m.get("id")}
+            for inv_query in ("from:hackerone.com invited", "from:github.com invited"):
+                try:
+                    if source_mode == "gmail_cli_readonly":
+                        inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_cli(
+                            query=inv_query,
+                            max_messages=10,
+                            timeout_sec=15.0,
+                        )
+                    else:
+                        inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_api(
+                            query=inv_query,
+                            max_messages=10,
+                            token_file=token_file,
+                        )
+                    for im in inv_msgs or []:
+                        if not isinstance(im, dict):
+                            continue
+                        imid = str(im.get("id") or "")
+                        if imid and imid in seen_raw_ids:
+                            continue
+                        if imid:
+                            seen_raw_ids.add(imid)
+                        raw_msgs.append(im)
+                except Exception:
+                    continue
+
         events: List[HackerOneEmailFeedbackEvent] = []
+        parsed_invites: List[HackerOnePrivateInvite] = []
         for m in raw_msgs:
+            inv = parse_h1_private_invitation(m) if include_private_invites else None
+            if inv is not None:
+                parsed_invites.append(inv)
+                # Keep private-program invitations strictly local-only outside RL triage trajectories
+                continue
             ev = parse_gmail_h1_message(m)
             if ev is not None:
                 events.append(ev)
@@ -1797,6 +1999,37 @@ class GmailHackerOneRLFeedbackEngine:
         state = self._load_state()
         seen = set(str(x) for x in (state.get("seen_message_ids") or []))
         new_events: List[HackerOneEmailFeedbackEvent] = []
+
+        existing_invites_raw = list(state.get("private_invitations") or [])
+        existing_invite_keys: set[str] = set()
+        merged_invites: List[Dict[str, Any]] = []
+        for item in existing_invites_raw:
+            if not isinstance(item, dict):
+                continue
+            k = (
+                f"{str(item.get('source_platform') or 'hackerone').lower()}:"
+                f"{str(item.get('program_handle') or '').lower()}:"
+                f"{str(item.get('invitation_url') or item.get('message_id') or '')}"
+            )
+            if k not in existing_invite_keys:
+                existing_invite_keys.add(k)
+                merged_invites.append(item)
+
+        new_private_invitations: List[Dict[str, Any]] = []
+        for inv in parsed_invites:
+            inv_dict = inv.to_dict()
+            k = (
+                f"{inv.source_platform.lower()}:"
+                f"{inv.program_handle.lower()}:"
+                f"{inv.invitation_url or inv.message_id}"
+            )
+            if k not in existing_invite_keys:
+                existing_invite_keys.add(k)
+                merged_invites.append(inv_dict)
+                new_private_invitations.append(inv_dict)
+
+        merged_invites.sort(key=lambda d: int(d.get("internal_date_ms") or 0), reverse=True)
+        state["private_invitations"] = merged_invites[:100]
 
         for ev in events:
             if ev.message_id in seen:
@@ -1958,6 +2191,10 @@ class GmailHackerOneRLFeedbackEngine:
             "failure_tag_counts": state["failure_tag_counts"],
             "dream_rsi_weight_adjustments": state["dream_rsi_weight_adjustments"],
             "total_bounty_usd": state["total_bounty_usd"],
+            "private_invitations": list(state.get("private_invitations") or []),
+            "private_invitations_count": len(state.get("private_invitations") or []),
+            "new_private_invitations": new_private_invitations,
+            "new_private_invitations_count": len(new_private_invitations),
         }
 
 
@@ -1965,7 +2202,7 @@ def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict
     """Reads persisted dynamic Gmail HackerOne RL calibration weights and per-program outcomes if present."""
     p = Path(reports_dir) / "rl_calibration" / "gmail_h1_rl_state.json"
     if not p.is_file():
-        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}}
+        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}, "private_invitations": []}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         return {
@@ -1976,9 +2213,10 @@ def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict
             "failure_tag_counts": data.get("failure_tag_counts") or {},
             "program_stats": data.get("program_stats") or {},
             "dream_rsi_weight_adjustments": data.get("dream_rsi_weight_adjustments") or {},
+            "private_invitations": list(data.get("private_invitations") or []),
         }
     except Exception:
-        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}}
+        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}, "private_invitations": []}
 
 
 def run_pre_hunt_h1_email_rl_sync(
@@ -2015,6 +2253,10 @@ def run_pre_hunt_h1_email_rl_sync(
             "calibration_state_path": str(state_path),
             "priors": priors,
             "dream_rsi_weight_adjustments": dict(priors.get("dream_rsi_weight_adjustments") or {}),
+            "private_invitations": list(priors.get("private_invitations") or []),
+            "private_invitations_count": len(priors.get("private_invitations") or []),
+            "new_private_invitations": [],
+            "new_private_invitations_count": 0,
             "side_effects": {"network_packets_sent": 0, "filesystem_mutations": 0},
         }
 
@@ -2063,6 +2305,10 @@ def run_pre_hunt_h1_email_rl_sync(
             "calibration_state_path": str(sync_res.get("calibration_state_path") or engine.state_path),
             "priors": priors,
             "dream_rsi_weight_adjustments": weights,
+            "private_invitations": list(sync_res.get("private_invitations") or priors.get("private_invitations") or []),
+            "private_invitations_count": len(sync_res.get("private_invitations") or priors.get("private_invitations") or []),
+            "new_private_invitations": list(sync_res.get("new_private_invitations") or []),
+            "new_private_invitations_count": len(sync_res.get("new_private_invitations") or []),
             "error": sync_res.get("error"),
         }
     except Exception as exc:
@@ -2077,6 +2323,10 @@ def run_pre_hunt_h1_email_rl_sync(
             "calibration_state_path": str(state_path),
             "priors": priors,
             "dream_rsi_weight_adjustments": dict(priors.get("dream_rsi_weight_adjustments") or {}),
+            "private_invitations": list(priors.get("private_invitations") or []),
+            "private_invitations_count": len(priors.get("private_invitations") or []),
+            "new_private_invitations": [],
+            "new_private_invitations_count": 0,
             "error": str(exc),
         }
 
@@ -2086,6 +2336,7 @@ __all__ = [
     "GMAIL_READONLY_SCOPE",
     "GmailHackerOneRLFeedbackEngine",
     "HackerOneEmailFeedbackEvent",
+    "HackerOnePrivateInvite",
     "OUTCOME_REWARDS",
     "classify_h1_email_outcome",
     "fetch_hackerone_emails_from_local_path",
@@ -2098,6 +2349,7 @@ __all__ = [
     "get_available_email_rl_backends",
     "load_live_gmail_rl_priors",
     "parse_gmail_h1_message",
+    "parse_h1_private_invitation",
     "run_pre_hunt_h1_email_rl_sync",
     "run_standalone_gmail_oauth_setup",
 ]

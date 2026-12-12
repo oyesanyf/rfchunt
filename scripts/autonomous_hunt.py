@@ -102,6 +102,7 @@ NON_DRAFT_MD_NAMES: frozenset[str] = frozenset(
         "threat_model_stride.md",
         "threat_model.md",
         "preflight_checklist.md",
+        "private_invitations_inbox.md",
     }
 )
 NON_DRAFT_MD_PREFIXES: tuple[str, ...] = (
@@ -217,6 +218,30 @@ def validate_program_handle(handle: str) -> str:
     if not _HANDLE_RE.match(cleaned):
         raise ValueError(f"Invalid program handle: {handle!r}")
     return cleaned
+
+
+def parse_target_spec(raw_target: str, default_program: str) -> tuple[str, Path]:
+    """
+    Parses a `--target` specification into `(program_handle, resolved_path)`.
+    Supports Windows-safe per-target program overrides:
+      - `program=C:\\path\\to\\repo` (preferred on Windows)
+      - `C:\\path\\to\\repo::program`
+      - Plain `C:\\path\\to\\repo` (uses `default_program`)
+    """
+    raw = str(raw_target or "").strip()
+    prog_raw = default_program
+    path_raw = raw
+    if "::" in raw:
+        left, right = raw.rsplit("::", 1)
+        if left.strip() and right.strip() and _HANDLE_RE.match(right.strip()):
+            path_raw = left.strip()
+            prog_raw = right.strip()
+    elif "=" in raw:
+        left, right = raw.split("=", 1)
+        if left.strip() and right.strip() and _HANDLE_RE.match(left.strip()) and not Path(raw).exists():
+            prog_raw = left.strip()
+            path_raw = right.strip()
+    return validate_program_handle(prog_raw), Path(path_raw).resolve()
 
 
 def scan_draft_safety_violations(markdown_text: str) -> list[dict[str, str]]:
@@ -414,11 +439,13 @@ def check_program_eligibility(
     *,
     eligibility_db_path: str | None = None,
     allow_blocked: bool = False,
+    signal_score: float | None = None,
 ) -> tuple[bool, str]:
     """
     Fail-safe Program Eligibility & Signal Gate:
       - If a program is recorded as `BLOCKED_SIGNAL`, `PAUSED`, or `NOT_FOUND`,
-        skip it unless `--allow-blocked` is explicitly set.
+        skip it unless `--allow-blocked` is explicitly set OR live `signal_score`
+        strictly satisfies `rec.signal_required` on a `BLOCKED_SIGNAL` record.
       - Unknown / `generic` programs are allowed for local white-box auditing.
     """
     handle = str(program_handle or "generic").strip().lower()
@@ -432,6 +459,10 @@ def check_program_eligibility(
         status = str(getattr(rec, "status", "UNLOCKED")).upper()
         if status == "UNLOCKED":
             return True, "unlocked"
+        if status == "BLOCKED_SIGNAL" and signal_score is not None:
+            req_sig = getattr(rec, "signal_required", None)
+            if req_sig is not None and float(signal_score) >= float(req_sig):
+                return True, f"unlocked_by_live_signal:{float(signal_score):.2f}>={float(req_sig):.2f}"
         return False, f"blocked_by_eligibility_db:{status}"
     except Exception as exc:  # noqa: BLE001
         return True, f"eligibility_db_unavailable:{exc}"
@@ -742,6 +773,45 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             except (TypeError, ValueError):
                 pass
 
+    # Stage 0.1: Periodic Read-Only Gmail Private-Invite & HackerOne RL Sync
+    # Checks Gmail strictly read-only for new private HackerOne program / GitHub repo invitations
+    # and refreshes HackerOne triage RL priors before scanning begins.
+    email_sync_summary: dict[str, Any] = {
+        "status": "skipped",
+        "read_only": True,
+        "private_invitations": [],
+        "private_invitations_count": 0,
+        "new_private_invitations": [],
+        "new_private_invitations_count": 0,
+        "events_parsed": 0,
+        "new_events_ingested": 0,
+    }
+    if not getattr(args, "skip_email_sync", False) and not args.embedded:
+        try:
+            from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+
+            email_sync_summary = run_pre_hunt_h1_email_rl_sync(
+                reports_dir=RFCHUNT_ROOT / "reports",
+                dry_run=bool(args.dry_run),
+                max_messages=30,
+            )
+            e_status = str(email_sync_summary.get("status") or "ok")
+            steps.append(
+                {
+                    "label": "stage0_email_rl_and_invite_sync",
+                    "status": "dry_run_planned" if args.dry_run else "ok",
+                    "exit_code": 0,
+                    "sync_status": e_status,
+                    "source_mode": str(email_sync_summary.get("source_mode") or "auto"),
+                    "private_invitations_count": int(email_sync_summary.get("private_invitations_count", 0) or 0),
+                    "new_private_invitations_count": int(email_sync_summary.get("new_private_invitations_count", 0) or 0),
+                    "new_events_ingested": int(email_sync_summary.get("new_events_ingested", 0) or 0),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            email_sync_summary["status"] = "error_non_fatal"
+            email_sync_summary["error"] = str(exc)
+
     # Stage 0.2: Optional Public HackerOne Program Directory Sync (newest launches, >=min_efficiency%)
     if getattr(args, "sync_public_directory", False) and not args.embedded:
         sync_cmd = [
@@ -807,10 +877,9 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             except Exception as exc:  # noqa: BLE001
                 ml_program_selection = {"status": "error", "error": str(exc)}
 
-    # Collect explicit local targets (`--target PATH[:PROGRAM]`)
+    # Collect explicit local targets (`--target [PROGRAM=]PATH` or `--target PATH::PROGRAM`)
     for raw_t in args.targets or []:
-        t_path = Path(raw_t).resolve()
-        prog = validate_program_handle(args.program)
+        prog, t_path = parse_target_spec(raw_t, args.program)
         targets_to_audit.append((prog, t_path))
 
     # Stage 1: Freshness Watch across watchlist (or dynamically from UNLOCKED Eligibility DB)
@@ -925,6 +994,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 item["program"],
                 eligibility_db_path=args.eligibility_db,
                 allow_blocked=args.allow_blocked,
+                signal_score=getattr(args, "signal_score", None),
             )
             if not eligible:
                 steps.append(
@@ -977,6 +1047,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                     prog_name,
                     eligibility_db_path=args.eligibility_db,
                     allow_blocked=args.allow_blocked,
+                    signal_score=getattr(args, "signal_score", None),
                 )
                 if not eligible:
                     continue
@@ -1010,6 +1081,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             prog,
             eligibility_db_path=args.eligibility_db,
             allow_blocked=args.allow_blocked,
+            signal_score=getattr(args, "signal_score", None),
         )
         if not eligible:
             return local_steps, {
@@ -1582,6 +1654,17 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "safety_violations_count": len(draft_violations),
         "critical_safety_violations": critical_violations,
         "draft_violations": draft_violations,
+        "email_sync": {
+            "status": email_sync_summary.get("status", "skipped"),
+            "source_mode": email_sync_summary.get("source_mode", "skipped"),
+            "read_only": True,
+            "events_parsed": int(email_sync_summary.get("events_parsed", 0) or 0),
+            "new_events_ingested": int(email_sync_summary.get("new_events_ingested", 0) or 0),
+            "private_invitations_count": int(email_sync_summary.get("private_invitations_count", 0) or 0),
+            "new_private_invitations_count": int(email_sync_summary.get("new_private_invitations_count", 0) or 0),
+            "new_private_invitations": list(email_sync_summary.get("new_private_invitations") or []),
+            "private_invitations": list(email_sync_summary.get("private_invitations") or []),
+        },
         "failed_steps": failed_steps,
         "steps": steps,
     }
@@ -1590,6 +1673,48 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         out_root.mkdir(parents=True, exist_ok=True)
         (cycle_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         (out_root / "latest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+        all_priv_invites = list(email_sync_summary.get("private_invitations") or [])
+        new_priv_invites = list(email_sync_summary.get("new_private_invitations") or [])
+        (out_root / "private_invitations_inbox.json").write_text(
+            json.dumps(
+                {
+                    "updated_utc": summary["finished_utc"],
+                    "cycle_number": cycle_num,
+                    "nda_local_only": True,
+                    "auto_accept_forbidden": True,
+                    "new_count": len(new_priv_invites),
+                    "total_count": len(all_priv_invites),
+                    "new_private_invitations": new_priv_invites,
+                    "private_invitations": all_priv_invites,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        inv_md_lines = [
+            f"# Private Program & Repo Invitations Inbox (Cycle #{cycle_num} — {summary['finished_utc']})",
+            "",
+            "> Read-only local ledger (`nda_local_only=True`). Review manually and accept in HackerOne/GitHub before auditing.",
+            "",
+        ]
+        if all_priv_invites:
+            for inv in all_priv_invites:
+                is_new_tag = " **[NEW]**" if any(
+                    str(n.get("message_id") or "") == str(inv.get("message_id") or "")
+                    and str(inv.get("message_id") or "")
+                    for n in new_priv_invites
+                ) else ""
+                exp_str = f" | expires: `{inv.get('expires_at')}`" if inv.get("expires_at") else ""
+                url_str = f" | [View invitation]({inv.get('invitation_url')})" if inv.get("invitation_url") else ""
+                gh_str = f" | repos: `{', '.join(inv.get('github_repos') or [])}`" if inv.get("github_repos") else ""
+                inv_md_lines.append(
+                    f"- `{inv.get('source_platform', 'hackerone')}` | **{inv.get('program_name')}** (`/{inv.get('program_handle')}`){is_new_tag}{exp_str}{gh_str}{url_str}"
+                )
+        else:
+            inv_md_lines.append("- *(No private program or repo invitations detected yet.)*")
+        (out_root / "private_invitations_inbox.md").write_text("\n".join(inv_md_lines) + "\n", encoding="utf-8")
 
         ready_lines = [
             f"# Ready To Review & Click Submit (Cycle #{cycle_num} — {summary['finished_utc']})",
@@ -1630,6 +1755,16 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 )
         else:
             md_lines.append("- *(No local repo targets passed; pass `--target <dir>` or `--clone-unlocked`)*")
+        md_lines.append("")
+        md_lines.append("## Private Program / Repo Invitations (Read-Only Mail Sync)")
+        if all_priv_invites:
+            for inv in all_priv_invites[:15]:
+                exp_str = f" (expires `{inv.get('expires_at')}`)" if inv.get("expires_at") else ""
+                md_lines.append(
+                    f"- `{inv.get('source_platform', 'hackerone')}` | **{inv.get('program_name')}** (`/{inv.get('program_handle')}`){exp_str}"
+                )
+        else:
+            md_lines.append("- *(None detected in this sync.)*")
         (out_root / "latest_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     return summary
@@ -1708,6 +1843,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-lean", action="store_true", default=False)
     p.add_argument("--skip-qa-drafts", action="store_true", default=False)
     p.add_argument("--skip-check-drafts", action="store_true", default=False)
+    p.add_argument("--skip-email-sync", action="store_true", default=False, help="Skip periodic read-only Gmail private-invite & HackerOne RL sync.")
     p.add_argument(
         "--browser-hunt",
         action="store_true",
@@ -1844,10 +1980,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"[RFCHunt] Cycle #{cycle_num}{mode_tag} complete | targets={len(summary['targets_audited'])} "
                 f"| steps_planned={len(summary['steps'])} "
                 f"| ready_to_click_submit={summary['ready_to_click_submit_count']} "
+                f"| private_invites={summary['email_sync']['private_invitations_count']} (new={summary['email_sync']['new_private_invitations_count']}) "
                 f"| safety_violations={summary['safety_violations_count']} "
                 f"| failed_steps={len(summary['failed_steps'])} "
                 f"| modelfusion={'UP' if summary['modelfusion_reachable'] else 'OLLAMA_DIRECT'}"
             )
+            for inv in summary["email_sync"].get("new_private_invitations") or []:
+                print(
+                    f"  [NEW PRIVATE INVITE] {inv.get('program_name')} (/{inv.get('program_handle')}) "
+                    f"| expires={inv.get('expires_at') or 'n/a'} | {inv.get('invitation_url') or ''}"
+                )
             if summary.get("dry_run"):
                 for st in summary.get("steps") or []:
                     cmd_preview = " ".join(str(x) for x in (st.get("command") or []))

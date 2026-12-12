@@ -1291,3 +1291,43 @@ def test_stage5_excludes_fresh_hunt_queue_and_non_draft_markdown(tmp_path: Path)
         "## Remediation\nValidate input.\n"
     )
     assert is_non_draft_markdown(valid_draft, valid_body, base_dir=cycle_dir) is False
+    assert is_non_draft_markdown(cycle_dir / "private_invitations_inbox.md", base_dir=cycle_dir) is True
+
+
+def test_parse_target_spec_and_signal_aware_eligibility(tmp_path: Path) -> None:
+    from scripts.autonomous_hunt import parse_target_spec
+
+    repo_a = tmp_path / "chia_rs"
+    repo_b = tmp_path / "ibm-iam-operator"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    prog_a, path_a = parse_target_spec(f"chia_network={repo_a}", "generic")
+    assert prog_a == "chia_network"
+    assert path_a == repo_a.resolve()
+
+    prog_b, path_b = parse_target_spec(f"{repo_b}::ibm", "generic")
+    assert prog_b == "ibm"
+    assert path_b == repo_b.resolve()
+
+    prog_c, path_c = parse_target_spec(str(repo_a), "chia_network")
+    assert prog_c == "chia_network"
+    assert path_c == repo_a.resolve()
+
+    db_path = tmp_path / "elig_signal.sqlite3"
+    db = ProgramEligibilityDB(db_path=db_path)
+    db.upsert("chia_network", "BLOCKED_SIGNAL", signal_required=0.0)
+    db.upsert("aveva", "BLOCKED_SIGNAL", signal_required=1.0)
+
+    # Without live signal score, BLOCKED_SIGNAL remains blocked
+    ok0, _ = check_program_eligibility("chia_network", eligibility_db_path=str(db_path))
+    assert ok0 is False
+    # Live Signal 0.33 unlocks signal_required=0.0, while keeping signal_required=1.0 blocked!
+    ok_chia, reason_chia = check_program_eligibility("chia_network", eligibility_db_path=str(db_path), signal_score=0.33)
+    assert ok_chia is True
+    assert "unlocked_by_live_signal" in reason_chia
+
+    ok_aveva, reason_aveva = check_program_eligibility("aveva", eligibility_db_path=str(db_path), signal_score=0.33)
+    assert ok_aveva is False
+    assert "BLOCKED_SIGNAL" in reason_aveva
+
