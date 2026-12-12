@@ -2377,6 +2377,26 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "pick_signal_recovery_tickets",
+                "description": (
+                    "[Adaptive Signal-Drop Recovery Picker] Automatically detects HackerOne Signal drops or sub-threshold Signal, "
+                    "intelligently picks tickets with highest probability of +7 Triaged/Resolved lift (favoring verified runtime PoE, "
+                    "private/low-competition programs, and proven historical triage rates), holds risky/duplicate-prone drafts "
+                    "losslessly (dropped_count=0), and recommends unlocked programs to hunt next."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "program": {"type": "string", "description": "Optional HackerOne program handle filter"},
+                        "signal_score": {"type": "number", "description": "Optional current Signal override (defaults to live ProgramEligibilityDB / Gmail RL state)"},
+                        "previous_signal": {"type": "number", "description": "Optional previous Signal baseline to evaluate a drop"},
+                        "max_picks": {"type": "integer", "default": 5, "description": "Maximum Signal-recovery tickets to pick"},
+                        "target_signal": {"type": "number", "description": "Optional target Signal goal (defaults to max(1.0, peak_signal))"},
+                        "output_dir": {"type": "string", "default": "reports"},
+                    },
+                },
+            },
+            {
                 "name": "autonomous_24x7_status",
                 "description": (
                     "[24/7 Autonomous Hunter Status] Returns live MCP-managed daemon state (when running) "
@@ -5862,6 +5882,62 @@ class TerminatorMCPServer:
                     scan_profile=cfg.scan_profile,
                     tool_name="post_ready_drafts",
                 )
+
+        elif name == "pick_signal_recovery_tickets":
+            self._reject_shell_execution(args)
+            from engine.hackerone_porter import HackerOneTicketStore
+            from engine.program_eligibility_db import (
+                ProgramEligibilityDB,
+                load_gmail_h1_rl_state,
+                resolve_eligibility_db_path,
+            )
+            from engine.signal_optimizer import SignalOptimizer
+
+            prog_filter = self._parse_strict_str(args, "program", None, allow_empty=True) or None
+            out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
+            out_base = self._resolve_reports_base(out_dir)
+            raw_sig = args.get("signal_score")
+            sig_val = float(raw_sig) if raw_sig is not None and not isinstance(raw_sig, bool) else None
+            raw_prev = args.get("previous_signal")
+            prev_val = float(raw_prev) if raw_prev is not None and not isinstance(raw_prev, bool) else None
+            raw_tgt = args.get("target_signal")
+            tgt_val = float(raw_tgt) if raw_tgt is not None and not isinstance(raw_tgt, bool) else None
+            max_picks = max(1, min(50, int(args.get("max_picks", 5) or 5)))
+
+            store = HackerOneTicketStore(db_path=str(out_base / "hackerone" / "hackerone_tickets.db"))
+            tickets = store.list_tickets(program_handle=prog_filter, limit=200)
+            elig_p = resolve_eligibility_db_path()
+            elig_db = ProgramEligibilityDB(db_path=elig_p) if elig_p.is_file() else None
+            rl_state = load_gmail_h1_rl_state()
+            acct = SignalOptimizer.build_account_state_from_sources(
+                signal_score=sig_val,
+                previous_signal=prev_val,
+                eligibility_db=elig_db,
+                rl_state=rl_state if rl_state.get("available") else None,
+            )
+            priv_handles = [
+                str(inv.get("program_handle") or "").strip().lower()
+                for inv in (rl_state.get("private_invitations") or [])
+                if isinstance(inv, dict) and str(inv.get("program_handle") or "").strip()
+            ]
+            plan = SignalOptimizer.pick_tickets_for_signal_recovery(
+                tickets,
+                acct,
+                program_stats=rl_state.get("program_stats") if isinstance(rl_state.get("program_stats"), dict) else None,
+                program_eligibility=elig_db.list_all() if elig_db is not None else [],
+                private_program_handles=priv_handles,
+                max_picks=max_picks,
+                target_signal=tgt_val,
+            )
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "db_path": str(store.db_path),
+                    **plan.to_dict(),
+                },
+                scan_profile="hackerone",
+                tool_name="pick_signal_recovery_tickets",
+            )
 
         elif name == "autonomous_24x7_status":
             self._reject_shell_execution(args)

@@ -800,13 +800,25 @@ def score_finding_cash_ev(
     )
 
 
-def rank_submission_queue(tickets: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def rank_submission_queue(
+    tickets: Sequence[Dict[str, Any]],
+    *,
+    account_state: Optional[Any] = None,
+    program_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+    program_eligibility: Optional[Any] = None,
+    private_program_handles: Optional[Sequence[str]] = None,
+    enable_signal_recovery: bool = True,
+) -> List[Dict[str, Any]]:
     """
     Orders tickets for scarce 24h HackerOne submission slots:
-      1. Ready / queued / saved-on-site / held-cool-off tickets first,
-      2. Verified runtime PoE (`poc_verified_runtime == 1`) ahead of unexecuted PoCs,
-      3. Highest `cash_ev_usd` descending,
-      4. Severity rank descending.
+      1. When `account_state` indicates Signal dropped or requires recovery (and
+         `enable_signal_recovery=True`), switches into adaptive Signal-Recovery priority:
+         `PICK_TO_RAISE_SIGNAL` tickets (highest expected +7 triage probability, private/
+         low-competition/proven-triage programs, zero N/A risk) come strictly first, while
+         risky/unproven tickets are annotated `HOLD_PROTECT_SIGNAL` (lossless, never deleted).
+      2. Otherwise uses standard Cash-EV priority:
+         ready/queued/saved-on-site/held-cool-off first, `poc_verified_runtime == 1` ahead of
+         unexecuted PoCs, highest `cash_ev_usd` descending, severity rank descending.
     Excludes already-submitted/closed/do_not_submit/informative_prevented/hardening_pr_only tickets.
     """
     actionable_states = {
@@ -832,6 +844,53 @@ def rank_submission_queue(tickets: Sequence[Dict[str, Any]]) -> List[Dict[str, A
         if str(t.get("state") or "") in actionable_states
         and str(t.get("severity_rating") or "").strip().lower() in ("high", "critical")
     ]
+    if enable_signal_recovery and account_state is not None and eligible:
+        from engine.signal_optimizer import AccountSignalState, SignalOptimizer
+
+        acct_obj: AccountSignalState
+        if isinstance(account_state, AccountSignalState):
+            acct_obj = account_state
+        else:
+            acct_obj = SignalOptimizer.build_account_state_from_sources(
+                signal_score=getattr(account_state, "signal_score", None),
+                previous_signal=getattr(account_state, "previous_signal_score", None),
+                peak_signal=getattr(account_state, "signal_peak_score", None),
+                trial_reports_remaining=getattr(account_state, "trial_reports_remaining", None),
+            )
+        plan = SignalOptimizer.pick_tickets_for_signal_recovery(
+            eligible,
+            acct_obj,
+            program_stats=program_stats,
+            program_eligibility=program_eligibility,
+            private_program_handles=private_program_handles,
+        )
+        pick_by_id = {p.draft_id: p for p in plan.all_evaluated}
+        for item in eligible:
+            did = str(item.get("draft_id") or "")
+            pk = pick_by_id.get(did)
+            if pk is not None:
+                item["signal_recovery_active"] = plan.recovery_active
+                item["signal_recovery_decision"] = pk.decision
+                item["signal_protection_passed"] = pk.signal_protection_passed
+                item["expected_signal_delta"] = pk.expected_signal_delta
+                item["projected_signal_lift"] = pk.projected_signal_lift
+                item["recovery_priority_score"] = pk.recovery_priority_score
+                item["signal_boost_reasons"] = list(pk.boost_reasons)
+                item["signal_hold_reasons"] = list(pk.hold_reasons)
+        if plan.recovery_active:
+            eligible.sort(
+                key=lambda t: (
+                    0 if t.get("signal_protection_passed") else 1,
+                    -float(t.get("recovery_priority_score") or 0.0),
+                    -float(t.get("projected_signal_lift") or 0.0),
+                    state_priority.get(str(t.get("state") or ""), 9),
+                    str(t.get("draft_id") or ""),
+                )
+            )
+            for rank_idx, item in enumerate(eligible, start=1):
+                item["queue_rank"] = rank_idx
+            return eligible
+
     eligible.sort(
         key=lambda t: (
             state_priority.get(str(t.get("state") or ""), 9),

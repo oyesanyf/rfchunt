@@ -490,9 +490,36 @@ class AccountSignalState:
     daily_submissions_date_utc: str = ""
     updated_at_utc: str = ""
     reputation_score: float | None = None
+    previous_signal_score: float | None = None
+    signal_peak_score: float | None = None
+
+    @property
+    def signal_delta(self) -> float | None:
+        if self.signal_score is None or self.previous_signal_score is None:
+            return None
+        return round(float(self.signal_score) - float(self.previous_signal_score), 4)
+
+    @property
+    def signal_dropped(self) -> bool:
+        """True when Signal dropped from its prior observation/peak or sits below 1.0."""
+        delta = self.signal_delta
+        if delta is not None and delta < -1e-6:
+            return True
+        if (
+            self.signal_score is not None
+            and self.signal_peak_score is not None
+            and float(self.signal_score) < float(self.signal_peak_score) - 0.05
+        ):
+            return True
+        if self.signal_score is not None and float(self.signal_score) < 1.0:
+            return True
+        return False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["signal_delta"] = self.signal_delta
+        d["signal_dropped"] = self.signal_dropped
+        return d
 
 
 DEFAULT_GMAIL_RL_STATE_PATH = (
@@ -710,12 +737,29 @@ class ProgramEligibilityDB:
             }
             if "reputation_score" not in acct_cols:
                 conn.execute("ALTER TABLE account_state ADD COLUMN reputation_score REAL;")
+            if "previous_signal_score" not in acct_cols:
+                conn.execute("ALTER TABLE account_state ADD COLUMN previous_signal_score REAL;")
+            if "signal_peak_score" not in acct_cols:
+                conn.execute("ALTER TABLE account_state ADD COLUMN signal_peak_score REAL;")
             conn.execute(
                 """
                 INSERT OR IGNORE INTO account_state (
                     id, signal_established, signal_score, trial_reports_remaining,
-                    daily_submissions_count, daily_submissions_date_utc, updated_at_utc, reputation_score
-                ) VALUES (1, 0, NULL, 0, 0, '', '', NULL);
+                    daily_submissions_count, daily_submissions_date_utc, updated_at_utc,
+                    reputation_score, previous_signal_score, signal_peak_score
+                ) VALUES (1, 0, NULL, 0, 0, '', '', NULL, NULL, NULL);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signal_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_score REAL NOT NULL,
+                    previous_signal_score REAL,
+                    delta REAL NOT NULL DEFAULT 0.0,
+                    source TEXT NOT NULL DEFAULT 'update',
+                    recorded_at_utc TEXT NOT NULL
+                );
                 """
             )
 
@@ -1264,6 +1308,8 @@ class ProgramEligibilityDB:
             return AccountSignalState()
         keys = set(row.keys())
         rep_val = row["reputation_score"] if "reputation_score" in keys else None
+        prev_val = row["previous_signal_score"] if "previous_signal_score" in keys else None
+        peak_val = row["signal_peak_score"] if "signal_peak_score" in keys else None
         return AccountSignalState(
             signal_established=bool(row["signal_established"]),
             signal_score=float(row["signal_score"]) if row["signal_score"] is not None else None,
@@ -1272,6 +1318,8 @@ class ProgramEligibilityDB:
             daily_submissions_date_utc=str(row["daily_submissions_date_utc"] or ""),
             updated_at_utc=str(row["updated_at_utc"] or ""),
             reputation_score=float(rep_val) if rep_val is not None else None,
+            previous_signal_score=float(prev_val) if prev_val is not None else None,
+            signal_peak_score=float(peak_val) if peak_val is not None else None,
         )
 
     def update_account_state(
@@ -1281,6 +1329,7 @@ class ProgramEligibilityDB:
         signal_score: float | None = None,
         reputation_score: float | None = None,
         trial_reports_remaining: int | None = None,
+        source: str = "update",
         now: datetime | None = None,
     ) -> AccountSignalState:
         cur = self.get_account_state()
@@ -1290,6 +1339,20 @@ class ProgramEligibilityDB:
             eff_est = True
         eff_rep = cur.reputation_score if reputation_score is None else float(reputation_score)
         eff_trials = cur.trial_reports_remaining if trial_reports_remaining is None else max(0, int(trial_reports_remaining))
+
+        eff_prev = cur.previous_signal_score
+        eff_peak = cur.signal_peak_score
+        sig_changed = False
+        if signal_score is not None:
+            new_sig = float(signal_score)
+            if cur.signal_score is not None and abs(new_sig - float(cur.signal_score)) > 1e-6:
+                eff_prev = float(cur.signal_score)
+                sig_changed = True
+            elif cur.signal_score is None:
+                sig_changed = True
+            if eff_peak is None or new_sig > float(eff_peak):
+                eff_peak = new_sig
+
         ts_iso = _utc_now(now).isoformat()
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
@@ -1299,12 +1362,48 @@ class ProgramEligibilityDB:
                         signal_score = ?,
                         reputation_score = ?,
                         trial_reports_remaining = ?,
+                        previous_signal_score = ?,
+                        signal_peak_score = ?,
                         updated_at_utc = ?
                     WHERE id = 1
                     """,
-                (1 if eff_est else 0, eff_sig, eff_rep, eff_trials, ts_iso),
+                (1 if eff_est else 0, eff_sig, eff_rep, eff_trials, eff_prev, eff_peak, ts_iso),
             )
+            if sig_changed and eff_sig is not None:
+                delta = round(eff_sig - float(eff_prev), 4) if eff_prev is not None else 0.0
+                conn.execute(
+                    """
+                    INSERT INTO signal_history (
+                        signal_score, previous_signal_score, delta, source, recorded_at_utc
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (eff_sig, eff_prev, delta, str(source or "update")[:64], ts_iso),
+                )
         return self.get_account_state()
+
+    def get_signal_history(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Returns recent Signal score transitions (newest first) for drop detection & trend auditing."""
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, signal_score, previous_signal_score, delta, source, recorded_at_utc
+                FROM signal_history
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "signal_score": float(r["signal_score"]),
+                "previous_signal_score": float(r["previous_signal_score"]) if r["previous_signal_score"] is not None else None,
+                "delta": float(r["delta"] or 0.0),
+                "source": str(r["source"] or ""),
+                "recorded_at_utc": str(r["recorded_at_utc"] or ""),
+            }
+            for r in rows
+        ]
 
     def sync_account_state_from_rl_json(
         self,

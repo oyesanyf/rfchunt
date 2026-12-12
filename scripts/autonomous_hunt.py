@@ -1453,7 +1453,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 qa_passed = (qa_step["exit_code"] == 0) and (len(v_after) == 0)
             qa_status_by_path[str(md_path.resolve())] = "PASS" if qa_passed else "FAIL"
 
-    # Stage 5C: Stage ONLY zero-violation, QA-PASS ported drafts ready for the human's final Submit click
+    # Stage 5C: Signal-Drop Recovery Picker & Staging (zero-violation, QA-PASS ported drafts only)
     browser_stager = HackerOneComputerUsePorter()
     staged_api_drafts: list[dict[str, Any]] = []
     api_stager_client: Any = None
@@ -1462,6 +1462,9 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         from engine.hackerone_porter import HackerOneApiClient
 
         api_stager_client = HackerOneApiClient(workspace_root=RFCHUNT_ROOT)
+
+    # Collect QA-passing candidate drafts and evaluate Signal-recovery priority
+    candidate_stage_pairs: list[tuple[str, dict[str, Any], str]] = []
     for tr in per_target_results:
         prog_handle = str(tr.get("program") or "generic")
         for d_item in tr.get("ported_drafts") or []:
@@ -1471,9 +1474,81 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             resolved_md = str(Path(md_p).resolve()) if md_p and not md_p.startswith("[dry-run]") else ""
             if resolved_md and qa_status_by_path.get(resolved_md) == "FAIL":
                 continue
+            candidate_stage_pairs.append((prog_handle, d_item, resolved_md))
+
+    signal_recovery_plan_dict: dict[str, Any] = {
+        "recovery_active": False,
+        "trigger_reasons": [],
+        "picked_count": 0,
+        "held_count": 0,
+        "dropped_count": 0,
+    }
+    signal_pick_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        from engine.program_eligibility_db import (
+            ProgramEligibilityDB,
+            load_gmail_h1_rl_state,
+            resolve_eligibility_db_path,
+        )
+        from engine.signal_optimizer import SignalOptimizer
+
+        elig_p = resolve_eligibility_db_path()
+        elig_db_live = ProgramEligibilityDB(db_path=elig_p) if (elig_p.is_file() or not args.dry_run) else None
+        raw_sig_arg = getattr(args, "signal_score", None)
+        if elig_db_live is not None and raw_sig_arg is not None and not args.dry_run:
+            elig_db_live.update_account_state(signal_score=float(raw_sig_arg), source="autonomous_hunt")
+        rl_state_live = load_gmail_h1_rl_state()
+        acct_sig_live = SignalOptimizer.build_account_state_from_sources(
+            signal_score=float(raw_sig_arg) if raw_sig_arg is not None else None,
+            eligibility_db=elig_db_live,
+            rl_state=rl_state_live if rl_state_live.get("available") else None,
+        )
+        priv_handles_live = [
+            str(inv.get("program_handle") or "").strip().lower()
+            for inv in (
+                list(email_sync_summary.get("private_invitations") or [])
+                + list(rl_state_live.get("private_invitations") or [])
+            )
+            if isinstance(inv, dict) and str(inv.get("program_handle") or "").strip()
+        ]
+        elig_rows_live = elig_db_live.list_all() if elig_db_live is not None else []
+        cand_tickets = [
+            {
+                **d_item,
+                "program_handle": p_h,
+                "draft_id": str(d_item.get("draft_id") or f"DRAFT-{i}"),
+                "severity_rating": str(d_item.get("severity_rating") or "medium"),
+                "qa_status": qa_status_by_path.get(r_md, "PASS"),
+                "state": "ready_to_submit",
+            }
+            for i, (p_h, d_item, r_md) in enumerate(candidate_stage_pairs)
+        ]
+        sr_plan = SignalOptimizer.pick_tickets_for_signal_recovery(
+            cand_tickets,
+            acct_sig_live,
+            program_stats=rl_state_live.get("program_stats") if isinstance(rl_state_live.get("program_stats"), dict) else None,
+            program_eligibility=elig_rows_live,
+            private_program_handles=priv_handles_live,
+        )
+        signal_recovery_plan_dict = sr_plan.to_dict()
+        for pk in sr_plan.all_evaluated:
+            signal_pick_by_id[pk.draft_id] = pk.to_dict()
+        if sr_plan.recovery_active and candidate_stage_pairs:
+            rank_by_id = {pk.draft_id: pk.recovery_rank for pk in sr_plan.all_evaluated}
+            candidate_stage_pairs.sort(
+                key=lambda tup: rank_by_id.get(str(tup[1].get("draft_id") or ""), 999999)
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+    held_signal_recovery_drafts: list[dict[str, Any]] = []
+    for prog_handle, d_item, resolved_md in candidate_stage_pairs:
+            md_p = str(d_item.get("markdown_path") or "")
+            did_str = str(d_item.get("draft_id") or "")
+            sig_pick = signal_pick_by_id.get(did_str)
             entry = {
                 "program": prog_handle,
-                "draft_id": str(d_item.get("draft_id") or ""),
+                "draft_id": did_str,
                 "title": str(d_item.get("title") or ""),
                 "severity": str(d_item.get("severity_rating") or "medium"),
                 "submit_url": str(d_item.get("submit_url") or f"https://hackerone.com/{prog_handle}/reports/new"),
@@ -1481,7 +1556,20 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 "markdown_path": md_p,
                 "qa_status": qa_status_by_path.get(resolved_md, "PASS"),
                 "auto_submitted": False,
+                "signal_recovery_decision": (sig_pick or {}).get("decision", "PICK_STANDARD"),
+                "expected_signal_delta": (sig_pick or {}).get("expected_signal_delta"),
+                "projected_signal_lift": (sig_pick or {}).get("projected_signal_lift"),
+                "recovery_priority_score": (sig_pick or {}).get("recovery_priority_score"),
             }
+            if (
+                signal_recovery_plan_dict.get("recovery_active")
+                and sig_pick is not None
+                and not sig_pick.get("signal_protection_passed", True)
+            ):
+                hold_txt = "; ".join(sig_pick.get("hold_reasons") or ["signal_protection_hold"])
+                entry["stage_status"] = f"held_signal_recovery:{hold_txt}"
+                held_signal_recovery_drafts.append(entry)
+                continue
             effective_stage_drafts = bool(args.stage_drafts) and not bool(getattr(args, "no_stage_drafts", False))
             if (want_api_drafts or effective_stage_drafts) and prog_handle != "generic":
                 dup_remote = (
@@ -1697,6 +1785,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "targets_audited": per_target_results,
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
+        "held_signal_recovery_drafts": held_signal_recovery_drafts,
+        "signal_recovery_plan": signal_recovery_plan_dict,
         "ready_urls": urls_to_submit,
         "staged_api_drafts": staged_api_drafts,
         "staged_browser_drafts": staged_browser_drafts,
@@ -1794,6 +1884,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             f"- **Ollama Abliterated Models**: `{', '.join(abliterated_tags) or 'none detected'}`",
             "- **Anti-Junk & Grounding Guard**: `ENABLED`",
             f"- **Safety Violations Detected**: `{len(draft_violations)}` (critical: `{len(critical_violations)}`)",
+            f"- **Signal Recovery Mode**: `{'ACTIVE' if signal_recovery_plan_dict.get('recovery_active') else 'STANDBY'}` (signal=`{signal_recovery_plan_dict.get('current_signal')}`, picked=`{signal_recovery_plan_dict.get('picked_count', 0)}`, held=`{signal_recovery_plan_dict.get('held_count', 0)}`)",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
             "",
             "## Targets Audited",

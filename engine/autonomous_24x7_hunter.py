@@ -5025,11 +5025,17 @@ class Autonomous24x7Hunter:
         program_handles: Optional[Sequence[str]] = None,
         delivery_mode: Optional[str] = None,
         dry_run: Optional[bool] = None,
+        signal_score: Optional[float] = None,
+        enable_signal_recovery: bool = True,
+        eligibility_db_path: Optional[Union[str, Path]] = None,
+        rl_state_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """
         Instant `READY -> TRIAGE -> ZERO-VIOLATION GATE -> POST` fast-track command over all
         currently completed (`PROVEN_RUNTIME`) drafts waiting in `ready_to_submit`,
         `queued_cooldown`, or (when cool-off is clear) `held_cool_off`.
+        When Signal dropped or requires recovery, automatically prioritizes Signal-lifting
+        tickets (+7 Triaged) and holds risky/unproven tickets via `SignalOptimizer`.
         """
         eff_dry = bool(self.config.dry_run if dry_run is None else dry_run)
         eff_delivery = str(delivery_mode or self.config.delivery_mode or "api").strip().lower()
@@ -5073,7 +5079,79 @@ class Autonomous24x7Hunter:
         evaluated: List[Dict[str, Any]] = []
         posted: List[Dict[str, Any]] = []
         blocked: List[Dict[str, Any]] = []
+        signal_recovery_summary: Optional[Dict[str, Any]] = None
+        signal_hold_by_id: Dict[str, List[str]] = {}
+        if enable_signal_recovery and loaded:
+            try:
+                from engine.program_eligibility_db import (
+                    ProgramEligibilityDB,
+                    load_gmail_h1_rl_state,
+                    resolve_eligibility_db_path,
+                )
+                from engine.signal_optimizer import SignalOptimizer
+
+                elig_path = resolve_eligibility_db_path(eligibility_db_path)
+                elig_db_obj = ProgramEligibilityDB(db_path=elig_path) if elig_path.is_file() else None
+                rl_data = load_gmail_h1_rl_state(rl_state_path)
+                acct_sig = SignalOptimizer.build_account_state_from_sources(
+                    signal_score=signal_score,
+                    eligibility_db=elig_db_obj,
+                    rl_state=rl_data if rl_data.get("available") else None,
+                )
+                # Only engage active Signal-recovery filtering when a live Signal reading/drop is known
+                if acct_sig.current_signal is not None or acct_sig.signal_dropped:
+                    priv_handles = [
+                        str(inv.get("program_handle") or "").strip().lower()
+                        for inv in (rl_data.get("private_invitations") or [])
+                        if isinstance(inv, dict) and str(inv.get("program_handle") or "").strip()
+                    ]
+                    elig_rows = elig_db_obj.list_all() if elig_db_obj is not None else []
+                    ticket_dicts = [
+                        {
+                            "draft_id": d_o.draft_id,
+                            "title": d_o.title,
+                            "program_handle": d_o.program_handle,
+                            "severity_rating": d_o.severity_rating,
+                            "epistemic_status": d_o.epistemic_status,
+                            "evidence_lane": d_o.evidence_lane,
+                            "poe_level": d_o.poe_level,
+                            "poc_verified_runtime": bool(
+                                int(d_o.poe_level or 0) >= 3
+                                or str(d_o.epistemic_status or "").upper() == "PROVEN_RUNTIME"
+                            ),
+                            "vulnerability_information": d_o.vulnerability_information,
+                            "impact": d_o.impact,
+                            "asset_identifier": d_o.asset_identifier,
+                            "state": "ready_to_submit",
+                        }
+                        for d_o, _, _ in loaded
+                    ]
+                    plan = SignalOptimizer.pick_tickets_for_signal_recovery(
+                        ticket_dicts,
+                        acct_sig,
+                        program_stats=rl_data.get("program_stats") if isinstance(rl_data.get("program_stats"), dict) else None,
+                        program_eligibility=elig_rows,
+                        private_program_handles=priv_handles,
+                    )
+                    signal_recovery_summary = plan.to_dict()
+                    if plan.recovery_active:
+                        rank_order = {p.draft_id: p.recovery_rank for p in plan.all_evaluated}
+                        loaded = sorted(loaded, key=lambda tup: rank_order.get(tup[0].draft_id, 999999))
+                        for h_pick in plan.held_tickets:
+                            signal_hold_by_id[h_pick.draft_id] = list(h_pick.hold_reasons)
+            except Exception:  # noqa: BLE001
+                pass
+
         for d_obj, camp_obj, rules_obj in loaded:
+            if d_obj.draft_id in signal_hold_by_id:
+                blocked.append(
+                    {
+                        "draft_id": d_obj.draft_id,
+                        "program_handle": d_obj.program_handle,
+                        "reason": f"signal_recovery_hold:{'; '.join(signal_hold_by_id[d_obj.draft_id])}",
+                    }
+                )
+                continue
             if not explicit_handles_given and _normalize_program_handle(d_obj.program_handle) in self._signal_blocked_details:
                 blocked.append(
                     {
@@ -5205,6 +5283,7 @@ class Autonomous24x7Hunter:
             "blocked_count": len(blocked),
             "blocked": blocked,
             "signal_blocked_programs": self.signal_blocked_programs,
+            "signal_recovery_plan": signal_recovery_summary,
         }
 
     def triage_backlog_drafts(self) -> Dict[str, Any]:

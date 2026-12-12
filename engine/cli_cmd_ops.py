@@ -989,11 +989,18 @@ def cmd_hackerone(
     if (
         getattr(args, "hackerone_tickets", False)
         or getattr(args, "hackerone_queue", False)
+        or getattr(args, "hackerone_signal_recovery", False)
         or getattr(args, "hackerone_programs", False)
         or getattr(args, "hackerone_score_drafts", False)
     ):
         from engine.cash_bounty_tuner import rank_submission_queue
         from engine.dedup_gate import score_draft_batch
+        from engine.program_eligibility_db import (
+            ProgramEligibilityDB,
+            load_gmail_h1_rl_state,
+            resolve_eligibility_db_path,
+        )
+        from engine.signal_optimizer import SignalOptimizer
 
         prog_filter = getattr(args, "hackerone_program", None)
         state_filter = getattr(args, "hackerone_state", None)
@@ -1004,7 +1011,40 @@ def cmd_hackerone(
             limit=50,
         )
         summary = store.get_state_summary()
-        queue = rank_submission_queue(tickets)
+
+        elig_p = resolve_eligibility_db_path()
+        elig_db_live = ProgramEligibilityDB(db_path=elig_p) if elig_p.is_file() else None
+        rl_state_live = load_gmail_h1_rl_state()
+        explicit_sig = getattr(args, "hackerone_signal_score", None)
+        explicit_prev = getattr(args, "hackerone_previous_signal", None)
+        acct_sig_state = SignalOptimizer.build_account_state_from_sources(
+            signal_score=float(explicit_sig) if explicit_sig is not None else None,
+            previous_signal=float(explicit_prev) if explicit_prev is not None else None,
+            eligibility_db=elig_db_live,
+            rl_state=rl_state_live if rl_state_live.get("available") else None,
+        )
+        priv_handles = [
+            str(inv.get("program_handle") or "").strip().lower()
+            for inv in (rl_state_live.get("private_invitations") or [])
+            if isinstance(inv, dict) and str(inv.get("program_handle") or "").strip()
+        ]
+        elig_rows = elig_db_live.list_all() if elig_db_live is not None else []
+        prog_stats = rl_state_live.get("program_stats") if isinstance(rl_state_live.get("program_stats"), dict) else None
+        signal_recovery_plan = SignalOptimizer.pick_tickets_for_signal_recovery(
+            tickets,
+            acct_sig_state,
+            program_stats=prog_stats,
+            program_eligibility=elig_rows,
+            private_program_handles=priv_handles,
+            max_picks=int(getattr(args, "hackerone_max_reports", 5) or 5),
+        )
+        queue = rank_submission_queue(
+            tickets,
+            account_state=acct_sig_state if (acct_sig_state.current_signal is not None or getattr(args, "hackerone_signal_recovery", False)) else None,
+            program_stats=prog_stats,
+            program_eligibility=elig_rows,
+            private_program_handles=priv_handles,
+        )
         scored_drafts: List[Dict[str, Any]] = []
         if getattr(args, "hackerone_score_drafts", False):
             local_repo_opt = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
@@ -1025,6 +1065,7 @@ def cmd_hackerone(
             "summary": summary,
             "tickets": tickets,
             "submission_queue": queue,
+            "signal_recovery_plan": signal_recovery_plan.to_dict(),
             "dedup_scored_drafts": scored_drafts,
             "bounty_programs": programs,
         }
@@ -1036,11 +1077,43 @@ def cmd_hackerone(
             return res_view
 
         print("\n" + "=" * 78)
-        print("  RFCHUNT HACKERONE SQLITE TICKET, CASH-EV QUEUE & DEDUP VIEW")
+        print("  RFCHUNT HACKERONE SQLITE TICKET, SIGNAL-RECOVERY & CASH-EV QUEUE VIEW")
         print("=" * 78)
         print(f"  SQLite DB        : {store.db_path} (exists={summary.get('exists')})")
         print(f"  Total Tickets    : {summary.get('total_tickets', 0)} | Cool-Off Held: {summary.get('cool_off_held_count', 0)} | Site Drafts: {summary.get('site_drafts_saved_count', 0)} | Bounty USD: ${summary.get('total_bounty_usd', 0.0):.2f}")
         print(f"  States           : {summary.get('by_state')}")
+        print(
+            f"  Signal Recovery  : {'ACTIVE' if signal_recovery_plan.recovery_active else 'STANDBY'} | "
+            f"current={signal_recovery_plan.current_signal} prev={signal_recovery_plan.previous_signal} "
+            f"target={signal_recovery_plan.target_signal} (+7 reports needed: {signal_recovery_plan.reports_needed_for_target}) | "
+            f"picked={len(signal_recovery_plan.picked_tickets)} held={len(signal_recovery_plan.held_tickets)}"
+        )
+        if getattr(args, "hackerone_signal_recovery", False):
+            print("\n  Signal-Recovery Picked Tickets (Highest +7 Triage Probability & Expected Signal Lift):")
+            if signal_recovery_plan.picked_tickets:
+                for pk in signal_recovery_plan.picked_tickets:
+                    print(
+                        f"    #{pk.recovery_rank:2d} [{pk.decision:<21}] {pk.draft_id:<20} | {pk.program_handle:<14} | "
+                        f"P(valid)={pk.p_valid:.2f} P(N/A)={pk.p_na:.2f} | E[dPts]={pk.expected_signal_delta:+.2f} "
+                        f"lift={pk.projected_signal_lift:+.3f} | {pk.title[:40]}"
+                    )
+            else:
+                print("    (No tickets currently pass strict Signal-Recovery protection — hunt private/low-competition targets below.)")
+            if signal_recovery_plan.held_tickets:
+                print("\n  Held Tickets (Protected to Prevent Signal Drop):")
+                for hk in signal_recovery_plan.held_tickets[:12]:
+                    print(
+                        f"    - [HOLD] {hk.draft_id:<20} | {hk.program_handle:<14} | "
+                        f"reasons={'; '.join(hk.hold_reasons[:2])}"
+                    )
+            if signal_recovery_plan.recommended_next_programs:
+                print("\n  Top Unlocked Programs to Hunt Next for Fast +7 Signal Lift:")
+                for rp in signal_recovery_plan.recommended_next_programs[:8]:
+                    print(
+                        f"    -> {rp['program_handle']:<18} | score={rp['recovery_program_score']:5.1f} | "
+                        f"private={rp['is_private']} vdp={rp['is_vdp']} hist_pos={rp['historical_positive']} | "
+                        f"{', '.join(rp['reasons'])}"
+                    )
         if getattr(args, "hackerone_programs", False):
             print("\n  Top Ranked Paid Bounty Programs (by Payout + Freshness + SOURCE_CODE Fit):")
             for idx_p, p in enumerate(programs[:15], start=1):
@@ -1058,14 +1131,15 @@ def cmd_hackerone(
                     f"p_dup={sd['adjusted_p_duplicate']:.2f} | poc={bool(sd.get('poc_verified_runtime'))} | {sd['title'][:46]}"
                 )
         elif getattr(args, "hackerone_queue", False):
-            print("\n  Cash EV Priority Submission Queue:")
+            print("\n  Signal-Aware Priority Submission Queue:")
             for q_item in queue[:20]:
+                dec = str(q_item.get("signal_recovery_decision") or q_item["state"])
                 print(
-                    f"    #{q_item['queue_rank']:2d} [{q_item['state']:<18}] {q_item['draft_id']:<20} | "
+                    f"    #{q_item['queue_rank']:2d} [{dec:<21}] {q_item['draft_id']:<20} | "
                     f"EV=${q_item.get('cash_ev_usd', 0.0):7.1f} | {q_item['severity_rating'].upper():<8} | "
-                    f"poc={bool(q_item.get('poc_verified_runtime'))} | {q_item['title'][:48]}"
+                    f"poc={bool(q_item.get('poc_verified_runtime'))} | {q_item['title'][:44]}"
                 )
-        else:
+        elif not getattr(args, "hackerone_signal_recovery", False):
             print("\n  Tracked Tickets:")
             for tk in tickets[:30]:
                 print(
