@@ -1097,6 +1097,66 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             )
         except ValueError:
             continue
+    # Expand `--clone [URL_OR_SLUG]` specs: bare `--clone` enables `clone_unlocked`,
+    # explicit `--clone <url|owner/repo>` shallow-clones via fail-closed `engine/repo_cloner.py`.
+    explicit_clone_targets: list[str] = []
+    if getattr(args, "clone_specs", None):
+        from engine.repo_cloner import clone_or_update_repo, parse_clone_spec, split_clone_specs
+
+        want_unlk, explicit_clone_targets = split_clone_specs(args.clone_specs)
+        if want_unlk:
+            args.clone_unlocked = True
+        if explicit_clone_targets:
+            repos_cache_direct = out_root / "repos_cache"
+            seen_tpaths_direct = {t_path.resolve() for _, t_path in targets_to_audit}
+            for raw_c in explicit_clone_targets:
+                spec = parse_clone_spec(raw_c, default_program=str(args.program or "generic"))
+                c_elig, c_reason = check_program_eligibility(
+                    spec.program_handle,
+                    eligibility_db_path=args.eligibility_db,
+                    allow_blocked=args.allow_blocked,
+                    signal_score=getattr(args, "signal_score", None),
+                )
+                if not c_elig:
+                    steps.append(
+                        {
+                            "label": f"stage2_clone:{spec.slug}",
+                            "status": "skipped_ineligible",
+                            "exit_code": 0,
+                            "duration_sec": 0.0,
+                            "command": ["git", "clone", spec.https_url],
+                            "stdout_tail": c_reason,
+                        }
+                    )
+                    continue
+                cres = clone_or_update_repo(
+                    spec,
+                    repos_cache_direct,
+                    dry_run=args.dry_run,
+                    offline=bool(args.embedded),
+                )
+                steps.append(
+                    {
+                        "label": f"stage2_clone:{spec.slug}",
+                        "status": (
+                            "dry_run_planned"
+                            if cres.status == "dry_run_planned"
+                            else ("ok" if cres.status in ("cloned", "updated", "cached_offline") else "failed")
+                        ),
+                        "exit_code": 0 if cres.status != "failed" else 1,
+                        "duration_sec": 0.0,
+                        "command": ["git", "clone", "--depth", "1", spec.https_url, cres.local_path],
+                        "stdout_tail": cres.status,
+                        "stderr_tail": cres.error,
+                    }
+                )
+                if cres.status != "failed":
+                    c_path = Path(cres.local_path).resolve()
+                    if c_path not in seen_tpaths_direct:
+                        seen_tpaths_direct.add(c_path)
+                        targets_to_audit.append((spec.program_handle, c_path))
+                        target_repo_slug_by_path[str(c_path)] = spec.slug
+
     if (args.clone_unlocked or explicit_repo_items) and not args.embedded:
         repos_cache = out_root / "repos_cache"
         wl_items: list[dict[str, str]] = []
@@ -2315,6 +2375,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Additional 'owner/repo' slug to include in freshness-watch / --clone-unlocked.",
+    )
+    p.add_argument(
+        "--clone",
+        dest="clone_specs",
+        nargs="?",
+        const="__AUTO_UNLOCKED__",
+        action="append",
+        default=[],
+        help="Shallow-clone an HTTPS GitHub/GitLab/Bitbucket URL or 'owner/repo' slug locally into repos_cache and audit it (repeatable), or pass bare `--clone` as an alias for `--clone-unlocked`.",
     )
     p.add_argument(
         "--clone-unlocked",

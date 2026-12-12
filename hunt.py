@@ -88,6 +88,13 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
 
     for r in remote_repos:
         argv.extend(["--repo", r])
+    for cs in getattr(ns, "clone_specs", None) or []:
+        s_cs = str(cs or "").strip()
+        if s_cs == "__AUTO_UNLOCKED__":
+            if "--clone-unlocked" not in argv:
+                argv.append("--clone-unlocked")
+        elif s_cs:
+            argv.extend(["--clone", s_cs])
     for hf in getattr(ns, "har_files", None) or []:
         if str(hf or "").strip():
             argv.extend(["--har", str(hf).strip()])
@@ -97,7 +104,9 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
     if getattr(ns, "skip_har_hunt", False):
         argv.append("--skip-har-hunt")
 
-    explicit_clone = bool(getattr(ns, "clone_unlocked", False))
+    explicit_clone = bool(getattr(ns, "clone_unlocked", False)) or any(
+        str(c or "").strip() == "__AUTO_UNLOCKED__" for c in (getattr(ns, "clone_specs", None) or [])
+    )
     explicit_no_clone = bool(getattr(ns, "no_clone_unlocked", False))
     want_unlocked_hunt = (
         not explicit_no_clone
@@ -267,6 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--folder", "--dir", "--path", dest="folders", action="append", default=[], help="Additional local folder/path to audit alongside --repo or unlocked hunt (repeatable).")
     p.add_argument("--program", default="generic", help="HackerOne program handle (default: generic).")
     p.add_argument("--repo", dest="repos", action="append", default=[], help="Local repo directory or GitHub 'owner/repo' slug to include (repeatable).")
+    p.add_argument("--clone", dest="clone_specs", nargs="?", const="__AUTO_UNLOCKED__", action="append", default=[], help="Shallow-clone an HTTPS GitHub/GitLab/Bitbucket URL or 'owner/repo' slug locally to audit (repeatable), or pass bare `--clone` as an alias for `--clone-unlocked`.")
     p.add_argument("--clone-unlocked", action="store_true", default=False, help="Also clone and hunt UNLOCKED watchlist/EligibilityDB repos alongside local --target/--folder/--repo targets.")
     p.add_argument("--no-clone-unlocked", action="store_true", default=False, help="Disable cloning unlocked watchlist/EligibilityDB repos (audit only explicitly passed local targets/repos).")
     p.add_argument("--watchlist", default=None, help="Optional custom watchlist JSON path (omitting uses UNLOCKED ProgramEligibilityDB repos).")

@@ -170,7 +170,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "art_gmail_auth",
     "kitesurf_crawl", "kitesurf_cdp", "har_path", "har_out", "capture_har", "har_hunt",
     "hunt_24x7", "reclaim_memory",
-    "enable_pe_audit", "enable_autonomous_hunt", "enable_fast_ooda", "start_modelfusion",
+    "enable_pe_audit", "enable_autonomous_hunt", "enable_fast_ooda", "start_modelfusion", "clone_specs",
     "enable_semantic_audit", "enable_js_delta", "enable_authz_diff", "enable_graphql_audit", "enable_money_toolkit",
 )
 
@@ -1500,6 +1500,57 @@ def main_swarm(argv: Optional[Sequence[str]] = None, caller_profile: str = "swar
         os.environ["RFCHUNT_AUTO_INSTALL_TOOLS"] = "0"
 
     active_mode = _resolve_active_mode(args, explicit_mode_given)
+
+    # Resolve `--clone [URL_OR_SLUG]` before scan dispatch:
+    # - Bare `--clone` enables `clone_unlocked=True` (used by `--hunt`).
+    # - Explicit `--clone <https-url|owner/repo>` shallow-clones locally for non-`--hunt` modes
+    #   (e.g. `--all --ensemble --clone https://github.com/org/repo`) and binds `args.folder`/`args.repo`.
+    _raw_clone_specs = list(getattr(args, "clone_specs", None) or [])
+    if _raw_clone_specs:
+        from engine.repo_cloner import clone_or_update_repo, parse_clone_spec, split_clone_specs
+
+        _want_unlocked, _explicit_clones = split_clone_specs(_raw_clone_specs)
+        if _want_unlocked:
+            args.clone_unlocked = True
+        if _explicit_clones and not getattr(args, "enable_autonomous_hunt", False) and active_mode != "autonomous-hunt":
+            _as_json_clone = bool(getattr(args, "as_json", False))
+            _default_prog = str(getattr(args, "hackerone_program", None) or getattr(args, "program", None) or "generic")
+            _cache_root = Path(str(getattr(args, "output_dir", None) or getattr(args, "out", None) or "reports")) / "cloned_repos"
+            _cloned_paths: List[str] = []
+            for _raw_c in _explicit_clones:
+                try:
+                    _spec = parse_clone_spec(_raw_c, default_program=_default_prog)
+                except (PermissionError, ValueError) as _exc:
+                    print(f"[!] Invalid --clone target {_raw_c!r}: {_exc}", file=(sys.stderr if _as_json_clone else sys.stdout))
+                    sys.exit(1)
+                _cres = clone_or_update_repo(
+                    _spec,
+                    _cache_root,
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
+                if _cres.status == "failed":
+                    print(
+                        f"[!] Failed to clone {_spec.https_url}: {_cres.error}",
+                        file=(sys.stderr if _as_json_clone else sys.stdout),
+                    )
+                    sys.exit(1)
+                _cloned_paths.append(_cres.local_path)
+                if _spec.program_handle != "generic" and not getattr(args, "hackerone_program", None):
+                    args.hackerone_program = _spec.program_handle
+            if _cloned_paths:
+                args._cloned_repo_paths = _cloned_paths
+                if not getattr(args, "folder", None):
+                    args.folder = _cloned_paths[0]
+                if not getattr(args, "repo", None):
+                    args.repo = _cloned_paths[0]
+                if not getattr(args, "path", None):
+                    args.path = _cloned_paths[0]
+                if len(_cloned_paths) > 1:
+                    _extra_local = list(getattr(args, "additional_local_targets", None) or [])
+                    for _cp in _cloned_paths[1:]:
+                        if _cp not in _extra_local:
+                            _extra_local.append(_cp)
+                    args.additional_local_targets = _extra_local
 
     # Hybrid Local+Remote Simultaneous Bridge (--hybrid / mode hybrid):
     if (
