@@ -35,6 +35,7 @@ Full Pipeline (Single Run or Scheduled Continuous Loop):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -283,6 +285,155 @@ def scan_draft_safety_violations(markdown_text: str) -> list[dict[str, str]]:
         )
 
     return violations
+
+
+def _sha256_file(path: Path) -> str:
+    """Computes deterministic SHA-256 content digest of a local file without loading huge files at once."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def discover_har_targets(
+    explicit_hars: Sequence[str] = (),
+    har_dirs: Sequence[str] = (),
+    *,
+    default_program: str = "generic",
+    include_default_dirs: bool = True,
+    workspace_root: Path | None = None,
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    """
+    Discovers `.har` HTTP archive captures to threat-hunt during autonomous cycles.
+
+    Supports:
+      - Explicit `--har path/to/file.har` or `--har program=path/to/file.har` (Windows-drive safe)
+      - Explicit `--har-dir <dir>` watch folders (shallow non-recursive, symlinks skipped)
+      - Default workspace HAR watch folders (`<workspace>/reports/har` and `<workspace>/..`)
+    Returns `(ordered_unique_pairs, watched_dirs)` where each pair is `(explicit_program_or_empty, Path)`.
+    """
+    root = workspace_root or RFCHUNT_ROOT
+    discovered: list[tuple[str, Path]] = []
+    seen_resolved: set[str] = set()
+    watched_dirs: list[str] = []
+
+    def _add_har(prog_hint: str, candidate: Path) -> None:
+        try:
+            if not candidate.is_file() or candidate.is_symlink():
+                return
+            if candidate.suffix.lower() != ".har":
+                return
+            key = str(candidate.resolve()).lower()
+        except OSError:
+            return
+        if key in seen_resolved:
+            return
+        seen_resolved.add(key)
+        discovered.append((prog_hint.strip().lower(), candidate.resolve()))
+
+    for raw in explicit_hars or ():
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        prog_hint = ""
+        path_part = s
+        if "=" in s:
+            left, right = s.split("=", 1)
+            if left.strip() and not (len(left.strip()) == 1 and right.startswith(("\\", "/"))):
+                prog_hint = left.strip()
+                path_part = right.strip()
+        p = Path(path_part)
+        if not p.is_absolute():
+            p = (root / p).resolve()
+        _add_har(prog_hint or (default_program if default_program != "generic" else ""), p)
+
+    dir_candidates: list[Path] = []
+    for raw_d in har_dirs or ():
+        ds = str(raw_d or "").strip()
+        if not ds:
+            continue
+        dp = Path(ds)
+        if not dp.is_absolute():
+            dp = (root / dp).resolve()
+        dir_candidates.append(dp)
+
+    if include_default_dirs:
+        dir_candidates.append((root / "reports" / "har").resolve())
+        if root.parent.is_dir():
+            dir_candidates.append(root.parent.resolve())
+
+    seen_dirs: set[str] = set()
+    for dp in dir_candidates:
+        try:
+            dkey = str(dp.resolve()).lower()
+        except OSError:
+            continue
+        if dkey in seen_dirs:
+            continue
+        seen_dirs.add(dkey)
+        if not dp.is_dir():
+            continue
+        watched_dirs.append(str(dp))
+        try:
+            children = sorted(dp.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            _add_har("", child)
+
+    return discovered, watched_dirs
+
+
+def infer_har_program_handle(
+    har_path: Path,
+    *,
+    explicit_program: str = "",
+    default_program: str = "generic",
+    eligibility_db: Any | None = None,
+) -> str:
+    """
+    Infers the best matching HackerOne program handle for a `.har` file by matching
+    observed request hostnames against `ProgramEligibilityDB` in-scope assets.
+    """
+    if explicit_program and explicit_program.strip().lower() != "generic":
+        return explicit_program.strip().lower()
+
+    if eligibility_db is not None:
+        try:
+            from engine.program_eligibility_db import is_host_in_scope
+
+            raw_doc = json.loads(har_path.read_text(encoding="utf-8", errors="replace"))
+            entries = (raw_doc.get("log") or {}).get("entries") if isinstance(raw_doc, dict) else None
+            hosts: list[str] = []
+            if isinstance(entries, list):
+                for ent in entries[:200]:
+                    if not isinstance(ent, dict):
+                        continue
+                    req_url = str(((ent.get("request") or {}).get("url")) or "").strip()
+                    if not req_url:
+                        continue
+                    h = (urllib.parse.urlparse(req_url).hostname or "").strip().lower()
+                    if h and h not in ("localhost", "127.0.0.1", "::1"):
+                        hosts.append(h)
+            if hosts:
+                counts: dict[str, int] = {}
+                for rec in eligibility_db.list_all():
+                    if not rec.in_scope_assets:
+                        continue
+                    hits = 0
+                    for h in hosts:
+                        ok, _ = is_host_in_scope(h, rec.in_scope_assets, rec.out_of_scope_assets)
+                        if ok:
+                            hits += 1
+                    if hits > 0:
+                        counts[rec.handle] = hits
+                if counts:
+                    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        except Exception:  # noqa: BLE001
+            pass
+
+    return (default_program or "generic").strip().lower() or "generic"
 
 
 def build_process_env(
@@ -1311,6 +1462,190 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             steps.extend(l_steps)
             per_target_results.append(t_res)
 
+    # Stage 3B: HAR File Threat Hunting (Module 21 REA + Deterministic HAR Detectors + HackerOne Porting)
+    har_hunt_summary: dict[str, Any] = {
+        "enabled": not bool(getattr(args, "skip_har_hunt", False)),
+        "watch_dirs": [],
+        "discovered_count": 0,
+        "hunted_count": 0,
+        "skipped_count": 0,
+        "findings_count": 0,
+        "ported_drafts_count": 0,
+        "files": [],
+    }
+    if not bool(getattr(args, "skip_har_hunt", False)):
+        explicit_hars = list(getattr(args, "har_files", None) or [])
+        explicit_har_dirs = list(getattr(args, "har_dirs", None) or [])
+        include_defaults = not bool(getattr(args, "embedded", False))
+        har_targets, har_watch_dirs = discover_har_targets(
+            explicit_hars,
+            explicit_har_dirs,
+            default_program=str(getattr(args, "program", "generic") or "generic"),
+            include_default_dirs=include_defaults,
+            workspace_root=RFCHUNT_ROOT,
+        )
+        har_hunt_summary["watch_dirs"] = har_watch_dirs
+        har_hunt_summary["discovered_count"] = len(har_targets)
+
+        har_elig_db: Any = None
+        try:
+            from engine.program_eligibility_db import ProgramEligibilityDB, resolve_eligibility_db_path
+
+            ep = resolve_eligibility_db_path(getattr(args, "eligibility_db", None))
+            if ep.is_file():
+                har_elig_db = ProgramEligibilityDB(db_path=ep)
+        except Exception:  # noqa: BLE001
+            har_elig_db = None
+
+        for h_idx, (exp_prog, har_path) in enumerate(har_targets, start=1):
+            har_prog = infer_har_program_handle(
+                har_path,
+                explicit_program=exp_prog,
+                default_program=str(getattr(args, "program", "generic") or "generic"),
+                eligibility_db=har_elig_db,
+            )
+            har_digest = _sha256_file(har_path)
+            har_label = f"stage3b_har_hunt:{h_idx}_{har_prog}_{har_path.stem}"
+            har_rec: dict[str, Any] = {
+                "program": har_prog,
+                "target": str(har_path),
+                "target_kind": "har_capture",
+                "har_file": str(har_path),
+                "content_digest": har_digest,
+                "status": "ok",
+                "findings_count": 0,
+                "ported_drafts_count": 0,
+                "ported_drafts": [],
+            }
+            har_already_done = False
+            if (
+                dedup_db is not None
+                and not bool(getattr(args, "force_rescan", False))
+                and not args.dry_run
+            ):
+                har_already_done, _, _, _ = dedup_db.is_target_processed(
+                    har_prog,
+                    har_path,
+                    repo_slug=har_path.name,
+                    content_digest_override=har_digest,
+                )
+            if har_already_done:
+                har_rec["status"] = "skipped_already_processed"
+                har_hunt_summary["skipped_count"] += 1
+                har_hunt_summary["files"].append(har_rec)
+                steps.append(
+                    {
+                        "label": har_label,
+                        "status": "skipped_already_processed",
+                        "exit_code": 0,
+                        "duration_sec": 0.0,
+                        "command": ["har_threat_hunt", str(har_path)],
+                    }
+                )
+                continue
+
+            if args.dry_run:
+                har_rec["status"] = "dry_run_planned"
+                har_hunt_summary["files"].append(har_rec)
+                steps.append(
+                    {
+                        "label": har_label,
+                        "status": "dry_run_planned",
+                        "exit_code": 0,
+                        "duration_sec": 0.0,
+                        "command": ["har_threat_hunt", str(har_path)],
+                    }
+                )
+                continue
+
+            t_har0 = time.monotonic()
+            try:
+                from engine.har_threat_hunter import HarThreatHunter
+
+                har_out_dir = cycle_dir / f"har_{h_idx:02d}_{re.sub(r'[^A-Za-z0-9._-]+', '_', har_path.stem)[:40]}"
+                har_out_dir.mkdir(parents=True, exist_ok=True)
+                har_hunter = HarThreatHunter(
+                    reports_dir=str(har_out_dir),
+                    scan_profile="hackerone",
+                    program_meta={"handle": har_prog},
+                    enable_rea=True,
+                    enable_llm=not bool(getattr(args, "no_llm", False)) and not bool(getattr(args, "embedded", False)),
+                )
+                har_res = har_hunter.analyze_har(har_path, write_reports=True)
+                har_findings = list(har_res.get("findings") or [])
+                har_rec["findings_count"] = len(har_findings)
+                har_rec["entries_analyzed"] = int(har_res.get("entries_analyzed") or 0)
+                har_rec["json_report"] = str(har_res.get("json_report") or "")
+                har_hunt_summary["hunted_count"] += 1
+                har_hunt_summary["findings_count"] += len(har_findings)
+
+                if har_findings and har_prog != "generic":
+                    porter_har = HackerOnePorter(
+                        output_dir=str(cycle_dir / "hackerone_drafts"),
+                        workspace_root=RFCHUNT_ROOT,
+                        ledger_path=shared_ledger_path,
+                        dedup_db=dedup_db,
+                    )
+                    port_res = porter_har.port_findings(
+                        har_findings,
+                        program_handle=har_prog,
+                        use_api=False,
+                        use_browser=False,
+                        submit_api=False,
+                        dry_run=False,
+                        enforce_eligibility=(not bool(getattr(args, "allow_blocked", False)) and har_prog != "generic"),
+                    )
+                    ported_list = list(port_res.get("drafts") or [])
+                    har_rec["ported_drafts"] = ported_list
+                    har_rec["ported_drafts_count"] = len(ported_list)
+                    har_hunt_summary["ported_drafts_count"] += len(ported_list)
+                    if ported_list:
+                        per_target_results.append(
+                            {
+                                "program": har_prog,
+                                "target": str(har_path),
+                                "target_kind": "har_capture",
+                                "status": "ok",
+                                "fast_ooda_status": "har_hunt_ok",
+                                "ensemble_audit_status": f"har_findings={len(har_findings)}",
+                                "ported_drafts": ported_list,
+                            }
+                        )
+
+                if dedup_db is not None:
+                    dedup_db.record_processed_target(
+                        har_prog,
+                        str(har_path),
+                        repo_slug=har_path.name,
+                        content_digest=har_digest,
+                        status="completed",
+                        findings_count=len(har_findings),
+                        drafts_created=har_rec["ported_drafts_count"],
+                        cycle_id=cycle_id,
+                    )
+                steps.append(
+                    {
+                        "label": har_label,
+                        "status": "ok",
+                        "exit_code": 0,
+                        "duration_sec": round(time.monotonic() - t_har0, 2),
+                        "command": ["har_threat_hunt", str(har_path)],
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                har_rec["status"] = f"error:{exc}"
+                steps.append(
+                    {
+                        "label": har_label,
+                        "status": "failed",
+                        "exit_code": 1,
+                        "duration_sec": round(time.monotonic() - t_har0, 2),
+                        "command": ["har_threat_hunt", str(har_path)],
+                        "stderr_tail": str(exc)[:300],
+                    }
+                )
+            har_hunt_summary["files"].append(har_rec)
+
     # Stage 4: Lean 4 Formal Proof Kernel Verification
     if not args.skip_lean:
         lean_cmd = [sys.executable, str(RFCHUNT_ROOT / "rfc_hunt_swarm.py"), "lean-verify"]
@@ -1783,6 +2118,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             "status": ml_program_selection.get("status", "ok"),
         },
         "targets_audited": per_target_results,
+        "har_hunt": har_hunt_summary,
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
         "held_signal_recovery_drafts": held_signal_recovery_drafts,
@@ -1885,6 +2221,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             "- **Anti-Junk & Grounding Guard**: `ENABLED`",
             f"- **Safety Violations Detected**: `{len(draft_violations)}` (critical: `{len(critical_violations)}`)",
             f"- **Signal Recovery Mode**: `{'ACTIVE' if signal_recovery_plan_dict.get('recovery_active') else 'STANDBY'}` (signal=`{signal_recovery_plan_dict.get('current_signal')}`, picked=`{signal_recovery_plan_dict.get('picked_count', 0)}`, held=`{signal_recovery_plan_dict.get('held_count', 0)}`)",
+            f"- **HAR Files Hunted**: discovered=`{har_hunt_summary.get('discovered_count', 0)}`, hunted=`{har_hunt_summary.get('hunted_count', 0)}`, skipped=`{har_hunt_summary.get('skipped_count', 0)}`, findings=`{har_hunt_summary.get('findings_count', 0)}`, drafts=`{har_hunt_summary.get('ported_drafts_count', 0)}`",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
             "",
             "## Targets Audited",
@@ -1896,6 +2233,18 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 )
         else:
             md_lines.append("- *(No local repo targets passed; pass `--target <dir>` or `--clone-unlocked`)*")
+        md_lines.append("")
+        md_lines.append("## HAR Files Hunted")
+        har_files_list = list(har_hunt_summary.get("files") or [])
+        if har_files_list:
+            for hf in har_files_list[:20]:
+                md_lines.append(
+                    f"- `{hf.get('program', 'generic')}` | `{hf.get('har_file')}` | status=`{hf.get('status')}` | findings=`{hf.get('findings_count', 0)}` | drafts=`{hf.get('ported_drafts_count', 0)}`"
+                )
+        else:
+            md_lines.append(
+                f"- *(No `.har` captures found in watched dirs: `{', '.join(har_hunt_summary.get('watch_dirs') or []) or 'none'}`)*"
+            )
         md_lines.append("")
         md_lines.append("## Private Program / Repo Invitations (Read-Only Mail Sync)")
         if all_priv_invites:
@@ -1922,6 +2271,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Local target repository directory to audit (repeatable).",
+    )
+    p.add_argument(
+        "--har",
+        dest="har_files",
+        action="append",
+        default=[],
+        help="Local `.har` capture file to threat-hunt (accepts `file.har` or `program=file.har`, repeatable).",
+    )
+    p.add_argument(
+        "--har-dir",
+        "--har-watch-dir",
+        dest="har_dirs",
+        action="append",
+        default=[],
+        help="Directory watched for `.har` capture files each cycle (repeatable; defaults also scan `reports/har` and workspace parent).",
+    )
+    p.add_argument(
+        "--skip-har-hunt",
+        action="store_true",
+        default=False,
+        help="Skip Stage 3B `.har` file discovery and threat hunting.",
     )
     p.add_argument(
         "--targets-dir",

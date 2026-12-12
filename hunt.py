@@ -88,6 +88,14 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
 
     for r in remote_repos:
         argv.extend(["--repo", r])
+    for hf in getattr(ns, "har_files", None) or []:
+        if str(hf or "").strip():
+            argv.extend(["--har", str(hf).strip()])
+    for hd in getattr(ns, "har_dirs", None) or []:
+        if str(hd or "").strip():
+            argv.extend(["--har-dir", str(hd).strip()])
+    if getattr(ns, "skip_har_hunt", False):
+        argv.append("--skip-har-hunt")
 
     explicit_clone = bool(getattr(ns, "clone_unlocked", False))
     explicit_no_clone = bool(getattr(ns, "no_clone_unlocked", False))
@@ -137,6 +145,8 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
         argv.append("--force-rescan")
     if getattr(ns, "no_stage_drafts", False):
         argv.append("--no-stage-drafts")
+    if getattr(ns, "stage_drafts_api", False):
+        argv.append("--stage-drafts-api")
     if getattr(ns, "no_browser_hunt", False):
         argv.append("--no-browser-hunt")
     elif getattr(ns, "browser_hunt", False) or (not ns.headless_only and not ns.embedded):
@@ -280,6 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dedup-db", default=None, help="SQLite WAL ledger storing processed target SHAs and drafted/submitted findings (default: <out>/hunt_state.sqlite3).")
     p.add_argument("--force-rescan", action="store_true", default=False, help="Re-scan targets even if their current commit SHA / folder digest was already processed in SQLite.")
     p.add_argument("--no-stage-drafts", action="store_true", default=False, help="Do not stage drafts on HackerOne /reports/new; record local drafts and SQLite dedup state only.")
+    p.add_argument("--stage-drafts-api", action="store_true", default=False, help="Stage QA-verified HIGH/CRITICAL drafts server-side via HackerOne Hacker API v1 report_intents (browser-free, draft-only).")
+    p.add_argument("--har", "--har-path", dest="har_files", action="append", default=[], help="Local `.har` capture file to threat-hunt alongside repos (accepts `file.har` or `program=file.har`, repeatable).")
+    p.add_argument("--har-dir", "--har-watch-dir", dest="har_dirs", action="append", default=[], help="Directory watched for `.har` capture files each cycle (repeatable; defaults also scan `reports/har` and workspace parent).")
+    p.add_argument("--skip-har-hunt", action="store_true", default=False, help="Skip `.har` file discovery and threat hunting.")
     p.add_argument("--headless-only", action="store_true", default=False, help="Do not open browser, stage drafts, or launch Chrome; write READY_TO_CLICK_SUBMIT.md only.")
     p.add_argument("--model", default=None, help="Explicit abliterated Ollama model override.")
     p.add_argument("--out", default="out/autonomous_hunt", help="Output directory (default: out/autonomous_hunt).")

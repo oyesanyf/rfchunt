@@ -389,14 +389,18 @@ class HuntDedupDB:
         target_dir: str | Path,
         *,
         repo_slug: str = "",
+        content_digest_override: str = "",
     ) -> tuple[bool, dict[str, Any] | None, str, str]:
         """
         Checks whether `(program, target_dir/repo_slug)` was already processed at its
-        current git commit SHA or folder content digest.
+        current git commit SHA or folder/file content digest.
         Returns `(already_processed, existing_record, current_commit_sha, current_digest)`.
         """
         t_key = canonical_target_key(program, target_dir, repo_slug=repo_slug)
-        cur_sha, cur_digest = compute_target_revision(target_dir)
+        if content_digest_override:
+            cur_sha, cur_digest = "", str(content_digest_override).strip()
+        else:
+            cur_sha, cur_digest = compute_target_revision(target_dir)
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM processed_targets WHERE target_key = ?",

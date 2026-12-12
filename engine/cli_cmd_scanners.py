@@ -4528,6 +4528,10 @@ def build_autonomous_hunt_argv(args, raw_argv: Optional[List[str]] = None) -> Li
         hunt_argv.append("--no-stage-drafts")
     if getattr(args, "stage_drafts_api", False):
         hunt_argv.append("--stage-drafts-api")
+    if getattr(args, "har_path", None):
+        hunt_argv.extend(["--har", str(args.har_path)])
+    if getattr(args, "har_watch_dir", None):
+        hunt_argv.extend(["--har-dir", str(args.har_watch_dir)])
     if getattr(args, "headless_only", False):
         hunt_argv.append("--headless-only")
     if getattr(args, "embedded", False):

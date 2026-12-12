@@ -1331,3 +1331,149 @@ def test_parse_target_spec_and_signal_aware_eligibility(tmp_path: Path) -> None:
     assert ok_aveva is False
     assert "BLOCKED_SIGNAL" in reason_aveva
 
+
+def test_har_discovery_host_attribution_and_autohunt_stage3b(tmp_path: Path) -> None:
+    import hunt
+    from engine.cli_cmd_scanners import build_autonomous_hunt_argv
+    from engine.cli_parser import build_swarm_parser
+    from scripts.autonomous_hunt import (
+        build_parser,
+        discover_har_targets,
+        execute_hunt_cycle,
+        infer_har_program_handle,
+    )
+
+    har_dir = tmp_path / "har_drop"
+    har_dir.mkdir(parents=True, exist_ok=True)
+    har_file = har_dir / "kucoin_session.har"
+    ignored_txt = har_dir / "notes.txt"
+    ignored_txt.write_text("not a har file", encoding="utf-8")
+
+    har_payload = {
+        "log": {
+            "version": "1.2",
+            "creator": {"name": "rfchunt-test", "version": "1.0"},
+            "entries": [
+                {
+                    "startedDateTime": "2026-12-12T20:00:00.000Z",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://api.kucoin.com/api/v1/account/profile?redirect=http://169.254.169.254/latest/meta-data/",
+                        "headers": [
+                            {"name": "Origin", "value": "https://evil.example.org"},
+                            {"name": "Host", "value": "api.kucoin.com"},
+                        ],
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [
+                            {"name": "Access-Control-Allow-Origin", "value": "https://evil.example.org"},
+                            {"name": "Access-Control-Allow-Credentials", "value": "true"},
+                            {"name": "Content-Type", "value": "application/json"},
+                        ],
+                        "content": {
+                            "mimeType": "application/json",
+                            "text": '{"email":"victim@example.com","apiKey":"test-placeholder-token"}',
+                        },
+                    },
+                }
+            ],
+        }
+    }
+    har_file.write_text(json.dumps(har_payload), encoding="utf-8")
+
+    # 1. Discovery (explicit program=path + directory watch + deduplication)
+    found, watched = discover_har_targets(
+        [f"kucoin_bbp={har_file}"],
+        [str(har_dir)],
+        include_default_dirs=False,
+        workspace_root=tmp_path,
+    )
+    assert len(found) == 1
+    assert found[0][0] == "kucoin_bbp"
+    assert found[0][1] == har_file.resolve()
+    assert str(har_dir.resolve()) in watched
+
+    # 2. Automatic host -> program inference via ProgramEligibilityDB
+    elig_path = tmp_path / "elig_har.sqlite3"
+    db = ProgramEligibilityDB(db_path=elig_path)
+    db.upsert(
+        "kucoin_bbp",
+        "UNLOCKED",
+        in_scope_assets=["*.kucoin.com", "api.kucoin.com"],
+        out_of_scope_assets=["blog.kucoin.com"],
+    )
+    inferred = infer_har_program_handle(har_file, eligibility_db=db)
+    assert inferred == "kucoin_bbp"
+
+    # 3. CLI forwarding parity (`rfc_hunt_swarm.py --hunt --har ... --har-watch-dir ... --stage-drafts-api`)
+    swarm_parser = build_swarm_parser()
+    ns_swarm = swarm_parser.parse_args(
+        [
+            "--hunt",
+            "--har",
+            str(har_file),
+            "--har-watch-dir",
+            str(har_dir),
+            "--stage-drafts-api",
+            "--once",
+            "--dry-run",
+        ]
+    )
+    hunt_argv = build_autonomous_hunt_argv(ns_swarm)
+    assert "--har" in hunt_argv and str(har_file) in hunt_argv
+    assert "--har-dir" in hunt_argv and str(har_dir) in hunt_argv
+    assert "--stage-drafts-api" in hunt_argv
+    ns_hunt = hunt.build_parser().parse_args(hunt_argv)
+    fwd_argv = hunt.build_hunt_argv(ns_hunt)
+    assert "--har" in fwd_argv and "--har-dir" in fwd_argv and "--stage-drafts-api" in fwd_argv
+
+    # 4. End-to-end Stage 3B HAR hunt execution + Cycle 2 content-digest dedup + Cycle 3 re-hunt on change
+    out_dir = tmp_path / "autohunt_har_out"
+    ah_parser = build_parser()
+    base_args = [
+        "--har-dir",
+        str(har_dir),
+        "--eligibility-db",
+        str(elig_path),
+        "--out",
+        str(out_dir),
+        "--embedded",
+        "--no-llm",
+        "--no-browser-hunt",
+        "--no-stage-drafts",
+        "--skip-freshness",
+        "--skip-ensemble",
+        "--skip-lean",
+        "--skip-qa-drafts",
+        "--skip-check-drafts",
+        "--skip-email-sync",
+        "--skip-ml-ranking",
+        "--signal-score",
+        "0.33",
+    ]
+    res1 = execute_hunt_cycle(ah_parser.parse_args(base_args), cycle_num=1)
+    assert res1["har_hunt"]["discovered_count"] == 1
+    assert res1["har_hunt"]["hunted_count"] == 1
+    assert res1["har_hunt"]["skipped_count"] == 0
+    assert res1["har_hunt"]["findings_count"] >= 1
+    assert res1["har_hunt"]["files"][0]["status"] == "ok"
+    assert res1["har_hunt"]["files"][0]["program"] == "kucoin_bbp"
+    md_text = (out_dir / "latest_summary.md").read_text(encoding="utf-8")
+    assert "## HAR Files Hunted" in md_text
+    assert "kucoin_session.har" in md_text
+
+    # Cycle 2: unchanged HAR file is skipped cleanly via content digest
+    res2 = execute_hunt_cycle(ah_parser.parse_args(base_args), cycle_num=2)
+    assert res2["har_hunt"]["discovered_count"] == 1
+    assert res2["har_hunt"]["hunted_count"] == 0
+    assert res2["har_hunt"]["skipped_count"] == 1
+
+    # Cycle 3: modified HAR file is automatically re-hunted
+    har_payload["log"]["entries"][0]["request"]["url"] += "&v=2"
+    har_file.write_text(json.dumps(har_payload), encoding="utf-8")
+    res3 = execute_hunt_cycle(ah_parser.parse_args(base_args), cycle_num=3)
+    assert res3["har_hunt"]["hunted_count"] == 1
+    assert res3["har_hunt"]["skipped_count"] == 0
+
+
