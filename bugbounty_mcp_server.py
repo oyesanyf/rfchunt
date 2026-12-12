@@ -1011,7 +1011,146 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "bb_autoresearch_detector_ratchet",
+        "description": "Run RFCHunt's Autoresearch Static Structural Detector Ratchet locally under the Zero-False-Promotion Law (false_promotion_rate == 0.0, patched_fp == 0).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_iterations": {"type": "integer", "minimum": 0, "maximum": 100, "default": 6},
+                "budget_secs": {"type": "number", "minimum": 1.0, "maximum": 600.0, "default": 45.0},
+                "output_dir": {"type": "string", "default": "runs/autoresearch"},
+                "rules_path": {"type": "string"},
+                "use_llm": {"type": "boolean", "default": False},
+                "seed": {"type": "integer", "default": 42},
+                "update_rules": {"type": "boolean"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "bb_run_semantic_boundary_audit",
+        "description": "Run RFCHunt's multi-language semantic & trust-boundary audit (SEM-PARITY, SEM-TOKEN, SEM-PROXY, SEM-CLOUD) across Python, Go, Rust, Ruby, Java, PHP, C#, and JS/TS with strict general vs. hackerone profile isolation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                "repo_path": {"type": "string", "default": "."},
+                "path": {"type": "string"},
+                "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+            },
+        },
+    },
+    {
+        "name": "bb_monitor_js_bundle_delta",
+        "description": "Beautify JS bundles, extract API/GraphQL/OIDC routes & DOM sinks, and track deltas against persisted snapshots.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                "repo_path": {"type": "string", "default": "."},
+                "bundles": {"type": "array", "items": {"type": "object"}},
+                "program_handle": {"type": "string", "default": ""},
+                "output_dir": {"type": "string", "default": "reports"},
+            },
+        },
+    },
+    {
+        "name": "bb_run_post_auth_bola_diff",
+        "description": "Analyze HAR 1.2 recordings and run optional authorization-gated two-account post-auth BOLA/IDOR differential replay.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local folder/HAR path alias"},
+                "har_path": {"type": "string"},
+                "host": {"type": "string"},
+                "port": {"type": "integer", "default": 443},
+                "use_tls": {"type": "boolean", "default": True},
+                "auth_profile": {"type": "string"},
+                "authorized": {"type": "boolean", "default": False},
+                "allow_live_replay": {"type": "boolean", "default": False},
+                "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+            },
+        },
+    },
+    {
+        "name": "bb_audit_openapi_graphql_schema",
+        "description": "Audit GraphQL SDL schemas and OpenAPI/Swagger specs for missing field/mutation authz, introspection exposure, and unauthenticated admin operations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                "repo_path": {"type": "string", "default": "."},
+                "schema_path": {"type": "string"},
+                "schema_text": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "bb_run_money_toolkit_stage",
+        "description": "Run authorization-gated Money-Making Bug Bounty Toolkit stages (OWASP ZAP, Interactsh, DeltaRecon, APIFuzz, H2Race, Frida, OriginInfra, PlaywrightDOM).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local repository/context folder alias"},
+                "host": {"type": "string"},
+                "target": {"type": "string", "description": "Target host or URL (alias for host)"},
+                "target_url": {"type": "string", "description": "Target URL (alias for host)"},
+                "tools": {"type": "array", "items": {"type": "string"}},
+                "authorized": {"type": "boolean", "default": False},
+                "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                "output_dir": {"type": "string", "default": "reports"},
+                "zap_approach": {"type": "string", "default": "autorun"},
+                "zap_mode": {"type": "string", "default": "passive"},
+                "zap_intensity": {"type": "string", "enum": ["baseline", "passive", "full", "intense"], "default": "intense"},
+            },
+        },
+    },
+    {
+        "name": "bb_run_h2_race_probe",
+        "description": "Run authorization-gated multi-trial HTTP/2 single-packet concurrency & H3 Alt-Svc race probe.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string"},
+                "port": {"type": "integer", "default": 443},
+                "use_tls": {"type": "boolean", "default": True},
+                "authorized": {"type": "boolean", "default": False},
+                "path": {"type": "string", "default": "/"},
+                "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+            },
+        },
+    },
+    {
+        "name": "bb_run_harness2_security_audit",
+        "description": "Run Harness2SecurityHarnessEngine Propose-Probe-Compose recursion over a local repository with LeakFirewall isolation and strict general vs. hackerone profile separation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder": {"type": "string", "description": "Local repository/folder path (alias for repo_path)"},
+                "repo_path": {"type": "string", "default": "."},
+                "repo": {"type": "string"},
+                "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                "mode": {"type": "string", "enum": ["parallel", "sequential"], "default": "parallel"},
+                "k": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
+                "domain": {"type": "string", "default": "auto"},
+                "runs_dir": {"type": "string", "default": "reports/harness2_security"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
+
+_RFCHUNT_MCP_BRIDGE_MAP: dict[str, str] = {
+    "bb_autoresearch_detector_ratchet": "autoresearch_detector_ratchet",
+    "bb_run_semantic_boundary_audit": "run_semantic_boundary_audit",
+    "bb_monitor_js_bundle_delta": "monitor_js_bundle_delta",
+    "bb_run_post_auth_bola_diff": "run_post_auth_bola_diff",
+    "bb_audit_openapi_graphql_schema": "audit_openapi_graphql_schema",
+    "bb_run_money_toolkit_stage": "run_money_toolkit_stage",
+    "bb_run_h2_race_probe": "run_h2_race_probe",
+    "bb_run_harness2_security_audit": "run_harness2_security_audit",
+}
 
 
 class BugBountyMCPServer:
@@ -1711,6 +1850,11 @@ class BugBountyMCPServer:
                 write_to_repo=_coerce_strict_bool(args.get("write_to_repo", False)),
                 dry_run=_coerce_strict_bool(args.get("dry_run", False)),
             )
+
+        if name in _RFCHUNT_MCP_BRIDGE_MAP:
+            from mcp_server import TerminatorMCPServer
+
+            return TerminatorMCPServer()._execute_tool(_RFCHUNT_MCP_BRIDGE_MAP[name], dict(args or {}))
 
         raise ValueError(f"Unknown tool: {name}")
 
