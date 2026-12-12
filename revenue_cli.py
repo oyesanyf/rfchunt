@@ -698,6 +698,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                             port=getattr(args, "remote_port", None),
                             use_tls=True if bool(getattr(args, "remote_tls", False)) else None,
                             authorized=bool(getattr(args, "authorized", False)),
+                            use_fusion=(not bool(args.no_llm) and not bool(args.embedded)),
                             hybrid=is_hyb,
                             export_advisory=bool(getattr(args, "export_advisory", False)) or is_hyb,
                             export_csv=bool(getattr(args, "export_csv", False)) or is_hyb,

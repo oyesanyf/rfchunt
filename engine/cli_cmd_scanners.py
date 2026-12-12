@@ -4526,6 +4526,8 @@ def build_autonomous_hunt_argv(args, raw_argv: Optional[List[str]] = None) -> Li
         hunt_argv.append("--force-rescan")
     if getattr(args, "no_stage_drafts", False):
         hunt_argv.append("--no-stage-drafts")
+    if getattr(args, "stage_drafts_api", False):
+        hunt_argv.append("--stage-drafts-api")
     if getattr(args, "headless_only", False):
         hunt_argv.append("--headless-only")
     if getattr(args, "embedded", False):

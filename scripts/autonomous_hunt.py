@@ -1455,6 +1455,13 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
 
     # Stage 5C: Stage ONLY zero-violation, QA-PASS ported drafts ready for the human's final Submit click
     browser_stager = HackerOneComputerUsePorter()
+    staged_api_drafts: list[dict[str, Any]] = []
+    api_stager_client: Any = None
+    want_api_drafts = bool(getattr(args, "stage_drafts_api", False)) and not bool(getattr(args, "no_stage_drafts", False))
+    if want_api_drafts and not args.embedded:
+        from engine.hackerone_porter import HackerOneApiClient
+
+        api_stager_client = HackerOneApiClient(workspace_root=RFCHUNT_ROOT)
     for tr in per_target_results:
         prog_handle = str(tr.get("program") or "generic")
         for d_item in tr.get("ported_drafts") or []:
@@ -1476,7 +1483,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 "auto_submitted": False,
             }
             effective_stage_drafts = bool(args.stage_drafts) and not bool(getattr(args, "no_stage_drafts", False))
-            if effective_stage_drafts and prog_handle != "generic":
+            if (want_api_drafts or effective_stage_drafts) and prog_handle != "generic":
                 dup_remote = (
                     dedup_db.find_duplicate(
                         prog_handle,
@@ -1517,7 +1524,6 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                     ledger_path=shared_ledger_path,
                     dedup_db=dedup_db,
                 )
-                camp, _ = porter.resolve_campaign(program_handle=prog_handle, dry_run=args.dry_run)
                 from engine.hackerone_porter import HackerOneReportDraft
 
                 draft_obj = HackerOneReportDraft(
@@ -1538,36 +1544,79 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                     scope_match_status=str(d_item.get("scope_match_status") or "in_scope"),
                     markdown_path=md_p,
                 )
-                stage_res = browser_stager.stage_draft_ready_to_submit(
-                    camp,
-                    draft_obj,
-                    cdp_url=args.cdp_url,
-                    profile_dir=args.browser_profile,
-                    dry_run=args.dry_run,
-                )
-                staged_browser_drafts.append(stage_res)
-                entry["draft_url"] = str(stage_res.get("draft_url") or entry["submit_url"])
-                entry["stage_status"] = str(stage_res.get("status") or "")
-                if not args.dry_run and entry["stage_status"] in (
-                    "draft_saved_ready_for_submit_click",
-                    "form_prefilled_ready_for_submit_click",
-                ):
-                    porter._save_ledger_record(draft_obj, delivery_mode="browser_staged")
-                    if dedup_db is not None:
-                        dedup_db.record_drafted_finding(
-                            fingerprint=draft_obj.fingerprint,
-                            program=prog_handle,
-                            draft_id=draft_obj.draft_id,
-                            title=draft_obj.title,
-                            asset_identifier=draft_obj.asset_identifier,
-                            file_path=str(d_item.get("file_path") or ""),
-                            rule_id=draft_obj.source_rule_id,
-                            cwe=draft_obj.weakness_cwe,
-                            severity=draft_obj.severity_rating,
-                            delivery_mode="browser_staged",
-                            draft_url=entry["draft_url"],
-                            markdown_path=md_p,
+                if want_api_drafts and api_stager_client is not None and (args.dry_run or api_stager_client.has_credentials):
+                    try:
+                        api_stage_res = api_stager_client.stage_draft_via_api(
+                            draft_obj,
+                            dry_run=args.dry_run,
                         )
+                    except Exception as exc:  # noqa: BLE001
+                        api_stage_res = {
+                            "status": f"api_draft_stage_error:{exc}",
+                            "staged": False,
+                            "auto_submitted": False,
+                            "program_handle": prog_handle,
+                            "draft_id": draft_obj.draft_id,
+                        }
+                    staged_api_drafts.append(api_stage_res)
+                    entry["stage_status"] = str(api_stage_res.get("status") or "")
+                    if api_stage_res.get("draft_url"):
+                        entry["draft_url"] = str(api_stage_res["draft_url"])
+                    if api_stage_res.get("report_intent_id"):
+                        entry["report_intent_id"] = str(api_stage_res["report_intent_id"])
+                    if not args.dry_run and entry["stage_status"] == "api_draft_staged":
+                        porter._save_ledger_record(
+                            draft_obj,
+                            delivery_mode="hackerone_api_report_intent",
+                            remote_id=str(api_stage_res.get("report_intent_id") or ""),
+                        )
+                        if dedup_db is not None:
+                            dedup_db.record_drafted_finding(
+                                fingerprint=draft_obj.fingerprint,
+                                program=prog_handle,
+                                draft_id=draft_obj.draft_id,
+                                title=draft_obj.title,
+                                asset_identifier=draft_obj.asset_identifier,
+                                file_path=str(d_item.get("file_path") or ""),
+                                rule_id=draft_obj.source_rule_id,
+                                cwe=draft_obj.weakness_cwe,
+                                severity=draft_obj.severity_rating,
+                                delivery_mode="hackerone_api_report_intent",
+                                draft_url=entry["draft_url"],
+                                markdown_path=md_p,
+                            )
+                elif effective_stage_drafts:
+                    camp, _ = porter.resolve_campaign(program_handle=prog_handle, dry_run=args.dry_run)
+                    stage_res = browser_stager.stage_draft_ready_to_submit(
+                        camp,
+                        draft_obj,
+                        cdp_url=args.cdp_url,
+                        profile_dir=args.browser_profile,
+                        dry_run=args.dry_run,
+                    )
+                    staged_browser_drafts.append(stage_res)
+                    entry["draft_url"] = str(stage_res.get("draft_url") or entry["submit_url"])
+                    entry["stage_status"] = str(stage_res.get("status") or "")
+                    if not args.dry_run and entry["stage_status"] in (
+                        "draft_saved_ready_for_submit_click",
+                        "form_prefilled_ready_for_submit_click",
+                    ):
+                        porter._save_ledger_record(draft_obj, delivery_mode="browser_staged")
+                        if dedup_db is not None:
+                            dedup_db.record_drafted_finding(
+                                fingerprint=draft_obj.fingerprint,
+                                program=prog_handle,
+                                draft_id=draft_obj.draft_id,
+                                title=draft_obj.title,
+                                asset_identifier=draft_obj.asset_identifier,
+                                file_path=str(d_item.get("file_path") or ""),
+                                rule_id=draft_obj.source_rule_id,
+                                cwe=draft_obj.weakness_cwe,
+                                severity=draft_obj.severity_rating,
+                                delivery_mode="browser_staged",
+                                draft_url=entry["draft_url"],
+                                markdown_path=md_p,
+                            )
             ready_to_click_submit.append(entry)
 
     # Stage 5B: Headless Cooldown / Draft Submission Readiness Check (`check-drafts`)
@@ -1649,6 +1698,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
         "ready_urls": urls_to_submit,
+        "staged_api_drafts": staged_api_drafts,
         "staged_browser_drafts": staged_browser_drafts,
         "chrome_launch": chrome_launch,
         "safety_violations_count": len(draft_violations),
@@ -1886,6 +1936,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Bounded concurrent target swarm workers when --swarm is active (1..8).",
+    )
+    p.add_argument(
+        "--stage-drafts-api",
+        action="store_true",
+        default=False,
+        help="Stage QA-verified HIGH/CRITICAL drafts server-side via HackerOne Hacker API v1 (`POST/PATCH /v1/hackers/report_intents`) with zero browser/CAPTCHA and zero live submission.",
     )
     p.add_argument(
         "--stage-drafts",

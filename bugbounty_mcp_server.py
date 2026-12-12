@@ -931,6 +931,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "dedup_db": {"type": "string", "description": "SQLite WAL database path for processed target SHAs and drafted findings dedup"},
                 "force_rescan": {"type": "boolean", "default": False},
                 "no_stage_drafts": {"type": "boolean", "default": False},
+                "stage_drafts_api": {"type": "boolean", "default": False, "description": "Stage QA-verified HIGH/CRITICAL drafts server-side via HackerOne Hacker API v1 report_intents (browser-free, draft-only, zero live submission)"},
                 "dry_run": {"type": "boolean", "default": True},
                 "model": {"type": "string"},
             },
@@ -1587,6 +1588,8 @@ class BugBountyMCPServer:
                 swarm_argv.append("--force-rescan")
             if _coerce_strict_bool(args.get("no_stage_drafts", False)):
                 swarm_argv.append("--no-stage-drafts")
+            if _coerce_strict_bool(args.get("stage_drafts_api", False)):
+                swarm_argv.append("--stage-drafts-api")
             for t in args.get("targets") or []:
                 t_s = str(t).strip()
                 if t_s:

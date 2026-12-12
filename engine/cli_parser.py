@@ -1069,6 +1069,8 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--dedup-db", dest="dedup_db", type=str, default=None, help="SQLite WAL database path persisting processed target SHAs and drafted/submitted findings")
     parser.add_argument("--force-rescan", dest="force_rescan", action="store_true", default=False, help="Re-scan targets during --hunt even if their current commit SHA is already recorded")
     parser.add_argument("--no-stage-drafts", dest="no_stage_drafts", action="store_true", default=False, help="During --hunt, skip opening /reports/new or saving drafts on HackerOne")
+    parser.add_argument("--stage-drafts-api", dest="stage_drafts_api", action="store_true", default=False, help="During --hunt or --hackerone, stage QA-verified HIGH/CRITICAL drafts server-side via HackerOne Hacker API v1 report_intents (browser-free, draft-only)")
+    parser.add_argument("--orchestrate-program-llm", dest="orchestrate_program_llm", action="store_true", default=False, help="Allow bounded local LLM focus-surface orchestration inside hard RoE & Signal gates for --all --proxy --ensemble --hackerone")
     parser.add_argument("--headless-only", dest="headless_only", action="store_true", default=False, help="During --hunt, skip browser login/discovery and Chrome launch")
     parser.add_argument("--allow-blocked", dest="allow_blocked", action="store_true", default=False, help="Allow Signal-blocked programs for local offline research during --hunt")
     parser.add_argument("--install-schedule", dest="install_schedule", action="store_true", default=False, help="Install recurring native OS schedule for `rfc_hunt_swarm.py --hunt --once`")

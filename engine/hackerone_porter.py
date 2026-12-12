@@ -47,6 +47,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -59,6 +60,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 
 from engine.advisory_exporter import _redact_inline_tokens
@@ -948,17 +950,30 @@ def validate_source_repo_url(url: str) -> str:
 def _load_dotenv_credentials(workspace_root: Optional[Path] = None) -> Tuple[str, str]:
     """
     Reads `HACKERONE_API_USERNAME` and `HACKERONE_API_TOKEN` from process environment
-    or workspace `.env` file (read-only; never mutates system/user registry).
+    or workspace `.env.local` / `.env` files (read-only; never mutates system/user registry).
+    `.env.local` takes precedence over `.env` so local workspace tokens work automatically.
     """
     user = (os.environ.get("HACKERONE_API_USERNAME") or "").strip()
     token = (os.environ.get("HACKERONE_API_TOKEN") or "").strip()
     if user and token:
         return user, token
 
-    candidates: List[Path] = []
+    repo_root = Path(__file__).resolve().parent.parent
+    search_roots: List[Path] = []
     if workspace_root is not None:
-        candidates.append(Path(workspace_root) / ".env")
-    candidates.append(Path.cwd() / ".env")
+        search_roots.append(Path(workspace_root))
+    search_roots.append(Path.cwd())
+    search_roots.append(repo_root)
+
+    seen_paths: set[Path] = set()
+    candidates: List[Path] = []
+    for base in search_roots:
+        for fname in (".env.local", ".env"):
+            cand = (base / fname).resolve(strict=False)
+            if cand not in seen_paths:
+                seen_paths.add(cand)
+                candidates.append(cand)
+
     for env_path in candidates:
         if not env_path.is_file():
             continue
@@ -976,6 +991,8 @@ def _load_dotenv_credentials(workspace_root: Optional[Path] = None) -> Tuple[str
                     token = v
         except OSError:
             continue
+        if user and token:
+            break
     return user, token
 
 
@@ -2219,6 +2236,8 @@ class HackerOneApiClient:
         self.username = (username or env_u or "").strip()
         self.api_token = (api_token or env_t or "").strip()
         self.timeout_sec = max(2.0, float(timeout_sec))
+        self._structured_scope_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._weakness_cache: Dict[str, Dict[str, int]] = {}
 
     @property
     def has_credentials(self) -> bool:
@@ -2254,7 +2273,45 @@ class HackerOneApiClient:
             method=method,
         )
         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+            return json.loads(raw_body) if raw_body else {}
+
+    def _request_multipart(
+        self,
+        path: str,
+        *,
+        field_name: str,
+        file_path: Path,
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> Dict[str, Any]:
+        """Uploads a bounded file via multipart/form-data to an official api.hackerone.com endpoint."""
+        fp = Path(file_path)
+        if not fp.is_file():
+            raise FileNotFoundError(f"Attachment file not found: {fp}")
+        file_bytes = fp.read_bytes()
+        if len(file_bytes) > max_bytes:
+            raise ValueError(f"Attachment {fp.name!r} exceeds {max_bytes} byte safety cap.")
+
+        url = validate_hackerone_url(f"{HACKERONE_API_BASE_URL}/{path.lstrip('/')}")
+        boundary = f"----RFCHuntBoundary{uuid.uuid4().hex}"
+        safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", fp.name) or "attachment.bin"
+        content_type = mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
+
+        body = bytearray()
+        body.extend(f"--{boundary}\r\n".encode("ascii"))
+        body.extend(
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_filename}"\r\n'.encode("utf-8")
+        )
+        body.extend(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
+        body.extend(file_bytes)
+        body.extend(f"\r\n--{boundary}--\r\n".encode("ascii"))
+
+        headers = self._auth_headers()
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 30.0)) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+            return json.loads(raw_body) if raw_body else {}
 
     def list_campaigns(
         self,
@@ -2327,7 +2384,10 @@ class HackerOneApiClient:
     ) -> HackerOneCampaign:
         clean_handle = validate_hackerone_handle(handle)
         prog = self._request_json(f"hackers/programs/{clean_handle}")
-        attrs = (prog.get("data") or {}).get("attributes") or {}
+        # Live HackerOne Hacker API v1 returns `{"id", "type", "attributes", "relationships"}` at the
+        # top level for `/hackers/programs/{handle}`, while some test fixtures wrap it inside `{"data": ...}`.
+        prog_obj = prog.get("data") if isinstance(prog.get("data"), dict) else prog
+        attrs = (prog_obj.get("attributes") or {}) if isinstance(prog_obj, dict) else {}
         policy_text = str(attrs.get("policy") or "")
         scopes_resp = self._request_json(f"hackers/programs/{clean_handle}/structured_scopes?page[size]=100")
         scope_items = list(scopes_resp.get("data") or [])
@@ -2335,19 +2395,36 @@ class HackerOneApiClient:
         out_scope: List[str] = []
         asset_type_counts: Dict[str, int] = {}
         bounty_eligible_cnt = 0
+        cached_scopes: List[Dict[str, Any]] = []
         for sc in scope_items:
             s_attrs = sc.get("attributes") or {}
             ident = str(s_attrs.get("asset_identifier") or "").strip()
             atype = str(s_attrs.get("asset_type") or "OTHER").strip().upper()
             if not ident:
                 continue
-            if bool(s_attrs.get("eligible_for_submission", True)):
+            elig_sub = bool(s_attrs.get("eligible_for_submission", True))
+            elig_bounty = bool(s_attrs.get("eligible_for_bounty", False))
+            try:
+                sc_id = int(str(sc.get("id") or "").strip())
+            except (TypeError, ValueError):
+                sc_id = None
+            cached_scopes.append(
+                {
+                    "id": sc_id,
+                    "asset_identifier": ident,
+                    "asset_type": atype,
+                    "eligible_for_submission": elig_sub,
+                    "eligible_for_bounty": elig_bounty,
+                }
+            )
+            if elig_sub:
                 in_scope.append(ident)
                 asset_type_counts[atype] = asset_type_counts.get(atype, 0) + 1
-                if bool(s_attrs.get("eligible_for_bounty", False)):
+                if elig_bounty:
                     bounty_eligible_cnt += 1
             else:
                 out_scope.append(ident)
+        self._structured_scope_cache[clean_handle] = cached_scopes
 
         eff_user = (researcher_username or self.username or "").strip()
         rules = parse_hackerone_program_policy(
@@ -2441,6 +2518,496 @@ class HackerOneApiClient:
             )
         return camp
 
+    def list_my_reports(self, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
+        """Fetches the authenticated researcher's existing HackerOne reports for exact API-backed dedup."""
+        out: List[Dict[str, Any]] = []
+        cap = max(1, int(limit))
+        page_size = min(100, max(10, cap))
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            resp = self._request_json(f"hackers/me/reports?page[size]={page_size}&page[number]={page_num}")
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
+                prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+                out.append(
+                    {
+                        "id": str(item.get("id") or "").strip(),
+                        "title": str(attrs.get("title") or "").strip(),
+                        "state": str(attrs.get("state") or "").strip().lower(),
+                        "program_handle": prog_handle,
+                        "created_at": str(attrs.get("created_at") or ""),
+                        "submitted_at": str(attrs.get("submitted_at") or ""),
+                    }
+                )
+                if len(out) >= cap:
+                    return out[:cap]
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        return out[:cap]
+
+    def list_program_weaknesses(self, handle: str, *, max_pages: int = 5) -> Dict[str, int]:
+        """Fetches & caches `{cwe_lower: integer_weakness_id}` for `handle` from HackerOne API v1."""
+        clean_handle = validate_hackerone_handle(handle)
+        if clean_handle in self._weakness_cache:
+            return dict(self._weakness_cache[clean_handle])
+
+        mapping: Dict[str, int] = {}
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            resp = self._request_json(
+                f"hackers/programs/{clean_handle}/weaknesses?page[size]=100&page[number]={page_num}"
+            )
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                ext_id = str(attrs.get("external_id") or "").strip().lower()
+                raw_id = str(item.get("id") or "").strip()
+                if ext_id and raw_id.isdigit():
+                    mapping[ext_id] = int(raw_id)
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        self._weakness_cache[clean_handle] = mapping
+        return dict(mapping)
+
+    def resolve_weakness_id(self, handle: str, weakness_cwe: str) -> Optional[int]:
+        """Resolves a CWE string such as `'CWE-22'` to the program's exact HackerOne integer `weakness_id`."""
+        m = re.search(r"cwe[-_\s]?(\d+)", str(weakness_cwe or ""), re.IGNORECASE)
+        if not m:
+            return None
+        key = f"cwe-{m.group(1)}"
+        try:
+            mapping = self.list_program_weaknesses(handle)
+            return mapping.get(key)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def resolve_structured_scope_id(self, handle: str, asset_identifier: str) -> Optional[int]:
+        """Resolves a finding's asset/repo identifier to an eligible HackerOne integer `structured_scope_id`."""
+        clean_handle = validate_hackerone_handle(handle)
+        target = str(asset_identifier or "").strip().lower().rstrip("/")
+        if not target:
+            return None
+        scopes = self._structured_scope_cache.get(clean_handle)
+        if scopes is None:
+            try:
+                self.fetch_campaign_scope(clean_handle)
+                scopes = self._structured_scope_cache.get(clean_handle, [])
+            except Exception:  # noqa: BLE001
+                return None
+
+        eligible = [s for s in scopes if s.get("eligible_for_submission") and s.get("id") is not None]
+        if not eligible:
+            return None
+
+        target_norm = re.sub(r"^https?://", "", target).removesuffix(".git")
+        for sc in eligible:
+            ident_norm = (
+                re.sub(r"^https?://", "", str(sc.get("asset_identifier") or "").strip().lower())
+                .rstrip("/")
+                .removesuffix(".git")
+            )
+            if ident_norm == target_norm:
+                return int(sc["id"])
+        for sc in eligible:
+            ident_norm = (
+                re.sub(r"^https?://", "", str(sc.get("asset_identifier") or "").strip().lower())
+                .rstrip("/")
+                .removesuffix(".git")
+            )
+            if ident_norm.startswith("*.") and target_norm.endswith("." + ident_norm[2:]):
+                return int(sc["id"])
+            if "/" in ident_norm and (
+                target_norm.endswith("/" + ident_norm.split("/")[-1]) or ident_norm.endswith("/" + target_norm)
+            ):
+                return int(sc["id"])
+        return None
+
+    def list_report_intents(self, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
+        """Lists the researcher's existing HackerOne Report Intents (server-side API drafts)."""
+        out: List[Dict[str, Any]] = []
+        cap = max(1, int(limit))
+        page_size = min(100, max(10, cap))
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            resp = self._request_json(f"hackers/report_intents?page[size]={page_size}&page[number]={page_num}")
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
+                prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+                out.append(
+                    {
+                        "id": str(item.get("id") or "").strip(),
+                        "type": str(item.get("type") or "report-intent"),
+                        "title": str(attrs.get("title") or "").strip(),
+                        "state": str(attrs.get("state") or "").strip().lower(),
+                        "program_handle": prog_handle,
+                    }
+                )
+                if len(out) >= cap:
+                    return out[:cap]
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        return out[:cap]
+
+    def get_report_intent(self, intent_id: Union[str, int]) -> Dict[str, Any]:
+        """Fetches a single HackerOne Report Intent (`GET /v1/hackers/report_intents/{id}`)."""
+        clean_id = str(intent_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
+        return self._request_json(f"hackers/report_intents/{clean_id}")
+
+    def create_report_intent(
+        self,
+        team_handle: str,
+        *,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Creates a new server-side HackerOne Draft (`POST /v1/hackers/report_intents`).
+        Never submits a live report to triage.
+        """
+        clean_handle = validate_hackerone_handle(team_handle)
+        payload: Dict[str, Any] = {
+            "data": {
+                "type": "report-intent",
+                "attributes": {
+                    "team_handle": clean_handle,
+                },
+            }
+        }
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_would_create_report_intent",
+                "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/report_intents",
+                "payload": payload,
+                "auto_submitted": False,
+            }
+        return self._request_json("hackers/report_intents", method="POST", payload=payload)
+
+    def update_report_intent(
+        self,
+        intent_id: Union[str, int],
+        *,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        severity_rating: Optional[str] = None,
+        weakness_id: Optional[int] = None,
+        structured_scope_id: Optional[int] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Updates an existing server-side HackerOne Draft (`PATCH /v1/hackers/report_intents/{id}`).
+        Never submits a live report to triage.
+        """
+        clean_id = str(intent_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
+        attrs: Dict[str, Any] = {}
+        if title is not None:
+            attrs["title"] = str(title)
+        if description is not None:
+            attrs["description"] = str(description)
+        if severity_rating is not None:
+            attrs["severity_rating"] = str(severity_rating).strip().lower()
+        if weakness_id is not None:
+            attrs["weakness_id"] = int(weakness_id)
+        if structured_scope_id is not None:
+            attrs["structured_scope_id"] = int(structured_scope_id)
+        if metadata is not None:
+            attrs["metadata"] = dict(metadata)
+
+        payload: Dict[str, Any] = {
+            "data": {
+                "type": "report-intent",
+                "attributes": attrs,
+            }
+        }
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_would_update_report_intent",
+                "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/report_intents/{clean_id}",
+                "payload": payload,
+                "auto_submitted": False,
+            }
+        return self._request_json(f"hackers/report_intents/{clean_id}", method="PATCH", payload=payload)
+
+    def upload_report_intent_attachment(
+        self,
+        intent_id: Union[str, int],
+        file_path: Union[str, Path],
+        *,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Uploads a PoC log/archive attachment to a server-side Report Intent via multipart POST."""
+        clean_id = str(intent_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
+        fp = Path(file_path)
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_would_upload_attachment",
+                "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/report_intents/{clean_id}/attachments",
+                "filename": fp.name,
+                "exists": fp.is_file(),
+                "auto_submitted": False,
+            }
+        return self._request_multipart(
+            f"hackers/report_intents/{clean_id}/attachments",
+            field_name="file",
+            file_path=fp,
+        )
+
+    def stage_draft_via_api(
+        self,
+        draft: HackerOneReportDraft,
+        *,
+        attachments: Sequence[Union[str, Path]] = (),
+        check_duplicates: bool = True,
+        resolve_ids: bool = True,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Browser-free, Turnstile-free server-side Draft staging via HackerOne Report Intents API
+        (`POST /v1/hackers/report_intents` + `PATCH /v1/hackers/report_intents/{id}`).
+
+        Strictly DRAFT-ONLY (`auto_submitted=False`): NEVER calls `/submit` or `POST /v1/hackers/reports`.
+        Enforces HIGH/CRITICAL HackerOne floor, non-speculative/non-REFUTED guard, in-scope guard,
+        critical QA defect gate, and live duplicate detection against existing intents & reports.
+        """
+        clean_handle = validate_hackerone_handle(draft.program_handle)
+        sev_norm = str(draft.severity_rating or "").strip().lower()
+        if sev_norm not in ("high", "critical"):
+            return {
+                "status": "blocked_below_hackerone_high_critical_floor",
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+                "severity_rating": draft.severity_rating,
+            }
+        if draft.evidence_lane == "SPECULATIVE_HYPOTHESIS":
+            return {
+                "status": "blocked_speculative_hypothesis",
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+            }
+        if str(draft.epistemic_status or "").upper() == EpistemicStatus.REFUTED.value:
+            return {
+                "status": "blocked_refuted_finding",
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+            }
+        if draft.scope_match_status == "out_of_scope":
+            return {
+                "status": "blocked_out_of_scope",
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+            }
+
+        from engine.draft_qa_checker import audit_draft_text
+
+        full_description = draft.vulnerability_information
+        if draft.impact and draft.impact.strip() and "## Impact" not in full_description:
+            full_description = f"{full_description.rstrip()}\n\n## Impact\n\n{draft.impact.strip()}\n"
+
+        qa_check = audit_draft_text(
+            report_id=0,
+            title=draft.title,
+            body=full_description,
+            program=clean_handle,
+        )
+        critical_qa = [d for d in qa_check.defects if d.severity == "CRITICAL"]
+        if critical_qa:
+            codes = sorted({d.code for d in critical_qa})
+            return {
+                "status": "blocked_by_critical_qa_defects",
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+                "critical_qa_codes": codes,
+            }
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": "dry_run_would_stage_api_draft",
+                "staged": False,
+                "auto_submitted": False,
+                "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/report_intents",
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+                "title": draft.title,
+                "severity_rating": sev_norm,
+                "attachments_planned": [Path(a).name for a in attachments],
+                "side_effects": {"network_packets_sent": 0, "live_submissions": 0},
+            }
+
+        if check_duplicates:
+            norm_title = re.sub(r"\s+", " ", draft.title.strip().lower())
+            try:
+                for existing in self.list_report_intents(limit=50):
+                    ex_title = re.sub(r"\s+", " ", str(existing.get("title") or "").strip().lower())
+                    if ex_title and ex_title == norm_title:
+                        return {
+                            "status": "skipped_duplicate_report_intent",
+                            "staged": True,
+                            "auto_submitted": False,
+                            "program_handle": clean_handle,
+                            "draft_id": draft.draft_id,
+                            "report_intent_id": existing["id"],
+                            "draft_url": f"{HACKERONE_BASE_URL}/{clean_handle}/reports/new",
+                        }
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                for rep in self.list_my_reports(limit=50):
+                    rep_title = re.sub(r"\s+", " ", str(rep.get("title") or "").strip().lower())
+                    if rep_title and rep_title == norm_title:
+                        return {
+                            "status": "skipped_duplicate_submitted_report",
+                            "staged": False,
+                            "auto_submitted": False,
+                            "program_handle": clean_handle,
+                            "draft_id": draft.draft_id,
+                            "matched_report_id": rep["id"],
+                            "report_url": f"{HACKERONE_BASE_URL}/reports/{rep['id']}",
+                        }
+            except Exception:  # noqa: BLE001
+                pass
+
+        weakness_id = self.resolve_weakness_id(clean_handle, draft.weakness_cwe) if resolve_ids else None
+        scope_id = self.resolve_structured_scope_id(clean_handle, draft.asset_identifier) if resolve_ids else None
+
+        created = self.create_report_intent(clean_handle, dry_run=False)
+        created_data = created.get("data") if isinstance(created.get("data"), dict) else created
+        intent_id = str((created_data or {}).get("id") or "").strip()
+        if not intent_id or not intent_id.isdigit():
+            raise RuntimeError(f"HackerOne API create_report_intent returned no numeric id: {created}")
+
+        self.update_report_intent(
+            intent_id,
+            title=draft.title,
+            description=full_description,
+            severity_rating=sev_norm,
+            weakness_id=weakness_id,
+            structured_scope_id=scope_id,
+            dry_run=False,
+        )
+
+        uploaded_attachments: List[str] = []
+        for att in attachments:
+            att_p = Path(att)
+            if att_p.is_file():
+                self.upload_report_intent_attachment(intent_id, att_p, dry_run=False)
+                uploaded_attachments.append(att_p.name)
+
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "delivery_mode": "hackerone_api_report_intent",
+            "program_handle": clean_handle,
+            "draft_id": draft.draft_id,
+            "report_intent_id": intent_id,
+            "weakness_id": weakness_id,
+            "structured_scope_id": scope_id,
+            "uploaded_attachments": uploaded_attachments,
+            "draft_url": f"{HACKERONE_BASE_URL}/{clean_handle}/reports/new",
+        }
+
+    def submit_report_intent(
+        self,
+        intent_id: Union[str, int],
+        draft: HackerOneReportDraft,
+        *,
+        hitl_approved: bool = False,
+        cool_off_mode: bool = False,
+        draft_only: bool = False,
+        policy_rules: Optional[HackerOnePolicyRules] = None,
+        submitted_fingerprints: Sequence[str] = (),
+        duplicate_check_status: str = "",
+        parser_sink_verdict: str = "",
+        rl_priors: Optional[Dict[str, Any]] = None,
+        require_runtime_poc: bool = True,
+        evidence_tier: Optional[int] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Explicitly submits a pre-staged HackerOne Report Intent (`POST /v1/hackers/report_intents/{id}/submit`).
+        Enforces the exact same fail-closed Signal-protection, cool-off, HIGH/CRITICAL,
+        zero-violation, and `hitl_approved=True` invariants as `submit_report_api()`.
+        """
+        clean_id = str(intent_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
+        eff_cool_off = bool(cool_off_mode or draft_only or draft.draft_only_cool_off or is_cool_off_env_enabled())
+        sev_norm = str(draft.severity_rating or "").strip().lower()
+        gate = evaluate_hackerone_submission_violations(
+            draft,
+            cool_off_mode=cool_off_mode,
+            draft_only=draft_only,
+            policy_rules=policy_rules,
+            submitted_fingerprints=submitted_fingerprints,
+            duplicate_check_status=duplicate_check_status,
+            parser_sink_verdict=parser_sink_verdict,
+            rl_priors=rl_priors,
+            require_runtime_poc=require_runtime_poc,
+            evidence_tier=evidence_tier,
+        )
+        endpoint = f"{HACKERONE_API_BASE_URL}/hackers/report_intents/{clean_id}/submit"
+        if dry_run:
+            return {
+                "dry_run": True,
+                "status": (
+                    "blocked_by_cool_off_draft_only_mode"
+                    if eff_cool_off
+                    else (
+                        "blocked_below_hackerone_high_critical_floor"
+                        if sev_norm not in ("high", "critical")
+                        else ("dry_run_would_submit_report_intent" if gate.can_submit else "blocked_by_submission_violations")
+                    )
+                ),
+                "submitted": False,
+                "endpoint": endpoint,
+                "report_intent_id": clean_id,
+                "submission_gate": gate.to_dict(),
+            }
+        if eff_cool_off:
+            raise PermissionError("Refusing report_intent submission while cool-off / draft-only mode is active.")
+        if sev_norm not in ("high", "critical"):
+            raise PermissionError(f"Refusing report_intent submission for severity_rating={draft.severity_rating!r}.")
+        if not hitl_approved:
+            raise PermissionError("Refusing report_intent submission without explicit human-in-the-loop approval.")
+        if not gate.can_submit:
+            raise PermissionError(f"Refusing report_intent submission for {draft.draft_id}: {gate.summary}")
+        return self._request_json(f"hackers/report_intents/{clean_id}/submit", method="POST", payload={})
+
     def submit_report_api(
         self,
         draft: HackerOneReportDraft,
@@ -2455,6 +3022,9 @@ class HackerOneApiClient:
         rl_priors: Optional[Dict[str, Any]] = None,
         require_runtime_poc: bool = True,
         evidence_tier: Optional[int] = None,
+        weakness_id: Optional[int] = None,
+        structured_scope_id: Optional[int] = None,
+        resolve_ids: bool = True,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -2562,16 +3132,32 @@ class HackerOneApiClient:
                 f"QA Phase gate blocked HackerOne submission for {draft.draft_id}: critical defect(s) [{codes}]"
             )
 
+        eff_weakness_id = (
+            int(weakness_id)
+            if weakness_id is not None
+            else (self.resolve_weakness_id(draft.program_handle, draft.weakness_cwe) if resolve_ids else None)
+        )
+        eff_scope_id = (
+            int(structured_scope_id)
+            if structured_scope_id is not None
+            else (self.resolve_structured_scope_id(draft.program_handle, draft.asset_identifier) if resolve_ids else None)
+        )
+        attrs_payload: Dict[str, Any] = {
+            "team_handle": draft.program_handle,
+            "title": draft.title,
+            "vulnerability_information": draft.vulnerability_information,
+            "impact": draft.impact,
+            "severity_rating": draft.severity_rating,
+        }
+        if eff_weakness_id is not None:
+            attrs_payload["weakness_id"] = eff_weakness_id
+        if eff_scope_id is not None:
+            attrs_payload["structured_scope_id"] = eff_scope_id
+
         payload = {
             "data": {
                 "type": "report",
-                "attributes": {
-                    "team_handle": draft.program_handle,
-                    "title": draft.title,
-                    "vulnerability_information": draft.vulnerability_information,
-                    "impact": draft.impact,
-                    "severity_rating": draft.severity_rating,
-                },
+                "attributes": attrs_payload,
             }
         }
         resp = self._request_json("hackers/reports", method="POST", payload=payload)
@@ -2580,6 +3166,10 @@ class HackerOneApiClient:
             if remote_id:
                 resp.setdefault("report_id", remote_id)
                 resp.setdefault("report_url", f"{HACKERONE_BASE_URL}/reports/{remote_id}")
+            if eff_weakness_id is not None:
+                resp.setdefault("weakness_id", eff_weakness_id)
+            if eff_scope_id is not None:
+                resp.setdefault("structured_scope_id", eff_scope_id)
         return resp
 
 

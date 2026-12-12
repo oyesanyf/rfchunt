@@ -1180,13 +1180,52 @@ def cmd_hackerone(
 
     porter = HackerOnePorter(output_dir=out_root)
     cli_repo_path = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+
+    # Per-Program RoE/Signal Flag Router, Bounded Local-LLM Focus Orchestrator & Violation Pause Gate
+    from engine.program_flag_orchestrator import evaluate_violation_pause, orchestrate_program_flags
+
+    prog_handle_arg = str(getattr(args, "hackerone_program", None) or "generic").strip().lower()
+    program_plan = orchestrate_program_flags(
+        prog_handle_arg,
+        live_signal_score=(
+            float(getattr(args, "signal_score"))
+            if getattr(args, "signal_score", None) is not None
+            else None
+        ),
+        requested_all=bool(getattr(args, "run_all_scans", True)),
+        requested_ensemble=bool(getattr(args, "enable_ensemble", True)),
+        requested_proxy=getattr(args, "proxy", None) or "auto",
+        hackerone_mode=True,
+        use_llm=bool(getattr(args, "orchestrate_program_llm", False)) and not bool(getattr(args, "no_llm", False)),
+    )
+    pause_gate = evaluate_violation_pause(program_plan=program_plan, dry_run=dry_run)
+    if pause_gate["paused"]:
+        paused_res: Dict[str, Any] = {
+            "status": "paused_on_violation",
+            "dry_run": dry_run,
+            "program_handle": prog_handle_arg,
+            "program_flag_plan": program_plan.to_dict(),
+            "violation_pause_gate": pause_gate,
+            "eligible_drafts_count": 0,
+            "auto_submitted": False,
+        }
+        if return_dict_only:
+            return paused_res
+        if getattr(args, "as_json", False):
+            from engine.cli_render import render_json
+
+            render_json(paused_res)
+            return paused_res
+        print(f"[!] PAUSED ON VIOLATION / GATE ({prog_handle_arg}): {pause_gate['violations']}")
+        return paused_res
+
     result = porter.port_findings(
         findings,
         program_handle=getattr(args, "hackerone_program", None),
         query=str(getattr(args, "hackerone_query", "") or ""),
         min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
         max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
-        use_api=bool(getattr(args, "hackerone_api", False) or submit_api),
+        use_api=bool(getattr(args, "hackerone_api", False) or submit_api or getattr(args, "stage_drafts_api", False)),
         use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site or (submit_on_clean and not submit_api)),
         submit_api=submit_api,
         submit_if_no_violations=submit_on_clean,
@@ -1205,6 +1244,49 @@ def cmd_hackerone(
         dry_run=dry_run,
         repo_path=cli_repo_path,
     )
+    result["program_flag_plan"] = program_plan.to_dict()
+    result["violation_pause_gate"] = pause_gate
+
+    # Optional Browser-Free API Draft Staging (`--stage-drafts-api` -> POST/PATCH /v1/hackers/report_intents)
+    if bool(getattr(args, "stage_drafts_api", False)) and not submit_api:
+        from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft
+
+        api_cli = HackerOneApiClient()
+        api_staged: List[Dict[str, Any]] = []
+        for d_dict in result.get("drafts") or []:
+            if not isinstance(d_dict, dict):
+                continue
+            if int(d_dict.get("submission_violation_count", 0) or 0) > 0:
+                api_staged.append(
+                    {
+                        "status": "paused_on_submission_violation",
+                        "staged": False,
+                        "auto_submitted": False,
+                        "draft_id": d_dict.get("draft_id"),
+                    }
+                )
+                continue
+            if api_cli.has_credentials or dry_run:
+                d_obj = HackerOneReportDraft(
+                    draft_id=str(d_dict.get("draft_id") or ""),
+                    fingerprint=str(d_dict.get("fingerprint") or ""),
+                    program_handle=str(d_dict.get("program_handle") or prog_handle_arg),
+                    submit_url=str(d_dict.get("submit_url") or ""),
+                    title=str(d_dict.get("title") or ""),
+                    weakness_cwe=str(d_dict.get("weakness_cwe") or "CWE-20"),
+                    severity_rating=str(d_dict.get("severity_rating") or "high"),
+                    asset_identifier=str(d_dict.get("asset_identifier") or ""),
+                    evidence_lane=str(d_dict.get("evidence_lane") or "LANE_2_CORROBORATED"),
+                    poe_level=int(d_dict.get("poe_level") or 2),
+                    vulnerability_information=str(d_dict.get("vulnerability_information") or ""),
+                    impact=str(d_dict.get("impact") or ""),
+                    source_rule_id=str(d_dict.get("source_rule_id") or ""),
+                    source_scanner=str(d_dict.get("source_scanner") or ""),
+                    scope_match_status=str(d_dict.get("scope_match_status") or "in_scope"),
+                    markdown_path=str(d_dict.get("markdown_path") or ""),
+                )
+                api_staged.append(api_cli.stage_draft_via_api(d_obj, dry_run=dry_run))
+        result["api_drafts_staged"] = api_staged
 
     if return_dict_only:
         return result

@@ -2369,7 +2369,7 @@ class TerminatorMCPServer:
                     "properties": {
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to include (omit to inspect all tracked programs)"},
                         "targets_dir": {"type": "string", "description": "Optional target repos root for source-grounded triage verification"},
-                        "delivery_mode": {"type": "string", "enum": ["api"], "default": "api"},
+                        "delivery_mode": {"type": "string", "enum": ["api", "api_draft"], "default": "api"},
                         "cool_off_mode": {"type": "boolean", "default": False},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
@@ -5779,12 +5779,66 @@ class TerminatorMCPServer:
             targets_arg = self._parse_strict_str(args, "targets_dir", None, allow_empty=True) or None
             targets_dir = os.path.abspath(targets_arg) if targets_arg else None
             delivery_mode = self._parse_strict_str(args, "delivery_mode", "api") or "api"
-            if delivery_mode != "api":
-                raise ValueError("MCP post_ready_drafts supports delivery_mode='api' only (browser mode requires interactive CLI).")
+            if delivery_mode not in ("api", "api_draft"):
+                raise ValueError(
+                    "MCP post_ready_drafts supports delivery_mode='api' or 'api_draft' only (browser mode requires interactive CLI)."
+                )
             cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False))
             dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             out_base = self._resolve_reports_base(out_dir)
+            if delivery_mode == "api_draft":
+                from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
+
+                api_cli = HackerOneApiClient(workspace_root=Path(os.getcwd()))
+                store = HackerOneTicketStore(db_path=str(out_base / "hackerone" / "hackerone_tickets.db"))
+                tickets = store.list_tickets(limit=100)
+                prog_filter = {p.strip().lower() for p in programs if p.strip()}
+                staged_results = []
+                for t in tickets:
+                    p_handle = str(t.get("program_handle") or "").strip().lower()
+                    if prog_filter and p_handle not in prog_filter:
+                        continue
+                    st = str(t.get("state") or "").strip().lower()
+                    if st not in ("draft_local", "ready_to_submit", "queued_cooldown", "held_cool_off"):
+                        continue
+                    md_path = Path(str(t.get("markdown_path") or ""))
+                    body_text = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
+                    if not body_text:
+                        continue
+                    draft_obj = HackerOneReportDraft(
+                        draft_id=str(t.get("draft_id") or ""),
+                        fingerprint=str(t.get("fingerprint") or ""),
+                        program_handle=p_handle,
+                        submit_url=f"https://hackerone.com/{p_handle}/reports/new",
+                        title=str(t.get("title") or md_path.stem),
+                        weakness_cwe=str(t.get("weakness_cwe") or "CWE-20"),
+                        severity_rating=str(t.get("severity") or "high").lower(),
+                        asset_identifier=str(t.get("asset_identifier") or ""),
+                        evidence_lane=str(t.get("evidence_lane") or "LANE_2_CORROBORATED"),
+                        poe_level=int(t.get("poe_level") or 2),
+                        vulnerability_information=body_text,
+                        impact="",
+                        source_rule_id=str(t.get("source_rule_id") or ""),
+                        source_scanner=str(t.get("source_scanner") or ""),
+                        scope_match_status="in_scope",
+                        markdown_path=str(md_path),
+                    )
+                    res_one = api_cli.stage_draft_via_api(draft_obj, dry_run=dry_run)
+                    staged_results.append(res_one)
+                return self._attach_formal_papers(
+                    {
+                        "status": "completed",
+                        "delivery_mode": "api_draft",
+                        "dry_run": dry_run,
+                        "auto_submitted": False,
+                        "api_credentials_loaded": api_cli.has_credentials,
+                        "staged_count": sum(1 for r in staged_results if r.get("staged")),
+                        "results": staged_results,
+                    },
+                    scan_profile="hackerone",
+                    tool_name="post_ready_drafts",
+                )
             cfg = Autonomous24x7Config(
                 output_dir=str(out_base / "autonomous_24x7"),
                 hackerone_output_dir=str(out_base / "hackerone"),
