@@ -6192,21 +6192,25 @@ class TerminatorMCPServer:
             if dry_run:
                 pack = StructuralRulePack.load(rules_path)
                 valid, errs = pack.validate()
-                return {
-                    "status": "dry_run_autoresearch_ready",
-                    "dry_run": True,
-                    "rules_path": str(rules_path),
-                    "rules_count": len(pack.rules),
-                    "rules_valid": valid,
-                    "validation_errors": errs,
-                    "output_dir": str(out_base),
-                    "max_iterations": int(max_iters if max_iters is not None else 6),
-                    "budget_secs": float(budget_secs if budget_secs is not None else 45.0),
-                    "use_llm": use_llm,
-                    "seed": int(seed if seed is not None else 42),
-                }
+                return self._attach_formal_papers(
+                    {
+                        "status": "dry_run_autoresearch_ready",
+                        "dry_run": True,
+                        "rules_path": str(rules_path),
+                        "rules_count": len(pack.rules),
+                        "rules_valid": valid,
+                        "validation_errors": errs,
+                        "output_dir": str(out_base),
+                        "max_iterations": int(max_iters if max_iters is not None else 6),
+                        "budget_secs": float(budget_secs if budget_secs is not None else 45.0),
+                        "use_llm": use_llm,
+                        "seed": int(seed if seed is not None else 42),
+                    },
+                    reports_dir=str(out_base),
+                    tool_name="autoresearch_detector_ratchet",
+                )
 
-            return run_autoresearch_detector_ratchet(
+            ratchet_res = run_autoresearch_detector_ratchet(
                 rules_path=rules_path,
                 output_dir=out_base,
                 max_iterations=int(max_iters if max_iters is not None else 6),
@@ -6214,6 +6218,11 @@ class TerminatorMCPServer:
                 use_llm=use_llm,
                 seed=int(seed if seed is not None else 42),
                 update_rules=update_rules,
+            )
+            return self._attach_formal_papers(
+                ratchet_res,
+                reports_dir=str(out_base),
+                tool_name="autoresearch_detector_ratchet",
             )
 
         elif name == "run_semantic_boundary_audit":
@@ -6294,7 +6303,12 @@ class TerminatorMCPServer:
             prog_h = self._parse_strict_str(args, "program_handle", Path(target_path).name, allow_empty=True) or Path(target_path).name
             mon = JSBundleDeltaMonitor(db_path=str(Path(reports_dir) / "js_bundle_delta.db"))
             res = mon.observe_bundles(bundles, program_handle=prog_h) if (bundles and hasattr(mon, "observe_bundles")) else {"status": "no_js_bundles", "findings": []}
-            return res
+            return self._attach_formal_papers(
+                res,
+                target_root=target_path,
+                reports_dir=str(reports_dir),
+                tool_name="monitor_js_bundle_delta",
+            )
 
         elif name == "run_post_auth_bola_diff":
             self._reject_shell_execution(args)
@@ -6349,14 +6363,29 @@ class TerminatorMCPServer:
                 authorized=bool(host_arg and authorized),
             )
             if har_path_arg and Path(har_path_arg).is_file():
-                return differ.analyze_har_and_replay(
+                bola_res = differ.analyze_har_and_replay(
                     har_path_arg,
                     allow_live_replay=bool(allow_live_replay and host_arg and authorized),
                     scan_profile=eff_profile,
                 )
+                return self._attach_formal_papers(
+                    bola_res,
+                    target_root=har_path_arg,
+                    scan_profile=eff_profile,
+                    tool_name="run_post_auth_bola_diff",
+                )
             if host_arg and authorized:
-                return differ.run_differential_audit()
-            return {"status": "skipped:no_har_or_authorized_host", "findings": [], "scan_profile": eff_profile}
+                bola_res = differ.run_differential_audit()
+                return self._attach_formal_papers(
+                    bola_res,
+                    scan_profile=eff_profile,
+                    tool_name="run_post_auth_bola_diff",
+                )
+            return self._attach_formal_papers(
+                {"status": "skipped:no_har_or_authorized_host", "findings": [], "scan_profile": eff_profile},
+                scan_profile=eff_profile,
+                tool_name="run_post_auth_bola_diff",
+            )
 
         elif name == "audit_openapi_graphql_schema":
             self._reject_shell_execution(args)
@@ -6368,13 +6397,20 @@ class TerminatorMCPServer:
             explicit_ws_root = self._resolve_mcp_workspace_root(args)
             if schema_text is not None:
                 findings = audit_graphql_schema(schema_text, file_path="inline.graphql")
-                return {"status": "completed", "schemas_checked": 1, "findings_count": len(findings), "findings": findings}
+                return self._attach_formal_papers(
+                    {"status": "completed", "schemas_checked": 1, "findings_count": len(findings), "findings": findings},
+                    tool_name="audit_openapi_graphql_schema",
+                )
             if schema_path_arg is not None:
                 sp = Path(
                     self._validate_mcp_scan_path(schema_path_arg, workspace_root=explicit_ws_root, allow_directory=False)
                 )
                 findings = audit_graphql_schema(sp.read_text(encoding="utf-8", errors="replace"), file_path=str(sp))
-                return {"status": "completed", "schemas_checked": 1, "findings_count": len(findings), "findings": findings}
+                return self._attach_formal_papers(
+                    {"status": "completed", "schemas_checked": 1, "findings_count": len(findings), "findings": findings},
+                    target_root=str(sp.parent),
+                    tool_name="audit_openapi_graphql_schema",
+                )
             raw_target = (
                 self._parse_strict_str(args, "folder", None, allow_empty=False)
                 or self._parse_strict_str(args, "repo_path", None, allow_empty=False)
@@ -6406,13 +6442,17 @@ class TerminatorMCPServer:
                                 break
                     if schemas_checked >= 50:
                         break
-            return {
-                "status": "completed",
-                "target_path": str(root_p),
-                "schemas_checked": schemas_checked,
-                "findings_count": len(findings),
-                "findings": findings,
-            }
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "target_path": str(root_p),
+                    "schemas_checked": schemas_checked,
+                    "findings_count": len(findings),
+                    "findings": findings,
+                },
+                target_root=str(root_p),
+                tool_name="audit_openapi_graphql_schema",
+            )
 
         elif name == "run_money_toolkit_stage":
             self._reject_shell_execution(args)
@@ -6442,17 +6482,22 @@ class TerminatorMCPServer:
             zap_intensity = str(self._parse_strict_str(args, "zap_intensity", "intense") or "intense")
             if not host_arg:
                 TargetAuthorizationGate.check_rate_limit()
-                return {
-                    "status": "skipped:no_live_target",
-                    "ok": True,
-                    "scan_profile": eff_profile,
-                    "findings": [],
-                    "dropped_count": 0,
-                }
+                return self._attach_formal_papers(
+                    {
+                        "status": "skipped:no_live_target",
+                        "ok": True,
+                        "scan_profile": eff_profile,
+                        "findings": [],
+                        "dropped_count": 0,
+                    },
+                    reports_dir=str(validated_out),
+                    scan_profile=eff_profile,
+                    tool_name="run_money_toolkit_stage",
+                )
             self._authorize_mcp_target(host_arg, port=None, use_tls=None, authorized=authorized)
             if not authorized:
                 raise PermissionError("Explicit authorized=True is required for run_money_toolkit_stage.")
-            return run_money_toolkit(
+            mt_res = run_money_toolkit(
                 target=host_arg,
                 tools=tools_list,
                 authorized=True,
@@ -6461,6 +6506,12 @@ class TerminatorMCPServer:
                 zap_approach=zap_approach,
                 zap_mode=zap_mode,
                 zap_intensity=zap_intensity,
+            )
+            return self._attach_formal_papers(
+                mt_res,
+                reports_dir=str(validated_out),
+                scan_profile=eff_profile,
+                tool_name="run_money_toolkit_stage",
             )
 
         elif name == "run_h2_race_probe":
@@ -6487,7 +6538,11 @@ class TerminatorMCPServer:
                 use_tls=use_tls,
                 authorized=True,
             )
-            return prober.run_single_packet_race_probe()
+            h2_res = prober.run_single_packet_race_probe()
+            return self._attach_formal_papers(
+                h2_res,
+                tool_name="run_h2_race_probe",
+            )
 
         elif name == "run_harness2_security_audit":
             import tempfile as _tempfile

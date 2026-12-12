@@ -45,4 +45,53 @@ theorem zero_skip_dropped_eq_zero {α β : Type} (enrich : α → β) (findings 
     findings.length - (findings.map enrich).length = 0 := by
   simp
 
+/-- Four-state epistemic rank ordering for multi-tool ensemble fusion. -/
+inductive EpistemicRank where
+  | refuted
+  | unresolved
+  | provenStatic
+  | provenRuntime
+  deriving DecidableEq, Repr
+
+/-- Monotone numeric rank matching `PROVEN_RUNTIME > PROVEN_STATIC_INVARIANT > UNRESOLVED > REFUTED`. -/
+def epistemicScore : EpistemicRank → Nat
+  | .refuted => 0
+  | .unresolved => 1
+  | .provenStatic => 2
+  | .provenRuntime => 3
+
+/-- Monotone non-negating join: strongest independent evidence wins; no single tool negates another. -/
+def epistemicJoin (a b : EpistemicRank) : EpistemicRank :=
+  if epistemicScore a ≥ epistemicScore b then a else b
+
+theorem epistemicJoin_comm (a b : EpistemicRank) :
+    epistemicJoin a b = epistemicJoin b a := by
+  cases a <;> cases b <;> decide
+
+theorem epistemicJoin_assoc (a b c : EpistemicRank) :
+    epistemicJoin (epistemicJoin a b) c = epistemicJoin a (epistemicJoin b c) := by
+  cases a <;> cases b <;> cases c <;> decide
+
+/-- Single-Tool Non-Negation Theorem: a REFUTED verdict from any single tool never negates an active finding. -/
+theorem single_tool_refuted_never_negates_active (x : EpistemicRank) :
+    epistemicJoin x EpistemicRank.refuted = x ∧
+    epistemicJoin EpistemicRank.refuted x = x := by
+  cases x <;> decide
+
+theorem epistemicJoin_monotone_left (a b : EpistemicRank) :
+    epistemicScore a ≤ epistemicScore (epistemicJoin a b) := by
+  cases a <;> cases b <;> decide
+
+theorem epistemicJoin_monotone_right (a b : EpistemicRank) :
+    epistemicScore b ≤ epistemicScore (epistemicJoin a b) := by
+  cases a <;> cases b <;> decide
+
+/-- Ensemble Non-Negation Fold Theorem: combining any list of additional tool verdicts never lowers the existing verdict. -/
+theorem ensemble_fold_never_negates (xs : List EpistemicRank) (acc : EpistemicRank) :
+    epistemicScore acc ≤ epistemicScore (xs.foldl epistemicJoin acc) := by
+  induction xs generalizing acc with
+  | nil => exact Nat.le_refl _
+  | cons h t ih =>
+    exact Nat.le_trans (epistemicJoin_monotone_left acc h) (ih (epistemicJoin acc h))
+
 end RFCHunt.Lattice

@@ -122,6 +122,15 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "local_env_cli_config_same_trust_class",
+        re.compile(
+            r"(?:local\s+user\s+setting|same\s+trust\s+class|cli\s+flags?\s+and\s+config\s+files?|"
+            r"ANTHROPIC_BASE_URL|controls?\s+(?:local\s+)?environment\s+variables?|"
+            r"already\s+(?:has|controls?)\s+local\s+(?:config|environment|execution))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "missing_repro_or_unverified",
         re.compile(
             r"(?:unable\s+to\s+reproduce|could\s+not\s+reproduce|did\s+not\s+reproduce|cannot\s+reproduce|"

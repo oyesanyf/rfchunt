@@ -77,6 +77,12 @@ status:
     - declaration: "RFCHunt.TrustedClosure.llm_only_never_promotes_proven"
       file: "TrustedClosure.lean"
       sorry_count: 0
+    - declaration: "RFCHunt.Lattice.single_tool_refuted_never_negates_active"
+      file: "MeetSemilatticeInvariants.lean"
+      sorry_count: 0
+    - declaration: "RFCHunt.Lattice.ensemble_fold_never_negates"
+      file: "MeetSemilatticeInvariants.lean"
+      sorry_count: 0
 
 fidelity:
   divergences: >-

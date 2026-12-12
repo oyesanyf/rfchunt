@@ -428,6 +428,66 @@ class ScanAccuracyGate:
                 rationale_bits.append(ps_v.rationale)
 
         # ------------------------------------------------------------------
+        # Gate 6: Signal-Protection Local Env/CLI/Config Trust-Class Guard
+        #         (Precedent: Anthropic #4295796 Informative closure —
+        #         ANTHROPIC_BASE_URL / local CLI flags / local user config
+        #         share the caller's trust boundary without remote escalation.)
+        # ------------------------------------------------------------------
+        sig_blob = " ".join(
+            [
+                str(item.get("title") or ""),
+                str(item.get("description") or ""),
+                str(item.get("summary") or ""),
+                str(item.get("file_path") or ""),
+            ]
+        ).lower()
+        local_env_cfg_hits = any(
+            tok in sig_blob
+            for tok in (
+                "anthropic_base_url",
+                "_base_url",
+                "_api_url",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "ssl_cert_file",
+                "requests_ca_bundle",
+                "node_extra_ca_certs",
+                "ld_preload",
+                "local env var",
+                "local environment variable",
+                "local user setting",
+                "local config file",
+                "user-controlled cli flag",
+            )
+        )
+        remote_escalation_hits = any(
+            tok in sig_blob
+            for tok in (
+                "cross-tenant",
+                "cross tenant",
+                "unauthenticated remote",
+                "remote attacker",
+                "untrusted repository",
+                "malicious repo",
+                "pull_request_target",
+                "ssrf",
+                "server-side",
+                "server side",
+                "multi-tenant",
+                "sandbox escape",
+                "escape to host",
+            )
+        )
+        local_config_blocked = bool(local_env_cfg_hits and not remote_escalation_hits)
+        if local_config_blocked:
+            flags.append("signal_protection:local_env_cli_config_same_trust_class")
+            rationale_bits.append(
+                "Signal-Protection Gate: relies on local user env var / CLI flag / config file in the same trust class "
+                "without remote or cross-tenant escalation (Anthropic #4295796 precedent); routed to GitHub hardening PR."
+            )
+
+        # ------------------------------------------------------------------
         # HackerOne HIGH / CRITICAL Severity Floor
         # (Regular `general` scans keep INFO..CRITICAL untouched above.)
         # ------------------------------------------------------------------
@@ -458,6 +518,7 @@ class ScanAccuracyGate:
             or not asset_in_scope
             or dos_filtered
             or parser_hardening_blocked
+            or local_config_blocked
             or below_h1_sev_floor
         ):
             tier = TIER_HARDENING_OR_NON_BOUNDARY

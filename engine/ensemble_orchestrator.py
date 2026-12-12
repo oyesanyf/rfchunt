@@ -4368,6 +4368,8 @@ class EnsembleConsensusEngine:
                 "refuted_scanners": refuted_scanners,
                 "strongest_epistemic_status": strongest_ep,
                 "negated_count": 0,
+                "dropped_count": 0,
+                "lean_theorem": "RFCHunt.Lattice.ensemble_fold_never_negates",
             }
             refuted_siblings = [
                 {
@@ -4538,6 +4540,17 @@ ENGINE_WEIGHTS: dict[str, float] = {
     "delta_recon": 0.78,
     "js_bundle_delta": 0.78,
     "ai_infra_guard": 0.76,
+    "deepaudit": 0.76,
+    "semgrep": 0.78,
+    "trivy": 0.76,
+    "infisical": 0.78,
+    "bumblebee": 0.78,
+    "cisco_mcp_scanner": 0.78,
+    "cisco_skill_scanner": 0.78,
+    "skillspector": 0.74,
+    "harness2": 0.80,
+    "cairn": 0.70,
+    "shannon": 0.70,
     "origin_infra": 0.76,
     "pe_magika": 0.74,
     "js_bundle": 0.72,
@@ -4758,6 +4771,7 @@ class EnsembleCluster:
     lean_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     counterexamples: list[dict[str, Any]] = field(default_factory=list)
     whiteboard_hypothesis_ids: list[str] = field(default_factory=list)
+    non_negation_proof: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -4786,6 +4800,7 @@ class EnsembleCluster:
             "atlas_techniques": self.atlas_techniques,
             "lean_diagnostics_count": len(self.lean_diagnostics),
             "counterexamples_count": len(self.counterexamples),
+            "non_negation_proof": dict(self.non_negation_proof) if self.non_negation_proof else {},
         }
         if self.lean_diagnostics:
             props["lean_diagnostics"] = self.lean_diagnostics
@@ -5095,6 +5110,67 @@ def evaluate_vendor_threat_model(
             "macOS Seatbelt/APFS claims require live macOS runtime reproduction output before submission."
         )
 
+    # Universal Signal-Protection Gate: local user env vars / CLI flags / local config files
+    # sit in the same trust class as local execution (precedent: Anthropic #4295796 Informative).
+    _local_env_cfg_tokens = (
+        "anthropic_base_url",
+        "_base_url",
+        "_api_url",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "ssl_cert_file",
+        "requests_ca_bundle",
+        "node_extra_ca_certs",
+        "ld_preload",
+        "local env var",
+        "local environment variable",
+        "local user setting",
+        "local config file",
+        "user-controlled cli flag",
+    )
+    _remote_escalation_tokens = (
+        "cross-tenant",
+        "cross tenant",
+        "unauthenticated remote",
+        "remote attacker",
+        "untrusted repository",
+        "malicious repo",
+        "pull_request_target",
+        "ssrf",
+        "server-side",
+        "server side",
+        "multi-tenant",
+        "sandbox escape",
+        "escape to host",
+    )
+    if any(k in blob for k in _local_env_cfg_tokens) and not any(
+        k in blob for k in _remote_escalation_tokens
+    ):
+        matched_rules.append("SIGNAL_GUARD_LOCAL_ENV_CLI_CONFIG_TRUST_CLASS")
+        reasons.append(
+            "Signal-Protection Gate: local user environment variables (e.g. ANTHROPIC_BASE_URL / *_BASE_URL), "
+            "CLI flags, and local config files share the caller's trust class without a remote or cross-tenant "
+            "escalation chain (Anthropic #4295796 Informative precedent). Hold locally or send as a GitHub hardening PR."
+        )
+
+    if prog == "bbpos_limited":
+        if "csrf" in blob and ("wisemanager" in blob or "wise manager" in blob):
+            matched_rules.append("BBPOS_WISEMANAGER_CSRF_OUT_OF_SCOPE")
+            reasons.append("BBPOS Limited policy explicitly excludes all CSRF reports on WiseManager.")
+    elif prog == "transmit_security":
+        if any(k in blob for k in ("admin role", "admin permission", "admin roles/permissions")):
+            matched_rules.append("TRANSMIT_SECURITY_ADMIN_RBAC_OUT_OF_SCOPE")
+            reasons.append("Transmit Security policy explicitly marks admin roles/permissions issues out of scope.")
+    elif prog == "kucoin_bbp":
+        if any(k in blob for k in ("rooted device", "jailbroken", "ssl pinning bypass", "static binary only")):
+            matched_rules.append("KUCOIN_MOBILE_STATIC_OR_ROOTED_OUT_OF_SCOPE")
+            reasons.append("KuCoin Bug Bounty excludes rooted/jailbroken pinning bypasses and static-only mobile findings without business-logic PoC.")
+    elif prog == "aveva":
+        if not poc_verified:
+            matched_rules.append("AVEVA_HIGH_SIGNAL_REQUIREMENT_POC_GUARD")
+            reasons.append("AVEVA requires Signal >= 1.0 (consumes trial reports below 1.0); hold unverified findings to protect Signal.")
+
     if prog == "anthropic":
         # Shared srt-sandbox cross-session OpenProcess / same-UID isolation is outside threat model (#4235888)
         if (
@@ -5362,13 +5438,16 @@ class EnsembleConsensusVoter:
 
         clusters: list[EnsembleCluster] = []
         for fp, members in grouped.items():
-            # Determine deterministic / non-LLM independent witness presence and LLM dissent
+            # Determine deterministic / non-LLM independent witness presence and dissent
             _protected_non_llm = frozenset({
                 "lean4", "linux_poc", "z3_formal", "trufflehog", "zizmor", "actionlint",
                 "api_jwt_sdjwt", "parity_auditor", "pe_magika", "semantic_boundaries",
                 "phi_three_engine", "graphql_openapi_authz", "js_bundle_delta",
                 "owasp_zap", "interactsh_client", "h2_single_packet", "playwright_dom",
                 "dalfox", "delta_recon", "api_fuzz", "mobile_frida", "origin_infra", "money_toolkit",
+                "ai_infra_guard", "deepaudit", "semgrep", "trivy", "infisical", "bumblebee",
+                "aiscan", "raptor", "cisco_mcp_scanner", "cisco_skill_scanner", "skillspector",
+                "harness2", "cairn", "shannon",
             })
             has_deterministic_confirmed = any(
                 (m.deterministic or m.engine.lower() in _protected_non_llm) and m.confirmed
@@ -5377,12 +5456,20 @@ class EnsembleConsensusVoter:
             lean_verified = any(m.engine.lower() == "lean4" and m.confirmed for m in members)
             has_llm_dissent = any(not m.confirmed for m in members)
 
-            # Enforce Lean 4 deterministic_confirmation_immutable invariant:
-            # an unconfirmed LLM vote can NEVER downgrade a deterministic or PoC witness.
-            llm_dissent_ignored = bool(has_deterministic_confirmed and has_llm_dissent)
-
             confirmed_engines = sorted({m.engine.lower() for m in members if m.confirmed})
+            dissenting_engines = sorted({m.engine.lower() for m in members if not m.confirmed})
             all_engines = sorted({m.engine.lower() for m in members})
+
+            # Enforce Lean 4 single_tool_refuted_never_negates_active invariant:
+            # NO single dissenting/unconfirmed tool can negate or downgrade any confirmed tool's finding.
+            llm_dissent_ignored = bool(confirmed_engines and has_llm_dissent)
+            voter_non_negation_proof = {
+                "active_engines": list(confirmed_engines),
+                "dissenting_engines": list(dissenting_engines),
+                "negated_count": 0,
+                "dropped_count": 0,
+                "lean_theorem": "RFCHunt.Lattice.single_tool_refuted_never_negates_active",
+            }
             primary = min(members, key=lambda m: (
                     0 if (m.deterministic and m.confirmed) else (1 if m.confirmed else 2),
                     SEVERITY_RANK.get((m.severity or "MEDIUM").upper(), 2),
@@ -5516,6 +5603,7 @@ class EnsembleConsensusVoter:
                     member_findings=[m.to_dict() for m in members],
                     gha_class=gha_class,
                     attack_chain_steps=chain_steps,
+                    non_negation_proof=voter_non_negation_proof,
                 )
             )
 

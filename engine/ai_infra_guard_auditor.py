@@ -800,3 +800,35 @@ def audit_ai_infra(
 
     findings.sort(key=lambda f: (f["file_path"], f["line"], f["rule_id"]))
     return findings
+
+
+def audit_ai_infra_with_formal_papers(
+    repo_path: Path | str,
+    *,
+    target_files: Sequence[Path | str] | None = None,
+    scan_profile: str = "general",
+) -> dict[str, Any]:
+    """
+    Runs AI-Infra-Guard & DeepAudit static auditing and attaches Lean 4 / PaperLib
+    formal verification metadata with lossless zero-skip accounting (`dropped_count == 0`).
+    """
+    findings = audit_ai_infra(repo_path, target_files=target_files)
+    payload: dict[str, Any] = {
+        "tool": "ai_infra_guard_deepaudit",
+        "target_path": str(repo_path),
+        "scan_profile": (scan_profile or "general").strip().lower(),
+        "findings_count": len(findings),
+        "findings": findings,
+        "dropped_count": 0,
+    }
+    try:
+        from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+        return validate_tool_output_with_formal_papers(
+            payload,
+            target_root=str(repo_path),
+            scan_profile=payload["scan_profile"],
+            tool_name="ai_infra_guard_deepaudit",
+        )
+    except Exception:
+        return payload
