@@ -114,7 +114,7 @@ _ENTRY_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _GUARD_PATTERNS: tuple[tuple[float, re.Pattern[str]], ...] = (
     (0.85, re.compile(r"\b(?:require_auth|verify_jwt|verify_token|verify_signature|authenticate|authorize|check_permission|check_auth|require_role|require_admin|ensure_authenticated|get_current_user|current_user|auth_required|jwt_required|login_required|verify_hmac|validate_token)\b", re.IGNORECASE)),
-    (0.85, re.compile(r"\b(?:onlyOwner|onlyRole|onlyAdmin|nonReentrant|_checkOwner|_checkRole|require\s*\(\s*msg\.sender\s*==|hasRole\s*\(|AccessControl|Ownable)\b")),
+    (0.85, re.compile(r"\b(?:only[A-Z][A-Za-z0-9_]*|ifAdmin|whenNotPaused|nonReentrant|initializer|reinitializer|_checkOwner|_checkRole|_checkAuthorized|_authorizeUpgrade|hasRole\s*\(|AccessControl|Ownable)\b|\b(?:require|if)\s*\([^;\n]{0,80}(?:msg\.sender|_msgSender\s*\(\s*\)|!initialized\b|initialized\s*==\s*false)")),
     (0.75, re.compile(r"\b(?:Depends\s*\(\s*[A-Za-z0-9_.]*(?:auth|user|token|jwt|perm|role|session)|Security\s*\(|HTTPBearer|OAuth2PasswordBearer)\b", re.IGNORECASE)),
     (0.70, re.compile(r"\b(?:validate_url|is_allowed_host|allowlist|whitelist|check_tenant|tenant_id\s*==|owner_id\s*==|user_id\s*==|csrf_protect|verify_csrf|validate_origin|check_origin|is_safe_path|resolve_safe_path)\b", re.IGNORECASE)),
     (0.60, re.compile(r"\b(?:Authorization|X-API-Key|bearer)\b.*\b(?:401|403|Unauthorized|Forbidden|HTTPException)\b", re.IGNORECASE | re.DOTALL)),
@@ -239,6 +239,13 @@ def _classify_text_signals(
 ) -> tuple[bool, bool, float, float, list[str], str, dict[str, int]]:
     combined = f"{header_context}\n{text}"
     is_entry = any(p.search(combined) for p in _ENTRY_PATTERNS)
+    # Solidity `internal`/`private` functions are not directly externally callable entrypoints
+    if re.search(r"\bfunction\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", header_context):
+        sig_head = header_context.split("{", 1)[0]
+        if re.search(r"\)\s*[\s\S]{0,160}\b(?:internal|private)\b", sig_head) and not re.search(
+            r"\)\s*[\s\S]{0,160}\b(?:external|public)\b", sig_head
+        ):
+            is_entry = False
     if re.search(r"\b(?:view|pure)\b", header_context) and re.search(r"\bfunction\s+", header_context):
         # Solidity view/pure functions do not mutate state
         is_mutating = False
@@ -362,7 +369,8 @@ def _extract_non_python_units(fpath: Path, rel_path: str, text: str) -> list[Cod
         end_pos = matches[i + 1].start() if i + 1 < len(matches) else min(len(text), start_pos + 4000)
         start_ln = text.count("\n", 0, start_pos) + 1
         end_ln = min(len(lines), text.count("\n", 0, end_pos) + 1)
-        header_ctx = "\n".join(lines[max(0, start_ln - 4): min(len(lines), start_ln + 1)])
+        sig_lookahead = 12 if lang == "solidity" else 2
+        header_ctx = "\n".join(lines[max(0, start_ln - 4): min(len(lines), start_ln + sig_lookahead)])
         body_txt = text[start_pos: min(end_pos, start_pos + 4000)]
 
         calls = []

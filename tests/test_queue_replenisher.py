@@ -16,6 +16,8 @@ from engine.queue_replenisher import (
     QueueStarvationReplenisher,
     assess_queue_starvation,
     compute_hawkes_competing_risks_win_prob,
+    compute_repo_attack_surface_score,
+    is_low_ev_docs_or_samples_repo,
     rank_programs_for_replenishment,
     record_timed_out_target,
 )
@@ -393,3 +395,78 @@ def test_timeout_cooldown_rotates_away_from_timed_out_repo_and_expires_after_24h
     )
     cand_slugs = {c.repo_slug for c in cands}
     assert "IBM/slow-timeout-repo" in cand_slugs
+
+
+def test_attack_surface_scoring_prioritizes_mcp_servers_over_autogen_sdks_and_skips_docs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    mcp_score, mcp_tags = compute_repo_attack_surface_score(
+        "IBM/mcp-auth-gateway",
+        description="MCP proxy gateway with OAuth verification",
+        language="Python",
+    )
+    sdk_score, sdk_tags = compute_repo_attack_surface_score(
+        "IBM/networking-go-sdk",
+        description="Generated Go client SDK",
+        language="Go",
+    )
+    assert mcp_score > 0.10
+    assert sdk_score < -0.20
+    assert "autogen_client_sdk_penalty" in sdk_tags
+    assert any(t.startswith("surface:") for t in mcp_tags)
+    assert is_low_ev_docs_or_samples_repo("aws/aws-networking-best-practices") is True
+    assert is_low_ev_docs_or_samples_repo("IBM/mcp-auth-gateway") is False
+
+    elig_p = tmp_path / "elig_surf.sqlite3"
+    db = ProgramEligibilityDB(db_path=elig_p)
+    db.upsert("ibm", "UNLOCKED", is_vdp=True, in_scope_repos=[])
+    now_iso = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def fake_gh(org: str) -> list[dict]:
+        if org != "IBM":
+            return []
+        return [
+            {
+                "full_name": "IBM/aws-networking-best-practices",
+                "archived": False,
+                "disabled": False,
+                "fork": False,
+                "size": 500,
+                "language": "Python",
+                "stargazers_count": 2,
+                "watchers_count": 1,
+                "pushed_at": now_iso,
+            },
+            {
+                "full_name": "IBM/networking-go-sdk",
+                "archived": False,
+                "disabled": False,
+                "fork": False,
+                "size": 1200,
+                "language": "Go",
+                "stargazers_count": 2,
+                "watchers_count": 1,
+                "pushed_at": now_iso,
+            },
+            {
+                "full_name": "IBM/mcp-auth-gateway",
+                "archived": False,
+                "disabled": False,
+                "fork": False,
+                "size": 1200,
+                "language": "Python",
+                "description": "MCP OAuth gateway server",
+                "stargazers_count": 2,
+                "watchers_count": 1,
+                "pushed_at": now_iso,
+            },
+        ]
+
+    repl = QueueStarvationReplenisher(eligibility_db=db, github_org_fetcher=fake_gh)
+    cands, _ = repl.discover_candidates(signal_score=0.33, offline=False, dry_run=False)
+    slugs = [c.repo_slug for c in cands]
+    assert "IBM/aws-networking-best-practices" not in slugs
+    assert slugs[0] == "IBM/mcp-auth-gateway"
+    assert slugs.index("IBM/mcp-auth-gateway") < slugs.index("IBM/networking-go-sdk")
+

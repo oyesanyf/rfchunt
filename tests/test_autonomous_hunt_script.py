@@ -317,7 +317,11 @@ def test_rfc_hunt_swarm_master_cli_hunt_dry_run_and_embedded_cycle(tmp_path: Pat
     assert dry_payload["dry_run"] is True
     assert dry_payload["auto_submit_forbidden"] is True
     planned_cmds = [s.get("command") or [] for s in (dry_payload.get("steps") or []) if s.get("command")]
-    assert planned_cmds and all("rfc_hunt_swarm.py" in str(cmd[1]) for cmd in planned_cmds if len(cmd) > 1)
+    assert planned_cmds and all(
+        ("rfc_hunt_swarm.py" in str(cmd[1]) or str(cmd[0]) == "har_threat_hunt")
+        for cmd in planned_cmds
+        if len(cmd) > 1
+    )
 
     # 2b. Live standalone 3-Stage Parallel OODA Funnel via master CLI (`--fast-ooda`) and `--all --fast-ooda --start-modelfusion --dry-run`
     ooda_out = tmp_path / "swarm_fast_ooda_out"

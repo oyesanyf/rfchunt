@@ -210,17 +210,88 @@ _JAVA_SAFE_PATH_STARTSWITH_RE = re.compile(
 _JAVA_NOFOLLOW_RE = re.compile(r"\bNOFOLLOW_LINKS\b|isSymbolicLink\s*\(")
 _GO_PATH_CLEAN_RE = re.compile(r'path\.Clean\s*\(\s*"/"\s*\+')
 _PY_SAFE_SUBPROCESS_LIST_RE = re.compile(r"subprocess\.run\s*\(\s*\[")
+_GHA_EXPR_RE = re.compile(r"\$\{\{\s*([^}]+?)\s*\}\}")
+_GHA_IMMUTABLE_EXPR_SET = frozenset(
+    {
+        "github.sha",
+        "github.run_id",
+        "github.run_number",
+        "github.run_attempt",
+        "github.event.pull_request.head.sha",
+        "github.event.pull_request.base.sha",
+        "github.event.pull_request.number",
+        "github.event.issue.number",
+    }
+)
+_GHA_NON_PR_GUARD_RE = re.compile(
+    r"if\s*:\s*[^\n]*github\.event_name\s*!=\s*['\"]pull_request['\"]",
+    re.IGNORECASE,
+)
+_ENV_PREFIX_STARTSWITH_RE = re.compile(
+    r"(?:std::env::vars\(\)|os\.environ)[\s\S]{0,240}\.starts_?with\s*\(\s*(?:CARGO_FEATURE|['\"]CARGO_)",
+    re.IGNORECASE,
+)
+_LOCAL_CRYPTO_RE = re.compile(r"\b(?:hmac\.new|hashlib\.[a-z0-9_]+|AES\.new)\s*\(")
+_HTTP_CLIENT_RE = re.compile(
+    r"\b(?:requests\.|httpx\.|urllib\.request|aiohttp|fetch\s*\(|axios\.|http\.(?:Get|Post|Do)|ClientSession)\b",
+    re.IGNORECASE,
+)
+_SQL_SAFE_IDENT_RE = re.compile(
+    r"\b(?:identifier|pg8000_native\.literal|sql\.Identifier|quote_ident)\s*\("
+)
+_SQL_RAW_INTERP_RE = re.compile(r"\{([^{}]+)\}")
+_DEMO_DEFAULT_KEY_RE = re.compile(r"\bdefault_private_key\b|\btest_private_key\b", re.IGNORECASE)
+_SAMPLE_PASSTHROUGH_FETCH_RE = re.compile(
+    r"Sample\s+test\s+function[\s\S]{0,220}await\s+fetch\s*\(\s*request\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _extract_flagged_source_line(markdown_body: str) -> str:
+    for line in markdown_body.splitlines():
+        if line.lstrip().startswith(">>") and "|" in line:
+            return line.split("|", 1)[1].strip()
+    return ""
+
+
+def _extract_source_excerpt_block(markdown_body: str) -> str:
+    m = re.search(r"## Primary Source Context[^\n]*\n+```[^\n]*\n([\s\S]*?)```", markdown_body)
+    return m.group(1) if m else markdown_body
+
+
+def _all_sql_interpolations_escaped(markdown_body: str) -> bool:
+    block = _extract_source_excerpt_block(markdown_body)
+    if not _SQL_SAFE_IDENT_RE.search(block):
+        return False
+    # Check only SQL statement lines (around flagged `>>` or `cursor.execute`)
+    sql_lines = [
+        ln for ln in block.splitlines()
+        if any(tok in ln for tok in (">>", "cursor.execute", "CREATE TABLE", "INSERT INTO", "DROP TABLE", "SELECT ", "DELETE FROM", "UPDATE "))
+        and "{" in ln
+    ]
+    if not sql_lines:
+        return False
+    interps: List[str] = []
+    for ln in sql_lines:
+        interps.extend(_SQL_RAW_INTERP_RE.findall(ln))
+    if not interps:
+        return False
+    return all(_SQL_SAFE_IDENT_RE.search(expr) is not None for expr in interps)
 
 
 def verify_local_triage_drafts_deterministic(
     draft_records: Sequence[Mapping[str, Any]],
+    *,
+    repo_root_by_program: Optional[Mapping[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Lightweight deterministic primary-source screening over newly generated Tier-1
     local triage drafts. Identifies known safe patterns (Java NIO component-aware
     `Path.startsWith(Path)`, Go `path.Clean("/" + ...)`, safe `subprocess.run([...])`
-    without `shell=True`) so low-signal false positives are flagged locally without
-    ever risking HackerOne Signal.
+    without `shell=True`, immutable GHA SHA/number interpolation, `github.event_name !=
+    'pull_request'` job guards, non-path env-var prefix checks, pure local crypto
+    primitives, quoted SQL `identifier(...)` wrappers, and demo test keys) so
+    low-signal false positives are flagged locally without ever risking HackerOne Signal.
     """
     kept: List[Dict[str, Any]] = []
     refuted: List[Dict[str, Any]] = []
@@ -229,7 +300,9 @@ def verify_local_triage_drafts_deterministic(
         if not isinstance(rec, Mapping):
             continue
         fp = str(rec.get("file_path") or "")
+        fp_low = fp.lower()
         cwe = str(rec.get("cwe") or "").upper()
+        rule_id = str(rec.get("rule_id") or "").upper()
         md_path_str = str(rec.get("markdown_path") or "")
         body = ""
         if md_path_str:
@@ -240,16 +313,55 @@ def verify_local_triage_drafts_deterministic(
                 except OSError:
                     body = ""
 
+        flagged_line = _extract_flagged_source_line(body)
         refute_reason = ""
-        if fp.lower().endswith(".java") and cwe == "CWE-22":
+
+        if fp_low.endswith(".java") and cwe == "CWE-22":
             if _JAVA_SAFE_PATH_STARTSWITH_RE.search(body) and _JAVA_NOFOLLOW_RE.search(body):
                 refute_reason = "java_nio_component_startswith_with_nofollow_links"
-        elif fp.lower().endswith(".go") and cwe == "CWE-22":
+        elif fp_low.endswith(".go") and cwe == "CWE-22":
             if _GO_PATH_CLEAN_RE.search(body):
                 refute_reason = "go_path_clean_rooted_prefix"
-        elif fp.lower().endswith(".py") and cwe in ("CWE-77", "CWE-78"):
+        elif fp_low.endswith(".py") and cwe in ("CWE-77", "CWE-78"):
             if _PY_SAFE_SUBPROCESS_LIST_RE.search(body) and "shell=True" not in body:
                 refute_reason = "python_subprocess_argv_list_shell_false"
+        elif cwe == "CWE-22" and _ENV_PREFIX_STARTSWITH_RE.search(body):
+            refute_reason = "non_path_env_var_prefix_check"
+        elif (cwe == "CWE-522" or rule_id == "SEM-PROXY-SECRET-LEAK-009") and (
+            _LOCAL_CRYPTO_RE.search(flagged_line or body) and not _HTTP_CLIENT_RE.search(body)
+        ):
+            refute_reason = "local_crypto_primitive_no_http_proxy"
+        elif (cwe == "CWE-89" or rule_id == "MANTIS-SQL-003") and _all_sql_interpolations_escaped(body):
+            refute_reason = "sql_quoted_identifier_wrapper"
+        elif (cwe == "CWE-798" or rule_id == "RAPTOR-SECRET-EXPOSED") and (
+            _DEMO_DEFAULT_KEY_RE.search(body) and ("bin/" in fp_low or "demo" in fp_low)
+        ):
+            refute_reason = "cli_demo_default_test_key"
+        elif (cwe == "CWE-918" or rule_id == "SEM-TAINT-SSRF-013") and _SAMPLE_PASSTHROUGH_FETCH_RE.search(body):
+            refute_reason = "sample_test_passthrough_script"
+        elif fp_low.endswith((".yml", ".yaml")) and (
+            cwe in ("CWE-78", "CWE-94") or "TEMPLATE-INJECTION" in rule_id
+        ):
+            exprs = [e.strip() for e in _GHA_EXPR_RE.findall(flagged_line)]
+            if exprs and all(e in _GHA_IMMUTABLE_EXPR_SET for e in exprs):
+                refute_reason = "gha_immutable_sha_or_integer_expression"
+            elif _GHA_NON_PR_GUARD_RE.search(body):
+                refute_reason = "gha_non_pull_request_guarded_job"
+            elif repo_root_by_program:
+                prog_key = str(rec.get("program") or "").strip().lower()
+                repo_root = repo_root_by_program.get(prog_key)
+                if repo_root is not None:
+                    src_f = (Path(repo_root) / fp).resolve()
+                    try:
+                        src_f.relative_to(Path(repo_root).resolve())
+                        if src_f.is_file():
+                            src_lines = src_f.read_text(encoding="utf-8", errors="replace").splitlines()
+                            ln = max(1, min(len(src_lines), int(rec.get("line") or 1)))
+                            window = "\n".join(src_lines[max(0, ln - 35): ln])
+                            if _GHA_NON_PR_GUARD_RE.search(window):
+                                refute_reason = "gha_non_pull_request_guarded_job"
+                    except (OSError, ValueError):
+                        pass
 
         verdict_item = {
             "fingerprint": str(rec.get("fingerprint") or ""),
@@ -257,6 +369,7 @@ def verify_local_triage_drafts_deterministic(
             "file_path": fp,
             "line": int(rec.get("line") or 1),
             "cwe": cwe,
+            "rule_id": rule_id,
             "markdown_path": md_path_str,
             "verdict": "REFUTED_SAFE_PATTERN" if refute_reason else "CANDIDATE_NEEDS_POC",
             "reason": refute_reason or "corroborated_production_candidate",

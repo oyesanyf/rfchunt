@@ -198,6 +198,25 @@ def is_production_code_path(file_path: str) -> bool:
     return True
 
 
+_LOW_SIGNAL_WORKFLOW_HYGIENE_PREFIXES: tuple[str, ...] = (
+    "ZIZMOR-PY-UNPINNED-USES",
+    "ZIZMOR-PY-EXCESSIVE-PERMS-",
+    "ACTIONLINT-UNPINNED-",
+)
+
+
+def is_low_signal_workflow_hygiene_rule(rule_id: str) -> bool:
+    """
+    Returns True for routine CI workflow hygiene advisories (unpinned action tags or
+    routine `issues: write` / `contents: write` job permissions) that are typically
+    closed as Informative/Low on HackerOne. High-impact CI exploit rules such as
+    template injection, GITHUB_ENV injection, pwn_request, or missing-perms-privileged
+    return False and remain eligible for Tier-1 local triage.
+    """
+    rid_up = str(rule_id or "").strip().upper()
+    return any(rid_up.startswith(pfx) for pfx in _LOW_SIGNAL_WORKFLOW_HYGIENE_PREFIXES)
+
+
 def _is_synthetic_lean_framing_collision(cluster: Mapping[str, Any]) -> bool:
     """
     Filters synthetic cross-engine collisions where Lean 4's generic HTTP framing witness
@@ -327,6 +346,7 @@ def extract_local_triage_candidates(
     *,
     target_dir: Path | None = None,
     max_candidates: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
+    include_workflow_hygiene: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Extracts top production-code HIGH/CRITICAL multi-engine corroborated (or
@@ -387,6 +407,8 @@ def extract_local_triage_candidates(
             line_num = max(1, int(item.get("line") or 1))
             cwe = str(item.get("cwe_family") or item.get("cwe") or "CWE-UNKNOWN").strip().upper()
             rule_id = _extract_primary_rule_id(item)
+            if not include_workflow_hygiene and is_low_signal_workflow_hygiene_rule(rule_id):
+                continue
             dedup_k = f"{rel_fp.lower()}|{line_num}|{cwe}|{rule_id.lower()}"
             if dedup_k in seen_local:
                 continue

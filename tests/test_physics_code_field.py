@@ -118,3 +118,68 @@ def multiply(a: int, b: int) -> int:
     rep = analyze_physics_code_field(tmp_path)
     assert rep["status"] == "completed"
     assert rep["findings"] == []
+
+
+def test_physics_field_solidity_recognizes_multiline_modifiers_and_flags_real_unguarded_sink(tmp_path: Path) -> None:
+    contracts = tmp_path / "contracts"
+    contracts.mkdir()
+    (contracts / "VaultToken.sol").write_text(
+        """
+pragma solidity ^0.8.20;
+
+contract VaultToken {
+    bool internal initialized;
+    address public owner;
+
+    function rescueERC20(
+        address tokenContract,
+        address to,
+        uint256 amount
+    ) external onlyRescuer {
+        tokenContract.safeTransfer(to, amount);
+    }
+
+    function upgradeToAndCall(
+        address newImplementation,
+        bytes calldata data
+    ) external payable ifAdmin {
+        _upgradeTo(newImplementation);
+    }
+
+    function initialize(
+        address newOwner
+    ) external {
+        require(!initialized, "already initialized");
+        initialized = true;
+        owner = newOwner;
+        _mint(newOwner, 100);
+    }
+
+    function _transfer(
+        address from,
+        address to,
+        uint256 value
+    ) internal {
+        token.transfer(to, value);
+    }
+
+    function emergencyDrain(
+        address to,
+        uint256 amount
+    ) external {
+        token.safeTransfer(to, amount);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    rep = analyze_physics_code_field(tmp_path)
+    assert rep["status"] == "completed"
+    kirchhoff = [f for f in rep["findings"] if f["rule_id"] == "PHYS-KIRCHHOFF-SNEAK-PATH"]
+    flagged_titles = " | ".join(f["title"] for f in kirchhoff)
+    assert "rescueERC20" not in flagged_titles
+    assert "upgradeToAndCall" not in flagged_titles
+    assert "initialize" not in flagged_titles
+    assert "_transfer" not in flagged_titles
+    assert "emergencyDrain" in flagged_titles
+

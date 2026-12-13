@@ -200,3 +200,68 @@ def test_local_triage_drafter_creates_deduplicated_redacted_drafts_and_excludes_
     assert bf_res["targets_scanned"] == 1
     assert bf_res["created_count"] == 2
     assert (bf_dir / "local_drafts" / "INDEX.md").is_file()
+
+
+def test_local_triage_drafter_filters_routine_gha_hygiene_but_keeps_ci_injection(tmp_path: Path) -> None:
+    t_out = tmp_path / "cycle_hygiene" / "1_aws_vdp_aws__ci-demo"
+    ens_dir = t_out / "ensemble_audit"
+    ens_dir.mkdir(parents=True, exist_ok=True)
+    (ens_dir / "ensemble_report.json").write_text(
+        json.dumps(
+            {
+                "clusters": [
+                    {
+                        "title": "Unpinned GitHub Action",
+                        "file_path": ".github/workflows/ci.yml",
+                        "line": 12,
+                        "cwe_family": "CWE-829",
+                        "severity": "HIGH",
+                        "engines": ["actionlint", "gha_agent", "zizmor"],
+                        "engine_count": 3,
+                        "ensemble_confidence": 0.97,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "member_findings": [
+                            {"engine": "zizmor", "rule_id": "ZIZMOR-PY-UNPINNED-USES", "title": "Unpinned"}
+                        ],
+                    },
+                    {
+                        "title": "Excessive workflow issues write permission",
+                        "file_path": ".github/workflows/stale.yml",
+                        "line": 9,
+                        "cwe_family": "CWE-269",
+                        "severity": "HIGH",
+                        "engines": ["gha_agent", "zizmor"],
+                        "engine_count": 2,
+                        "ensemble_confidence": 0.95,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "member_findings": [
+                            {"engine": "zizmor", "rule_id": "ZIZMOR-PY-EXCESSIVE-PERMS-ISSUES", "title": "Perms"}
+                        ],
+                    },
+                    {
+                        "title": "Untrusted PR title interpolated in shell run",
+                        "file_path": ".github/workflows/pr.yml",
+                        "line": 31,
+                        "cwe_family": "CWE-78",
+                        "severity": "HIGH",
+                        "engines": ["actionlint", "gha_agent", "zizmor"],
+                        "engine_count": 3,
+                        "ensemble_confidence": 0.98,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "member_findings": [
+                            {"engine": "zizmor", "rule_id": "ZIZMOR-PY-TEMPLATE-INJECTION", "title": "Template injection"}
+                        ],
+                    },
+                ]
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    default_cands = extract_local_triage_candidates(t_out)
+    assert [c["rule_id"] for c in default_cands] == ["ZIZMOR-PY-TEMPLATE-INJECTION"]
+
+    opt_in_cands = extract_local_triage_candidates(t_out, include_workflow_hygiene=True)
+    assert len(opt_in_cands) == 3
+

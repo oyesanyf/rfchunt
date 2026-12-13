@@ -233,3 +233,97 @@ def test_stage5_draft_qa_cache_skips_unchanged_and_rechecks_modified(tmp_path: P
     assert loaded[str(tmp_path / "legacy.md")]["sha256"] == "a" * 64
     assert loaded[str(tmp_path / "legacy.md")]["status"] == "FAIL"
 
+
+def test_deterministic_anti_fp_verifier_refutes_all_proven_safe_patterns_and_keeps_real_bugs(tmp_path: Path) -> None:
+    cases = [
+        (
+            "gha_sha.md",
+            ".github/workflows/regression.yml",
+            "CWE-78",
+            "ZIZMOR-PY-TEMPLATE-INJECTION",
+            "## Primary Source Context\n\n```text\n>>   71 | run: git checkout ${{ github.event.pull_request.head.sha }}\n```\n",
+            "gha_immutable_sha_or_integer_expression",
+        ),
+        (
+            "gha_nonpr.md",
+            ".github/workflows/qns.yml",
+            "CWE-78",
+            "ZIZMOR-PY-TEMPLATE-INJECTION",
+            "## Primary Source Context\n\n```text\n    577 | if: failure() && github.event_name != 'pull_request'\n>>  590 | -r ${{ github.head_ref || github.ref_name }}\n```\n",
+            "gha_non_pull_request_guarded_job",
+        ),
+        (
+            "env_prefix.md",
+            "quic/build.rs",
+            "CWE-22",
+            "SEM-TAINT-PATH-017",
+            "## Primary Source Context\n\n```text\n    202 | for (key, _) in std::env::vars() {\n    203 | const CARGO_FEATURE: &str = \"CARGO_FEATURE_\";\n>>  204 | if key.starts_with(CARGO_FEATURE) {\n```\n",
+            "non_path_env_var_prefix_check",
+        ),
+        (
+            "local_crypto.md",
+            "scram/aes_scram.py",
+            "CWE-522",
+            "SEM-PROXY-SECRET-LEAK-009",
+            "## Primary Source Context\n\n```text\n>>   77 | U1 = hmac.new(K, S1, hashlib.sha512).digest()\n```\n",
+            "local_crypto_primitive_no_http_proxy",
+        ),
+        (
+            "sql_ident.md",
+            "awswrangler/mysql.py",
+            "CWE-89",
+            "MANTIS-SQL-003",
+            "## Primary Source Context\n\n```text\n>>  586 | cursor.execute(f\"CREATE TABLE {identifier(schema)}.{identifier(table)}\")\n```\n",
+            "sql_quoted_identifier_wrapper",
+        ),
+        (
+            "demo_key.md",
+            "bin/s2nd.c",
+            "CWE-798",
+            "RAPTOR-SECRET-EXPOSED",
+            "## Primary Source Context\n\n```text\n    106 | static char default_private_key[] =\n>>  107 | \"[REDACTED_PRIVATE_KEY]\"\n```\n",
+            "cli_demo_default_test_key",
+        ),
+        (
+            "sample_fetch.md",
+            "edge/script.js",
+            "CWE-918",
+            "SEM-TAINT-SSRF-013",
+            "## Primary Source Context\n\n```text\n      6 | * Sample test function\n>>   12 | const response = await fetch(request)\n```\n",
+            "sample_test_passthrough_script",
+        ),
+    ]
+    records = []
+    for fname, fp, cwe, rid, content, _expected in cases:
+        p = tmp_path / fname
+        p.write_text(content, encoding="utf-8")
+        records.append({"fingerprint": fname, "program": "aws_vdp", "file_path": fp, "line": 10, "cwe": cwe, "rule_id": rid, "markdown_path": str(p)})
+
+    # Plus a genuine unguarded PR title shell injection that MUST stay CANDIDATE_NEEDS_POC
+    real_md = tmp_path / "real_inj.md"
+    real_md.write_text(
+        "## Primary Source Context\n\n```text\n>>   31 | run: echo ${{ github.event.pull_request.title }}\n```\n",
+        encoding="utf-8",
+    )
+    records.append(
+        {
+            "fingerprint": "real_inj",
+            "program": "aws_vdp",
+            "file_path": ".github/workflows/pr.yml",
+            "line": 31,
+            "cwe": "CWE-78",
+            "rule_id": "ZIZMOR-PY-TEMPLATE-INJECTION",
+            "markdown_path": str(real_md),
+        }
+    )
+
+    res = verify_local_triage_drafts_deterministic(records)
+    assert res["evaluated_count"] == len(cases) + 1
+    assert res["refuted_count"] == len(cases)
+    assert res["kept_count"] == 1
+    assert res["kept"][0]["fingerprint"] == "real_inj"
+    reasons_by_fp = {r["fingerprint"]: r["reason"] for r in res["refuted"]}
+    for fname, _fp, _cwe, _rid, _content, expected in cases:
+        assert reasons_by_fp[fname] == expected
+
+
