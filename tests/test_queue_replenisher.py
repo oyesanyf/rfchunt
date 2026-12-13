@@ -17,6 +17,7 @@ from engine.queue_replenisher import (
     assess_queue_starvation,
     compute_hawkes_competing_risks_win_prob,
     rank_programs_for_replenishment,
+    record_timed_out_target,
 )
 from engine.repo_cloner import CloneResult, parse_clone_spec
 import hunt
@@ -305,3 +306,90 @@ def test_autohunt_cli_auto_replenish_flags_and_starvation_detection(tmp_path: Pa
     assert qs["replenish_status"] == "dry_run_planned"
     assert len(qs["planned_candidates"]) >= 1
     assert not out_dir.exists()
+
+
+def test_timeout_cooldown_rotates_away_from_timed_out_repo_and_expires_after_24h(tmp_path: Path) -> None:
+    import json
+
+    elig_p = tmp_path / "elig_to.sqlite3"
+    db = ProgramEligibilityDB(db_path=elig_p)
+    db.upsert(
+        "ibm",
+        "UNLOCKED",
+        is_vdp=True,
+        offers_bounties=False,
+        in_scope_repos=[
+            "https://github.com/IBM/slow-timeout-repo",
+            "https://github.com/IBM/fast-fresh-repo",
+        ],
+    )
+
+    out_root = tmp_path / "out_to"
+
+    # Dry-run record must NOT write files
+    dry_rec = record_timed_out_target(
+        out_root,
+        program="ibm",
+        repo_slug="IBM/slow-timeout-repo",
+        reason="stage3_ensemble_audit:timeout",
+        dry_run=True,
+    )
+    assert dry_rec["recorded"] is False
+    assert dry_rec["dry_run"] is True
+    assert not out_root.exists()
+
+    # Live record normalizes cache-dir `IBM__slow-timeout-repo` -> `ibm/slow-timeout-repo`
+    rec1 = record_timed_out_target(
+        out_root,
+        program="ibm",
+        target_path=out_root / "repos_cache" / "IBM__slow-timeout-repo",
+        reason="stage3_ensemble_audit:timeout",
+        dry_run=False,
+    )
+    assert rec1["recorded"] is True
+    assert rec1["slug"] == "ibm/slow-timeout-repo"
+    assert rec1["entry"]["timeout_count"] == 1
+
+    # Second timeout increments timeout_count
+    rec2 = record_timed_out_target(
+        out_root,
+        program="ibm",
+        repo_slug="IBM/slow-timeout-repo",
+        reason="stage3_ensemble_audit:timeout",
+        dry_run=False,
+    )
+    assert rec2["entry"]["timeout_count"] == 2
+
+    def fake_cloner(raw_spec: str, cache_root: Path, **kwargs) -> CloneResult:
+        spec = parse_clone_spec(raw_spec)
+        dest = Path(cache_root) / spec.cache_dir_name
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "app.py").write_text("x = 1\n", encoding="utf-8")
+        return CloneResult(status="cloned", spec=spec, local_path=str(dest))
+
+    repl = QueueStarvationReplenisher(
+        eligibility_db=db,
+        free_ram_probe=lambda: 3.0,
+        cloner_fn=fake_cloner,
+    )
+    res = repl.replenish(out_root=out_root, max_replenish=2, signal_score=0.33, offline=True, dry_run=False)
+    assert res["status"] == "replenished"
+    assert res["timed_out_cooldown_active"] == 1
+    slugs = [t["repo_slug"] for t in res["replenished_targets"]]
+    assert "IBM/slow-timeout-repo" not in slugs
+    assert "IBM/fast-fresh-repo" in slugs
+
+    # Backdate timed_out_utc by 25h -> cooldown expires and repo becomes eligible again
+    state_p = out_root / "replenished_targets.json"
+    sdoc = json.loads(state_p.read_text(encoding="utf-8"))
+    expired_iso = (datetime.now(UTC) - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sdoc["timed_out_targets"]["ibm/slow-timeout-repo"]["timed_out_utc"] = expired_iso
+    state_p.write_text(json.dumps(sdoc, indent=2), encoding="utf-8")
+
+    cands, _ = repl.discover_candidates(
+        signal_score=0.33,
+        timeout_cooldown_map=sdoc["timed_out_targets"],
+        offline=True,
+    )
+    cand_slugs = {c.repo_slug for c in cands}
+    assert "IBM/slow-timeout-repo" in cand_slugs

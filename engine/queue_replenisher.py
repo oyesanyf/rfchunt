@@ -55,6 +55,7 @@ GITHUB_API_BASE = "https://api.github.com"
 DEFAULT_MAX_REPO_KB = 40960  # ~40 MB GitHub API size cap for 8 GB RAM host safety
 DEFAULT_MIN_FREE_RAM_GB = 1.2
 DEFAULT_FAILED_CLONE_COOLDOWN_HOURS = 24.0
+DEFAULT_TIMEOUT_COOLDOWN_HOURS = 24.0
 
 # Known unlocked org-wide open-source scopes (all public read-only GitHub orgs)
 PROGRAM_GITHUB_ORGS: dict[str, tuple[str, ...]] = {
@@ -494,16 +495,35 @@ def fetch_github_org_recent_repos(
 
 def _load_replenish_state(state_path: Path) -> dict[str, Any]:
     if not state_path.is_file():
-        return {"replenished": [], "failed_clones": {}}
+        return {"replenished": [], "failed_clones": {}, "timed_out_targets": {}}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("replenished", [])
             data.setdefault("failed_clones", {})
+            data.setdefault("timed_out_targets", {})
             return data
     except (OSError, json.JSONDecodeError, ValueError):
         pass
-    return {"replenished": [], "failed_clones": {}}
+    return {"replenished": [], "failed_clones": {}, "timed_out_targets": {}}
+
+
+def _normalize_cooldown_slug(raw_slug: str | None, target_path: str | Path | None = None) -> str:
+    """Normalizes `owner/repo` or cache-dir `Owner__repo` into lowercase `owner/repo`."""
+    s = str(raw_slug or "").strip().removesuffix(".git")
+    if "/" not in s and "__" in s:
+        p0, p1 = s.split("__", 1)
+        if p0 and p1:
+            s = f"{p0}/{p1}"
+    if not s and target_path is not None:
+        name = Path(target_path).name.strip()
+        if "__" in name:
+            p0, p1 = name.split("__", 1)
+            if p0 and p1:
+                s = f"{p0}/{p1}"
+        else:
+            s = name
+    return s.strip().lower()
 
 
 def _is_in_failed_cooldown(
@@ -520,6 +540,71 @@ def _is_in_failed_cooldown(
     if ts is None:
         return False
     return (now - ts) < timedelta(hours=max(1.0, float(cooldown_hours)))
+
+
+def _is_in_timeout_cooldown(
+    slug_low: str,
+    timeout_map: Mapping[str, Any],
+    *,
+    now: datetime,
+    cooldown_hours: float = DEFAULT_TIMEOUT_COOLDOWN_HOURS,
+) -> bool:
+    rec = timeout_map.get(slug_low)
+    if not isinstance(rec, Mapping):
+        return False
+    ts = _parse_iso_utc(str(rec.get("timed_out_utc") or rec.get("failed_utc") or ""))
+    if ts is None:
+        return False
+    eff_hours = float(rec.get("cooldown_hours") or cooldown_hours or DEFAULT_TIMEOUT_COOLDOWN_HOURS)
+    return (now - ts) < timedelta(hours=max(1.0, eff_hours))
+
+
+def record_timed_out_target(
+    out_root: Path,
+    *,
+    program: str,
+    repo_slug: str | None = None,
+    target_path: str | Path | None = None,
+    reason: str = "ensemble_audit_timeout",
+    cooldown_hours: float = DEFAULT_TIMEOUT_COOLDOWN_HOURS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Persists a timed-out repository into `<out_root>/replenished_targets.json["timed_out_targets"]`
+    so `QueueStarvationReplenisher` skips it for `cooldown_hours` (default 24h) and rotates
+    onto fresh repositories instead of burning consecutive cycles on 600s timeouts.
+    """
+    slug_low = _normalize_cooldown_slug(repo_slug, target_path)
+    now_iso = _utc_now_iso()
+    eff_hours = max(1.0, float(cooldown_hours or DEFAULT_TIMEOUT_COOLDOWN_HOURS))
+    if not slug_low:
+        return {"recorded": False, "reason": "empty_slug"}
+
+    state_path = Path(out_root) / "replenished_targets.json"
+    state_doc = _load_replenish_state(state_path)
+    timed_out_map = state_doc.setdefault("timed_out_targets", {})
+    prev = timed_out_map.get(slug_low) if isinstance(timed_out_map.get(slug_low), Mapping) else {}
+    prev_count = int(prev.get("timeout_count") or 0)
+    entry = {
+        "program": str(program or "generic").strip().lower(),
+        "repo_slug": str(repo_slug or slug_low).strip() or slug_low,
+        "target_path": str(target_path or ""),
+        "reason": str(reason or "ensemble_audit_timeout").strip(),
+        "timed_out_utc": now_iso,
+        "cooldown_hours": eff_hours,
+        "timeout_count": prev_count + 1,
+    }
+    if dry_run:
+        return {"recorded": False, "dry_run": True, "slug": slug_low, "entry": entry}
+
+    timed_out_map[slug_low] = entry
+    try:
+        Path(out_root).mkdir(parents=True, exist_ok=True)
+        state_doc["updated_utc"] = now_iso
+        state_path.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+        return {"recorded": True, "slug": slug_low, "entry": entry, "state_path": str(state_path)}
+    except OSError as exc:
+        return {"recorded": False, "slug": slug_low, "error": str(exc)}
 
 
 class QueueStarvationReplenisher:
@@ -561,6 +646,8 @@ class QueueStarvationReplenisher:
         allow_blocked: bool = False,
         existing_slugs_or_names: set[str] | None = None,
         failed_cooldown_map: Mapping[str, Any] | None = None,
+        timeout_cooldown_map: Mapping[str, Any] | None = None,
+        timeout_cooldown_hours: float = DEFAULT_TIMEOUT_COOLDOWN_HOURS,
         rl_state: Mapping[str, Any] | None = None,
         offline: bool = False,
         dry_run: bool = False,
@@ -599,6 +686,7 @@ class QueueStarvationReplenisher:
         candidates: list[ReplenishCandidate] = []
         seen_slugs: set[str] = set()
         failed_map = failed_cooldown_map or {}
+        timeout_map = timeout_cooldown_map or {}
 
         def _is_skipped(slug: str) -> bool:
             s_low = slug.strip().lower().removesuffix(".git")
@@ -608,6 +696,10 @@ class QueueStarvationReplenisher:
             if s_low in skip_ids or cache_id in skip_ids:
                 return True
             if _is_in_failed_cooldown(s_low, failed_map, now=now):
+                return True
+            if _is_in_timeout_cooldown(s_low, timeout_map, now=now, cooldown_hours=timeout_cooldown_hours):
+                return True
+            if _is_in_timeout_cooldown(cache_id, timeout_map, now=now, cooldown_hours=timeout_cooldown_hours):
                 return True
             return False
 
@@ -787,7 +879,16 @@ class QueueStarvationReplenisher:
         budget = max(1, min(6, int(max_replenish or 2)))
         repos_cache = out_root / "repos_cache"
         state_path = out_root / "replenished_targets.json"
-        state_doc = _load_replenish_state(state_path) if not dry_run else {"replenished": [], "failed_clones": {}}
+        state_doc = (
+            _load_replenish_state(state_path)
+            if not dry_run
+            else {"replenished": [], "failed_clones": {}, "timed_out_targets": {}}
+        )
+        timeout_map = state_doc.get("timed_out_targets") or {}
+        now_dt = _utc_now()
+        active_timeout_cooldowns = sum(
+            1 for k in timeout_map if _is_in_timeout_cooldown(str(k).lower(), timeout_map, now=now_dt)
+        )
 
         existing_ids: set[str] = set()
         for _prog, t_path in existing_targets:
@@ -805,6 +906,7 @@ class QueueStarvationReplenisher:
             allow_blocked=allow_blocked,
             existing_slugs_or_names=existing_ids,
             failed_cooldown_map=state_doc.get("failed_clones") or {},
+            timeout_cooldown_map=timeout_map,
             rl_state=rl_state,
             offline=offline,
             dry_run=dry_run,
@@ -920,6 +1022,7 @@ class QueueStarvationReplenisher:
             "dry_run": False,
             "free_ram_gb": free_ram,
             "candidates_evaluated": len(candidates),
+            "timed_out_cooldown_active": active_timeout_cooldowns,
             "programs_considered": [p.handle for p in programs[:8]],
             "replenished_count": len(replenished_targets),
             "replenished_targets": replenished_targets,
@@ -932,6 +1035,7 @@ __all__ = [
     "DEFAULT_FAILED_CLONE_COOLDOWN_HOURS",
     "DEFAULT_MAX_REPO_KB",
     "DEFAULT_MIN_FREE_RAM_GB",
+    "DEFAULT_TIMEOUT_COOLDOWN_HOURS",
     "HIGH_VALUE_LANGUAGES",
     "PROGRAM_GITHUB_ORGS",
     "ProgramAllocationScore",
@@ -942,4 +1046,5 @@ __all__ = [
     "compute_hawkes_competing_risks_win_prob",
     "fetch_github_org_recent_repos",
     "rank_programs_for_replenishment",
+    "record_timed_out_target",
 ]

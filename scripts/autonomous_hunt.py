@@ -106,6 +106,8 @@ NON_DRAFT_MD_NAMES: frozenset[str] = frozenset(
         "preflight_checklist.md",
         "private_invitations_inbox.md",
         "quant_opportunity_brief.md",
+        "index.md",
+        "local_drafts_index.md",
     }
 )
 NON_DRAFT_MD_PREFIXES: tuple[str, ...] = (
@@ -121,6 +123,7 @@ NON_DRAFT_PARENT_DIRS: frozenset[str] = frozenset(
         "repos_cache",
         "h1_browser_profile",
         "stride_threat_model",
+        "local_drafts",
         ".git",
     }
 )
@@ -128,6 +131,7 @@ NON_DRAFT_HEADING_PREFIXES: tuple[str, ...] = (
     "# rfchunt daily fresh hunt queue",
     "# rfchunt autonomous hunt summary",
     "# rfchunt ensemble security audit summary",
+    "# rfchunt local triage draft",
     "# hackerone draft quality assurance",
     "# ready to review & click submit",
     "# security audit executive summary",
@@ -1475,6 +1479,45 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 t_res["ported_drafts"] = list(port_res.get("drafts") or [])
                 t_res["duplicates_skipped"] = duplicates_skipped_in_port
 
+            # Stage 3.6: Tier-1 Local Candidate Triage Drafts (strictly local, zero HackerOne API / Signal risk)
+            if not bool(getattr(args, "no_local_drafts", False)):
+                try:
+                    from engine.local_triage_drafter import generate_local_triage_drafts
+
+                    ld_res = generate_local_triage_drafts(
+                        t_out,
+                        local_drafts_dir=out_root / "local_drafts",
+                        program=prog,
+                        repo_name=repo_slug_hint or target_dir.name.replace("__", "/"),
+                        target_dir=target_dir,
+                        cycle_id=cycle_id,
+                        max_drafts_per_target=int(getattr(args, "max_local_drafts_per_target", 8) or 8),
+                        dry_run=False,
+                    )
+                    t_res["local_triage_drafts_created"] = int(ld_res.get("created_count") or 0)
+                    t_res["local_triage_drafts_total"] = int(ld_res.get("total_local_drafts") or 0)
+                    t_res["local_triage_drafts"] = list(ld_res.get("created_drafts") or [])
+                except Exception as exc:  # noqa: BLE001
+                    t_res["local_triage_drafts_error"] = str(exc)[:200]
+
+            timed_out_steps = [st for st in local_steps if st.get("status") == "timeout"]
+            if timed_out_steps:
+                try:
+                    from engine.queue_replenisher import record_timed_out_target
+
+                    to_reason = ",".join(str(st.get("label") or "timeout") for st in timed_out_steps)
+                    cd_res = record_timed_out_target(
+                        out_root,
+                        program=prog,
+                        repo_slug=repo_slug_hint or None,
+                        target_path=target_dir,
+                        reason=to_reason,
+                        dry_run=False,
+                    )
+                    t_res["timeout_cooldown_recorded"] = bool(cd_res.get("recorded"))
+                except Exception:  # noqa: BLE001
+                    t_res["timeout_cooldown_recorded"] = False
+
             if dedup_db is not None:
                 step_failed = any(
                     st.get("status") not in ("ok", "dry_run_planned", "skipped_ineligible", "skipped_already_processed")
@@ -2317,6 +2360,31 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         else {"db_path": str(dedup_db_path), "dry_run": True}
     )
 
+    local_drafts_created_list: list[dict[str, Any]] = []
+    for tr in per_target_results:
+        for ld_item in tr.get("local_triage_drafts") or []:
+            if isinstance(ld_item, dict):
+                local_drafts_created_list.append(ld_item)
+    local_drafts_total = len(local_drafts_created_list)
+    local_manifest_p = out_root / "local_drafts" / "local_drafts_manifest.json"
+    if not args.dry_run and local_manifest_p.is_file():
+        try:
+            _lm = json.loads(local_manifest_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(_lm, dict) and isinstance(_lm.get("drafts"), dict):
+                local_drafts_total = len(_lm["drafts"])
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    local_triage_drafts_summary: dict[str, Any] = {
+        "enabled": not bool(getattr(args, "no_local_drafts", False)),
+        "new_count": len(local_drafts_created_list),
+        "total_count": local_drafts_total,
+        "hackerone_staged": False,
+        "auto_submitted": False,
+        "dir": str(out_root / "local_drafts"),
+        "index_path": str(out_root / "local_drafts" / "INDEX.md"),
+        "new_drafts": local_drafts_created_list,
+    }
+
     summary: dict[str, Any] = {
         "schema": "rfchunt.autonomous_hunt_cycle.v1",
         "cycle_number": cycle_num,
@@ -2351,6 +2419,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "quant_economics": quant_economics_summary,
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
+        "local_triage_drafts": local_triage_drafts_summary,
         "held_signal_recovery_drafts": held_signal_recovery_drafts,
         "signal_recovery_plan": signal_recovery_plan_dict,
         "ready_urls": urls_to_submit,
@@ -2488,6 +2557,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             f"- **Signal Recovery Mode**: `{'ACTIVE' if signal_recovery_plan_dict.get('recovery_active') else 'STANDBY'}` (signal=`{signal_recovery_plan_dict.get('current_signal')}`, picked=`{signal_recovery_plan_dict.get('picked_count', 0)}`, held=`{signal_recovery_plan_dict.get('held_count', 0)}`)",
             f"- **HAR Files Hunted**: discovered=`{har_hunt_summary.get('discovered_count', 0)}`, hunted=`{har_hunt_summary.get('hunted_count', 0)}`, skipped=`{har_hunt_summary.get('skipped_count', 0)}`, findings=`{har_hunt_summary.get('findings_count', 0)}`, drafts=`{har_hunt_summary.get('ported_drafts_count', 0)}`",
             f"- **Queue Starvation & Auto-Replenish**: starved=`{queue_starvation_summary.get('starvation_detected')}`, reason=`{queue_starvation_summary.get('reason')}`, status=`{queue_starvation_summary.get('replenish_status')}`, replenished=`{queue_starvation_summary.get('replenished_count', 0)}`",
+            f"- **Local Triage Drafts (`local_drafts/`, zero H1 staging)**: new=`{local_triage_drafts_summary.get('new_count', 0)}`, total=`{local_triage_drafts_summary.get('total_count', 0)}`, index=`{local_triage_drafts_summary.get('index_path')}`",
             f"- **Quant Economics Brief**: status=`{quant_economics_summary.get('status')}`, oss_top=`{', '.join(quant_economics_summary.get('track_a_top_programs') or []) or 'none'}`, private_har=`{', '.join(quant_economics_summary.get('track_b_private_har_programs') or []) or 'none'}`",
             f"- **Auto Memory Clean**: status=`{memory_reclaim_summary.get('status')}`, rss_reclaimed=`{memory_reclaim_summary.get('reclaimed_rss_mb', 0.0)}MB`, free_ram=`{(memory_reclaim_summary.get('after') or {}).get('free_ram_gb', 'n/a')}GB`, cycle_dirs_pruned=`{memory_reclaim_summary.get('cycle_dirs_pruned', 0)}`",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
@@ -2497,10 +2567,19 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         if per_target_results:
             for tr in per_target_results:
                 md_lines.append(
-                    f"- `{tr['program']}` | `{tr['target']}` | fast-ooda=`{tr.get('fast_ooda_status', tr.get('status'))}` | ensemble=`{tr.get('ensemble_audit_status', 'n/a')}`"
+                    f"- `{tr['program']}` | `{tr['target']}` | fast-ooda=`{tr.get('fast_ooda_status', tr.get('status'))}` | ensemble=`{tr.get('ensemble_audit_status', 'n/a')}` | local_drafts=`{tr.get('local_triage_drafts_created', 0)}`"
                 )
         else:
             md_lines.append("- *(No local repo targets passed; pass `--target <dir>` or `--clone-unlocked`)*")
+        if local_drafts_created_list:
+            md_lines.append("")
+            md_lines.append("## New Local Candidate Triage Drafts (Strictly Local — Zero H1 Staging)")
+            for ld in local_drafts_created_list[:15]:
+                md_lines.append(
+                    f"- **[{ld.get('program')} | {ld.get('severity')} | {ld.get('cwe')}]** "
+                    f"`{ld.get('repo_name')}` — `{ld.get('file_path')}:{ld.get('line')}` "
+                    f"(engines=`{', '.join(ld.get('engines') or ())}`) -> `{Path(str(ld.get('markdown_path') or '')).name}`"
+                )
         md_lines.append("")
         md_lines.append("## HAR Files Hunted")
         har_files_list = list(har_hunt_summary.get("files") or [])
@@ -2636,6 +2715,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-replenish", action="store_true", default=False, help="Automatically detect zero-fresh-work queue starvation and shallow-clone fresh unlocked repos using Hawkes/Gittins ranking (enabled by default in --watch mode).")
     p.add_argument("--no-auto-replenish", action="store_true", default=False, help="Disable automatic queue-starvation detection and fresh-repo auto-replenishment.")
     p.add_argument("--auto-replenish-max", type=int, default=2, help="Max fresh unlocked repositories cloned per starved cycle (1..6, default: 2 for 8 GB RAM safety).")
+    p.add_argument("--no-local-drafts", action="store_true", default=False, help="Disable automatic Tier-1 local Markdown triage drafts (`<out>/local_drafts/`) for corroborated static findings.")
+    p.add_argument("--max-local-drafts-per-target", type=int, default=8, help="Max local candidate triage drafts generated per target repo per cycle (1..25, default: 8).")
     p.add_argument(
         "--browser-hunt",
         action="store_true",
@@ -2782,6 +2863,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if q_starv.get("starvation_detected")
                 else ""
             )
+            ld_sum = summary.get("local_triage_drafts") or {}
+            ld_tag = (
+                f" | local_drafts={ld_sum.get('new_count', 0)}(total={ld_sum.get('total_count', 0)})"
+                if ld_sum.get("enabled", True)
+                else ""
+            )
             print(
                 f"[RFCHunt] Cycle #{cycle_num}{mode_tag} complete | targets={len(summary['targets_audited'])} "
                 f"| steps_planned={len(summary['steps'])} "
@@ -2791,6 +2878,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"| failed_steps={len(summary['failed_steps'])} "
                 f"| modelfusion={'UP' if summary['modelfusion_reachable'] else 'OLLAMA_DIRECT'}"
                 f"{starv_tag}"
+                f"{ld_tag}"
                 f"{mem_tag}"
             )
             for inv in summary["email_sync"].get("new_private_invitations") or []:
