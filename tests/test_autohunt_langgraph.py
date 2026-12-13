@@ -327,3 +327,82 @@ def test_deterministic_anti_fp_verifier_refutes_all_proven_safe_patterns_and_kee
         assert reasons_by_fp[fname] == expected
 
 
+def test_mcp_server_integrates_langgraph_status_repos_cache_reclaim_and_hunt_flags(tmp_path: Path) -> None:
+    import json
+    from mcp_server import TerminatorMCPServer
+
+    rep_root = tmp_path / "reports"
+    ah_root = rep_root / "autonomous_hunt"
+    rc_dir = ah_root / "repos_cache"
+    ld_dir = ah_root / "local_drafts"
+    rc_dir.mkdir(parents=True)
+    ld_dir.mkdir(parents=True)
+    (rc_dir / "IBM__mcp-demo").mkdir()
+    (ah_root / "latest_summary.json").write_text(
+        json.dumps(
+            {
+                "cycle_number": 4,
+                "started_utc": "2026-12-13T22:00:00Z",
+                "finished_utc": "2026-12-13T22:06:00Z",
+                "failed_steps": [],
+                "memory_reclaim": {
+                    "graph_engine": "langgraph",
+                    "free_ram_gb": 4.1,
+                    "rss_reclaimed_mb": 100.5,
+                    "repos_cache_pruned": 2,
+                    "qa_cache_hits": 104,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ld_dir / "local_drafts_manifest.json").write_text(
+        json.dumps({"drafts": {"fp1": {}, "fp2": {}}}), encoding="utf-8"
+    )
+    (ah_root / "private_invitations_inbox.json").write_text(
+        json.dumps({"total_count": 8, "private_invitations": []}), encoding="utf-8"
+    )
+    (ah_root / "draft_qa_cache.json").write_text(
+        json.dumps({"entries": {"a.md": {}, "b.md": {}, "c.md": {}}}), encoding="utf-8"
+    )
+    (ah_root / "replenished_targets.json").write_text(
+        json.dumps({"timed_out_targets": {"aws/big": {}}}), encoding="utf-8"
+    )
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "rfchunt.db"))
+    # 1. Verify schema exposes all new options
+    tools_by_name = {t["name"]: t for t in srv._get_tool_definitions()}
+    ah_props = tools_by_name["run_autonomous_hunt"]["inputSchema"]["properties"]
+    for key in ("folder", "auto_replenish", "auto_replenish_max", "isolate_cycle_process", "force_qa_rescan", "stage_drafts_api"):
+        assert key in ah_props
+    rec_props = tools_by_name["reclaim_runtime_memory"]["inputSchema"]["properties"]
+    for key in ("repos_cache_dir", "prune_repos_cache", "protected_repos"):
+        assert key in rec_props
+
+    # 2. autonomous_24x7_status returns live langgraph_autohunt telemetry
+    st = srv._execute_tool("autonomous_24x7_status", {"output_dir": str(rep_root)})
+    lg = st["langgraph_autohunt"]
+    assert lg["present"] is True
+    assert lg["cycle_number"] == 4
+    assert lg["graph_engine"] == "langgraph"
+    assert lg["local_drafts_total"] == 2
+    assert lg["private_invites_total"] == 8
+    assert lg["qa_cache_entries"] == 3
+    assert lg["timed_out_targets_tracked"] == 1
+    assert lg["repos_cache_count"] == 1
+
+    # 3. reclaim_runtime_memory accepts repos_cache_dir + protected_repos cleanly in dry_run
+    rec = srv._execute_tool(
+        "reclaim_runtime_memory",
+        {
+            "output_dir": str(rep_root),
+            "repos_cache_dir": str(rc_dir),
+            "prune_repos_cache": True,
+            "protected_repos": ["IBM__mcp-demo"],
+            "dry_run": True,
+        },
+    )
+    assert rec["status"] in ("reclaimed", "dry_run", "skipped_in_test", "ok") or "report" in rec
+
+
+

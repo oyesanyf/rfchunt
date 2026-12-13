@@ -909,6 +909,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "targets": {"type": "array", "items": {"type": "string"}, "description": "Optional local repository directories to audit"},
+                "folder": {"type": "string", "description": "Local repository folder alias (appended to targets)"},
                 "repos": {"type": "array", "items": {"type": "string"}, "description": "Optional extra 'owner/repo' slugs"},
                 "program": {"type": "string", "default": "generic"},
                 "sync_public_directory": {"type": "boolean", "default": False},
@@ -932,6 +933,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "force_rescan": {"type": "boolean", "default": False},
                 "no_stage_drafts": {"type": "boolean", "default": False},
                 "stage_drafts_api": {"type": "boolean", "default": False, "description": "Stage QA-verified HIGH/CRITICAL drafts server-side via HackerOne Hacker API v1 report_intents (browser-free, draft-only, zero live submission)"},
+                "auto_replenish": {"type": "boolean", "default": False, "description": "Enable Hawkes/Gittins + attack-surface queue-starvation replenisher"},
+                "auto_replenish_max": {"type": "integer", "default": 2, "description": "Maximum fresh unlocked repos shallow-cloned per starved cycle (1..6)"},
+                "isolate_cycle_process": {"type": "boolean", "default": False, "description": "Run each LangGraph watch cycle inside an isolated short-lived worker subprocess for full OS heap reclamation"},
+                "force_qa_rescan": {"type": "boolean", "default": False, "description": "Bypass SHA-256 unchanged-draft QA cache (draft_qa_cache.json) and re-evaluate all legacy drafts"},
                 "dry_run": {"type": "boolean", "default": True},
                 "model": {"type": "string"},
             },
@@ -1590,7 +1595,18 @@ class BugBountyMCPServer:
                 swarm_argv.append("--no-stage-drafts")
             if _coerce_strict_bool(args.get("stage_drafts_api", False)):
                 swarm_argv.append("--stage-drafts-api")
-            for t in args.get("targets") or []:
+            if _coerce_strict_bool(args.get("auto_replenish", False)):
+                swarm_argv.append("--auto-replenish")
+            if args.get("auto_replenish_max") is not None and int(args["auto_replenish_max"]) != 2:
+                swarm_argv.extend(["--auto-replenish-max", str(max(1, min(6, int(args["auto_replenish_max"]))))])
+            if _coerce_strict_bool(args.get("isolate_cycle_process", False)):
+                swarm_argv.append("--isolate-cycle-process")
+            if _coerce_strict_bool(args.get("force_qa_rescan", False)):
+                swarm_argv.append("--force-qa-rescan")
+            raw_targets = list(args.get("targets") or [])
+            if args.get("folder"):
+                raw_targets.append(str(args["folder"]).strip())
+            for t in raw_targets:
                 t_s = str(t).strip()
                 if t_s:
                     if t_s.startswith("-"):

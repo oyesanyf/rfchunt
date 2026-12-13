@@ -2489,6 +2489,9 @@ class TerminatorMCPServer:
                         "entering_cooldown": {"type": "boolean", "default": False},
                         "force_unload_ollama": {"type": "boolean", "default": False},
                         "output_dir": {"type": "string", "default": "reports"},
+                        "repos_cache_dir": {"type": "string", "description": "Optional repos_cache directory to LRU-prune using adaptive tier limits (defaults to <output_dir>/autonomous_hunt/repos_cache when present)"},
+                        "prune_repos_cache": {"type": "boolean", "default": True, "description": "Enable fail-closed LRU pruning of old cloned repositories in repos_cache_dir"},
+                        "protected_repos": {"type": "array", "items": {"type": "string"}, "description": "Repo directory names or slugs to protect from repos_cache LRU eviction"},
                         "dry_run": {"type": "boolean", "default": False},
                     },
                 },
@@ -2554,6 +2557,7 @@ class TerminatorMCPServer:
                     "type": "object",
                     "properties": {
                         "targets": {"type": "array", "items": {"type": "string"}},
+                        "folder": {"type": "string", "description": "Local repository folder alias (appended to targets)"},
                         "repos": {"type": "array", "items": {"type": "string"}},
                         "program": {"type": "string", "default": "generic"},
                         "sync_public_directory": {"type": "boolean", "default": False},
@@ -2576,6 +2580,11 @@ class TerminatorMCPServer:
                         "dedup_db": {"type": "string"},
                         "force_rescan": {"type": "boolean", "default": False},
                         "no_stage_drafts": {"type": "boolean", "default": False},
+                        "stage_drafts_api": {"type": "boolean", "default": False, "description": "Stage QA-verified HIGH/CRITICAL drafts server-side via HackerOne Hacker API v1 report_intents (draft-only, zero auto-submit)"},
+                        "auto_replenish": {"type": "boolean", "default": False, "description": "Enable Hawkes/Gittins + attack-surface queue-starvation replenisher"},
+                        "auto_replenish_max": {"type": "integer", "default": 2, "description": "Maximum fresh unlocked repos shallow-cloned per starved cycle (1..6)"},
+                        "isolate_cycle_process": {"type": "boolean", "default": False, "description": "Run each LangGraph watch cycle inside an isolated short-lived worker subprocess for full OS heap reclamation"},
+                        "force_qa_rescan": {"type": "boolean", "default": False, "description": "Bypass SHA-256 unchanged-draft QA cache (draft_qa_cache.json) and re-evaluate all legacy drafts"},
                         "dry_run": {"type": "boolean", "default": True},
                         "model": {"type": "string"},
                         "workspace_root": {"type": "string"},
@@ -6134,7 +6143,69 @@ class TerminatorMCPServer:
                 memory_tier=mem_tier,
                 progress_to_stderr=True,
             )
-            return {"daemon_managed_by_mcp": False, **Autonomous24x7Hunter(cfg).get_status()}
+            status_payload = {"daemon_managed_by_mcp": False, **Autonomous24x7Hunter(cfg).get_status()}
+            # Attach read-only live telemetry from the 24/7 isolated LangGraph AutoHunt output directory
+            ah_root = out_base / "autonomous_hunt"
+            lg_summary: Dict[str, Any] = {"output_dir": str(ah_root), "present": ah_root.is_dir()}
+            if ah_root.is_dir():
+                latest_json = ah_root / "latest_summary.json"
+                if latest_json.is_file():
+                    try:
+                        lj = json.loads(latest_json.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(lj, dict):
+                            lg_summary["cycle_number"] = lj.get("cycle_number")
+                            lg_summary["started_utc"] = lj.get("started_utc")
+                            lg_summary["finished_utc"] = lj.get("finished_utc")
+                            lg_summary["failed_steps"] = lj.get("failed_steps") or []
+                            mem_blk = lj.get("memory_reclaim") or {}
+                            if isinstance(mem_blk, dict):
+                                lg_summary["graph_engine"] = mem_blk.get("graph_engine") or (lj.get("langgraph") or {}).get("engine")
+                                lg_summary["free_ram_gb"] = mem_blk.get("free_ram_gb")
+                                lg_summary["rss_reclaimed_mb"] = mem_blk.get("rss_reclaimed_mb")
+                                lg_summary["repos_cache_pruned"] = mem_blk.get("repos_cache_pruned")
+                                lg_summary["qa_cache_hits"] = mem_blk.get("qa_cache_hits")
+                    except (OSError, ValueError):
+                        pass
+                manifest_p = ah_root / "local_drafts" / "local_drafts_manifest.json"
+                if manifest_p.is_file():
+                    try:
+                        md = json.loads(manifest_p.read_text(encoding="utf-8", errors="replace"))
+                        lg_summary["local_drafts_total"] = len(md.get("drafts") or {}) if isinstance(md, dict) else 0
+                    except (OSError, ValueError):
+                        pass
+                inv_p = ah_root / "private_invitations_inbox.json"
+                if inv_p.is_file():
+                    try:
+                        invd = json.loads(inv_p.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(invd, dict):
+                            lg_summary["private_invites_total"] = int(invd.get("total_count") or len(invd.get("private_invitations") or []))
+                    except (OSError, ValueError):
+                        pass
+                qa_cache_p = ah_root / "draft_qa_cache.json"
+                if qa_cache_p.is_file():
+                    try:
+                        qcd = json.loads(qa_cache_p.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(qcd, dict):
+                            lg_summary["qa_cache_entries"] = len(qcd.get("entries") or {})
+                    except (OSError, ValueError):
+                        pass
+                rep_p = ah_root / "replenished_targets.json"
+                if rep_p.is_file():
+                    try:
+                        rpd = json.loads(rep_p.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(rpd, dict):
+                            lg_summary["timed_out_targets_tracked"] = len(rpd.get("timed_out_targets") or {})
+                    except (OSError, ValueError):
+                        pass
+                rc_dir = ah_root / "repos_cache"
+                if rc_dir.is_dir():
+                    try:
+                        rc_entries = [p for p in rc_dir.iterdir() if p.is_dir() and not p.is_symlink()]
+                        lg_summary["repos_cache_count"] = len(rc_entries)
+                    except OSError:
+                        pass
+            status_payload["langgraph_autohunt"] = lg_summary
+            return status_payload
 
         elif name == "reclaim_runtime_memory":
             self._reject_shell_execution(args)
@@ -6147,7 +6218,27 @@ class TerminatorMCPServer:
             force_unload = bool(self._parse_strict_bool(args, "force_unload_ollama", False))
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             dry_run = bool(self._parse_strict_bool(args, "dry_run", False))
+            prune_rc = bool(self._parse_strict_bool(args, "prune_repos_cache", True))
+            raw_rc_dir = self._parse_strict_str(args, "repos_cache_dir", "", allow_empty=True) or ""
+            protected_repos = [
+                str(x).strip() for x in (args.get("protected_repos") or []) if str(x).strip()
+            ]
             out_base = self._resolve_reports_base(out_dir)
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            resolved_rc_dir: Optional[Path] = None
+            if prune_rc:
+                if raw_rc_dir:
+                    resolved_rc_dir = Path(
+                        self._validate_mcp_output_dir(
+                            raw_rc_dir,
+                            workspace_root=explicit_ws_root,
+                            enforce_explicit_ws=(explicit_ws_root is not None),
+                        )
+                    )
+                else:
+                    default_rc = out_base / "autonomous_hunt" / "repos_cache"
+                    if default_rc.is_dir():
+                        resolved_rc_dir = default_rc
             reclaimer = MemoryReclaimer(
                 tier_override=mem_tier,
                 ollama_unload_policy=unload_pol,
@@ -6155,14 +6246,18 @@ class TerminatorMCPServer:
                     self.db_path,
                     out_base / "hackerone" / "hackerone_tickets.db",
                     out_base / "autonomous_24x7" / "autonomous_24x7.db",
+                    out_base / "autonomous_hunt" / "hunt_state.sqlite3",
+                    out_base / "autonomous_hunt" / "blackboard.sqlite3",
                 ),
                 har_dir=(out_base / "autonomous_24x7" / "captured_hars"),
                 cycle_output_dir=(out_base / "autonomous_24x7"),
+                repos_cache_dir=resolved_rc_dir,
             )
             rep = reclaimer.reclaim(
                 reason=reason,
                 entering_cooldown=entering_cd,
                 force_unload_ollama=force_unload,
+                protected_repo_paths=protected_repos,
                 dry_run=dry_run,
             ).to_dict()
             return {
@@ -6281,17 +6376,25 @@ class TerminatorMCPServer:
                         self._validate_mcp_scan_path(str(dp), workspace_root=explicit_ws_root, allow_directory=False)
                         for dp in forwarded_args["diagram_paths"]
                     ]
-            if name == "run_autonomous_hunt" and forwarded_args.get("targets"):
-                validated_targets: List[str] = []
-                for raw_t in forwarded_args["targets"]:
-                    validated_targets.append(
-                        self._validate_mcp_scan_path(
-                            str(raw_t),
-                            workspace_root=explicit_ws_root,
-                            allow_directory=True,
-                        )
+            if name == "run_autonomous_hunt":
+                if forwarded_args.get("folder"):
+                    validated_folder = self._validate_mcp_scan_path(
+                        str(forwarded_args["folder"]),
+                        workspace_root=explicit_ws_root,
+                        allow_directory=True,
                     )
-                forwarded_args["targets"] = validated_targets
+                    forwarded_args["folder"] = validated_folder
+                if forwarded_args.get("targets"):
+                    validated_targets: List[str] = []
+                    for raw_t in forwarded_args["targets"]:
+                        validated_targets.append(
+                            self._validate_mcp_scan_path(
+                                str(raw_t),
+                                workspace_root=explicit_ws_root,
+                                allow_directory=True,
+                            )
+                        )
+                    forwarded_args["targets"] = validated_targets
             elif name == "run_fast_ooda":
                 raw_t = self._parse_strict_str(args, "target", ".", allow_empty=False) or "."
                 forwarded_args["target"] = self._validate_mcp_scan_path(
@@ -6430,17 +6533,25 @@ class TerminatorMCPServer:
                         self._validate_mcp_scan_path(str(dp), workspace_root=explicit_ws_root, allow_directory=False)
                         for dp in forwarded_args["diagram_paths"]
                     ]
-            if name == "run_autonomous_hunt" and forwarded_args.get("targets"):
-                validated_targets: List[str] = []
-                for raw_t in forwarded_args["targets"]:
-                    validated_targets.append(
-                        self._validate_mcp_scan_path(
-                            str(raw_t),
-                            workspace_root=explicit_ws_root,
-                            allow_directory=True,
-                        )
+            if name == "run_autonomous_hunt":
+                if forwarded_args.get("folder"):
+                    validated_folder = self._validate_mcp_scan_path(
+                        str(forwarded_args["folder"]),
+                        workspace_root=explicit_ws_root,
+                        allow_directory=True,
                     )
-                forwarded_args["targets"] = validated_targets
+                    forwarded_args["folder"] = validated_folder
+                if forwarded_args.get("targets"):
+                    validated_targets: List[str] = []
+                    for raw_t in forwarded_args["targets"]:
+                        validated_targets.append(
+                            self._validate_mcp_scan_path(
+                                str(raw_t),
+                                workspace_root=explicit_ws_root,
+                                allow_directory=True,
+                            )
+                        )
+                    forwarded_args["targets"] = validated_targets
             elif name == "run_fast_ooda":
                 raw_t = self._parse_strict_str(args, "target", ".", allow_empty=False) or "."
                 forwarded_args["target"] = self._validate_mcp_scan_path(

@@ -109,6 +109,12 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
         argv.append("--no-auto-replenish")
     if getattr(ns, "auto_replenish_max", None) is not None and int(ns.auto_replenish_max) != 2:
         argv.extend(["--auto-replenish-max", str(max(1, min(6, int(ns.auto_replenish_max))))])
+    if getattr(ns, "isolate_cycle_process", False):
+        argv.append("--isolate-cycle-process")
+    if getattr(ns, "no_isolate_cycle_process", False):
+        argv.append("--no-isolate-cycle-process")
+    if getattr(ns, "force_qa_rescan", False):
+        argv.append("--force-qa-rescan")
 
     explicit_clone = bool(getattr(ns, "clone_unlocked", False)) or any(
         str(c or "").strip() == "__AUTO_UNLOCKED__" for c in (getattr(ns, "clone_specs", None) or [])
@@ -313,6 +319,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-replenish", action="store_true", default=False, help="Automatically detect zero-fresh-work queue starvation and shallow-clone fresh unlocked repos via Hawkes/Gittins ranking.")
     p.add_argument("--no-auto-replenish", action="store_true", default=False, help="Disable automatic queue-starvation detection and fresh-repo auto-replenishment.")
     p.add_argument("--auto-replenish-max", type=int, default=2, help="Max fresh unlocked repositories cloned per starved cycle (1..6, default: 2).")
+    p.add_argument("--isolate-cycle-process", action="store_true", default=False, help="Spawn each --watch LangGraph cycle inside an isolated subprocess for full OS heap reclamation.")
+    p.add_argument("--no-isolate-cycle-process", action="store_true", default=False, help="Run --watch cycles in-process instead of isolated worker subprocesses.")
+    p.add_argument("--force-qa-rescan", action="store_true", default=False, help="Bypass SHA-256 unchanged-draft QA cache (`draft_qa_cache.json`) and re-evaluate all legacy drafts.")
     p.add_argument("--headless-only", action="store_true", default=False, help="Do not open browser, stage drafts, or launch Chrome; write READY_TO_CLICK_SUBMIT.md only.")
     p.add_argument("--model", default=None, help="Explicit abliterated Ollama model override.")
     p.add_argument("--out", default="out/autonomous_hunt", help="Output directory (default: out/autonomous_hunt).")

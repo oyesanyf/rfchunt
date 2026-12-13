@@ -4479,6 +4479,12 @@ def build_autonomous_hunt_argv(args, raw_argv: Optional[List[str]] = None) -> Li
         hunt_argv.append("--no-auto-replenish")
     if getattr(args, "auto_replenish_max", None) is not None and int(args.auto_replenish_max) != 2:
         hunt_argv.extend(["--auto-replenish-max", str(max(1, min(6, int(args.auto_replenish_max))))])
+    if getattr(args, "isolate_cycle_process", False):
+        hunt_argv.append("--isolate-cycle-process")
+    if getattr(args, "no_isolate_cycle_process", False):
+        hunt_argv.append("--no-isolate-cycle-process")
+    if getattr(args, "force_qa_rescan", False):
+        hunt_argv.append("--force-qa-rescan")
     _clone_specs = list(getattr(args, "clone_specs", None) or [])
     if _clone_specs:
         from engine.repo_cloner import split_clone_specs
