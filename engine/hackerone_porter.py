@@ -2675,19 +2675,40 @@ class HackerOneApiClient:
         self,
         team_handle: str,
         *,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        severity_rating: Optional[str] = None,
+        weakness_id: Optional[int] = None,
+        structured_scope_id: Optional[int] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
         Creates a new server-side HackerOne Draft (`POST /v1/hackers/report_intents`).
-        Never submits a live report to triage.
+        Includes required `description` (and optional `title`/`severity_rating`/IDs) per
+        HackerOne Hacker API v1 schema. Never submits a live report to triage.
         """
         clean_handle = validate_hackerone_handle(team_handle)
+        attrs: Dict[str, Any] = {
+            "team_handle": clean_handle,
+            "description": (
+                str(description).strip()
+                if description and str(description).strip()
+                else "Draft vulnerability report staged by RFCHunt (pending review)."
+            ),
+        }
+        if title and str(title).strip():
+            attrs["title"] = str(title).strip()
+        if severity_rating and str(severity_rating).strip():
+            attrs["severity_rating"] = str(severity_rating).strip().lower()
+        if weakness_id is not None:
+            attrs["weakness_id"] = int(weakness_id)
+        if structured_scope_id is not None:
+            attrs["structured_scope_id"] = int(structured_scope_id)
+
         payload: Dict[str, Any] = {
             "data": {
                 "type": "report-intent",
-                "attributes": {
-                    "team_handle": clean_handle,
-                },
+                "attributes": attrs,
             }
         }
         if dry_run:
@@ -2904,14 +2925,8 @@ class HackerOneApiClient:
         weakness_id = self.resolve_weakness_id(clean_handle, draft.weakness_cwe) if resolve_ids else None
         scope_id = self.resolve_structured_scope_id(clean_handle, draft.asset_identifier) if resolve_ids else None
 
-        created = self.create_report_intent(clean_handle, dry_run=False)
-        created_data = created.get("data") if isinstance(created.get("data"), dict) else created
-        intent_id = str((created_data or {}).get("id") or "").strip()
-        if not intent_id or not intent_id.isdigit():
-            raise RuntimeError(f"HackerOne API create_report_intent returned no numeric id: {created}")
-
-        self.update_report_intent(
-            intent_id,
+        created = self.create_report_intent(
+            clean_handle,
             title=draft.title,
             description=full_description,
             severity_rating=sev_norm,
@@ -2919,6 +2934,24 @@ class HackerOneApiClient:
             structured_scope_id=scope_id,
             dry_run=False,
         )
+        created_data = created.get("data") if isinstance(created.get("data"), dict) else created
+        intent_id = str((created_data or {}).get("id") or "").strip()
+        if not intent_id or not intent_id.isdigit():
+            raise RuntimeError(f"HackerOne API create_report_intent returned no numeric id: {created}")
+
+        try:
+            self.update_report_intent(
+                intent_id,
+                title=draft.title,
+                description=full_description,
+                severity_rating=sev_norm,
+                weakness_id=weakness_id,
+                structured_scope_id=scope_id,
+                dry_run=False,
+            )
+        except urllib.error.HTTPError:
+            # POST already persisted title/description/severity/IDs on HackerOne v1; ignore non-fatal PATCH mismatch
+            pass
 
         uploaded_attachments: List[str] = []
         for att in attachments:
