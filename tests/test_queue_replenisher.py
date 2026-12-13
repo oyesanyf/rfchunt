@@ -125,6 +125,18 @@ def test_gittins_program_ranking_respects_signal_recovery_and_eligibility(tmp_pa
     assert handles[0] == "ibm"  # Proven +7 Signal builder ranked first during recovery
     assert "circle-bbp" in handles
 
+    # Single-repo scope URLs must NOT expand to org-wide wildcards unless explicitly `github.com/<org>/*`
+    db.upsert(
+        "single_repo_prog",
+        "UNLOCKED",
+        is_vdp=True,
+        scope_summary="In scope: https://github.com/exampleorg/only-this-repo",
+        in_scope_repos=["https://github.com/exampleorg/only-this-repo"],
+    )
+    ranked_single = rank_programs_for_replenishment(eligibility_db=db, signal_score=0.33, rl_state=rl_state)
+    single_row = next(p for p in ranked_single if p.handle == "single_repo_prog")
+    assert single_row.github_orgs == ()
+
 
 def test_queue_replenisher_discovers_filters_processed_respects_ram_and_dry_run(tmp_path: Path) -> None:
     elig_p = tmp_path / "elig.sqlite3"

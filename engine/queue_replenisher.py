@@ -94,7 +94,9 @@ _DOCS_ONLY_LANGUAGES: frozenset[str] = frozenset(
     {"markdown", "html", "css", "scss", "tex", "roff", "jupyter notebook", "mustache", "mdx"}
 )
 _GH_REPO_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", re.IGNORECASE)
-_GH_ORG_WILDCARD_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+)(?:/\*)?(?:\s|$|[,;)])", re.IGNORECASE)
+# Require an explicit `/*` org wildcard so single-repo scopes like `github.com/rails/rails`
+# never expand into unrelated org repositories.
+_GH_ORG_WILDCARD_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+)/\*(?:\s|$|[,;)])", re.IGNORECASE)
 
 
 def _utc_now() -> datetime:

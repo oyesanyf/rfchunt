@@ -719,6 +719,20 @@ class Lean4FormalVerifier:
                 continue
 
             if allow_native and lean_bin is not None:
+                # Lake multi-module wrappers (`import RFCHunt` / `import PaperLib`) require `lake build`
+                # `.olean` search paths and are not standalone `lean.exe` targets.
+                if re.search(r"^\s*(?:public\s+|private\s+)?import\s+(?:RFCHunt|PaperLib)\b", stripped, re.MULTILINE):
+                    module_results.append({
+                        "file": str(lf),
+                        "name": lf.name,
+                        "theorems": theorems,
+                        "theorem_count": len(theorems),
+                        "has_sorry": False,
+                        "machine_checked": False,
+                        "status": "SKIPPED_LAKE_WRAPPER_STANDALONE",
+                        "elapsed_ms": round((time.monotonic() - t_mod) * 1000, 2),
+                    })
+                    continue
                 lf_abs = lf.resolve()
                 proc = _run_quiet(
                     [
