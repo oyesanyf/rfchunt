@@ -2205,6 +2205,41 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "steps": steps,
     }
 
+    # Stage 6: Automatic Adaptive Memory Reclamation (GC, Win32 working-set trim,
+    # SQLite WAL shrink, Ollama eviction on constrained hosts, old cycle-dir pruning)
+    memory_reclaim_summary: dict[str, Any] = {"status": "disabled"}
+    if not bool(getattr(args, "no_auto_reclaim_memory", False)):
+        try:
+            from engine.memory_reclaimer import MemoryReclaimer
+
+            sql_paths = [
+                p
+                for p in (
+                    blackboard_db,
+                    dedup_db_path,
+                    out_root / "draft_submit_tracker.sqlite3",
+                    RFCHUNT_ROOT / "reports" / "hackerone" / "hackerone_tickets.db",
+                    RFCHUNT_ROOT / "reports" / "ensemble_hunt" / "program_eligibility.sqlite3",
+                )
+                if p is not None and Path(p).is_file()
+            ]
+            reclaimer = MemoryReclaimer(
+                ollama_endpoint=ollama_endpoint,
+                sqlite_paths=sql_paths,
+                cycle_output_dir=out_root if (not args.dry_run and not getattr(args, "embedded", False)) else None,
+            )
+            rep = reclaimer.reclaim(
+                reason=f"autonomous_hunt_cycle_{cycle_num}",
+                entering_cooldown=bool(getattr(args, "watch", False)),
+                sqlite_paths=sql_paths,
+                cycle_output_dir=out_root if (not args.dry_run and not getattr(args, "embedded", False)) else None,
+                dry_run=bool(args.dry_run),
+            )
+            memory_reclaim_summary = rep.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            memory_reclaim_summary = {"status": f"reclaim_error:{exc}"}
+    summary["memory_reclaim"] = memory_reclaim_summary
+
     if not args.dry_run:
         out_root.mkdir(parents=True, exist_ok=True)
         (cycle_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -2282,6 +2317,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             f"- **Safety Violations Detected**: `{len(draft_violations)}` (critical: `{len(critical_violations)}`)",
             f"- **Signal Recovery Mode**: `{'ACTIVE' if signal_recovery_plan_dict.get('recovery_active') else 'STANDBY'}` (signal=`{signal_recovery_plan_dict.get('current_signal')}`, picked=`{signal_recovery_plan_dict.get('picked_count', 0)}`, held=`{signal_recovery_plan_dict.get('held_count', 0)}`)",
             f"- **HAR Files Hunted**: discovered=`{har_hunt_summary.get('discovered_count', 0)}`, hunted=`{har_hunt_summary.get('hunted_count', 0)}`, skipped=`{har_hunt_summary.get('skipped_count', 0)}`, findings=`{har_hunt_summary.get('findings_count', 0)}`, drafts=`{har_hunt_summary.get('ported_drafts_count', 0)}`",
+            f"- **Auto Memory Clean**: status=`{memory_reclaim_summary.get('status')}`, rss_reclaimed=`{memory_reclaim_summary.get('reclaimed_rss_mb', 0.0)}MB`, free_ram=`{(memory_reclaim_summary.get('after') or {}).get('free_ram_gb', 'n/a')}GB`, cycle_dirs_pruned=`{memory_reclaim_summary.get('cycle_dirs_pruned', 0)}`",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
             "",
             "## Targets Audited",
@@ -2424,6 +2460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-qa-drafts", action="store_true", default=False)
     p.add_argument("--skip-check-drafts", action="store_true", default=False)
     p.add_argument("--skip-email-sync", action="store_true", default=False, help="Skip periodic read-only Gmail private-invite & HackerOne RL sync.")
+    p.add_argument("--no-auto-reclaim-memory", action="store_true", default=False, help="Disable automatic per-cycle MemoryReclaimer cleanup (GC, OS heap trim, SQLite shrink, Ollama eviction, cycle dir pruning).")
     p.add_argument(
         "--browser-hunt",
         action="store_true",
@@ -2562,6 +2599,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(summary, indent=2))
         else:
             mode_tag = " [DRY-RUN]" if summary.get("dry_run") else ""
+            mem_after_gb = ((summary.get("memory_reclaim") or {}).get("after") or {}).get("free_ram_gb")
+            mem_tag = f" | free_ram={mem_after_gb}GB" if mem_after_gb is not None else ""
             print(
                 f"[RFCHunt] Cycle #{cycle_num}{mode_tag} complete | targets={len(summary['targets_audited'])} "
                 f"| steps_planned={len(summary['steps'])} "
@@ -2570,6 +2609,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"| safety_violations={summary['safety_violations_count']} "
                 f"| failed_steps={len(summary['failed_steps'])} "
                 f"| modelfusion={'UP' if summary['modelfusion_reachable'] else 'OLLAMA_DIRECT'}"
+                f"{mem_tag}"
             )
             for inv in summary["email_sync"].get("new_private_invitations") or []:
                 print(

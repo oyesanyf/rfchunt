@@ -1475,5 +1475,12 @@ def test_har_discovery_host_attribution_and_autohunt_stage3b(tmp_path: Path) -> 
     res3 = execute_hunt_cycle(ah_parser.parse_args(base_args), cycle_num=3)
     assert res3["har_hunt"]["hunted_count"] == 1
     assert res3["har_hunt"]["skipped_count"] == 0
+    assert res3["memory_reclaim"]["status"] in ("reclaimed", "dry_run")
+    assert "Auto Memory Clean" in (out_dir / "latest_summary.md").read_text(encoding="utf-8")
+
+    # Opt-out flag `--no-auto-reclaim-memory` disables Stage 6 reclaim cleanly
+    res4 = execute_hunt_cycle(ah_parser.parse_args([*base_args, "--no-auto-reclaim-memory"]), cycle_num=4)
+    assert res4["memory_reclaim"]["status"] == "disabled"
+
 
 
