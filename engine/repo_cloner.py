@@ -150,6 +150,11 @@ def _git_subprocess_env() -> Dict[str, str]:
     return env
 
 
+def _git_longpath_args() -> list[str]:
+    """Returns Windows-safe git config flags preventing 260-char MAX_PATH clone failures."""
+    return ["-c", "core.longpaths=true"] if os.name == "nt" else []
+
+
 def clone_or_update_repo(
     spec_or_raw: CloneSpec | str,
     cache_root: str | Path,
@@ -164,7 +169,7 @@ def clone_or_update_repo(
     Shallow-clones (`--depth 1`) or updates a validated `CloneSpec` inside `cache_root`.
 
     - Always executes `git` with `shell=False`, `CREATE_NO_WINDOW`, `stdin=subprocess.DEVNULL`,
-      and `--` argument termination.
+      `-c core.longpaths=true` on Windows, and `--` argument termination.
     - When `dry_run=True`, performs zero network or filesystem writes.
     - When `offline=True` (or `RFCHUNT_OFFLINE=1`), returns an existing local cache clone if
       available or fails closed cleanly without attempting network I/O.
@@ -201,12 +206,13 @@ def clone_or_update_repo(
     root.mkdir(parents=True, exist_ok=True)
     win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     env = _git_subprocess_env()
+    lp_args = _git_longpath_args()
     effective_url = str(clone_url_override) if clone_url_override is not None else spec.https_url
 
     try:
         if (dest / ".git").exists():
             p_fetch = subprocess.run(
-                ["git", "-C", str(dest), "fetch", "--depth", "1", "origin"],
+                ["git", *lp_args, "-C", str(dest), "fetch", "--depth", "1", "origin"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -225,7 +231,7 @@ def clone_or_update_repo(
                     error=(p_fetch.stderr or p_fetch.stdout or f"git fetch exit {p_fetch.returncode}").strip()[:300],
                 )
             subprocess.run(
-                ["git", "-C", str(dest), "reset", "--hard", "FETCH_HEAD"],
+                ["git", *lp_args, "-C", str(dest), "reset", "--hard", "FETCH_HEAD"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -239,7 +245,7 @@ def clone_or_update_repo(
             return CloneResult(status="updated", spec=spec, local_path=str(dest))
 
         p_clone = subprocess.run(
-            ["git", "clone", "--depth", "1", "--single-branch", "--", effective_url, str(dest)],
+            ["git", *lp_args, "clone", "--depth", "1", "--single-branch", "--", effective_url, str(dest)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

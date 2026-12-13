@@ -103,6 +103,12 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
             argv.extend(["--har-dir", str(hd).strip()])
     if getattr(ns, "skip_har_hunt", False):
         argv.append("--skip-har-hunt")
+    if getattr(ns, "auto_replenish", False):
+        argv.append("--auto-replenish")
+    if getattr(ns, "no_auto_replenish", False):
+        argv.append("--no-auto-replenish")
+    if getattr(ns, "auto_replenish_max", None) is not None and int(ns.auto_replenish_max) != 2:
+        argv.extend(["--auto-replenish-max", str(max(1, min(6, int(ns.auto_replenish_max))))])
 
     explicit_clone = bool(getattr(ns, "clone_unlocked", False)) or any(
         str(c or "").strip() == "__AUTO_UNLOCKED__" for c in (getattr(ns, "clone_specs", None) or [])
@@ -304,6 +310,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--har", "--har-path", dest="har_files", action="append", default=[], help="Local `.har` capture file to threat-hunt alongside repos (accepts `file.har` or `program=file.har`, repeatable).")
     p.add_argument("--har-dir", "--har-watch-dir", dest="har_dirs", action="append", default=[], help="Directory watched for `.har` capture files each cycle (repeatable; defaults also scan `reports/har` and workspace parent).")
     p.add_argument("--skip-har-hunt", action="store_true", default=False, help="Skip `.har` file discovery and threat hunting.")
+    p.add_argument("--auto-replenish", action="store_true", default=False, help="Automatically detect zero-fresh-work queue starvation and shallow-clone fresh unlocked repos via Hawkes/Gittins ranking.")
+    p.add_argument("--no-auto-replenish", action="store_true", default=False, help="Disable automatic queue-starvation detection and fresh-repo auto-replenishment.")
+    p.add_argument("--auto-replenish-max", type=int, default=2, help="Max fresh unlocked repositories cloned per starved cycle (1..6, default: 2).")
     p.add_argument("--headless-only", action="store_true", default=False, help="Do not open browser, stage drafts, or launch Chrome; write READY_TO_CLICK_SUBMIT.md only.")
     p.add_argument("--model", default=None, help="Explicit abliterated Ollama model override.")
     p.add_argument("--out", default="out/autonomous_hunt", help="Output directory (default: out/autonomous_hunt).")

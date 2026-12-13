@@ -1,0 +1,943 @@
+"""
+RFCHunt Self-Healing Queue-Starvation Detector & Hawkes/Gittins Target Replenisher
+(`engine/queue_replenisher.py`).
+==================================================================================
+
+Eliminates idle zero-work `--watch` cycles when every configured target is either
+`skipped_already_processed` (unchanged commit SHA in `HuntDedupDB`) or
+`skipped_ineligible` (Signal-locked or paused in `ProgramEligibilityDB`).
+
+Mathematical & Statistical Methods:
+  1. **Hawkes Self-Exciting Commit Intensity + Competing-Risks First-to-Report Race**:
+       crowd_rate = base * (1 + stars)^0.65 * (1 + watchers)^0.25 * tier_factor
+       lambda_hawkes(dt) = mu + alpha * recent_pushes * exp(-beta * dt)
+       P_win(r, dt) = exp(-crowd_rate * dt) * lambda_hawkes / (lambda_hawkes + crowd_rate)
+     Mathematically favors freshly-pushed, low-competition unlocked repositories
+     (e.g. 2-star IBM / Circle repos) over heavily scanned public monorepos to
+     dramatically cut HackerOne duplicate collisions.
+  2. **Signal-Aware Gittins / UCB Program Allocation**:
+     Combines empirical Bayes Beta-Bernoulli posteriors from `gmail_h1_rl_state.json`
+     with live HackerOne Signal regime (`signal < 1.0` prioritizes proven +7 Signal
+     builders like `ibm` + unlocked low-competition VDPs/paid OSS; `signal >= 1.0`
+     shifts weight toward high-bounty paid `SOURCE_CODE` programs).
+  3. **Fail-Closed Safety & 8 GB RAM Discipline**:
+     - Enforces `ProgramEligibilityDB` unlock checks & `roe_automated_prohibited=False`.
+     - Caps repo size (`max_repo_kb=40960`, ~40 MB) and live free RAM floor (`>= 1.2 GB`).
+     - Clones exclusively via fail-closed `engine/repo_cloner.py` (HTTPS-only allowlist,
+       `shell=False`, `CREATE_NO_WINDOW`, Windows `-c core.longpaths=true`).
+     - Zero network/disk writes under `dry_run=True` or `RFCHUNT_OFFLINE=1`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime, timedelta
+import json
+import math
+import os
+from pathlib import Path
+import re
+from typing import Any, Callable, Mapping, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from engine.program_eligibility_db import (
+    ProgramEligibilityDB,
+    ProgramEligibilityRecord,
+    load_gmail_h1_rl_state,
+    parse_scope_prose_metadata,
+    resolve_eligibility_db_path,
+)
+from engine.repo_cloner import CloneResult, clone_or_update_repo, parse_clone_spec
+
+GITHUB_API_BASE = "https://api.github.com"
+DEFAULT_MAX_REPO_KB = 40960  # ~40 MB GitHub API size cap for 8 GB RAM host safety
+DEFAULT_MIN_FREE_RAM_GB = 1.2
+DEFAULT_FAILED_CLONE_COOLDOWN_HOURS = 24.0
+
+# Known unlocked org-wide open-source scopes (all public read-only GitHub orgs)
+PROGRAM_GITHUB_ORGS: dict[str, tuple[str, ...]] = {
+    "ibm": ("IBM", "IBM-Cloud"),
+    "circle-bbp": ("circlefin",),
+    "aws_vdp": ("aws", "awslabs"),
+    "chia_network": ("Chia-Network",),
+    "cloudflare": ("cloudflare",),
+    "okg": ("okx",),
+    "slack": ("slackhq",),
+}
+
+# Security-relevant programming languages prioritized over docs-only repositories
+HIGH_VALUE_LANGUAGES: dict[str, float] = {
+    "solidity": 1.00,
+    "rust": 0.96,
+    "go": 0.94,
+    "python": 0.92,
+    "typescript": 0.90,
+    "javascript": 0.86,
+    "c": 0.95,
+    "c++": 0.95,
+    "java": 0.88,
+    "kotlin": 0.86,
+    "c#": 0.86,
+    "ruby": 0.84,
+    "php": 0.84,
+    "swift": 0.82,
+    "move": 0.96,
+    "cairo": 0.96,
+    "zig": 0.90,
+    "shell": 0.72,
+    "hcl": 0.78,
+}
+
+_DOCS_ONLY_LANGUAGES: frozenset[str] = frozenset(
+    {"markdown", "html", "css", "scss", "tex", "roff", "jupyter notebook", "mustache", "mdx"}
+)
+_GH_REPO_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", re.IGNORECASE)
+_GH_ORG_WILDCARD_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+)(?:/\*)?(?:\s|$|[,;)])", re.IGNORECASE)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _utc_now_iso() -> str:
+    return _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _probe_free_ram_gb() -> float | None:
+    """Lightweight live free physical RAM probe (returns None if unavailable)."""
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        return round(float(psutil.virtual_memory().available) / (1024.0 ** 3), 3)
+    except Exception:  # noqa: BLE001
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(float(stat.ullAvailPhys) / (1024.0 ** 3), 3)
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def compute_hawkes_competing_risks_win_prob(
+    *,
+    stars: int = 0,
+    watchers: int = 0,
+    age_hours: float = 24.0,
+    recent_push_count: int = 1,
+    is_private: bool = False,
+    is_vdp: bool = False,
+) -> dict[str, float]:
+    """
+    Computes the first-to-report win probability under a Hawkes self-exciting commit
+    discovery process racing against a crowd Poisson arrival process:
+
+        gamma_crowd = 0.0025 * (1 + stars)^0.65 * (1 + watchers)^0.25 * tier_mult
+        lambda_hawkes(dt) = mu + alpha * recent_push_count * exp(-beta * dt)
+        P_win = exp(-gamma_crowd * dt) * lambda_hawkes / (lambda_hawkes + gamma_crowd)
+
+    Properties:
+      - Strictly monotonic decreasing in `stars` and `age_hours`.
+      - Strictly monotonic increasing in `recent_push_count` and private/VDP tier.
+      - Bounded strictly inside (0.0, 1.0].
+    """
+    s = max(0, int(stars or 0))
+    w = max(0, int(watchers or 0))
+    dt = max(0.0, float(age_hours if age_hours is not None else 24.0))
+    pushes = max(1, int(recent_push_count or 1))
+
+    if is_private:
+        tier_mult = 0.12
+    elif is_vdp:
+        tier_mult = 0.35
+    else:
+        tier_mult = 1.0
+
+    # Weber-Fechner sublinear researcher-attention scaling prevents underflow while
+    # preserving sharp differentiation between low-star fresh repos and crowded monorepos
+    crowd_rate = (
+        0.004
+        * ((1.0 + math.log2(1.0 + s)) ** 1.15)
+        * (1.0 + 0.10 * math.log2(1.0 + w))
+        * tier_mult
+    )
+    mu = 0.08
+    alpha = 0.45
+    beta = 0.025  # ~27.7h half-life for fresh-commit bug clustering
+    hawkes_intensity = mu + alpha * float(pushes) * math.exp(-min(60.0, beta * dt))
+
+    freshness_survival = math.exp(-min(60.0, crowd_rate * dt))
+    race_win_share = hawkes_intensity / max(1e-9, hawkes_intensity + crowd_rate)
+    p_win = max(1e-5, min(1.0, freshness_survival * race_win_share))
+
+    return {
+        "p_win": round(p_win, 6),
+        "crowd_rate_per_hour": round(crowd_rate, 6),
+        "hawkes_intensity": round(hawkes_intensity, 5),
+        "freshness_survival": round(freshness_survival, 6),
+        "race_win_share": round(race_win_share, 5),
+    }
+
+
+@dataclass(frozen=True)
+class StarvationAssessment:
+    """Diagnostic verdict on whether an AutoHunt cycle experienced zero fresh work."""
+
+    starvation_detected: bool
+    reason: str
+    initial_target_count: int
+    fresh_audited_count: int
+    skipped_ineligible_count: int
+    skipped_already_processed_count: int
+    har_hunted_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def assess_queue_starvation(
+    per_target_results: Sequence[Mapping[str, Any]],
+    *,
+    har_hunted_count: int = 0,
+) -> StarvationAssessment:
+    """
+    Deterministically detects queue starvation when every target in a cycle was skipped
+    (already processed or Signal-ineligible) or the target queue was empty, AND zero
+    fresh HAR captures were hunted.
+    """
+    total = len(per_target_results)
+    skipped_inelig = 0
+    skipped_done = 0
+    fresh_audited = 0
+
+    for item in per_target_results:
+        st = str(item.get("status") or "").strip().lower()
+        if st == "skipped_ineligible":
+            skipped_inelig += 1
+        elif st == "skipped_already_processed":
+            skipped_done += 1
+        else:
+            fresh_audited += 1
+
+    starved = (fresh_audited == 0) and (int(har_hunted_count or 0) == 0)
+    if not starved:
+        reason = "fresh_work_present"
+    elif total == 0:
+        reason = "empty_target_queue"
+    elif skipped_done == total:
+        reason = "all_targets_already_processed"
+    elif skipped_inelig == total:
+        reason = "all_targets_ineligible"
+    else:
+        reason = f"all_targets_skipped(processed={skipped_done},ineligible={skipped_inelig})"
+
+    return StarvationAssessment(
+        starvation_detected=starved,
+        reason=reason,
+        initial_target_count=total,
+        fresh_audited_count=fresh_audited,
+        skipped_ineligible_count=skipped_inelig,
+        skipped_already_processed_count=skipped_done,
+        har_hunted_count=int(har_hunted_count or 0),
+    )
+
+
+@dataclass(frozen=True)
+class ProgramAllocationScore:
+    """Signal-aware Gittins/UCB priority score for an unlocked bug bounty program."""
+
+    handle: str
+    gittins_score: float
+    posterior_mean: float
+    ucb_bonus: float
+    is_vdp: bool
+    offers_bounties: bool
+    bounty_max_usd: int
+    historical_positive: int
+    historical_informative: int
+    historical_na: int
+    in_scope_repos: tuple[str, ...]
+    github_orgs: tuple[str, ...]
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def rank_programs_for_replenishment(
+    *,
+    eligibility_db: ProgramEligibilityDB | None = None,
+    db_path: str | Path | None = None,
+    signal_score: float = 0.0,
+    signal_dropped: bool = False,
+    allow_blocked: bool = False,
+    rl_state: Mapping[str, Any] | None = None,
+) -> list[ProgramAllocationScore]:
+    """
+    Ranks all eligible unlocked programs using a Signal-aware Gittins / UCB index
+    calibrated from empirical RL outcomes (`gmail_h1_rl_state.json`) and live Signal state.
+    """
+    db = eligibility_db if eligibility_db is not None else ProgramEligibilityDB(db_path=resolve_eligibility_db_path(db_path))
+    rows = db.list_all()
+    if not rows:
+        return []
+
+    stats_map: dict[str, dict[str, Any]] = {}
+    raw_stats = (rl_state or {}).get("program_stats") if isinstance(rl_state, Mapping) else None
+    if isinstance(raw_stats, Mapping):
+        for k, v in raw_stats.items():
+            if isinstance(v, Mapping):
+                stats_map[str(k).strip().lower()] = dict(v)
+
+    total_obs = sum(max(0, int(v.get("total", 0) or 0)) for v in stats_map.values())
+    recovery_mode = (float(signal_score) < 1.0) or bool(signal_dropped)
+    ranked: list[ProgramAllocationScore] = []
+
+    for rec in rows:
+        handle = str(rec.handle or "").strip().lower()
+        if not handle or handle == "generic":
+            continue
+        status = str(rec.status or "UNLOCKED").strip().upper()
+        if not allow_blocked:
+            if status in ("PAUSED", "NOT_FOUND"):
+                continue
+            if status == "BLOCKED_SIGNAL":
+                req_sig = rec.signal_required
+                if req_sig is None or float(signal_score) < float(req_sig):
+                    continue
+            if bool(getattr(rec, "roe_automated_prohibited", False)):
+                continue
+
+        # Collect structured repos & GitHub orgs
+        repos_list: list[str] = list(rec.in_scope_repos or ())
+        if not repos_list and (rec.scope_summary or rec.notes):
+            meta = parse_scope_prose_metadata(
+                handle,
+                rec.scope_summary,
+                rec.notes,
+                bounty_max_usd=rec.bounty_max_usd,
+            )
+            repos_list = list(meta.get("in_scope_repos") or ())
+
+        orgs_set: list[str] = list(PROGRAM_GITHUB_ORGS.get(handle, ()))
+        for asset in list(rec.in_scope_assets or ()) + [rec.scope_summary or ""]:
+            for m_org in _GH_ORG_WILDCARD_RE.finditer(str(asset)):
+                cand_org = m_org.group(1).strip()
+                if cand_org and cand_org.lower() not in {o.lower() for o in orgs_set}:
+                    orgs_set.append(cand_org)
+
+        if not repos_list and not orgs_set:
+            continue
+
+        p_stat = stats_map.get(handle) or {}
+        pos = int(p_stat.get("positive", 0) or 0)
+        dup = int(p_stat.get("duplicate", 0) or 0)
+        inf = int(p_stat.get("informative", 0) or 0)
+        na = int(p_stat.get("not_applicable", 0) or 0)
+
+        # Avoid programs with repeat N/A closures and zero positive triage during recovery
+        if recovery_mode and na >= 2 and pos == 0:
+            continue
+
+        alpha_p = 1.2 + 2.2 * pos + 0.20 * dup
+        beta_p = 1.2 + 1.3 * inf + 3.5 * na
+        n_eff = alpha_p + beta_p
+        post_mean = alpha_p / n_eff
+        ucb_bonus = min(0.45, math.sqrt((2.0 * math.log(2.5 + total_obs)) / max(1.0, n_eff)) * 0.25)
+
+        score = post_mean + ucb_bonus
+        reasons: list[str] = []
+
+        if pos > 0 and na == 0:
+            boost = min(0.35, 0.09 * pos)
+            score += boost
+            reasons.append(f"proven_triage(+{pos})")
+        if recovery_mode:
+            if rec.is_vdp:
+                score += 0.16
+                reasons.append("signal_recovery_vdp_boost")
+            if rec.offers_bounties and (rec.signal_required is None or float(rec.signal_required) <= float(signal_score)):
+                score += 0.12
+                reasons.append("unlocked_paid_oss_scope")
+        else:
+            if rec.offers_bounties:
+                b_max = max(0, int(rec.bounty_max_usd or 0))
+                b_boost = min(0.35, 0.08 + 0.03 * math.log1p(b_max / 1000.0))
+                score += b_boost
+                reasons.append(f"paid_bounty_boost(max=${b_max})")
+
+        if inf >= 3 and pos == 0:
+            score -= min(0.35, 0.06 * inf)
+            reasons.append(f"high_informative_penalty({inf})")
+
+        res_cnt = int(rec.resolved_count or 0)
+        if 0 < res_cnt < 100:
+            score += 0.08
+            reasons.append("low_program_congestion")
+        elif res_cnt >= 1500:
+            score -= 0.10
+            reasons.append("high_program_congestion")
+
+        ranked.append(
+            ProgramAllocationScore(
+                handle=handle,
+                gittins_score=round(max(0.01, min(1.5, score)), 5),
+                posterior_mean=round(post_mean, 4),
+                ucb_bonus=round(ucb_bonus, 4),
+                is_vdp=bool(rec.is_vdp),
+                offers_bounties=bool(rec.offers_bounties),
+                bounty_max_usd=int(rec.bounty_max_usd or 0),
+                historical_positive=pos,
+                historical_informative=inf,
+                historical_na=na,
+                in_scope_repos=tuple(repos_list),
+                github_orgs=tuple(orgs_set),
+                reasons=tuple(reasons),
+            )
+        )
+
+    ranked.sort(key=lambda p: (p.gittins_score, p.historical_positive, p.offers_bounties, p.handle), reverse=True)
+    return ranked
+
+
+@dataclass(frozen=True)
+class ReplenishCandidate:
+    """Scored fresh repository candidate eligible for auto-replenishment."""
+
+    program: str
+    repo_slug: str
+    source: str  # eligibility_db | h1_api_scope | github_org_feed | watchlist
+    p_win: float
+    program_gittins_score: float
+    language: str
+    language_value: float
+    stars: int
+    watchers: int
+    age_hours: float
+    size_kb: int
+    composite_score: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def fetch_github_org_recent_repos(
+    org: str,
+    *,
+    per_page: int = 30,
+    timeout_sec: float = 10.0,
+) -> list[dict[str, Any]]:
+    """
+    Read-only public GitHub API query fetching recently pushed repositories for `org`.
+    Pinned strictly to `https://api.github.com/orgs/<org>/repos`. Degrades gracefully on
+    offline mode, HTTP 403 rate limits, or network errors.
+    """
+    clean_org = re.sub(r"[^A-Za-z0-9_.-]+", "", str(org or "").strip())
+    if not clean_org:
+        return []
+    url = (
+        f"{GITHUB_API_BASE}/orgs/{urllib.parse.quote(clean_org)}/repos"
+        f"?sort=pushed&direction=desc&per_page={max(1, min(50, int(per_page)))}"
+    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "RFCHunt-QueueReplenisher/1.0",
+    }
+    gh_tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if gh_tok.strip():
+        headers["Authorization"] = f"Bearer {gh_tok.strip()}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=max(2.0, float(timeout_sec))) as resp:
+            if int(resp.status) != 200:
+                return []
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return payload if isinstance(payload, list) else []
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        return []
+
+
+def _load_replenish_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {"replenished": [], "failed_clones": {}}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("replenished", [])
+            data.setdefault("failed_clones", {})
+            return data
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {"replenished": [], "failed_clones": {}}
+
+
+def _is_in_failed_cooldown(
+    slug_low: str,
+    failed_map: Mapping[str, Any],
+    *,
+    now: datetime,
+    cooldown_hours: float = DEFAULT_FAILED_CLONE_COOLDOWN_HOURS,
+) -> bool:
+    rec = failed_map.get(slug_low)
+    if not isinstance(rec, Mapping):
+        return False
+    ts = _parse_iso_utc(str(rec.get("failed_utc") or ""))
+    if ts is None:
+        return False
+    return (now - ts) < timedelta(hours=max(1.0, float(cooldown_hours)))
+
+
+class QueueStarvationReplenisher:
+    """
+    Self-healing repository replenisher triggered whenever an AutoHunt cycle encounters
+    queue starvation (`fresh_audited_count == 0`).
+    """
+
+    def __init__(
+        self,
+        *,
+        eligibility_db: ProgramEligibilityDB | None = None,
+        eligibility_db_path: str | Path | None = None,
+        dedup_db: Any | None = None,
+        watchlist_path: str | Path | None = None,
+        max_repo_kb: int = DEFAULT_MAX_REPO_KB,
+        min_free_ram_gb: float = DEFAULT_MIN_FREE_RAM_GB,
+        github_org_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
+        h1_scope_fetcher: Callable[[str], Sequence[str]] | None = None,
+        free_ram_probe: Callable[[], float | None] | None = None,
+        cloner_fn: Callable[..., CloneResult] | None = None,
+    ) -> None:
+        self.eligibility_db = eligibility_db
+        self.eligibility_db_path = eligibility_db_path
+        self.dedup_db = dedup_db
+        self.watchlist_path = Path(watchlist_path) if watchlist_path else None
+        self.max_repo_kb = max(1024, int(max_repo_kb))
+        self.min_free_ram_gb = max(0.0, float(min_free_ram_gb))
+        self._github_org_fetcher = github_org_fetcher or fetch_github_org_recent_repos
+        self._h1_scope_fetcher = h1_scope_fetcher
+        self._free_ram_probe = free_ram_probe or _probe_free_ram_gb
+        self._cloner_fn = cloner_fn or clone_or_update_repo
+
+    def discover_candidates(
+        self,
+        *,
+        signal_score: float = 0.0,
+        signal_dropped: bool = False,
+        allow_blocked: bool = False,
+        existing_slugs_or_names: set[str] | None = None,
+        failed_cooldown_map: Mapping[str, Any] | None = None,
+        rl_state: Mapping[str, Any] | None = None,
+        offline: bool = False,
+        dry_run: bool = False,
+        max_orgs_to_query: int = 3,
+    ) -> tuple[list[ReplenishCandidate], list[ProgramAllocationScore]]:
+        """
+        Discovers and ranks fresh, unlocked, unprocessed open-source repository candidates
+        using Hawkes/competing-risks P_win + Signal-aware Gittins program allocation.
+        """
+        now = _utc_now()
+        skip_ids: set[str] = {str(x).strip().lower() for x in (existing_slugs_or_names or set()) if x}
+        if self.dedup_db is not None:
+            try:
+                if hasattr(self.dedup_db, "list_processed_repo_identifiers"):
+                    skip_ids |= self.dedup_db.list_processed_repo_identifiers()
+            except Exception:  # noqa: BLE001
+                pass
+
+        eff_rl = rl_state
+        if eff_rl is None:
+            try:
+                eff_rl = load_gmail_h1_rl_state()
+            except Exception:  # noqa: BLE001
+                eff_rl = {}
+
+        programs = rank_programs_for_replenishment(
+            eligibility_db=self.eligibility_db,
+            db_path=self.eligibility_db_path,
+            signal_score=signal_score,
+            signal_dropped=signal_dropped,
+            allow_blocked=allow_blocked,
+            rl_state=eff_rl,
+        )
+        prog_by_handle = {p.handle: p for p in programs}
+
+        candidates: list[ReplenishCandidate] = []
+        seen_slugs: set[str] = set()
+        failed_map = failed_cooldown_map or {}
+
+        def _is_skipped(slug: str) -> bool:
+            s_low = slug.strip().lower().removesuffix(".git")
+            cache_id = s_low.replace("/", "__")
+            if not s_low or s_low in seen_slugs:
+                return True
+            if s_low in skip_ids or cache_id in skip_ids:
+                return True
+            if _is_in_failed_cooldown(s_low, failed_map, now=now):
+                return True
+            return False
+
+        def _add_candidate(
+            *,
+            program: str,
+            slug: str,
+            source: str,
+            stars: int = 10,
+            watchers: int = 2,
+            age_hours: float = 24.0,
+            recent_push_count: int = 1,
+            language: str = "",
+            size_kb: int = 2048,
+        ) -> None:
+            try:
+                spec = parse_clone_spec(f"{program}={slug}")
+            except (ValueError, PermissionError):
+                return
+            if _is_skipped(spec.slug):
+                return
+            if int(size_kb or 0) > self.max_repo_kb:
+                return
+            lang_low = str(language or "").strip().lower()
+            if source == "github_org_feed" and lang_low in _DOCS_ONLY_LANGUAGES:
+                return
+            lang_val = HIGH_VALUE_LANGUAGES.get(lang_low, 0.75 if lang_low else 0.70)
+
+            p_alloc = prog_by_handle.get(program)
+            gittins = p_alloc.gittins_score if p_alloc else 0.50
+            is_vdp = p_alloc.is_vdp if p_alloc else False
+
+            hw = compute_hawkes_competing_risks_win_prob(
+                stars=stars,
+                watchers=watchers,
+                age_hours=age_hours,
+                recent_push_count=recent_push_count,
+                is_private=False,
+                is_vdp=is_vdp,
+            )
+            p_win = hw["p_win"]
+            # Normalize gittins (~0.01..1.5) to ~0..1
+            norm_gittins = max(0.0, min(1.0, gittins / 1.25))
+            composite = round(0.50 * p_win + 0.38 * norm_gittins + 0.12 * lang_val, 5)
+            seen_slugs.add(spec.slug.lower())
+            candidates.append(
+                ReplenishCandidate(
+                    program=program,
+                    repo_slug=spec.slug,
+                    source=source,
+                    p_win=p_win,
+                    program_gittins_score=round(gittins, 4),
+                    language=language or "unknown",
+                    language_value=round(lang_val, 3),
+                    stars=max(0, int(stars or 0)),
+                    watchers=max(0, int(watchers or 0)),
+                    age_hours=round(max(0.0, float(age_hours)), 2),
+                    size_kb=max(0, int(size_kb or 0)),
+                    composite_score=composite,
+                )
+            )
+
+        # Source 1: Local ProgramEligibilityDB in_scope_repos (zero network)
+        for p in programs:
+            for repo_url in p.in_scope_repos:
+                m = _GH_REPO_URL_RE.search(str(repo_url))
+                if not m:
+                    continue
+                slug = f"{m.group(1)}/{m.group(2).removesuffix('.git')}"
+                _add_candidate(
+                    program=p.handle,
+                    slug=slug,
+                    source="eligibility_db",
+                    stars=15,
+                    watchers=3,
+                    age_hours=18.0,
+                    language="solidity" if "contract" in slug.lower() or "evm" in slug.lower() else "",
+                )
+
+        # Source 2 & 3: Live read-only HackerOne API scope + GitHub Org recently-pushed feed
+        allow_network = (not offline) and (not dry_run) and (
+            str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() not in ("1", "true", "yes")
+        )
+        if allow_network:
+            if self._h1_scope_fetcher is not None:
+                for p in programs[:4]:
+                    if len(p.in_scope_repos) >= 3:
+                        continue
+                    try:
+                        extra_urls = self._h1_scope_fetcher(p.handle) or ()
+                    except Exception:  # noqa: BLE001
+                        extra_urls = ()
+                    for u in extra_urls:
+                        m = _GH_REPO_URL_RE.search(str(u))
+                        if m:
+                            slug = f"{m.group(1)}/{m.group(2).removesuffix('.git')}"
+                            _add_candidate(program=p.handle, slug=slug, source="h1_api_scope", stars=12, age_hours=16.0)
+
+            orgs_queried = 0
+            for p in programs:
+                if orgs_queried >= max(1, int(max_orgs_to_query)):
+                    break
+                for org in p.github_orgs:
+                    if orgs_queried >= max(1, int(max_orgs_to_query)):
+                        break
+                    orgs_queried += 1
+                    try:
+                        gh_repos = self._github_org_fetcher(org) or []
+                    except Exception:  # noqa: BLE001
+                        gh_repos = []
+                    for item in gh_repos:
+                        if not isinstance(item, Mapping):
+                            continue
+                        if item.get("archived") or item.get("disabled") or item.get("fork"):
+                            continue
+                        size_kb = int(item.get("size") or 0)
+                        if size_kb <= 0 or size_kb > self.max_repo_kb:
+                            continue
+                        full_name = str(item.get("full_name") or "").strip()
+                        if not full_name or "/" not in full_name:
+                            continue
+                        lang = str(item.get("language") or "").strip()
+                        if not lang or lang.lower() in _DOCS_ONLY_LANGUAGES:
+                            continue
+                        pushed_dt = _parse_iso_utc(str(item.get("pushed_at") or item.get("updated_at") or ""))
+                        age_h = max(0.25, (now - pushed_dt).total_seconds() / 3600.0) if pushed_dt else 72.0
+                        _add_candidate(
+                            program=p.handle,
+                            slug=full_name,
+                            source="github_org_feed",
+                            stars=int(item.get("stargazers_count") or 0),
+                            watchers=int(item.get("watchers_count") or 0),
+                            age_hours=age_h,
+                            recent_push_count=2 if age_h <= 24.0 else 1,
+                            language=lang,
+                            size_kb=size_kb,
+                        )
+
+        # Source 4: Local watchlist JSON fallback (zero network, filtered to eligible programs)
+        if self.watchlist_path and self.watchlist_path.is_file():
+            try:
+                wl_doc = json.loads(self.watchlist_path.read_text(encoding="utf-8"))
+                for item in (wl_doc.get("targets") or []):
+                    if not isinstance(item, Mapping):
+                        continue
+                    prog = str(item.get("program") or "").strip().lower()
+                    repo = str(item.get("repo") or "").strip()
+                    if prog and repo and prog in prog_by_handle:
+                        _add_candidate(program=prog, slug=repo, source="watchlist", stars=25, age_hours=36.0)
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+
+        # Sort by composite score descending with diversity tie-breaker
+        candidates.sort(
+            key=lambda c: (c.composite_score, c.p_win, c.program_gittins_score, -c.stars, c.repo_slug),
+            reverse=True,
+        )
+        return candidates, programs
+
+    def replenish(
+        self,
+        *,
+        out_root: Path,
+        max_replenish: int = 2,
+        signal_score: float = 0.0,
+        signal_dropped: bool = False,
+        allow_blocked: bool = False,
+        existing_targets: Sequence[tuple[str, Path]] = (),
+        rl_state: Mapping[str, Any] | None = None,
+        offline: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Executes starvation recovery by discovering up to `max_replenish` fresh unlocked
+        repositories and shallow-cloning them into `out_root / "repos_cache"`.
+        """
+        budget = max(1, min(6, int(max_replenish or 2)))
+        repos_cache = out_root / "repos_cache"
+        state_path = out_root / "replenished_targets.json"
+        state_doc = _load_replenish_state(state_path) if not dry_run else {"replenished": [], "failed_clones": {}}
+
+        existing_ids: set[str] = set()
+        for _prog, t_path in existing_targets:
+            name_low = Path(t_path).name.strip().lower()
+            if name_low:
+                existing_ids.add(name_low)
+                if "__" in name_low:
+                    p0, p1 = name_low.split("__", 1)
+                    if p0 and p1:
+                        existing_ids.add(f"{p0}/{p1}")
+
+        candidates, programs = self.discover_candidates(
+            signal_score=signal_score,
+            signal_dropped=signal_dropped,
+            allow_blocked=allow_blocked,
+            existing_slugs_or_names=existing_ids,
+            failed_cooldown_map=state_doc.get("failed_clones") or {},
+            rl_state=rl_state,
+            offline=offline,
+            dry_run=dry_run,
+        )
+
+        # Diversify picks across programs when multiple programs are competitive
+        selected: list[ReplenishCandidate] = []
+        per_prog_counts: dict[str, int] = {}
+        prog_cap = max(1, math.ceil(budget / 2)) if len({c.program for c in candidates}) > 1 else budget
+        for cand in candidates:
+            if len(selected) >= budget:
+                break
+            if per_prog_counts.get(cand.program, 0) >= prog_cap:
+                continue
+            selected.append(cand)
+            per_prog_counts[cand.program] = per_prog_counts.get(cand.program, 0) + 1
+        if len(selected) < budget:
+            chosen_slugs = {c.repo_slug.lower() for c in selected}
+            for cand in candidates:
+                if len(selected) >= budget:
+                    break
+                if cand.repo_slug.lower() not in chosen_slugs:
+                    selected.append(cand)
+                    chosen_slugs.add(cand.repo_slug.lower())
+
+        if not selected:
+            return {
+                "status": "no_unscanned_candidates",
+                "dry_run": bool(dry_run),
+                "candidates_evaluated": len(candidates),
+                "programs_considered": [p.handle for p in programs[:8]],
+                "replenished_count": 0,
+                "replenished_targets": [],
+                "failed_clones": [],
+                "planned_candidates": [],
+            }
+
+        if dry_run:
+            return {
+                "status": "dry_run_planned",
+                "dry_run": True,
+                "candidates_evaluated": len(candidates),
+                "programs_considered": [p.handle for p in programs[:8]],
+                "replenished_count": 0,
+                "replenished_targets": [],
+                "failed_clones": [],
+                "planned_candidates": [c.to_dict() for c in selected],
+            }
+
+        # Live RAM guard before spawning git clones on 8 GB hosts
+        free_ram = self._free_ram_probe()
+        if free_ram is not None and free_ram < self.min_free_ram_gb:
+            return {
+                "status": "deferred_low_ram",
+                "dry_run": False,
+                "free_ram_gb": free_ram,
+                "min_free_ram_gb": self.min_free_ram_gb,
+                "candidates_evaluated": len(candidates),
+                "programs_considered": [p.handle for p in programs[:8]],
+                "replenished_count": 0,
+                "replenished_targets": [],
+                "failed_clones": [],
+                "planned_candidates": [c.to_dict() for c in selected],
+            }
+
+        replenished_targets: list[dict[str, Any]] = []
+        failed_clones: list[dict[str, Any]] = []
+        now_iso = _utc_now_iso()
+
+        # Walk candidates until we actually succeed in cloning up to `budget` fresh repos
+        ordered_pool = selected + [c for c in candidates if c not in selected]
+        for cand in ordered_pool:
+            if len(replenished_targets) >= budget:
+                break
+            cres = self._cloner_fn(
+                f"{cand.program}={cand.repo_slug}",
+                repos_cache,
+                dry_run=False,
+                offline=offline,
+            )
+            if cres.status in ("cloned", "updated", "cached_offline"):
+                rec_entry = {
+                    **cand.to_dict(),
+                    "local_path": cres.local_path,
+                    "clone_status": cres.status,
+                    "replenished_utc": now_iso,
+                }
+                replenished_targets.append(rec_entry)
+                state_doc.setdefault("replenished", []).append(rec_entry)
+            else:
+                fail_entry = {
+                    "program": cand.program,
+                    "repo_slug": cand.repo_slug,
+                    "error": cres.error,
+                    "failed_utc": now_iso,
+                }
+                failed_clones.append(fail_entry)
+                state_doc.setdefault("failed_clones", {})[cand.repo_slug.lower()] = fail_entry
+                if len(failed_clones) >= budget * 2:
+                    break
+
+        try:
+            out_root.mkdir(parents=True, exist_ok=True)
+            state_doc["updated_utc"] = now_iso
+            # Keep bounded recent history
+            state_doc["replenished"] = list(state_doc.get("replenished") or [])[-100:]
+            state_path.write_text(json.dumps(state_doc, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+        return {
+            "status": "replenished" if replenished_targets else "clone_attempts_failed",
+            "dry_run": False,
+            "free_ram_gb": free_ram,
+            "candidates_evaluated": len(candidates),
+            "programs_considered": [p.handle for p in programs[:8]],
+            "replenished_count": len(replenished_targets),
+            "replenished_targets": replenished_targets,
+            "failed_clones": failed_clones,
+            "planned_candidates": [c.to_dict() for c in selected],
+        }
+
+
+__all__ = [
+    "DEFAULT_FAILED_CLONE_COOLDOWN_HOURS",
+    "DEFAULT_MAX_REPO_KB",
+    "DEFAULT_MIN_FREE_RAM_GB",
+    "HIGH_VALUE_LANGUAGES",
+    "PROGRAM_GITHUB_ORGS",
+    "ProgramAllocationScore",
+    "QueueStarvationReplenisher",
+    "ReplenishCandidate",
+    "StarvationAssessment",
+    "assess_queue_starvation",
+    "compute_hawkes_competing_risks_win_prob",
+    "fetch_github_org_recent_repos",
+    "rank_programs_for_replenishment",
+]

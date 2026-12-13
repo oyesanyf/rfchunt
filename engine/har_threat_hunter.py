@@ -927,8 +927,17 @@ class HarThreatHunter:
         if not isinstance(entries, list):
             raise ValueError("HAR document 'log.entries' must be a list.")
 
-        # Stage (a): Deterministic HAR Security Detectors
+        # Stage (a): Deterministic HAR Security Detectors + Passive Information-Theory Analyzer
         det_findings = self._run_deterministic_har_detectors(entries, source_label=source_label)
+        info_theory_findings: List[Dict[str, Any]] = []
+        try:
+            from engine.quant_bounty_economics import analyze_har_information_theory
+
+            info_theory_findings = analyze_har_information_theory(entries, source_label=source_label)
+        except Exception as exc:
+            logger.debug("HAR information-theory analyzer skipped: %s", exc)
+        if info_theory_findings:
+            det_findings = list(det_findings) + list(info_theory_findings)
 
         # Stage (b): Module 21 REA on HAR Payloads
         rea_findings: List[Dict[str, Any]] = []
@@ -1048,6 +1057,7 @@ class HarThreatHunter:
             "entries_analyzed": len(entries),
             "total_findings": len(gated_findings),
             "deterministic_findings_count": len(det_findings),
+            "info_theory_findings_count": len(info_theory_findings),
             "rea_findings_count": len(rea_findings),
             "llm_findings_count": len(llm_findings),
             "findings": gated_findings,

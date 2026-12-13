@@ -1,0 +1,295 @@
+"""
+Unit & regression tests for RFCHunt Self-Healing Queue-Starvation Detector &
+Hawkes/Gittins Replenisher (`engine/queue_replenisher.py`) and Stage 3C AutoHunt wiring.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from engine.cli_cmd_scanners import build_autonomous_hunt_argv
+from engine.cli_parser import build_swarm_parser
+from engine.hunt_dedup_db import HuntDedupDB
+from engine.program_eligibility_db import ProgramEligibilityDB
+from engine.queue_replenisher import (
+    QueueStarvationReplenisher,
+    assess_queue_starvation,
+    compute_hawkes_competing_risks_win_prob,
+    rank_programs_for_replenishment,
+)
+from engine.repo_cloner import CloneResult, parse_clone_spec
+import hunt
+from scripts.autonomous_hunt import build_parser as build_ah_parser, execute_hunt_cycle
+
+
+def test_hawkes_competing_risks_favors_fresh_low_star_over_crowded_stale() -> None:
+    fresh_low = compute_hawkes_competing_risks_win_prob(
+        stars=2, watchers=1, age_hours=3.0, recent_push_count=2, is_vdp=True
+    )
+    stale_crowded = compute_hawkes_competing_risks_win_prob(
+        stars=25000, watchers=500, age_hours=48.0, recent_push_count=1, is_vdp=False
+    )
+    private_fresh = compute_hawkes_competing_risks_win_prob(
+        stars=0, watchers=0, age_hours=6.0, recent_push_count=1, is_private=True
+    )
+    assert 0.0 < stale_crowded["p_win"] < fresh_low["p_win"] <= 1.0
+    assert fresh_low["p_win"] > 10.0 * stale_crowded["p_win"]
+    assert private_fresh["p_win"] > 0.85
+
+
+def test_assess_queue_starvation_catches_all_skipped_and_clears_on_fresh_work() -> None:
+    s_all_proc = assess_queue_starvation(
+        [
+            {"program": "ibm", "status": "skipped_already_processed"},
+            {"program": "circle-bbp", "status": "skipped_already_processed"},
+        ],
+        har_hunted_count=0,
+    )
+    assert s_all_proc.starvation_detected is True
+    assert s_all_proc.reason == "all_targets_already_processed"
+
+    s_mixed = assess_queue_starvation(
+        [
+            {"program": "shopify", "status": "skipped_ineligible"},
+            {"program": "ibm", "status": "skipped_already_processed"},
+        ],
+        har_hunted_count=0,
+    )
+    assert s_mixed.starvation_detected is True
+    assert s_mixed.skipped_ineligible_count == 1
+    assert s_mixed.skipped_already_processed_count == 1
+
+    s_har_ok = assess_queue_starvation(
+        [{"program": "ibm", "status": "skipped_already_processed"}],
+        har_hunted_count=1,
+    )
+    assert s_har_ok.starvation_detected is False
+
+    s_fresh_repo = assess_queue_starvation(
+        [{"program": "ibm", "fast_ooda_status": "ok"}],
+        har_hunted_count=0,
+    )
+    assert s_fresh_repo.starvation_detected is False
+    assert s_fresh_repo.fresh_audited_count == 1
+
+
+def test_gittins_program_ranking_respects_signal_recovery_and_eligibility(tmp_path: Path) -> None:
+    elig_p = tmp_path / "elig.sqlite3"
+    db = ProgramEligibilityDB(db_path=elig_p)
+    db.upsert(
+        "ibm",
+        "UNLOCKED",
+        is_vdp=True,
+        offers_bounties=False,
+        in_scope_repos=["https://github.com/IBM/mcp-composer"],
+    )
+    db.upsert(
+        "circle-bbp",
+        "UNLOCKED",
+        is_vdp=False,
+        offers_bounties=True,
+        bounty_max_usd=100000,
+        in_scope_repos=["https://github.com/circlefin/evm-cctp-contracts"],
+    )
+    db.upsert(
+        "shopify",
+        "BLOCKED_SIGNAL",
+        signal_required=1.0,
+        offers_bounties=True,
+        bounty_max_usd=50000,
+        in_scope_repos=["https://github.com/Shopify/shopify-app-js"],
+    )
+    db.upsert(
+        "bad_prog",
+        "UNLOCKED",
+        is_vdp=False,
+        offers_bounties=True,
+        in_scope_repos=["https://github.com/bad/repo"],
+    )
+
+    rl_state = {
+        "program_stats": {
+            "ibm": {"positive": 4, "duplicate": 1, "informative": 0, "not_applicable": 0, "total": 5},
+            "bad_prog": {"positive": 0, "duplicate": 0, "informative": 3, "not_applicable": 3, "total": 6},
+        }
+    }
+    ranked_rec = rank_programs_for_replenishment(
+        eligibility_db=db,
+        signal_score=0.33,
+        rl_state=rl_state,
+    )
+    handles = [p.handle for p in ranked_rec]
+    assert "shopify" not in handles  # Blocked by Signal=1.0 > 0.33
+    assert "bad_prog" not in handles  # Filtered by NA>=2 and positive==0 during Signal Recovery
+    assert handles[0] == "ibm"  # Proven +7 Signal builder ranked first during recovery
+    assert "circle-bbp" in handles
+
+
+def test_queue_replenisher_discovers_filters_processed_respects_ram_and_dry_run(tmp_path: Path) -> None:
+    elig_p = tmp_path / "elig.sqlite3"
+    db = ProgramEligibilityDB(db_path=elig_p)
+    db.upsert(
+        "ibm",
+        "UNLOCKED",
+        is_vdp=True,
+        offers_bounties=False,
+        in_scope_repos=["https://github.com/IBM/already-done"],
+    )
+    db.upsert(
+        "circle-bbp",
+        "UNLOCKED",
+        is_vdp=False,
+        offers_bounties=True,
+        bounty_max_usd=50000,
+        in_scope_repos=[
+            "https://github.com/circlefin/evm-cctp-contracts",
+            "https://github.com/circlefin/solana-cctp-contracts",
+        ],
+    )
+
+    dedup = HuntDedupDB(tmp_path / "hunt_state.sqlite3")
+    done_dir = tmp_path / "IBM__already-done"
+    done_dir.mkdir()
+    dedup.record_processed_target("ibm", done_dir, repo_slug="IBM/already-done", commit_sha="a" * 40)
+
+    now_iso = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def fake_gh_fetcher(org: str) -> list[dict]:
+        if org == "IBM":
+            return [
+                {
+                    "full_name": "IBM/already-done",
+                    "archived": False,
+                    "disabled": False,
+                    "fork": False,
+                    "size": 1200,
+                    "language": "Python",
+                    "stargazers_count": 5,
+                    "watchers_count": 2,
+                    "pushed_at": now_iso,
+                },
+                {
+                    "full_name": "IBM/huge-monorepo",
+                    "archived": False,
+                    "disabled": False,
+                    "fork": False,
+                    "size": 999999,  # > 40 MB RAM cap -> filtered!
+                    "language": "Python",
+                    "stargazers_count": 3,
+                    "watchers_count": 1,
+                    "pushed_at": now_iso,
+                },
+                {
+                    "full_name": "IBM/fresh-mcp-guard",
+                    "archived": False,
+                    "disabled": False,
+                    "fork": False,
+                    "size": 2048,
+                    "language": "Python",
+                    "stargazers_count": 4,
+                    "watchers_count": 1,
+                    "pushed_at": now_iso,
+                },
+            ]
+        return []
+
+    def fake_cloner(raw_spec: str, cache_root: Path, **kwargs) -> CloneResult:
+        spec = parse_clone_spec(raw_spec)
+        dest = Path(cache_root) / spec.cache_dir_name
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "main.py").write_text("x = 1\n", encoding="utf-8")
+        return CloneResult(status="cloned", spec=spec, local_path=str(dest))
+
+    out_root = tmp_path / "out_rep"
+    repl = QueueStarvationReplenisher(
+        eligibility_db=db,
+        dedup_db=dedup,
+        github_org_fetcher=fake_gh_fetcher,
+        free_ram_probe=lambda: 2.5,
+        cloner_fn=fake_cloner,
+    )
+
+    # 1. Dry-run performs zero writes and returns planned candidates from local DB
+    dry_res = repl.replenish(out_root=out_root, max_replenish=2, signal_score=0.33, dry_run=True)
+    assert dry_res["status"] == "dry_run_planned"
+    assert len(dry_res["planned_candidates"]) == 2
+    assert not out_root.exists()
+
+    # 2. Low-RAM deferral triggers when live free RAM < 1.2 GB
+    repl_low = QueueStarvationReplenisher(
+        eligibility_db=db,
+        dedup_db=dedup,
+        github_org_fetcher=fake_gh_fetcher,
+        free_ram_probe=lambda: 0.75,
+        cloner_fn=fake_cloner,
+    )
+    low_res = repl_low.replenish(out_root=out_root, max_replenish=2, signal_score=0.33, dry_run=False)
+    assert low_res["status"] == "deferred_low_ram"
+    assert low_res["replenished_count"] == 0
+
+    # 3. Normal live replenish skips IBM/already-done & IBM/huge-monorepo and clones fresh unlocked repos
+    live_res = repl.replenish(out_root=out_root, max_replenish=2, signal_score=0.33, offline=False, dry_run=False)
+    assert live_res["status"] == "replenished"
+    assert live_res["replenished_count"] == 2
+    slugs = [t["repo_slug"] for t in live_res["replenished_targets"]]
+    assert "IBM/already-done" not in slugs
+    assert "IBM/huge-monorepo" not in slugs
+    assert (out_root / "replenished_targets.json").is_file()
+
+
+def test_autohunt_cli_auto_replenish_flags_and_starvation_detection(tmp_path: Path) -> None:
+    # 1. Unified CLI -> hunt.py -> scripts/autonomous_hunt.py flag forwarding
+    sp = build_swarm_parser()
+    ns = sp.parse_args(["--hunt", "--auto-replenish", "--auto-replenish-max", "3", "--once", "--dry-run"])
+    argv = build_autonomous_hunt_argv(ns)
+    assert "--auto-replenish" in argv
+    assert "--auto-replenish-max" in argv and "3" in argv
+    ns_hunt = hunt.build_parser().parse_args(argv)
+    fwd = hunt.build_hunt_argv(ns_hunt)
+    assert "--auto-replenish" in fwd and "--auto-replenish-max" in fwd
+
+    # 2. Starvation detection during execute_hunt_cycle when all targets are skipped_ineligible
+    elig_p = tmp_path / "elig_starve.sqlite3"
+    db = ProgramEligibilityDB(db_path=elig_p)
+    db.upsert("locked_prog", "BLOCKED_SIGNAL", signal_required=2.0)
+    db.upsert("ibm", "UNLOCKED", is_vdp=True, in_scope_repos=["https://github.com/IBM/fresh-demo"])
+
+    locked_dir = tmp_path / "locked_repo"
+    locked_dir.mkdir()
+    (locked_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    ah_parser = build_ah_parser()
+    out_dir = tmp_path / "starve_dry_out"
+    res = execute_hunt_cycle(
+        ah_parser.parse_args(
+            [
+                "--target",
+                f"locked_prog={locked_dir}",
+                "--eligibility-db",
+                str(elig_p),
+                "--out",
+                str(out_dir),
+                "--auto-replenish",
+                "--dry-run",
+                "--no-browser-hunt",
+                "--no-llm",
+                "--skip-freshness",
+                "--skip-lean",
+                "--skip-qa-drafts",
+                "--skip-check-drafts",
+                "--skip-email-sync",
+                "--skip-ml-ranking",
+                "--skip-har-hunt",
+                "--signal-score",
+                "0.33",
+            ]
+        ),
+        cycle_num=1,
+    )
+    qs = res["queue_starvation"]
+    assert qs["starvation_detected"] is True
+    assert qs["skipped_ineligible_count"] == 1
+    assert qs["replenish_status"] == "dry_run_planned"
+    assert len(qs["planned_candidates"]) >= 1
+    assert not out_dir.exists()

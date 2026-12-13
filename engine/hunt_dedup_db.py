@@ -478,6 +478,37 @@ class HuntDedupDB:
             "status": status,
         }
 
+    def list_processed_repo_identifiers(self, *, program: str | None = None) -> set[str]:
+        """
+        Returns normalized lowercase repository identifiers (`owner/repo`, `owner__repo`, and
+        target directory basenames) for all targets with `status='completed'` so queue
+        replenishers can skip already-audited repositories in O(1) before cloning.
+        """
+        out: set[str] = set()
+        query = "SELECT program, repo_slug, target_path FROM processed_targets WHERE status = 'completed'"
+        params: tuple[Any, ...] = ()
+        if program:
+            query += " AND program = ?"
+            params = (normalize_program(program),)
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        for row in rows:
+            slug = str(row["repo_slug"] or "").strip().lower().removesuffix(".git")
+            if slug:
+                out.add(slug)
+                if "/" in slug:
+                    out.add(slug.replace("/", "__"))
+            tpath = str(row["target_path"] or "").strip()
+            if tpath:
+                base = Path(tpath).name.strip().lower()
+                if base:
+                    out.add(base)
+                    if "__" in base:
+                        parts = base.split("__", 1)
+                        if all(parts):
+                            out.add(f"{parts[0]}/{parts[1]}")
+        return out
+
     # ------------------------------------------------------------------
     # Drafted / Submitted Finding Persistence & 4-Layer Dedup Gate
     # ------------------------------------------------------------------

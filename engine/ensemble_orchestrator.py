@@ -4534,6 +4534,7 @@ ENGINE_WEIGHTS: dict[str, float] = {
     "graphql_openapi_authz": 0.84,
     "actionlint": 0.82,
     "parity_auditor": 0.82,
+    "physics_code_field": 0.83,
     "api_fuzz": 0.82,
     "gha_agent": 0.80,
     "mobile_mobsf": 0.78,
@@ -5441,7 +5442,7 @@ class EnsembleConsensusVoter:
             # Determine deterministic / non-LLM independent witness presence and dissent
             _protected_non_llm = frozenset({
                 "lean4", "linux_poc", "z3_formal", "trufflehog", "zizmor", "actionlint",
-                "api_jwt_sdjwt", "parity_auditor", "pe_magika", "semantic_boundaries",
+                "api_jwt_sdjwt", "parity_auditor", "physics_code_field", "pe_magika", "semantic_boundaries",
                 "phi_three_engine", "graphql_openapi_authz", "js_bundle_delta",
                 "owasp_zap", "interactsh_client", "h2_single_packet", "playwright_dom",
                 "dalfox", "delta_recon", "api_fuzz", "mobile_frida", "origin_infra", "money_toolkit",
@@ -7495,6 +7496,25 @@ class EnsembleOrchestrator:
             out = [_finding_from_dict(item, default_engine="parity_auditor") for item in (raw or ())]
             return ("parity_auditor", out, {"status": "completed", "findings": len(out)})
 
+        def _run_physics_code_field() -> tuple[str, list[EngineFinding], dict[str, Any]]:
+            if not root.is_dir():
+                return ("physics_code_field", [], {"status": "skipped_non_dir"})
+            from engine.physics_code_field import analyze_physics_code_field
+
+            rep = analyze_physics_code_field(root)
+            out = [_finding_from_dict(item, default_engine="physics_code_field") for item in (rep.get("findings") or ())]
+            return (
+                "physics_code_field",
+                out,
+                {
+                    "status": rep.get("status", "completed"),
+                    "findings": len(out),
+                    "units_extracted": int(rep.get("units_extracted") or 0),
+                    "hotspots_top3": list(rep.get("hotspots") or [])[:3],
+                    "metrics": rep.get("metrics") or {},
+                },
+            )
+
         def _run_z3_formal() -> tuple[str, list[EngineFinding], dict[str, Any]]:
             if not root.is_dir():
                 return ("z3_formal", [], {"status": "skipped_non_dir"})
@@ -7714,6 +7734,7 @@ class EnsembleOrchestrator:
                     _run_api_jwt_sdjwt,
                     _run_ai_infra_guard,
                     _run_parity_auditor,
+                    _run_physics_code_field,
                     _run_z3_formal,
                     _run_js_bundle_analyzer,
                     _run_semantic_boundaries,

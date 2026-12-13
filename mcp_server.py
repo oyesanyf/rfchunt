@@ -2397,6 +2397,68 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_physics_code_field_audit",
+                "description": (
+                    "[Statistical-Physics & Spectral Graph Vulnerability Field] Runs pure-Python Kirchhoff "
+                    "harmonic-potential sneak-path detection, Graph Laplacian Dirichlet sibling-parity "
+                    "dislocation detection, Ising spin-glass cross-file auth contract frustration detection, "
+                    "and Thermodynamic Free-Energy hotspot ranking on a local codebase."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "description": "Local repository or directory path to audit"},
+                        "repo": {"type": "string", "description": "Alias for folder"},
+                        "path": {"type": "string", "description": "Alias for folder"},
+                        "max_files": {"type": "integer", "default": 500},
+                        "top_k_hotspots": {"type": "integer", "default": 15},
+                    },
+                },
+            },
+            {
+                "name": "compute_quant_bounty_economics",
+                "description": (
+                    "[Stochastic Control & Quantitative Bounty Economics] Computes the dual-track "
+                    "Hawkes/Gittins OSS + compliant Private-HAR Quant Opportunity Brief and optional "
+                    "Bellman/Kelly CVaR_0.95 Signal-Barrier evaluation for a candidate finding."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "signal_score": {"type": "number", "description": "Optional current HackerOne Signal override"},
+                        "closed_reports_count": {"type": "integer", "default": 58},
+                        "signal_dropped": {"type": "boolean", "default": False},
+                        "candidate_program": {"type": "string", "description": "Optional candidate program handle for Bellman/Kelly control verdict"},
+                        "candidate_severity": {"type": "string", "default": "high"},
+                        "candidate_poe_level": {"type": "integer", "default": 2},
+                        "candidate_bounty_max_usd": {"type": "number", "default": 0.0},
+                        "candidate_is_private": {"type": "boolean", "default": False},
+                        "candidate_physics_corroborated": {"type": "boolean", "default": False},
+                        "candidate_z3_verified": {"type": "boolean", "default": False},
+                        "eligibility_db": {"type": "string", "description": "Optional ProgramEligibilityDB SQLite path"},
+                    },
+                },
+            },
+            {
+                "name": "replenish_hunt_queue",
+                "description": (
+                    "[Hawkes/Gittins Queue-Starvation Replenisher] Discovers and ranks fresh, unlocked, "
+                    "unprocessed open-source bug bounty repositories using Hawkes competing-risks P_win "
+                    "and Signal-aware Gittins allocation, with optional fail-closed shallow cloning (`dry_run=True` default)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "signal_score": {"type": "number", "default": 0.33},
+                        "max_replenish": {"type": "integer", "default": 2},
+                        "out_dir": {"type": "string", "default": "reports/autonomous_hunt"},
+                        "eligibility_db": {"type": "string"},
+                        "offline": {"type": "boolean", "default": False},
+                        "dry_run": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
                 "name": "autonomous_24x7_status",
                 "description": (
                     "[24/7 Autonomous Hunter Status] Returns live MCP-managed daemon state (when running) "
@@ -5937,6 +5999,115 @@ class TerminatorMCPServer:
                 },
                 scan_profile="hackerone",
                 tool_name="pick_signal_recovery_tickets",
+            )
+
+        elif name == "run_physics_code_field_audit":
+            self._reject_shell_execution(args)
+            from engine.physics_code_field import analyze_physics_code_field
+
+            raw_target = (
+                self._parse_strict_str(args, "folder", None, allow_empty=True)
+                or self._parse_strict_str(args, "repo", None, allow_empty=True)
+                or self._parse_strict_str(args, "path", None, allow_empty=True)
+                or "."
+            )
+            max_files = max(10, min(1500, int(args.get("max_files", 500) or 500)))
+            top_k = max(1, min(50, int(args.get("top_k_hotspots", 15) or 15)))
+            rep = analyze_physics_code_field(raw_target, max_files=max_files, top_k_hotspots=top_k)
+            return self._attach_formal_papers(
+                rep,
+                scan_profile="general",
+                tool_name="run_physics_code_field_audit",
+            )
+
+        elif name == "compute_quant_bounty_economics":
+            self._reject_shell_execution(args)
+            from engine.program_eligibility_db import (
+                ProgramEligibilityDB,
+                load_gmail_h1_rl_state,
+                resolve_eligibility_db_path,
+            )
+            from engine.quant_bounty_economics import (
+                build_quant_opportunity_brief,
+                evaluate_submission_control,
+            )
+
+            elig_arg = self._parse_strict_str(args, "eligibility_db", None, allow_empty=True) or None
+            elig_p = resolve_eligibility_db_path(elig_arg)
+            elig_db = ProgramEligibilityDB(db_path=elig_p) if elig_p.is_file() else None
+            rl_state = load_gmail_h1_rl_state()
+            raw_sig = args.get("signal_score")
+            sig_val = float(raw_sig) if raw_sig is not None and not isinstance(raw_sig, bool) else 0.33
+            closed_cnt = max(3, int(args.get("closed_reports_count", 58) or 58))
+            sig_drop = bool(args.get("signal_dropped", False))
+            priv_handles = [
+                str(inv.get("program_handle") or "").strip().lower()
+                for inv in (rl_state.get("private_invitations") or [])
+                if isinstance(inv, dict) and str(inv.get("program_handle") or "").strip()
+            ]
+            controls = []
+            cand_prog = self._parse_strict_str(args, "candidate_program", None, allow_empty=True)
+            if cand_prog:
+                p_stats_all = rl_state.get("program_stats") if isinstance(rl_state.get("program_stats"), dict) else {}
+                ctrl = evaluate_submission_control(
+                    draft_id="MCP-CANDIDATE",
+                    program_handle=cand_prog.lower(),
+                    severity_rating=str(args.get("candidate_severity") or "high"),
+                    poe_level=int(args.get("candidate_poe_level", 2) or 2),
+                    bounty_max_usd=float(args.get("candidate_bounty_max_usd", 0.0) or 0.0),
+                    is_private=bool(args.get("candidate_is_private", False)) or (cand_prog.lower() in set(priv_handles)),
+                    physics_corroborated=bool(args.get("candidate_physics_corroborated", False)),
+                    z3_verified=bool(args.get("candidate_z3_verified", False)),
+                    current_signal=sig_val,
+                    closed_reports_count=closed_cnt,
+                    signal_dropped=sig_drop,
+                    program_stats=p_stats_all.get(cand_prog.lower()) if isinstance(p_stats_all, dict) else None,
+                )
+                controls.append(ctrl.to_dict())
+            brief = build_quant_opportunity_brief(
+                eligibility_db=elig_db,
+                rl_state=rl_state,
+                current_signal=sig_val,
+                closed_reports_count=closed_cnt,
+                signal_dropped=sig_drop,
+                private_program_handles=priv_handles,
+                draft_controls=controls,
+            )
+            return self._attach_formal_papers(
+                brief,
+                scan_profile="hackerone",
+                tool_name="compute_quant_bounty_economics",
+            )
+
+        elif name == "replenish_hunt_queue":
+            self._reject_shell_execution(args)
+            from engine.hunt_dedup_db import HuntDedupDB
+            from engine.queue_replenisher import QueueStarvationReplenisher
+
+            out_dir = self._parse_strict_str(args, "out_dir", "reports/autonomous_hunt") or "reports/autonomous_hunt"
+            out_root = Path(out_dir).resolve()
+            elig_arg = self._parse_strict_str(args, "eligibility_db", None, allow_empty=True) or None
+            sig_val = float(args.get("signal_score", 0.33) or 0.33)
+            max_rep = max(1, min(6, int(args.get("max_replenish", 2) or 2)))
+            offline = bool(args.get("offline", False))
+            dry_run = bool(args.get("dry_run", True))
+            dedup_p = out_root / "hunt_state.sqlite3"
+            dedup_db = HuntDedupDB(dedup_p) if dedup_p.is_file() else None
+            repl = QueueStarvationReplenisher(
+                eligibility_db_path=elig_arg,
+                dedup_db=dedup_db,
+            )
+            res = repl.replenish(
+                out_root=out_root,
+                max_replenish=max_rep,
+                signal_score=sig_val,
+                offline=offline,
+                dry_run=dry_run,
+            )
+            return self._attach_formal_papers(
+                res,
+                scan_profile="hackerone",
+                tool_name="replenish_hunt_queue",
             )
 
         elif name == "autonomous_24x7_status":

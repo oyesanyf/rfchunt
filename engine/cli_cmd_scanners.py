@@ -4473,6 +4473,12 @@ def build_autonomous_hunt_argv(args, raw_argv: Optional[List[str]] = None) -> Li
         hunt_argv.append("--clone-unlocked")
     if getattr(args, "no_clone_unlocked", False):
         hunt_argv.append("--no-clone-unlocked")
+    if getattr(args, "auto_replenish", False):
+        hunt_argv.append("--auto-replenish")
+    if getattr(args, "no_auto_replenish", False):
+        hunt_argv.append("--no-auto-replenish")
+    if getattr(args, "auto_replenish_max", None) is not None and int(args.auto_replenish_max) != 2:
+        hunt_argv.extend(["--auto-replenish-max", str(max(1, min(6, int(args.auto_replenish_max))))])
     _clone_specs = list(getattr(args, "clone_specs", None) or [])
     if _clone_specs:
         from engine.repo_cloner import split_clone_specs

@@ -105,6 +105,7 @@ NON_DRAFT_MD_NAMES: frozenset[str] = frozenset(
         "threat_model.md",
         "preflight_checklist.md",
         "private_invitations_inbox.md",
+        "quant_opportunity_brief.md",
     }
 )
 NON_DRAFT_MD_PREFIXES: tuple[str, ...] = (
@@ -548,10 +549,11 @@ def sync_watchlist_repo(
         }
 
     repos_cache_dir.mkdir(parents=True, exist_ok=True)
+    lp_args = ["-c", "core.longpaths=true"] if os.name == "nt" else []
     if (safe_dir / ".git").is_dir():
         res = run_step(
             f"git_pull:{clean_slug}",
-            ["git", "-C", str(safe_dir), "pull", "--ff-only", "--depth", "1"],
+            ["git", *lp_args, "-C", str(safe_dir), "pull", "--ff-only", "--depth", "1"],
             cwd=RFCHUNT_ROOT,
             env=env,
             timeout_sec=120.0,
@@ -559,7 +561,7 @@ def sync_watchlist_repo(
     else:
         res = run_step(
             f"git_clone:{clean_slug}",
-            ["git", "clone", "--depth", "1", clone_url, str(safe_dir)],
+            ["git", *lp_args, "clone", "--depth", "1", clone_url, str(safe_dir)],
             cwd=RFCHUNT_ROOT,
             env=env,
             timeout_sec=180.0,
@@ -1706,6 +1708,100 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 )
             har_hunt_summary["files"].append(har_rec)
 
+    # Stage 3C: Automatic Queue-Starvation Detection & Hawkes/Gittins Fresh-Target Replenishment
+    queue_starvation_summary: dict[str, Any] = {
+        "starvation_detected": False,
+        "reason": "fresh_work_present",
+        "auto_replenish_enabled": False,
+        "fresh_audited_before_replenish": 0,
+        "skipped_ineligible_count": 0,
+        "skipped_already_processed_count": 0,
+        "replenish_status": "not_needed",
+        "replenished_count": 0,
+        "replenished_targets": [],
+        "planned_candidates": [],
+    }
+    try:
+        from engine.queue_replenisher import QueueStarvationReplenisher, assess_queue_starvation
+
+        starv = assess_queue_starvation(
+            per_target_results,
+            har_hunted_count=int(har_hunt_summary.get("hunted_count") or 0),
+        )
+        auto_rep_enabled = (
+            bool(getattr(args, "auto_replenish", False)) or bool(getattr(args, "watch", False))
+        ) and not bool(getattr(args, "no_auto_replenish", False))
+        queue_starvation_summary.update(
+            {
+                "starvation_detected": starv.starvation_detected,
+                "reason": starv.reason,
+                "auto_replenish_enabled": auto_rep_enabled,
+                "fresh_audited_before_replenish": starv.fresh_audited_count,
+                "skipped_ineligible_count": starv.skipped_ineligible_count,
+                "skipped_already_processed_count": starv.skipped_already_processed_count,
+                "replenish_status": "not_needed" if not starv.starvation_detected else "disabled",
+            }
+        )
+        if starv.starvation_detected and auto_rep_enabled and not args.embedded:
+            max_rep = max(1, min(6, int(getattr(args, "auto_replenish_max", 2) or 2)))
+            replenisher = QueueStarvationReplenisher(
+                eligibility_db_path=args.eligibility_db,
+                dedup_db=dedup_db,
+                watchlist_path=watchlist_path,
+            )
+            rep_res = replenisher.replenish(
+                out_root=out_root,
+                max_replenish=max_rep,
+                signal_score=float(getattr(args, "signal_score", 0.0) or 0.0),
+                allow_blocked=bool(getattr(args, "allow_blocked", False)),
+                existing_targets=targets_to_audit,
+                offline=bool(args.embedded),
+                dry_run=bool(args.dry_run),
+            )
+            queue_starvation_summary["replenish_status"] = str(rep_res.get("status") or "unknown")
+            queue_starvation_summary["replenished_count"] = int(rep_res.get("replenished_count") or 0)
+            queue_starvation_summary["replenished_targets"] = list(rep_res.get("replenished_targets") or [])
+            queue_starvation_summary["planned_candidates"] = list(rep_res.get("planned_candidates") or [])
+            queue_starvation_summary["candidates_evaluated"] = int(rep_res.get("candidates_evaluated") or 0)
+            queue_starvation_summary["programs_considered"] = list(rep_res.get("programs_considered") or [])
+            steps.append(
+                {
+                    "label": "stage3c_queue_starvation_replenish",
+                    "status": (
+                        "dry_run_planned"
+                        if args.dry_run
+                        else ("ok" if rep_res.get("status") in ("replenished", "no_unscanned_candidates", "deferred_low_ram") else "failed")
+                    ),
+                    "exit_code": 0,
+                    "duration_sec": 0.0,
+                    "command": ["queue_starvation_replenish", f"--max={max_rep}"],
+                    "stdout_tail": (
+                        f"reason={starv.reason} status={rep_res.get('status')} "
+                        f"replenished={rep_res.get('replenished_count', 0)}"
+                    ),
+                }
+            )
+            if not args.dry_run and rep_res.get("replenished_targets"):
+                next_idx = len(targets_to_audit) + 1
+                for rep_item in rep_res["replenished_targets"]:
+                    r_prog = str(rep_item.get("program") or "generic").strip().lower()
+                    r_path = Path(str(rep_item.get("local_path") or "")).resolve()
+                    r_slug = str(rep_item.get("repo_slug") or "").strip()
+                    if not r_path.is_dir():
+                        continue
+                    target_repo_slug_by_path[str(r_path)] = r_slug
+                    targets_to_audit.append((r_prog, r_path))
+                    l_steps, t_res = _audit_single_target(next_idx, r_prog, r_path)
+                    t_res["replenished_auto"] = True
+                    t_res["hawkes_p_win"] = rep_item.get("p_win")
+                    steps.extend(l_steps)
+                    per_target_results.append(t_res)
+                    next_idx += 1
+        elif starv.starvation_detected and args.embedded:
+            queue_starvation_summary["replenish_status"] = "skipped_embedded_offline"
+    except Exception as exc:  # noqa: BLE001
+        queue_starvation_summary["replenish_status"] = f"error:{exc}"
+
     # Stage 4: Lean 4 Formal Proof Kernel Verification
     if not args.skip_lean:
         lean_cmd = [sys.executable, str(RFCHUNT_ROOT / "rfc_hunt_swarm.py"), "lean-verify"]
@@ -2102,6 +2198,78 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                             )
             ready_to_click_submit.append(entry)
 
+    # Stage 5C.2: Quant Economics (Bellman/Kelly Signal-Barrier Control + Dual-Track Brief)
+    quant_economics_summary: dict[str, Any] = {"status": "skipped", "draft_controls": []}
+    try:
+        from engine.program_eligibility_db import (
+            ProgramEligibilityDB as _QEligDB,
+            load_gmail_h1_rl_state as _q_load_rl,
+            resolve_eligibility_db_path as _q_resolve_elig_path,
+        )
+        from engine.quant_bounty_economics import (
+            build_quant_opportunity_brief,
+            evaluate_submission_control,
+            render_quant_opportunity_brief_markdown,
+        )
+
+        q_elig_p = _q_resolve_elig_path(getattr(args, "eligibility_db", None))
+        q_elig_db = _QEligDB(db_path=q_elig_p) if (q_elig_p.is_file() or not args.dry_run) else None
+        q_rl_state = _q_load_rl()
+        q_sig_val = float(getattr(args, "signal_score", 0.0) or 0.0)
+        q_stats_all = q_rl_state.get("program_stats") if isinstance(q_rl_state.get("program_stats"), dict) else {}
+        q_priv_handles = [
+            str(inv.get("program_handle") or "").strip().lower()
+            for inv in (
+                list(email_sync_summary.get("private_invitations") or [])
+                + list(q_rl_state.get("private_invitations") or [])
+            )
+            if isinstance(inv, dict) and str(inv.get("program_handle") or "").strip()
+        ]
+        q_controls: list[dict[str, Any]] = []
+        for entry in ready_to_click_submit:
+            ph = str(entry.get("program") or "generic").strip().lower()
+            rec_row = q_elig_db.get(ph) if q_elig_db is not None else None
+            ctrl = evaluate_submission_control(
+                draft_id=str(entry.get("draft_id") or "DRAFT"),
+                program_handle=ph,
+                severity_rating=str(entry.get("severity") or "medium"),
+                poe_level=int(entry.get("poe_level") or 2),
+                bounty_max_usd=float(getattr(rec_row, "bounty_max_usd", 0) or 0),
+                is_private=(ph in set(q_priv_handles)),
+                is_vdp=bool(getattr(rec_row, "is_vdp", False)) if rec_row is not None else False,
+                current_signal=q_sig_val,
+                program_stats=q_stats_all.get(ph) if isinstance(q_stats_all, dict) else None,
+            )
+            entry["quant_control_action"] = ctrl.action
+            entry["quant_cvar_95_signal"] = ctrl.cvar_95_signal_delta
+            entry["quant_expected_cash_usd"] = ctrl.expected_cash_usd
+            q_controls.append(ctrl.to_dict())
+
+        q_brief = build_quant_opportunity_brief(
+            eligibility_db=q_elig_db,
+            rl_state=q_rl_state,
+            current_signal=q_sig_val,
+            private_program_handles=q_priv_handles,
+            draft_controls=q_controls,
+            har_watch_dirs=list(har_hunt_summary.get("watch_dirs") or []),
+        )
+        quant_economics_summary = {
+            "status": "ok",
+            "signal_state": q_brief.get("signal_state"),
+            "track_a_top_programs": [p["handle"] for p in (q_brief.get("track_a_automated_oss") or [])[:5]],
+            "track_b_private_har_programs": [p["program_handle"] for p in (q_brief.get("track_b_private_har_manual") or [])[:5]],
+            "draft_controls_count": len(q_controls),
+            "draft_controls": q_controls,
+        }
+        if not args.dry_run:
+            out_root.mkdir(parents=True, exist_ok=True)
+            (out_root / "quant_opportunity_brief.json").write_text(json.dumps(q_brief, indent=2) + "\n", encoding="utf-8")
+            (out_root / "QUANT_OPPORTUNITY_BRIEF.md").write_text(
+                render_quant_opportunity_brief_markdown(q_brief), encoding="utf-8"
+            )
+    except Exception as exc:  # noqa: BLE001
+        quant_economics_summary = {"status": f"error_non_fatal:{exc}", "draft_controls": []}
+
     # Stage 5B: Headless Cooldown / Draft Submission Readiness Check (`check-drafts`)
     if not args.skip_check_drafts:
         chk_cmd = [
@@ -2179,6 +2347,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         },
         "targets_audited": per_target_results,
         "har_hunt": har_hunt_summary,
+        "queue_starvation": queue_starvation_summary,
+        "quant_economics": quant_economics_summary,
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
         "held_signal_recovery_drafts": held_signal_recovery_drafts,
@@ -2317,6 +2487,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             f"- **Safety Violations Detected**: `{len(draft_violations)}` (critical: `{len(critical_violations)}`)",
             f"- **Signal Recovery Mode**: `{'ACTIVE' if signal_recovery_plan_dict.get('recovery_active') else 'STANDBY'}` (signal=`{signal_recovery_plan_dict.get('current_signal')}`, picked=`{signal_recovery_plan_dict.get('picked_count', 0)}`, held=`{signal_recovery_plan_dict.get('held_count', 0)}`)",
             f"- **HAR Files Hunted**: discovered=`{har_hunt_summary.get('discovered_count', 0)}`, hunted=`{har_hunt_summary.get('hunted_count', 0)}`, skipped=`{har_hunt_summary.get('skipped_count', 0)}`, findings=`{har_hunt_summary.get('findings_count', 0)}`, drafts=`{har_hunt_summary.get('ported_drafts_count', 0)}`",
+            f"- **Queue Starvation & Auto-Replenish**: starved=`{queue_starvation_summary.get('starvation_detected')}`, reason=`{queue_starvation_summary.get('reason')}`, status=`{queue_starvation_summary.get('replenish_status')}`, replenished=`{queue_starvation_summary.get('replenished_count', 0)}`",
+            f"- **Quant Economics Brief**: status=`{quant_economics_summary.get('status')}`, oss_top=`{', '.join(quant_economics_summary.get('track_a_top_programs') or []) or 'none'}`, private_har=`{', '.join(quant_economics_summary.get('track_b_private_har_programs') or []) or 'none'}`",
             f"- **Auto Memory Clean**: status=`{memory_reclaim_summary.get('status')}`, rss_reclaimed=`{memory_reclaim_summary.get('reclaimed_rss_mb', 0.0)}MB`, free_ram=`{(memory_reclaim_summary.get('after') or {}).get('free_ram_gb', 'n/a')}GB`, cycle_dirs_pruned=`{memory_reclaim_summary.get('cycle_dirs_pruned', 0)}`",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
             "",
@@ -2461,6 +2633,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-check-drafts", action="store_true", default=False)
     p.add_argument("--skip-email-sync", action="store_true", default=False, help="Skip periodic read-only Gmail private-invite & HackerOne RL sync.")
     p.add_argument("--no-auto-reclaim-memory", action="store_true", default=False, help="Disable automatic per-cycle MemoryReclaimer cleanup (GC, OS heap trim, SQLite shrink, Ollama eviction, cycle dir pruning).")
+    p.add_argument("--auto-replenish", action="store_true", default=False, help="Automatically detect zero-fresh-work queue starvation and shallow-clone fresh unlocked repos using Hawkes/Gittins ranking (enabled by default in --watch mode).")
+    p.add_argument("--no-auto-replenish", action="store_true", default=False, help="Disable automatic queue-starvation detection and fresh-repo auto-replenishment.")
+    p.add_argument("--auto-replenish-max", type=int, default=2, help="Max fresh unlocked repositories cloned per starved cycle (1..6, default: 2 for 8 GB RAM safety).")
     p.add_argument(
         "--browser-hunt",
         action="store_true",
@@ -2601,6 +2776,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode_tag = " [DRY-RUN]" if summary.get("dry_run") else ""
             mem_after_gb = ((summary.get("memory_reclaim") or {}).get("after") or {}).get("free_ram_gb")
             mem_tag = f" | free_ram={mem_after_gb}GB" if mem_after_gb is not None else ""
+            q_starv = summary.get("queue_starvation") or {}
+            starv_tag = (
+                f" | replenished={q_starv.get('replenished_count', 0)}({q_starv.get('replenish_status')})"
+                if q_starv.get("starvation_detected")
+                else ""
+            )
             print(
                 f"[RFCHunt] Cycle #{cycle_num}{mode_tag} complete | targets={len(summary['targets_audited'])} "
                 f"| steps_planned={len(summary['steps'])} "
@@ -2609,6 +2790,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"| safety_violations={summary['safety_violations_count']} "
                 f"| failed_steps={len(summary['failed_steps'])} "
                 f"| modelfusion={'UP' if summary['modelfusion_reachable'] else 'OLLAMA_DIRECT'}"
+                f"{starv_tag}"
                 f"{mem_tag}"
             )
             for inv in summary["email_sync"].get("new_private_invitations") or []:

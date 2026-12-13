@@ -118,6 +118,15 @@ def test_clone_or_update_repo_dry_run_offline_and_local_git_roundtrip(tmp_path: 
     assert res_off.status == "cached_offline"
     assert res_off.local_path == str(cloned_p)
 
+    # Windows MAX_PATH protection helper returns `-c core.longpaths=true` on Windows
+    from engine.repo_cloner import _git_longpath_args
+
+    lp = _git_longpath_args()
+    if os.name == "nt":
+        assert lp == ["-c", "core.longpaths=true"]
+    else:
+        assert lp == []
+
 
 def test_cli_clone_flag_parsing_forwarding_and_autohunt_dry_run(tmp_path: Path) -> None:
     parser = build_swarm_parser()
