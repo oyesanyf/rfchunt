@@ -21,7 +21,9 @@ from engine.memory_reclaimer import (
     get_process_rss_mb,
     prune_cycle_directories,
     prune_ephemeral_artifacts,
+    prune_repos_cache,
     shrink_sqlite_db,
+    terminate_process_tree,
 )
 from ollama_manager import (
     OllamaLifecycleManager,
@@ -613,3 +615,124 @@ def test_prune_readonly_har_temp_files_har_reports_and_cli_on_pressure_policy(
     )
     assert res_elev["report"]["before"]["pressure_level"] in ("elevated", "critical")
     assert res_elev["report"]["ollama_unload_triggered"] is True
+
+
+def test_prune_repos_cache_enforces_lru_count_and_mb_while_protecting_pinned_targets(tmp_path: Path) -> None:
+    rc_dir = tmp_path / "repos_cache"
+    rc_dir.mkdir()
+
+    base_t = time.time() - 5000.0
+    pinned = rc_dir / "IBM__pinned-repo"
+    pinned.mkdir()
+    (pinned / "payload.bin").write_bytes(b"A" * (600 * 1024))  # 0.6 MB, oldest but PROTECTED
+    os.utime(pinned, (base_t, base_t))
+
+    repo_names = ["IBM__old1", "IBM__old2", "IBM__mid3", "IBM__new4"]
+    for idx, name in enumerate(repo_names, start=1):
+        d = rc_dir / name
+        d.mkdir()
+        git_obj = d / ".git" / "objects" / "pack"
+        git_obj.mkdir(parents=True)
+        ro_file = git_obj / "pack.idx"
+        ro_file.write_bytes(b"B" * (600 * 1024))  # ~0.6 MB each
+        os.chmod(ro_file, 0o444)  # Windows read-only git packfile simulation
+        os.utime(d, (base_t + idx * 100, base_t + idx * 100))
+
+    # 1. Dry-run counts evictions without deleting any files
+    dry_cnt, dry_mb = prune_repos_cache(
+        rc_dir,
+        max_retained_repos=3,
+        max_cache_mb=1.5,
+        protected_paths=[pinned],
+        dry_run=True,
+    )
+    assert dry_cnt >= 2
+    assert dry_mb > 0.5
+    assert (rc_dir / "IBM__old1").is_dir()
+
+    # 2. Live prune evicts oldest non-protected clones (even with read-only .git files) and keeps pinned + newest
+    pruned_cnt, freed_mb = prune_repos_cache(
+        rc_dir,
+        max_retained_repos=3,
+        max_cache_mb=1.5,
+        protected_paths=[pinned],
+        dry_run=False,
+    )
+    assert pruned_cnt >= 3
+    assert freed_mb >= 1.5
+    assert pinned.is_dir()  # Protected target NEVER deleted even though oldest!
+    assert (rc_dir / "IBM__new4").is_dir()
+    assert not (rc_dir / "IBM__old1").exists()
+    assert not (rc_dir / "IBM__old2").exists()
+
+
+def test_reclaim_node_boundary_normal_vs_elevated_escalation_and_process_tree_kill(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    trim_calls = {"n": 0}
+    unload_calls = {"n": 0}
+    db_file = tmp_path / "node_state.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t (x TEXT)")
+    conn.execute("INSERT INTO t VALUES ('abc')")
+    conn.commit()
+    conn.close()
+
+    # Normal RAM -> fast trim only (no OS trim or Ollama unload)
+    rec_norm = MemoryReclaimer(
+        memory_probe_fn=lambda: (16.0, 10.0, 0.0),
+        rss_probe_fn=lambda: 180.0,
+        os_trim_fn=lambda: (trim_calls.__setitem__("n", trim_calls["n"] + 1) or True, "mock"),
+        ollama_unload_fn=lambda ep: (unload_calls.__setitem__("n", unload_calls["n"] + 1) or {"status": "unloaded"}),
+    )
+    r_norm = rec_norm.reclaim_node_boundary("audit_targets_node", sqlite_paths=[db_file])
+    assert r_norm["escalated"] is False
+    assert trim_calls["n"] == 0
+    assert unload_calls["n"] == 0
+
+    # Elevated RAM pressure on 8 GB laptop -> auto-escalates to OS trim + SQLite shrink + Ollama unload!
+    rec_elev = MemoryReclaimer(
+        memory_probe_fn=lambda: (8.0, 1.8, 0.0),
+        rss_probe_fn=lambda: 420.0,
+        os_trim_fn=lambda: (trim_calls.__setitem__("n", trim_calls["n"] + 1) or True, "mock"),
+        ollama_unload_fn=lambda ep: (unload_calls.__setitem__("n", unload_calls["n"] + 1) or {"status": "unloaded"}),
+    )
+    r_elev = rec_elev.reclaim_node_boundary("audit_targets_node", sqlite_paths=[db_file])
+    assert r_elev["escalated"] is True
+    assert r_elev["os_trim_applied"] is True
+    assert r_elev["sqlite_trimmed"] == 1
+    assert trim_calls["n"] == 1
+    assert unload_calls["n"] == 1
+
+    # Process-tree termination cleans up parent + grandchild subprocess cleanly
+    child_code = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "print(p.pid, flush=True); time.sleep(30)"
+    )
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    parent_proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        creationflags=win_flags,
+    )
+    try:
+        gc_line = parent_proc.stdout.readline().strip() if parent_proc.stdout else ""
+        grandchild_pid = int(gc_line)
+        killed = terminate_process_tree(parent_proc.pid, timeout_sec=2.0)
+        parent_proc.wait(timeout=3.0)
+        assert killed >= 1
+        try:
+            import psutil  # type: ignore[import-untyped]
+
+            assert not psutil.pid_exists(grandchild_pid)
+        except ImportError:
+            pass
+    finally:
+        if parent_proc.poll() is None:
+            parent_proc.kill()
+            parent_proc.wait(timeout=2.0)

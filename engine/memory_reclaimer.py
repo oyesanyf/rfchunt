@@ -42,6 +42,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -524,6 +525,178 @@ def prune_cycle_directories(
     return pruned
 
 
+def _dir_size_bytes_safe(dir_path: Path) -> int:
+    """Computes regular-file byte total inside `dir_path` without traversing symlinks/junctions."""
+    total = 0
+    stack = [dir_path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    p = Path(entry.path)
+                    if _is_link_or_junction(p):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(p)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def prune_repos_cache(
+    repos_cache_dir: Optional[Union[str, Path]],
+    *,
+    max_retained_repos: int = 12,
+    max_cache_mb: float = 350.0,
+    protected_paths: Sequence[Union[str, Path]] = (),
+    dry_run: bool = False,
+) -> Tuple[int, float]:
+    """
+    Safely enforces bounded LRU count & size budgets on 24/7 shallow-cloned repositories
+    inside `<out_root>/repos_cache/` so continuous multi-week auto-replenishment cannot
+    exhaust disk space, NTFS handles, or Windows standby RAM cache.
+
+    Safety invariants:
+      - Refuses OS critical system paths, symlinks, and Windows NTFS junctions.
+      - Never deletes any directory matching `protected_paths` (explicit `--target` repos
+        or currently active cycle targets).
+      - Clears Windows read-only `.git` packfiles via `_safe_rmtree_dir` while verifying
+        strict containment under `repos_cache_dir`.
+      - Preserves SQLite commit-SHA dedup history in `hunt_state.sqlite3`.
+      - Respects `dry_run=True` (counts candidates & bytes without deleting anything).
+    Returns `(dirs_pruned, mb_freed)`.
+    """
+    if repos_cache_dir is None or (int(max_retained_repos) < 0 and float(max_cache_mb) < 0):
+        return 0, 0.0
+    raw = Path(repos_cache_dir)
+    if _is_link_or_junction(raw):
+        return 0, 0.0
+    r_root = raw.resolve(strict=False)
+    if not r_root.is_dir() or _is_protected_system_path(r_root):
+        return 0, 0.0
+
+    protected_resolved = set()
+    for pp in protected_paths or ():
+        if not pp:
+            continue
+        try:
+            protected_resolved.add(Path(pp).resolve(strict=False))
+        except OSError:
+            continue
+
+    protected_entries: List[Tuple[float, int, str, Path]] = []
+    evictable_entries: List[Tuple[float, int, str, Path]] = []
+
+    try:
+        for child in list(r_root.iterdir()):
+            if _is_link_or_junction(child) or not child.is_dir():
+                continue
+            try:
+                resolved_child = child.resolve(strict=False)
+                if resolved_child == r_root or not resolved_child.is_relative_to(r_root):
+                    continue
+                mtime = float(child.stat().st_mtime)
+                sz = _dir_size_bytes_safe(child)
+            except OSError:
+                continue
+            item = (mtime, sz, child.name, child)
+            if resolved_child in protected_resolved:
+                protected_entries.append(item)
+            else:
+                evictable_entries.append(item)
+    except OSError:
+        return 0, 0.0
+
+    # Sort evictable clones oldest-first (LRU eviction)
+    evictable_entries.sort(key=lambda item: (item[0], item[2]))
+    total_count = len(protected_entries) + len(evictable_entries)
+    total_bytes = sum(x[1] for x in protected_entries) + sum(x[1] for x in evictable_entries)
+    max_bytes = max(0.0, float(max_cache_mb)) * (1024.0 ** 2)
+    max_cnt = max(0, int(max_retained_repos))
+
+    pruned_count = 0
+    freed_bytes = 0
+    for _mtime, sz, _name, stale_repo in evictable_entries:
+        over_count = total_count > max_cnt
+        over_size = (max_bytes > 0.0) and (total_bytes > max_bytes)
+        if not (over_count or over_size):
+            break
+        if not dry_run:
+            if not _safe_rmtree_dir(stale_repo, r_root):
+                continue
+        pruned_count += 1
+        freed_bytes += sz
+        total_count -= 1
+        total_bytes = max(0, total_bytes - sz)
+
+    return pruned_count, round(freed_bytes / (1024.0 ** 2), 2)
+
+
+def terminate_process_tree(pid: int, *, timeout_sec: float = 3.0) -> int:
+    """
+    Deterministically terminates a timed-out subprocess AND all of its descendants
+    (e.g. `semgrep.exe`, `zizmor.exe`, `git.exe`, `lean.exe`) so orphaned scanner children
+    cannot leak RAM across 24/7 cycles. Strictly `shell=False` with `CREATE_NO_WINDOW`.
+    """
+    try:
+        target_pid = int(pid)
+    except (TypeError, ValueError):
+        return 0
+    if target_pid <= 0 or target_pid == os.getpid():
+        return 0
+
+    killed = 0
+    psutil_handled = False
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        parent = psutil.Process(target_pid)
+        procs = parent.children(recursive=True) + [parent]
+        for p in procs:
+            try:
+                p.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        gone, alive = psutil.wait_procs(procs, timeout=max(0.2, float(timeout_sec)))
+        killed += len(gone)
+        for p in alive:
+            try:
+                p.kill()
+                killed += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=1.0)
+        psutil_handled = True
+    except Exception:
+        psutil_handled = False
+
+    if not psutil_handled and os.name == "nt":
+        try:
+            win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            res = subprocess.run(
+                ["taskkill.exe", "/F", "/T", "/PID", str(target_pid)],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+                creationflags=win_flags,
+            )
+            if res.returncode == 0:
+                killed = max(killed, 1)
+        except Exception:
+            pass
+
+    return killed
+
+
 @dataclass
 class MemorySnapshot:
     timestamp: str
@@ -555,6 +728,9 @@ class ReclaimPolicy:
     recommended_qwen_model: str = "qwen2.5:7b"
     max_retained_har_files: int = 15
     max_retained_cycle_dirs: int = 12
+    max_retained_repos_cache: int = 30
+    max_repos_cache_mb: float = 1024.0
+    isolate_cycle_process: bool = False
     max_cycle_history: int = 100
     max_mc_findings_per_lane: int = 1000
     temp_max_age_sec: float = 3600.0
@@ -571,6 +747,8 @@ class ReclaimPolicy:
         ollama_unload_policy: str = "auto",
         max_retained_har_files: Optional[int] = None,
         max_retained_cycle_dirs: Optional[int] = None,
+        max_retained_repos_cache: Optional[int] = None,
+        max_repos_cache_mb: Optional[float] = None,
         allow_in_tests: bool = False,
     ) -> "ReclaimPolicy":
         prof = compute_adaptive_memory_profile(
@@ -606,6 +784,17 @@ class ReclaimPolicy:
                 if max_retained_cycle_dirs is not None
                 else int(prof.get("max_retained_cycle_dirs", 12))
             ),
+            max_retained_repos_cache=(
+                int(max_retained_repos_cache)
+                if max_retained_repos_cache is not None
+                else int(prof.get("max_retained_repos_cache", 30))
+            ),
+            max_repos_cache_mb=(
+                float(max_repos_cache_mb)
+                if max_repos_cache_mb is not None
+                else float(prof.get("max_repos_cache_mb", 1024.0))
+            ),
+            isolate_cycle_process=bool(prof.get("isolate_cycle_process", False)),
             max_cycle_history=int(prof["max_cycle_history"]),
             max_mc_findings_per_lane=int(prof["max_mc_findings_per_lane"]),
         )
@@ -635,6 +824,9 @@ class ReclaimReport:
     har_files_pruned: int = 0
     har_reports_pruned: int = 0
     cycle_dirs_pruned: int = 0
+    repos_cache_pruned: int = 0
+    repos_cache_mb_freed: float = 0.0
+    node_reclaims_count: int = 0
     duration_ms: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -663,6 +855,8 @@ class MemoryReclaimer:
         sqlite_paths: Sequence[Union[str, Path]] = (),
         har_dir: Optional[Union[str, Path]] = None,
         cycle_output_dir: Optional[Union[str, Path]] = None,
+        repos_cache_dir: Optional[Union[str, Path]] = None,
+        protected_repo_paths: Sequence[Union[str, Path]] = (),
         memory_probe_fn: Optional[Callable[[], Tuple[float, float, float]]] = None,
         rss_probe_fn: Optional[Callable[[], float]] = None,
         os_trim_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
@@ -682,8 +876,11 @@ class MemoryReclaimer:
         self._sqlite_paths: List[Path] = [Path(p) for p in sqlite_paths if p]
         self.har_dir = Path(har_dir) if har_dir is not None else None
         self.cycle_output_dir = Path(cycle_output_dir) if cycle_output_dir is not None else None
+        self.repos_cache_dir = Path(repos_cache_dir) if repos_cache_dir is not None else None
+        self._protected_repo_paths: List[Path] = [Path(p) for p in protected_repo_paths if p]
         self._cache_clearers: Dict[str, Callable[[], Any]] = {}
         self._reclaim_count: int = 0
+        self._node_reclaim_count: int = 0
         self._last_report: Optional[ReclaimReport] = None
 
         if policy is not None:
@@ -772,6 +969,96 @@ class MemoryReclaimer:
             return True
         return bool(self.policy.unload_ollama_after_cycle)
 
+    def reclaim_node_boundary(
+        self,
+        node_name: str,
+        *,
+        sqlite_paths: Sequence[Union[str, Path]] = (),
+        dry_run: bool = False,
+        allow_in_tests: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Lightweight inter-node reclamation executed between LangGraph agent nodes and
+        between sequential target audits. Always trims stdlib caches and gen-0/1 GC;
+        automatically escalates to full gen-2 GC + SQLite shrink + Ollama eviction +
+        OS heap trim whenever live RAM pressure is elevated or critical.
+        """
+        with self._lock:
+            before = self.inspect_memory(allow_in_tests=allow_in_tests)
+            if dry_run:
+                return {
+                    "node": str(node_name or "node"),
+                    "status": "dry_run",
+                    "escalated": before.pressure_level in ("elevated", "critical"),
+                    "pressure_level": before.pressure_level,
+                    "before_rss_mb": before.process_rss_mb,
+                    "after_rss_mb": before.process_rss_mb,
+                    "free_ram_gb": before.free_ram_gb,
+                    "gc_collected": 0,
+                    "os_trim_applied": False,
+                }
+
+            try:
+                re.purge()
+            except Exception:
+                pass
+            try:
+                linecache.clearcache()
+            except Exception:
+                pass
+
+            gc_collected = 0
+            for gen in (0, 1):
+                try:
+                    gc_collected += int(gc.collect(gen))
+                except Exception:
+                    pass
+
+            escalated = before.pressure_level in ("elevated", "critical")
+            os_trim_ok = False
+            sqlite_trimmed = 0
+            ollama_unloaded = False
+
+            if escalated:
+                try:
+                    gc_collected += int(gc.collect(2))
+                except Exception:
+                    pass
+                all_dbs = list(dict.fromkeys([*self._sqlite_paths, *(Path(p) for p in sqlite_paths if p)]))
+                for db_p in all_dbs:
+                    if shrink_sqlite_db(db_p):
+                        sqlite_trimmed += 1
+                if self.should_unload_ollama(before, entering_cooldown=False, force=(before.pressure_level == "critical")):
+                    try:
+                        if self._ollama_unload_fn is not None:
+                            self._ollama_unload_fn(self.ollama_endpoint)
+                        else:
+                            OllamaLifecycleManager.unload_all_models(
+                                endpoint=self.ollama_endpoint,
+                                allow_in_tests=allow_in_tests,
+                            )
+                        ollama_unloaded = True
+                    except Exception:
+                        pass
+                if self.policy.enable_os_heap_trim:
+                    os_trim_ok, _ = self._os_trim_fn()
+
+            after = self.inspect_memory(allow_in_tests=allow_in_tests)
+            self._node_reclaim_count += 1
+            return {
+                "node": str(node_name or "node"),
+                "status": "reclaimed",
+                "escalated": escalated,
+                "pressure_level": after.pressure_level,
+                "before_rss_mb": before.process_rss_mb,
+                "after_rss_mb": after.process_rss_mb,
+                "free_ram_gb": after.free_ram_gb,
+                "gc_collected": gc_collected,
+                "sqlite_trimmed": sqlite_trimmed,
+                "ollama_unloaded": ollama_unloaded,
+                "os_trim_applied": bool(os_trim_ok),
+            }
+
     def reclaim(
         self,
         *,
@@ -781,6 +1068,8 @@ class MemoryReclaimer:
         sqlite_paths: Sequence[Union[str, Path]] = (),
         har_dir: Optional[Union[str, Path]] = None,
         cycle_output_dir: Optional[Union[str, Path]] = None,
+        repos_cache_dir: Optional[Union[str, Path]] = None,
+        protected_repo_paths: Sequence[Union[str, Path]] = (),
         dry_run: bool = False,
         allow_in_tests: bool = False,
     ) -> ReclaimReport:
@@ -795,6 +1084,10 @@ class MemoryReclaimer:
             )
             eff_har_dir = Path(har_dir) if har_dir is not None else self.har_dir
             eff_cycle_dir = Path(cycle_output_dir) if cycle_output_dir is not None else self.cycle_output_dir
+            eff_repos_dir = Path(repos_cache_dir) if repos_cache_dir is not None else self.repos_cache_dir
+            all_protected_repos = list(
+                dict.fromkeys([*self._protected_repo_paths, *(Path(p) for p in protected_repo_paths if p)])
+            )
             all_dbs: List[Path] = list(dict.fromkeys([*self._sqlite_paths, *(Path(p) for p in sqlite_paths if p)]))
             clearers_snapshot = list(self._cache_clearers.items())
 
@@ -809,6 +1102,13 @@ class MemoryReclaimer:
                 cycle_cnt = prune_cycle_directories(
                     eff_cycle_dir,
                     max_retained_dirs=self.policy.max_retained_cycle_dirs,
+                    dry_run=True,
+                )
+                repos_cnt, repos_mb = prune_repos_cache(
+                    eff_repos_dir,
+                    max_retained_repos=self.policy.max_retained_repos_cache,
+                    max_cache_mb=self.policy.max_repos_cache_mb,
+                    protected_paths=all_protected_repos,
                     dry_run=True,
                 )
                 har_rep_cnt = (
@@ -840,6 +1140,9 @@ class MemoryReclaimer:
                     har_files_pruned=har_cnt,
                     har_reports_pruned=har_rep_cnt,
                     cycle_dirs_pruned=cycle_cnt,
+                    repos_cache_pruned=repos_cnt,
+                    repos_cache_mb_freed=repos_mb,
+                    node_reclaims_count=self._node_reclaim_count,
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
                 return rep
@@ -904,6 +1207,13 @@ class MemoryReclaimer:
                 max_retained_dirs=self.policy.max_retained_cycle_dirs,
                 dry_run=False,
             )
+            repos_cnt, repos_mb = prune_repos_cache(
+                eff_repos_dir,
+                max_retained_repos=self.policy.max_retained_repos_cache,
+                max_cache_mb=self.policy.max_repos_cache_mb,
+                protected_paths=all_protected_repos,
+                dry_run=False,
+            )
             har_rep_cnt = (
                 prune_har_reports(
                     eff_cycle_dir / "har_reports",
@@ -941,6 +1251,9 @@ class MemoryReclaimer:
                 har_files_pruned=har_cnt,
                 har_reports_pruned=har_rep_cnt,
                 cycle_dirs_pruned=cycle_cnt,
+                repos_cache_pruned=repos_cnt,
+                repos_cache_mb_freed=repos_mb,
+                node_reclaims_count=self._node_reclaim_count,
                 duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
             self._reclaim_count += 1
@@ -1048,6 +1361,8 @@ __all__ = [
     "prune_cycle_directories",
     "prune_ephemeral_artifacts",
     "prune_har_reports",
+    "prune_repos_cache",
     "shrink_sqlite_db",
+    "terminate_process_tree",
     "trim_process_memory",
 ]

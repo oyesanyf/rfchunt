@@ -474,7 +474,11 @@ def run_step(
     timeout_sec: float = 600.0,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Executes one CLI stage with `shell=False`, deterministic timeout, and structured telemetry."""
+    """
+    Executes one CLI stage with `shell=False`, deterministic timeout, process-tree
+    termination on timeout (prevents orphaned `semgrep`/`git`/`lean` RAM leaks on Windows),
+    and structured telemetry.
+    """
     started = time.monotonic()
     if dry_run:
         return {
@@ -486,31 +490,48 @@ def run_step(
             "stdout_tail": "",
             "stderr_tail": "",
         }
+    proc: subprocess.Popen[str] | None = None
     try:
         win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             list(cmd),
             cwd=str(cwd),
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(5.0, float(timeout_sec)),
-            check=False,
             creationflags=win_flags,
         )
+        out_txt, err_txt = proc.communicate(timeout=max(5.0, float(timeout_sec)))
+        rc = int(proc.returncode or 0)
         return {
             "label": label,
-            "status": "ok" if proc.returncode == 0 else "failed",
-            "exit_code": int(proc.returncode),
+            "status": "ok" if rc == 0 else "failed",
+            "exit_code": rc,
             "duration_sec": round(time.monotonic() - started, 2),
             "command": list(cmd),
-            "stdout_tail": (proc.stdout or "")[-2000:],
-            "stderr_tail": (proc.stderr or "")[-2000:],
+            "stdout_tail": (out_txt or "")[-2000:],
+            "stderr_tail": (err_txt or "")[-2000:],
         }
     except subprocess.TimeoutExpired as exc:
+        killed_tree = 0
+        if proc is not None and proc.pid:
+            try:
+                from engine.memory_reclaimer import terminate_process_tree
+
+                killed_tree = terminate_process_tree(proc.pid)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
         return {
             "label": label,
             "status": "timeout",
@@ -518,7 +539,7 @@ def run_step(
             "duration_sec": round(time.monotonic() - started, 2),
             "command": list(cmd),
             "stdout_tail": "",
-            "stderr_tail": f"Timed out after {timeout_sec}s: {exc}",
+            "stderr_tail": f"Timed out after {timeout_sec}s (tree_killed={killed_tree}): {exc}",
         }
     except OSError as exc:
         return {
@@ -530,6 +551,85 @@ def run_step(
             "stdout_tail": "",
             "stderr_tail": str(exc),
         }
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                from engine.memory_reclaimer import terminate_process_tree
+
+                terminate_process_tree(proc.pid)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _load_draft_qa_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8", errors="ignore"))
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return {str(k): dict(v) for k, v in data["entries"].items() if isinstance(v, dict)}
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {}
+
+
+def _save_draft_qa_cache(cache_path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep cache bounded so multi-month runs stay lightweight
+        if len(entries) > 500:
+            items = sorted(
+                entries.items(),
+                key=lambda kv: str(kv[1].get("checked_utc") or ""),
+                reverse=True,
+            )[:500]
+            entries = dict(items)
+        cache_path.write_text(
+            json.dumps(
+                {"schema": "rfchunt.draft_qa_cache.v1", "updated_utc": utc_now_iso(), "entries": entries},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _build_isolated_worker_argv(raw_argv: Sequence[str], cycle_num: int) -> list[str]:
+    """
+    Constructs child worker argv from supervisor argv by stripping watch-loop flags
+    and pinning `--single-cycle-worker --worker-cycle-num <N>` so each LangGraph cycle
+    exits cleanly and returns 100% of its heap arenas to the OS.
+    """
+    strip_bool = {
+        "--watch",
+        "--isolate-cycle-process",
+        "--no-isolate-cycle-process",
+        "--single-cycle-worker",
+    }
+    strip_with_val = {"--interval-minutes", "--max-cycles", "--worker-cycle-num"}
+    out: list[str] = []
+    i = 0
+    raw_list = list(raw_argv)
+    while i < len(raw_list):
+        tok = str(raw_list[i])
+        if tok in strip_bool:
+            i += 1
+            continue
+        if tok in strip_with_val:
+            i += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in strip_with_val):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    out.extend(["--single-cycle-worker", "--worker-cycle-num", str(max(1, int(cycle_num)))])
+    return out
 
 
 def sync_watchlist_repo(
@@ -799,71 +899,15 @@ def maybe_start_modelfusion_server(
     return {"started": True, "reachable": False, "endpoint": endpoint, "note": "spawned_warming_up"}
 
 
-def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, Any]:
-    """Executes one complete end-to-end defensive hunting + violation + QA cycle."""
-    cycle_started = utc_now_iso()
-    out_root = Path(args.out).resolve()
-    cycle_id = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    cycle_dir = out_root / f"cycle_{cycle_id}_n{cycle_num}"
-    if not args.dry_run:
-        cycle_dir.mkdir(parents=True, exist_ok=True)
-
-    # Stage 0: Fast <=400ms Pre-Flight Probes
-    mf_endpoint = args.modelfusion_endpoint.rstrip("/")
-    ollama_endpoint = args.ollama_endpoint.rstrip("/")
-    mf_start_info: dict[str, Any] = {"started": False, "reachable": False, "endpoint": mf_endpoint}
-    if args.start_modelfusion and not args.embedded:
-        mf_start_info = maybe_start_modelfusion_server(
-            Path(args.modelfusion_cli),
-            Path(args.modelfusion_db),
-            args.modelfusion_port,
-            dry_run=args.dry_run,
-        )
-
-    mf_reachable = (
-        False
-        if args.embedded or args.dry_run
-        else (
-            bool(mf_start_info.get("reachable"))
-            or probe_http_fast(f"{mf_endpoint}/health")
-            or probe_http_fast(f"{mf_endpoint}/api/health")
-        )
-    )
-    ollama_tags = [] if (args.embedded or args.dry_run) else discover_ollama_models(ollama_endpoint)
-    abliterated_tags = [
-        t for t in ollama_tags
-        if any(k in t.lower() for k in ("abliterat", "obliterat", "foundation-sec"))
-    ]
-
-    env = build_process_env(
-        modelfusion_endpoint=mf_endpoint,
-        ollama_endpoint=ollama_endpoint,
-        use_modelfusion=mf_reachable and not args.no_modelfusion,
-        model_override=args.model,
-        offline=args.embedded,
-    )
-
-    steps: list[dict[str, Any]] = []
-    targets_to_audit: list[tuple[str, Path]] = []
-    target_repo_slug_by_path: dict[str, str] = {}
-
-    # Persistent SQLite WAL Deduplication & Processed-State Ledger (`hunt_state.sqlite3`):
-    # Tracks every processed target commit SHA / folder digest AND every drafted/staged/submitted
-    # HackerOne report so repeated `--hunt` / `--swarm` runs never scan unchanged commits or
-    # create duplicate HackerOne drafts.
-    dedup_db_path = (
-        Path(str(args.dedup_db)).resolve()
-        if getattr(args, "dedup_db", None)
-        else (out_root / "hunt_state.sqlite3")
-    )
-    shared_ledger_path = out_root / "submission_ledger.json"
-    dedup_db: HuntDedupDB | None = None
-    if not args.dry_run:
-        dedup_db = HuntDedupDB(dedup_db_path)
-        dedup_db.sync_from_draft_tracker(
-            out_root / "draft_submit_tracker.sqlite3",
-            seed_defaults=True,
-        )
+def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    out_root: Path = ctx["out_root"]
+    cycle_dir: Path = ctx["cycle_dir"]
+    env: dict[str, str] = ctx["env"]
+    dedup_db_path: Path = ctx["dedup_db_path"]
+    steps: list[dict[str, Any]] = ctx["steps"]
+    targets_to_audit: list[tuple[str, Path]] = ctx["targets_to_audit"]
+    target_repo_slug_by_path: dict[str, str] = ctx["target_repo_slug_by_path"]
 
     # Stage 0A: Interactive Browser Hunt Session (opens --hunt-url, waits for human login/2FA/CAPTCHA,
     # syncs inbox/cooldown `can_submit_draft?`/Signal, discovers unlocked programs & GitHub repos)
@@ -1281,9 +1325,31 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             for _prio, prog_name, repo_path in discovered_local[:local_budget]:
                 targets_to_audit.append((prog_name, repo_path))
 
+    ctx["browser_hunt_active"] = browser_hunt_active
+    ctx["browser_hunt_session"] = browser_hunt_session
+    ctx["email_sync_summary"] = email_sync_summary
+    ctx["ml_program_selection"] = ml_program_selection
+    ctx["watchlist_path"] = watchlist_path
+    return {"targets_audited_count": len(targets_to_audit)}
+
+
+def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    cycle_id: str = ctx["cycle_id"]
+    out_root: Path = ctx["out_root"]
+    cycle_dir: Path = ctx["cycle_dir"]
+    env: dict[str, str] = ctx["env"]
+    dedup_db: HuntDedupDB | None = ctx["dedup_db"]
+    shared_ledger_path: Path = ctx["shared_ledger_path"]
+    blackboard_db: str = ctx["blackboard_db"]
+    steps: list[dict[str, Any]] = ctx["steps"]
+    targets_to_audit: list[tuple[str, Path]] = ctx["targets_to_audit"]
+    target_repo_slug_by_path: dict[str, str] = ctx["target_repo_slug_by_path"]
+    per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
+    cycle_reclaimer = ctx.get("cycle_reclaimer")
+    cycle_sql_paths = ctx["cycle_sql_paths"]
+
     # Stage 2 & Stage 3: Fast 3-Stage OODA + Exhaustive Multi-Engine Ensemble Audit per eligible target
-    per_target_results: list[dict[str, Any]] = []
-    blackboard_db = str(Path(args.blackboard_db).resolve()) if args.blackboard_db else str(out_root / "blackboard.sqlite3")
     swarm_enabled = bool(getattr(args, "swarm", False))
     raw_sw = getattr(args, "swarm_workers", None)
     eff_swarm_workers = (
@@ -1566,6 +1632,30 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             l_steps, t_res = _audit_single_target(idx, prog, target_dir)
             steps.extend(l_steps)
             per_target_results.append(t_res)
+            if cycle_reclaimer is not None and not args.dry_run and t_res.get("status") not in ("skipped_ineligible", "skipped_already_processed"):
+                try:
+                    cycle_reclaimer.reclaim_node_boundary(
+                        f"target_{idx}_{prog}",
+                        sqlite_paths=cycle_sql_paths(),
+                        dry_run=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+    ctx["_audit_single_target"] = _audit_single_target
+    ctx["swarm_enabled"] = swarm_enabled
+    ctx["eff_swarm_workers"] = eff_swarm_workers
+    return {"targets_audited_count": len(per_target_results)}
+
+
+def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    cycle_id: str = ctx["cycle_id"]
+    cycle_dir: Path = ctx["cycle_dir"]
+    dedup_db: HuntDedupDB | None = ctx["dedup_db"]
+    shared_ledger_path: Path = ctx["shared_ledger_path"]
+    steps: list[dict[str, Any]] = ctx["steps"]
+    per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
 
     # Stage 3B: HAR File Threat Hunting (Module 21 REA + Deterministic HAR Detectors + HackerOne Porting)
     har_hunt_summary: dict[str, Any] = {
@@ -1751,7 +1841,9 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 )
             har_hunt_summary["files"].append(har_rec)
 
-    # Stage 3C: Automatic Queue-Starvation Detection & Hawkes/Gittins Fresh-Target Replenishment
+    ctx["har_hunt_summary"] = har_hunt_summary
+
+    # Compute queue-starvation verdict to drive LangGraph conditional edge into Stage 3C
     queue_starvation_summary: dict[str, Any] = {
         "starvation_detected": False,
         "reason": "fresh_work_present",
@@ -1764,8 +1856,9 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "replenished_targets": [],
         "planned_candidates": [],
     }
+    should_replenish = False
     try:
-        from engine.queue_replenisher import QueueStarvationReplenisher, assess_queue_starvation
+        from engine.queue_replenisher import assess_queue_starvation
 
         starv = assess_queue_starvation(
             per_target_results,
@@ -1782,10 +1875,44 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 "fresh_audited_before_replenish": starv.fresh_audited_count,
                 "skipped_ineligible_count": starv.skipped_ineligible_count,
                 "skipped_already_processed_count": starv.skipped_already_processed_count,
-                "replenish_status": "not_needed" if not starv.starvation_detected else "disabled",
+                "replenish_status": (
+                    "skipped_embedded_offline"
+                    if (starv.starvation_detected and args.embedded)
+                    else ("not_needed" if not starv.starvation_detected else "disabled")
+                ),
             }
         )
-        if starv.starvation_detected and auto_rep_enabled and not args.embedded:
+        ctx["starvation_assessment"] = starv
+        should_replenish = bool(starv.starvation_detected and auto_rep_enabled and not args.embedded)
+    except Exception as exc:  # noqa: BLE001
+        queue_starvation_summary["replenish_status"] = f"error:{exc}"
+    ctx["queue_starvation_summary"] = queue_starvation_summary
+    return {
+        "starvation_detected": bool(queue_starvation_summary.get("starvation_detected")),
+        "should_replenish": should_replenish,
+    }
+
+
+def _stage_starvation_replenish(ctx: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    out_root: Path = ctx["out_root"]
+    dedup_db: HuntDedupDB | None = ctx["dedup_db"]
+    watchlist_path: Path = ctx["watchlist_path"]
+    steps: list[dict[str, Any]] = ctx["steps"]
+    targets_to_audit: list[tuple[str, Path]] = ctx["targets_to_audit"]
+    target_repo_slug_by_path: dict[str, str] = ctx["target_repo_slug_by_path"]
+    per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
+    _audit_single_target = ctx["_audit_single_target"]
+    queue_starvation_summary: dict[str, Any] = ctx["queue_starvation_summary"]
+    starv = ctx.get("starvation_assessment")
+    cycle_reclaimer = ctx.get("cycle_reclaimer")
+    cycle_sql_paths = ctx["cycle_sql_paths"]
+
+    # Stage 3C: Automatic Queue-Starvation Detection & Hawkes/Gittins Fresh-Target Replenishment
+    try:
+        from engine.queue_replenisher import QueueStarvationReplenisher
+
+        if starv is not None and starv.starvation_detected and not args.embedded:
             max_rep = max(1, min(6, int(getattr(args, "auto_replenish_max", 2) or 2)))
             replenisher = QueueStarvationReplenisher(
                 eligibility_db_path=args.eligibility_db,
@@ -1839,11 +1966,47 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                     t_res["hawkes_p_win"] = rep_item.get("p_win")
                     steps.extend(l_steps)
                     per_target_results.append(t_res)
+                    if cycle_reclaimer is not None:
+                        try:
+                            cycle_reclaimer.reclaim_node_boundary(
+                                f"replenish_target_{next_idx}_{r_prog}",
+                                sqlite_paths=cycle_sql_paths(),
+                                dry_run=False,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     next_idx += 1
-        elif starv.starvation_detected and args.embedded:
-            queue_starvation_summary["replenish_status"] = "skipped_embedded_offline"
     except Exception as exc:  # noqa: BLE001
         queue_starvation_summary["replenish_status"] = f"error:{exc}"
+    return {"targets_audited_count": len(per_target_results)}
+
+
+def _stage_triage_and_verify(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic anti-FP screening over newly created Tier-1 local triage drafts."""
+    per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
+    new_local_drafts: list[dict[str, Any]] = []
+    for tr in per_target_results:
+        for ld_item in tr.get("local_triage_drafts") or []:
+            if isinstance(ld_item, dict):
+                new_local_drafts.append(ld_item)
+    try:
+        from engine.autohunt_langgraph import verify_local_triage_drafts_deterministic
+
+        triage_res = verify_local_triage_drafts_deterministic(new_local_drafts)
+    except Exception as exc:  # noqa: BLE001
+        triage_res = {"evaluated_count": 0, "kept_count": 0, "refuted_count": 0, "error": str(exc)}
+    ctx["triage_screening_summary"] = triage_res
+    return {
+        "local_drafts_created": len(new_local_drafts),
+        "triage_kept_count": int(triage_res.get("kept_count") or 0),
+        "triage_refuted_count": int(triage_res.get("refuted_count") or 0),
+    }
+
+
+def _stage_lean_verify(ctx: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    env: dict[str, str] = ctx["env"]
+    steps: list[dict[str, Any]] = ctx["steps"]
 
     # Stage 4: Lean 4 Formal Proof Kernel Verification
     if not args.skip_lean:
@@ -1858,6 +2021,20 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 dry_run=args.dry_run,
             )
         )
+    return {}
+
+
+def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    out_root: Path = ctx["out_root"]
+    cycle_dir: Path = ctx["cycle_dir"]
+    env: dict[str, str] = ctx["env"]
+    dedup_db: HuntDedupDB | None = ctx["dedup_db"]
+    shared_ledger_path: Path = ctx["shared_ledger_path"]
+    steps: list[dict[str, Any]] = ctx["steps"]
+    per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
+    email_sync_summary: dict[str, Any] = ctx["email_sync_summary"]
+    har_hunt_summary: dict[str, Any] = ctx["har_hunt_summary"]
 
     # Stage 5: Hard Safety Violation Check + Strict QA Audit (`qa-drafts --strict`) + Optional Draft-Only Staging
     draft_violations: list[dict[str, Any]] = []
@@ -1880,6 +2057,15 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
 
     seen_md: set[Path] = set()
     qa_status_by_path: dict[str, str] = {}
+    qa_cache_path = out_root / "draft_qa_cache.json"
+    draft_qa_cache = (
+        _load_draft_qa_cache(qa_cache_path)
+        if (not args.dry_run and not getattr(args, "force_qa_rescan", False))
+        else {}
+    )
+    qa_cache_hits = 0
+    qa_cache_audited = 0
+    qa_cache_dirty = False
     qa_checker = None
     if not args.dry_run and not args.skip_qa_drafts:
         from engine.draft_qa_checker import DraftQAChecker, DraftQATrackerDB
@@ -1887,6 +2073,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         qa_db = DraftQATrackerDB(cycle_dir / "cycle_qa_tracker.sqlite3")
         qa_checker = DraftQAChecker(db=qa_db)
 
+    cycle_dir_resolved = cycle_dir.resolve()
     for d_root in draft_dirs:
         if not d_root.is_dir():
             continue
@@ -1908,10 +2095,31 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             if v_list:
                 draft_violations.append({"file": str(md_path), "violations": v_list})
 
+            resolved_md_str = str(md_path.resolve())
+            md_sha = hashlib.sha256(md_text.encode("utf-8", errors="replace")).hexdigest()
+            try:
+                is_in_current_cycle = md_path.resolve().is_relative_to(cycle_dir_resolved)
+            except ValueError:
+                is_in_current_cycle = False
+
+            # Skip re-parsing unchanged historical legacy drafts outside `cycle_dir`
+            # (cuts Stage 5 RAM allocations & eliminates repeat legacy-draft noise)
+            if (
+                not is_in_current_cycle
+                and not getattr(args, "force_qa_rescan", False)
+                and not v_list
+                and resolved_md_str in draft_qa_cache
+                and draft_qa_cache[resolved_md_str].get("sha256") == md_sha
+            ):
+                qa_status_by_path[resolved_md_str] = str(draft_qa_cache[resolved_md_str].get("status") or "FAIL")
+                qa_cache_hits += 1
+                continue
+
             qa_passed = len(v_list) == 0
             if not args.skip_qa_drafts and qa_checker is not None:
+                qa_cache_audited += 1
                 eff_prog = validate_program_handle(
-                    program_by_draft_path.get(str(md_path.resolve()), args.program)
+                    program_by_draft_path.get(resolved_md_str, args.program)
                 )
                 qa_cmd = [
                     sys.executable,
@@ -1937,7 +2145,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                     qa_cmd.append("--no-verify-sources")
                 t_qa = time.monotonic()
                 try:
-                    summary = qa_checker.audit_snapshots(
+                    qa_summary_res = qa_checker.audit_snapshots(
                         [
                             {
                                 "id": md_idx + 1,
@@ -1951,9 +2159,9 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                         out_md=str(cycle_dir / "cycle_qa_audit.md"),
                         out_edit_queue=str(cycle_dir / "cycle_qa_edit_queue.json"),
                     )
-                    if summary.results:
-                        md_path.write_text(summary.results[0].repaired_body, encoding="utf-8")
-                    qa_rc = 0 if summary.passed_count == summary.total_audited else 1
+                    if qa_summary_res.results:
+                        md_path.write_text(qa_summary_res.results[0].repaired_body, encoding="utf-8")
+                    qa_rc = 0 if qa_summary_res.passed_count == qa_summary_res.total_audited else 1
                     qa_step = {
                         "label": f"stage5_qa_draft:{md_path.name}",
                         "status": "ok" if qa_rc == 0 else "failed",
@@ -1961,8 +2169,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                         "duration_sec": round(time.monotonic() - t_qa, 2),
                         "command": qa_cmd,
                         "stdout_tail": (
-                            f"audited={summary.total_audited} pass={summary.passed_count} "
-                            f"defects={summary.total_defects}"
+                            f"audited={qa_summary_res.total_audited} pass={qa_summary_res.passed_count} "
+                            f"defects={qa_summary_res.total_defects}"
                         ),
                         "stderr_tail": "",
                     }
@@ -1982,10 +2190,22 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                 try:
                     repaired_text = md_path.read_text(encoding="utf-8", errors="replace")
                     v_after = scan_draft_safety_violations(repaired_text)
+                    post_sha = hashlib.sha256(repaired_text.encode("utf-8", errors="replace")).hexdigest()
                 except OSError:
                     v_after = v_list
+                    post_sha = md_sha
                 qa_passed = (qa_step["exit_code"] == 0) and (len(v_after) == 0)
-            qa_status_by_path[str(md_path.resolve())] = "PASS" if qa_passed else "FAIL"
+                if not is_in_current_cycle:
+                    draft_qa_cache[resolved_md_str] = {
+                        "sha256": post_sha,
+                        "status": "PASS" if qa_passed else "FAIL",
+                        "checked_utc": utc_now_iso(),
+                    }
+                    qa_cache_dirty = True
+            qa_status_by_path[resolved_md_str] = "PASS" if qa_passed else "FAIL"
+
+    if qa_cache_dirty and not args.dry_run:
+        _save_draft_qa_cache(qa_cache_path, draft_qa_cache)
 
     # Stage 5C: Signal-Drop Recovery Picker & Staging (zero-violation, QA-PASS ported drafts only)
     browser_stager = HackerOneComputerUsePorter()
@@ -2345,6 +2565,61 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
     if args.open_chrome and urls_to_submit:
         chrome_launch = open_urls_in_chrome(urls_to_submit, dry_run=args.dry_run)
 
+    ctx["draft_violations"] = draft_violations
+    ctx["ready_to_click_submit"] = ready_to_click_submit
+    ctx["staged_api_drafts"] = staged_api_drafts
+    ctx["staged_browser_drafts"] = staged_browser_drafts
+    ctx["held_signal_recovery_drafts"] = held_signal_recovery_drafts
+    ctx["signal_recovery_plan_dict"] = signal_recovery_plan_dict
+    ctx["quant_economics_summary"] = quant_economics_summary
+    ctx["urls_to_submit"] = urls_to_submit
+    ctx["chrome_launch"] = chrome_launch
+    ctx["qa_cache_summary"] = {
+        "cache_path": str(qa_cache_path),
+        "cache_hits": qa_cache_hits,
+        "audited_count": qa_cache_audited,
+    }
+    return {"ready_to_click_submit_count": len(ready_to_click_submit)}
+
+
+def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    args = ctx["args"]
+    cycle_num: int = ctx["cycle_num"]
+    cycle_started: str = ctx["cycle_started"]
+    out_root: Path = ctx["out_root"]
+    cycle_dir: Path = ctx["cycle_dir"]
+    mf_endpoint: str = ctx["mf_endpoint"]
+    ollama_endpoint: str = ctx["ollama_endpoint"]
+    mf_reachable: bool = ctx["mf_reachable"]
+    ollama_tags: list[str] = ctx["ollama_tags"]
+    abliterated_tags: list[str] = ctx["abliterated_tags"]
+    dedup_db_path: Path = ctx["dedup_db_path"]
+    dedup_db: HuntDedupDB | None = ctx["dedup_db"]
+    cycle_reclaimer = ctx.get("cycle_reclaimer")
+    cycle_sql_paths = ctx["cycle_sql_paths"]
+    pinned_target_paths: list[Path] = ctx["pinned_target_paths"]
+    steps: list[dict[str, Any]] = ctx["steps"]
+    per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
+    browser_hunt_active: bool = bool(ctx.get("browser_hunt_active", False))
+    browser_hunt_session: dict[str, Any] = ctx.get("browser_hunt_session") or {}
+    email_sync_summary: dict[str, Any] = ctx.get("email_sync_summary") or {}
+    ml_program_selection: dict[str, Any] = ctx.get("ml_program_selection") or {"status": "skipped"}
+    swarm_enabled: bool = bool(ctx.get("swarm_enabled", False))
+    eff_swarm_workers: int = int(ctx.get("eff_swarm_workers", 1) or 1)
+    har_hunt_summary: dict[str, Any] = ctx.get("har_hunt_summary") or {}
+    queue_starvation_summary: dict[str, Any] = ctx.get("queue_starvation_summary") or {}
+    triage_screening_summary: dict[str, Any] = ctx.get("triage_screening_summary") or {}
+    draft_violations: list[dict[str, Any]] = ctx.get("draft_violations") or []
+    ready_to_click_submit: list[dict[str, Any]] = ctx.get("ready_to_click_submit") or []
+    staged_api_drafts: list[dict[str, Any]] = ctx.get("staged_api_drafts") or []
+    staged_browser_drafts: list[dict[str, Any]] = ctx.get("staged_browser_drafts") or []
+    held_signal_recovery_drafts: list[dict[str, Any]] = ctx.get("held_signal_recovery_drafts") or []
+    signal_recovery_plan_dict: dict[str, Any] = ctx.get("signal_recovery_plan_dict") or {}
+    quant_economics_summary: dict[str, Any] = ctx.get("quant_economics_summary") or {}
+    urls_to_submit: list[str] = ctx.get("urls_to_submit") or []
+    chrome_launch: dict[str, Any] = ctx.get("chrome_launch") or {"status": "disabled", "opened_urls": []}
+    qa_cache_summary: dict[str, Any] = ctx.get("qa_cache_summary") or {}
+
     critical_violations = [
         v for item in draft_violations for v in item["violations"] if v.get("severity") == "CRITICAL"
     ]
@@ -2391,6 +2666,12 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "started_utc": cycle_started,
         "finished_utc": utc_now_iso(),
         "dry_run": bool(args.dry_run),
+        "langgraph": {
+            "engine": str(state.get("graph_engine") or "langgraph"),
+            "nodes_executed": list(state.get("node_events") or []),
+            "node_reclaims_count": len(state.get("reclaim_events") or []),
+            "pressure_deferred": False,
+        },
         "browser_used": bool(staged_browser_drafts) or bool(browser_hunt_session.get("browser_launched")),
         "browser_hunt_enabled": bool(browser_hunt_active),
         "browser_hunt_session": browser_hunt_session,
@@ -2416,6 +2697,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "targets_audited": per_target_results,
         "har_hunt": har_hunt_summary,
         "queue_starvation": queue_starvation_summary,
+        "triage_screening": triage_screening_summary,
+        "draft_qa_cache": qa_cache_summary,
         "quant_economics": quant_economics_summary,
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
@@ -2445,33 +2728,19 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
     }
 
     # Stage 6: Automatic Adaptive Memory Reclamation (GC, Win32 working-set trim,
-    # SQLite WAL shrink, Ollama eviction on constrained hosts, old cycle-dir pruning)
+    # SQLite WAL shrink, Ollama eviction on constrained hosts, old cycle-dir & repos_cache LRU pruning)
     memory_reclaim_summary: dict[str, Any] = {"status": "disabled"}
-    if not bool(getattr(args, "no_auto_reclaim_memory", False)):
+    if cycle_reclaimer is not None:
         try:
-            from engine.memory_reclaimer import MemoryReclaimer
-
-            sql_paths = [
-                p
-                for p in (
-                    blackboard_db,
-                    dedup_db_path,
-                    out_root / "draft_submit_tracker.sqlite3",
-                    RFCHUNT_ROOT / "reports" / "hackerone" / "hackerone_tickets.db",
-                    RFCHUNT_ROOT / "reports" / "ensemble_hunt" / "program_eligibility.sqlite3",
-                )
-                if p is not None and Path(p).is_file()
-            ]
-            reclaimer = MemoryReclaimer(
-                ollama_endpoint=ollama_endpoint,
-                sqlite_paths=sql_paths,
-                cycle_output_dir=out_root if (not args.dry_run and not getattr(args, "embedded", False)) else None,
-            )
-            rep = reclaimer.reclaim(
+            sql_paths = cycle_sql_paths()
+            allow_disk_prune = not args.dry_run and not getattr(args, "embedded", False)
+            rep = cycle_reclaimer.reclaim(
                 reason=f"autonomous_hunt_cycle_{cycle_num}",
-                entering_cooldown=bool(getattr(args, "watch", False)),
+                entering_cooldown=bool(getattr(args, "watch", False) or getattr(args, "single_cycle_worker", False)),
                 sqlite_paths=sql_paths,
-                cycle_output_dir=out_root if (not args.dry_run and not getattr(args, "embedded", False)) else None,
+                cycle_output_dir=out_root if allow_disk_prune else None,
+                repos_cache_dir=(out_root / "repos_cache") if (not getattr(args, "embedded", False)) else None,
+                protected_repo_paths=pinned_target_paths,
                 dry_run=bool(args.dry_run),
             )
             memory_reclaim_summary = rep.to_dict()
@@ -2559,7 +2828,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             f"- **Queue Starvation & Auto-Replenish**: starved=`{queue_starvation_summary.get('starvation_detected')}`, reason=`{queue_starvation_summary.get('reason')}`, status=`{queue_starvation_summary.get('replenish_status')}`, replenished=`{queue_starvation_summary.get('replenished_count', 0)}`",
             f"- **Local Triage Drafts (`local_drafts/`, zero H1 staging)**: new=`{local_triage_drafts_summary.get('new_count', 0)}`, total=`{local_triage_drafts_summary.get('total_count', 0)}`, index=`{local_triage_drafts_summary.get('index_path')}`",
             f"- **Quant Economics Brief**: status=`{quant_economics_summary.get('status')}`, oss_top=`{', '.join(quant_economics_summary.get('track_a_top_programs') or []) or 'none'}`, private_har=`{', '.join(quant_economics_summary.get('track_b_private_har_programs') or []) or 'none'}`",
-            f"- **Auto Memory Clean**: status=`{memory_reclaim_summary.get('status')}`, rss_reclaimed=`{memory_reclaim_summary.get('reclaimed_rss_mb', 0.0)}MB`, free_ram=`{(memory_reclaim_summary.get('after') or {}).get('free_ram_gb', 'n/a')}GB`, cycle_dirs_pruned=`{memory_reclaim_summary.get('cycle_dirs_pruned', 0)}`",
+            f"- **Auto Memory Clean**: status=`{memory_reclaim_summary.get('status')}`, graph=`{(summary.get('langgraph') or {}).get('engine', 'linear')}`, rss_reclaimed=`{memory_reclaim_summary.get('reclaimed_rss_mb', 0.0)}MB`, free_ram=`{(memory_reclaim_summary.get('after') or {}).get('free_ram_gb', 'n/a')}GB`, cycle_dirs_pruned=`{memory_reclaim_summary.get('cycle_dirs_pruned', 0)}`, repos_cache_pruned=`{memory_reclaim_summary.get('repos_cache_pruned', 0)}` (`{memory_reclaim_summary.get('repos_cache_mb_freed', 0.0)}MB`), qa_cache_hits=`{qa_cache_summary.get('cache_hits', 0)}`",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
             "",
             "## Targets Audited",
@@ -2604,7 +2873,265 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
             md_lines.append("- *(None detected in this sync.)*")
         (out_root / "latest_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    return summary
+    ctx["summary"] = summary
+    return {"summary_path": str(out_root / "latest_summary.json")}
+
+
+def _stage_reclaim_and_defer(ctx: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Circuit-breaker terminal node when host physical RAM remains critically low."""
+    args = ctx["args"]
+    cycle_num: int = ctx["cycle_num"]
+    cycle_started: str = ctx["cycle_started"]
+    out_root: Path = ctx["out_root"]
+    cycle_dir: Path = ctx["cycle_dir"]
+    cycle_reclaimer = ctx.get("cycle_reclaimer")
+    cycle_sql_paths = ctx["cycle_sql_paths"]
+    pinned_target_paths: list[Path] = ctx["pinned_target_paths"]
+
+    reclaim_summary: dict[str, Any] = ctx.get("preflight_reclaim_report") or {"status": "pressure_critical"}
+    if cycle_reclaimer is not None and not args.dry_run:
+        try:
+            rep = cycle_reclaimer.reclaim(
+                reason=f"autonomous_hunt_cycle_{cycle_num}_pressure_defer",
+                entering_cooldown=True,
+                force_unload_ollama=True,
+                sqlite_paths=cycle_sql_paths(),
+                cycle_output_dir=out_root if not getattr(args, "embedded", False) else None,
+                repos_cache_dir=(out_root / "repos_cache") if not getattr(args, "embedded", False) else None,
+                protected_repo_paths=pinned_target_paths,
+                dry_run=False,
+            )
+            reclaim_summary = rep.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            reclaim_summary = {"status": f"defer_reclaim_error:{exc}"}
+
+    summary: dict[str, Any] = {
+        "schema": "rfchunt.autonomous_hunt_cycle.v1",
+        "cycle_number": cycle_num,
+        "started_utc": cycle_started,
+        "finished_utc": utc_now_iso(),
+        "dry_run": bool(args.dry_run),
+        "deferred_memory_pressure": True,
+        "pressure_reason": str(state.get("pressure_reason") or "critical_ram_pressure"),
+        "langgraph": {
+            "engine": str(state.get("graph_engine") or "langgraph"),
+            "nodes_executed": list(state.get("node_events") or []),
+            "node_reclaims_count": len(state.get("reclaim_events") or []),
+            "pressure_deferred": True,
+        },
+        "browser_used": False,
+        "browser_hunt_enabled": False,
+        "auto_submit_forbidden": True,
+        "captcha_bypass_forbidden": True,
+        "anti_junk_guard_enabled": True,
+        "modelfusion_reachable": False,
+        "targets_audited": [],
+        "ready_to_click_submit_count": 0,
+        "ready_to_click_submit": [],
+        "local_triage_drafts": {"enabled": not bool(getattr(args, "no_local_drafts", False)), "new_count": 0, "total_count": 0},
+        "queue_starvation": {"starvation_detected": False, "replenish_status": "deferred_memory_pressure", "replenished_count": 0},
+        "safety_violations_count": 0,
+        "critical_safety_violations": [],
+        "draft_violations": [],
+        "email_sync": {"status": "deferred_memory_pressure", "read_only": True, "private_invitations_count": 0, "new_private_invitations_count": 0, "new_private_invitations": [], "private_invitations": []},
+        "failed_steps": [],
+        "steps": [{"label": "stage0_memory_preflight", "status": "deferred_memory_pressure", "exit_code": 0}],
+        "memory_reclaim": reclaim_summary,
+    }
+    if not args.dry_run:
+        out_root.mkdir(parents=True, exist_ok=True)
+        (cycle_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (out_root / "latest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    ctx["summary"] = summary
+    return {"summary_path": str(out_root / "latest_summary.json")}
+
+
+def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, Any]:
+    """
+    Executes one complete 24/7 memory-bounded LangGraph AutoHunt cycle
+    (`preflight_memory_node` -> `sync_mail_and_programs_node` -> `audit_targets_node` ->
+    `har_hunt_node` -> [`starvation_replenish_node`] -> `triage_and_verify_node` ->
+    `lean_verify_node` -> `qa_and_stage_drafts_node` -> `reclaim_and_persist_node`).
+    """
+    cycle_started = utc_now_iso()
+    out_root = Path(args.out).resolve()
+    cycle_id = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    cycle_dir = out_root / f"cycle_{cycle_id}_n{cycle_num}"
+    if not args.dry_run:
+        cycle_dir.mkdir(parents=True, exist_ok=True)
+
+    # Stage 0: Fast <=400ms Pre-Flight Probes
+    mf_endpoint = args.modelfusion_endpoint.rstrip("/")
+    ollama_endpoint = args.ollama_endpoint.rstrip("/")
+    mf_start_info: dict[str, Any] = {"started": False, "reachable": False, "endpoint": mf_endpoint}
+    if args.start_modelfusion and not args.embedded:
+        mf_start_info = maybe_start_modelfusion_server(
+            Path(args.modelfusion_cli),
+            Path(args.modelfusion_db),
+            args.modelfusion_port,
+            dry_run=args.dry_run,
+        )
+
+    mf_reachable = (
+        False
+        if args.embedded or args.dry_run
+        else (
+            bool(mf_start_info.get("reachable"))
+            or probe_http_fast(f"{mf_endpoint}/health")
+            or probe_http_fast(f"{mf_endpoint}/api/health")
+        )
+    )
+    ollama_tags = [] if (args.embedded or args.dry_run) else discover_ollama_models(ollama_endpoint)
+    abliterated_tags = [
+        t for t in ollama_tags
+        if any(k in t.lower() for k in ("abliterat", "obliterat", "foundation-sec"))
+    ]
+
+    env = build_process_env(
+        modelfusion_endpoint=mf_endpoint,
+        ollama_endpoint=ollama_endpoint,
+        use_modelfusion=mf_reachable and not args.no_modelfusion,
+        model_override=args.model,
+        offline=args.embedded,
+    )
+
+    dedup_db_path = (
+        Path(str(args.dedup_db)).resolve()
+        if getattr(args, "dedup_db", None)
+        else (out_root / "hunt_state.sqlite3")
+    )
+    shared_ledger_path = out_root / "submission_ledger.json"
+    blackboard_db = str(Path(args.blackboard_db).resolve()) if args.blackboard_db else str(out_root / "blackboard.sqlite3")
+    dedup_db: HuntDedupDB | None = None
+    if not args.dry_run:
+        dedup_db = HuntDedupDB(dedup_db_path)
+        dedup_db.sync_from_draft_tracker(
+            out_root / "draft_submit_tracker.sqlite3",
+            seed_defaults=True,
+        )
+
+    pinned_target_paths: list[Path] = []
+    for raw_t in args.targets or []:
+        try:
+            _, p_path = parse_target_spec(raw_t, args.program)
+            pinned_target_paths.append(p_path.resolve())
+        except ValueError:
+            pass
+
+    def _cycle_sql_paths() -> list[Path]:
+        return [
+            Path(p)
+            for p in (
+                blackboard_db,
+                dedup_db_path,
+                out_root / "draft_submit_tracker.sqlite3",
+                RFCHUNT_ROOT / "reports" / "hackerone" / "hackerone_tickets.db",
+                RFCHUNT_ROOT / "reports" / "ensemble_hunt" / "program_eligibility.sqlite3",
+            )
+            if p is not None and Path(p).is_file()
+        ]
+
+    cycle_reclaimer = None
+    if not bool(getattr(args, "no_auto_reclaim_memory", False)):
+        try:
+            from engine.memory_reclaimer import MemoryReclaimer, ReclaimPolicy
+
+            pol = ReclaimPolicy.for_hardware(
+                max_retained_repos_cache=getattr(args, "max_repos_cache_count", None),
+                max_repos_cache_mb=getattr(args, "max_repos_cache_mb", None),
+            )
+            cycle_reclaimer = MemoryReclaimer(
+                policy=pol,
+                ollama_endpoint=ollama_endpoint,
+                sqlite_paths=_cycle_sql_paths(),
+                cycle_output_dir=out_root if (not args.dry_run and not getattr(args, "embedded", False)) else None,
+                repos_cache_dir=(out_root / "repos_cache") if not getattr(args, "embedded", False) else None,
+                protected_repo_paths=pinned_target_paths,
+            )
+        except Exception:  # noqa: BLE001
+            cycle_reclaimer = None
+
+    ctx: dict[str, Any] = {
+        "args": args,
+        "cycle_num": cycle_num,
+        "cycle_id": cycle_id,
+        "cycle_started": cycle_started,
+        "out_root": out_root,
+        "cycle_dir": cycle_dir,
+        "env": env,
+        "mf_endpoint": mf_endpoint,
+        "ollama_endpoint": ollama_endpoint,
+        "mf_reachable": mf_reachable,
+        "ollama_tags": ollama_tags,
+        "abliterated_tags": abliterated_tags,
+        "dedup_db_path": dedup_db_path,
+        "dedup_db": dedup_db,
+        "shared_ledger_path": shared_ledger_path,
+        "blackboard_db": blackboard_db,
+        "pinned_target_paths": pinned_target_paths,
+        "cycle_reclaimer": cycle_reclaimer,
+        "cycle_sql_paths": _cycle_sql_paths,
+        "steps": [],
+        "targets_to_audit": [],
+        "target_repo_slug_by_path": {},
+        "per_target_results": [],
+    }
+
+    def _preflight_memory_node(_state: dict[str, Any]) -> dict[str, Any]:
+        if cycle_reclaimer is None or args.dry_run or args.embedded:
+            return {"pressure_deferred": False}
+        try:
+            pre = cycle_reclaimer.preflight_check(
+                sqlite_paths=_cycle_sql_paths(),
+                cycle_output_dir=out_root,
+                dry_run=False,
+            )
+            if not pre.get("can_proceed", True):
+                ctx["preflight_reclaim_report"] = pre.get("reclaim_report")
+                snap = pre.get("snapshot") or {}
+                return {
+                    "pressure_deferred": True,
+                    "pressure_reason": f"critical_ram_pressure(free_ram_gb={snap.get('free_ram_gb')})",
+                }
+        except Exception:  # noqa: BLE001
+            pass
+        return {"pressure_deferred": False}
+
+    from engine.autohunt_langgraph import run_autohunt_graph
+
+    handlers = {
+        "preflight_memory_node": _preflight_memory_node,
+        "sync_mail_and_programs_node": lambda _st: _stage_sync_mail_and_programs(ctx),
+        "audit_targets_node": lambda _st: _stage_audit_targets(ctx),
+        "har_hunt_node": lambda _st: _stage_har_hunt(ctx),
+        "starvation_replenish_node": lambda _st: _stage_starvation_replenish(ctx),
+        "triage_and_verify_node": lambda _st: _stage_triage_and_verify(ctx),
+        "lean_verify_node": lambda _st: _stage_lean_verify(ctx),
+        "qa_and_stage_drafts_node": lambda _st: _stage_qa_and_stage_drafts(ctx),
+        "reclaim_and_persist_node": lambda st: _stage_reclaim_and_persist(ctx, st),
+        "reclaim_and_defer_node": lambda st: _stage_reclaim_and_defer(ctx, st),
+    }
+
+    try:
+        run_autohunt_graph(
+            handlers,
+            initial_state={"cycle_num": cycle_num, "cycle_id": cycle_id, "dry_run": bool(args.dry_run)},
+            reclaimer=cycle_reclaimer,
+            dry_run=bool(args.dry_run),
+            prefer_langgraph=not bool(getattr(args, "no_langgraph", False)),
+            sqlite_paths_fn=_cycle_sql_paths,
+        )
+        summary_out = ctx.get("summary") or {}
+        return summary_out
+    finally:
+        if dedup_db is not None:
+            try:
+                close_fn = getattr(dedup_db, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            except Exception:  # noqa: BLE001
+                pass
+        ctx.clear()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2717,6 +3244,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-replenish-max", type=int, default=2, help="Max fresh unlocked repositories cloned per starved cycle (1..6, default: 2 for 8 GB RAM safety).")
     p.add_argument("--no-local-drafts", action="store_true", default=False, help="Disable automatic Tier-1 local Markdown triage drafts (`<out>/local_drafts/`) for corroborated static findings.")
     p.add_argument("--max-local-drafts-per-target", type=int, default=8, help="Max local candidate triage drafts generated per target repo per cycle (1..25, default: 8).")
+    p.add_argument("--no-langgraph", action="store_true", default=False, help="Disable LangGraph StateGraph orchestration and run deterministic fallback graph instead.")
+    p.add_argument("--isolate-cycle-process", action="store_true", default=False, help="Run each --watch cycle inside an isolated worker process so the OS reclaims 100%% of LangGraph/Pydantic heap after every cycle (auto-enabled on <=12 GB RAM hosts).")
+    p.add_argument("--no-isolate-cycle-process", action="store_true", default=False, help="Keep all --watch cycles in-process instead of spawning per-cycle isolated workers.")
+    p.add_argument("--max-repos-cache-count", type=int, default=None, help="Max retained shallow clones in `<out>/repos_cache/` before LRU pruning (default: tier-scaled, 12 on <=12 GB RAM).")
+    p.add_argument("--max-repos-cache-mb", type=float, default=None, help="Max total size in MB for `<out>/repos_cache/` before LRU pruning (default: tier-scaled, 350 MB on <=12 GB RAM).")
+    p.add_argument("--force-qa-rescan", action="store_true", default=False, help="Bypass Stage 5 SHA-256 unchanged-draft QA cache and re-audit all historical drafts.")
+    p.add_argument("--single-cycle-worker", action="store_true", default=False, help=argparse.SUPPRESS)
+    p.add_argument("--worker-cycle-num", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument(
         "--browser-hunt",
         action="store_true",
@@ -2815,8 +3350,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     pause_sentinel = Path(str(args.out or "out/autonomous_hunt")) / ".pause_scheduled_hunt"
     if (
@@ -2842,10 +3378,81 @@ def main(argv: Sequence[str] | None = None) -> int:
             except Exception:  # noqa: BLE001, S110
                 pass
 
-    cycle_num = 0
+    # Determine whether `--watch` runs as a thin (<25 MB RSS) process-isolated supervisor
+    # (auto-enabled on constrained <=12 GB RAM hosts unless explicitly disabled or embedded)
+    use_isolated_supervisor = False
+    if (
+        args.watch
+        and not args.dry_run
+        and not getattr(args, "single_cycle_worker", False)
+        and not getattr(args, "no_isolate_cycle_process", False)
+    ):
+        if getattr(args, "isolate_cycle_process", False):
+            use_isolated_supervisor = True
+        elif not args.embedded:
+            try:
+                from ollama_manager import compute_adaptive_memory_profile
+
+                use_isolated_supervisor = bool(compute_adaptive_memory_profile().get("isolate_cycle_process", False))
+            except Exception:  # noqa: BLE001
+                use_isolated_supervisor = False
+
+    cycle_num = max(1, int(getattr(args, "worker_cycle_num", 0) or 0)) - 1 if getattr(args, "single_cycle_worker", False) else 0
     last_exit = 0
     while True:
         cycle_num += 1
+        if use_isolated_supervisor:
+            worker_argv = _build_isolated_worker_argv(raw_argv, cycle_num)
+            worker_cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *worker_argv]
+            worker_timeout = max(1800.0, float(getattr(args, "step_timeout_sec", 600.0) or 600.0) * 4.0)
+            win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+            worker_proc: subprocess.Popen[bytes] | None = None
+            try:
+                worker_proc = subprocess.Popen(
+                    worker_cmd,
+                    cwd=str(RFCHUNT_ROOT),
+                    stdin=subprocess.DEVNULL,
+                    creationflags=win_flags,
+                )
+                deadline_w = time.monotonic() + worker_timeout
+                while worker_proc.poll() is None:
+                    if stop_requested or time.monotonic() >= deadline_w:
+                        from engine.memory_reclaimer import terminate_process_tree
+
+                        terminate_process_tree(worker_proc.pid)
+                        if not stop_requested:
+                            print(
+                                f"[RFCHunt Supervisor] Cycle #{cycle_num} worker exceeded {int(worker_timeout)}s guard; process tree terminated cleanly.",
+                                file=sys.stderr,
+                            )
+                        last_exit = 124 if not stop_requested else 0
+                        break
+                    time.sleep(0.5)
+                if worker_proc.poll() is not None:
+                    last_exit = int(worker_proc.returncode or 0)
+            except OSError as exc:
+                print(f"[RFCHunt Supervisor] Worker launch failed: {exc}", file=sys.stderr)
+                last_exit = 1
+            finally:
+                if worker_proc is not None and worker_proc.poll() is None:
+                    try:
+                        from engine.memory_reclaimer import terminate_process_tree
+
+                        terminate_process_tree(worker_proc.pid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if stop_requested:
+                break
+            if args.max_cycles > 0 and cycle_num >= args.max_cycles:
+                break
+            sleep_sec = max(5.0, float(args.interval_minutes) * 60.0)
+            deadline = time.monotonic() + sleep_sec
+            while time.monotonic() < deadline and not stop_requested:
+                time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
+            if stop_requested:
+                break
+            continue
+
         try:
             summary = execute_hunt_cycle(args, cycle_num)
         except (PermissionError, ValueError) as exc:
@@ -2855,8 +3462,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(summary, indent=2))
         else:
             mode_tag = " [DRY-RUN]" if summary.get("dry_run") else ""
-            mem_after_gb = ((summary.get("memory_reclaim") or {}).get("after") or {}).get("free_ram_gb")
+            mem_rec = summary.get("memory_reclaim") or {}
+            mem_after_gb = (mem_rec.get("after") or {}).get("free_ram_gb")
             mem_tag = f" | free_ram={mem_after_gb}GB" if mem_after_gb is not None else ""
+            rc_pruned = int(mem_rec.get("repos_cache_pruned") or 0)
+            rc_mb = float(mem_rec.get("repos_cache_mb_freed") or 0.0)
+            rc_tag = f" | repos_pruned={rc_pruned}({rc_mb}MB)" if rc_pruned > 0 else ""
+            lg_info = summary.get("langgraph") or {}
+            lg_tag = f" | graph={lg_info.get('engine', 'linear')}" if lg_info else ""
             q_starv = summary.get("queue_starvation") or {}
             starv_tag = (
                 f" | replenished={q_starv.get('replenished_count', 0)}({q_starv.get('replenish_status')})"
@@ -2877,8 +3490,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"| safety_violations={summary['safety_violations_count']} "
                 f"| failed_steps={len(summary['failed_steps'])} "
                 f"| modelfusion={'UP' if summary['modelfusion_reachable'] else 'OLLAMA_DIRECT'}"
+                f"{lg_tag}"
                 f"{starv_tag}"
                 f"{ld_tag}"
+                f"{rc_tag}"
                 f"{mem_tag}"
             )
             for inv in summary["email_sync"].get("new_private_invitations") or []:
@@ -2913,7 +3528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             last_exit = 0
 
-        if not args.watch or stop_requested:
+        if getattr(args, "single_cycle_worker", False) or not args.watch or stop_requested:
             break
         if args.max_cycles > 0 and cycle_num >= args.max_cycles:
             break

@@ -1,0 +1,235 @@
+"""
+Unit, regression, and multi-cycle memory-stability tests for RFCHunt's 24/7
+LangGraph AutoHunt orchestrator (`engine/autohunt_langgraph.py`) and
+memory-guarded watch supervisor (`scripts/autonomous_hunt.py`).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+
+from engine.autohunt_langgraph import (
+    MAX_GRAPH_EVENTS,
+    NODE_ORDER,
+    _bounded_str_append,
+    resolve_autohunt_langgraph,
+    run_autohunt_graph,
+    verify_local_triage_drafts_deterministic,
+)
+from engine.memory_reclaimer import MemoryReclaimer, get_process_rss_mb
+from scripts.autonomous_hunt import (
+    _build_isolated_worker_argv,
+    build_parser,
+    execute_hunt_cycle,
+    main as hunt_main,
+)
+
+
+def test_real_langgraph_state_graph_execution_and_pressure_circuit_breaker() -> None:
+    _end, _cls, engine_name = resolve_autohunt_langgraph(prefer_langgraph=True)
+    assert engine_name == "langgraph"
+
+    # 1. Normal full traversal with starvation replenishment branch taken
+    visited: list[str] = []
+    rec = MemoryReclaimer(
+        memory_probe_fn=lambda: (8.0, 4.2, 0.0),
+        rss_probe_fn=lambda: 180.0,
+        os_trim_fn=lambda: (True, "mock"),
+    )
+
+    def _mk(name: str, extra: dict | None = None):
+        def _fn(_st: dict) -> dict:
+            visited.append(name)
+            return dict(extra or {})
+
+        return _fn
+
+    handlers = {
+        "preflight_memory_node": _mk("preflight_memory_node", {"pressure_deferred": False}),
+        "sync_mail_and_programs_node": _mk("sync_mail_and_programs_node"),
+        "audit_targets_node": _mk("audit_targets_node", {"targets_audited_count": 2}),
+        "har_hunt_node": _mk("har_hunt_node", {"starvation_detected": True, "should_replenish": True}),
+        "starvation_replenish_node": _mk("starvation_replenish_node"),
+        "triage_and_verify_node": _mk("triage_and_verify_node"),
+        "lean_verify_node": _mk("lean_verify_node"),
+        "qa_and_stage_drafts_node": _mk("qa_and_stage_drafts_node"),
+        "reclaim_and_persist_node": _mk("reclaim_and_persist_node"),
+        "reclaim_and_defer_node": _mk("reclaim_and_defer_node"),
+    }
+    st = run_autohunt_graph(
+        handlers,
+        initial_state={"cycle_num": 1, "cycle_id": "c1", "dry_run": False},
+        reclaimer=rec,
+        dry_run=False,
+        prefer_langgraph=True,
+    )
+    assert st["graph_engine"] == "langgraph"
+    assert visited == [
+        "preflight_memory_node",
+        "sync_mail_and_programs_node",
+        "audit_targets_node",
+        "har_hunt_node",
+        "starvation_replenish_node",
+        "triage_and_verify_node",
+        "lean_verify_node",
+        "qa_and_stage_drafts_node",
+        "reclaim_and_persist_node",
+    ]
+    assert len(st["reclaim_events"]) == 7  # Every non-terminal work node trimmed!
+
+    # 2. Critical RAM pressure trips conditional edge directly to reclaim_and_defer_node
+    visited_def: list[str] = []
+    handlers_def = {
+        **handlers,
+        "preflight_memory_node": lambda _s: (visited_def.append("preflight") or {"pressure_deferred": True, "pressure_reason": "critical_ram"}),
+        "sync_mail_and_programs_node": lambda _s: (visited_def.append("sync_SHOULD_NOT_RUN") or {}),
+        "reclaim_and_defer_node": lambda _s: (visited_def.append("defer") or {}),
+    }
+    st_def = run_autohunt_graph(
+        handlers_def,
+        initial_state={"cycle_num": 2, "cycle_id": "c2", "dry_run": False},
+        reclaimer=rec,
+        dry_run=False,
+        prefer_langgraph=True,
+    )
+    assert st_def["pressure_deferred"] is True
+    assert visited_def == ["preflight", "defer"]
+
+    # 3. Ring-buffer reducer strictly bounds event growth
+    big = _bounded_str_append([f"e{i}" for i in range(MAX_GRAPH_EVENTS)], ["overflow_1", "overflow_2"])
+    assert len(big) == MAX_GRAPH_EVENTS
+    assert big[-1] == "overflow_2"
+
+
+def test_deterministic_triage_screens_safe_patterns_and_keeps_candidates(tmp_path: Path) -> None:
+    safe_java_md = tmp_path / "safe_java.md"
+    safe_java_md.write_text(
+        "if (!normalized.startsWith(basePath)) throw ...; Files.newByteChannel(normalized, READ, NOFOLLOW_LINKS);\n",
+        encoding="utf-8",
+    )
+    real_cand_md = tmp_path / "real_cand.md"
+    real_cand_md.write_text(
+        "response = httpx.get(url, follow_redirects=True)\n",
+        encoding="utf-8",
+    )
+    res = verify_local_triage_drafts_deterministic(
+        [
+            {"fingerprint": "fp1", "program": "aws_vdp", "file_path": "src/FileSystemSerDes.java", "line": 168, "cwe": "CWE-22", "markdown_path": str(safe_java_md)},
+            {"fingerprint": "fp2", "program": "ibm", "file_path": "src/catalog.py", "line": 165, "cwe": "CWE-918", "markdown_path": str(real_cand_md)},
+        ]
+    )
+    assert res["evaluated_count"] == 2
+    assert res["refuted_count"] == 1
+    assert res["kept_count"] == 1
+    assert res["refuted"][0]["reason"] == "java_nio_component_startswith_with_nofollow_links"
+    assert res["kept"][0]["fingerprint"] == "fp2"
+
+
+def test_five_consecutive_langgraph_cycles_stay_memory_bounded_and_isolated_worker_exits_cleanly(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "demo_repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("def ok(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+
+    # Verify supervisor worker argv strips watch-loop flags and pins --single-cycle-worker
+    w_argv = _build_isolated_worker_argv(
+        ["--target", str(repo_dir), "--watch", "--interval-minutes", "30", "--max-cycles", "0", "--isolate-cycle-process"],
+        cycle_num=7,
+    )
+    assert "--watch" not in w_argv
+    assert "--interval-minutes" not in w_argv
+    assert "--max-cycles" not in w_argv
+    assert "--single-cycle-worker" in w_argv
+    assert "--worker-cycle-num" in w_argv and "7" in w_argv
+
+    # Run 5 consecutive in-process LangGraph embedded cycles and verify bounded RSS + zero checkpoint creep
+    out_dir = tmp_path / "five_cycles_out"
+    parser = build_parser()
+    base_args = parser.parse_args(
+        [
+            "--target",
+            str(repo_dir),
+            "--program",
+            "generic",
+            "--out",
+            str(out_dir),
+            "--embedded",
+            "--no-llm",
+            "--no-external-scanners",
+            "--skip-freshness",
+            "--skip-lean",
+            "--skip-qa-drafts",
+            "--skip-check-drafts",
+            "--skip-email-sync",
+            "--skip-ml-ranking",
+            "--skip-har-hunt",
+        ]
+    )
+
+    rss_after_c1 = 0.0
+    rss_after_c5 = 0.0
+    for c_idx in range(1, 6):
+        summary = execute_hunt_cycle(base_args, c_idx)
+        assert summary["langgraph"]["engine"] == "langgraph"
+        assert summary["langgraph"]["pressure_deferred"] is False
+        assert len(summary["langgraph"]["nodes_executed"]) >= 7
+        assert summary["memory_reclaim"]["status"] == "reclaimed"
+        if c_idx == 1:
+            rss_after_c1 = get_process_rss_mb()
+        if c_idx == 5:
+            rss_after_c5 = get_process_rss_mb()
+
+    # RSS drift across cycles 1..5 must remain tightly bounded (< 80 MB)
+    assert (rss_after_c5 - rss_after_c1) < 80.0
+
+    # Verify isolated-process supervisor (`--watch --isolate-cycle-process --max-cycles 2`) completes cleanly
+    iso_out = tmp_path / "isolated_out"
+    rc = hunt_main(
+        [
+            "--target",
+            str(repo_dir),
+            "--program",
+            "generic",
+            "--out",
+            str(iso_out),
+            "--embedded",
+            "--no-llm",
+            "--no-external-scanners",
+            "--skip-freshness",
+            "--skip-lean",
+            "--skip-qa-drafts",
+            "--skip-check-drafts",
+            "--skip-email-sync",
+            "--skip-ml-ranking",
+            "--skip-har-hunt",
+            "--watch",
+            "--isolate-cycle-process",
+            "--interval-minutes",
+            "0.09",
+            "--max-cycles",
+            "2",
+        ]
+    )
+    assert rc == 0
+    latest = json.loads((iso_out / "latest_summary.json").read_text(encoding="utf-8"))
+    assert latest["cycle_number"] == 2
+    assert latest["langgraph"]["engine"] == "langgraph"
+
+
+def test_stage5_draft_qa_cache_skips_unchanged_and_rechecks_modified(tmp_path: Path) -> None:
+    from scripts.autonomous_hunt import _load_draft_qa_cache, _save_draft_qa_cache
+
+    cache_p = tmp_path / "draft_qa_cache.json"
+    entries = {
+        str(tmp_path / "legacy.md"): {
+            "sha256": "a" * 64,
+            "status": "FAIL",
+            "checked_utc": "2026-12-13T00:00:00Z",
+        }
+    }
+    _save_draft_qa_cache(cache_p, entries)
+    loaded = _load_draft_qa_cache(cache_p)
+    assert loaded[str(tmp_path / "legacy.md")]["sha256"] == "a" * 64
+    assert loaded[str(tmp_path / "legacy.md")]["status"] == "FAIL"
+

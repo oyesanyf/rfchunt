@@ -332,6 +332,9 @@ def compute_adaptive_memory_profile(
         ollama_keep_alive = "30m"
         max_retained_har = 50
         max_retained_cycle_dirs = 40
+        max_retained_repos_cache = 120
+        max_repos_cache_mb = 6144.0
+        isolate_cycle_process = False
         max_cycle_history = 200
         max_mc_findings_per_lane = 5000
     elif tier == "high_memory":
@@ -345,6 +348,9 @@ def compute_adaptive_memory_profile(
         ollama_keep_alive = "15m"
         max_retained_har = 30
         max_retained_cycle_dirs = 25
+        max_retained_repos_cache = 60
+        max_repos_cache_mb = 2560.0
+        isolate_cycle_process = False
         max_cycle_history = 150
         max_mc_findings_per_lane = 2500
     elif tier == "standard":
@@ -358,6 +364,9 @@ def compute_adaptive_memory_profile(
         ollama_keep_alive = "5m"
         max_retained_har = 15
         max_retained_cycle_dirs = 12
+        max_retained_repos_cache = 30
+        max_repos_cache_mb = 1024.0
+        isolate_cycle_process = False
         max_cycle_history = 100
         max_mc_findings_per_lane = 1000
     else:
@@ -371,6 +380,9 @@ def compute_adaptive_memory_profile(
         ollama_keep_alive = "0"
         max_retained_har = 8
         max_retained_cycle_dirs = 5
+        max_retained_repos_cache = 12
+        max_repos_cache_mb = 350.0
+        isolate_cycle_process = True
         max_cycle_history = 50
         max_mc_findings_per_lane = 400
 
@@ -391,6 +403,9 @@ def compute_adaptive_memory_profile(
         "ollama_keep_alive": ollama_keep_alive,
         "max_retained_har_files": max_retained_har,
         "max_retained_cycle_dirs": max_retained_cycle_dirs,
+        "max_retained_repos_cache": max_retained_repos_cache,
+        "max_repos_cache_mb": round(max_repos_cache_mb, 1),
+        "isolate_cycle_process": isolate_cycle_process,
         "max_cycle_history": max_cycle_history,
         "max_mc_findings_per_lane": max_mc_findings_per_lane,
     }

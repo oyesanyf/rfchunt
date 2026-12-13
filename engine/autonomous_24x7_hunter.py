@@ -2397,6 +2397,7 @@ class Autonomous24x7Hunter:
             ollama_endpoint=self.config.ollama_endpoint,
             har_dir=self.captured_har_dir,
             cycle_output_dir=self.output_dir,
+            repos_cache_dir=self.output_dir / "repos_cache",
         )
         if self.config.max_retained_har_files is not None:
             self.memory_reclaimer.policy.max_retained_har_files = max(0, int(self.config.max_retained_har_files))
