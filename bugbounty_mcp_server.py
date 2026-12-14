@@ -1178,6 +1178,18 @@ class BugBountyMCPServer:
                 },
             }
 
+        if method == "ping":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {},
+            }
+
+        if method == "notifications/initialized" or (
+            isinstance(method, str) and method.startswith("notifications/")
+        ):
+            return {}
+
         if method == "tools/list":
             return {
                 "jsonrpc": "2.0",
@@ -1890,8 +1902,9 @@ def serve_stdio() -> None:
             resp = server.handle_request(req)
         except Exception as exc:  # noqa: BLE001
             resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-        sys.stdout.write(json.dumps(resp) + "\n")
-        sys.stdout.flush()
+        if resp:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
 
 
 if __name__ == "__main__":
