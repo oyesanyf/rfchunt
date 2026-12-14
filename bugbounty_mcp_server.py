@@ -600,9 +600,28 @@ def build_browser_handoff_spec(
         steps.append("Confirm all required fields, Severity, and verbatim PoC output are present.")
         steps.append("Click `Submit` / `Submit Report`, capture the confirmed Report ID/URL + screenshot, and respect 1-2 reports/day pacing.")
 
+    clean_handle = program_handle.strip()
+    cu_goal_parts = [
+        f"Process {plat} interactive workflow",
+        f"action={action}",
+    ]
+    if clean_handle:
+        cu_goal_parts.append(f"program={clean_handle}")
+    cu_goal_parts.append(target_url)
+    if staged_draft_path:
+        cu_goal_parts.append(f"draft={staged_draft_path}")
+    cu_goal = " ".join(cu_goal_parts)
+
+    ide_parts = ["@agent hackerone-interactive"] if plat == "hackerone" else ["@agent computer-use"]
+    if clean_handle:
+        ide_parts.append(clean_handle)
+    ide_parts.append(action)
+    if staged_draft_path:
+        ide_parts.append(staged_draft_path)
+
     return {
         "platform": plat,
-        "program_handle": program_handle.strip(),
+        "program_handle": clean_handle,
         "action": action,
         "target_url": target_url,
         "staged_draft_path": staged_draft_path,
@@ -612,6 +631,21 @@ def build_browser_handoff_spec(
             "Verify `poc_verified == true` before submitting.",
         ],
         "browser_steps": steps,
+        "modelfusion_computer_use": {
+            "ide_directive": " ".join(ide_parts),
+            "cli_argv": ["cli.exe", "--computer-use", cu_goal],
+            "http_endpoint": "http://127.0.0.1:5000/api/rfchunt/hackerone-interactive",
+            "http_payload": {
+                "program_handle": clean_handle,
+                "action": action,
+                "staged_draft_path": staged_draft_path,
+                "existing_draft_url": existing_draft_url or target_url,
+                "goal": cu_goal,
+            },
+            "mcp_tool": "hackerone_interactive",
+            "hitl_required": True,
+            "captcha_bypass_allowed": False,
+        },
     }
 
 
