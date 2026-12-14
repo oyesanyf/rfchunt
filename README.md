@@ -222,6 +222,19 @@ cd rfchunt
 pip install -r requirements.txt
 ```
 
+### Auto-Provision All Tools (`autoprovision.py`)
+Running `autoprovision.py` from the repository root automatically provisions all tools in `engine/tool_provisioner.py` (`ALL_TOOL_IDS`) into repo-local `tools/` (without mutating global `PATH` or the Windows Registry) and writes a summary report to `tools/provision_report.json`:
+
+```bash
+# Provision all tools, Docker images, and Ollama models
+python autoprovision.py
+
+# Optional flags:
+python autoprovision.py --no-models   # Skip Ollama model pulls
+python autoprovision.py --no-docker   # Skip Docker image pulls
+python autoprovision.py --force       # Re-install even if already cached
+```
+
 ---
 
 ## Swarm Execution Modes & Workflows
