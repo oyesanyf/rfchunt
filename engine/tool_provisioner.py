@@ -270,6 +270,10 @@ ELAN_INIT_PS1_URLS: Tuple[str, ...] = (
     "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1",
     "https://elan.lean-lang.org/elan-init.ps1",
 )
+ELAN_INIT_WIN_EXE_URLS: Tuple[str, ...] = (
+    "https://github.com/leanprover/elan/releases/latest/download/elan-init-x86_64-pc-windows-msvc.zip",
+    "https://elan.lean-lang.org/elan-init-x86_64-pc-windows-msvc.zip",
+)
 ELAN_INIT_SH_URLS: Tuple[str, ...] = (
     "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh",
     "https://elan.lean-lang.org/elan-init.sh",
@@ -2604,9 +2608,8 @@ class ToolProvisioner:
               * If Docker daemon is already running -> returns `already_ready`.
               * If Docker CLI is installed but stopped -> attempts safe non-destructive start
                 (`DockerWSLDoctor` on Windows, `open -a Docker` on macOS, `systemctl start docker` on Linux).
-              * If Docker CLI is absent and `auto_install=True` (online, non-test) -> attempts
-                OS-native silent install (`winget install Docker.DockerDesktop`, `brew install --cask docker`,
-                or `apt-get`/`dnf` when running as root on Linux), strictly `shell=False`.
+              * If Docker CLI is absent -> performs read-only availability check only without running
+                OS-wide package installers or mutating host Registry/PATH.
         """
         from engine.ensemble_orchestrator import evaluate_resource_budget
 
@@ -2676,42 +2679,9 @@ class ToolProvisioner:
                     "actions": actions,
                 }
 
-        # 2. Docker CLI missing -> attempt OS-native silent install when resources qualify
-        if not docker_bin and auto_install and not is_test_or_offline:
-            if os.name == "nt":
-                winget = shutil.which("winget")
-                if winget:
-                    self._trace("[*] Host resources qualify for Docker -> provisioning Docker Desktop via winget...")
-                    proc = _run_quiet_subprocess(
-                        [
-                            winget,
-                            "install",
-                            "--id",
-                            "Docker.DockerDesktop",
-                            "-e",
-                            "--silent",
-                            "--accept-package-agreements",
-                            "--accept-source-agreements",
-                        ],
-                        timeout=600,
-                    )
-                    actions.append(f"winget_install_docker_rc={proc.returncode}")
-            elif sys.platform == "darwin":
-                brew = shutil.which("brew")
-                if brew:
-                    self._trace("[*] Host resources qualify for Docker -> provisioning Docker Desktop via Homebrew...")
-                    proc = _run_quiet_subprocess([brew, "install", "--cask", "docker"], timeout=600)
-                    actions.append(f"brew_install_docker_rc={proc.returncode}")
-            else:
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
-                    if shutil.which("apt-get"):
-                        proc = _run_quiet_subprocess(["apt-get", "install", "-y", "docker.io"], timeout=600)
-                        actions.append(f"apt_install_docker_rc={proc.returncode}")
-                    elif shutil.which("dnf"):
-                        proc = _run_quiet_subprocess(["dnf", "install", "-y", "docker"], timeout=600)
-                        actions.append(f"dnf_install_docker_rc={proc.returncode}")
-                else:
-                    actions.append("linux_non_root_install_hint:sudo apt-get install -y docker.io")
+        # 2. Docker CLI missing -> read-only availability check (OS-wide installers disabled)
+        if not docker_bin:
+            actions.append("docker_cli_missing_readonly_check")
 
         docker_bin_after = self._docker_available()
         daemon_after = bool(docker_bin_after and self._docker_daemon_responsive())
@@ -2946,7 +2916,7 @@ class ToolProvisioner:
             bin_path = OllamaLifecycleManager.install_ollama_if_missing(allow_in_tests=self.allow_in_tests)
             installed_now = bool(bin_path)
         tags = OllamaLifecycleManager.ensure_ollama_ready(
-            auto_install=True,
+            auto_install=False,
             allow_in_tests=self.allow_in_tests,
         )
         if not pull_models:
@@ -3167,20 +3137,29 @@ class ToolProvisioner:
             )
 
         is_win = os.name == "nt"
-        urls = ELAN_INIT_PS1_URLS if is_win else ELAN_INIT_SH_URLS
-        suffix = ".ps1" if is_win else ".sh"
-        script_bytes: Optional[bytes] = None
+        if is_win:
+            arch = platform.machine().lower()
+            if arch in ("arm64", "aarch64"):
+                urls: Tuple[str, ...] = (
+                    "https://github.com/leanprover/elan/releases/latest/download/elan-init-aarch64-pc-windows-msvc.zip",
+                    "https://elan.lean-lang.org/elan-init-aarch64-pc-windows-msvc.zip",
+                )
+            else:
+                urls = ELAN_INIT_WIN_EXE_URLS
+        else:
+            urls = ELAN_INIT_SH_URLS
+        artifact_bytes: Optional[bytes] = None
         last_exc: Optional[Exception] = None
         for url in urls:
             try:
                 self._trace(f"[*] Downloading official elan installer from {url}...")
-                script_bytes = self._http_download_bytes(url, timeout=120.0)
-                if script_bytes:
+                artifact_bytes = self._http_download_bytes(url, timeout=120.0)
+                if artifact_bytes:
                     break
             except Exception as exc:
                 last_exc = exc
 
-        if not script_bytes:
+        if not artifact_bytes:
             return ToolStatus(
                 tool_id="lean4",
                 display_name=spec_name,
@@ -3192,58 +3171,41 @@ class ToolProvisioner:
                 detail="Lean 4 elan-init download failed/skipped; formal/lean4/*.lean proofs remain statically audited",
             )
 
+        tmp_dir: Optional[Path] = None
         tmp_script: Optional[Path] = None
         init_error: Optional[str] = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                prefix="rfchunt_elan_init_",
-                suffix=suffix,
-                delete=False,
-            ) as tf:
-                tf.write(script_bytes)
-                tmp_script = Path(tf.name)
-
             if is_win:
-                ps_exe = (
-                    shutil.which("powershell")
-                    or shutil.which("pwsh")
-                    or str(
-                        Path(os.environ.get("SystemRoot", r"C:\Windows"))
-                        / "System32"
-                        / "WindowsPowerShell"
-                        / "v1.0"
-                        / "powershell.exe"
-                    )
-                )
-                script_text = script_bytes.decode("utf-8", errors="replace")
-                if "$NoPrompt" in script_text and "$NoModifyPath" in script_text:
-                    # Official leanprover/elan elan-init.ps1 declares PowerShell [bool] params
-                    # ($NoPrompt, $NoModifyPath, $DefaultToolchain) and translates them into
-                    # `-y --no-modify-path --default-toolchain` when invoking elan-init.exe.
-                    escaped_ps1 = str(tmp_script).replace("'", "''")
-                    cmd = [
-                        ps_exe,
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        f"& '{escaped_ps1}' -NoPrompt $true -NoModifyPath $true -DefaultToolchain '{LEAN4_PINNED_TOOLCHAIN}'",
-                    ]
+                tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_elan_init_"))
+                exe_path = tmp_dir / "elan-init.exe"
+                if artifact_bytes[:2] == b"PK":
+                    with zipfile.ZipFile(io.BytesIO(artifact_bytes)) as zf:
+                        exe_members = [
+                            m for m in zf.infolist()
+                            if not m.is_dir() and Path(m.filename).name.lower() == "elan-init.exe"
+                        ]
+                        if not exe_members:
+                            raise ValueError("elan-init.exe not found inside downloaded Windows release archive.")
+                        with zf.open(exe_members[0]) as src_f:
+                            exe_path.write_bytes(src_f.read())
                 else:
-                    cmd = [
-                        ps_exe,
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(tmp_script),
-                        "-y",
-                        "--no-modify-path",
-                        "--default-toolchain",
-                        LEAN4_PINNED_TOOLCHAIN,
-                    ]
+                    exe_path.write_bytes(artifact_bytes)
+                cmd = [
+                    str(exe_path),
+                    "-y",
+                    "--no-modify-path",
+                    "--default-toolchain",
+                    LEAN4_PINNED_TOOLCHAIN,
+                ]
             else:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    prefix="rfchunt_elan_init_",
+                    suffix=".sh",
+                    delete=False,
+                ) as tf:
+                    tf.write(artifact_bytes)
+                    tmp_script = Path(tf.name)
                 try:
                     tmp_script.chmod(0o700)
                 except OSError:
@@ -3277,6 +3239,11 @@ class ToolProvisioner:
             if tmp_script is not None:
                 try:
                     tmp_script.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if tmp_dir is not None:
+                try:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
                 except OSError:
                     pass
 

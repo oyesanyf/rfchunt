@@ -4,8 +4,8 @@ Ollama Lifecycle, Auto-Install, Auto-Start & Model Resilience Manager
 Ensures zero-crash local AI execution for RFC Hunt Swarm:
 1. Fast 400ms health probe (`probe_ollama`) with busy-daemon fallback.
 2. Auto-detects installed `ollama` binary across PATH and standard Windows/Unix locations.
-3. Auto-installs Ollama if missing (via winget / official installer on Windows, install.sh on Unix)
-   using strictly `shell=False` and process-scoped environment variables.
+3. Discovers Ollama safely via host PATH, portable user-space `tools/ollama/`, and local `/api/tags`
+   probes using strictly `shell=False` and process-scoped environment variables (zero OS installers).
 4. Auto-starts `ollama serve` in the background if the daemon is not running.
 5. Dynamically pulls missing preferred abliterated specialist/arbiter models at runtime when online
    (`hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M`, `huihui_ai/foundation-sec-abliterated:8b`,
@@ -495,32 +495,41 @@ class OllamaLifecycleManager:
 
     @classmethod
     def find_ollama_binary(cls) -> Optional[str]:
-        """Locates the ollama executable in process PATH or standard installation directories."""
+        """Locates the ollama executable in process PATH, portable `tools/ollama/`, or standard directories."""
         found = shutil.which("ollama")
         if found:
             return found
 
+        exe_name = "ollama.exe" if os.name == "nt" else "ollama"
+        portable_root = Path(__file__).resolve().parent / "tools" / "ollama"
+        portable_candidates = [
+            portable_root / exe_name,
+            portable_root / "bin" / exe_name,
+        ]
         if os.name == "nt":
             local_app_data = os.environ.get("LOCALAPPDATA", "")
             program_files = os.environ.get("PROGRAMFILES", "C:\\Program Files")
             user_profile = os.environ.get("USERPROFILE", "")
-            candidates = [
+            candidates = portable_candidates + [
                 Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe",
                 Path(program_files) / "Ollama" / "ollama.exe",
                 Path(user_profile) / "AppData" / "Local" / "Programs" / "Ollama" / "ollama.exe",
             ]
-            for cand in candidates:
-                if cand.is_file():
-                    # Add to process-scoped PATH only (never touch registry/setx)
-                    bin_dir = str(cand.parent)
-                    current_path = os.environ.get("PATH", "")
-                    if bin_dir not in current_path:
-                        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{current_path}"
-                    return str(cand)
         else:
-            for unix_path in ("/usr/local/bin/ollama", "/usr/bin/ollama", "/opt/homebrew/bin/ollama"):
-                if os.path.isfile(unix_path):
-                    return unix_path
+            candidates = portable_candidates + [
+                Path("/usr/local/bin/ollama"),
+                Path("/usr/bin/ollama"),
+                Path("/opt/homebrew/bin/ollama"),
+            ]
+
+        for cand in candidates:
+            if cand.is_file():
+                # Add to process-scoped PATH only (never touch registry/setx)
+                bin_dir = str(cand.parent)
+                current_path = os.environ.get("PATH", "")
+                if bin_dir not in current_path.split(os.pathsep):
+                    os.environ["PATH"] = f"{bin_dir}{os.pathsep}{current_path}" if current_path else bin_dir
+                return str(cand)
         return None
 
     @classmethod
@@ -561,101 +570,34 @@ class OllamaLifecycleManager:
     @classmethod
     def install_ollama_if_missing(cls, *, allow_in_tests: bool = False) -> Optional[str]:
         """
-        Automatically installs Ollama if the binary is not present on the machine.
-        Strictly uses `shell=False` and process-scoped environment variables.
+        Read-only Ollama discovery & portable user-space (`tools/ollama/`) check using
+        process-scoped PATH only. Never runs host-mutating installers or modifies Windows
+        Registry / global PATH; fails closed cleanly with an informative notice if absent.
         """
         existing = cls.find_ollama_binary()
         if existing:
             return existing
 
-        if os.environ.get("RFCHUNT_AUTO_INSTALL_TOOLS") == "0" or cls._is_automated_or_offline_env(allow_in_tests=allow_in_tests):
-            return None
+        # Probe loopback daemon in case Ollama is running as a service outside PATH
+        if not cls._is_automated_or_offline_env(allow_in_tests=allow_in_tests):
+            tags = cls.probe_ollama(endpoint=cls.DEFAULT_ENDPOINT, fast_timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC)
+            if tags is not None:
+                logger.info(
+                    "Ollama daemon reachable at %s (%d models) even though binary is outside PATH.",
+                    cls.DEFAULT_ENDPOINT,
+                    len(tags),
+                )
+                return cls.find_ollama_binary()
 
-        print("[*] [Ollama Auto-Setup] Ollama binary not found. Attempting automatic installation...", file=sys.stderr)
-        if os.name == "nt":
-            winget_bin = shutil.which("winget")
-            if winget_bin:
-                try:
-                    print("[*] [Ollama Auto-Setup] Installing Ollama via winget...", file=sys.stderr)
-                    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                    subprocess.run(
-                        [
-                            winget_bin,
-                            "install",
-                            "--id",
-                            "Ollama.Ollama",
-                            "-e",
-                            "--silent",
-                            "--accept-package-agreements",
-                            "--accept-source-agreements",
-                        ],
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=creation_flags,
-                        timeout=180,
-                        check=False,
-                    )
-                    installed = cls.find_ollama_binary()
-                    if installed:
-                        print(f"[+] [Ollama Auto-Setup] Ollama installed at {installed}", file=sys.stderr)
-                        return installed
-                except Exception as e:
-                    logger.debug("winget install failed: %s", e)
-
-            try:
-                installer_path = Path(tempfile.gettempdir()) / "OllamaSetup.exe"
-                if not installer_path.exists():
-                    print("[*] [Ollama Auto-Setup] Downloading official OllamaSetup.exe...", file=sys.stderr)
-                    with httpx.stream("GET", "https://ollama.com/download/OllamaSetup.exe", follow_redirects=True, timeout=60.0) as r:
-                        if r.status_code == 200:
-                            with open(installer_path, "wb") as f:
-                                for chunk in r.iter_bytes():
-                                    f.write(chunk)
-                if installer_path.is_file():
-                    print("[*] [Ollama Auto-Setup] Running silent installer OllamaSetup.exe /SILENT...", file=sys.stderr)
-                    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                    subprocess.run(
-                        [str(installer_path), "/SILENT"],
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=creation_flags,
-                        timeout=180,
-                        check=False,
-                    )
-                    installed = cls.find_ollama_binary()
-                    if installed:
-                        print(f"[+] [Ollama Auto-Setup] Ollama installed at {installed}", file=sys.stderr)
-                        return installed
-            except Exception as e:
-                logger.warning("Automatic Ollama installer download failed: %s", e)
-        else:
-            sh_bin = shutil.which("sh")
-            if sh_bin:
-                try:
-                    print("[*] [Ollama Auto-Setup] Downloading official install.sh...", file=sys.stderr)
-                    resp = httpx.get("https://ollama.com/install.sh", follow_redirects=True, timeout=60.0)
-                    if resp.status_code == 200 and resp.content:
-                        subprocess.run(
-                            [sh_bin],
-                            shell=False,
-                            input=resp.content,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=180,
-                            check=False,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
-                        )
-                        installed = cls.find_ollama_binary()
-                        if installed:
-                            return installed
-                except Exception as e:
-                    logger.warning("Unix Ollama install failed: %s", e)
-
-        return cls.find_ollama_binary()
+        portable_dir = Path(__file__).resolve().parent / "tools" / "ollama"
+        msg = (
+            "[Ollama] Ollama binary not found on process PATH, standard user directories, "
+            f"or portable directory ({portable_dir}). OS-wide installers are disabled; "
+            "install Ollama manually or place a portable Ollama binary in tools/ollama/."
+        )
+        logger.warning(msg)
+        print(msg, file=sys.stderr)
+        return None
 
     @classmethod
     def ensure_ollama_ready(

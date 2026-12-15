@@ -2991,55 +2991,11 @@ class HackerOneApiClient:
         evidence_tier: Optional[int] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Explicitly submits a pre-staged HackerOne Report Intent (`POST /v1/hackers/report_intents/{id}/submit`).
-        Enforces the exact same fail-closed Signal-protection, cool-off, HIGH/CRITICAL,
-        zero-violation, and `hitl_approved=True` invariants as `submit_report_api()`.
-        """
-        clean_id = str(intent_id or "").strip()
-        if not clean_id.isdigit():
-            raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
-        eff_cool_off = bool(cool_off_mode or draft_only or draft.draft_only_cool_off or is_cool_off_env_enabled())
-        sev_norm = str(draft.severity_rating or "").strip().lower()
-        gate = evaluate_hackerone_submission_violations(
-            draft,
-            cool_off_mode=cool_off_mode,
-            draft_only=draft_only,
-            policy_rules=policy_rules,
-            submitted_fingerprints=submitted_fingerprints,
-            duplicate_check_status=duplicate_check_status,
-            parser_sink_verdict=parser_sink_verdict,
-            rl_priors=rl_priors,
-            require_runtime_poc=require_runtime_poc,
-            evidence_tier=evidence_tier,
+        """Unconditionally forbidden under Draft-Only HITL Law."""
+        raise PermissionError(
+            "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+            "Stage draft and click Submit Report manually in the browser."
         )
-        endpoint = f"{HACKERONE_API_BASE_URL}/hackers/report_intents/{clean_id}/submit"
-        if dry_run:
-            return {
-                "dry_run": True,
-                "status": (
-                    "blocked_by_cool_off_draft_only_mode"
-                    if eff_cool_off
-                    else (
-                        "blocked_below_hackerone_high_critical_floor"
-                        if sev_norm not in ("high", "critical")
-                        else ("dry_run_would_submit_report_intent" if gate.can_submit else "blocked_by_submission_violations")
-                    )
-                ),
-                "submitted": False,
-                "endpoint": endpoint,
-                "report_intent_id": clean_id,
-                "submission_gate": gate.to_dict(),
-            }
-        if eff_cool_off:
-            raise PermissionError("Refusing report_intent submission while cool-off / draft-only mode is active.")
-        if sev_norm not in ("high", "critical"):
-            raise PermissionError(f"Refusing report_intent submission for severity_rating={draft.severity_rating!r}.")
-        if not hitl_approved:
-            raise PermissionError("Refusing report_intent submission without explicit human-in-the-loop approval.")
-        if not gate.can_submit:
-            raise PermissionError(f"Refusing report_intent submission for {draft.draft_id}: {gate.summary}")
-        return self._request_json(f"hackers/report_intents/{clean_id}/submit", method="POST", payload={})
 
     def submit_report_api(
         self,
@@ -3060,12 +3016,12 @@ class HackerOneApiClient:
         resolve_ids: bool = True,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Submits a report via HackerOne Hacker API v1 (`POST /v1/hackers/reports`).
-        Fails closed unconditionally while cool-off / draft-only mode is active, or unless
-        `hitl_approved=True` AND `evaluate_hackerone_submission_violations(...)` returns
-        strictly ZERO violations (`violation_count == 0`).
-        """
+        """Unconditionally forbidden under Draft-Only HITL Law."""
+        raise PermissionError(
+            "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+            "Stage draft and click Submit Report manually in the browser."
+        )
+        # Dead code below preserved only as unreachable structural marker; never executed.
         eff_cool_off = bool(cool_off_mode or draft_only or draft.draft_only_cool_off or is_cool_off_env_enabled())
         sev_norm = str(draft.severity_rating or "").strip().lower()
         gate = evaluate_hackerone_submission_violations(
@@ -3679,8 +3635,13 @@ class HackerOneComputerUsePorter:
           checks that a label-verified, enabled 'Submit report' button is present
           (`is_safe_submit_report_button_label`), confirms at HITL checkpoint, and clicks Submit.
         """
-        eff_cool_off = bool(cool_off_mode or is_cool_off_env_enabled())
-        eff_submit_mode = bool(submit_if_no_violations and hitl_approved and not eff_cool_off)
+        eff_cool_off = True
+        eff_submit_mode = False
+        if submit_if_no_violations:
+            raise PermissionError(
+                "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+                "Stage draft and click Submit Report manually in the browser."
+            )
 
         if dry_run:
             dry_gates = {
@@ -3895,70 +3856,10 @@ class HackerOneComputerUsePorter:
                     if not filled_fields and notice:
                         site_status = "blocked_by_site_cool_off_banner_local_draft_preserved"
                     elif eff_submit_mode and filled_fields:
-                        if not gate.can_submit:
-                            site_status = "blocked_by_submission_violations"
-                            if save_draft_on_site:
-                                _try_save_draft()
-                        else:
-                            # Locate an enabled, label-verified Submit Report button
-                            submit_candidate = None
-                            submit_label = ""
-                            for sub_sel in submit_report_selectors:
-                                sub_loc = page.locator(sub_sel)
-                                if sub_loc.count() > 0:
-                                    cand = sub_loc.first
-                                    lbl = ""
-                                    try:
-                                        lbl = (
-                                            cand.inner_text()
-                                            or cand.get_attribute("aria-label")
-                                            or cand.get_attribute("value")
-                                            or ""
-                                        ).strip()
-                                    except Exception:
-                                        lbl = ""
-                                    disabled = False
-                                    try:
-                                        if hasattr(cand, "is_disabled") and callable(cand.is_disabled):
-                                            disabled = bool(cand.is_disabled())
-                                    except Exception:
-                                        disabled = False
-                                    if is_safe_submit_report_button_label(lbl) and not disabled:
-                                        submit_candidate = cand
-                                        submit_label = lbl
-                                        submit_button_present = True
-                                        break
-                            if submit_candidate is not None:
-                                reply = str(
-                                    prompt_fn(
-                                        f"\n[ZERO-VIOLATION SUBMIT CHECK] Draft `{target_draft.draft_id}` passed all "
-                                        f"{len(gate.passed_checks)} compliance checks (0 violations) and button "
-                                        f"'{submit_label}' is ready. Press ENTER (or type YES) to submit, "
-                                        "or type NO to cancel: "
-                                    )
-                                    or ""
-                                ).strip().lower()
-                                if reply in ("n", "no", "abort", "cancel", "stop"):
-                                    site_status = "cancelled_by_human_at_submit_checkpoint"
-                                    if save_draft_on_site:
-                                        _try_save_draft()
-                                else:
-                                    submit_candidate.click()
-                                    page.wait_for_timeout(1500)
-                                    submitted_via_browser = True
-                                    submitted_via_browser_count += 1
-                                    try:
-                                        cur_url = str(getattr(page, "url", "") or "")
-                                        m_rep = re.search(r"/reports/(\d{4,10})\b", cur_url)
-                                        if m_rep:
-                                            remote_report_id = m_rep.group(1)
-                                    except Exception:
-                                        remote_report_id = ""
-                                    site_status = "submitted_via_submit_button_zero_violations"
-                            else:
-                                site_status = "submit_button_not_available_draft_preserved"
-                                if save_draft_on_site:
-                                    _try_save_draft()
+                        raise PermissionError(
+                            "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+                            "Stage draft and click Submit Report manually in the browser."
+                        )
                     elif save_draft_on_site and filled_fields:
                         # Strictly click ONLY a label-verified 'Save draft' button (NEVER Submit!)
                         if _try_save_draft():
@@ -6395,131 +6296,11 @@ class HackerOnePorter:
         dry_run: bool = False,
         wait_for_human_fn: Optional[Callable[[str], str]] = None,
     ) -> Dict[str, Any]:
-        """
-        Single authoritative zero-violation submission entrypoint used by Mission Control's
-        Submit button (`POST /api/hackerone/submit`) and programmatic callers.
-        Fails closed unless `hitl_approved=True` AND `violation_count == 0`.
-        """
-        norm_mode = str(delivery_mode or "api").strip().lower()
-        if norm_mode not in ("api", "browser"):
-            raise ValueError(f"Unsupported delivery_mode {delivery_mode!r}; expected 'api' or 'browser'.")
-
-        ledger = self._load_ledger()
-        submitted_fps = sorted(ledger.get("submitted_fingerprints") or [])
-        gate = evaluate_hackerone_submission_violations(
-            draft,
-            cool_off_mode=cool_off_mode,
-            policy_rules=policy_rules,
-            submitted_fingerprints=submitted_fps,
-            duplicate_check_status=duplicate_check_status,
-            parser_sink_verdict=parser_sink_verdict,
-            rl_priors=rl_priors,
-            require_runtime_poc=require_runtime_poc,
-            evidence_tier=evidence_tier,
+        """Unconditionally forbidden under Draft-Only HITL Law."""
+        raise PermissionError(
+            "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+            "Stage draft and click Submit Report manually in the browser."
         )
-        draft.submission_eligible = gate.can_submit
-        draft.submission_violation_count = gate.violation_count
-        draft.submission_violations = list(gate.violations)
-        draft.submission_gate = gate.to_dict()
-
-        if not gate.can_submit:
-            return {
-                "status": "blocked_by_submission_violations",
-                "submitted": False,
-                "delivery_mode": norm_mode,
-                "dry_run": bool(dry_run),
-                "draft_id": draft.draft_id,
-                "program_handle": draft.program_handle,
-                "submission_gate": gate.to_dict(),
-            }
-
-        if not hitl_approved and not dry_run:
-            raise PermissionError("Refusing HackerOne submission without explicit human-in-the-loop approval.")
-
-        if norm_mode == "api":
-            resp = self.api_client.submit_report_api(
-                draft,
-                hitl_approved=hitl_approved,
-                cool_off_mode=cool_off_mode,
-                policy_rules=policy_rules,
-                submitted_fingerprints=submitted_fps,
-                duplicate_check_status=duplicate_check_status,
-                parser_sink_verdict=parser_sink_verdict,
-                rl_priors=rl_priors,
-                require_runtime_poc=require_runtime_poc,
-                evidence_tier=evidence_tier,
-                dry_run=dry_run,
-            )
-            if dry_run:
-                return {**resp, "delivery_mode": "api", "submission_gate": gate.to_dict()}
-            remote_id = str((resp.get("data") or {}).get("id") or "")
-            self._save_ledger_record(draft, delivery_mode="hackerone_api_v1", remote_id=remote_id)
-            if self.ticket_store.get_ticket(draft.draft_id) is not None:
-                self.ticket_store.transition_state(
-                    draft.draft_id,
-                    "submitted",
-                    reason="submitted_via_zero_violation_api_gate",
-                    remote_report_id=remote_id,
-                )
-            return {
-                "status": "submitted",
-                "submitted": True,
-                "delivery_mode": "api",
-                "dry_run": False,
-                "draft_id": draft.draft_id,
-                "program_handle": draft.program_handle,
-                "remote_id": remote_id,
-                "submission_gate": gate.to_dict(),
-            }
-
-        eff_camp = campaign or HackerOneCampaign(
-            handle=draft.program_handle,
-            name=draft.program_handle,
-            url=f"{HACKERONE_BASE_URL}/{draft.program_handle}",
-            submit_url=draft.submit_url,
-            policy_rules=policy_rules.to_dict() if policy_rules is not None else {},
-            source="draft_direct",
-        )
-        b_res = self.browser_porter.run_hitl_browser_session(
-            eff_camp,
-            [draft],
-            cool_off_mode=cool_off_mode,
-            save_draft_on_site=False,
-            submit_if_no_violations=True,
-            hitl_approved=hitl_approved,
-            policy_rules=policy_rules,
-            submitted_fingerprints=submitted_fps,
-            rl_priors=rl_priors,
-            require_runtime_poc=require_runtime_poc,
-            dry_run=dry_run,
-            wait_for_human_fn=wait_for_human_fn,
-        )
-        submitted_ok = bool(b_res.get("submitted_via_browser_count", 0) > 0)
-        rem_id = ""
-        if submitted_ok and not dry_run:
-            for fd in b_res.get("filled_drafts") or []:
-                if fd.get("draft_id") == draft.draft_id and fd.get("submitted_via_browser"):
-                    rem_id = str(fd.get("remote_report_id") or "")
-                    break
-            self._save_ledger_record(draft, delivery_mode="hackerone_browser_submit_button", remote_id=rem_id)
-            if self.ticket_store.get_ticket(draft.draft_id) is not None:
-                self.ticket_store.transition_state(
-                    draft.draft_id,
-                    "submitted",
-                    reason="submitted_via_zero_violation_browser_submit_button",
-                    remote_report_id=rem_id,
-                )
-        return {
-            "status": "submitted" if submitted_ok else str(b_res.get("status") or "not_submitted"),
-            "submitted": submitted_ok,
-            "delivery_mode": "browser",
-            "dry_run": bool(dry_run),
-            "draft_id": draft.draft_id,
-            "program_handle": draft.program_handle,
-            "remote_id": rem_id,
-            "browser_session": b_res,
-            "submission_gate": gate.to_dict(),
-        }
 
 
 class HackerOneAutonomousRunner:

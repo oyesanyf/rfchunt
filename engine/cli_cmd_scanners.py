@@ -2639,14 +2639,19 @@ def cmd_all(args):
             or getattr(args, "trust_boundary_review", False)
             or getattr(args, "coverage_fuzz", False)
         )
-        is_case_c_live_proxy = bool(getattr(args, "proxy_target", None)) and bool(host or targets) and not has_deep_repo_intent
+        raw_proxy_target = str(getattr(args, "proxy_target", "") or "").strip()
+        is_proxy_disabled = raw_proxy_target.lower() in ("none", "off", "disabled", "false")
+        if is_proxy_disabled:
+            unified_kwargs["embedded_proxy"] = False
+            unified_kwargs["artex_proxy"] = None
+        is_case_c_live_proxy = bool(raw_proxy_target) and not is_proxy_disabled and bool(host or targets) and not has_deep_repo_intent
         eff_har_out_all = getattr(args, "har_out", None)
         if is_case_c_live_proxy:
             from datetime import datetime as _dt, timezone as _tz
-            from engine.deep_repo_audit import parse_proxy_target
+            from engine.deep_repo_audit import parse_proxy_target_with_scheme
 
-            p_h, p_p, p_cmd, p_auto = parse_proxy_target(
-                getattr(args, "proxy_target", None),
+            p_scheme, p_h, p_p, p_cmd, p_auto = parse_proxy_target_with_scheme(
+                raw_proxy_target,
                 default_host=str(getattr(args, "proxy_host", "127.0.0.1") or "127.0.0.1"),
             )
             if p_cmd:
@@ -2655,7 +2660,8 @@ def cmd_all(args):
                 unified_kwargs["embedded_proxy"] = True
             else:
                 fmt_p = f"[{p_h}]" if ":" in p_h and not p_h.startswith("[") else p_h
-                unified_kwargs["artex_proxy"] = f"http://{fmt_p}:{p_p}"
+                eff_scheme = p_scheme or "http"
+                unified_kwargs["artex_proxy"] = f"{eff_scheme}://{fmt_p}:{p_p}"
             if not eff_har_out_all:
                 _ts_all = _dt.now(_tz.utc).strftime("%Y%m%d_%H%M%S_%f")
                 eff_har_out_all = str(Path(str(reports_dir)) / "har" / f"all_proxy_capture_{_ts_all}.har")
@@ -2673,7 +2679,7 @@ def cmd_all(args):
             "custom_headers": getattr(args, "headers", None) or None,
             "user_agent": getattr(args, "user_agent", None),
             "max_rps": float(getattr(args, "max_rps", 0.0) or 0.0),
-            "auto_proxy": bool(getattr(args, "auto_proxy", True)),
+            "auto_proxy": (False if is_proxy_disabled else bool(getattr(args, "auto_proxy", True))),
             "enable_h2_desync": bool(getattr(args, "enable_h2_desync", True)),
             "enable_verification_inversion": bool(getattr(args, "enable_verification_inversion", True)),
             "research_num": _res_n,
@@ -3854,7 +3860,9 @@ def cmd_proxy_har_capture(args: Any) -> Dict[str, Any]:
     authorized = bool(getattr(args, "authorized", False))
 
     try:
-        proxy_spec = getattr(args, "proxy_target", None) or "auto"
+        proxy_spec = str(getattr(args, "proxy_target", None) or "auto").strip()
+        if proxy_spec.lower() in ("none", "off", "disabled", "false"):
+            return {"status": "proxy_disabled", "proxy": None}
         p_host, p_port, p_cmd, p_auto = parse_proxy_target(
             proxy_spec,
             default_host=str(getattr(args, "proxy_host", "127.0.0.1") or "127.0.0.1"),

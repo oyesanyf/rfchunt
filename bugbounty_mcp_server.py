@@ -19,8 +19,32 @@ import io
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
+
+_STDOUT_REDIRECT_LOCK = threading.Lock()
+_STDOUT_REDIRECT_DEPTH = 0
+_STDOUT_ORIG = None
+
+
+@contextlib.contextmanager
+def _suppress_stdout_to_stderr():
+    """Thread-safe stdout->stderr redirection so MCP JSON-RPC stdio never receives stray prints."""
+    global _STDOUT_REDIRECT_DEPTH, _STDOUT_ORIG
+    with _STDOUT_REDIRECT_LOCK:
+        if _STDOUT_REDIRECT_DEPTH == 0:
+            _STDOUT_ORIG = sys.stdout
+            sys.stdout = sys.stderr
+        _STDOUT_REDIRECT_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _STDOUT_REDIRECT_LOCK:
+            _STDOUT_REDIRECT_DEPTH -= 1
+            if _STDOUT_REDIRECT_DEPTH == 0 and _STDOUT_ORIG is not None:
+                sys.stdout = _STDOUT_ORIG
+                _STDOUT_ORIG = None
 
 from engine.client_audit_packager import ClientAuditPackager
 from engine.freshness_watcher import (
@@ -580,7 +604,12 @@ def build_browser_handoff_spec(
     plat = platform.strip().lower()
     if plat not in SUPPORTED_PLATFORMS:
         raise ValueError(f"Unsupported platform {platform!r}; choose from {sorted(SUPPORTED_PLATFORMS)}")
-    valid_actions = ("inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft")
+    if action == "submit_approved_draft":
+        raise PermissionError(
+            "Draft-Only HITL Law: 'submit_approved_draft' is unconditionally forbidden "
+            "(draft_only_hitl_enforced). Use 'stage_draft' and click Submit manually in the browser."
+        )
+    valid_actions = ("inspect_scope", "check_inbox", "stage_draft")
     if action not in valid_actions:
         raise ValueError(f"Unsupported action {action!r}; choose from {valid_actions}")
 
@@ -595,10 +624,7 @@ def build_browser_handoff_spec(
         steps.append("Inspect report statuses (New/Triaged/Resolved/Duplicate/Informative) and confirm whether Submit is enabled.")
     elif action == "stage_draft":
         steps.append(f"Read staged JSON payload from `{staged_draft_path}` and populate Asset, Weakness, Severity, Title, Description, and Impact.")
-        steps.append("Click `Create Draft` ONLY (do NOT click final Submit until user confirms).")
-    elif action == "submit_approved_draft":
-        steps.append("Confirm all required fields, Severity, and verbatim PoC output are present.")
-        steps.append("Click `Submit` / `Submit Report`, capture the confirmed Report ID/URL + screenshot, and respect 1-2 reports/day pacing.")
+        steps.append("Click `Create Draft` ONLY (never click final Submit; human submits manually in browser).")
 
     clean_handle = program_handle.strip()
     cu_goal_parts = [
@@ -625,10 +651,12 @@ def build_browser_handoff_spec(
         "action": action,
         "target_url": target_url,
         "staged_draft_path": staged_draft_path,
+        "submission_allowed": False,
+        "draft_only_hitl_enforced": True,
         "hitl_invariants": [
             "Never bypass CAPTCHA/Turnstile or login gates.",
-            "Pace live submissions to 1-2 verified reports/day on new accounts.",
-            "Verify `poc_verified == true` before submitting.",
+            "Draft-Only HITL Law: automated submission is strictly forbidden; click Submit manually in browser.",
+            "Verify `poc_verified == true` before staging.",
         ],
         "browser_steps": steps,
         "modelfusion_computer_use": {
@@ -744,7 +772,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "program_handle": {"type": "string"},
                 "action": {
                     "type": "string",
-                    "enum": ["inspect_scope", "check_inbox", "stage_draft", "submit_approved_draft"],
+                    "enum": ["inspect_scope", "check_inbox", "stage_draft"],
                 },
                 "staged_draft_path": {"type": "string"},
                 "existing_draft_url": {"type": "string"},
@@ -1926,19 +1954,21 @@ class BugBountyMCPServer:
 
 def serve_stdio() -> None:
     """Runs the Bug Bounty MCP Server over line-delimited JSON-RPC 2.0 stdio."""
+    real_stdout = sys.stdout
     server = BugBountyMCPServer()
-    for line in sys.stdin:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            req = json.loads(stripped)
-            resp = server.handle_request(req)
-        except Exception as exc:  # noqa: BLE001
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-        if resp:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+    with _suppress_stdout_to_stderr():
+        for line in sys.stdin:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                req = json.loads(stripped)
+                resp = server.handle_request(req)
+            except Exception as exc:  # noqa: BLE001
+                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+            if resp:
+                real_stdout.write(json.dumps(resp) + "\n")
+                real_stdout.flush()
 
 
 if __name__ == "__main__":

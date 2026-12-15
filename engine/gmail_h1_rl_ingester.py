@@ -959,6 +959,75 @@ def fetch_hackerone_emails_via_imap(
                 pass
 
 
+ALLOWED_GMAIL_READONLY_SCOPES = frozenset({GMAIL_READONLY_SCOPE, "gmail.readonly"})
+_FORBIDDEN_GMAIL_WRITE_MARKERS = (
+    "gmail.send",
+    "gmail.modify",
+    "gmail.compose",
+    "gmail.insert",
+    "gmail.labels",
+    "gmail.settings",
+    "mail.google.com",
+)
+
+
+def validate_gmail_readonly_scopes(raw_scope: Any) -> List[str]:
+    """
+    Fails closed unless `raw_scope` proves strictly `gmail.readonly` with zero
+    send/modify/compose/insert/full-mail permissions.
+    """
+    if isinstance(raw_scope, (list, tuple, set)):
+        tokens = [str(s).strip() for s in raw_scope if str(s).strip()]
+    elif isinstance(raw_scope, str):
+        tokens = [s.strip() for s in re.split(r"[\s,]+", raw_scope) if s.strip()]
+    else:
+        tokens = []
+
+    if not tokens:
+        raise PermissionError(
+            "Gmail OAuth token is missing required scope; strictly requires "
+            f"'{GMAIL_READONLY_SCOPE}'."
+        )
+
+    for tok in tokens:
+        low = tok.lower()
+        if any(bad in low for bad in _FORBIDDEN_GMAIL_WRITE_MARKERS) or tok not in ALLOWED_GMAIL_READONLY_SCOPES:
+            raise PermissionError(
+                f"Refusing non-readonly Gmail OAuth scope {tok!r} (all={tokens!r}); "
+                f"strictly requires only '{GMAIL_READONLY_SCOPE}'."
+            )
+    return tokens
+
+
+def _verify_gmail_access_token_scope(
+    access_token: str,
+    *,
+    timeout_sec: float = 15.0,
+) -> Tuple[bool, Optional[str]]:
+    """Verifies an env-var Gmail access token via GET-only Google OAuth2 `tokeninfo`."""
+    tok = str(access_token or "").strip()
+    if not tok:
+        return False, "Missing Gmail access token for tokeninfo scope verification."
+    qs = urllib.parse.urlencode({"access_token": tok})
+    req = urllib.request.Request(
+        f"https://oauth2.googleapis.com/tokeninfo?{qs}",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            info = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(info, dict):
+            return False, "Invalid Google tokeninfo response payload."
+        raw_scope = info.get("scope") if "scope" in info else info.get("scopes")
+        validate_gmail_readonly_scopes(raw_scope)
+        return True, None
+    except PermissionError as exc:
+        return False, str(exc)
+    except Exception as exc:
+        return False, f"Failed to verify gmail.readonly scope via Google tokeninfo (fail-closed): {exc}"
+
+
 def _load_gmail_api_token_bundle(token_file: Optional[Union[str, Path]] = None) -> Dict[str, str]:
     load_env_file_defaults()
     bundle: Dict[str, str] = {}
@@ -966,14 +1035,16 @@ def _load_gmail_api_token_bundle(token_file: Optional[Union[str, Path]] = None) 
         os.environ.get("RFCHUNT_GMAIL_TOKEN_FILE") or str(DEFAULT_STANDALONE_GMAIL_TOKEN_PATH)
     )
     if tf.is_file():
-        try:
-            raw = json.loads(tf.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for k in ("access_token", "refresh_token", "client_id", "client_secret", "token_uri"):
-                    if raw.get(k):
-                        bundle[k] = str(raw[k]).strip()
-        except Exception:
-            pass
+        raw = json.loads(tf.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if raw.get("access_token") or raw.get("refresh_token"):
+                raw_scope = raw.get("scope") if "scope" in raw else raw.get("scopes")
+                validated_scopes = validate_gmail_readonly_scopes(raw_scope)
+                bundle["scope"] = " ".join(validated_scopes)
+            for k in ("access_token", "refresh_token", "client_id", "client_secret", "token_uri"):
+                if raw.get(k):
+                    bundle[k] = str(raw[k]).strip()
+    env_override = False
     for env_k, key in (
         ("RFCHUNT_GMAIL_ACCESS_TOKEN", "access_token"),
         ("RFCHUNT_GMAIL_REFRESH_TOKEN", "refresh_token"),
@@ -983,6 +1054,11 @@ def _load_gmail_api_token_bundle(token_file: Optional[Union[str, Path]] = None) 
         val = os.environ.get(env_k, "").strip()
         if val:
             bundle[key] = val
+            if env_k in ("RFCHUNT_GMAIL_ACCESS_TOKEN", "RFCHUNT_GMAIL_REFRESH_TOKEN"):
+                env_override = True
+    if env_override:
+        bundle["_env_token_override"] = "1"
+        bundle.pop("scope", None)
     bundle.setdefault("token_uri", "https://oauth2.googleapis.com/token")
     bundle["_token_file"] = str(tf)
     return bundle
@@ -1011,10 +1087,16 @@ def _refresh_gmail_api_access_token(bundle: Dict[str, str], *, timeout_sec: floa
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw_scope = data.get("scope") if isinstance(data, dict) and "scope" in data else (
+            data.get("scopes") if isinstance(data, dict) else None
+        )
+        validate_gmail_readonly_scopes(raw_scope)
         tok = str(data.get("access_token") or "").strip()
         if not tok:
             return "", "Google OAuth token refresh response did not contain access_token."
         return tok, None
+    except PermissionError as exc:
+        return "", str(exc)
     except Exception as exc:
         return "", f"Google OAuth2 token refresh failed: {exc}"
 
@@ -1035,15 +1117,21 @@ def fetch_hackerone_emails_via_gmail_api(
     bundle = _load_gmail_api_token_bundle(token_file=token_file)
     access_token = bundle.get("access_token", "")
     has_refresh = bool(bundle.get("refresh_token") and bundle.get("client_id") and bundle.get("client_secret"))
+    refreshed_now = False
     if not access_token and has_refresh:
         access_token, ref_err = _refresh_gmail_api_access_token(bundle, timeout_sec=timeout_sec)
         if ref_err:
             return [], ref_err
+        refreshed_now = True
     if not access_token:
         return [], (
             "Standalone Gmail REST API credentials missing. Set RFCHUNT_GMAIL_ACCESS_TOKEN, "
             "or RFCHUNT_GMAIL_CLIENT_ID/SECRET/REFRESH_TOKEN, or run `rfchunt --art-gmail-auth`."
         )
+    if bundle.get("_env_token_override") == "1" and not refreshed_now:
+        ok_scope, scope_err = _verify_gmail_access_token_scope(access_token, timeout_sec=timeout_sec)
+        if not ok_scope:
+            return [], scope_err
 
     safe_max = max(1, min(100, int(max_messages or 30)))
     safe_query = str(query or "from:hackerone.com").strip()
@@ -1528,11 +1616,15 @@ def get_available_email_rl_backends(
     local_path_ready = resolved_local_path is not None
 
     imap_ready = bool(os.environ.get("RFCHUNT_IMAP_USER") and os.environ.get("RFCHUNT_IMAP_PASSWORD"))
-    bundle = _load_gmail_api_token_bundle(token_file=token_file)
-    gmail_api_ready = bool(
-        bundle.get("access_token")
-        or (bundle.get("refresh_token") and bundle.get("client_id") and bundle.get("client_secret"))
-    )
+    try:
+        bundle = _load_gmail_api_token_bundle(token_file=token_file)
+        gmail_api_ready = bool(
+            bundle.get("access_token")
+            or (bundle.get("refresh_token") and bundle.get("client_id") and bundle.get("client_secret"))
+        )
+    except Exception:
+        bundle = {"_token_file": str(token_file or DEFAULT_STANDALONE_GMAIL_TOKEN_PATH)}
+        gmail_api_ready = False
     gmail_cli_bin = "" if strict_standalone else find_gmail_cli_executable()
     gmail_cli_ready = bool(gmail_cli_bin)
 
@@ -2065,7 +2157,11 @@ class GmailHackerOneRLFeedbackEngine:
             recent.append(ev.to_dict())
         state["recent_events"] = recent[-100:]
 
-        tickets_backfilled = self._backfill_ticket_store(events, ticket_store_db_path=ticket_store_db_path)
+        tickets_backfilled = (
+            self._backfill_ticket_store(events, ticket_store_db_path=ticket_store_db_path)
+            if write_artifacts
+            else 0
+        )
 
         # Build strictly NDA-safe, local-only OpenPipe ART TrajectoryGroups:
         # NEVER emit raw email body text, private program names, or raw report IDs into RL trajectories!

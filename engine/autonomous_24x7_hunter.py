@@ -91,7 +91,7 @@ from ollama_manager import OllamaLifecycleManager
 
 logger = logging.getLogger("rfchunt.autonomous_24x7")
 
-VALID_SUBMISSION_MODES: Tuple[str, ...] = ("draft_only", "auto_submit_clean")
+VALID_SUBMISSION_MODES: Tuple[str, ...] = ("draft_only",)
 VALID_DELIVERY_MODES: Tuple[str, ...] = ("api", "browser")
 
 _RL_VIOLATION_NOTICE_RX = re.compile(
@@ -950,11 +950,9 @@ class Autonomous24x7Config:
     dry_run: bool = False
 
     def __post_init__(self) -> None:
-        self.submission_mode = str(self.submission_mode or "draft_only").strip().lower()
-        if self.submission_mode not in VALID_SUBMISSION_MODES:
-            raise ValueError(
-                f"Invalid submission_mode {self.submission_mode!r}; expected one of {VALID_SUBMISSION_MODES}."
-            )
+        # Unconditional code-level Draft-Only HITL Law: force draft_only and pre_authorized_submit=False
+        self.submission_mode = "draft_only"
+        self.pre_authorized_submit = False
         self.delivery_mode = str(self.delivery_mode or "api").strip().lower()
         if self.delivery_mode not in VALID_DELIVERY_MODES:
             raise ValueError(
@@ -4723,20 +4721,11 @@ class Autonomous24x7Hunter:
         mem_status = self.memory_reclaimer.get_status()
         cooldown = self.check_cooldown_status()
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
-        unattended_browser_blocked = bool(
-            self.config.submission_mode == "auto_submit_clean"
-            and self.config.delivery_mode == "browser"
-            and self._wait_for_human_fn is None
-        )
+        unattended_browser_blocked = True
         unattended_site_draft_blocked = bool(
             self.config.save_draft_on_site and self._wait_for_human_fn is None
         )
-        can_auto_submit = bool(
-            self.config.submission_mode == "auto_submit_clean"
-            and self.config.pre_authorized_submit
-            and not eff_cool_off
-            and not unattended_browser_blocked
-        )
+        can_auto_submit = False
         discovered_repos = self._discover_repos_for_hunt()
         post_readiness = self.check_post_readiness()
         mem_tier_str = str((mem_status.get("policy") or {}).get("tier") or "standard")
@@ -4810,9 +4799,10 @@ class Autonomous24x7Hunter:
             "live_memory_snapshot": mem_status["snapshot"],
             "cooldown_status": cooldown,
             "cool_off_lock_active": eff_cool_off,
-            "submission_mode": self.config.submission_mode,
-            "pre_authorized_submit": bool(self.config.pre_authorized_submit),
-            "auto_submit_armed": can_auto_submit,
+            "submission_mode": "draft_only",
+            "pre_authorized_submit": False,
+            "auto_submit_armed": False,
+            "draft_only_hitl_enforced": True,
             "unattended_browser_auto_submit_blocked": unattended_browser_blocked,
             "unattended_browser_site_draft_blocked": unattended_site_draft_blocked,
             "delivery_mode": self.config.delivery_mode,
@@ -4981,11 +4971,7 @@ class Autonomous24x7Hunter:
         except Exception:
             pass
 
-        blockers: List[str] = []
-        if self.config.submission_mode != "auto_submit_clean":
-            blockers.append("submission_mode_is_draft_only")
-        if not self.config.pre_authorized_submit:
-            blockers.append("missing_pre_authorized_submit")
+        blockers: List[str] = ["draft_only_hitl_enforced"]
         if self.config.delivery_mode == "api" and not has_creds:
             blockers.append("missing_hackerone_api_credentials")
         if self.config.delivery_mode == "browser" and self._wait_for_human_fn is None:
@@ -5002,9 +4988,10 @@ class Autonomous24x7Hunter:
             blockers.append("all_programs_signal_blocked")
 
         return {
-            "can_post_now": len(blockers) == 0,
-            "submission_mode": self.config.submission_mode,
-            "pre_authorized_submit": bool(self.config.pre_authorized_submit),
+            "can_post_now": False,
+            "submission_mode": "draft_only",
+            "pre_authorized_submit": False,
+            "draft_only_hitl_enforced": True,
             "delivery_mode": self.config.delivery_mode,
             "hackerone_api_credentials_configured": has_creds,
             "cool_off_lock_active": eff_cool_off,
@@ -5039,6 +5026,11 @@ class Autonomous24x7Hunter:
         tickets (+7 Triaged) and holds risky/unproven tickets via `SignalOptimizer`.
         """
         eff_dry = bool(self.config.dry_run if dry_run is None else dry_run)
+        if not eff_dry:
+            raise PermissionError(
+                "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+                "Stage draft and click Submit Report manually in the browser."
+            )
         eff_delivery = str(delivery_mode or self.config.delivery_mode or "api").strip().lower()
         eff_cool_off = bool(self.config.cool_off_mode or is_cool_off_env_enabled())
         readiness = self.check_post_readiness()
@@ -5334,23 +5326,8 @@ class Autonomous24x7Hunter:
         repo_path: str,
         eager_ctx: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
-        """
-        Immediately posts a newly created, triaged, `PROVEN_RUNTIME` zero-violation draft
-        mid-cycle (before waiting for slower scans to finish) when `post_immediately_mid_cycle`
-        and `auto_submit_clean` + `pre_authorized_submit` are armed and cooldown is clear.
-        """
-        if (
-            not self.config.post_immediately_mid_cycle
-            or self.config.dry_run
-            or self.config.submission_mode != "auto_submit_clean"
-            or not self.config.pre_authorized_submit
-            or bool(eager_ctx.get("eff_cool_off"))
-            or bool(eager_ctx.get("violation_breaker_tripped"))
-            or bool(eager_ctx.get("mid_cycle_violation_tripped"))
-            or bool(eager_ctx.get("mid_cycle_signal_blocked"))
-            or _normalize_program_handle(d_obj.program_handle) in self._signal_blocked_details
-        ):
-            return None
+        """Unconditionally disabled under Draft-Only HITL Law."""
+        return None
         if self.config.delivery_mode == "browser" and self._wait_for_human_fn is None:
             return None
         if str(d_obj.epistemic_status or "").strip().upper() != EpistemicStatus.PROVEN_RUNTIME.value:
@@ -7704,12 +7681,10 @@ class Autonomous24x7Hunter:
                         outcome.cooldown_active = mid_v_cd > 0.0
                         outcome.cooldown_remaining_sec = mid_v_cd
 
-                    auto_submit_armed = bool(
-                        self.config.submission_mode == "auto_submit_clean"
-                        and self.config.pre_authorized_submit
-                        and not eff_cool_off
-                        and not outcome.violation_breaker_tripped
-                    )
+                    # Unconditional code-level Draft-Only HITL Law: never arm automated submission
+                    self.config.submission_mode = "draft_only"
+                    self.config.pre_authorized_submit = False
+                    auto_submit_armed = False
 
                     mid_cycle_signal_blocked = bool(eager_ctx.get("mid_cycle_signal_blocked"))
                     mid_cycle_signal_program = _normalize_program_handle(

@@ -29,11 +29,11 @@ Default behavior (no flags required):
 from __future__ import annotations
 
 import argparse
-import os
-import subprocess
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, Dict
 
 RFCHUNT_ROOT = Path(__file__).resolve().parent
 if str(RFCHUNT_ROOT) not in sys.path:
@@ -187,96 +187,27 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
     return argv
 
 
-def manage_os_schedule(ns: argparse.Namespace) -> int:
-    """Installs or removes a native OS background schedule without touching Registry PATH."""
-    task_name = str(ns.task_name or DEFAULT_TASK_NAME).strip()
-    if os.name == "nt":
-        win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        if ns.uninstall_schedule:
-            proc = subprocess.run(
-                ["schtasks", "/Delete", "/TN", task_name, "/F"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                creationflags=win_flags,
-            )
-            if proc.returncode == 0:
-                print(f"[OK] Removed Windows Scheduled Task '{task_name}'.")
-            else:
-                print(f"[INFO] Task '{task_name}' not removed: {(proc.stderr or proc.stdout).strip()}")
-            return 0 if proc.returncode == 0 else 1
-
-        interval = max(5, round(float(ns.interval_minutes)))
-        run_flags = ["--hunt", "--once"]
-        if ns.targets:
-            for t in ns.targets:
-                run_flags.extend(["--target", f'"{t}"'])
-            run_flags.extend(["--program", str(ns.program)])
-        if ns.headless_only:
-            run_flags.append("--headless-only")
-        if ns.embedded:
-            run_flags.append("--embedded")
-        # Prefer windowless pythonw.exe for Windows Scheduled Tasks to avoid flashing DOS windows
-        py_exec = Path(sys.executable)
-        pyw_cand = py_exec.with_name("pythonw.exe")
-        sched_py = str(pyw_cand) if pyw_cand.is_file() else str(py_exec)
-        task_cmd = f'"{sched_py}" "{RFCHUNT_ROOT / "rfc_hunt_swarm.py"}" ' + " ".join(run_flags)
-
-        create_cmd = [
-            "schtasks",
-            "/Create",
-            "/F",
-            "/SC",
-            "MINUTE",
-            "/MO",
-            str(interval),
-            "/TN",
-            task_name,
-            "/TR",
-            task_cmd,
-        ]
-        if ns.dry_run:
-            print(f"[DRY-RUN] Would run: {create_cmd}")
-            return 0
-
-        proc = subprocess.run(
-            create_cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            creationflags=win_flags,
-        )
-        if proc.returncode != 0:
-            print(f"[ERROR] Failed to register schedule: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
-            return int(proc.returncode)
-        print(f"[OK] Scheduled '{task_name}' every {interval} minutes -> {task_cmd}")
-        if ns.run_now:
-            subprocess.run(
-                ["schtasks", "/Run", "/TN", task_name],
-                stdin=subprocess.DEVNULL,
-                check=False,
-                creationflags=win_flags,
-            )
-            print(f"[OK] Triggered immediate run of '{task_name}'.")
-        return 0
-
-    # POSIX / Linux / macOS crontab line
-    interval = max(5, round(float(ns.interval_minutes)))
-    cron_line = (
-        f"*/{interval} * * * * cd {RFCHUNT_ROOT} && "
-        f"{sys.executable} {RFCHUNT_ROOT / 'rfc_hunt_swarm.py'} --hunt --once"
-    )
-    if ns.uninstall_schedule:
-        print(f"[INFO] Remove this line from `crontab -e`:\n  {cron_line}")
-    else:
-        print(f"[INFO] Add this line to `crontab -e`:\n  {cron_line}")
-    return 0
+def manage_os_schedule(ns: argparse.Namespace) -> Dict[str, Any]:
+    """
+    Deprecated: OS Task Scheduler registration is disabled.
+    Returns a structured deprecation notice directing callers to the HugOS IDE-hosted
+    24/7 `@director /start` loop (zero OS scheduler subprocess calls).
+    """
+    task_name = str(getattr(ns, "task_name", None) or DEFAULT_TASK_NAME).strip()
+    action = "uninstall" if getattr(ns, "uninstall_schedule", False) else "install"
+    notice: Dict[str, Any] = {
+        "status": "deprecated",
+        "deprecated": True,
+        "action": action,
+        "task_name": task_name,
+        "replacement": "@director /start",
+        "message": (
+            "OS Task Scheduler registration is deprecated and disabled. "
+            "Use the HugOS IDE-hosted 24/7 `@director /start` loop instead."
+        ),
+    }
+    print(json.dumps(notice, indent=2), flush=True)
+    return notice
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -330,8 +261,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-blocked", action="store_true", default=False, help="Allow Signal-blocked programs for local research.")
     p.add_argument("--dry-run", action="store_true", default=False, help="Preview full execution plan with zero side effects.")
     p.add_argument("--json", dest="json_out", action="store_true", default=False, help="Print full JSON summary to stdout.")
-    p.add_argument("--install-schedule", action="store_true", default=False, help="Install automatic background OS schedule (Windows Task Scheduler via schtasks).")
-    p.add_argument("--uninstall-schedule", action="store_true", default=False, help="Remove the background OS scheduled task.")
+    p.add_argument("--install-schedule", action="store_true", default=False, help="Deprecated: OS scheduler registration is replaced by the HugOS IDE-hosted 24/7 @director /start loop.")
+    p.add_argument("--uninstall-schedule", action="store_true", default=False, help="Deprecated: returns deprecation notice for OS scheduler removal.")
     p.add_argument("--run-now", action="store_true", default=False, help="Trigger immediate run right after --install-schedule.")
     p.add_argument("--task-name", default=DEFAULT_TASK_NAME, help="Scheduled task name.")
     return p
@@ -342,7 +273,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ns = parser.parse_args(argv)
 
     if ns.install_schedule or ns.uninstall_schedule:
-        return manage_os_schedule(ns)
+        manage_os_schedule(ns)
+        return 0
 
     if not ns.json_out:
         print("=" * 72)

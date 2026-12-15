@@ -1164,6 +1164,13 @@ def cmd_hackerone(
     if policy_file and Path(str(policy_file)).is_file():
         policy_text_override = Path(str(policy_file)).read_text(encoding="utf-8", errors="replace")
 
+    if submit_api or submit_on_clean:
+        raise PermissionError(
+            "Draft-Only HITL Law: automated HackerOne submission "
+            "(--hackerone-submit-api / --hackerone-submit-on-clean) is unconditionally forbidden. "
+            "Stage drafts locally or on-site and click Submit Report manually in the browser."
+        )
+
     if cool_off_mode and (submit_api or submit_on_clean) and not dry_run:
         raise PermissionError(
             "Refusing HackerOne submission (--hackerone-submit-api / --hackerone-submit-on-clean) "
@@ -1172,12 +1179,6 @@ def cmd_hackerone(
 
     if auto_mode:
         auto_hitl_approved = False
-        if (submit_api or submit_on_clean) and not dry_run:
-            confirm = input(
-                "[HITL APPROVAL] You passed --hackerone-submit-on-clean / --hackerone-submit-api. "
-                "Type YES to confirm submitting zero-violation RFCHunt drafts after draft creation: "
-            ).strip()
-            auto_hitl_approved = confirm == "YES"
         runner = HackerOneAutonomousRunner(output_dir=out_root)
         local_repo = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
         result = runner.run_campaign_workflow(
@@ -1187,18 +1188,18 @@ def cmd_hackerone(
             local_repo_path=str(local_repo) if local_repo else None,
             policy_text_override=policy_text_override,
             researcher_username=researcher_username,
-            use_api=bool(getattr(args, "hackerone_api", False) or submit_api),
-            use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site or (submit_on_clean and not submit_api)),
+            use_api=bool(getattr(args, "hackerone_api", False)),
+            use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
             enable_phi_scan=bool(getattr(args, "enable_phi", False)),
             enable_ensemble=not bool(getattr(args, "no_ensemble", False)),
             min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
             max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
             include_ai_disclosure=include_ai_disclosure,
-            cool_off_mode=cool_off_mode,
+            cool_off_mode=True,
             save_draft_on_site=save_draft_on_site,
-            submit_if_no_violations=submit_on_clean,
-            submit_api=submit_api,
-            hitl_approved=auto_hitl_approved,
+            submit_if_no_violations=False,
+            submit_api=False,
+            hitl_approved=False,
             strict_epistemic=True,
             enforce_signal_filter=enforce_signal_filter,
             dry_run=dry_run,
@@ -1244,13 +1245,6 @@ def cmd_hackerone(
         )
     )
     hitl_approved = False
-    if (submit_api or submit_on_clean) and not dry_run:
-        mode_lbl = "HackerOne API v1" if submit_api else "verified HackerOne Submit button (zero violations required)"
-        confirm = input(
-            f"[HITL APPROVAL] You opted into {mode_lbl}. Type YES to confirm submitting "
-            "zero-violation RFCHunt drafts after draft creation: "
-        ).strip()
-        hitl_approved = confirm == "YES"
 
     porter = HackerOnePorter(output_dir=out_root)
     cli_repo_path = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
@@ -1299,17 +1293,17 @@ def cmd_hackerone(
         query=str(getattr(args, "hackerone_query", "") or ""),
         min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
         max_reports=int(getattr(args, "hackerone_max_reports", 5) or 5),
-        use_api=bool(getattr(args, "hackerone_api", False) or submit_api or getattr(args, "stage_drafts_api", False)),
-        use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site or (submit_on_clean and not submit_api)),
-        submit_api=submit_api,
-        submit_if_no_violations=submit_on_clean,
-        hitl_approved=hitl_approved,
+        use_api=bool(getattr(args, "hackerone_api", False) or getattr(args, "stage_drafts_api", False)),
+        use_browser=bool(getattr(args, "hackerone_browser", False) or save_draft_on_site),
+        submit_api=False,
+        submit_if_no_violations=False,
+        hitl_approved=False,
         bounties_only=bool(getattr(args, "hackerone_bounties_only", False)),
         researcher_username=researcher_username,
         include_ai_disclosure=include_ai_disclosure,
         policy_text_override=policy_text_override,
-        cool_off_mode=cool_off_mode,
-        draft_only=cool_off_mode,
+        cool_off_mode=True,
+        draft_only=True,
         save_draft_on_site=save_draft_on_site,
         strict_epistemic=True,
         enforce_signal_filter=enforce_signal_filter,
@@ -2641,23 +2635,16 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
     out_base = Path(str(getattr(args, "output_dir", "reports") or "reports"))
     cool_off = bool(getattr(args, "hackerone_cool_off", False) or is_cool_off_env_enabled())
     auto_submit = bool(getattr(args, "auto_submit_clean", False))
-    pre_auth = bool(getattr(args, "pre_authorized_submit", False))
-    sub_mode = "auto_submit_clean" if auto_submit else "draft_only"
+    pre_auth_req = bool(getattr(args, "pre_authorized_submit", False))
+    if auto_submit or pre_auth_req:
+        raise PermissionError(
+            "Draft-Only HITL Law: --auto-submit-clean and --pre-authorized-submit are "
+            "unconditionally forbidden. 24/7 mode runs strictly in submission_mode='draft_only'."
+        )
+    pre_auth = False
+    sub_mode = "draft_only"
     delivery_mode = str(getattr(args, "submit_delivery", "api") or "api").strip().lower()
 
-    if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
-        raise PermissionError(
-            "Refusing 24/7 --auto-submit-clean without explicit --pre-authorized-submit."
-        )
-    if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
-        raise PermissionError(
-            "Refusing 24/7 --auto-submit-clean while cool-off lock (--hackerone-cool-off / RFCHUNT_HACKERONE_COOL_OFF=1) is active."
-        )
-    if sub_mode == "auto_submit_clean" and delivery_mode == "browser" and not dry_run:
-        raise ValueError(
-            "Unattended 24/7 --auto-submit-clean does not support --submit-delivery browser "
-            "(interactive input() would deadlock the daemon); use --submit-delivery api."
-        )
     if bool(getattr(args, "hackerone_save_site_draft", False)) and not dry_run:
         raise ValueError(
             "Unattended 24/7 mode does not support --hackerone-save-site-draft "
@@ -2862,11 +2849,15 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         or str(getattr(args, "mode", "") or "").strip().lower() in ("post-ready", "post_ready")
     )
     if post_ready_mode:
-        cfg.submission_mode = "auto_submit_clean"
-        cfg.pre_authorized_submit = True
-        wait_fn = input if (delivery_mode == "browser" and not dry_run and not return_dict_only) else None
-        hunter = Autonomous24x7Hunter(cfg, wait_for_human_fn=wait_fn)
-        result = hunter.post_ready_drafts(delivery_mode=delivery_mode, dry_run=dry_run)
+        if not dry_run:
+            raise PermissionError(
+                "Draft-Only HITL Law: --post-ready live submission is unconditionally forbidden. "
+                "Stage drafts locally and click Submit Report manually in the browser."
+            )
+        cfg.submission_mode = "draft_only"
+        cfg.pre_authorized_submit = False
+        hunter = Autonomous24x7Hunter(cfg, wait_for_human_fn=None)
+        result = hunter.post_ready_drafts(delivery_mode=delivery_mode, dry_run=True)
         if return_dict_only:
             return result
         if as_json:

@@ -1446,43 +1446,53 @@ def _wait_for_loopback_port(host: str, port: int, timeout_sec: float = 8.0) -> b
     return False
 
 
-def parse_proxy_target(
+_PROXY_SCHEME_DEFAULT_PORTS: Dict[str, int] = {
+    "http": 8080,
+    "https": 8443,
+    "socks5": 1080,
+    "socks5h": 1080,
+    "socks4": 1080,
+}
+
+
+def parse_proxy_target_with_scheme(
     proxy_spec: Optional[str],
     *,
     default_host: str = "127.0.0.1",
-) -> Tuple[str, Optional[int], Optional[str], bool]:
+) -> Tuple[str, str, Optional[int], Optional[str], bool]:
     """
-    Parses the `--proxy` flag value into `(proxy_host, proxy_port, proxy_cmd, auto_spawn)`.
-    Accepted forms:
-      - `None` / `""` -> `(default_host, None, None, False)`
-      - `"auto"` -> `("127.0.0.1", None, None, True)`
-      - `"8080"` -> `("127.0.0.1", 8080, None, False)`
-      - `"127.0.0.1:8080"` / `"localhost:3128"` / `"[::1]:8080"` / `"http://127.0.0.1:8080"`
-        -> validates loopback host fail-closed (`PermissionError` on non-loopback!)
-      - `"node server.js"` -> validates safe command (`shell=False`) and returns proxy_cmd
+    Parses the `--proxy` flag value into `(scheme, proxy_host, proxy_port, proxy_cmd, auto_spawn)`.
+    Supports `"none"` (disabled), `"auto"`, numeric ports, scheme-qualified URLs including
+    portless URLs (`http`->8080, `https`->8443, `socks5`/`socks5h`->1080), `host:port`,
+    and validated loopback-only launch commands.
     """
     raw = str(proxy_spec or "").strip()
-    if not raw:
-        return default_host, None, None, False
+    if not raw or raw.lower() in ("none", "off", "disabled", "false"):
+        return "", default_host, None, None, False
     if raw.lower() == "auto":
-        return "127.0.0.1", None, None, True
+        return "http", "127.0.0.1", None, None, True
     if raw.isdigit():
         port_i = int(raw)
         if not (1 <= port_i <= 65535):
             raise ValueError(f"Invalid --proxy port: {raw!r}")
-        return "127.0.0.1", port_i, None, False
+        return "http", "127.0.0.1", port_i, None, False
 
     # URL or host:port form (no spaces)
     if " " not in raw and ("\t" not in raw):
         if "://" in raw:
             parsed = urlparse(raw)
+            scheme = (parsed.scheme or "http").strip().lower()
+            if scheme not in _PROXY_SCHEME_DEFAULT_PORTS:
+                raise ValueError(f"Unsupported --proxy URL scheme: {scheme!r}")
             host = (parsed.hostname or "").strip()
-            port = parsed.port
-            if not host or port is None:
-                raise ValueError(f"--proxy URL must include loopback host and port: {raw!r}")
+            if not host:
+                raise ValueError(f"--proxy URL must include loopback host: {raw!r}")
             if not _is_loopback_host(host):
                 raise PermissionError(f"--proxy strictly forbids non-loopback host: {host!r}")
-            return host, int(port), None, False
+            port = parsed.port if parsed.port is not None else _PROXY_SCHEME_DEFAULT_PORTS[scheme]
+            if not (1 <= int(port) <= 65535):
+                raise ValueError(f"Invalid --proxy port: {port}")
+            return scheme, host, int(port), None, False
 
         m_v6 = re.match(r"^\[([^\]]+)\]:(\d{1,5})$", raw)
         if m_v6:
@@ -1491,7 +1501,7 @@ def parse_proxy_target(
                 raise PermissionError(f"--proxy strictly forbids non-loopback host: {host!r}")
             if not (1 <= port_i <= 65535):
                 raise ValueError(f"Invalid --proxy port: {port_i}")
-            return host, port_i, None, False
+            return "http", host, port_i, None, False
 
         if ":" in raw and raw.count(":") == 1:
             host_part, port_part = raw.split(":", 1)
@@ -1501,11 +1511,32 @@ def parse_proxy_target(
                     raise PermissionError(f"--proxy strictly forbids non-loopback host: {host_part!r}")
                 if not (1 <= port_i <= 65535):
                     raise ValueError(f"Invalid --proxy port: {port_i}")
-                return host_part, port_i, None, False
+                return "http", host_part, port_i, None, False
 
     # Otherwise treat as a safe local proxy launch command
     _validate_safe_proxy_cmd(raw)
-    return "127.0.0.1", None, raw, False
+    return "http", "127.0.0.1", None, raw, False
+
+
+def parse_proxy_target(
+    proxy_spec: Optional[str],
+    *,
+    default_host: str = "127.0.0.1",
+) -> Tuple[str, Optional[int], Optional[str], bool]:
+    """
+    Parses the `--proxy` flag value into `(proxy_host, proxy_port, proxy_cmd, auto_spawn)`.
+    Accepted forms:
+      - `None` / `""` / `"none"` -> `(default_host, None, None, False)`
+      - `"auto"` -> `("127.0.0.1", None, None, True)`
+      - `"8080"` -> `("127.0.0.1", 8080, None, False)`
+      - `"127.0.0.1:8080"` / `"localhost:3128"` / `"[::1]:8080"` / `"http://127.0.0.1[:8080]"` / `"socks5://127.0.0.1[:1080]"`
+        -> validates loopback host fail-closed (`PermissionError` on non-loopback!)
+      - `"node server.js"` -> validates safe command (`shell=False`) and returns proxy_cmd
+    """
+    _scheme, host, port, cmd, auto_spawn = parse_proxy_target_with_scheme(
+        proxy_spec, default_host=default_host
+    )
+    return host, port, cmd, auto_spawn
 
 
 def _find_node_proxy_entrypoint(root: Path) -> Optional[Path]:

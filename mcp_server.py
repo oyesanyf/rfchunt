@@ -2057,6 +2057,7 @@ class TerminatorMCPServer:
                         "mail_path": {"type": "string", "description": "Optional local .mbox/.eml/.json path for offline sync"},
                         "standalone": {"type": "boolean", "default": False},
                         "offline": {"type": "boolean", "default": False},
+                        "dry_run": {"type": "boolean", "default": False, "description": "Read-only preview without writing gmail_h1_rl_state.json or ART .jsonl files"},
                     },
                 },
             },
@@ -2217,7 +2218,7 @@ class TerminatorMCPServer:
                         "violation_cooldown_sec": {"type": "number", "description": "Seconds to wait before autonomously re-checking RL sync and auto-resuming after a violation/cool-off breaker trip (defaults to submit_cooldown_sec)"},
                         "auto_resume_after_violation_cooldown": {"type": "boolean", "default": True},
                         "violation_breaker_threshold": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                        "submission_mode": {"type": "string", "enum": ["draft_only", "auto_submit_clean"], "default": "draft_only"},
+                        "submission_mode": {"type": "string", "enum": ["draft_only"], "default": "draft_only"},
                         "pre_authorized_submit": {"type": "boolean", "default": False},
                         "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
                         "cool_off_mode": {"type": "boolean", "default": False},
@@ -2294,7 +2295,7 @@ class TerminatorMCPServer:
                         "violation_cooldown_sec": {"type": "number", "description": "Seconds to cool down after a violation/cool-off/rate-limit breaker trip before auto-resuming once RL sync is clean (defaults to submit_cooldown_sec)"},
                         "auto_resume_after_violation_cooldown": {"type": "boolean", "default": True},
                         "violation_breaker_threshold": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                        "submission_mode": {"type": "string", "enum": ["draft_only", "auto_submit_clean"], "default": "draft_only"},
+                        "submission_mode": {"type": "string", "enum": ["draft_only"], "default": "draft_only"},
                         "pre_authorized_submit": {"type": "boolean", "default": False},
                         "delivery_mode": {"type": "string", "enum": ["api", "browser"], "default": "api"},
                         "cool_off_mode": {"type": "boolean", "default": False},
@@ -2369,7 +2370,7 @@ class TerminatorMCPServer:
                     "properties": {
                         "programs": {"type": "array", "items": {"type": "string"}, "description": "HackerOne program handles to include (omit to inspect all tracked programs)"},
                         "targets_dir": {"type": "string", "description": "Optional target repos root for source-grounded triage verification"},
-                        "delivery_mode": {"type": "string", "enum": ["api", "api_draft"], "default": "api"},
+                        "delivery_mode": {"type": "string", "enum": ["api_draft"], "default": "api_draft"},
                         "cool_off_mode": {"type": "boolean", "default": False},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
@@ -5475,6 +5476,7 @@ class TerminatorMCPServer:
             mail_p = self._parse_strict_str(args, "mail_path", None, allow_empty=True) or None
             standalone_flag = bool(self._parse_strict_bool(args, "standalone", False))
             offline_flag = bool(self._parse_strict_bool(args, "offline", False))
+            dry_run_flag = bool(self._parse_strict_bool(args, "dry_run", False))
             return GmailHackerOneRLFeedbackEngine().sync_and_export(
                 query=q,
                 max_messages=max_m,
@@ -5482,6 +5484,7 @@ class TerminatorMCPServer:
                 mail_path=mail_p,
                 standalone=standalone_flag or None,
                 offline=offline_flag,
+                write_artifacts=not dry_run_flag,
             )
 
         elif name == "rogue_ai_evaluate_suite":
@@ -5864,95 +5867,73 @@ class TerminatorMCPServer:
 
         elif name == "post_ready_drafts":
             self._reject_shell_execution(args)
-            from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+            from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
 
             programs = self._parse_str_list(args, "programs", None) or []
-            targets_arg = self._parse_strict_str(args, "targets_dir", None, allow_empty=True) or None
-            targets_dir = os.path.abspath(targets_arg) if targets_arg else None
-            delivery_mode = self._parse_strict_str(args, "delivery_mode", "api") or "api"
-            if delivery_mode not in ("api", "api_draft"):
-                raise ValueError(
-                    "MCP post_ready_drafts supports delivery_mode='api' or 'api_draft' only (browser mode requires interactive CLI)."
+            requested_delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api_draft") or "api_draft").strip().lower()
+            if requested_delivery_mode not in ("api", "api_draft"):
+                raise PermissionError(
+                    "Draft-Only HITL Law: automated HackerOne live submission is strictly forbidden; "
+                    "MCP post_ready_drafts is unconditionally locked to delivery_mode='api_draft'."
                 )
-            cool_off = bool(self._parse_strict_bool(args, "cool_off_mode", False))
+            # Unconditional code-level Draft-Only HITL lock: never submit live
+            delivery_mode = "api_draft"
             dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             out_base = self._resolve_reports_base(out_dir)
-            if delivery_mode == "api_draft":
-                from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
 
-                api_cli = HackerOneApiClient(workspace_root=Path(os.getcwd()))
-                store = HackerOneTicketStore(db_path=str(out_base / "hackerone" / "hackerone_tickets.db"))
-                tickets = store.list_tickets(limit=100)
-                prog_filter = {p.strip().lower() for p in programs if p.strip()}
-                staged_results = []
-                for t in tickets:
-                    p_handle = str(t.get("program_handle") or "").strip().lower()
-                    if prog_filter and p_handle not in prog_filter:
-                        continue
-                    st = str(t.get("state") or "").strip().lower()
-                    if st not in ("draft_local", "ready_to_submit", "queued_cooldown", "held_cool_off"):
-                        continue
-                    md_path = Path(str(t.get("markdown_path") or ""))
-                    body_text = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
-                    if not body_text:
-                        continue
-                    draft_obj = HackerOneReportDraft(
-                        draft_id=str(t.get("draft_id") or ""),
-                        fingerprint=str(t.get("fingerprint") or ""),
-                        program_handle=p_handle,
-                        submit_url=f"https://hackerone.com/{p_handle}/reports/new",
-                        title=str(t.get("title") or md_path.stem),
-                        weakness_cwe=str(t.get("weakness_cwe") or "CWE-20"),
-                        severity_rating=str(t.get("severity") or "high").lower(),
-                        asset_identifier=str(t.get("asset_identifier") or ""),
-                        evidence_lane=str(t.get("evidence_lane") or "LANE_2_CORROBORATED"),
-                        poe_level=int(t.get("poe_level") or 2),
-                        vulnerability_information=body_text,
-                        impact="",
-                        source_rule_id=str(t.get("source_rule_id") or ""),
-                        source_scanner=str(t.get("source_scanner") or ""),
-                        scope_match_status="in_scope",
-                        markdown_path=str(md_path),
-                    )
-                    res_one = api_cli.stage_draft_via_api(draft_obj, dry_run=dry_run)
-                    staged_results.append(res_one)
-                return self._attach_formal_papers(
-                    {
-                        "status": "completed",
-                        "delivery_mode": "api_draft",
-                        "dry_run": dry_run,
-                        "auto_submitted": False,
-                        "api_credentials_loaded": api_cli.has_credentials,
-                        "staged_count": sum(1 for r in staged_results if r.get("staged")),
-                        "results": staged_results,
-                    },
-                    scan_profile="hackerone",
-                    tool_name="post_ready_drafts",
+            api_cli = HackerOneApiClient(workspace_root=Path(os.getcwd()))
+            store = HackerOneTicketStore(db_path=str(out_base / "hackerone" / "hackerone_tickets.db"))
+            tickets = store.list_tickets(limit=100)
+            prog_filter = {p.strip().lower() for p in programs if p.strip()}
+            staged_results = []
+            for t in tickets:
+                p_handle = str(t.get("program_handle") or "").strip().lower()
+                if prog_filter and p_handle not in prog_filter:
+                    continue
+                st = str(t.get("state") or "").strip().lower()
+                if st not in ("draft_local", "ready_to_submit", "queued_cooldown", "held_cool_off"):
+                    continue
+                md_path = Path(str(t.get("markdown_path") or ""))
+                body_text = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
+                if not body_text:
+                    continue
+                draft_obj = HackerOneReportDraft(
+                    draft_id=str(t.get("draft_id") or ""),
+                    fingerprint=str(t.get("fingerprint") or ""),
+                    program_handle=p_handle,
+                    submit_url=f"https://hackerone.com/{p_handle}/reports/new",
+                    title=str(t.get("title") or md_path.stem),
+                    weakness_cwe=str(t.get("weakness_cwe") or "CWE-20"),
+                    severity_rating=str(t.get("severity") or "high").lower(),
+                    asset_identifier=str(t.get("asset_identifier") or ""),
+                    evidence_lane=str(t.get("evidence_lane") or "LANE_2_CORROBORATED"),
+                    poe_level=int(t.get("poe_level") or 2),
+                    vulnerability_information=body_text,
+                    impact="",
+                    source_rule_id=str(t.get("source_rule_id") or ""),
+                    source_scanner=str(t.get("source_scanner") or ""),
+                    scope_match_status="in_scope",
+                    markdown_path=str(md_path),
                 )
-            cfg = Autonomous24x7Config(
-                output_dir=str(out_base / "autonomous_24x7"),
-                hackerone_output_dir=str(out_base / "hackerone"),
-                programs=programs,
-                targets_dir=targets_dir,
-                cool_off_mode=cool_off,
-                submission_mode="auto_submit_clean",
-                pre_authorized_submit=not dry_run,
-                delivery_mode="api",
-                progress_to_stderr=True,
-                dry_run=dry_run,
+                res_one = api_cli.stage_draft_via_api(draft_obj, dry_run=dry_run)
+                staged_results.append(res_one)
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "delivery_mode": delivery_mode,
+                    "requested_delivery_mode": requested_delivery_mode,
+                    "draft_only_hitl_enforced": True,
+                    "submission_allowed": False,
+                    "dry_run": dry_run,
+                    "auto_submitted": False,
+                    "api_credentials_loaded": api_cli.has_credentials,
+                    "staged_count": sum(1 for r in staged_results if r.get("staged")),
+                    "results": staged_results,
+                },
+                scan_profile="hackerone",
+                tool_name="post_ready_drafts",
             )
-            with _suppress_stdout_to_stderr():
-                hunter = Autonomous24x7Hunter(cfg)
-                return self._attach_formal_papers(
-                    hunter.post_ready_drafts(
-                        program_handles=programs if programs else None,
-                        delivery_mode="api",
-                        dry_run=dry_run,
-                    ),
-                    scan_profile=cfg.scan_profile,
-                    tool_name="post_ready_drafts",
-                )
 
         elif name == "pick_signal_recovery_tickets":
             self._reject_shell_execution(args)
@@ -7147,13 +7128,13 @@ class TerminatorMCPServer:
         violation_breaker_threshold = int(
             self._parse_strict_int(args, "violation_breaker_threshold", 3, min_val=1, max_val=20) or 3
         )
-        sub_mode = (self._parse_strict_str(args, "submission_mode", "draft_only") or "draft_only").strip().lower()
-        if sub_mode not in VALID_SUBMISSION_MODES:
-            raise ValueError(f"Parameter 'submission_mode' must be one of {list(VALID_SUBMISSION_MODES)}.")
+        # Unconditional code-level Draft-Only HITL Law: force draft_only and pre_authorized_submit=False
+        # regardless of arguments or environment variables.
+        sub_mode = "draft_only"
         scan_profile_arg = (self._parse_strict_str(args, "scan_profile", "hackerone") or "hackerone").strip().lower()
         if scan_profile_arg not in ("general", "hackerone"):
             scan_profile_arg = "hackerone"
-        pre_auth = bool(self._parse_strict_bool(args, "pre_authorized_submit", False))
+        pre_auth = False
         delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api") or "api").strip().lower()
         if delivery_mode not in VALID_DELIVERY_MODES:
             raise ValueError(f"Parameter 'delivery_mode' must be one of {list(VALID_DELIVERY_MODES)}.")
@@ -7195,16 +7176,6 @@ class TerminatorMCPServer:
         never_stop = bool(self._parse_strict_bool(args, "never_stop", default_never_stop))
         post_immediately_mid_cycle = bool(self._parse_strict_bool(args, "post_immediately_mid_cycle", True))
         out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
-
-        if sub_mode == "auto_submit_clean" and not pre_auth and not dry_run:
-            raise PermissionError("Refusing auto_submit_clean without pre_authorized_submit=True.")
-        if sub_mode == "auto_submit_clean" and cool_off and not dry_run:
-            raise PermissionError("Refusing auto_submit_clean while cool-off lock is active.")
-        if sub_mode == "auto_submit_clean" and delivery_mode == "browser" and not dry_run:
-            raise ValueError(
-                "Unattended 24/7 auto_submit_clean does not support delivery_mode='browser' "
-                "(interactive input() deadlocks non-interactive MCP callers); use delivery_mode='api'."
-            )
 
         out_base = self._resolve_reports_base(out_dir)
         norm_out = str(out_base.resolve(strict=False))
