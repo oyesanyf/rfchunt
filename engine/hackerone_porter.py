@@ -4486,7 +4486,28 @@ class HackerOneComputerUsePorter:
                 else:
                     p_dir = Path(eff_profile)
                     p_dir.mkdir(parents=True, exist_ok=True)
-                    context = p.chromium.launch_persistent_context(str(p_dir), headless=False)
+                    try:
+                        context = p.chromium.launch_persistent_context(str(p_dir), headless=False)
+                    except Exception:
+                        _sys_chrome = next(
+                            (
+                                cand
+                                for cand in (
+                                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                                    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                                )
+                                if Path(cand).is_file()
+                            ),
+                            None,
+                        )
+                        if _sys_chrome:
+                            context = p.chromium.launch_persistent_context(
+                                str(p_dir), headless=False, executable_path=_sys_chrome
+                            )
+                        else:
+                            raise
                     page = context.new_page()
 
                 page.goto(validated_url, wait_until="domcontentloaded", timeout=45_000)
