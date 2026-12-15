@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
 
@@ -5947,8 +5947,47 @@ class TerminatorMCPServer:
                 "draft_saved_on_site",
             }
 
-            def _dispatch_cached_stage(draft_obj: HackerOneReportDraft) -> Optional[Dict[str, Any]]:
+            def _resolve_draft_attachments(
+                bundle_json_path: Optional[Path],
+                md_path: Optional[Path],
+                explicit_zip: str = "",
+            ) -> List[str]:
+                candidates: List[Path] = []
+                if explicit_zip and str(explicit_zip).strip():
+                    candidates.append(Path(str(explicit_zip).strip()))
+                if bundle_json_path is not None and bundle_json_path.is_file() and bundle_json_path.suffix.lower() == ".json":
+                    try:
+                        b_raw = json.loads(bundle_json_path.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(b_raw, dict):
+                            att_p = str(b_raw.get("attachment_zip_path") or "").strip()
+                            if att_p:
+                                candidates.append(Path(att_p))
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                    candidates.append(bundle_json_path.with_name(f"{bundle_json_path.stem}_verification.zip"))
+                if md_path is not None:
+                    candidates.append(md_path.with_name(f"{md_path.stem}_verification.zip"))
+
+                for cand in candidates:
+                    try:
+                        if ".." in cand.parts:
+                            continue
+                        if cand.is_symlink() or not cand.is_file():
+                            continue
+                        if cand.suffix.lower() != ".zip":
+                            continue
+                        if cand.stat().st_size <= 10 * 1024 * 1024:
+                            return [str(cand)]
+                    except OSError:
+                        continue
+                return []
+
+            def _dispatch_cached_stage(
+                draft_obj: HackerOneReportDraft,
+                attachments: Sequence[str] = (),
+            ) -> Optional[Dict[str, Any]]:
                 nonlocal posted_count
+                att_list = [str(a) for a in attachments if str(a).strip()]
                 norm_title = re.sub(r"\s+", " ", str(draft_obj.title or "").strip().lower())
                 if norm_title in existing_intents_by_title:
                     existing = existing_intents_by_title[norm_title]
@@ -5959,6 +5998,7 @@ class TerminatorMCPServer:
                         "program_handle": draft_obj.program_handle,
                         "draft_id": draft_obj.draft_id,
                         "report_intent_id": existing.get("id"),
+                        "attachment_zip_paths": att_list,
                         "draft_url": f"https://hackerone.com/{draft_obj.program_handle}/reports/new",
                     }
                 if norm_title in existing_reports_by_title:
@@ -5976,12 +6016,15 @@ class TerminatorMCPServer:
                     return None
                 res_one = api_cli.stage_draft_via_api(
                     draft_obj,
+                    attachments=att_list,
                     check_duplicates=False,
                     dry_run=dry_run,
                 )
                 posted_count += 1
                 if isinstance(res_one, dict):
                     res_one["auto_submitted"] = False
+                    if att_list and "attachment_zip_paths" not in res_one:
+                        res_one["attachment_zip_paths"] = att_list
                 return res_one
 
             allowed_ticket_states = {"draft_local", "ready_to_submit"}
@@ -6007,25 +6050,28 @@ class TerminatorMCPServer:
                     break
                 raw_md = str(t.get("markdown_path") or t.get("local_markdown_path") or "").strip()
                 md_path = Path(raw_md) if raw_md else None
+                bp_raw = str(t.get("bundle_path") or "").strip()
+                bp = Path(bp_raw) if bp_raw else None
                 body_text = (
                     md_path.read_text(encoding="utf-8", errors="replace").strip()
                     if (md_path is not None and md_path.is_file())
                     else ""
                 )
                 impact_text = ""
-                if not body_text and t.get("bundle_path"):
-                    bp = Path(str(t.get("bundle_path") or ""))
-                    if bp.is_file() and bp.suffix.lower() == ".json":
-                        try:
-                            bdata = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
-                            if isinstance(bdata, dict):
+                explicit_ticket_zip = ""
+                if bp is not None and bp.is_file() and bp.suffix.lower() == ".json":
+                    try:
+                        bdata = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(bdata, dict):
+                            explicit_ticket_zip = str(bdata.get("attachment_zip_path") or "").strip()
+                            if not body_text:
                                 body_text = str(bdata.get("vulnerability_information") or "").strip()
                                 impact_text = str(bdata.get("impact") or "").strip()
                                 b_tx = str(bdata.get("poc_transcript") or "").strip()
                                 if b_tx and b_tx not in body_text:
                                     body_text = f"{body_text}\n\n## Proof of Concept Transcript\n\n{b_tx}"
-                        except Exception:  # noqa: BLE001, S110
-                            pass
+                    except Exception:  # noqa: BLE001, S110
+                        pass
                 if not body_text:
                     continue
                 eff_title = t_title or (md_path.stem if md_path is not None else "") or t_draft_id
@@ -6056,7 +6102,8 @@ class TerminatorMCPServer:
                     scope_match_status="in_scope",
                     markdown_path=str(md_path) if md_path is not None else "",
                 )
-                res_one = _dispatch_cached_stage(draft_obj)
+                ticket_attachments = _resolve_draft_attachments(bp, md_path, explicit_zip=explicit_ticket_zip)
+                res_one = _dispatch_cached_stage(draft_obj, attachments=ticket_attachments)
                 if res_one is not None:
                     staged_results.append(res_one)
 
@@ -6130,11 +6177,19 @@ class TerminatorMCPServer:
                         scope_match_status=str(raw.get("scope_match_status") or "in_scope"),
                         markdown_path=md_file,
                     )
-                    res_one = _dispatch_cached_stage(draft_obj)
+                    explicit_json_zip = str(raw.get("attachment_zip_path") or "").strip()
+                    json_attachments = _resolve_draft_attachments(
+                        jp,
+                        Path(md_file) if md_file else None,
+                        explicit_zip=explicit_json_zip,
+                    )
+                    res_one = _dispatch_cached_stage(draft_obj, attachments=json_attachments)
                     if res_one is not None:
                         staged_results.append(res_one)
 
             draft_urls: List[str] = []
+            attachment_zip_paths: List[str] = []
+            uploaded_attachments_count = 0
             for r in staged_results:
                 if not isinstance(r, dict):
                     continue
@@ -6143,6 +6198,11 @@ class TerminatorMCPServer:
                     u = f"https://hackerone.com/{str(r['program_handle']).strip().lower()}/reports/new"
                 if u and u not in draft_urls:
                     draft_urls.append(u)
+                for zp in r.get("attachment_zip_paths") or []:
+                    zp_s = str(zp or "").strip()
+                    if zp_s and zp_s not in attachment_zip_paths:
+                        attachment_zip_paths.append(zp_s)
+                uploaded_attachments_count += len(r.get("uploaded_attachments") or [])
 
             return self._attach_formal_papers(
                 {
@@ -6160,6 +6220,8 @@ class TerminatorMCPServer:
                     "include_cool_off": include_cool_off,
                     "max_drafts": max_drafts,
                     "draft_urls": draft_urls,
+                    "attachment_zip_paths": attachment_zip_paths,
+                    "uploaded_attachments_count": uploaded_attachments_count,
                     "results": staged_results,
                 },
                 scan_profile="hackerone",

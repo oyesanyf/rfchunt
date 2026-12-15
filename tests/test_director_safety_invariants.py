@@ -1437,7 +1437,7 @@ def test_bb_synthesize_and_stage_drafts_filters_noise_verifies_git_url_passes_qa
     assert res["filtered_noise_count"] == 3
     assert res["triaged_count"] == 2
     assert res["qa_passed_count"] == 1
-    assert res["staged_count"] == 1
+    assert res["staged_count"] == 1, res
     assert res["submission_allowed"] is False
     assert res["draft_only_hitl_enforced"] is True
     assert len(res["staged_drafts"]) == 1
@@ -1788,3 +1788,333 @@ def test_hackerone_rate_limiter_buckets_and_scope_exclusion_blocking(tmp_path: P
     assert staged["auto_submitted"] is False
     assert staged["has_required_custom_fields"] is True
     assert staged["gateway_vpn_required"] is True
+
+
+# ---------------------------------------------------------------------------
+# Build 424: Safe Non-Destructive Verification Archive (.zip) & Attachment Flow
+# ---------------------------------------------------------------------------
+
+
+def test_synthesize_and_stage_creates_redacted_verification_zip(tmp_path: Path) -> None:
+    import zipfile
+    import bugbounty_mcp_server as bb
+    from engine.host_containment import silent_subprocess_run
+    from engine.program_eligibility_db import ProgramEligibilityDB
+
+    repo_dir = tmp_path / "vercel-oss-demo"
+    (repo_dir / "src").mkdir(parents=True)
+    raw_secret = "ghp_" + "Z9Y8X7W6V5U4T3S2R1Q0P9O8N7M6L5K4J3I2"
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [
+                f"# leaked_token = '{raw_secret}'",
+                "def verify_session(token: str) -> bool:",
+                "    return token == 'admin'",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for git_cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "sec@example.com"],
+        ["git", "config", "user.name", "Sec"],
+        ["git", "remote", "add", "origin", "https://github.com/vercel/oss-demo.git"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-m", "init"],
+    ):
+        rc = silent_subprocess_run(git_cmd, cwd=str(repo_dir), capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stderr
+
+    elig = ProgramEligibilityDB(tmp_path / "elig.sqlite3")
+    elig.upsert("vercel", "UNLOCKED", offers_bounties=True, signal_required=0.0)
+    out_dir = tmp_path / "reports" / "hackerone"
+    tickets_db = out_dir / "hackerone_tickets.db"
+    ready_md = tmp_path / "READY_TO_CLICK_SUBMIT.md"
+
+    res = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "rule_id": "PY-AUTH-01",
+                "cwe_id": "CWE-287",
+                "severity": "high",
+                "file": "src/auth.py",
+                "line": 3,
+                "detected_by": ["bandit", "semgrep"],
+                "title": "Hardcoded session token check in verify_session",
+                "evidence": f"verify_session compares against literal; token={raw_secret}",
+            }
+        ],
+        program_handle="vercel",
+        repo_path=str(repo_dir),
+        out_dir=str(out_dir),
+        max_drafts=1,
+        dry_run=False,
+        eligibility_db=elig,
+        tickets_db_path=tickets_db,
+        ready_submit_md_path=ready_md,
+    )
+    assert res["staged_count"] == 1, res
+    assert res["verification_zip_count"] == 1
+    assert res["submission_allowed"] is False
+    assert res["draft_only_hitl_enforced"] is True
+
+    sd = res["staged_drafts"][0]
+    zip_path = Path(sd["attachment_zip_path"])
+    assert zip_path.is_file()
+    assert sd["attachment_zip_sha256"]
+    assert sd["verification_backend"] == "static_local_check"
+    assert sd["verification_status"] == "static_verified"
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert zf.testzip() is None
+        names = set(zf.namelist())
+        assert names == {
+            "README.md",
+            "report.md",
+            "source_evidence.txt",
+            "verification_transcript.txt",
+            "remediation.md",
+            "metadata.json",
+        }
+        for name in names:
+            body = zf.read(name).decode("utf-8")
+            assert raw_secret not in body, f"Unredacted secret leaked into zip entry {name}"
+        meta = json.loads(zf.read("metadata.json").decode("utf-8"))
+        assert meta["submission_allowed"] is False
+        assert meta["auto_submit_forbidden"] is True
+
+    staged_json = json.loads(Path(sd["json_path"]).read_text(encoding="utf-8"))
+    assert staged_json["attachment_zip_path"] == str(zip_path)
+    assert staged_json["attachment_zip_sha256"] == sd["attachment_zip_sha256"]
+    assert f"Verification Archive (.zip): `{zip_path}`" in ready_md.read_text(encoding="utf-8")
+
+
+def test_bb_package_poc_archive_mcp_tool(tmp_path: Path) -> None:
+    import zipfile
+    from bugbounty_mcp_server import BugBountyMCPServer
+
+    staged_json = tmp_path / "draft_001.json"
+    staged_json.write_text(
+        json.dumps(
+            {
+                "status": "staged_ready",
+                "program_handle": "vercel",
+                "report_id": "draft-424-01",
+                "title": "Path validation bypass in static asset handler",
+                "asset": "src/server.py:12",
+                "weakness_cwe": "CWE-22",
+                "severity_rating": "High",
+                "vulnerability_information": (
+                    "## Executive Summary\nStatic handler allows traversal.\n\n"
+                    "## Recommended Fix\nUse Path.resolve().is_relative_to(base_dir)."
+                ),
+                "impact": "Arbitrary file read within web root.",
+                "poc_transcript": "Verified locally via AST + path boundary inspection.",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    srv = BugBountyMCPServer()
+    resp_write = srv.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 701,
+            "method": "tools/call",
+            "params": {
+                "name": "bb_package_poc_archive",
+                "arguments": {
+                    "staged_draft_path": str(staged_json),
+                    "dry_run": False,
+                },
+            },
+        }
+    )
+    assert resp_write["result"]["isError"] is False
+    data_write = json.loads(resp_write["result"]["content"][0]["text"])
+    assert data_write["status"] == "completed"
+    assert data_write["staged_json_updated"] is True
+    assert data_write["submission_allowed"] is False
+    assert data_write["auto_submit_forbidden"] is True
+    assert data_write["auto_submitted"] is False
+    zip_p = Path(data_write["zip_path"])
+    assert zip_p.is_file()
+    with zipfile.ZipFile(zip_p, "r") as zf:
+        assert zf.testzip() is None
+        assert len(zf.namelist()) == 6
+
+    updated_json = json.loads(staged_json.read_text(encoding="utf-8"))
+    assert updated_json["attachment_zip_path"] == str(zip_p)
+    assert updated_json["attachment_zip_sha256"] == data_write["zip_sha256"]
+
+    resp_dry = srv.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 702,
+            "method": "tools/call",
+            "params": {
+                "name": "bb_package_poc_archive",
+                "arguments": {
+                    "staged_draft_path": str(staged_json),
+                    "attach_to_intent_id": "987654",
+                    "dry_run": True,
+                },
+            },
+        }
+    )
+    assert resp_dry["result"]["isError"] is False
+    data_dry = json.loads(resp_dry["result"]["content"][0]["text"])
+    assert data_dry["attached_to_intent_id"] == "987654"
+    assert data_dry["auto_submitted"] is False
+    assert data_dry["submission_allowed"] is False
+    assert data_dry["attachment_upload_result"]["status"] == "dry_run_would_upload_attachment"
+    assert data_dry["attachment_upload_result"]["endpoint"].endswith("/hackers/report_intents/987654/attachments")
+
+
+def test_post_ready_drafts_attaches_verification_zip(tmp_path: Path) -> None:
+    import zipfile
+    from engine.hackerone_porter import HackerOneApiClient
+    from mcp_server import TerminatorMCPServer
+
+    reports_dir = tmp_path / "reports"
+    h1_dir = reports_dir / "hackerone"
+    h1_dir.mkdir(parents=True)
+
+    zip_p = h1_dir / "vercel_draft_verification.zip"
+    with zipfile.ZipFile(zip_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("README.md", "# Defensive Verification Archive\n")
+
+    md_p = h1_dir / "vercel_draft.md"
+    md_p.write_text("# Verified Finding\n\nBody.\n", encoding="utf-8")
+    json_p = h1_dir / "vercel_draft.json"
+    json_p.write_text(
+        json.dumps(
+            {
+                "status": "staged_ready",
+                "staged": True,
+                "poc_verified": True,
+                "program_handle": "vercel",
+                "report_id": "draft-zip-01",
+                "title": "Verified OSS Auth Issue in Router",
+                "weakness_cwe": "CWE-287",
+                "severity_rating": "High",
+                "asset": "src/router.py:10",
+                "vulnerability_information": "Detailed verified vulnerability report exceeding 100 characters cleanly." * 2,
+                "impact": "Unauthorized access to protected routes.",
+                "markdown_path": str(md_p),
+                "attachment_zip_path": str(zip_p),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_calls: List[Dict[str, Any]] = []
+
+    def _fake_stage(self: Any, draft: Any, *, attachments: Any = (), check_duplicates: bool = True, dry_run: bool = False) -> Dict[str, Any]:
+        att_list = [str(a) for a in attachments]
+        captured_calls.append({"draft_id": draft.draft_id, "attachments": att_list, "dry_run": dry_run})
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "program_handle": draft.program_handle,
+            "draft_id": draft.draft_id,
+            "report_intent_id": "777001",
+            "uploaded_attachments": [Path(a).name for a in att_list],
+            "attachment_upload_errors": [],
+            "draft_url": f"https://hackerone.com/{draft.program_handle}/reports/new",
+        }
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "t.db"))
+    with patch.object(HackerOneApiClient, "stage_draft_via_api", _fake_stage):
+        out = srv._execute_tool(
+            "post_ready_drafts",
+            {
+                "delivery_mode": "api_draft",
+                "dry_run": False,
+                "output_dir": str(reports_dir),
+            },
+        )
+
+    assert out["delivery_mode"] == "api_draft"
+    assert out["submission_allowed"] is False
+    assert out["auto_submitted"] is False
+    assert out["uploaded_attachments_count"] == 1
+    assert out["attachment_zip_paths"] == [str(zip_p)]
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["attachments"] == [str(zip_p)]
+
+
+def test_safe_verification_cmd_rejects_traversal_and_shell_meta(tmp_path: Path) -> None:
+    import bugbounty_mcp_server as bb
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pkg" / "main.go").write_text("package main\n", encoding="utf-8")
+    (tmp_path / "pkg" / "app.js").write_text("const x = 1;\n", encoding="utf-8")
+
+    assert bb._build_safe_verification_cmd("python", "../etc/passwd", tmp_path) is None
+    assert bb._build_safe_verification_cmd("python", "-flag", tmp_path) is None
+    assert bb._build_safe_verification_cmd("python", "foo;rm -rf /", tmp_path) is None
+    assert bb._build_safe_verification_cmd("python", "pkg/mod.py|whoami", tmp_path) is None
+    assert bb._build_safe_verification_cmd("python", "pkg/mod.py", tmp_path) == [
+        "python3",
+        "-B",
+        "-m",
+        "ast",
+        "pkg/mod.py",
+    ]
+    assert bb._build_safe_verification_cmd("go", "pkg/main.go", tmp_path) == [
+        "gofmt",
+        "-l",
+        "pkg/main.go",
+    ]
+    assert bb._build_safe_verification_cmd("node", "pkg/app.js", tmp_path) == [
+        "node",
+        "--check",
+        "pkg/app.js",
+    ]
+
+
+def test_upload_report_intent_attachment_uses_files_array_and_application_zip(tmp_path: Path) -> None:
+    import urllib.request
+    from engine.hackerone_porter import HackerOneApiClient
+
+    zip_p = tmp_path / "poc_archive.zip"
+    zip_p.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    captured: Dict[str, Any] = {}
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResp:
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["data"] = req.data
+        return _FakeResp(b'{"data": [{"id": "att-1", "type": "attachment"}]}')
+
+    api = HackerOneApiClient(username="testuser", api_token="testtoken", bypass_rate_limit=True)
+    with patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+        res = api.upload_report_intent_attachment("507888", zip_p, dry_run=False)
+
+    assert res["data"][0]["id"] == "att-1"
+    assert captured["url"].endswith("/v1/hackers/report_intents/507888/attachments")
+    assert captured["headers"].get("accept") == "application/json"
+    body_text = captured["data"].decode("latin-1")
+    assert 'name="files[]"' in body_text
+    assert "Content-Type: application/zip" in body_text
+    assert 'name="file"' not in body_text
+    assert "application/x-zip-compressed" not in body_text

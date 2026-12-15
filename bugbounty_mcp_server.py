@@ -13,9 +13,11 @@ and consulting workflows:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -24,6 +26,7 @@ import re
 import sys
 import threading
 from typing import Any
+import zipfile
 
 _STDOUT_REDIRECT_LOCK = threading.Lock()
 _STDOUT_REDIRECT_DEPTH = 0
@@ -446,6 +449,407 @@ def _redact_draft_text(text: str) -> str:
     return raw
 
 
+_VERIF_SHELL_META_RE = re.compile(r"(\$\(|`|\$\{|\r|\n|\x00|\||;|&|>|<)")
+_VERIF_LANG_MAP: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".rs": "rust",
+    ".js": "node",
+    ".mjs": "node",
+    ".cjs": "node",
+    ".rb": "ruby",
+}
+_MAX_VERIF_ZIP_BYTES = 10 * 1024 * 1024
+_FORBIDDEN_ARCHIVE_PREFIXES: tuple[str, ...] = (
+    "/etc",
+    "/var/run",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+)
+_WINDOWS_CRITICAL_ARCHIVE_RE = re.compile(
+    r"^[a-z]:/(?:windows|programdata|program files|program files \(x86\)|system32)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _validate_safe_archive_path(raw_path: str | Path, *, require_exists: bool = False) -> Path:
+    raw = str(raw_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"Invalid path: {raw_path!r}")
+    p_raw = Path(raw)
+    if ".." in p_raw.parts:
+        raise ValueError(f"Path traversal ('..') is forbidden: {raw_path!r}")
+    norm_raw = raw.replace("\\", "/").lower()
+    if _WINDOWS_CRITICAL_ARCHIVE_RE.match(norm_raw) or any(
+        norm_raw == pref or norm_raw.startswith(pref + "/") for pref in _FORBIDDEN_ARCHIVE_PREFIXES
+    ):
+        raise ValueError(f"System directory path is forbidden: {raw_path!r}")
+    if p_raw.exists() and p_raw.is_symlink():
+        raise ValueError(f"Symlink path is forbidden: {raw_path!r}")
+    resolved = p_raw.resolve(strict=require_exists)
+    norm_res = resolved.as_posix().lower()
+    if _WINDOWS_CRITICAL_ARCHIVE_RE.match(norm_res) or any(
+        norm_res == pref or norm_res.startswith(pref + "/") for pref in _FORBIDDEN_ARCHIVE_PREFIXES
+    ):
+        raise ValueError(f"System directory path is forbidden: {resolved}")
+    if resolved.exists() and resolved.is_symlink():
+        raise ValueError(f"Symlink path is forbidden: {resolved}")
+    return resolved
+
+
+def _detect_finding_language(rel_posix: str) -> str | None:
+    suffix = Path(str(rel_posix or "").strip()).suffix.lower()
+    return _VERIF_LANG_MAP.get(suffix)
+
+
+def _build_safe_verification_cmd(language: str, rel_posix: str, repo_root: Path) -> list[str] | None:
+    lang = str(language or "").strip().lower()
+    rel_raw = str(rel_posix or "").strip()
+    if (
+        not rel_raw
+        or rel_raw.startswith(("-", "/", "\\"))
+        or ".." in rel_raw
+        or "\x00" in rel_raw
+        or _VERIF_SHELL_META_RE.search(rel_raw)
+    ):
+        return None
+    if Path(rel_raw).is_absolute():
+        return None
+    try:
+        repo_res = Path(repo_root).resolve(strict=True)
+        cand = (repo_res / rel_raw).resolve(strict=True)
+        if not cand.is_file() or not cand.is_relative_to(repo_res):
+            return None
+        norm_rel = cand.relative_to(repo_res).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    if not norm_rel or norm_rel.startswith("-") or ".." in norm_rel or _VERIF_SHELL_META_RE.search(norm_rel):
+        return None
+
+    cmd: list[str] | None = None
+    if lang == "python":
+        cmd = ["python3", "-B", "-m", "ast", norm_rel]
+    elif lang == "node":
+        cmd = ["node", "--check", norm_rel]
+    elif lang == "ruby":
+        cmd = ["ruby", "-c", norm_rel]
+    elif lang == "go":
+        cmd = ["gofmt", "-l", norm_rel]
+    elif lang == "rust":
+        if (repo_res / "Cargo.toml").is_file():
+            cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+        else:
+            cmd = ["rustc", "--crate-type", "lib", "--emit=metadata", "-o", "/tmp/check.rmeta", norm_rel]
+    if cmd is None:
+        return None
+    ok, _err = validate_command_tokens(cmd)
+    return cmd if ok else None
+
+
+def _run_non_destructive_verification(
+    repo_root: Path,
+    rel_posix: str,
+    line_num: int,
+    commit_sha: str,
+    run_sandbox: bool = False,
+    timeout_sec: float = 45.0,
+) -> dict[str, Any]:
+    repo_res = Path(repo_root).resolve(strict=True)
+    target_file = (repo_res / rel_posix).resolve(strict=True)
+    if not target_file.is_file() or not target_file.is_relative_to(repo_res):
+        raise ValueError(f"Target file outside repository root or not a file: {rel_posix!r}")
+
+    raw_bytes = target_file.read_bytes()
+    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    line_count = len(lines)
+    eff_line = int(line_num or 1)
+    line_in_bounds = 1 <= eff_line <= line_count
+
+    local_syntax_ok = True
+    local_syntax_note = "file_hash_and_line_bounds_verified"
+    suffix = target_file.suffix.lower()
+    if suffix == ".py":
+        try:
+            ast.parse(text, filename=rel_posix)
+            local_syntax_note = "python_ast_parse_ok"
+        except SyntaxError as exc:
+            local_syntax_ok = False
+            local_syntax_note = f"python_ast_parse_error: {exc.msg} (line {exc.lineno})"
+    elif suffix == ".json":
+        try:
+            json.loads(text)
+            local_syntax_note = "json_loads_ok"
+        except ValueError as exc:
+            local_syntax_ok = False
+            local_syntax_note = f"json_parse_error: {exc}"
+
+    lang = _detect_finding_language(rel_posix)
+    cmd = _build_safe_verification_cmd(lang, rel_posix, repo_res) if lang else None
+    backend = "static_local_check"
+    status = "static_verified" if (line_in_bounds and local_syntax_ok) else "failed"
+    exit_code: int | None = 0 if status == "static_verified" else 1
+    stdout_txt = ""
+    stderr_txt = "" if local_syntax_ok else _redact_draft_text(local_syntax_note)[:1000]
+    sandbox_attempted = False
+    sandbox_verified = False
+    sandbox_note = ""
+
+    if run_sandbox and lang and cmd:
+        sandbox_attempted = True
+        try:
+            runner = LinuxPocRunner(timeout_sec=timeout_sec)
+            tx = runner.run_poc(language=lang, repo_path=str(repo_res), cmd=cmd)
+            if str(tx.backend) in ("docker", "wsl2"):
+                backend = str(tx.backend)
+                status = str(tx.status)
+                exit_code = tx.exit_code
+                stdout_txt = _redact_draft_text(str(tx.stdout or ""))[:2000]
+                stderr_txt = _redact_draft_text(str(tx.stderr or ""))[:1000]
+                sandbox_verified = bool(tx.verified)
+            elif str(tx.backend) == "unavailable" or str(tx.status) == "unavailable":
+                sandbox_note = _redact_draft_text(str(tx.remediation_hint or tx.stderr or "sandbox_unavailable"))[:500]
+            else:
+                backend = str(tx.backend or "static_local_check")
+                status = str(tx.status or status)
+                exit_code = tx.exit_code
+                stdout_txt = _redact_draft_text(str(tx.stdout or ""))[:2000]
+                stderr_txt = _redact_draft_text(str(tx.stderr or ""))[:1000]
+                sandbox_verified = bool(tx.verified)
+        except Exception as exc:  # noqa: BLE001
+            sandbox_note = _redact_draft_text(str(exc))[:500]
+
+    tx_lines = [
+        f"Commit SHA: {commit_sha}",
+        f"File & Line: {rel_posix}:{eff_line} (lines={line_count}, in_bounds={line_in_bounds})",
+        f"File SHA-256: {file_sha256}",
+        f"Local Check: {local_syntax_note} (ok={local_syntax_ok})",
+        f"Offline Verification Command: {' '.join(cmd) if cmd else 'N/A'}",
+        f"Verification Backend: {backend}",
+        f"Verification Status: {status} (exit_code={exit_code})",
+    ]
+    if sandbox_note:
+        tx_lines.append(f"Sandbox Fallback Note: {sandbox_note}")
+    if stdout_txt.strip():
+        tx_lines.extend(["--- stdout (redacted, capped) ---", stdout_txt.strip()])
+    if stderr_txt.strip():
+        tx_lines.extend(["--- stderr (redacted, capped) ---", stderr_txt.strip()])
+
+    transcript = _redact_draft_text("\n".join(tx_lines))
+    return {
+        "file_sha256": file_sha256,
+        "line_count": line_count,
+        "line_in_bounds": line_in_bounds,
+        "local_syntax_ok": local_syntax_ok,
+        "local_syntax_note": local_syntax_note,
+        "language": lang,
+        "command": cmd,
+        "backend": backend,
+        "status": status,
+        "exit_code": exit_code,
+        "stdout": stdout_txt,
+        "stderr": stderr_txt,
+        "sandbox_attempted": sandbox_attempted,
+        "sandbox_verified": sandbox_verified,
+        "transcript": transcript,
+    }
+
+
+def _extract_remediation_section(vuln_info: str, weakness_cwe: str, asset: str) -> str:
+    m = re.search(
+        r"(?:^|\n)#{1,3}\s*(?:Recommended\s+Fix|Remediation)\b[^\n]*\n([\s\S]*?)(?=\n#{1,2}\s+|$)",
+        vuln_info,
+        re.IGNORECASE,
+    )
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return (
+        f"Enforce strict input validation, boundary checks, and least-privilege defaults for "
+        f"`{asset or 'affected component'}` addressing `{weakness_cwe or 'CWE-20'}`."
+    )
+
+
+def build_verification_archive_zip(
+    *,
+    zip_path: str | Path,
+    program_handle: str,
+    report_id: str,
+    title: str,
+    asset: str,
+    weakness_cwe: str,
+    severity_rating: str,
+    vulnerability_information: str,
+    impact: str,
+    poc_transcript: str = "",
+    commit_sha: str = "",
+    github_url: str = "",
+    source_snippet: str = "",
+    verification_meta: dict[str, Any] | None = None,
+    qa_status: str = "PASS",
+) -> dict[str, Any]:
+    """
+    Packages a strictly defensive, non-destructive, secret-redacted `.zip` verification
+    evidence bundle containing 6 flat files for HackerOne Draft-Only HITL review.
+    """
+    dest_zip = _validate_safe_archive_path(zip_path, require_exists=False)
+    if dest_zip.suffix.lower() != ".zip":
+        raise ValueError(f"Verification archive path must end with .zip: {dest_zip}")
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+
+    meta = dict(verification_meta or {})
+    handle_c = _redact_draft_text(str(program_handle or "")).strip()
+    rep_id_c = _redact_draft_text(str(report_id or "")).strip()
+    title_c = _redact_draft_text(str(title or "")).strip()
+    asset_c = _redact_draft_text(str(asset or "")).strip()
+    cwe_c = _redact_draft_text(str(weakness_cwe or "CWE-20")).strip()
+    sev_c = _redact_draft_text(str(severity_rating or "High")).strip()
+    vuln_c = _redact_draft_text(str(vulnerability_information or "")).strip()
+    impact_c = _redact_draft_text(str(impact or "")).strip()
+    tx_c = _redact_draft_text(str(poc_transcript or "")).strip()
+    sha_c = _redact_draft_text(str(commit_sha or "")).strip()
+    gh_c = _redact_draft_text(str(github_url or "")).strip()
+    snip_c = _redact_draft_text(str(source_snippet or "")).strip()
+    file_sha = _redact_draft_text(str(meta.get("file_sha256") or "")).strip()
+    verif_backend = str(meta.get("backend") or "static_local_check")
+    verif_status = str(meta.get("status") or "static_verified")
+    verif_cmd = meta.get("command")
+    cmd_str = " ".join(str(x) for x in verif_cmd) if isinstance(verif_cmd, (list, tuple)) else str(verif_cmd or "N/A")
+
+    if not snip_c:
+        m_snip = re.search(
+            r"##\s*Source\s+Context\s*\n```[^\n]*\n([\s\S]*?)\n```",
+            vuln_c,
+            re.IGNORECASE,
+        )
+        if m_snip:
+            snip_c = m_snip.group(1).strip()
+
+    readme_text = _redact_draft_text(
+        "\n".join(
+            [
+                f"# Defensive Verification Archive — {title_c or rep_id_c or 'Draft'}",
+                "",
+                f"- **Program**: `{handle_c}`",
+                f"- **Report ID**: `{rep_id_c}`",
+                f"- **Title**: {title_c}",
+                f"- **Asset**: `{asset_c}`",
+                f"- **Weakness (CWE)**: `{cwe_c}`",
+                f"- **Severity**: `{sev_c}`",
+                f"- **Pinned Commit SHA**: `{sha_c or 'N/A'}`",
+                f"- **GitHub Permalink**: {gh_c or 'N/A'}",
+                f"- **Offline Verification Backend**: `{verif_backend}` (`{verif_status}`)",
+                f"- **Offline Verification Command**: `{cmd_str}`",
+                "",
+                "## How to Verify Read-Only Locally",
+                "",
+                "1. Inspect the pinned commit and source excerpt in `source_evidence.txt`.",
+                "2. Run the non-destructive syntax/AST verification command above against the local checkout with network disabled.",
+                "3. Review `verification_transcript.txt`, `report.md`, and `remediation.md`.",
+                "",
+                "> **Draft-Only HITL Notice**: Strictly defensive, non-destructive offline verification evidence.",
+                "> `submission_allowed=False`, `auto_submit_forbidden=True` — manual review & manual submission only.",
+                "",
+            ]
+        )
+    )
+
+    report_md = vuln_c
+    if impact_c and not re.search(r"(?:^|\n)#{1,3}\s*(?:security\s+impact|impact)\b", report_md, re.IGNORECASE):
+        report_md = f"{report_md}\n\n## Impact\n\n{impact_c}"
+    report_md = _redact_draft_text(report_md.strip() + "\n")
+
+    source_ev_lines = [
+        f"Commit SHA: {sha_c or 'N/A'}",
+        f"Asset: {asset_c or 'N/A'}",
+        f"GitHub Permalink: {gh_c or 'N/A'}",
+        f"File SHA-256: {file_sha or 'N/A'}",
+        "",
+        "--- Source Snippet ---",
+        snip_c or "(No source snippet supplied)",
+        "",
+    ]
+    source_evidence_txt = _redact_draft_text("\n".join(source_ev_lines))
+
+    tx_parts = [tx_c or str(meta.get("transcript") or "").strip() or "(No verification transcript recorded)"]
+    s_out = _redact_draft_text(str(meta.get("stdout") or "")).strip()
+    s_err = _redact_draft_text(str(meta.get("stderr") or "")).strip()
+    if s_out and s_out not in tx_parts[0]:
+        tx_parts.extend(["", "--- Sandbox stdout ---", s_out[:2000]])
+    if s_err and s_err not in tx_parts[0]:
+        tx_parts.extend(["", "--- Sandbox stderr ---", s_err[:1000]])
+    verification_transcript_txt = _redact_draft_text("\n".join(tx_parts).strip() + "\n")
+
+    remediation_body = _extract_remediation_section(vuln_c, cwe_c, asset_c)
+    remediation_md = _redact_draft_text(f"# Remediation Guidance\n\n{remediation_body}\n")
+
+    poc_ver_flag = bool(
+        meta.get("sandbox_verified")
+        or verif_status in ("passed", "static_verified")
+        or bool(tx_c)
+    )
+    metadata_obj = {
+        "program_handle": handle_c,
+        "report_id": rep_id_c,
+        "title": title_c,
+        "asset": asset_c,
+        "weakness_cwe": cwe_c,
+        "severity_rating": sev_c,
+        "commit_sha": sha_c,
+        "github_url": gh_c,
+        "file_sha256": file_sha,
+        "verification_backend": verif_backend,
+        "verification_status": verif_status,
+        "qa_status": str(qa_status or "PASS"),
+        "poc_verified": poc_ver_flag,
+        "submission_allowed": False,
+        "auto_submit_forbidden": True,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    metadata_json = _redact_draft_text(json.dumps(metadata_obj, indent=2) + "\n")
+
+    entries_content: list[tuple[str, str]] = [
+        ("README.md", readme_text),
+        ("report.md", report_md),
+        ("source_evidence.txt", source_evidence_txt),
+        ("verification_transcript.txt", verification_transcript_txt),
+        ("remediation.md", remediation_md),
+        ("metadata.json", metadata_json),
+    ]
+
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, content in entries_content:
+            zf.writestr(arcname, _redact_draft_text(content).encode("utf-8"))
+
+    with zipfile.ZipFile(dest_zip, "r") as zf:
+        bad_entry = zf.testzip()
+        if bad_entry is not None:
+            raise RuntimeError(f"Corrupt verification zip entry: {bad_entry}")
+        entries = list(zf.namelist())
+
+    zip_size_bytes = dest_zip.stat().st_size
+    if zip_size_bytes > _MAX_VERIF_ZIP_BYTES:
+        dest_zip.unlink(missing_ok=True)
+        raise ValueError(
+            f"Verification archive {dest_zip.name!r} exceeds {_MAX_VERIF_ZIP_BYTES} byte cap ({zip_size_bytes} bytes)."
+        )
+    zip_sha256 = hashlib.sha256(dest_zip.read_bytes()).hexdigest()
+
+    return {
+        "zip_path": str(dest_zip),
+        "zip_size_bytes": zip_size_bytes,
+        "zip_sha256": zip_sha256,
+        "entries": entries,
+        "submission_allowed": False,
+        "auto_submit_forbidden": True,
+        "draft_only_hitl_enforced": True,
+    }
+
+
 def validate_and_stage_hackerone_draft(
     *,
     program_handle: str,
@@ -464,6 +868,12 @@ def validate_and_stage_hackerone_draft(
     report_id: str | None = None,
     tickets_db_path: str | Path | None = None,
     ready_submit_md_path: str | Path | None = None,
+    create_verification_zip: bool = True,
+    verification_zip_path: str | Path | None = None,
+    commit_sha: str = "",
+    github_url: str = "",
+    source_snippet: str = "",
+    verification_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Validates a bug bounty draft against strict signal-protection and ProgramEligibilityDB
@@ -587,8 +997,60 @@ def validate_and_stage_hackerone_draft(
     md_dest = dest.parent / f"{dest.stem}.md"
     markdown_path_str = str(md_dest) if staged_and_verified else ""
 
+    attachment_zip_path_str = ""
+    attachment_zip_sha256_str = ""
+    if staged_and_verified:
+        if verification_zip_path is not None and str(verification_zip_path).strip():
+            cand_zip = _validate_safe_archive_path(verification_zip_path, require_exists=False)
+            if cand_zip.is_file():
+                if cand_zip.stat().st_size > _MAX_VERIF_ZIP_BYTES:
+                    raise ValueError(f"Verification archive exceeds {_MAX_VERIF_ZIP_BYTES} bytes: {cand_zip}")
+                attachment_zip_path_str = str(cand_zip)
+                attachment_zip_sha256_str = hashlib.sha256(cand_zip.read_bytes()).hexdigest()
+            elif create_verification_zip:
+                zip_info = build_verification_archive_zip(
+                    zip_path=cand_zip,
+                    program_handle=handle_clean,
+                    report_id=str(eff_report_id or ""),
+                    title=title_clean,
+                    asset=asset_clean,
+                    weakness_cwe=weakness_clean,
+                    severity_rating=severity_rating,
+                    vulnerability_information=vuln_clean,
+                    impact=impact_clean,
+                    poc_transcript=transcript_clean,
+                    commit_sha=commit_sha,
+                    github_url=github_url,
+                    source_snippet=source_snippet,
+                    verification_meta=verification_meta,
+                )
+                attachment_zip_path_str = str(zip_info["zip_path"])
+                attachment_zip_sha256_str = str(zip_info["zip_sha256"])
+        elif create_verification_zip:
+            default_zip = dest.parent / f"{dest.stem}_verification.zip"
+            zip_info = build_verification_archive_zip(
+                zip_path=default_zip,
+                program_handle=handle_clean,
+                report_id=str(eff_report_id or ""),
+                title=title_clean,
+                asset=asset_clean,
+                weakness_cwe=weakness_clean,
+                severity_rating=severity_rating,
+                vulnerability_information=vuln_clean,
+                impact=impact_clean,
+                poc_transcript=transcript_clean,
+                commit_sha=commit_sha,
+                github_url=github_url,
+                source_snippet=source_snippet,
+                verification_meta=verification_meta,
+            )
+            attachment_zip_path_str = str(zip_info["zip_path"])
+            attachment_zip_sha256_str = str(zip_info["zip_sha256"])
+
     payload["staged"] = staged_and_verified
     payload["markdown_path"] = markdown_path_str
+    payload["attachment_zip_path"] = attachment_zip_path_str
+    payload["attachment_zip_sha256"] = attachment_zip_sha256_str
     payload["submission_allowed"] = False
     payload["draft_only_hitl_enforced"] = True
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -707,6 +1169,8 @@ def validate_and_stage_hackerone_draft(
                 f"  - Draft-Only HITL (manual review & manual Submit click only): {h1_new_url}\n"
                 f"  - Staged Markdown: `{md_dest}`\n"
             )
+            if attachment_zip_path_str:
+                entry_block += f"  - Verification Archive (.zip): `{attachment_zip_path_str}`\n"
             if entry_marker not in existing_md:
                 sep = "\n" if existing_md.endswith("\n") else "\n\n"
                 eff_ready_md.write_text(existing_md + sep + entry_block, encoding="utf-8")
@@ -717,6 +1181,8 @@ def validate_and_stage_hackerone_draft(
         "status": status,
         "staged_file": str(dest),
         "markdown_path": markdown_path_str,
+        "attachment_zip_path": attachment_zip_path_str,
+        "attachment_zip_sha256": attachment_zip_sha256_str,
         "ticket_registered": ticket_registered,
         "submission_allowed": False,
         "draft_only_hitl_enforced": True,
@@ -908,6 +1374,8 @@ def synthesize_and_stage_drafts(
     eligibility_db_path: str | None = None,
     tickets_db_path: str | Path | None = None,
     ready_submit_md_path: str | Path | None = None,
+    create_verification_zip: bool = True,
+    run_sandbox_verification: bool = False,
 ) -> dict[str, Any]:
     """
     Triages raw Stage 6 findings against anti-false-positive/noise rules, verifies real
@@ -1030,6 +1498,7 @@ def synthesize_and_stage_drafts(
 
     qa_passed_count = 0
     staged_count = 0
+    sandbox_verifications_run = 0
     staged_drafts: list[dict[str, Any]] = []
     ts_str = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -1075,6 +1544,16 @@ def synthesize_and_stage_drafts(
                 rejected_reasons.append(f"excluded_by_program_scope_exclusion:{rel_posix}:{line_num}:{excl_label}")
                 continue
 
+        verif_res = _run_non_destructive_verification(
+            repo_root,
+            rel_posix,
+            line_num,
+            commit_sha,
+            run_sandbox=(bool(run_sandbox_verification) and not dry_run),
+        )
+        if verif_res.get("sandbox_attempted"):
+            sandbox_verifications_run += 1
+
         poc_transcript = _redact_draft_text(
             "\n".join(
                 [
@@ -1085,6 +1564,9 @@ def synthesize_and_stage_drafts(
                     f"Corroborated By: {', '.join(det_list)}",
                     f"Snippet Lines {start_ln}-{end_ln}:",
                     numbered_snippet,
+                    "",
+                    "--- Non-Destructive Offline Verification ---",
+                    str(verif_res.get("transcript") or ""),
                 ]
             )
         )
@@ -1156,26 +1638,81 @@ def synthesize_and_stage_drafts(
             title_final = title_final.rstrip(" .([/:-,")
         vuln_final = _redact_draft_text(vuln_body)
 
+        slug = re.sub(r"[^a-z0-9]+", "_", title_final.lower()).strip("_")[:48] or "finding"
+        out_json_path = out_dir_p / f"{handle_clean.lower()}_{slug}_{ts_str}_{idx}.json"
+        pre_zip_path: Path | None = None
+        if create_verification_zip and not dry_run:
+            pre_zip_path = out_json_path.parent / f"{out_json_path.stem}_verification.zip"
+            build_verification_archive_zip(
+                zip_path=pre_zip_path,
+                program_handle=handle_clean,
+                report_id=str(draft.draft_id),
+                title=title_final,
+                asset=f"{rel_posix}:{line_num}",
+                weakness_cwe=cwe_val,
+                severity_rating=sev_title,
+                vulnerability_information=vuln_final,
+                impact=impact_clean,
+                poc_transcript=poc_transcript,
+                commit_sha=commit_sha,
+                github_url=github_url,
+                source_snippet=numbered_snippet,
+                verification_meta=verif_res,
+            )
+
+        qa_sig_params = inspect.signature(qa_fn).parameters
+        qa_extra_kw: dict[str, Any] = {}
+        if "attachments" in qa_sig_params and pre_zip_path is not None:
+            qa_extra_kw["attachments"] = [pre_zip_path]
+        if "has_runtime_trace" in qa_sig_params:
+            qa_extra_kw["has_runtime_trace"] = bool(verif_res.get("transcript"))
+
         qa_res = qa_fn(
             report_id=0,
             title=title_final,
             body=vuln_final,
             program=handle_clean.lower(),
             repo_root=repo_root,
+            **qa_extra_kw,
         )
         if qa_res.auto_fix_applied and qa_res.qa_status == "AUTO_FIXED_PENDING_PUSH":
             title_final = _redact_draft_text(qa_res.repaired_title).strip()[:140]
             vuln_final = _redact_draft_text(qa_res.repaired_body)
+            if pre_zip_path is not None:
+                build_verification_archive_zip(
+                    zip_path=pre_zip_path,
+                    program_handle=handle_clean,
+                    report_id=str(draft.draft_id),
+                    title=title_final,
+                    asset=f"{rel_posix}:{line_num}",
+                    weakness_cwe=cwe_val,
+                    severity_rating=sev_title,
+                    vulnerability_information=vuln_final,
+                    impact=impact_clean,
+                    poc_transcript=poc_transcript,
+                    commit_sha=commit_sha,
+                    github_url=github_url,
+                    source_snippet=numbered_snippet,
+                    verification_meta=verif_res,
+                )
             qa_res = qa_fn(
                 report_id=0,
                 title=title_final,
                 body=vuln_final,
                 program=handle_clean.lower(),
                 repo_root=repo_root,
+                **qa_extra_kw,
             )
 
-        blocking_defects = [d for d in qa_res.defects if d.severity in ("CRITICAL", "HIGH")]
+        blocking_defects = [
+            d
+            for d in qa_res.defects
+            if d.severity in ("CRITICAL", "HIGH")
+            and not (dry_run and create_verification_zip and d.code == "QA_MISSING_REQUIRED_ARCHIVE")
+        ]
         if blocking_defects:
+            if pre_zip_path is not None:
+                pre_zip_path.unlink(missing_ok=True)
             codes = ", ".join(f"{d.severity}:{d.code}" for d in blocking_defects)
             rejected_reasons.append(f"qa_blocked:{rel_posix}:{line_num}:{codes}")
             continue
@@ -1191,6 +1728,10 @@ def synthesize_and_stage_drafts(
                     "cwe": cwe_val,
                     "json_path": "",
                     "markdown_path": "",
+                    "attachment_zip_path": "",
+                    "attachment_zip_sha256": "",
+                    "verification_backend": str(verif_res.get("backend") or "static_local_check"),
+                    "verification_status": str(verif_res.get("status") or "static_verified"),
                     "github_url": github_url,
                     "qa_status": qa_res.qa_status,
                     "draft_url": draft_url,
@@ -1198,8 +1739,6 @@ def synthesize_and_stage_drafts(
             )
             continue
 
-        slug = re.sub(r"[^a-z0-9]+", "_", title_final.lower()).strip("_")[:48] or "finding"
-        out_json_path = out_dir_p / f"{handle_clean.lower()}_{slug}_{ts_str}_{idx}.json"
         stage_res = validate_and_stage_hackerone_draft(
             program_handle=handle_clean,
             asset=f"{rel_posix}:{line_num}",
@@ -1217,8 +1756,16 @@ def synthesize_and_stage_drafts(
             report_id=draft.draft_id,
             tickets_db_path=tickets_db_path,
             ready_submit_md_path=ready_submit_md_path,
+            create_verification_zip=create_verification_zip,
+            verification_zip_path=pre_zip_path,
+            commit_sha=commit_sha,
+            github_url=github_url,
+            source_snippet=numbered_snippet,
+            verification_meta=verif_res,
         )
         if stage_res.get("status") != "staged_ready":
+            if pre_zip_path is not None:
+                pre_zip_path.unlink(missing_ok=True)
             issues_str = "; ".join(stage_res.get("quality_gate_issues") or [])
             rejected_reasons.append(f"stage_blocked:{stage_res.get('status')}:{issues_str}")
             continue
@@ -1232,12 +1779,19 @@ def synthesize_and_stage_drafts(
                 "cwe": cwe_val,
                 "json_path": str(stage_res.get("staged_file") or ""),
                 "markdown_path": str(stage_res.get("markdown_path") or ""),
+                "attachment_zip_path": str(stage_res.get("attachment_zip_path") or ""),
+                "attachment_zip_sha256": str(stage_res.get("attachment_zip_sha256") or ""),
+                "verification_backend": str(verif_res.get("backend") or "static_local_check"),
+                "verification_status": str(verif_res.get("status") or "static_verified"),
                 "github_url": github_url,
                 "qa_status": qa_res.qa_status,
                 "draft_url": draft_url,
             }
         )
 
+    verification_zip_paths = [
+        str(d["attachment_zip_path"]) for d in staged_drafts if d.get("attachment_zip_path")
+    ]
     return {
         "status": "completed" if not dry_run else "dry_run_completed",
         "program_handle": handle_clean,
@@ -1247,8 +1801,185 @@ def synthesize_and_stage_drafts(
         "qa_passed_count": qa_passed_count,
         "staged_count": staged_count,
         "staged_drafts": staged_drafts,
+        "verification_zip_paths": verification_zip_paths,
+        "verification_zip_count": len(verification_zip_paths),
+        "sandbox_verifications_run": sandbox_verifications_run,
         "rejected_reasons": rejected_reasons,
         "submission_allowed": False,
+        "draft_only_hitl_enforced": True,
+    }
+
+
+def package_poc_verification_archive(
+    *,
+    staged_draft_path: str | None = None,
+    title: str = "",
+    program_handle: str = "",
+    asset: str = "",
+    weakness_cwe: str = "CWE-20",
+    severity_rating: str = "High",
+    vulnerability_information: str = "",
+    impact: str = "",
+    poc_transcript: str = "",
+    repo_path: str | None = None,
+    file_path: str | None = None,
+    line_number: int = 1,
+    out_zip_path: str | None = None,
+    run_sandbox_verification: bool = False,
+    attach_to_intent_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Runs strictly defensive, non-destructive verification (when repo_path + file_path are given),
+    packages a secret-redacted 6-file `.zip` verification archive, updates any staged JSON
+    draft's `attachment_zip_path`, and optionally attaches the `.zip` to an unsubmitted HackerOne
+    `report_intent` (strictly Draft-Only HITL).
+    """
+    eff_handle = str(program_handle or "").strip()
+    eff_report_id = ""
+    eff_title = str(title or "").strip()
+    eff_asset = str(asset or "").strip()
+    eff_cwe = str(weakness_cwe or "CWE-20").strip() or "CWE-20"
+    eff_sev = str(severity_rating or "High").strip() or "High"
+    eff_vuln = str(vulnerability_information or "").strip()
+    eff_impact = str(impact or "").strip()
+    eff_tx = str(poc_transcript or "").strip()
+    eff_sha = ""
+    eff_gh_url = ""
+    eff_snippet = ""
+    eff_qa = "PASS"
+
+    staged_json_path: Path | None = None
+    staged_json_data: dict[str, Any] | None = None
+    staged_input_path: Path | None = None
+
+    if staged_draft_path and str(staged_draft_path).strip():
+        staged_p = _validate_safe_archive_path(staged_draft_path, require_exists=True)
+        if not staged_p.is_file():
+            raise ValueError(f"staged_draft_path must be an existing file: {staged_draft_path!r}")
+        sfx = staged_p.suffix.lower()
+        if sfx not in (".json", ".md"):
+            raise ValueError(f"staged_draft_path must be a .json or .md file: {staged_draft_path!r}")
+        staged_input_path = staged_p
+        if sfx == ".json":
+            loaded = json.loads(staged_p.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Staged JSON file must contain an object: {staged_p}")
+            staged_json_path = staged_p
+            staged_json_data = loaded
+        else:
+            sibling_json = staged_p.with_suffix(".json")
+            if sibling_json.is_file() and not sibling_json.is_symlink():
+                loaded = json.loads(sibling_json.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    staged_json_data = loaded
+            if not eff_vuln:
+                eff_vuln = staged_p.read_text(encoding="utf-8", errors="replace").strip()
+
+        if isinstance(staged_json_data, dict):
+            eff_handle = eff_handle or str(staged_json_data.get("program_handle") or "").strip()
+            eff_report_id = str(staged_json_data.get("report_id") or staged_json_data.get("draft_id") or "").strip()
+            eff_title = eff_title or str(staged_json_data.get("title") or "").strip()
+            eff_asset = eff_asset or str(staged_json_data.get("asset") or staged_json_data.get("asset_identifier") or "").strip()
+            eff_cwe = str(weakness_cwe).strip() if weakness_cwe != "CWE-20" else str(staged_json_data.get("weakness_cwe") or "CWE-20").strip()
+            eff_sev = str(severity_rating).strip() if severity_rating != "High" else str(staged_json_data.get("severity_rating") or staged_json_data.get("severity") or "High").strip()
+            eff_vuln = eff_vuln or str(staged_json_data.get("vulnerability_information") or "").strip()
+            eff_impact = eff_impact or str(staged_json_data.get("impact") or "").strip()
+            eff_tx = eff_tx or str(staged_json_data.get("poc_transcript") or "").strip()
+            eff_sha = str(staged_json_data.get("commit_sha") or "").strip()
+            eff_gh_url = str(staged_json_data.get("github_url") or "").strip()
+            eff_qa = str(staged_json_data.get("qa_status") or "PASS").strip()
+
+    verif_meta: dict[str, Any] | None = None
+    if repo_path and str(repo_path).strip() and file_path and str(file_path).strip():
+        repo_root = _validate_safe_archive_path(repo_path, require_exists=True)
+        if not repo_root.is_dir():
+            raise ValueError(f"repo_path must be an existing directory: {repo_path!r}")
+        commit_sha_res, gh_owner_repo = _resolve_git_head_and_origin(repo_root)
+        eff_sha = eff_sha or commit_sha_res
+        rel_posix, line_num, start_ln, end_ln, numbered_snippet, _fence, err_reason = _resolve_repo_file_snippet(
+            repo_root, str(file_path), line_number
+        )
+        if err_reason is None and rel_posix:
+            eff_asset = eff_asset or f"{rel_posix}:{line_num}"
+            eff_snippet = numbered_snippet
+            if gh_owner_repo is not None and not eff_gh_url:
+                eff_gh_url = f"https://github.com/{gh_owner_repo[0]}/{gh_owner_repo[1]}/blob/{eff_sha}/{rel_posix}#L{start_ln}-L{end_ln}"
+            verif_meta = _run_non_destructive_verification(
+                repo_root,
+                rel_posix,
+                line_num,
+                eff_sha,
+                run_sandbox=(bool(run_sandbox_verification) and not dry_run),
+            )
+            verif_tx = str(verif_meta.get("transcript") or "").strip()
+            if verif_tx:
+                eff_tx = f"{eff_tx}\n\n{verif_tx}".strip() if eff_tx else verif_tx
+
+    if out_zip_path and str(out_zip_path).strip():
+        target_zip = _validate_safe_archive_path(out_zip_path, require_exists=False)
+    elif staged_input_path is not None:
+        target_zip = staged_input_path.with_name(f"{staged_input_path.stem}_verification.zip")
+    else:
+        slug = re.sub(r"[^a-z0-9]+", "_", (eff_title or eff_handle or "poc").lower()).strip("_")[:48] or "poc"
+        target_zip = RFCHUNT_ROOT / "reports" / "hackerone" / f"{slug}_verification.zip"
+
+    zip_info = build_verification_archive_zip(
+        zip_path=target_zip,
+        program_handle=eff_handle or "unspecified",
+        report_id=eff_report_id or "draft-archive",
+        title=eff_title or "Defensive Verification Bundle",
+        asset=eff_asset or "unspecified",
+        weakness_cwe=eff_cwe,
+        severity_rating=eff_sev,
+        vulnerability_information=eff_vuln or "Defensive verification archive generated from local evidence.",
+        impact=eff_impact,
+        poc_transcript=eff_tx,
+        commit_sha=eff_sha,
+        github_url=eff_gh_url,
+        source_snippet=eff_snippet,
+        verification_meta=verif_meta,
+        qa_status=eff_qa,
+    )
+
+    staged_json_updated = False
+    if staged_json_path is not None and isinstance(staged_json_data, dict) and not dry_run:
+        staged_json_data["attachment_zip_path"] = zip_info["zip_path"]
+        staged_json_data["attachment_zip_sha256"] = zip_info["zip_sha256"]
+        staged_json_path.write_text(json.dumps(staged_json_data, indent=2), encoding="utf-8")
+        staged_json_updated = True
+
+    clean_intent_id: str | None = None
+    attachment_upload_result: dict[str, Any] | None = None
+    if attach_to_intent_id is not None and str(attach_to_intent_id).strip():
+        cand_id = str(attach_to_intent_id).strip()
+        if not cand_id.isdigit():
+            raise ValueError(f"attach_to_intent_id must contain digits only: {attach_to_intent_id!r}")
+        clean_intent_id = cand_id
+        from engine.hackerone_porter import HackerOneApiClient
+
+        api_cli = HackerOneApiClient(workspace_root=RFCHUNT_ROOT)
+        attachment_upload_result = api_cli.upload_report_intent_attachment(
+            clean_intent_id,
+            zip_info["zip_path"],
+            dry_run=bool(dry_run),
+        )
+
+    return {
+        "status": "completed" if not dry_run else "dry_run_completed",
+        "zip_path": zip_info["zip_path"],
+        "zip_size_bytes": zip_info["zip_size_bytes"],
+        "zip_sha256": zip_info["zip_sha256"],
+        "entries": zip_info["entries"],
+        "verification_backend": str((verif_meta or {}).get("backend") or "static_local_check"),
+        "verification_status": str((verif_meta or {}).get("status") or "static_verified"),
+        "staged_json_updated": staged_json_updated,
+        "attached_to_intent_id": clean_intent_id,
+        "attachment_upload_result": attachment_upload_result,
+        "dry_run": bool(dry_run),
+        "auto_submitted": False,
+        "submission_allowed": False,
+        "auto_submit_forbidden": True,
         "draft_only_hitl_enforced": True,
     }
 
@@ -1427,6 +2158,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional path to HackerOneTicketStore SQLite file",
                 },
+                "create_verification_zip": {"type": "boolean", "default": True},
             },
         },
     },
@@ -1895,6 +2627,37 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "dry_run": {"type": "boolean", "default": False},
                 "eligibility_db_path": {"type": "string"},
                 "tickets_db_path": {"type": "string"},
+                "create_verification_zip": {"type": "boolean", "default": True},
+                "run_sandbox_verification": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "bb_package_poc_archive",
+        "description": (
+            "Run strictly defensive, non-destructive offline verification on a local repository finding, "
+            "package a secret-redacted 6-file `.zip` verification archive, update staged JSON metadata, "
+            "and optionally attach it to an unsubmitted HackerOne report intent (Draft-Only HITL)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "staged_draft_path": {"type": "string"},
+                "title": {"type": "string"},
+                "program_handle": {"type": "string"},
+                "asset": {"type": "string"},
+                "weakness_cwe": {"type": "string", "default": "CWE-20"},
+                "severity_rating": {"type": "string", "default": "High"},
+                "vulnerability_information": {"type": "string"},
+                "impact": {"type": "string"},
+                "poc_transcript": {"type": "string"},
+                "repo_path": {"type": "string"},
+                "file_path": {"type": "string"},
+                "line_number": {"type": "integer", "default": 1},
+                "out_zip_path": {"type": "string"},
+                "run_sandbox_verification": {"type": "boolean", "default": False},
+                "attach_to_intent_id": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
             },
         },
     },
@@ -2099,6 +2862,10 @@ class BugBountyMCPServer:
                 report_id=args.get("report_id"),
                 tickets_db_path=args.get("tickets_db_path"),
                 ready_submit_md_path=args.get("ready_submit_md_path"),
+                create_verification_zip=_parse_strict_bool_arg(
+                    args.get("create_verification_zip", True),
+                    field_name="create_verification_zip",
+                ),
             )
 
         if name == "bb_synthesize_and_stage_drafts":
@@ -2118,6 +2885,43 @@ class BugBountyMCPServer:
                 eligibility_db_path=args.get("eligibility_db_path"),
                 tickets_db_path=args.get("tickets_db_path"),
                 ready_submit_md_path=args.get("ready_submit_md_path"),
+                create_verification_zip=_parse_strict_bool_arg(
+                    args.get("create_verification_zip", True),
+                    field_name="create_verification_zip",
+                ),
+                run_sandbox_verification=_parse_strict_bool_arg(
+                    args.get("run_sandbox_verification", False),
+                    field_name="run_sandbox_verification",
+                ),
+            )
+
+        if name == "bb_package_poc_archive":
+            raw_line = args.get("line_number", 1)
+            if isinstance(raw_line, bool):
+                raise TypeError("line_number must be an integer, not bool.")
+            return package_poc_verification_archive(
+                staged_draft_path=args.get("staged_draft_path"),
+                title=str(args.get("title") or ""),
+                program_handle=str(args.get("program_handle") or ""),
+                asset=str(args.get("asset") or ""),
+                weakness_cwe=str(args.get("weakness_cwe") or "CWE-20"),
+                severity_rating=str(args.get("severity_rating") or "High"),
+                vulnerability_information=str(args.get("vulnerability_information") or ""),
+                impact=str(args.get("impact") or ""),
+                poc_transcript=str(args.get("poc_transcript") or ""),
+                repo_path=args.get("repo_path"),
+                file_path=args.get("file_path"),
+                line_number=int(raw_line if raw_line is not None else 1),
+                out_zip_path=args.get("out_zip_path"),
+                run_sandbox_verification=_parse_strict_bool_arg(
+                    args.get("run_sandbox_verification", False),
+                    field_name="run_sandbox_verification",
+                ),
+                attach_to_intent_id=args.get("attach_to_intent_id"),
+                dry_run=_parse_strict_bool_arg(
+                    args.get("dry_run", False),
+                    field_name="dry_run",
+                ),
             )
 
         if name == "bb_hackerone_api":

@@ -2445,7 +2445,22 @@ class HackerOneApiClient:
         url = validate_hackerone_url(f"{HACKERONE_API_BASE_URL}/{path.lstrip('/')}")
         boundary = f"----RFCHuntBoundary{uuid.uuid4().hex}"
         safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", fp.name) or "attachment.bin"
-        content_type = mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
+        ext_map = {
+            ".zip": "application/zip",
+            ".gz": "application/gzip",
+            ".tgz": "application/gzip",
+            ".tar": "application/x-tar",
+            ".json": "application/json",
+            ".md": "text/markdown",
+            ".txt": "text/plain",
+            ".log": "text/plain",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".pdf": "application/pdf",
+        }
+        ext = Path(safe_filename).suffix.lower()
+        content_type = ext_map.get(ext) or mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
 
         body = bytearray()
         body.extend(f"--{boundary}\r\n".encode("ascii"))
@@ -2457,6 +2472,7 @@ class HackerOneApiClient:
         body.extend(f"\r\n--{boundary}--\r\n".encode("ascii"))
 
         headers = self._auth_headers()
+        headers["Accept"] = "application/json"
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
         req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 30.0)) as resp:
@@ -3381,7 +3397,7 @@ class HackerOneApiClient:
             }
         return self._request_multipart(
             f"hackers/report_intents/{clean_id}/attachments",
-            field_name="file",
+            field_name="files[]",
             file_path=fp,
         )
 
@@ -3449,6 +3465,8 @@ class HackerOneApiClient:
             title=draft.title,
             body=full_description,
             program=clean_handle,
+            attachments=attachments,
+            has_runtime_trace=bool(draft.poc_verified_runtime),
         )
         critical_qa = [d for d in qa_check.defects if d.severity == "CRITICAL"]
         if critical_qa:
@@ -3573,11 +3591,24 @@ class HackerOneApiClient:
             pass
 
         uploaded_attachments: List[str] = []
+        attachment_upload_errors: List[Dict[str, str]] = []
         for att in attachments:
             att_p = Path(att)
             if att_p.is_file():
-                self.upload_report_intent_attachment(intent_id, att_p, dry_run=False)
-                uploaded_attachments.append(att_p.name)
+                try:
+                    self.upload_report_intent_attachment(intent_id, att_p, dry_run=False)
+                    uploaded_attachments.append(att_p.name)
+                except Exception as att_exc:  # noqa: BLE001
+                    err_msg = str(att_exc)
+                    if isinstance(att_exc, urllib.error.HTTPError):
+                        try:
+                            raw_err = att_exc.read().decode("utf-8", errors="replace")[:300]
+                            scrubbed_err = _scrub_secrets_and_phi(raw_err).strip()
+                            if scrubbed_err:
+                                err_msg = f"{err_msg} | body: {scrubbed_err}"
+                        except Exception:
+                            pass
+                    attachment_upload_errors.append({"file": att_p.name, "error": err_msg})
 
         return {
             "status": "api_draft_staged",
@@ -3592,6 +3623,7 @@ class HackerOneApiClient:
             "has_required_custom_fields": has_required_custom_fields,
             "gateway_vpn_required": gateway_vpn_required,
             "uploaded_attachments": uploaded_attachments,
+            "attachment_upload_errors": attachment_upload_errors,
             "draft_url": f"{HACKERONE_BASE_URL}/{clean_handle}/reports/new",
         }
 
