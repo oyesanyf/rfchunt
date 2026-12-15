@@ -1299,3 +1299,492 @@ def test_fusion_arbiter_and_cmd_all_lock_to_single_8b_model_without_12b_30b_leak
     assert captured_unified["use_fusion"] is False
     assert captured_ens["model"] == ablit
     assert captured_ens["local_engines_model"] == ablit
+
+
+def test_bb_synthesize_and_stage_drafts_filters_noise_verifies_git_url_passes_qa_and_flows_to_post_ready_drafts(
+    tmp_path: Path,
+) -> None:
+    from bugbounty_mcp_server import BugBountyMCPServer
+    from engine.draft_qa_checker import audit_draft_text
+    from engine.hackerone_porter import HackerOneTicketStore
+    from engine.host_containment import silent_subprocess_run
+    from engine.program_eligibility_db import ProgramEligibilityDB
+    from mcp_server import TerminatorMCPServer
+
+    repo_dir = tmp_path / "ibm-power-device-plugin"
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "manifests" / "main").mkdir(parents=True)
+    (repo_dir / "manifests" / "v0.0.1").mkdir(parents=True)
+    (repo_dir / "pkg" / "server").mkdir(parents=True)
+
+    (repo_dir / "tests" / "test_handler.py").write_text("def test_noop():\n    assert True\n", encoding="utf-8")
+    (repo_dir / "manifests" / "main" / "ds.yaml").write_text(
+        "kind: DaemonSet\nspec:\n  securityContext:\n    privileged: true\n", encoding="utf-8"
+    )
+    (repo_dir / "manifests" / "v0.0.1" / "ds.yaml").write_text(
+        "kind: DaemonSet\nspec:\n  securityContext:\n    privileged: true\n", encoding="utf-8"
+    )
+    (repo_dir / "pkg" / "server" / "handler.py").write_text(
+        "\n".join(
+            [
+                "import subprocess",
+                "",
+                "def handle_device_request(device_id: str) -> str:",
+                "    # Unsanitized device_id passed straight into shell command",
+                "    if not device_id:",
+                "        return ''",
+                "    cmd = f'lspci -s {device_id}'",
+                "    out = subprocess.check_output(cmd, shell=True, text=True)",
+                "    return out.strip()",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    for git_cmd in (
+        ["git", "init"],
+        ["git", "config", "user.email", "researcher@example.com"],
+        ["git", "config", "user.name", "Researcher"],
+        ["git", "remote", "add", "origin", "https://github.com/ibm/power-device-plugin.git"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-m", "Initial commit"],
+    ):
+        rc = silent_subprocess_run(git_cmd, cwd=str(repo_dir), capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stderr
+
+    head_sha = silent_subprocess_run(
+        ["git", "rev-parse", "HEAD"], cwd=str(repo_dir), capture_output=True, text=True
+    ).stdout.strip()
+
+    elig_db = ProgramEligibilityDB(tmp_path / "elig.sqlite3")
+    elig_db.upsert("ibm", "UNLOCKED", offers_bounties=True, signal_required=0.0)
+
+    reports_dir = tmp_path / "reports"
+    h1_out = reports_dir / "hackerone"
+    tickets_db = h1_out / "hackerone_tickets.db"
+    ready_md = tmp_path / "READY_TO_CLICK_SUBMIT.md"
+
+    findings = [
+        {
+            "rule_id": "PY-TEST-01",
+            "cwe_id": "CWE-78",
+            "severity": "high",
+            "file": "tests/test_handler.py",
+            "line": 1,
+            "evidence": "test fixture finding",
+        },
+        {
+            "rule_id": "K8S-PRIVILEGED-01",
+            "cwe_id": "CWE-250",
+            "severity": "high",
+            "file": "manifests/main/ds.yaml",
+            "line": 4,
+            "evidence": "privileged: true in DaemonSet",
+        },
+        {
+            "rule_id": "K8S-PRIVILEGED-01",
+            "cwe_id": "CWE-250",
+            "severity": "high",
+            "file": "manifests/v0.0.1/ds.yaml",
+            "line": 4,
+            "evidence": "privileged: true in DaemonSet",
+        },
+        {
+            "rule_id": "PY-CMD-INJ-01",
+            "cwe_id": "CWE-78",
+            "severity": "high",
+            "file": "pkg/server/handler.py",
+            "line": 8,
+            "detected_by": ["bandit", "semgrep"],
+            "title": "OS command injection via unsanitized device_id in handle_device_request",
+            "evidence": "subprocess.check_output(cmd, shell=True) interpolates device_id directly",
+        },
+        {
+            "rule_id": "PY-MISSING-01",
+            "cwe_id": "CWE-20",
+            "severity": "medium",
+            "file": "pkg/server/missing.py",
+            "line": 5,
+            "evidence": "non-existent file should be rejected cleanly",
+        },
+    ]
+
+    bb_srv = BugBountyMCPServer()
+    resp = bb_srv.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {
+                "name": "bb_synthesize_and_stage_drafts",
+                "arguments": {
+                    "findings": findings,
+                    "program_handle": "ibm",
+                    "repo_path": str(repo_dir),
+                    "out_dir": str(h1_out),
+                    "max_drafts": 3,
+                    "dry_run": False,
+                    "eligibility_db_path": str(elig_db.db_path),
+                    "tickets_db_path": str(tickets_db),
+                    "ready_submit_md_path": str(ready_md),
+                },
+            },
+        }
+    )
+    assert resp["result"]["isError"] is False
+    res = json.loads(resp["result"]["content"][0]["text"])
+    assert res["filtered_noise_count"] == 3
+    assert res["triaged_count"] == 2
+    assert res["qa_passed_count"] == 1
+    assert res["staged_count"] == 1
+    assert res["submission_allowed"] is False
+    assert res["draft_only_hitl_enforced"] is True
+    assert len(res["staged_drafts"]) == 1
+
+    sd = res["staged_drafts"][0]
+    assert sd["github_url"].startswith(f"https://github.com/ibm/power-device-plugin/blob/{head_sha}/pkg/server/handler.py#L")
+    assert Path(sd["json_path"]).is_file()
+    assert Path(sd["markdown_path"]).is_file()
+
+    staged_payload = json.loads(Path(sd["json_path"]).read_text(encoding="utf-8"))
+    for req_heading in (
+        "## Executive Summary",
+        "## Affected Component & Location",
+        "## Source Context",
+        "## Steps to Reproduce (PoC)",
+        "## Impact",
+        "## Recommended Fix",
+    ):
+        assert req_heading in staged_payload["vulnerability_information"]
+    assert sd["github_url"] in staged_payload["vulnerability_information"]
+
+    qa_check = audit_draft_text(
+        report_id=0,
+        title=staged_payload["title"],
+        body=staged_payload["vulnerability_information"],
+        program="ibm",
+        repo_root=repo_dir,
+    )
+    assert [d for d in qa_check.defects if d.severity in ("CRITICAL", "HIGH")] == []
+
+    store = HackerOneTicketStore(db_path=tickets_db)
+    t_row = store.get_ticket(sd["draft_id"])
+    assert t_row is not None
+    assert t_row["state"] == "ready_to_submit"
+
+    # Now verify post_ready_drafts(delivery_mode="api_draft", dry_run=True) picks it up cleanly
+    mcp_srv = TerminatorMCPServer(db_path=str(tmp_path / "t.db"))
+    post_resp = mcp_srv.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": "post_ready_drafts",
+                "arguments": {
+                    "delivery_mode": "api_draft",
+                    "dry_run": True,
+                    "output_dir": str(reports_dir),
+                },
+            },
+        }
+    )
+    assert "error" not in post_resp
+    post_data = json.loads(post_resp["result"]["content"][0]["text"])
+    assert post_data["delivery_mode"] == "api_draft"
+    assert post_data["auto_submitted"] is False
+    assert post_data["submission_allowed"] is False
+    assert len(post_data["results"]) == 1
+    assert post_data["results"][0]["draft_id"] == sd["draft_id"]
+
+
+def test_mcp_post_ready_drafts_skips_cool_off_by_default_and_reports_portal_intents_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.epistemic_state import EpistemicStatus
+    from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
+    from mcp_server import TerminatorMCPServer
+
+    reports_dir = tmp_path / "reports"
+    h1_dir = reports_dir / "hackerone"
+    h1_dir.mkdir(parents=True)
+    store = HackerOneTicketStore(db_path=h1_dir / "hackerone_tickets.db")
+
+    for idx, state in enumerate(("held_cool_off", "queued_cooldown", "ready_to_submit")):
+        md_p = h1_dir / f"cool_{idx}.md"
+        md_p.write_text(f"# Finding {state}\n\nVerified PoC.\n\n## Impact\n\nHigh impact.\n", encoding="utf-8")
+        store.upsert_draft(
+            HackerOneReportDraft(
+                draft_id=f"draft-cool-{idx}",
+                fingerprint=f"fp_cool_{idx}",
+                program_handle="anthropic",
+                submit_url="https://hackerone.com/anthropic/reports/new",
+                title=f"Finding {state}",
+                weakness_cwe="CWE-287",
+                severity_rating="high",
+                asset_identifier=f"src/c{idx}.py",
+                evidence_lane="LANE_1_PROVEN",
+                poe_level=3,
+                epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+                poc_verified_runtime=True,
+                vulnerability_information=md_p.read_text(encoding="utf-8"),
+                impact="High impact.",
+                source_rule_id="CWE-287",
+                source_scanner="deep_audit",
+                scope_match_status="in_scope",
+                markdown_path=str(md_p),
+            ),
+            state=state,
+            poc_verified_runtime=True,
+        )
+
+    monkeypatch.setenv("HACKERONE_API_USERNAME", "researcher")
+    monkeypatch.setenv("HACKERONE_API_TOKEN", "tok_test_123")
+
+    fake_intents = [{"id": str(100 + i), "title": f"Existing Intent {i}"} for i in range(6)]
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "t.db"))
+
+    def _fake_stage(self: Any, draft: HackerOneReportDraft, *, dry_run: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "program_handle": draft.program_handle,
+            "draft_id": draft.draft_id,
+            "draft_url": f"https://hackerone.com/{draft.program_handle}/reports/new",
+        }
+
+    with (
+        patch.object(HackerOneApiClient, "list_report_intents", return_value=fake_intents),
+        patch.object(HackerOneApiClient, "list_my_reports", return_value=[]),
+        patch.object(HackerOneApiClient, "stage_draft_via_api", _fake_stage),
+    ):
+        resp_default = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 501,
+                "method": "tools/call",
+                "params": {
+                    "name": "post_ready_drafts",
+                    "arguments": {
+                        "delivery_mode": "api_draft",
+                        "dry_run": False,
+                        "output_dir": str(reports_dir),
+                    },
+                },
+            }
+        )
+        data_default = json.loads(resp_default["result"]["content"][0]["text"])
+        assert data_default["include_cool_off"] is False
+        assert data_default["existing_portal_intents_count"] == 6
+        assert data_default["staged_count"] == 1
+        assert [r["draft_id"] for r in data_default["results"]] == ["draft-cool-2"]
+
+        resp_inc = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 502,
+                "method": "tools/call",
+                "params": {
+                    "name": "post_ready_drafts",
+                    "arguments": {
+                        "delivery_mode": "api_draft",
+                        "dry_run": False,
+                        "include_cool_off": True,
+                        "output_dir": str(reports_dir),
+                    },
+                },
+            }
+        )
+        data_inc = json.loads(resp_inc["result"]["content"][0]["text"])
+        assert data_inc["include_cool_off"] is True
+        assert data_inc["existing_portal_intents_count"] == 6
+        assert data_inc["staged_count"] == 3
+
+
+def test_strands_hackerone_tool_19_actions_bb_mcp_and_forbidden_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bugbounty_mcp_server import TOOLS_SCHEMA, BugBountyMCPServer
+    from engine.hackerone_porter import HackerOneApiClient, HackerOneCampaign
+    from engine.strands_hackerone_tool import SUPPORTED_ACTIONS, hackerone
+
+    assert len(SUPPORTED_ACTIONS) == 19
+    bb_tool = next(t for t in TOOLS_SCHEMA if t["name"] == "bb_hackerone_api")
+    assert set(bb_tool["inputSchema"]["properties"]["action"]["enum"]) == set(SUPPORTED_ACTIONS)
+
+    # Reject all live submit & comment write actions unconditionally
+    for forbidden in ("submit", "submit_report", "submit_approved_draft", "create_report", "create_comment", "post_comment"):
+        with pytest.raises(PermissionError, match="Draft-Only HITL"):
+            hackerone(action=forbidden, program_handle="ibm", report_id="123")
+
+    monkeypatch.setenv("HACKERONE_USERNAME", "strands_user")
+    monkeypatch.setenv("HACKERONE_API_KEY", "strands_key")
+    monkeypatch.delenv("HACKERONE_API_USERNAME", raising=False)
+    monkeypatch.delenv("HACKERONE_API_TOKEN", raising=False)
+
+    cli = HackerOneApiClient(workspace_root=tmp_path)
+    assert cli.has_credentials is True
+    assert cli.username == "strands_user"
+    assert cli.api_token == "strands_key"
+
+    # Also verify .env.local fallback for HACKERONE_USERNAME / HACKERONE_API_KEY
+    monkeypatch.delenv("HACKERONE_USERNAME", raising=False)
+    monkeypatch.delenv("HACKERONE_API_KEY", raising=False)
+    (tmp_path / ".env.local").write_text(
+        "HACKERONE_USERNAME=dotenv_strands_user\nHACKERONE_API_KEY=dotenv_strands_tok\n",
+        encoding="utf-8",
+    )
+    cli_env = HackerOneApiClient(workspace_root=tmp_path)
+    assert cli_env.username == "dotenv_strands_user"
+    assert cli_env.api_token == "dotenv_strands_tok"
+
+    sample_camp = HackerOneCampaign(
+        handle="ibm",
+        name="IBM",
+        url="https://hackerone.com/ibm",
+        submit_url="https://hackerone.com/ibm/reports/new",
+    )
+    with (
+        patch.object(HackerOneApiClient, "list_campaigns", return_value=[sample_camp]),
+        patch.object(HackerOneApiClient, "get_program_info", return_value={"handle": "ibm", "gateway": "vpn", "has_required_custom_fields": True}),
+        patch.object(HackerOneApiClient, "fetch_campaign_scope", return_value=sample_camp),
+        patch.object(HackerOneApiClient, "list_program_weaknesses", return_value={"cwe-78": 58}),
+        patch.object(HackerOneApiClient, "search_hacktivity", return_value=[{"id": "1"}]),
+        patch.object(HackerOneApiClient, "list_my_reports", return_value=[{"id": "2"}]),
+        patch.object(HackerOneApiClient, "get_report_details", return_value={"id": "99", "original_report_id": "12", "duplicate_of": {"id": "12"}}),
+        patch.object(HackerOneApiClient, "get_balance", return_value={"balance": "500.00", "currency": "USD"}),
+        patch.object(HackerOneApiClient, "list_earnings", return_value=[{"id": "e1"}]),
+        patch.object(HackerOneApiClient, "list_payouts", return_value=[{"id": "p1"}]),
+        patch.object(HackerOneApiClient, "get_my_profile", return_value={"username": "dotenv_strands_user"}),
+        patch.object(HackerOneApiClient, "list_open_invitations", return_value=[{"id": "inv1"}]),
+        patch.object(HackerOneApiClient, "list_notifications", return_value=[{"id": "n1"}]),
+        patch.object(HackerOneApiClient, "list_needs_action_reports", return_value=[{"id": "na1"}]),
+        patch.object(HackerOneApiClient, "list_program_scope_exclusions", return_value=[{"id": "ex1", "category": "Self-XSS"}]),
+        patch.object(HackerOneApiClient, "list_program_policy_versions", return_value=[{"id": "pv1"}]),
+        patch.object(HackerOneApiClient, "list_program_updates", return_value=[{"id": "pu1"}]),
+        patch.object(HackerOneApiClient, "list_program_custom_fields", return_value=[{"id": "cf1", "required": True}]),
+        patch.object(HackerOneApiClient, "list_report_intents", return_value=[{"id": "ri1"}]),
+    ):
+        for act in SUPPORTED_ACTIONS:
+            out = hackerone(
+                action=act,
+                program_handle="ibm",
+                report_id="99",
+                query="ssrf",
+                client=cli_env,
+            )
+            assert out["status"] == "ok"
+            assert out["action"] == act
+            assert out["submission_allowed"] is False
+            assert out["draft_only_hitl_enforced"] is True
+
+        bb_srv = BugBountyMCPServer()
+        mcp_resp = bb_srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "tools/call",
+                "params": {
+                    "name": "bb_hackerone_api",
+                    "arguments": {"action": "report_details", "report_id": "99", "workspace_root": str(tmp_path)},
+                },
+            }
+        )
+        assert mcp_resp["result"]["isError"] is False
+        mcp_data = json.loads(mcp_resp["result"]["content"][0]["text"])
+        assert mcp_data["data"]["original_report_id"] == "12"
+        assert mcp_data["submission_allowed"] is False
+        assert mcp_data["draft_only_hitl_enforced"] is True
+
+
+def test_hackerone_rate_limiter_buckets_and_scope_exclusion_blocking(tmp_path: Path) -> None:
+    from engine.hackerone_porter import HackerOneApiClient, _HackerOneApiRateLimiter
+
+    fake_now = [1000.0]
+    sleeps: List[float] = []
+
+    def _fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        fake_now[0] += sec
+
+    rl = _HackerOneApiRateLimiter(time_fn=lambda: fake_now[0], sleep_fn=_fake_sleep)
+    assert rl.classify_bucket("GET", "hackers/programs/ibm") == "read"
+    assert rl.classify_bucket("POST", "hackers/report_intents") == "write"
+    assert rl.classify_bucket("GET", "hackers/programs/ibm/structured_scopes") == "structured_scopes"
+    assert rl.classify_bucket("GET", "hackers/me/notifications") == "notifications"
+
+    assert rl.BUCKET_LIMITS["read"] == (600, 60.0)
+    assert rl.BUCKET_LIMITS["write"] == (25, 20.0)
+    assert rl.BUCKET_LIMITS["structured_scopes"] == (50, 60.0)
+    assert rl.BUCKET_LIMITS["notifications"] == (30, 60.0)
+
+    for _ in range(30):
+        assert rl.acquire("notifications", wait=False) == 0.0
+    with pytest.raises(RuntimeError, match="notifications"):
+        rl.acquire("notifications", wait=False)
+    # Wait=True advances clock cleanly past 60s window
+    waited = rl.acquire("notifications", wait=True)
+    assert waited >= 60.0
+    assert len(sleeps) == 1
+
+    # Verify write bucket 25/20s, structured_scopes 50/60s, read 600/60s
+    for _ in range(25):
+        rl.acquire("write", wait=False)
+    with pytest.raises(RuntimeError, match="write"):
+        rl.acquire("write", wait=False)
+
+    for _ in range(50):
+        rl.acquire("structured_scopes", wait=False)
+    with pytest.raises(RuntimeError, match="structured_scopes"):
+        rl.acquire("structured_scopes", wait=False)
+
+    for _ in range(600):
+        rl.acquire("read", wait=False)
+    with pytest.raises(RuntimeError, match="read"):
+        rl.acquire("read", wait=False)
+
+    # Verify stage_draft_via_api blocks scope exclusions and attaches gateway_vpn_required / has_required_custom_fields
+    draft = _make_sample_draft(tmp_path)
+    draft.program_handle = "ibm"
+    draft.title = "Self-XSS in user preference cookie"
+    draft.vulnerability_information = (
+        "## Executive Summary\nSelf-XSS found.\n\n## Steps to Reproduce (PoC)\nVerified.\n\n"
+        "## Impact\nMinimal self-XSS impact.\n\n## Recommended Fix\nSanitize.\n"
+    )
+    api = HackerOneApiClient(username="u", api_token="t", workspace_root=tmp_path, bypass_rate_limit=True)
+    with patch.object(
+        api,
+        "list_program_scope_exclusions",
+        return_value=[{"id": "1", "category": "Self-XSS", "title": "Self-XSS", "description": "Self-XSS is out of scope"}],
+    ):
+        blocked = api.stage_draft_via_api(draft, dry_run=False)
+    assert blocked["status"] == "blocked_by_program_scope_exclusion"
+    assert blocked["staged"] is False
+    assert blocked["auto_submitted"] is False
+
+    draft_ok = _make_sample_draft(tmp_path)
+    draft_ok.program_handle = "ibm"
+    draft_ok.vulnerability_information = (
+        "## Executive Summary\nAuth bypass verified.\n\n## Steps to Reproduce (PoC)\nVerified.\n\n"
+        "## Impact\nHigh impact.\n\n## Recommended Fix\nEnforce token validation.\n"
+    )
+    with (
+        patch.object(api, "list_program_scope_exclusions", return_value=[]),
+        patch.object(api, "list_report_intents", return_value=[]),
+        patch.object(api, "list_my_reports", return_value=[]),
+        patch.object(api, "resolve_weakness_id", return_value=58),
+        patch.object(api, "resolve_structured_scope_id", return_value=900),
+        patch.object(api, "get_program_info", return_value={"handle": "ibm", "gateway": "vpn.ibm.example", "has_required_custom_fields": True}),
+        patch.object(api, "create_report_intent", return_value={"data": {"id": "55555"}}),
+        patch.object(api, "update_report_intent", return_value={"data": {"id": "55555"}}),
+    ):
+        staged = api.stage_draft_via_api(draft_ok, dry_run=False)
+    assert staged["status"] == "api_draft_staged"
+    assert staged["staged"] is True
+    assert staged["auto_submitted"] is False
+    assert staged["has_required_custom_fields"] is True
+    assert staged["gateway_vpn_required"] is True

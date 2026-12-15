@@ -42,6 +42,7 @@ each individual program's Rules of Engagement (RoE):
 from __future__ import annotations
 
 import base64
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -55,6 +56,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import urllib.error
@@ -953,8 +955,8 @@ def _load_dotenv_credentials(workspace_root: Optional[Path] = None) -> Tuple[str
     or workspace `.env.local` / `.env` files (read-only; never mutates system/user registry).
     `.env.local` takes precedence over `.env` so local workspace tokens work automatically.
     """
-    user = (os.environ.get("HACKERONE_API_USERNAME") or "").strip()
-    token = (os.environ.get("HACKERONE_API_TOKEN") or "").strip()
+    user = (os.environ.get("HACKERONE_API_USERNAME") or os.environ.get("HACKERONE_USERNAME") or "").strip()
+    token = (os.environ.get("HACKERONE_API_TOKEN") or os.environ.get("HACKERONE_API_KEY") or "").strip()
     if user and token:
         return user, token
 
@@ -977,6 +979,8 @@ def _load_dotenv_credentials(workspace_root: Optional[Path] = None) -> Tuple[str
     for env_path in candidates:
         if not env_path.is_file():
             continue
+        user_alt = ""
+        token_alt = ""
         try:
             for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = raw_line.strip()
@@ -987,10 +991,18 @@ def _load_dotenv_credentials(workspace_root: Optional[Path] = None) -> Tuple[str
                 v = v.strip().strip('"').strip("'")
                 if k == "HACKERONE_API_USERNAME" and not user:
                     user = v
+                elif k == "HACKERONE_USERNAME" and not user_alt:
+                    user_alt = v
                 elif k == "HACKERONE_API_TOKEN" and not token:
                     token = v
+                elif k == "HACKERONE_API_KEY" and not token_alt:
+                    token_alt = v
         except OSError:
             continue
+        if not user and user_alt:
+            user = user_alt
+        if not token and token_alt:
+            token = token_alt
         if user and token:
             break
     return user, token
@@ -2218,6 +2230,134 @@ def build_hackerone_report_draft(
     )
 
 
+class _HackerOneApiRateLimiter:
+    """
+    Thread-safe sliding-window rate limiter enforcing official HackerOne API v1 quotas:
+      - read:              600 requests / 60s
+      - write:             25 requests / 20s
+      - structured_scopes: 50 requests / 60s
+      - notifications:     30 requests / 60s
+    """
+
+    BUCKET_LIMITS: Dict[str, Tuple[int, float]] = {
+        "read": (600, 60.0),
+        "write": (25, 20.0),
+        "structured_scopes": (50, 60.0),
+        "notifications": (30, 60.0),
+    }
+
+    def __init__(
+        self,
+        *,
+        limits: Optional[Dict[str, Tuple[int, float]]] = None,
+        time_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._limits = dict(limits or self.BUCKET_LIMITS)
+        self._time_fn = time_fn
+        self._sleep_fn = sleep_fn
+        self._lock = threading.Lock()
+        self._windows: Dict[str, deque[float]] = {k: deque() for k in self._limits}
+
+    @staticmethod
+    def classify_bucket(method: str, path: str) -> str:
+        m = str(method or "GET").strip().upper()
+        p = str(path or "").strip().lower()
+        if m in ("POST", "PATCH", "PUT", "DELETE"):
+            return "write"
+        if "structured_scopes" in p:
+            return "structured_scopes"
+        if "/notifications" in p or p.startswith("hackers/me/notifications"):
+            return "notifications"
+        return "read"
+
+    def acquire(self, bucket: str = "read", *, wait: bool = True) -> float:
+        b = bucket if bucket in self._limits else "read"
+        max_calls, window_sec = self._limits[b]
+        total_slept = 0.0
+        while True:
+            sleep_needed = 0.0
+            with self._lock:
+                dq = self._windows.setdefault(b, deque())
+                now = float(self._time_fn())
+                cutoff = now - window_sec
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                if len(dq) < max_calls:
+                    dq.append(now)
+                    return total_slept
+                if not wait:
+                    raise RuntimeError(
+                        f"HackerOne API rate limit exceeded for bucket {b!r} ({max_calls}/{window_sec:.0f}s)"
+                    )
+                sleep_needed = max(0.001, (dq[0] + window_sec) - now)
+            self._sleep_fn(sleep_needed)
+            total_slept += sleep_needed
+
+    def remaining(self, bucket: str = "read") -> int:
+        b = bucket if bucket in self._limits else "read"
+        max_calls, window_sec = self._limits[b]
+        with self._lock:
+            dq = self._windows.setdefault(b, deque())
+            now = float(self._time_fn())
+            cutoff = now - window_sec
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            return max(0, max_calls - len(dq))
+
+
+def match_scope_exclusion(
+    *,
+    title: str,
+    weakness_cwe: str = "",
+    summary: str = "",
+    exclusions: Sequence[Dict[str, Any]] = (),
+) -> Optional[Dict[str, Any]]:
+    """
+    Checks whether a candidate finding clearly matches one of a program's
+    explicitly excluded vulnerability categories from `/scope_exclusions`.
+    """
+    if not exclusions:
+        return None
+    blob = re.sub(r"\s+", " ", f"{title} {weakness_cwe} {summary[:800]}".lower()).strip()
+    if not blob:
+        return None
+
+    # Strong canonical exclusion synonym phrases mapped to normalized pattern markers
+    _EXCLUSION_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("self-xss", ("self-xss", "self xss")),
+        ("clickjacking", ("clickjacking", "ui redressing", "x-frame-options")),
+        ("rate limiting", ("missing rate limit", "rate limiting", "brute force without rate")),
+        ("spf/dkim/dmarc", ("spf", "dkim", "dmarc", "email spoofing")),
+        ("missing security headers", ("missing security header", "missing csp", "strict-transport-security")),
+        ("csrf on logout", ("logout csrf", "csrf on logout")),
+        ("open redirect", ("open redirect", "unvalidated redirect")),
+        ("dos / denial of service", ("denial of service", "resource exhaustion", "slowloris")),
+        ("best practices", ("missing best practice", "banner grabbing", "software version disclosure")),
+    )
+
+    for excl in exclusions:
+        if not isinstance(excl, dict):
+            continue
+        cat = str(excl.get("category") or excl.get("title") or "").strip()
+        desc = str(excl.get("description") or excl.get("details") or "").strip()
+        excl_text = f"{cat} {desc}".lower()
+        if not excl_text.strip():
+            continue
+
+        # 1. Exact category/title phrase containment (for >= 5 char meaningful labels)
+        cat_clean = re.sub(r"[^a-z0-9\s/_-]+", " ", cat.lower()).strip()
+        cat_clean = re.sub(r"\s+", " ", cat_clean)
+        if len(cat_clean) >= 5 and cat_clean in blob:
+            return excl
+
+        # 2. Canonical exclusion family match when both exclusion and finding reference it
+        for _family, markers in _EXCLUSION_PATTERNS:
+            if any(m in excl_text for m in markers) and any(m in blob for m in markers):
+                return excl
+    return None
+
+
 class HackerOneApiClient:
     """
     Official HackerOne Hacker API v1 client (`https://api.hackerone.com/v1/hackers/...`).
@@ -2231,6 +2371,8 @@ class HackerOneApiClient:
         api_token: Optional[str] = None,
         workspace_root: Optional[Path] = None,
         timeout_sec: float = 12.0,
+        rate_limiter: Optional[_HackerOneApiRateLimiter] = None,
+        bypass_rate_limit: bool = False,
     ) -> None:
         env_u, env_t = _load_dotenv_credentials(workspace_root)
         self.username = (username or env_u or "").strip()
@@ -2238,6 +2380,10 @@ class HackerOneApiClient:
         self.timeout_sec = max(2.0, float(timeout_sec))
         self._structured_scope_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._weakness_cache: Dict[str, Dict[str, int]] = {}
+        self._program_info_cache: Dict[str, Dict[str, Any]] = {}
+        self._scope_exclusions_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._rate_limiter = rate_limiter or _HackerOneApiRateLimiter()
+        self._bypass_rate_limit = bool(bypass_rate_limit)
 
     @property
     def has_credentials(self) -> bool:
@@ -2264,6 +2410,8 @@ class HackerOneApiClient:
         method: str = "GET",
         payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if not self._bypass_rate_limit:
+            self._rate_limiter.acquire(self._rate_limiter.classify_bucket(method, path))
         url = validate_hackerone_url(f"{HACKERONE_API_BASE_URL}/{path.lstrip('/')}")
         body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(
@@ -2285,6 +2433,8 @@ class HackerOneApiClient:
         max_bytes: int = 10 * 1024 * 1024,
     ) -> Dict[str, Any]:
         """Uploads a bounded file via multipart/form-data to an official api.hackerone.com endpoint."""
+        if not self._bypass_rate_limit:
+            self._rate_limiter.acquire(self._rate_limiter.classify_bucket("POST", path))
         fp = Path(file_path)
         if not fp.is_file():
             raise FileNotFoundError(f"Attachment file not found: {fp}")
@@ -2550,6 +2700,444 @@ class HackerOneApiClient:
             if not links.get("next"):
                 break
         return out[:cap]
+
+    @staticmethod
+    def _unwrap_resource(resp: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+            return dict(resp["data"])
+        return dict(resp) if isinstance(resp, dict) else {}
+
+    def get_my_profile(self) -> Dict[str, Any]:
+        """Fetches the authenticated researcher's profile (`GET /v1/hackers/me`)."""
+        resp = self._request_json("hackers/me")
+        obj = self._unwrap_resource(resp)
+        attrs = obj.get("attributes") or {}
+        return {
+            "id": str(obj.get("id") or "").strip(),
+            "type": str(obj.get("type") or "user"),
+            "username": str(attrs.get("username") or self.username or "").strip(),
+            "name": str(attrs.get("name") or "").strip(),
+            "signal": attrs.get("signal"),
+            "impact": attrs.get("impact"),
+            "reputation": attrs.get("reputation"),
+            "attributes": attrs,
+        }
+
+    def list_open_invitations(
+        self,
+        *,
+        state: str = "open",
+        invite_type: Optional[str] = None,
+        limit: int = 25,
+        max_pages: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """Lists private program / pentest invitations (`GET /v1/hackers/me/invitations`)."""
+        out: List[Dict[str, Any]] = []
+        cap = max(1, int(limit))
+        page_size = min(100, max(1, cap))
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            params: List[Tuple[str, str]] = [
+                ("page[size]", str(page_size)),
+                ("page[number]", str(page_num)),
+            ]
+            if state and str(state).strip():
+                params.append(("filter[state]", str(state).strip().lower()))
+            if invite_type and str(invite_type).strip():
+                params.append(("filter[type]", str(invite_type).strip().lower()))
+            qs = urllib.parse.urlencode(params)
+            resp = self._request_json(f"hackers/me/invitations?{qs}")
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
+                p_attrs = rel_prog.get("attributes") or {}
+                out.append(
+                    {
+                        "id": str(item.get("id") or "").strip(),
+                        "type": str(item.get("type") or ""),
+                        "state": str(attrs.get("state") or "").strip().lower(),
+                        "created_at": str(attrs.get("created_at") or ""),
+                        "expires_at": str(attrs.get("expires_at") or ""),
+                        "program_handle": str(p_attrs.get("handle") or "").strip().lower(),
+                        "program_name": str(p_attrs.get("name") or "").strip(),
+                        "offers_bounties": bool(p_attrs.get("offers_bounties", False)),
+                        "attributes": attrs,
+                    }
+                )
+                if len(out) >= cap:
+                    return out[:cap]
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        return out[:cap]
+
+    def list_notifications(
+        self,
+        *,
+        unread_only: bool = True,
+        created_after: Optional[str] = None,
+        limit: int = 25,
+        max_pages: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """Lists researcher notifications (`GET /v1/hackers/me/notifications`, 30 req/60s bucket)."""
+        out: List[Dict[str, Any]] = []
+        cap = max(1, int(limit))
+        page_size = min(100, max(1, cap))
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            params: List[Tuple[str, str]] = [
+                ("page[size]", str(page_size)),
+                ("page[number]", str(page_num)),
+            ]
+            if unread_only:
+                params.append(("filter[unread]", "true"))
+            if created_after and str(created_after).strip():
+                params.append(("filter[created_at__gt]", str(created_after).strip()))
+            qs = urllib.parse.urlencode(params)
+            resp = self._request_json(f"hackers/me/notifications?{qs}")
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                out.append(
+                    {
+                        "id": str(item.get("id") or "").strip(),
+                        "type": str(item.get("type") or "notification"),
+                        "message": str(attrs.get("message") or attrs.get("title") or "").strip(),
+                        "read": bool(attrs.get("read", False)),
+                        "created_at": str(attrs.get("created_at") or ""),
+                        "attributes": attrs,
+                    }
+                )
+                if len(out) >= cap:
+                    return out[:cap]
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        return out[:cap]
+
+    def list_needs_action_reports(self, *, limit: int = 25, max_pages: int = 3) -> List[Dict[str, Any]]:
+        """Lists reports requiring researcher action (`GET /v1/hackers/me/reports?filter[needs_action]=true`)."""
+        out: List[Dict[str, Any]] = []
+        cap = max(1, int(limit))
+        page_size = min(100, max(1, cap))
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            params = urllib.parse.urlencode(
+                [
+                    ("filter[needs_action]", "true"),
+                    ("sort", "-last_public_activity_at"),
+                    ("page[size]", str(page_size)),
+                    ("page[number]", str(page_num)),
+                ]
+            )
+            resp = self._request_json(f"hackers/me/reports?{params}")
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
+                prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+                out.append(
+                    {
+                        "id": str(item.get("id") or "").strip(),
+                        "title": str(attrs.get("title") or "").strip(),
+                        "state": str(attrs.get("state") or "").strip().lower(),
+                        "substate": str(attrs.get("substate") or "").strip().lower(),
+                        "program_handle": prog_handle,
+                        "last_public_activity_at": str(attrs.get("last_public_activity_at") or ""),
+                        "created_at": str(attrs.get("created_at") or ""),
+                        "severity_rating": str(attrs.get("severity_rating") or "").strip().lower(),
+                    }
+                )
+                if len(out) >= cap:
+                    return out[:cap]
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        return out[:cap]
+
+    def get_report_details(self, report_id: Union[str, int]) -> Dict[str, Any]:
+        """Fetches full details for a single report (`GET /v1/hackers/reports/{report_id}`)."""
+        clean_id = str(report_id or "").strip()
+        if not clean_id.isdigit():
+            raise ValueError(f"Invalid HackerOne report ID: {report_id!r}")
+        resp = self._request_json(f"hackers/reports/{clean_id}")
+        obj = self._unwrap_resource(resp)
+        attrs = obj.get("attributes") or {}
+        rels = obj.get("relationships") or {}
+        rel_prog = (rels.get("program") or {}).get("data") or {}
+        prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+        dup_rel = rels.get("duplicate_of") or rels.get("original_report") or {}
+        dup_data = dup_rel.get("data") if isinstance(dup_rel, dict) else None
+        orig_id = str(
+            attrs.get("original_report_id")
+            or (dup_data.get("id") if isinstance(dup_data, dict) else "")
+            or ""
+        ).strip()
+        return {
+            "id": str(obj.get("id") or clean_id).strip(),
+            "type": str(obj.get("type") or "report"),
+            "title": str(attrs.get("title") or "").strip(),
+            "state": str(attrs.get("state") or "").strip().lower(),
+            "substate": str(attrs.get("substate") or "").strip().lower(),
+            "severity_rating": str(attrs.get("severity_rating") or "").strip().lower(),
+            "program_handle": prog_handle,
+            "original_report_id": orig_id or None,
+            "duplicate_of": dup_data if isinstance(dup_data, dict) else None,
+            "created_at": str(attrs.get("created_at") or ""),
+            "triaged_at": str(attrs.get("triaged_at") or ""),
+            "closed_at": str(attrs.get("closed_at") or ""),
+            "attributes": attrs,
+            "relationships": rels,
+        }
+
+    def get_program_info(self, handle: str, *, use_cache: bool = True) -> Dict[str, Any]:
+        """Fetches & caches program metadata (`GET /v1/hackers/programs/{handle}`)."""
+        clean_handle = validate_hackerone_handle(handle)
+        if use_cache and clean_handle in self._program_info_cache:
+            return dict(self._program_info_cache[clean_handle])
+        resp = self._request_json(f"hackers/programs/{clean_handle}")
+        obj = self._unwrap_resource(resp)
+        attrs = obj.get("attributes") or {}
+        rels = obj.get("relationships") or {}
+        custom_fields_rel = ((rels.get("custom_fields") or {}).get("data") or [])
+        has_req_cf = bool(attrs.get("has_required_custom_fields", False)) or any(
+            isinstance(cf, dict) and bool((cf.get("attributes") or {}).get("required", False))
+            for cf in custom_fields_rel
+        )
+        info = {
+            "id": str(obj.get("id") or "").strip(),
+            "handle": str(attrs.get("handle") or clean_handle).strip().lower(),
+            "name": str(attrs.get("name") or clean_handle).strip(),
+            "policy": str(attrs.get("policy") or ""),
+            "offers_bounties": bool(attrs.get("offers_bounties", False)),
+            "state": str(attrs.get("state") or "").strip(),
+            "gateway": attrs.get("gateway"),
+            "has_required_custom_fields": has_req_cf,
+            "submission_state": str(attrs.get("submission_state") or "").strip(),
+            "minimum_signal": attrs.get("minimum_signal"),
+            "attributes": attrs,
+        }
+        self._program_info_cache[clean_handle] = dict(info)
+        return dict(info)
+
+    def list_program_scope_exclusions(
+        self,
+        handle: str,
+        *,
+        use_cache: bool = True,
+        max_pages: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """Fetches & caches program scope exclusions (`GET /v1/hackers/programs/{handle}/scope_exclusions`)."""
+        clean_handle = validate_hackerone_handle(handle)
+        if use_cache and clean_handle in self._scope_exclusions_cache:
+            return [dict(x) for x in self._scope_exclusions_cache[clean_handle]]
+        out: List[Dict[str, Any]] = []
+        for page_num in range(1, max(1, int(max_pages)) + 1):
+            resp = self._request_json(
+                f"hackers/programs/{clean_handle}/scope_exclusions?page[size]=100&page[number]={page_num}"
+            )
+            items = list(resp.get("data") or [])
+            if not items:
+                break
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                attrs = item.get("attributes") or {}
+                out.append(
+                    {
+                        "id": str(item.get("id") or "").strip(),
+                        "category": str(attrs.get("category") or "").strip(),
+                        "title": str(attrs.get("title") or attrs.get("category") or "").strip(),
+                        "description": str(attrs.get("description") or "").strip(),
+                        "details": str(attrs.get("details") or "").strip(),
+                        "created_at": str(attrs.get("created_at") or ""),
+                        "attributes": attrs,
+                    }
+                )
+            links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+            if not links.get("next"):
+                break
+        self._scope_exclusions_cache[clean_handle] = [dict(x) for x in out]
+        return [dict(x) for x in out]
+
+    def list_program_policy_versions(self, handle: str, *, limit: int = 5) -> List[Dict[str, Any]]:
+        """Lists historical policy versions (`GET /v1/hackers/programs/{handle}/policy_versions`)."""
+        clean_handle = validate_hackerone_handle(handle)
+        cap = max(1, int(limit))
+        resp = self._request_json(
+            f"hackers/programs/{clean_handle}/policy_versions?page[size]={min(100, cap)}"
+        )
+        out: List[Dict[str, Any]] = []
+        for item in (resp.get("data") or [])[:cap]:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            out.append(
+                {
+                    "id": str(item.get("id") or "").strip(),
+                    "version": attrs.get("version"),
+                    "policy": str(attrs.get("policy") or ""),
+                    "diff": str(attrs.get("diff") or ""),
+                    "created_at": str(attrs.get("created_at") or ""),
+                    "updated_at": str(attrs.get("updated_at") or ""),
+                    "attributes": attrs,
+                }
+            )
+        return out
+
+    def list_program_updates(self, handle: str, *, limit: int = 5) -> List[Dict[str, Any]]:
+        """Lists program updates/announcements (`GET /v1/hackers/programs/{handle}/updates`)."""
+        clean_handle = validate_hackerone_handle(handle)
+        cap = max(1, int(limit))
+        resp = self._request_json(
+            f"hackers/programs/{clean_handle}/updates?page[size]={min(100, cap)}"
+        )
+        out: List[Dict[str, Any]] = []
+        for item in (resp.get("data") or [])[:cap]:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            out.append(
+                {
+                    "id": str(item.get("id") or "").strip(),
+                    "title": str(attrs.get("title") or "").strip(),
+                    "message": str(attrs.get("message") or "").strip(),
+                    "created_at": str(attrs.get("created_at") or ""),
+                    "attributes": attrs,
+                }
+            )
+        return out
+
+    def list_program_custom_fields(self, handle: str) -> List[Dict[str, Any]]:
+        """Lists custom submission fields for `handle` (`GET /v1/hackers/programs/{handle}/custom_fields`)."""
+        clean_handle = validate_hackerone_handle(handle)
+        resp = self._request_json(f"hackers/programs/{clean_handle}/custom_fields")
+        out: List[Dict[str, Any]] = []
+        for item in (resp.get("data") or []):
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            out.append(
+                {
+                    "id": str(item.get("id") or "").strip(),
+                    "label": str(attrs.get("label") or attrs.get("name") or "").strip(),
+                    "field_type": str(attrs.get("field_type") or attrs.get("type") or "").strip(),
+                    "required": bool(attrs.get("required", False)),
+                    "options": attrs.get("options"),
+                    "attributes": attrs,
+                }
+            )
+        return out
+
+    def search_hacktivity(
+        self,
+        *,
+        query: str = "",
+        sort: str = "-disclosed_at",
+        page: int = 1,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Searches public Hacktivity disclosures (`GET /v1/hackers/hacktivity`)."""
+        cap = max(1, int(limit))
+        params: List[Tuple[str, str]] = [
+            ("page[number]", str(max(1, int(page)))),
+            ("page[size]", str(min(100, cap))),
+        ]
+        if query and str(query).strip():
+            params.append(("queryString", str(query).strip()))
+        if sort and str(sort).strip():
+            params.append(("sort", str(sort).strip()))
+        qs = urllib.parse.urlencode(params)
+        resp = self._request_json(f"hackers/hacktivity?{qs}")
+        out: List[Dict[str, Any]] = []
+        for item in (resp.get("data") or [])[:cap]:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
+            prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+            out.append(
+                {
+                    "id": str(item.get("id") or "").strip(),
+                    "title": str(attrs.get("title") or "").strip(),
+                    "substate": str(attrs.get("substate") or "").strip().lower(),
+                    "severity_rating": str(attrs.get("severity_rating") or "").strip().lower(),
+                    "total_awarded_amount": attrs.get("total_awarded_amount"),
+                    "disclosed_at": str(attrs.get("disclosed_at") or ""),
+                    "url": str(attrs.get("url") or ""),
+                    "program_handle": prog_handle,
+                    "attributes": attrs,
+                }
+            )
+        return out
+
+    def get_balance(self) -> Dict[str, Any]:
+        """Fetches researcher payout balance (`GET /v1/hackers/payments/balance`)."""
+        resp = self._request_json("hackers/payments/balance")
+        obj = self._unwrap_resource(resp)
+        attrs = obj.get("attributes") or obj
+        return {
+            "balance": attrs.get("balance"),
+            "currency": str(attrs.get("currency") or "USD"),
+            "attributes": attrs,
+        }
+
+    def list_earnings(self, *, page: int = 1, limit: int = 25) -> List[Dict[str, Any]]:
+        """Lists researcher earnings (`GET /v1/hackers/payments/earnings`)."""
+        cap = max(1, int(limit))
+        qs = urllib.parse.urlencode(
+            [("page[number]", str(max(1, int(page)))), ("page[size]", str(min(100, cap)))]
+        )
+        resp = self._request_json(f"hackers/payments/earnings?{qs}")
+        out: List[Dict[str, Any]] = []
+        for item in (resp.get("data") or [])[:cap]:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            out.append(
+                {
+                    "id": str(item.get("id") or "").strip(),
+                    "type": str(item.get("type") or "earning"),
+                    "amount": attrs.get("amount"),
+                    "created_at": str(attrs.get("created_at") or ""),
+                    "attributes": attrs,
+                }
+            )
+        return out
+
+    def list_payouts(self, *, page: int = 1, limit: int = 25) -> List[Dict[str, Any]]:
+        """Lists researcher payouts (`GET /v1/hackers/payments/payouts`)."""
+        cap = max(1, int(limit))
+        qs = urllib.parse.urlencode(
+            [("page[number]", str(max(1, int(page)))), ("page[size]", str(min(100, cap)))]
+        )
+        resp = self._request_json(f"hackers/payments/payouts?{qs}")
+        out: List[Dict[str, Any]] = []
+        for item in (resp.get("data") or [])[:cap]:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            out.append(
+                {
+                    "id": str(item.get("id") or "").strip(),
+                    "type": str(item.get("type") or "payout"),
+                    "amount": attrs.get("amount"),
+                    "status": str(attrs.get("status") or "").strip().lower(),
+                    "paid_out_at": str(attrs.get("paid_out_at") or ""),
+                    "attributes": attrs,
+                }
+            )
+        return out
 
     def list_program_weaknesses(self, handle: str, *, max_pages: int = 5) -> Dict[str, int]:
         """Fetches & caches `{cwe_lower: integer_weakness_id}` for `handle` from HackerOne API v1."""
@@ -2922,8 +3510,39 @@ class HackerOneApiClient:
             except Exception:  # noqa: BLE001
                 pass
 
+        if not dry_run and resolve_ids:
+            try:
+                exclusions = self.list_program_scope_exclusions(clean_handle)
+                matched_excl = match_scope_exclusion(
+                    title=draft.title,
+                    weakness_cwe=draft.weakness_cwe,
+                    summary=full_description,
+                    exclusions=exclusions,
+                )
+                if matched_excl is not None:
+                    return {
+                        "status": "blocked_by_program_scope_exclusion",
+                        "staged": False,
+                        "auto_submitted": False,
+                        "program_handle": clean_handle,
+                        "draft_id": draft.draft_id,
+                        "matched_exclusion": matched_excl.get("title") or matched_excl.get("category") or "",
+                    }
+            except Exception:  # noqa: BLE001
+                pass
+
         weakness_id = self.resolve_weakness_id(clean_handle, draft.weakness_cwe) if resolve_ids else None
         scope_id = self.resolve_structured_scope_id(clean_handle, draft.asset_identifier) if resolve_ids else None
+
+        has_required_custom_fields = False
+        gateway_vpn_required = False
+        if resolve_ids:
+            try:
+                prog_info = self.get_program_info(clean_handle)
+                has_required_custom_fields = bool(prog_info.get("has_required_custom_fields", False))
+                gateway_vpn_required = bool(prog_info.get("gateway"))
+            except Exception:  # noqa: BLE001
+                pass
 
         created = self.create_report_intent(
             clean_handle,
@@ -2970,6 +3589,8 @@ class HackerOneApiClient:
             "report_intent_id": intent_id,
             "weakness_id": weakness_id,
             "structured_scope_id": scope_id,
+            "has_required_custom_fields": has_required_custom_fields,
+            "gateway_vpn_required": gateway_vpn_required,
             "uploaded_attachments": uploaded_attachments,
             "draft_url": f"{HACKERONE_BASE_URL}/{clean_handle}/reports/new",
         }

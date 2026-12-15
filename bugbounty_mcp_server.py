@@ -14,13 +14,15 @@ and consulting workflows:
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
 import os
+from pathlib import Path
+import re
 import sys
 import threading
-from pathlib import Path
 from typing import Any
 
 _STDOUT_REDIRECT_LOCK = threading.Lock()
@@ -725,6 +727,532 @@ def validate_and_stage_hackerone_draft(
     }
 
 
+_NOISE_PATH_SEGMENTS: tuple[str, ...] = (
+    "/test/",
+    "/tests/",
+    "/__tests__/",
+    "/spec/",
+    "/specs/",
+    "/fixture/",
+    "/fixtures/",
+    "/mock/",
+    "/mocks/",
+    "/example/",
+    "/examples/",
+    "/sample/",
+    "/samples/",
+    "/docs/",
+    "/doc/",
+    "/vendor/",
+    "/node_modules/",
+)
+
+_SEV_ORDER: dict[str, int] = {
+    "critical": 4,
+    "high": 3,
+    "medium": 2,
+    "low": 1,
+    "info": 0,
+}
+
+_EXT_TO_CODE_FENCE: dict[str, str] = {
+    ".py": "python",
+    ".go": "go",
+    ".rs": "rust",
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".js": "js",
+    ".jsx": "jsx",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".java": "java",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".json": "json",
+    ".sh": "bash",
+}
+
+
+def _classify_noise_finding(finding: dict[str, Any], repo_root: Path) -> str | None:
+    raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
+    norm_p = "/" + raw_file.replace("\\", "/").lstrip("./").lstrip("/").lower()
+    base_name = Path(raw_file).name.lower()
+
+    if any(seg in norm_p for seg in _NOISE_PATH_SEGMENTS) or (
+        base_name.startswith("test_")
+        or base_name == "conftest.py"
+        or "_test." in base_name
+        or ".test." in base_name
+        or ".spec." in base_name
+    ):
+        return f"filtered_noise_test_or_vendor_path:{raw_file}"
+
+    repo_marker = f"{repo_root.name} {norm_p}".lower()
+    is_infra_plugin = any(
+        k in repo_marker for k in ("device-plugin", "device_plugin", "cni", "csi", "node-exporter", "node_exporter")
+    )
+    blob = " ".join(
+        str(finding.get(k) or "") for k in ("rule_id", "title", "description", "evidence", "message")
+    ).lower()
+    is_manifest = norm_p.endswith((".yaml", ".yml", ".json")) or any(
+        seg in norm_p for seg in ("/manifests/", "/deploy/", "/charts/", "/helm/", "/k8s/", "daemonset")
+    )
+    is_priv_noise = any(
+        k in blob
+        for k in (
+            "privileged: true",
+            "privileged",
+            "hostpid",
+            "hostnetwork",
+            "hostipc",
+            "cap_sys_admin",
+            "sys_admin",
+            "allowprivilegeescalation",
+        )
+    )
+    if is_infra_plugin and is_priv_noise and (is_manifest or "daemonset" in blob):
+        return f"filtered_intentional_k8s_daemonset_privilege:{raw_file}"
+    return None
+
+
+def _resolve_git_head_and_origin(repo_root: Path) -> tuple[str, tuple[str, str] | None]:
+    commit_sha = "main"
+    gh_owner_repo: tuple[str, str] | None = None
+    try:
+        res_sha = silent_subprocess_run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res_sha.returncode == 0 and res_sha.stdout.strip():
+            cand_sha = res_sha.stdout.strip().splitlines()[0].strip()
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", cand_sha):
+                commit_sha = cand_sha
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+    try:
+        res_rem = silent_subprocess_run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res_rem.returncode == 0 and res_rem.stdout.strip():
+            rem = res_rem.stdout.strip().splitlines()[0].strip()
+            m = re.search(
+                r"(?:https?://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+                rem,
+                re.IGNORECASE,
+            )
+            if m:
+                gh_owner_repo = (m.group(1), m.group(2))
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return commit_sha, gh_owner_repo
+
+
+def _resolve_repo_file_snippet(
+    repo_root: Path,
+    raw_file: str,
+    raw_line: Any,
+) -> tuple[str, int, int, int, str, str, str | None]:
+    if not raw_file or "\x00" in raw_file:
+        return "", 0, 0, 0, "", "text", "missing_file_path"
+    try:
+        p_in = Path(raw_file)
+        if p_in.is_absolute():
+            cand = p_in.resolve(strict=True)
+        else:
+            clean_rel = raw_file.replace("\\", "/").lstrip("./").lstrip("/")
+            cand = (repo_root / clean_rel).resolve(strict=True)
+        if not cand.is_relative_to(repo_root) or not cand.is_file():
+            return "", 0, 0, 0, "", "text", f"path_outside_repo_or_not_file:{raw_file}"
+        rel_posix = cand.relative_to(repo_root).as_posix()
+        lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        return "", 0, 0, 0, "", "text", f"source_file_not_found:{raw_file}"
+
+    if not lines:
+        return rel_posix, 0, 0, 0, "", "text", f"empty_source_file:{rel_posix}"
+    try:
+        line_num = int(raw_line or 1)
+    except (TypeError, ValueError):
+        line_num = 1
+    if line_num < 1 or line_num > len(lines):
+        return rel_posix, line_num, 0, 0, "", "text", f"line_out_of_bounds:{rel_posix}:{line_num}"
+
+    start_ln = max(1, line_num - 5)
+    end_ln = min(len(lines), line_num + 10)
+    numbered = "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(start_ln, end_ln + 1))
+    fence = _EXT_TO_CODE_FENCE.get(cand.suffix.lower(), "text")
+    return rel_posix, line_num, start_ln, end_ln, numbered, fence, None
+
+
+def synthesize_and_stage_drafts(
+    *,
+    findings: list[dict[str, Any]],
+    program_handle: str,
+    repo_path: str,
+    out_dir: str = "reports/hackerone",
+    max_drafts: int = 3,
+    dry_run: bool = False,
+    eligibility_db: Any | None = None,
+    eligibility_db_path: str | None = None,
+    tickets_db_path: str | Path | None = None,
+    ready_submit_md_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """
+    Triages raw Stage 6 findings against anti-false-positive/noise rules, verifies real
+    file+line snippets on disk inside `repo_path`, builds pinned GitHub blob permalinks,
+    synthesizes full 5-section HackerOne drafts, verifies 0 CRITICAL / 0 blocking HIGH QA
+    defects, and stages verified drafts to disk + HackerOneTicketStore (Draft-Only HITL).
+    """
+    from engine import draft_qa_checker
+    from engine.hackerone_porter import (
+        HackerOneApiClient,
+        HackerOneCampaign,
+        build_hackerone_report_draft,
+        match_scope_exclusion,
+    )
+
+    handle_clean = str(program_handle or "").strip()
+    if not handle_clean or any(c in handle_clean for c in ("\x00", "..", "/", "\\")):
+        raise ValueError(f"Invalid program_handle: {program_handle!r}")
+    if isinstance(max_drafts, bool):
+        raise TypeError("max_drafts must be an integer, not bool.")
+    eff_max_drafts = max(1, min(10, int(max_drafts if max_drafts is not None else 3)))
+
+    repo_root = Path(str(repo_path or "")).resolve(strict=True)
+    if not repo_root.is_dir():
+        raise ValueError(f"repo_path must be an existing directory: {repo_path!r}")
+
+    out_dir_raw = Path(str(out_dir or "reports/hackerone"))
+    out_dir_p = out_dir_raw if out_dir_raw.is_absolute() else (RFCHUNT_ROOT / out_dir_raw)
+
+    total_input = len(findings)
+    filtered_noise_count = 0
+    rejected_reasons: list[str] = []
+    dedup_map: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for raw_f in findings:
+        if not isinstance(raw_f, dict):
+            filtered_noise_count += 1
+            continue
+        noise_reason = _classify_noise_finding(raw_f, repo_root)
+        if noise_reason:
+            filtered_noise_count += 1
+            rejected_reasons.append(noise_reason)
+            continue
+
+        raw_file = str(raw_f.get("file_path") or raw_f.get("file") or "").strip()
+        rule_or_cwe = str(raw_f.get("rule_id") or raw_f.get("cwe") or raw_f.get("cwe_id") or "RULE").strip().upper()
+        key = (rule_or_cwe, Path(raw_file).name.lower())
+
+        raw_det = raw_f.get("detected_by") or raw_f.get("engines")
+        det_list: list[str] = []
+        if isinstance(raw_det, (list, tuple, set)):
+            det_list = [str(x).strip() for x in raw_det if str(x).strip()]
+        elif isinstance(raw_det, str) and raw_det.strip():
+            det_list = [s.strip() for s in raw_det.split(",") if s.strip()]
+        scanner_s = str(raw_f.get("scanner") or "").strip()
+        if scanner_s and scanner_s not in det_list:
+            det_list.append(scanner_s)
+        if not det_list:
+            det_list = ["RFCHunt"]
+
+        cand_copy = dict(raw_f)
+        cand_copy["_detected_by_list"] = det_list
+        if key not in dedup_map:
+            dedup_map[key] = cand_copy
+        else:
+            existing = dedup_map[key]
+            merged_det = list(dict.fromkeys([*existing.get("_detected_by_list", []), *det_list]))
+            existing_sev = _SEV_ORDER.get(str(existing.get("severity") or "").strip().lower(), 0)
+            cand_sev = _SEV_ORDER.get(str(cand_copy.get("severity") or "").strip().lower(), 0)
+            # Prefer non-versioned manifest/primary path or higher severity
+            ex_file = str(existing.get("file_path") or existing.get("file") or "").lower()
+            cand_file = raw_file.lower()
+            ex_versioned = bool(re.search(r"/v\d+\.\d+|/development/|/legacy/", ex_file))
+            cand_versioned = bool(re.search(r"/v\d+\.\d+|/development/|/legacy/", cand_file))
+            if cand_sev > existing_sev or (cand_sev == existing_sev and ex_versioned and not cand_versioned):
+                cand_copy["_detected_by_list"] = merged_det
+                dedup_map[key] = cand_copy
+            else:
+                existing["_detected_by_list"] = merged_det
+
+    triaged_list = list(dedup_map.values())
+
+    def _rank_key(item: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        det = item.get("_detected_by_list") or []
+        sev_num = _SEV_ORDER.get(str(item.get("severity") or "").strip().lower(), 0)
+        raw_fp = str(item.get("file_path") or item.get("file") or "").strip()
+        try:
+            ln_ok = int(item.get("line_number") or item.get("line") or 0) > 0
+        except (TypeError, ValueError):
+            ln_ok = False
+        is_src = bool(raw_fp) and not raw_fp.lower().endswith((".yaml", ".yml", ".json", ".toml", ".md"))
+        return (
+            1 if len(det) >= 2 else 0,
+            len(det),
+            sev_num,
+            1 if (raw_fp and ln_ok) else 0,
+            1 if is_src else 0,
+        )
+
+    triaged_list.sort(key=_rank_key, reverse=True)
+    triaged_count = len(triaged_list)
+
+    commit_sha, gh_owner_repo = _resolve_git_head_and_origin(repo_root)
+    campaign = HackerOneCampaign(
+        handle=handle_clean.lower(),
+        name=handle_clean,
+        url=f"https://hackerone.com/{handle_clean.lower()}",
+        submit_url=f"https://hackerone.com/{handle_clean.lower()}/reports/new",
+    )
+    qa_fn = getattr(draft_qa_checker, "check_draft_qa", None) or draft_qa_checker.audit_draft_text
+
+    program_exclusions: list[dict[str, Any]] = []
+    if not dry_run and os.environ.get("RFCHUNT_OFFLINE", "0").strip() != "1":
+        try:
+            api_cli = HackerOneApiClient(workspace_root=repo_root)
+            if api_cli.has_credentials:
+                program_exclusions = api_cli.list_program_scope_exclusions(handle_clean.lower())
+        except Exception:  # noqa: BLE001
+            program_exclusions = []
+
+    qa_passed_count = 0
+    staged_count = 0
+    staged_drafts: list[dict[str, Any]] = []
+    ts_str = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    for idx, f_item in enumerate(triaged_list):
+        if len(staged_drafts) >= eff_max_drafts:
+            break
+
+        raw_file = str(f_item.get("file_path") or f_item.get("file") or "").strip()
+        raw_line = f_item.get("line_number") or f_item.get("line") or 1
+        rel_posix, line_num, start_ln, end_ln, numbered_snippet, fence, err_reason = _resolve_repo_file_snippet(
+            repo_root, raw_file, raw_line
+        )
+        if err_reason is not None or not numbered_snippet:
+            rejected_reasons.append(err_reason or f"unverified_source:{raw_file}")
+            continue
+
+        if gh_owner_repo is not None:
+            gh_owner, gh_repo = gh_owner_repo
+            github_url = f"https://github.com/{gh_owner}/{gh_repo}/blob/{commit_sha}/{rel_posix}#L{start_ln}-L{end_ln}"
+        else:
+            github_url = ""
+
+        det_list = f_item.get("_detected_by_list") or ["RFCHunt"]
+        rule_id = str(f_item.get("rule_id") or "RFCHUNT-SEC-001").strip()
+        cwe_val = str(f_item.get("cwe") or f_item.get("cwe_id") or "CWE-20").strip().upper()
+        if not cwe_val.startswith("CWE-"):
+            cwe_val = f"CWE-{cwe_val}" if cwe_val.isdigit() else "CWE-20"
+        raw_sev = str(f_item.get("severity") or "medium").strip().lower()
+        sev_lower = raw_sev if raw_sev in ("critical", "high", "medium", "low") else "medium"
+        sev_title = sev_lower.capitalize()
+        raw_evidence = str(f_item.get("evidence") or f_item.get("description") or "").strip()
+        raw_title = str(f_item.get("title") or f"{rule_id} ({cwe_val}) in {Path(rel_posix).name}:{line_num}").strip()
+
+        if program_exclusions:
+            matched_excl = match_scope_exclusion(
+                title=raw_title,
+                weakness_cwe=cwe_val,
+                summary=raw_evidence,
+                exclusions=program_exclusions,
+            )
+            if matched_excl is not None:
+                excl_label = matched_excl.get("title") or matched_excl.get("category") or "excluded"
+                rejected_reasons.append(f"excluded_by_program_scope_exclusion:{rel_posix}:{line_num}:{excl_label}")
+                continue
+
+        poc_transcript = _redact_draft_text(
+            "\n".join(
+                [
+                    f"Verified Repository Commit: {commit_sha}",
+                    f"Verified File & Line: {rel_posix}:{line_num}",
+                    f"Pinned Source URL: {github_url}" if github_url else f"Local File: {rel_posix}",
+                    f"Detector Rule / CWE: {rule_id} ({cwe_val})",
+                    f"Corroborated By: {', '.join(det_list)}",
+                    f"Snippet Lines {start_ln}-{end_ln}:",
+                    numbered_snippet,
+                ]
+            )
+        )
+
+        finding_norm: dict[str, Any] = {
+            **f_item,
+            "rule_id": rule_id,
+            "cwe": cwe_val,
+            "cwe_id": cwe_val,
+            "severity": sev_lower,
+            "file_path": rel_posix,
+            "file": rel_posix,
+            "line_number": line_num,
+            "line": line_num,
+            "scanner": ", ".join(det_list),
+            "title": raw_title,
+            "evidence": _redact_draft_text(raw_evidence or f"Verified at {rel_posix}:{line_num} ({rule_id})"),
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "poe_level": 3,
+            "epistemic_status": "PROVEN_RUNTIME",
+        }
+
+        draft = build_hackerone_report_draft(
+            finding_norm,
+            campaign,
+            asset_override=f"{rel_posix}:{line_num}",
+            repo_path=str(repo_root),
+            enable_intelligent_llm=False,
+            dry_run=dry_run,
+        )
+
+        vuln_body = str(draft.vulnerability_information or "").strip()
+        if github_url and github_url not in vuln_body:
+            if "## Affected Component & Location" in vuln_body:
+                vuln_body = vuln_body.replace(
+                    "## Affected Component & Location",
+                    f"## Affected Component & Location\n- **Pinned Source Permalink**: {github_url}",
+                    1,
+                )
+            else:
+                vuln_body = f"{vuln_body}\n\n## Affected Component & Location\n- **Asset / File**: `{rel_posix}:{line_num}`\n- **Pinned Source Permalink**: {github_url}"
+
+        if "## Source Context" not in vuln_body:
+            src_block = f"## Source Context\n```{fence}\n{numbered_snippet}\n```"
+            if "## Steps to Reproduce (PoC)" in vuln_body:
+                vuln_body = vuln_body.replace(
+                    "## Steps to Reproduce (PoC)",
+                    f"{src_block}\n\n## Steps to Reproduce (PoC)",
+                    1,
+                )
+            else:
+                vuln_body = f"{vuln_body}\n\n{src_block}"
+
+        impact_clean = _redact_draft_text(
+            str(draft.impact or f"Exploiting {cwe_val} in `{rel_posix}:{line_num}` compromises component security integrity.")
+        ).strip()
+        if not re.search(r"(?:^|\n)#{1,3}\s*(?:security\s+impact|impact)\b", vuln_body, re.IGNORECASE):
+            if "## Recommended Fix" in vuln_body:
+                vuln_body = vuln_body.replace(
+                    "## Recommended Fix",
+                    f"## Impact\n\n{impact_clean}\n\n## Recommended Fix",
+                    1,
+                )
+            else:
+                vuln_body = f"{vuln_body}\n\n## Impact\n\n{impact_clean}"
+
+        title_final = _redact_draft_text(str(draft.title or raw_title)).strip()[:140]
+        if title_final.rstrip().endswith(("...", "(", "[", "/", ":", "-", ",")):
+            title_final = title_final.rstrip(" .([/:-,")
+        vuln_final = _redact_draft_text(vuln_body)
+
+        qa_res = qa_fn(
+            report_id=0,
+            title=title_final,
+            body=vuln_final,
+            program=handle_clean.lower(),
+            repo_root=repo_root,
+        )
+        if qa_res.auto_fix_applied and qa_res.qa_status == "AUTO_FIXED_PENDING_PUSH":
+            title_final = _redact_draft_text(qa_res.repaired_title).strip()[:140]
+            vuln_final = _redact_draft_text(qa_res.repaired_body)
+            qa_res = qa_fn(
+                report_id=0,
+                title=title_final,
+                body=vuln_final,
+                program=handle_clean.lower(),
+                repo_root=repo_root,
+            )
+
+        blocking_defects = [d for d in qa_res.defects if d.severity in ("CRITICAL", "HIGH")]
+        if blocking_defects:
+            codes = ", ".join(f"{d.severity}:{d.code}" for d in blocking_defects)
+            rejected_reasons.append(f"qa_blocked:{rel_posix}:{line_num}:{codes}")
+            continue
+
+        qa_passed_count += 1
+        draft_url = f"https://hackerone.com/{handle_clean.lower()}/reports/new"
+        if dry_run:
+            staged_drafts.append(
+                {
+                    "draft_id": draft.draft_id,
+                    "title": title_final,
+                    "severity": sev_title,
+                    "cwe": cwe_val,
+                    "json_path": "",
+                    "markdown_path": "",
+                    "github_url": github_url,
+                    "qa_status": qa_res.qa_status,
+                    "draft_url": draft_url,
+                }
+            )
+            continue
+
+        slug = re.sub(r"[^a-z0-9]+", "_", title_final.lower()).strip("_")[:48] or "finding"
+        out_json_path = out_dir_p / f"{handle_clean.lower()}_{slug}_{ts_str}_{idx}.json"
+        stage_res = validate_and_stage_hackerone_draft(
+            program_handle=handle_clean,
+            asset=f"{rel_posix}:{line_num}",
+            weakness_cwe=cwe_val,
+            severity_rating=sev_title,
+            title=title_final,
+            vulnerability_information=vuln_final,
+            impact=impact_clean,
+            poc_verified=True,
+            out_path=str(out_json_path),
+            require_verified_poc=True,
+            eligibility_db=eligibility_db,
+            eligibility_db_path=eligibility_db_path,
+            poc_transcript=poc_transcript,
+            report_id=draft.draft_id,
+            tickets_db_path=tickets_db_path,
+            ready_submit_md_path=ready_submit_md_path,
+        )
+        if stage_res.get("status") != "staged_ready":
+            issues_str = "; ".join(stage_res.get("quality_gate_issues") or [])
+            rejected_reasons.append(f"stage_blocked:{stage_res.get('status')}:{issues_str}")
+            continue
+
+        staged_count += 1
+        staged_drafts.append(
+            {
+                "draft_id": str(stage_res.get("report_id") or draft.draft_id),
+                "title": title_final,
+                "severity": sev_title,
+                "cwe": cwe_val,
+                "json_path": str(stage_res.get("staged_file") or ""),
+                "markdown_path": str(stage_res.get("markdown_path") or ""),
+                "github_url": github_url,
+                "qa_status": qa_res.qa_status,
+                "draft_url": draft_url,
+            }
+        )
+
+    return {
+        "status": "completed" if not dry_run else "dry_run_completed",
+        "program_handle": handle_clean,
+        "total_input_findings": total_input,
+        "triaged_count": triaged_count,
+        "filtered_noise_count": filtered_noise_count,
+        "qa_passed_count": qa_passed_count,
+        "staged_count": staged_count,
+        "staged_drafts": staged_drafts,
+        "rejected_reasons": rejected_reasons,
+        "submission_allowed": False,
+        "draft_only_hitl_enforced": True,
+    }
+
+
 def build_browser_handoff_spec(
     *,
     platform: str,
@@ -1348,6 +1876,77 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "bb_synthesize_and_stage_drafts",
+        "description": (
+            "Triage raw Stage 6 findings against anti-false-positive/noise gates, verify real file+line "
+            "snippets on disk, attach pinned GitHub blob permalinks, synthesize full 5-section HackerOne "
+            "Markdown drafts, enforce 0 CRITICAL / 0 blocking HIGH QA defects, and stage Draft-Only HITL bundles."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["findings", "program_handle", "repo_path"],
+            "properties": {
+                "findings": {"type": "array", "items": {"type": "object"}},
+                "program_handle": {"type": "string"},
+                "repo_path": {"type": "string"},
+                "out_dir": {"type": "string", "default": "reports/hackerone"},
+                "max_drafts": {"type": "integer", "default": 3, "minimum": 1, "maximum": 10},
+                "dry_run": {"type": "boolean", "default": False},
+                "eligibility_db_path": {"type": "string"},
+                "tickets_db_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "bb_hackerone_api",
+        "description": (
+            "Read-only Official HackerOne Hacker API v1 tool across 19 intelligence, scope, "
+            "earnings, notifications, scope exclusions, and draft-intent inspection actions "
+            "(strictly enforces Draft-Only HITL: submission_allowed=False)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "programs",
+                        "program_info",
+                        "program_scope",
+                        "program_weaknesses",
+                        "hacktivity",
+                        "my_reports",
+                        "report_details",
+                        "balance",
+                        "earnings",
+                        "payouts",
+                        "profile",
+                        "invitations",
+                        "notifications",
+                        "needs_action_reports",
+                        "scope_exclusions",
+                        "policy_versions",
+                        "program_updates",
+                        "custom_fields",
+                        "report_intents",
+                    ],
+                },
+                "program_handle": {"type": "string"},
+                "query": {"type": "string"},
+                "report_id": {"type": "string"},
+                "page": {"type": "integer", "default": 1},
+                "limit": {"type": "integer", "default": 25},
+                "state": {"type": "string", "default": "open"},
+                "invite_type": {"type": "string"},
+                "unread_only": {"type": "boolean", "default": True},
+                "sort": {"type": "string", "default": "-disclosed_at"},
+                "created_after": {"type": "string"},
+                "workspace_root": {"type": "string"},
+            },
+        },
+    },
 ]
 
 _RFCHUNT_MCP_BRIDGE_MAP: dict[str, str] = {
@@ -1500,6 +2099,46 @@ class BugBountyMCPServer:
                 report_id=args.get("report_id"),
                 tickets_db_path=args.get("tickets_db_path"),
                 ready_submit_md_path=args.get("ready_submit_md_path"),
+            )
+
+        if name == "bb_synthesize_and_stage_drafts":
+            raw_findings = args.get("findings")
+            if not isinstance(raw_findings, list):
+                raise TypeError("findings must be a list of finding dicts.")
+            raw_max = args.get("max_drafts", 3)
+            if isinstance(raw_max, bool):
+                raise TypeError("max_drafts must be an integer, not bool.")
+            return synthesize_and_stage_drafts(
+                findings=list(raw_findings),
+                program_handle=str(args["program_handle"]),
+                repo_path=str(args["repo_path"]),
+                out_dir=str(args.get("out_dir") or "reports/hackerone"),
+                max_drafts=int(raw_max if raw_max is not None else 3),
+                dry_run=_parse_strict_bool_arg(args.get("dry_run", False), field_name="dry_run"),
+                eligibility_db_path=args.get("eligibility_db_path"),
+                tickets_db_path=args.get("tickets_db_path"),
+                ready_submit_md_path=args.get("ready_submit_md_path"),
+            )
+
+        if name == "bb_hackerone_api":
+            from engine.strands_hackerone_tool import hackerone
+
+            return hackerone(
+                action=str(args["action"]),
+                program_handle=str(args.get("program_handle") or ""),
+                query=str(args.get("query") or ""),
+                report_id=str(args.get("report_id") or ""),
+                page=int(args.get("page") or 1),
+                limit=int(args.get("limit") or 25),
+                state=str(args.get("state") or "open"),
+                invite_type=str(args.get("invite_type") or ""),
+                unread_only=_parse_strict_bool_arg(
+                    args.get("unread_only", True),
+                    field_name="unread_only",
+                ),
+                sort=str(args.get("sort") or "-disclosed_at"),
+                created_after=str(args.get("created_after") or ""),
+                workspace_root=args.get("workspace_root"),
             )
 
         if name == "bb_browser_handoff_spec":

@@ -2379,6 +2379,11 @@ class TerminatorMCPServer:
                         "targets_dir": {"type": "string", "description": "Optional target repos root for source-grounded triage verification"},
                         "delivery_mode": {"type": "string", "enum": ["api_draft"], "default": "api_draft"},
                         "cool_off_mode": {"type": "boolean", "default": False},
+                        "include_cool_off": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Include tickets in held_cool_off / queued_cooldown states (default False)",
+                        },
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
                         "max_drafts": {
@@ -5899,6 +5904,7 @@ class TerminatorMCPServer:
             # Unconditional code-level Draft-Only HITL lock: never submit live
             delivery_mode = "api_draft"
             dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            include_cool_off = bool(self._parse_strict_bool(args, "include_cool_off", False))
             raw_max_drafts = args.get("max_drafts", 5)
             if isinstance(raw_max_drafts, bool):
                 raise TypeError("max_drafts must be an integer, not bool.")
@@ -5907,11 +5913,13 @@ class TerminatorMCPServer:
             out_base = self._resolve_reports_base(out_dir)
 
             api_cli = HackerOneApiClient(workspace_root=Path(os.getcwd()))
+            existing_intents_list: List[Dict[str, Any]] = []
             existing_intents_by_title: Dict[str, Dict[str, Any]] = {}
             existing_reports_by_title: Dict[str, Dict[str, Any]] = {}
             if not dry_run and api_cli.has_credentials:
                 try:
-                    for existing in api_cli.list_report_intents(limit=50):
+                    existing_intents_list = list(api_cli.list_report_intents(limit=50) or [])
+                    for existing in existing_intents_list:
                         ex_title = re.sub(r"\s+", " ", str(existing.get("title") or "").strip().lower())
                         if ex_title and ex_title not in existing_intents_by_title:
                             existing_intents_by_title[ex_title] = existing
@@ -5976,12 +5984,16 @@ class TerminatorMCPServer:
                     res_one["auto_submitted"] = False
                 return res_one
 
+            allowed_ticket_states = {"draft_local", "ready_to_submit"}
+            if include_cool_off:
+                allowed_ticket_states.update({"queued_cooldown", "held_cool_off"})
+            cool_off_states = {"queued_cooldown", "held_cool_off"}
             for t in tickets:
                 p_handle = str(t.get("program_handle") or "").strip().lower()
                 st = str(t.get("state") or "").strip().lower()
                 t_draft_id = str(t.get("draft_id") or "").strip()
                 t_title = str(t.get("title") or "").strip()
-                if st in blocked_states:
+                if st in blocked_states or (not include_cool_off and st in cool_off_states):
                     if t_draft_id:
                         seen_draft_ids.add(t_draft_id)
                     if p_handle and t_title:
@@ -5989,7 +6001,7 @@ class TerminatorMCPServer:
                     continue
                 if prog_filter and p_handle not in prog_filter:
                     continue
-                if st not in ("draft_local", "ready_to_submit", "queued_cooldown", "held_cool_off"):
+                if st not in allowed_ticket_states:
                     continue
                 if posted_count >= max_drafts:
                     break
@@ -6144,6 +6156,8 @@ class TerminatorMCPServer:
                     "api_credentials_loaded": api_cli.has_credentials,
                     "staged_count": sum(1 for r in staged_results if r.get("staged")),
                     "staged_json_drafts_scanned": staged_json_drafts_scanned,
+                    "existing_portal_intents_count": len(existing_intents_list),
+                    "include_cool_off": include_cool_off,
                     "max_drafts": max_drafts,
                     "draft_urls": draft_urls,
                     "results": staged_results,
