@@ -34,6 +34,41 @@ from engine.cli_cmd_ops import cmd_hackerone
 from engine.differential_oracle import MultiImplementationDifferentialOracle
 
 
+def _resolve_cli_model_and_fusion(args: Any, default_model: str) -> Tuple[str, bool]:
+    """Resolve preferred Ollama/abliterated model and fusion toggle from CLI args and env."""
+    mantis_model = str(getattr(args, "mantis_model", None) or "").strip()
+    raw_arg_model = str(getattr(args, "model", None) or "").strip()
+    explicit_dests = getattr(args, "_explicit_cli_dests", None)
+    if isinstance(explicit_dests, (set, frozenset, list, tuple)):
+        mantis_explicit = "mantis_model" in explicit_dests and bool(mantis_model)
+        model_explicit = "model" in explicit_dests and bool(raw_arg_model)
+    else:
+        mantis_explicit = bool(mantis_model and mantis_model != default_model)
+        model_explicit = bool(raw_arg_model and raw_arg_model != default_model)
+
+    env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+    if mantis_explicit:
+        preferred_model = mantis_model
+    elif model_explicit:
+        preferred_model = raw_arg_model
+    elif env_model:
+        preferred_model = env_model
+    elif (
+        raw_arg_model
+        and raw_arg_model != default_model
+        and ("obliterated" in raw_arg_model.lower() or "abliterated" in raw_arg_model.lower())
+    ):
+        preferred_model = raw_arg_model
+    else:
+        preferred_model = raw_arg_model or mantis_model or default_model
+
+    use_fusion = (
+        os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() != "1"
+        and not bool(getattr(args, "no_llm", False))
+    )
+    return preferred_model, use_fusion
+
+
 def cmd_aiscan(args):
     """
     Executes AI vulnerability and prompt injection scanning on target directory
@@ -689,9 +724,7 @@ def cmd_mantis(args):
     raw_depth = getattr(args, "depth", None)
     depth = 30 if raw_depth is None else int(raw_depth)
     mode = getattr(args, "mantis_mode", "full") or "full"
-    preferred_model = getattr(args, "mantis_model", None) or DEFAULT_ABLITERATED_MODEL
-    if getattr(args, "model", None) and "obliterated" in str(args.model).lower() and not getattr(args, "mantis_model", None):
-        preferred_model = args.model
+    preferred_model, eff_use_fusion = _resolve_cli_model_and_fusion(args, DEFAULT_ABLITERATED_MODEL)
     reports_dir = getattr(args, "output_dir", None) or "reports"
 
     db = _resolve_db_cls()(getattr(args, "db", "terminator.db"))
@@ -719,7 +752,7 @@ def cmd_mantis(args):
         integrator = MantisIntegrator(
             db=db,
             reports_dir=reports_dir,
-            use_fusion=True,
+            use_fusion=eff_use_fusion,
             preferred_model=preferred_model,
             sec_model=getattr(args, "sec_model", None),
         )
@@ -2434,9 +2467,7 @@ def cmd_all(args):
     raw_depth = getattr(args, "depth", None)
     depth = 100 if raw_depth is None else int(raw_depth)
     mantis_mode = getattr(args, "mantis_mode", "full") or "full"
-    preferred_model = getattr(args, "mantis_model", None) or DEFAULT_ABLITERATED_MODEL
-    if getattr(args, "model", None) and "obliterated" in str(args.model).lower() and not getattr(args, "mantis_model", None):
-        preferred_model = args.model
+    preferred_model, eff_use_fusion = _resolve_cli_model_and_fusion(args, DEFAULT_ABLITERATED_MODEL)
     reports_dir = getattr(args, "output_dir", None) or "reports"
     try:
         cli_ws_root = _resolve_cli_workspace_root(args)
@@ -2581,7 +2612,7 @@ def cmd_all(args):
             allow_destructive=allow_destructive,
             depth=depth,
             mantis_mode=mantis_mode,
-            use_fusion=True,
+            use_fusion=eff_use_fusion,
             preferred_model=preferred_model,
             db=db,
             reports_dir=reports_dir,
@@ -3020,6 +3051,8 @@ def cmd_all(args):
             ens_model = getattr(args, "model", None)
             if ens_model == "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M":
                 ens_model = None
+            if not ens_model:
+                ens_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip() or None
 
             _fh_val = getattr(args, "freshness_hours", 72)
             _q_val = getattr(args, "quorum", 2)

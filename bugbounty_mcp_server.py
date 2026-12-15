@@ -388,6 +388,8 @@ SERVER_INFO = {
     "version": "1.0.0",
 }
 
+RFCHUNT_ROOT = Path(__file__).resolve().parent
+
 HACKERONE_MAX_TITLE_LEN = 150
 SUPPORTED_PLATFORMS = {
     "hackerone": "https://hackerone.com/{handle}/reports/new?type=team&report_type=vulnerability",
@@ -458,6 +460,8 @@ def validate_and_stage_hackerone_draft(
     eligibility_db_path: str | None = None,
     poc_transcript: str = "",
     report_id: str | None = None,
+    tickets_db_path: str | Path | None = None,
+    ready_submit_md_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """
     Validates a bug bounty draft against strict signal-protection and ProgramEligibilityDB
@@ -577,10 +581,143 @@ def validate_and_stage_hackerone_draft(
 
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    staged_and_verified = status == "staged_ready" and bool(eff_poc_verified)
+    md_dest = dest.parent / f"{dest.stem}.md"
+    markdown_path_str = str(md_dest) if staged_and_verified else ""
+
+    payload["staged"] = staged_and_verified
+    payload["markdown_path"] = markdown_path_str
+    payload["submission_allowed"] = False
+    payload["draft_only_hitl_enforced"] = True
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    ticket_registered = False
+    if staged_and_verified:
+        transcript_body = transcript_clean.strip()
+        md_lines = [
+            f"# {title_clean}",
+            "",
+            f"- **Program**: `{handle_clean}`",
+            f"- **Report ID**: `{eff_report_id}`",
+            f"- **Asset**: `{asset_clean}`",
+            f"- **Weakness (CWE)**: `{weakness_clean}`",
+            f"- **Severity**: `{severity_rating}`",
+            f"- **PoC Verified**: `{eff_poc_verified}`",
+            f"- **Manual Review & Manual Submit URL (Draft-Only HITL)**: `https://hackerone.com/{handle_clean.lower()}/reports/new`",
+            "",
+            "## Vulnerability Information",
+            "",
+            vuln_clean.strip(),
+            "",
+            "## Impact",
+            "",
+            impact_clean.strip(),
+        ]
+        if transcript_body:
+            fence = "~~~" if "```" in transcript_body else "```"
+            md_lines.extend(
+                [
+                    "",
+                    "## Proof of Concept Transcript",
+                    "",
+                    f"{fence}text",
+                    transcript_body,
+                    fence,
+                ]
+            )
+        md_text = _redact_draft_text("\n".join(md_lines) + "\n")
+        md_dest.write_text(md_text, encoding="utf-8")
+
+        try:
+            from engine.epistemic_state import EpistemicStatus
+            from engine.hackerone_porter import (
+                HackerOneReportDraft,
+                HackerOneTicketStore,
+                validate_hackerone_handle,
+            )
+
+            eff_db_path = (
+                Path(tickets_db_path)
+                if tickets_db_path is not None and str(tickets_db_path).strip()
+                else (RFCHUNT_ROOT / "reports" / "hackerone" / "hackerone_tickets.db")
+            )
+            norm_handle = validate_hackerone_handle(handle_clean)
+            fp = hashlib.sha256(
+                f"{norm_handle}|{asset_clean}|{weakness_clean}|{title_clean}".encode("utf-8")
+            ).hexdigest()[:24]
+            full_vuln_for_draft = vuln_clean.strip()
+            if transcript_body:
+                full_vuln_for_draft = f"{full_vuln_for_draft}\n\n## Proof of Concept Transcript\n\n{transcript_body}"
+            draft_obj = HackerOneReportDraft(
+                draft_id=str(eff_report_id),
+                fingerprint=fp,
+                program_handle=norm_handle,
+                submit_url=f"https://hackerone.com/{norm_handle}/reports/new",
+                title=title_clean,
+                weakness_cwe=weakness_clean,
+                severity_rating=str(severity_rating).strip().lower(),
+                asset_identifier=asset_clean,
+                evidence_lane="LANE_1_PROVEN",
+                poe_level=3,
+                epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+                poc_verified_runtime=True,
+                vulnerability_information=full_vuln_for_draft,
+                impact=impact_clean.strip(),
+                source_rule_id=weakness_clean or "BB-STAGE",
+                source_scanner="bb_stage_hackerone_draft",
+                scope_match_status="in_scope",
+                markdown_path=markdown_path_str,
+            )
+            store = HackerOneTicketStore(db_path=eff_db_path)
+            store.upsert_draft(
+                draft_obj,
+                state="ready_to_submit",
+                bundle_path=str(dest),
+                reason="bb_stage_hackerone_draft_verified",
+                actor="bugbounty_mcp_server",
+                poc_verified_runtime=True,
+            )
+            ticket_registered = True
+        except Exception:  # noqa: BLE001
+            ticket_registered = False
+
+        try:
+            eff_ready_md = (
+                Path(ready_submit_md_path)
+                if ready_submit_md_path is not None and str(ready_submit_md_path).strip()
+                else (RFCHUNT_ROOT / "out" / "autonomous_hunt" / "READY_TO_CLICK_SUBMIT.md")
+            )
+            eff_ready_md.parent.mkdir(parents=True, exist_ok=True)
+            existing_md = eff_ready_md.read_text(encoding="utf-8", errors="replace") if eff_ready_md.is_file() else ""
+            placeholder = "- *(No new QA-verified findings ready to submit in this cycle.)*"
+            if placeholder in existing_md:
+                existing_md = existing_md.replace(placeholder, "").rstrip()
+            if not existing_md.strip():
+                existing_md = (
+                    "# Ready To Review & Click Submit\n\n"
+                    "> Every item below passed PoC/corroboration gating, secret/PHI redaction, and quality checks.\n"
+                    "> **Draft-Only HITL:** Final submission is **always manual** — manual review & manual Submit click only.\n"
+                )
+            h1_new_url = f"https://hackerone.com/{handle_clean.lower()}/reports/new"
+            entry_marker = f"`{eff_report_id}`"
+            entry_block = (
+                f"- **[{severity_rating}] `{handle_clean}` — {title_clean}** ({entry_marker}, `{weakness_clean}`)\n"
+                f"  - Draft-Only HITL (manual review & manual Submit click only): {h1_new_url}\n"
+                f"  - Staged Markdown: `{md_dest}`\n"
+            )
+            if entry_marker not in existing_md:
+                sep = "\n" if existing_md.endswith("\n") else "\n\n"
+                eff_ready_md.write_text(existing_md + sep + entry_block, encoding="utf-8")
+        except Exception:  # noqa: BLE001, S110
+            pass
+
     return {
         "status": status,
         "staged_file": str(dest),
+        "markdown_path": markdown_path_str,
+        "ticket_registered": ticket_registered,
+        "submission_allowed": False,
+        "draft_only_hitl_enforced": True,
         "quality_gate_issues": issues,
         "submit_url": payload["submit_url"],
         "report_id": eff_report_id,
@@ -758,6 +895,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
                 "poc_transcript": {"type": "string"},
                 "report_id": {"type": "string"},
+                "tickets_db_path": {
+                    "type": "string",
+                    "description": "Optional path to HackerOneTicketStore SQLite file",
+                },
             },
         },
     },
@@ -1357,6 +1498,8 @@ class BugBountyMCPServer:
                 eligibility_db_path=args.get("eligibility_db_path"),
                 poc_transcript=str(args.get("poc_transcript") or ""),
                 report_id=args.get("report_id"),
+                tickets_db_path=args.get("tickets_db_path"),
+                ready_submit_md_path=args.get("ready_submit_md_path"),
             )
 
         if name == "bb_browser_handoff_spec":

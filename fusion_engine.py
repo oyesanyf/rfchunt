@@ -352,6 +352,26 @@ class FusionArbiter:
         self.client = httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0))
         self.available_tags = self._fetch_available_tags()
 
+        disable_fusion_env = os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1"
+        env_ollama_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+        if (disable_fusion_env or env_ollama_model) and not raw_panel:
+            pref_clean = strip_ollama_prefix(str(preferred_model or "").strip())
+            if env_ollama_model and (
+                not pref_clean
+                or pref_clean.lower() in ("auto", "gemma2:2b", "hf.co/obliteratus/gemma-4-12b-obliterated:q4_k_m")
+            ):
+                locked_seed = env_ollama_model
+            else:
+                locked_seed = pref_clean or env_ollama_model
+            ensure_pref = locked_seed or preferred_model
+            ensure_sec = locked_seed or sec_model
+            ensure_arb = locked_seed or arbiter_model
+        else:
+            locked_seed = ""
+            ensure_pref = preferred_model
+            ensure_sec = sec_model
+            ensure_arb = arbiter_model
+
         # Dynamically pull missing preferred models at runtime when online
         # (automatically no-ops under RFCHUNT_OFFLINE=1, CI, or pytest unless explicitly enabled).
         fetch_is_patched = "mock" in type(self._fetch_available_tags).__name__.lower()
@@ -361,15 +381,50 @@ class FusionArbiter:
                 endpoint=self.endpoint,
                 free_ram_gb=self.free_ram_gb,
                 free_vram_mb=self.free_vram_mb,
-                preferred_model=preferred_model,
-                sec_model=sec_model,
-                arbiter_model=arbiter_model,
+                preferred_model=ensure_pref,
+                sec_model=ensure_sec,
+                arbiter_model=ensure_arb,
             )
 
         sized_qwen = self._size_qwen_for_free_memory(self.free_ram_gb, self.free_vram_mb)
         generative_tags = [t for t in self.available_tags if not self._is_embedding_model(t)]
         has_24g_mem = self.free_ram_gb >= 24.0 or self.free_vram_mb >= 14336.0
         has_20g_mem = self.free_ram_gb >= 20.0 or self.free_vram_mb >= 12288.0
+
+        if (disable_fusion_env or env_ollama_model) and not raw_panel:
+            single_cand = locked_seed or sized_qwen
+            locked_clean = strip_ollama_prefix(single_cand)
+            exact_match = next(
+                (
+                    t for t in generative_tags
+                    if t.lower() == locked_clean.lower()
+                    or t.lower().startswith(locked_clean.lower() + ":")
+                    or locked_clean.lower().startswith(t.lower() + ":")
+                ),
+                None,
+            )
+            if exact_match:
+                resolved_single = exact_match
+            elif locked_seed:
+                resolved_single = locked_clean
+            else:
+                resolved_single = self._resolve_model(
+                    [sized_qwen, "qwen2.5:7b", "qwen2.5:1.5b"],
+                    fallback=sized_qwen,
+                )
+            self.gemma_model = resolved_single
+            self.sec_model = resolved_single
+            self.arbiter_model = resolved_single
+            self.specialist_models = [resolved_single]
+            self.panel_models = [resolved_single]
+            self._has_explicit_panel = False
+            self._init_gemma_model = self.gemma_model
+            self._init_sec_model = self.sec_model
+            if not quiet:
+                print("[ModelFusion] Single-Model CPU/Env Lock Active:")
+                print(f"  - Locked Model        : {resolved_single}")
+                print(f"  - Max Concurrency     : {self.max_concurrent_queries} (free_ram={self.free_ram_gb:.1f}GB)")
+            return
 
         # Check for configured abliterated / OBLITERATUS models already installed in Ollama
         abliterated_candidates = [

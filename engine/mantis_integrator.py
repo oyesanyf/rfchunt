@@ -1186,7 +1186,16 @@ class MantisThreatModeler:
     def __init__(self, fusion_arbiter: Any = None, model_adapter: Any = None, fusion_models: Optional[List[str]] = None):
         self.fusion_arbiter = fusion_arbiter
         self.model_adapter = model_adapter
-        self.fusion_models = fusion_models or [DEFAULT_ABLITERATED_MODEL, DEFAULT_SEC_MODEL, DEFAULT_ARBITER_MODEL]
+        env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+        disable_fusion = os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1"
+        if fusion_models is not None:
+            self.fusion_models = list(fusion_models)
+        elif env_model:
+            self.fusion_models = [env_model]
+        elif disable_fusion and model_adapter is not None and getattr(model_adapter, "preferred_model", None):
+            self.fusion_models = [str(model_adapter.preferred_model)]
+        else:
+            self.fusion_models = [DEFAULT_ABLITERATED_MODEL, DEFAULT_SEC_MODEL, DEFAULT_ARBITER_MODEL]
 
     def build_threat_model(self, target_path: str, files: List[str]) -> MantisThreatModel:
         resolved = os.path.abspath(target_path)
@@ -3260,9 +3269,21 @@ class MantisIntegrator:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
 
         # Enforce ModelFusion + Abliterated model stack
-        self.use_fusion = True if use_fusion is None else bool(use_fusion)
-        self.preferred_model = preferred_model or DEFAULT_ABLITERATED_MODEL
-        self.sec_model = sec_model or DEFAULT_SEC_MODEL
+        disable_fusion = os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1"
+        env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+        if disable_fusion:
+            self.use_fusion = False
+        else:
+            self.use_fusion = True if use_fusion is None else bool(use_fusion)
+        raw_pref = str(preferred_model or "").strip()
+        if env_model and (not raw_pref or raw_pref == DEFAULT_ABLITERATED_MODEL):
+            self.preferred_model = env_model
+        else:
+            self.preferred_model = raw_pref or env_model or DEFAULT_ABLITERATED_MODEL
+        if not self.use_fusion or env_model:
+            self.sec_model = sec_model or self.preferred_model
+        else:
+            self.sec_model = sec_model or DEFAULT_SEC_MODEL
 
         self.fusion_arbiter = (
             arbiter
@@ -3286,11 +3307,14 @@ class MantisIntegrator:
             if (self.use_fusion and ModelFusionAdapter is not None)
             else None
         )
-        self.fusion_models: List[str] = [
-            getattr(self.fusion_arbiter, "gemma_model", self.preferred_model),
-            getattr(self.fusion_arbiter, "sec_model", self.sec_model),
-            getattr(self.fusion_arbiter, "arbiter_model", DEFAULT_ARBITER_MODEL),
-        ]
+        if not self.use_fusion or env_model:
+            self.fusion_models: List[str] = [self.preferred_model]
+        else:
+            self.fusion_models = [
+                getattr(self.fusion_arbiter, "gemma_model", self.preferred_model),
+                getattr(self.fusion_arbiter, "sec_model", self.sec_model),
+                getattr(self.fusion_arbiter, "arbiter_model", DEFAULT_ARBITER_MODEL),
+            ]
 
         self.threat_modeler = MantisThreatModeler(
             fusion_arbiter=self.fusion_arbiter,
@@ -4764,8 +4788,17 @@ def run_unified_all_scans(
 
     # Mandatory enforcement of depth (default 100) and ModelFusion + Abliterated models
     effective_depth = 100 if depth is None else max(1, min(100, int(depth)))
-    enforced_fusion = True if use_fusion is None else bool(use_fusion)
-    enforced_model = preferred_model or DEFAULT_ABLITERATED_MODEL
+    disable_fusion = os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1"
+    env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+    if disable_fusion:
+        enforced_fusion = False
+    else:
+        enforced_fusion = True if use_fusion is None else bool(use_fusion)
+    raw_pref = str(preferred_model or "").strip()
+    if env_model and (not raw_pref or raw_pref == DEFAULT_ABLITERATED_MODEL):
+        enforced_model = env_model
+    else:
+        enforced_model = raw_pref or env_model or DEFAULT_ABLITERATED_MODEL
 
     effective_trace = on_trace or ((lambda msg: print(msg, file=sys.stderr, flush=True)) if quiet else None)
 

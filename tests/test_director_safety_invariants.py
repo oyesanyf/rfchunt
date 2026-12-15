@@ -712,3 +712,590 @@ def test_static_ast_and_code_scan_forbids_host_mutators_and_shell_true() -> None
                 continue
             for label, pat in banned_code_patterns:
                 assert not pat.search(line), f"Banned token {label!r} found at {path}:{lineno}: {stripped}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Staged Draft -> Markdown / TicketStore / post_ready_drafts(api_draft) Flow
+# ---------------------------------------------------------------------------
+
+
+def test_validate_and_stage_hackerone_draft_writes_markdown_and_registers_ticket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bugbounty_mcp_server as bb
+    from engine.hackerone_porter import HackerOneTicketStore
+    from engine.program_eligibility_db import ProgramEligibilityDB
+
+    fake_root = tmp_path / "rfchunt_root"
+    monkeypatch.setattr(bb, "RFCHUNT_ROOT", fake_root)
+
+    elig = ProgramEligibilityDB(tmp_path / "elig.sqlite3")
+    elig.seed_observed_hackerone_baseline()
+
+    raw_secret = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8"
+    blocked_out = fake_root / "reports" / "hackerone" / "blocked_draft.json"
+    blocked_res = bb.validate_and_stage_hackerone_draft(
+        program_handle="anthropic",
+        asset="src/api/auth.py",
+        weakness_cwe="CWE-347",
+        severity_rating="High",
+        title="Unverified PoC draft should not register ticket",
+        vulnerability_information="Detailed description exceeding 100 chars " * 4,
+        impact="Unauthorized administrative API access.",
+        poc_verified=False,
+        out_path=str(blocked_out),
+        eligibility_db=elig,
+        poc_transcript=f"token={raw_secret}",
+    )
+    assert blocked_res["status"] == "blocked_quality_gate"
+    assert blocked_res["ticket_registered"] is False
+    assert blocked_res["markdown_path"] == ""
+    assert blocked_res["submission_allowed"] is False
+    assert blocked_res["draft_only_hitl_enforced"] is True
+    assert not blocked_out.with_suffix(".md").exists()
+    assert not (fake_root / "reports" / "hackerone" / "hackerone_tickets.db").exists()
+    assert not (fake_root / "out" / "autonomous_hunt" / "READY_TO_CLICK_SUBMIT.md").exists()
+
+    staged_out = fake_root / "reports" / "hackerone" / "verified_draft.json"
+    res = bb.validate_and_stage_hackerone_draft(
+        program_handle="anthropic",
+        asset="src/api/auth.py",
+        weakness_cwe="CWE-347",
+        severity_rating="High",
+        title="JWT alg:none signature bypass in API gateway",
+        vulnerability_information=(
+            "The API gateway accepts unsigned JWTs with alg=none during bearer token verification, "
+            "allowing an unauthenticated attacker to forge arbitrary claims and access protected endpoints."
+        ),
+        impact="Full authentication bypass across protected API routes.",
+        poc_verified=True,
+        out_path=str(staged_out),
+        eligibility_db=elig,
+        poc_transcript=f"HTTP/1.1 200 OK\nAuthorization: Bearer {raw_secret}\nPASS: bypass confirmed",
+        report_id="draft-m2-001",
+    )
+    assert res["status"] == "staged_ready"
+    assert res["ticket_registered"] is True
+    assert res["submission_allowed"] is False
+    assert res["draft_only_hitl_enforced"] is True
+    assert staged_out.is_file()
+
+    md_path = Path(res["markdown_path"])
+    assert md_path.is_file()
+    assert md_path == staged_out.with_suffix(".md")
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "JWT alg:none signature bypass in API gateway" in md_text
+    assert "## Vulnerability Information" in md_text
+    assert "## Impact" in md_text
+    assert "## Proof of Concept Transcript" in md_text
+    assert raw_secret not in md_text
+    assert raw_secret not in staged_out.read_text(encoding="utf-8")
+
+    store = HackerOneTicketStore(db_path=fake_root / "reports" / "hackerone" / "hackerone_tickets.db")
+    ticket = store.get_ticket("draft-m2-001")
+    assert ticket is not None
+    assert ticket["state"] == "ready_to_submit"
+    assert ticket["program_handle"] == "anthropic"
+    assert ticket["poc_verified_runtime"] == 1
+    assert ticket["local_markdown_path"] == str(md_path)
+
+    ready_md = fake_root / "out" / "autonomous_hunt" / "READY_TO_CLICK_SUBMIT.md"
+    assert ready_md.is_file()
+    ready_text = ready_md.read_text(encoding="utf-8")
+    assert "https://hackerone.com/anthropic/reports/new" in ready_text
+    assert "Draft-Only HITL" in ready_text
+    assert "manual review & manual Submit click only" in ready_text
+
+    # Best-effort DB upsert failure still keeps staging successful and submission_allowed=False
+    custom_db = tmp_path / "custom_tickets.db"
+    with patch("engine.hackerone_porter.HackerOneTicketStore.upsert_draft", side_effect=OSError("read-only")):
+        res_err_db = bb.validate_and_stage_hackerone_draft(
+            program_handle="anthropic",
+            asset="src/api/auth.py",
+            weakness_cwe="CWE-347",
+            severity_rating="High",
+            title="Resilient staging on DB failure",
+            vulnerability_information="Detailed verified vulnerability description exceeding 100 characters cleanly." * 2,
+            impact="Auth bypass impact.",
+            poc_verified=True,
+            out_path=str(tmp_path / "resilient.json"),
+            eligibility_db=elig,
+            tickets_db_path=str(custom_db),
+            ready_submit_md_path=str(tmp_path / "READY.md"),
+        )
+    assert res_err_db["status"] == "staged_ready"
+    assert res_err_db["ticket_registered"] is False
+    assert res_err_db["submission_allowed"] is False
+    assert res_err_db["draft_only_hitl_enforced"] is True
+    assert Path(res_err_db["markdown_path"]).is_file()
+
+
+def test_mcp_post_ready_drafts_scans_tickets_and_staged_json_drafts(tmp_path: Path) -> None:
+    from engine.epistemic_state import EpistemicStatus
+    from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
+    from mcp_server import TerminatorMCPServer
+
+    reports_dir = tmp_path / "reports"
+    h1_dir = reports_dir / "hackerone"
+    h1_dir.mkdir(parents=True)
+
+    # 1. Ticket registered in HackerOneTicketStore (ready_to_submit)
+    ticket_md = h1_dir / "ticket_only.md"
+    ticket_md.write_text(
+        "# Ticket Store Verified Finding\n\nDetailed verified runtime finding from HackerOneTicketStore.\n\n## Impact\n\nHigh impact.\n",
+        encoding="utf-8",
+    )
+    store = HackerOneTicketStore(db_path=h1_dir / "hackerone_tickets.db")
+    store.upsert_draft(
+        HackerOneReportDraft(
+            draft_id="draft-db-001",
+            fingerprint="fp_db_001",
+            program_handle="anthropic",
+            submit_url="https://hackerone.com/anthropic/reports/new",
+            title="Ticket Store Verified Finding",
+            weakness_cwe="CWE-287",
+            severity_rating="high",
+            asset_identifier="src/auth.py",
+            evidence_lane="LANE_1_PROVEN",
+            poe_level=3,
+            epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+            poc_verified_runtime=True,
+            vulnerability_information=ticket_md.read_text(encoding="utf-8"),
+            impact="High impact.",
+            source_rule_id="CWE-287",
+            source_scanner="deep_audit",
+            scope_match_status="in_scope",
+            markdown_path=str(ticket_md),
+        ),
+        state="ready_to_submit",
+        poc_verified_runtime=True,
+    )
+
+    # 2. Staged JSON draft in reports/hackerone/*.json (NOT in SQLite store)
+    (h1_dir / "director_staged.json").write_text(
+        json.dumps(
+            {
+                "status": "staged_ready",
+                "staged": True,
+                "poc_verified": True,
+                "program_handle": "anthropic",
+                "report_id": "draft-json-002",
+                "asset": "src/router.py",
+                "weakness_cwe": "CWE-918",
+                "severity_rating": "High",
+                "title": "SSRF via unvalidated webhook URL",
+                "vulnerability_information": "Verified SSRF allowing internal metadata access with full runtime trace.",
+                "impact": "Server-side request forgery against internal services.",
+                "poc_transcript": "PASS: 169.254.169.254 reachable via webhook callback",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. Duplicate staged JSON matching DB ticket ID (must be deduplicated)
+    (h1_dir / "dup_ticket.json").write_text(
+        json.dumps(
+            {
+                "status": "staged_ready",
+                "staged": True,
+                "poc_verified": True,
+                "program_handle": "anthropic",
+                "report_id": "draft-db-001",
+                "title": "Ticket Store Verified Finding",
+                "vulnerability_information": "Duplicate copy of DB ticket.",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 4. Blocked/unverified staged JSON (must be ignored)
+    (h1_dir / "blocked.json").write_text(
+        json.dumps(
+            {
+                "status": "blocked_quality_gate",
+                "staged": False,
+                "poc_verified": False,
+                "program_handle": "anthropic",
+                "report_id": "draft-blocked-003",
+                "title": "Blocked unverified finding",
+                "vulnerability_information": "Unverified",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_calls: List[Dict[str, Any]] = []
+
+    def _fake_stage_draft_via_api(self: Any, draft: HackerOneReportDraft, *, dry_run: bool = False, **kwargs: Any) -> Dict[str, Any]:
+        captured_calls.append(
+            {
+                "draft_id": draft.draft_id,
+                "program_handle": draft.program_handle,
+                "title": draft.title,
+                "dry_run": dry_run,
+            }
+        )
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "program_handle": draft.program_handle,
+            "draft_id": draft.draft_id,
+            "draft_url": f"https://hackerone.com/{draft.program_handle}/reports/new",
+        }
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "t.db"))
+    with patch.object(HackerOneApiClient, "stage_draft_via_api", _fake_stage_draft_via_api):
+        resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "post_ready_drafts",
+                    "arguments": {
+                        "delivery_mode": "api_draft",
+                        "dry_run": False,
+                        "output_dir": str(reports_dir),
+                    },
+                },
+            }
+        )
+
+    assert "error" not in resp
+    data = json.loads(resp["result"]["content"][0]["text"])
+    assert data["delivery_mode"] == "api_draft"
+    assert data["auto_submitted"] is False
+    assert data["submission_allowed"] is False
+    assert data["draft_only_hitl_enforced"] is True
+    assert data["staged_json_drafts_scanned"] == 3
+    assert data["staged_count"] == 2
+    assert data["draft_urls"] == ["https://hackerone.com/anthropic/reports/new"]
+    assert {c["draft_id"] for c in captured_calls} == {"draft-db-001", "draft-json-002"}
+    assert all(c["dry_run"] is False for c in captured_calls)
+
+    # Browser and live submit modes must unconditionally fail with PermissionError (Draft-Only HITL)
+    for bad_mode in ("browser", "live", "submit", "auto_submit"):
+        with pytest.raises(PermissionError, match="Draft-Only HITL"):
+            srv._execute_tool(
+                "post_ready_drafts",
+                {"delivery_mode": bad_mode, "dry_run": False, "output_dir": str(reports_dir)},
+            )
+
+
+def test_cli_scanners_and_mantis_honor_abliterated_model_and_disable_fusion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.cli_cmd_scanners import _resolve_cli_model_and_fusion
+    from engine.mantis_integrator import DEFAULT_ABLITERATED_MODEL, MantisIntegrator
+
+    ablit = "huihui_ai/foundation-sec-abliterated:8b"
+    monkeypatch.delenv("RFCHUNT_OLLAMA_MODEL", raising=False)
+    monkeypatch.delenv("RFCHUNT_DISABLE_FUSION", raising=False)
+
+    # 1. Explicit/passed --model with "abliterated" is honored instead of falling back to 12B
+    model1, fusion1 = _resolve_cli_model_and_fusion(
+        SimpleNamespace(model=ablit, mantis_model=None, no_llm=False),
+        DEFAULT_ABLITERATED_MODEL,
+    )
+    assert model1 == ablit
+    assert fusion1 is True
+
+    # 2. RFCHUNT_OLLAMA_MODEL is honored when --model is only the parser default (not explicit)
+    monkeypatch.setenv("RFCHUNT_OLLAMA_MODEL", ablit)
+    monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "1")
+    model2, fusion2 = _resolve_cli_model_and_fusion(
+        SimpleNamespace(
+            model=DEFAULT_ABLITERATED_MODEL,
+            mantis_model=None,
+            no_llm=False,
+            _explicit_cli_dests=set(),
+        ),
+        DEFAULT_ABLITERATED_MODEL,
+    )
+    assert model2 == ablit
+    assert fusion2 is False
+
+    # 3. --no-llm also disables fusion even when RFCHUNT_DISABLE_FUSION != "1"
+    monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "0")
+    model3, fusion3 = _resolve_cli_model_and_fusion(
+        SimpleNamespace(model="qwen2.5:7b", mantis_model=None, no_llm=True, _explicit_cli_dests={"model"}),
+        DEFAULT_ABLITERATED_MODEL,
+    )
+    assert model3 == "qwen2.5:7b"
+    assert fusion3 is False
+
+    # 4. MantisIntegrator honors RFCHUNT_DISABLE_FUSION=1 and RFCHUNT_OLLAMA_MODEL
+    monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "1")
+    monkeypatch.setenv("RFCHUNT_OLLAMA_MODEL", ablit)
+    mi = MantisIntegrator(reports_dir=str(tmp_path / "mantis_rep"), use_fusion=True, preferred_model=None)
+    assert mi.use_fusion is False
+    assert mi.preferred_model == ablit
+    assert mi.fusion_models == [ablit]
+
+
+def test_mcp_post_ready_drafts_caches_dedup_fetches_and_caps_max_drafts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.epistemic_state import EpistemicStatus
+    from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
+    from mcp_server import TerminatorMCPServer
+
+    reports_dir = tmp_path / "reports"
+    h1_dir = reports_dir / "hackerone"
+    h1_dir.mkdir(parents=True)
+    store = HackerOneTicketStore(db_path=h1_dir / "hackerone_tickets.db")
+
+    # Ticket missing markdown_path / empty body -> skipped cleanly without API call
+    store.upsert_draft(
+        HackerOneReportDraft(
+            draft_id="draft-missing-md",
+            fingerprint="fp_missing_md",
+            program_handle="anthropic",
+            submit_url="https://hackerone.com/anthropic/reports/new",
+            title="Ticket Without Markdown File",
+            weakness_cwe="CWE-20",
+            severity_rating="high",
+            asset_identifier="src/a.py",
+            evidence_lane="LANE_1_PROVEN",
+            poe_level=3,
+            epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+            poc_verified_runtime=True,
+            vulnerability_information="Placeholder",
+            impact="Placeholder",
+            source_rule_id="CWE-20",
+            source_scanner="deep_audit",
+            scope_match_status="in_scope",
+            markdown_path=str(h1_dir / "nonexistent.md"),
+        ),
+        state="ready_to_submit",
+        poc_verified_runtime=True,
+    )
+
+    # 1 intent-duplicate + 1 submitted-report-duplicate + 4 genuinely new drafts (total 6 valid)
+    titles = [
+        "Already Staged Intent Finding",
+        "Already Submitted Report Finding",
+        "New Finding Alpha",
+        "New Finding Beta",
+        "New Finding Gamma",
+        "New Finding Delta",
+    ]
+    for idx, t_str in enumerate(titles):
+        md_p = h1_dir / f"t_{idx}.md"
+        md_p.write_text(f"# {t_str}\n\nVerified PoC output {idx}.\n\n## Impact\n\nHigh impact.\n", encoding="utf-8")
+        store.upsert_draft(
+            HackerOneReportDraft(
+                draft_id=f"draft-cap-{idx}",
+                fingerprint=f"fp_cap_{idx}",
+                program_handle="anthropic",
+                submit_url="https://hackerone.com/anthropic/reports/new",
+                title=t_str,
+                weakness_cwe="CWE-287",
+                severity_rating="high",
+                asset_identifier=f"src/f{idx}.py",
+                evidence_lane="LANE_1_PROVEN",
+                poe_level=3,
+                epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+                poc_verified_runtime=True,
+                vulnerability_information=md_p.read_text(encoding="utf-8"),
+                impact="High impact.",
+                source_rule_id="CWE-287",
+                source_scanner="deep_audit",
+                scope_match_status="in_scope",
+                markdown_path=str(md_p),
+            ),
+            state="ready_to_submit",
+            poc_verified_runtime=True,
+        )
+
+    monkeypatch.setenv("HACKERONE_API_USERNAME", "researcher")
+    monkeypatch.setenv("HACKERONE_API_TOKEN", "tok_test_123")
+
+    intent_calls = 0
+    report_calls = 0
+    stage_calls: List[Dict[str, Any]] = []
+
+    def _fake_list_intents(self: Any, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
+        nonlocal intent_calls
+        intent_calls += 1
+        return [{"id": "9001", "title": "Already Staged Intent Finding"}]
+
+    def _fake_list_reports(self: Any, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
+        nonlocal report_calls
+        report_calls += 1
+        return [{"id": "777777", "title": "Already Submitted Report Finding"}]
+
+    def _fake_stage(
+        self: Any,
+        draft: HackerOneReportDraft,
+        *,
+        check_duplicates: bool = True,
+        dry_run: bool = False,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        stage_calls.append(
+            {
+                "draft_id": draft.draft_id,
+                "title": draft.title,
+                "check_duplicates": check_duplicates,
+                "dry_run": dry_run,
+            }
+        )
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "program_handle": draft.program_handle,
+            "draft_id": draft.draft_id,
+            "draft_url": f"https://hackerone.com/{draft.program_handle}/reports/new",
+        }
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "t.db"))
+    with (
+        patch.object(HackerOneApiClient, "list_report_intents", _fake_list_intents),
+        patch.object(HackerOneApiClient, "list_my_reports", _fake_list_reports),
+        patch.object(HackerOneApiClient, "stage_draft_via_api", _fake_stage),
+    ):
+        resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "post_ready_drafts",
+                    "arguments": {
+                        "delivery_mode": "api_draft",
+                        "dry_run": False,
+                        "max_drafts": 2,
+                        "output_dir": str(reports_dir),
+                    },
+                },
+            }
+        )
+
+    assert "error" not in resp
+    data = json.loads(resp["result"]["content"][0]["text"])
+    assert intent_calls == 1
+    assert report_calls == 1
+    assert data["max_drafts"] == 2
+    assert len(stage_calls) == 2
+    assert all(c["check_duplicates"] is False for c in stage_calls)
+    assert data["delivery_mode"] == "api_draft"
+    assert data["auto_submitted"] is False
+    assert data["submission_allowed"] is False
+
+
+def test_fusion_arbiter_and_cmd_all_lock_to_single_8b_model_without_12b_30b_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.cli_cmd_scanners import _resolve_cli_model_and_fusion, cmd_all
+    from engine.cli_parser import parse_swarm_arguments
+    from engine.mantis_integrator import DEFAULT_ABLITERATED_MODEL, MantisThreatModeler
+    from fusion_engine import FusionArbiter
+
+    ablit = "huihui_ai/foundation-sec-abliterated:8b"
+    monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "1")
+    monkeypatch.setenv("RFCHUNT_OLLAMA_MODEL", ablit)
+
+    # 1. Parsed CLI args with --model huihui_ai/foundation-sec-abliterated:8b must NOT be hijacked by --mantis-model default
+    parsed = parse_swarm_arguments(
+        ["--all", "--ensemble", "--model", ablit, "--quorum", "1", "--swarm-workers", "1", str(tmp_path)]
+    )
+    assert parsed.mantis_model == DEFAULT_ABLITERATED_MODEL
+    resolved_model, resolved_fusion = _resolve_cli_model_and_fusion(parsed, DEFAULT_ABLITERATED_MODEL)
+    assert resolved_model == ablit
+    assert resolved_fusion is False
+
+    # 2. FusionArbiter locks strictly to [ablit] even when 12B/30B tags exist in Ollama and preferred_model=None/12B
+    with (
+        patch.object(
+            FusionArbiter,
+            "_fetch_available_tags",
+            return_value=[
+                "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M",
+                "huihui_ai/glm-4.7-flash-abliterated:latest",
+                ablit,
+            ],
+        ),
+        patch("fusion_engine.FusionArbiter._get_free_memory_gb", return_value=32.0),
+        patch("fusion_engine.FusionArbiter._get_free_vram_mb", return_value=0.0),
+    ):
+        arb = FusionArbiter(preferred_model=DEFAULT_ABLITERATED_MODEL, quiet=True, force_ollama=True)
+    assert arb.panel_models == [ablit]
+    assert arb.specialist_models == [ablit]
+    assert arb.gemma_model == ablit
+    assert arb.sec_model == ablit
+    assert arb.arbiter_model == ablit
+
+    # 3. MantisThreatModeler also locks fusion_models strictly to [ablit]
+    tm = MantisThreatModeler()
+    assert tm.fusion_models == [ablit]
+
+    # 4. cmd_all forwards preferred_model=ablit, use_fusion=False, and ensemble model=ablit
+    captured_unified: Dict[str, Any] = {}
+    captured_ens: Dict[str, Any] = {}
+
+    def _fake_unified(**kwargs: Any) -> Dict[str, Any]:
+        captured_unified.update(kwargs)
+        return {
+            "target_path": str(tmp_path),
+            "mode": "local",
+            "elapsed_sec": 0.1,
+            "fusion_enabled": kwargs.get("use_fusion"),
+            "fusion_models": [kwargs.get("preferred_model")],
+            "total_aggregated_findings": 0,
+            "severity_counts": {},
+            "findings": [],
+            "report_files": {"combined_json": str(tmp_path / "reports" / "combined.json")},
+        }
+
+    class _FakeEnsOrch:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_ens.update(kwargs)
+            self.lean_dir = tmp_path
+            self.last_telemetry = {}
+
+        @staticmethod
+        def run_exhaustive_local_engines(*args: Any, **kwargs: Any) -> tuple:
+            captured_ens["local_engines_model"] = kwargs.get("model")
+            return [], {}
+
+        def run(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                to_dict=lambda: {"status": "ok", "clusters": [], "report_files": {}},
+                clusters=[],
+                counts_by_disposition={},
+                report_files={},
+            )
+
+    (tmp_path / "reports").mkdir(parents=True, exist_ok=True)
+    parsed_cmd = parse_swarm_arguments(
+        [
+            "--all",
+            "--ensemble",
+            "--model",
+            ablit,
+            "--quorum",
+            "1",
+            "--output-dir",
+            str(tmp_path / "reports"),
+            "--db",
+            str(tmp_path / "t.db"),
+            str(tmp_path),
+        ]
+    )
+    with (
+        patch("engine.mantis_integrator.run_unified_all_scans", _fake_unified),
+        patch("engine.ensemble_orchestrator.EnsembleOrchestrator", _FakeEnsOrch),
+    ):
+        cmd_all(parsed_cmd)
+
+    assert captured_unified["preferred_model"] == ablit
+    assert captured_unified["use_fusion"] is False
+    assert captured_ens["model"] == ablit
+    assert captured_ens["local_engines_model"] == ablit

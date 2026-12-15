@@ -2243,6 +2243,13 @@ class TerminatorMCPServer:
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "hackerone", "description": "Scan profile ('hackerone' or 'general')"},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
+                        "max_drafts": {
+                            "type": "integer",
+                            "default": 5,
+                            "minimum": 1,
+                            "maximum": 25,
+                            "description": "Maximum number of ready drafts to stage per cycle (clamped 1..25)",
+                        },
                     },
                 },
             },
@@ -2374,6 +2381,13 @@ class TerminatorMCPServer:
                         "cool_off_mode": {"type": "boolean", "default": False},
                         "output_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
+                        "max_drafts": {
+                            "type": "integer",
+                            "default": 5,
+                            "minimum": 1,
+                            "maximum": 25,
+                            "description": "Maximum number of ready drafts to stage per cycle (clamped 1..25)",
+                        },
                     },
                 },
             },
@@ -5867,7 +5881,13 @@ class TerminatorMCPServer:
 
         elif name == "post_ready_drafts":
             self._reject_shell_execution(args)
-            from engine.hackerone_porter import HackerOneApiClient, HackerOneReportDraft, HackerOneTicketStore
+            import hashlib
+            from engine.hackerone_porter import (
+                HACKERONE_SUBMITTED_TICKET_STATES,
+                HackerOneApiClient,
+                HackerOneReportDraft,
+                HackerOneTicketStore,
+            )
 
             programs = self._parse_str_list(args, "programs", None) or []
             requested_delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api_draft") or "api_draft").strip().lower()
@@ -5879,45 +5899,239 @@ class TerminatorMCPServer:
             # Unconditional code-level Draft-Only HITL lock: never submit live
             delivery_mode = "api_draft"
             dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            raw_max_drafts = args.get("max_drafts", 5)
+            if isinstance(raw_max_drafts, bool):
+                raise TypeError("max_drafts must be an integer, not bool.")
+            max_drafts = max(1, min(25, int(raw_max_drafts if raw_max_drafts is not None else 5)))
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             out_base = self._resolve_reports_base(out_dir)
 
             api_cli = HackerOneApiClient(workspace_root=Path(os.getcwd()))
+            existing_intents_by_title: Dict[str, Dict[str, Any]] = {}
+            existing_reports_by_title: Dict[str, Dict[str, Any]] = {}
+            if not dry_run and api_cli.has_credentials:
+                try:
+                    for existing in api_cli.list_report_intents(limit=50):
+                        ex_title = re.sub(r"\s+", " ", str(existing.get("title") or "").strip().lower())
+                        if ex_title and ex_title not in existing_intents_by_title:
+                            existing_intents_by_title[ex_title] = existing
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    for rep in api_cli.list_my_reports(limit=50):
+                        rep_title = re.sub(r"\s+", " ", str(rep.get("title") or "").strip().lower())
+                        if rep_title and rep_title not in existing_reports_by_title:
+                            existing_reports_by_title[rep_title] = rep
+                except Exception:  # noqa: BLE001
+                    pass
+
             store = HackerOneTicketStore(db_path=str(out_base / "hackerone" / "hackerone_tickets.db"))
             tickets = store.list_tickets(limit=100)
             prog_filter = {p.strip().lower() for p in programs if p.strip()}
-            staged_results = []
+            staged_results: List[Dict[str, Any]] = []
+            posted_count = 0
+            seen_draft_ids: Set[str] = set()
+            seen_titles: Set[Tuple[str, str]] = set()
+            blocked_states = set(HACKERONE_SUBMITTED_TICKET_STATES) | {
+                "do_not_submit",
+                "duplicate_risk_hold",
+                "informative_prevented",
+                "draft_saved_on_site",
+            }
+
+            def _dispatch_cached_stage(draft_obj: HackerOneReportDraft) -> Optional[Dict[str, Any]]:
+                nonlocal posted_count
+                norm_title = re.sub(r"\s+", " ", str(draft_obj.title or "").strip().lower())
+                if norm_title in existing_intents_by_title:
+                    existing = existing_intents_by_title[norm_title]
+                    return {
+                        "status": "skipped_duplicate_report_intent",
+                        "staged": True,
+                        "auto_submitted": False,
+                        "program_handle": draft_obj.program_handle,
+                        "draft_id": draft_obj.draft_id,
+                        "report_intent_id": existing.get("id"),
+                        "draft_url": f"https://hackerone.com/{draft_obj.program_handle}/reports/new",
+                    }
+                if norm_title in existing_reports_by_title:
+                    rep = existing_reports_by_title[norm_title]
+                    return {
+                        "status": "skipped_duplicate_submitted_report",
+                        "staged": False,
+                        "auto_submitted": False,
+                        "program_handle": draft_obj.program_handle,
+                        "draft_id": draft_obj.draft_id,
+                        "matched_report_id": rep.get("id"),
+                        "report_url": f"https://hackerone.com/reports/{rep.get('id')}",
+                    }
+                if posted_count >= max_drafts:
+                    return None
+                res_one = api_cli.stage_draft_via_api(
+                    draft_obj,
+                    check_duplicates=False,
+                    dry_run=dry_run,
+                )
+                posted_count += 1
+                if isinstance(res_one, dict):
+                    res_one["auto_submitted"] = False
+                return res_one
+
             for t in tickets:
                 p_handle = str(t.get("program_handle") or "").strip().lower()
+                st = str(t.get("state") or "").strip().lower()
+                t_draft_id = str(t.get("draft_id") or "").strip()
+                t_title = str(t.get("title") or "").strip()
+                if st in blocked_states:
+                    if t_draft_id:
+                        seen_draft_ids.add(t_draft_id)
+                    if p_handle and t_title:
+                        seen_titles.add((p_handle, re.sub(r"\s+", " ", t_title.lower())))
+                    continue
                 if prog_filter and p_handle not in prog_filter:
                     continue
-                st = str(t.get("state") or "").strip().lower()
                 if st not in ("draft_local", "ready_to_submit", "queued_cooldown", "held_cool_off"):
                     continue
-                md_path = Path(str(t.get("markdown_path") or ""))
-                body_text = md_path.read_text(encoding="utf-8", errors="replace") if md_path.is_file() else ""
+                if posted_count >= max_drafts:
+                    break
+                raw_md = str(t.get("markdown_path") or t.get("local_markdown_path") or "").strip()
+                md_path = Path(raw_md) if raw_md else None
+                body_text = (
+                    md_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if (md_path is not None and md_path.is_file())
+                    else ""
+                )
+                impact_text = ""
+                if not body_text and t.get("bundle_path"):
+                    bp = Path(str(t.get("bundle_path") or ""))
+                    if bp.is_file() and bp.suffix.lower() == ".json":
+                        try:
+                            bdata = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(bdata, dict):
+                                body_text = str(bdata.get("vulnerability_information") or "").strip()
+                                impact_text = str(bdata.get("impact") or "").strip()
+                                b_tx = str(bdata.get("poc_transcript") or "").strip()
+                                if b_tx and b_tx not in body_text:
+                                    body_text = f"{body_text}\n\n## Proof of Concept Transcript\n\n{b_tx}"
+                        except Exception:  # noqa: BLE001, S110
+                            pass
                 if not body_text:
                     continue
+                eff_title = t_title or (md_path.stem if md_path is not None else "") or t_draft_id
+                if t_draft_id:
+                    seen_draft_ids.add(t_draft_id)
+                if p_handle and eff_title:
+                    seen_titles.add((p_handle, re.sub(r"\s+", " ", eff_title.lower())))
                 draft_obj = HackerOneReportDraft(
-                    draft_id=str(t.get("draft_id") or ""),
+                    draft_id=t_draft_id,
                     fingerprint=str(t.get("fingerprint") or ""),
                     program_handle=p_handle,
                     submit_url=f"https://hackerone.com/{p_handle}/reports/new",
-                    title=str(t.get("title") or md_path.stem),
+                    title=eff_title,
                     weakness_cwe=str(t.get("weakness_cwe") or "CWE-20"),
-                    severity_rating=str(t.get("severity") or "high").lower(),
+                    severity_rating=str(t.get("severity") or t.get("severity_rating") or "high").strip().lower(),
                     asset_identifier=str(t.get("asset_identifier") or ""),
                     evidence_lane=str(t.get("evidence_lane") or "LANE_2_CORROBORATED"),
                     poe_level=int(t.get("poe_level") or 2),
+                    epistemic_status=str(
+                        t.get("epistemic_status")
+                        or ("PROVEN_RUNTIME" if t.get("poc_verified_runtime") else "PROVEN_STATIC_INVARIANT")
+                    ),
+                    poc_verified_runtime=bool(t.get("poc_verified_runtime", False)),
                     vulnerability_information=body_text,
-                    impact="",
+                    impact=impact_text,
                     source_rule_id=str(t.get("source_rule_id") or ""),
                     source_scanner=str(t.get("source_scanner") or ""),
                     scope_match_status="in_scope",
-                    markdown_path=str(md_path),
+                    markdown_path=str(md_path) if md_path is not None else "",
                 )
-                res_one = api_cli.stage_draft_via_api(draft_obj, dry_run=dry_run)
-                staged_results.append(res_one)
+                res_one = _dispatch_cached_stage(draft_obj)
+                if res_one is not None:
+                    staged_results.append(res_one)
+
+            staged_json_drafts_scanned = 0
+            h1_dir = out_base / "hackerone"
+            if h1_dir.is_dir():
+                for jp in sorted(h1_dir.glob("*.json")):
+                    if posted_count >= max_drafts:
+                        break
+                    staged_json_drafts_scanned += 1
+                    try:
+                        raw = json.loads(jp.read_text(encoding="utf-8", errors="replace"))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    if raw.get("poc_verified") is not True:
+                        continue
+                    status_val = str(raw.get("status") or "").strip().lower()
+                    if status_val.startswith("blocked") or raw.get("staged") is False:
+                        continue
+                    if raw.get("quality_gate_issues"):
+                        continue
+                    if not (raw.get("staged") is True or status_val == "staged_ready" or not status_val):
+                        continue
+                    p_handle = str(raw.get("program_handle") or "").strip().lower()
+                    title_str = str(raw.get("title") or "").strip()
+                    vuln_str = str(raw.get("vulnerability_information") or "").strip()
+                    if not p_handle or not title_str or not vuln_str:
+                        continue
+                    if prog_filter and p_handle not in prog_filter:
+                        continue
+                    draft_id = str(raw.get("report_id") or raw.get("draft_id") or jp.stem).strip()
+                    norm_title = re.sub(r"\s+", " ", title_str.lower())
+                    if (draft_id and draft_id in seen_draft_ids) or (p_handle, norm_title) in seen_titles:
+                        continue
+                    if draft_id:
+                        seen_draft_ids.add(draft_id)
+                    seen_titles.add((p_handle, norm_title))
+                    impact_str = str(raw.get("impact") or "").strip()
+                    tx_str = str(raw.get("poc_transcript") or "").strip()
+                    full_vuln = vuln_str
+                    if tx_str and tx_str not in full_vuln:
+                        full_vuln = f"{full_vuln.rstrip()}\n\n## Proof of Concept Transcript\n\n{tx_str}"
+                    sev_norm = str(raw.get("severity_rating") or raw.get("severity") or "high").strip().lower()
+                    weakness_cwe = str(raw.get("weakness_cwe") or "CWE-20").strip() or "CWE-20"
+                    asset_id = str(raw.get("asset") or raw.get("asset_identifier") or "").strip()
+                    md_file = str(raw.get("markdown_path") or "").strip()
+                    if not md_file and jp.with_suffix(".md").is_file():
+                        md_file = str(jp.with_suffix(".md"))
+                    draft_obj = HackerOneReportDraft(
+                        draft_id=draft_id,
+                        fingerprint=str(
+                            raw.get("fingerprint")
+                            or hashlib.sha256(f"{p_handle}|{asset_id}|{title_str}".encode("utf-8")).hexdigest()[:24]
+                        ),
+                        program_handle=p_handle,
+                        submit_url=str(raw.get("submit_url") or f"https://hackerone.com/{p_handle}/reports/new"),
+                        title=title_str,
+                        weakness_cwe=weakness_cwe,
+                        severity_rating=sev_norm,
+                        asset_identifier=asset_id,
+                        evidence_lane=str(raw.get("evidence_lane") or "LANE_1_PROVEN"),
+                        poe_level=int(raw.get("poe_level") or 3),
+                        epistemic_status="PROVEN_RUNTIME",
+                        poc_verified_runtime=True,
+                        vulnerability_information=full_vuln,
+                        impact=impact_str,
+                        source_rule_id=str(raw.get("source_rule_id") or weakness_cwe),
+                        source_scanner=str(raw.get("source_scanner") or "bb_stage_hackerone_draft"),
+                        scope_match_status=str(raw.get("scope_match_status") or "in_scope"),
+                        markdown_path=md_file,
+                    )
+                    res_one = _dispatch_cached_stage(draft_obj)
+                    if res_one is not None:
+                        staged_results.append(res_one)
+
+            draft_urls: List[str] = []
+            for r in staged_results:
+                if not isinstance(r, dict):
+                    continue
+                u = str(r.get("draft_url") or "").strip()
+                if not u and r.get("staged") and r.get("program_handle"):
+                    u = f"https://hackerone.com/{str(r['program_handle']).strip().lower()}/reports/new"
+                if u and u not in draft_urls:
+                    draft_urls.append(u)
+
             return self._attach_formal_papers(
                 {
                     "status": "completed",
@@ -5929,6 +6143,9 @@ class TerminatorMCPServer:
                     "auto_submitted": False,
                     "api_credentials_loaded": api_cli.has_credentials,
                     "staged_count": sum(1 for r in staged_results if r.get("staged")),
+                    "staged_json_drafts_scanned": staged_json_drafts_scanned,
+                    "max_drafts": max_drafts,
+                    "draft_urls": draft_urls,
                     "results": staged_results,
                 },
                 scan_profile="hackerone",
