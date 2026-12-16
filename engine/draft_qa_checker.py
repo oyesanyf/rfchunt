@@ -93,6 +93,32 @@ PROGRAM_SUBMISSION_REQUIREMENTS: Dict[str, Dict[str, Any]] = {
         "external_links_forbidden_for_poc": True,
         "requires_runtime_trace": False,
         "signal_gate": 1.0,
+        "min_bounty_severity": "high",
+        "requires_affected_version": True,
+        "bounty_eligible_oss_repos": frozenset(
+            {
+                "vercel/next.js",
+                "nuxt/nuxt",
+                "vercel/swr",
+                "sveltejs/svelte",
+                "vercel/turborepo",
+                "vercel/ai",
+                "vercel/vercel",
+                "vercel/workflow",
+                "vercel/flags",
+                "nitrojs/nitro",
+                "better-auth/better-auth",
+                "vercel-labs/agent-skills",
+                "vercel-labs/skills",
+                "vercel/eve",
+                "vercel/chat",
+                "vercel/ms",
+                "sveltejs/kit",
+            }
+        ),
+        "no_bounty_oss_repos": ("vercel/async-sema",),
+        "no_bounty_oss_orgs": ("vercel", "vercel-labs", "nuxt", "nitrojs", "sveltejs"),
+        "policy_effective_utc": "2026-12-17T00:00:00Z",
         "reason": (
             "Vercel open-source reports require a directly uploaded verification archive "
             "(.zip, .tar.gz, .rar, .7z); external links are rejected and auto-moved to Needs More Info."
@@ -143,11 +169,30 @@ def _is_valid_archive_attachment(item: Union[str, Path]) -> bool:
         return False
 
 
+def _normalize_oss_repo_slug(repo: str) -> str:
+    """Normalize a GitHub repository URL or `owner/repo` reference to lowercase `owner/repo`."""
+    raw = str(repo or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r"(?:https?://)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", raw, re.IGNORECASE)
+    slug = m.group(1) if m else raw
+    slug = slug.strip().strip("/").lower()
+    if slug.endswith(".git"):
+        slug = slug[:-4]
+    parts = [p for p in slug.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return slug
+
+
 def check_program_submission_requirements(
     program: str,
     *,
     attachments: Optional[Sequence[Union[str, Path]]] = None,
     has_runtime_trace: Optional[bool] = None,
+    severity: Optional[str] = None,
+    repo: Optional[str] = None,
+    is_platform: bool = False,
 ) -> List[QADefect]:
     """Check program-specific mandatory HackerOne submission prerequisites."""
     key = normalize_program_handle(program)
@@ -184,6 +229,40 @@ def check_program_submission_requirements(
                 sample=f"program={key}",
             )
         )
+    if req.get("min_bounty_severity") == "high" and not is_platform and severity is not None:
+        sev_norm = str(severity).strip().lower()
+        if sev_norm and sev_norm not in ("high", "critical"):
+            defects.append(
+                QADefect(
+                    code="QA_BELOW_MIN_BOUNTY_SEVERITY",
+                    severity="HIGH",
+                    message=(
+                        f"Program `{key}` OSS policy pays bounties only for High or Critical findings "
+                        f"(got severity `{severity}`; Low/Medium are accepted with $0 bounty)."
+                    ),
+                    auto_fixable=False,
+                    sample=f"program={key},severity={sev_norm}",
+                )
+            )
+    if repo is not None and str(repo).strip() and not is_platform:
+        slug = _normalize_oss_repo_slug(repo)
+        eligible_repos = {str(r).lower() for r in (req.get("bounty_eligible_oss_repos") or ())}
+        no_bounty_repos = {str(r).lower() for r in (req.get("no_bounty_oss_repos") or ())}
+        no_bounty_orgs = {str(o).lower() for o in (req.get("no_bounty_oss_orgs") or ())}
+        owner = slug.split("/", 1)[0] if "/" in slug else ""
+        if slug in no_bounty_repos or (owner in no_bounty_orgs and slug not in eligible_repos):
+            defects.append(
+                QADefect(
+                    code="QA_VERCEL_OSS_NO_BOUNTY_REPO",
+                    severity="HIGH",
+                    message=(
+                        f"Repository `{slug}` is not bounty-eligible under `{key}` OSS policy "
+                        "(excluded or unlisted org repository; accepted with $0 bounty)."
+                    ),
+                    auto_fixable=False,
+                    sample=f"program={key},repo={slug}",
+                )
+            )
     return defects
 
 _HTML_ENTITY_MAP: Dict[str, str] = {

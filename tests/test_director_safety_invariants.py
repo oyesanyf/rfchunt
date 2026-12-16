@@ -2488,3 +2488,78 @@ def test_planner_todolist_chain_index_and_worker_advance_parity(tmp_path: Path) 
         db.close()
 
 
+def test_vercel_dec_2026_oss_policy_catalog_qa_and_exclusions(tmp_path: Path) -> None:
+    from engine.async_blackboard_runtime import _DEFAULT_UNLOCK_REPOS, _infer_program_from_draft
+    from engine.cash_bounty_tuner import DEFAULT_VERIFIED_BOUNTY_PROGRAMS
+    from engine.draft_qa_checker import check_program_submission_requirements
+    from engine.ensemble_orchestrator import evaluate_vendor_threat_model
+
+    vercel_prog = next(p for p in DEFAULT_VERIFIED_BOUNTY_PROGRAMS if p["handle"] == "vercel")
+    assert len(vercel_prog["oss_tier1_repos"]) == 13
+    assert len(vercel_prog["oss_tier2_repos"]) == 4
+    assert len(vercel_prog["in_scope_repos"]) == 17
+    assert "https://github.com/vercel/workflow" in vercel_prog["oss_tier1_repos"]
+    assert "https://github.com/better-auth/better-auth" in vercel_prog["oss_tier1_repos"]
+    assert "https://github.com/vercel/async-sema" in vercel_prog["no_bounty_repos"]
+    assert "https://github.com/vercel/async-sema" not in vercel_prog["in_scope_repos"]
+    assert vercel_prog["min_bounty_severity"] == "high"
+    assert vercel_prog["signal_required"] == 1.0
+    assert vercel_prog["roe_tier"] == "in_scope_only_manual_verify"
+
+    assert len(_DEFAULT_UNLOCK_REPOS["vercel"]) == 17
+    assert "better-auth/better-auth" in _DEFAULT_UNLOCK_REPOS["vercel"]
+    assert "sveltejs/kit" in _DEFAULT_UNLOCK_REPOS["vercel"]
+    assert _infer_program_from_draft({"repo": "https://github.com/better-auth/better-auth"}, tmp_path / "d.md") == "vercel"
+
+    valid_zip = tmp_path / "poc.zip"
+    valid_zip.write_bytes(b"PK\x03\x04demo")
+
+    # Missing archive still triggers QA_MISSING_REQUIRED_ARCHIVE
+    assert any(d.code == "QA_MISSING_REQUIRED_ARCHIVE" for d in check_program_submission_requirements("vercel"))
+
+    # Severity floor: blocks low/medium for OSS, allows high/critical and is_platform=True
+    for low_sev in ("low", "medium"):
+        codes = [d.code for d in check_program_submission_requirements("vercel", attachments=[valid_zip], severity=low_sev)]
+        assert "QA_BELOW_MIN_BOUNTY_SEVERITY" in codes
+    for ok_sev in ("high", "critical"):
+        assert check_program_submission_requirements("vercel", attachments=[valid_zip], severity=ok_sev) == []
+    assert check_program_submission_requirements("vercel", attachments=[valid_zip], severity="medium", is_platform=True) == []
+
+    # Repo eligibility: blocks async-sema & unlisted vercel org repos; allows 17 Tier 1/2 repos
+    for bad_repo in ("https://github.com/vercel/async-sema", "vercel/unlisted-repo", "https://github.com/vercel-labs/experimental-foo"):
+        codes = [d.code for d in check_program_submission_requirements("vercel", attachments=[valid_zip], severity="high", repo=bad_repo)]
+        assert "QA_VERCEL_OSS_NO_BOUNTY_REPO" in codes
+    for good_repo in (
+        "https://github.com/better-auth/better-auth",
+        "vercel/workflow",
+        "https://github.com/vercel/eve",
+        "sveltejs/kit",
+    ):
+        assert check_program_submission_requirements("vercel", attachments=[valid_zip], severity="high", repo=good_repo) == []
+
+    # evaluate_vendor_threat_model vendor exclusion rules for Vercel
+    v_demo = evaluate_vendor_threat_model(title="Demo bug", summary="", file_path="packages/demo/app.ts", program="vercel")
+    assert not v_demo.passed
+    assert "VERCEL_NON_PRODUCTION_EXAMPLE_OR_TEST_CODE" in v_demo.matched_rules
+
+    v_ref = evaluate_vendor_threat_model(title="Reference bug", summary="", file_path="reference/sample.ts", program="vercel")
+    assert not v_ref.passed
+    assert "VERCEL_NON_PRODUCTION_EXAMPLE_OR_TEST_CODE" in v_ref.matched_rules
+
+    # Repo slug hyphenated with -demo (e.g. vercel-oss-demo/src/auth.py) must NOT false-positive as demo/
+    v_oss_repo = evaluate_vendor_threat_model(title="Auth bypass", summary="vercel-oss-demo", file_path="src/auth.py", program="vercel")
+    assert v_oss_repo.passed
+
+    v_sema = evaluate_vendor_threat_model(title="vercel/async-sema lock bug", summary="", file_path="index.ts", program="vercel")
+    assert not v_sema.passed
+    assert "VERCEL_NO_BOUNTY_REPO" in v_sema.matched_rules
+
+    v_sbx_client = evaluate_vendor_threat_model(title="@vercel/sandbox SDK CLI client flag", summary="", file_path="cli.ts", program="vercel")
+    assert not v_sbx_client.passed
+    assert "VERCEL_SANDBOX_CLIENT_EXCLUDED" in v_sbx_client.matched_rules
+
+    v_sbx_cp = evaluate_vendor_threat_model(title="@vercel/sandbox server-side control plane auth bypass", summary="", file_path="api.ts", program="vercel")
+    assert v_sbx_cp.passed
+    assert "VERCEL_SANDBOX_CLIENT_EXCLUDED" not in v_sbx_cp.matched_rules
+
+

@@ -5196,10 +5196,26 @@ def evaluate_vendor_threat_model(
             )
 
     elif prog == "vercel":
-        if any(k in blob for k in ("examples/", "/examples/", "test/", "__tests__/", "fixtures/", "hygiene_only")):
+        if (
+            "hygiene_only" in blob
+            or re.search(
+                r"(?:^|[\s/\\])(?:examples|demo|reference|test|__tests__|fixtures)[/\\]",
+                blob,
+            )
+        ):
             matched_rules.append("VERCEL_NON_PRODUCTION_EXAMPLE_OR_TEST_CODE")
             reasons.append(
-                "Vercel OSS policy excludes findings solely in example, test, or fixture code."
+                "Vercel OSS policy excludes findings solely in example, demo, reference, test, or fixture code."
+            )
+        if "vercel/async-sema" in blob:
+            matched_rules.append("VERCEL_NO_BOUNTY_REPO")
+            reasons.append(
+                "Vercel Dec 17 2026 policy removed `vercel/async-sema` from bounty eligibility."
+            )
+        if "@vercel/sandbox" in blob and not any(k in blob for k in ("control plane", "control-plane", "server-side", "server side")):
+            matched_rules.append("VERCEL_SANDBOX_CLIENT_EXCLUDED")
+            reasons.append(
+                "Vercel Sandbox policy excludes `@vercel/sandbox` SDK and CLI client code; only the server-side sandbox control plane API is in scope."
             )
 
     elif prog == "cloudflare":

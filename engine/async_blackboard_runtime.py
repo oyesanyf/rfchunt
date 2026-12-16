@@ -91,7 +91,25 @@ _SDK_DIR_ALIASES: dict[str, tuple[str, ...]] = {
 
 _DEFAULT_UNLOCK_REPOS: dict[str, tuple[str, ...]] = {
     "shopify": ("Shopify/shopify-app-js", "Shopify/function-runner", "Shopify/hydrogen"),
-    "vercel": ("vercel/next.js", "vercel/vercel"),
+    "vercel": (
+        "vercel/next.js",
+        "vercel/vercel",
+        "better-auth/better-auth",
+        "vercel/workflow",
+        "vercel/ai",
+        "nuxt/nuxt",
+        "vercel/swr",
+        "sveltejs/svelte",
+        "vercel/turborepo",
+        "vercel/flags",
+        "nitrojs/nitro",
+        "vercel-labs/agent-skills",
+        "vercel-labs/skills",
+        "vercel/eve",
+        "vercel/chat",
+        "vercel/ms",
+        "sveltejs/kit",
+    ),
     "cloudflare": ("cloudflare/pingora", "cloudflare/workers-sdk"),
     "anthropic": ("anthropics/sandbox-runtime", "anthropics/claude-code"),
 }
@@ -1966,7 +1984,18 @@ def _infer_program_from_draft(raw: dict[str, Any], file_path: Path) -> str:
     ).lower()
     if "shopify" in blob:
         return "shopify"
-    if "vercel" in blob or "next.js" in blob:
+    if any(
+        tok in blob
+        for tok in (
+            "vercel",
+            "next.js",
+            "better-auth/better-auth",
+            "sveltejs/kit",
+            "sveltejs/svelte",
+            "nuxt/nuxt",
+            "nitrojs/nitro",
+        )
+    ):
         return "vercel"
     if "cloudflare" in blob or "pingora" in blob:
         return "cloudflare"
