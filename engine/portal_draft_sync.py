@@ -66,6 +66,12 @@ from engine.lean_formal_verifier import (
 )
 
 PORTAL_DRAFTS_URL = f"{HACKERONE_BASE_URL}/bugs?view=draft&substates[]=editing"
+PORTAL_DRAFTS_FETCH_URL = (
+    f"{HACKERONE_BASE_URL}/bugs?subject=user&report_id=0&view=draft"
+    "&substates%5B%5D=editing&reported_to_team=&text_query="
+    "&program_states%5B%5D=2&program_states%5B%5D=3&program_states%5B%5D=4&program_states%5B%5D=5"
+    "&sort_type=latest_activity&sort_direction=descending&limit=25&page=1"
+)
 PORTAL_BUGS_JSON_PATH = "/bugs.json?subject=user&report_id=0&view=draft&substates[]=editing&limit=100&page=1"
 MAX_VERIF_ZIP_BYTES = 10 * 1024 * 1024
 
@@ -2551,12 +2557,51 @@ def _inspect_hitl_gate(page: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _strip_hai_sidebar_text(body_text: str) -> str:
+    """Truncates HackerOne's right-hand `Hai for Hackers` sidebar before polling or row parsing."""
+    raw = str(body_text or "")
+    if not raw:
+        return ""
+    return re.split(r"\bHai\s+for\s+Hackers\b", raw, maxsplit=1, flags=re.IGNORECASE)[0]
+
+
+def _is_hai_sidebar_report_link(link_el: Any, text: str) -> bool:
+    """Returns True if an `a[href*='/reports/']` element belongs to the `Hai for Hackers` sidebar."""
+    txt = str(text or "").strip()
+    if re.match(r"^Report\s+#\d+$", txt, re.IGNORECASE):
+        return True
+    try:
+        if callable(getattr(link_el, "evaluate", None)):
+            return bool(
+                link_el.evaluate(
+                    """el => {
+                        let cur = el.parentElement;
+                        while (cur && cur.tagName !== 'BODY' && cur.tagName !== 'MAIN') {
+                            const t = (cur.innerText || cur.textContent || '');
+                            if (/\\bHai\\s+for\\s+Hackers\\b/i.test(t) && !/\\bNo reports found\\b/i.test(t)) {
+                                if (!/\\bTo:\\s*[A-Za-z0-9]/i.test(t)) {
+                                    return true;
+                                }
+                                break;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        return false;
+                    }"""
+                )
+            )
+    except Exception:
+        pass
+    return False
+
+
 def _parse_portal_drafts_from_body_text(body_text: str) -> List[Dict[str, Any]]:
     """
     Parses HackerOne `More -> Draft` inbox rows from rendered `body.innerText`, e.g.:
       `less than a minute ago\\n#4315273\\nPath Traversal in CatalogLocalFileAdapter...\\nTo: IBM`
     """
-    lines = [ln.strip() for ln in str(body_text or "").splitlines() if ln.strip()]
+    clean_body = _strip_hai_sidebar_text(body_text)
+    lines = [ln.strip() for ln in clean_body.splitlines() if ln.strip()]
     parsed: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
     ts_rx = re.compile(
@@ -2632,7 +2677,11 @@ def _fetch_live_portal_drafts(
     Fetches live portal drafts (`More -> Draft`, `substates[]=editing`) from the
     authenticated Chrome CDP session via `/bugs.json` + DOM/text-row fallback.
     """
-    drafts_url = validate_hackerone_url(PORTAL_DRAFTS_URL)
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    drafts_url = validate_hackerone_url(PORTAL_DRAFTS_FETCH_URL)
     page.goto(drafts_url, wait_until="domcontentloaded", timeout=30000)
     try:
         page.wait_for_timeout(1200)
@@ -2646,30 +2695,39 @@ def _fetch_live_portal_drafts(
     exp_id_clean = str(expected_id or "").strip()
     exp_title_clean = _norm_title_for_match(expected_title)
     body_text = ""
-    for _ in range(25):
+    clean_body_text = ""
+    for _ in range(30):
         try:
             body_text = str(page.locator("body").first.inner_text() or "")
         except Exception:
             body_text = ""
-        low_bt = body_text.lower()
+        clean_body_text = _strip_hai_sidebar_text(body_text)
+        low_bt = clean_body_text.lower()
         has_links = False
         try:
-            has_links = int(page.locator('a[href*="/reports/"]').count()) > 0
+            links_loc = page.locator('a[href*="/reports/"]')
+            lcnt = min(int(links_loc.count()), 50)
+            for lidx in range(lcnt):
+                link_el = links_loc.nth(lidx)
+                ltxt = str(link_el.inner_text() or "").strip()
+                if ltxt and not _is_hai_sidebar_report_link(link_el, ltxt):
+                    has_links = True
+                    break
         except Exception:
             has_links = False
         if exp_id_clean or exp_title_clean:
             found_expected = False
-            if exp_id_clean and (f"#{exp_id_clean}" in body_text or re.search(rf"\b{re.escape(exp_id_clean)}\b", body_text)):
+            if exp_id_clean and (f"#{exp_id_clean}" in clean_body_text or re.search(rf"\b{re.escape(exp_id_clean)}\b", clean_body_text)):
                 found_expected = True
             if not found_expected and exp_title_clean:
                 if len(exp_title_clean) >= 25 and exp_title_clean[:40] in low_bt:
                     found_expected = True
-                elif any(_titles_match(exp_title_clean, str(r.get("title") or "")) for r in _parse_portal_drafts_from_body_text(body_text)):
+                elif any(_titles_match(exp_title_clean, str(r.get("title") or "")) for r in _parse_portal_drafts_from_body_text(clean_body_text)):
                     found_expected = True
             if found_expected or "no reports found" in low_bt:
                 break
         else:
-            if "no reports found" in low_bt or bool(re.search(r"#\d{5,}", body_text)) or has_links:
+            if "no reports found" in low_bt or bool(re.search(r"#\d{5,}", clean_body_text)) or has_links:
                 break
         try:
             page.wait_for_timeout(400)
@@ -2722,10 +2780,11 @@ def _fetch_live_portal_drafts(
             links = page.locator('a[href*="/reports/"]')
             cnt = min(int(links.count()), 100)
             for idx in range(cnt):
-                href = str(links.nth(idx).get_attribute("href") or "")
+                link_el = links.nth(idx)
+                href = str(link_el.get_attribute("href") or "")
                 m_id = re.search(r"/reports/(\d+)", href)
-                txt = str(links.nth(idx).inner_text() or "").strip()
-                if m_id and txt:
+                txt = str(link_el.inner_text() or "").strip()
+                if m_id and txt and not _is_hai_sidebar_report_link(link_el, txt):
                     rid = m_id.group(1)
                     if rid in seen_ids:
                         continue
@@ -3613,6 +3672,7 @@ __all__ = [
     "BLOCKED_TICKET_STATES",
     "ELIGIBLE_TICKET_STATES",
     "PORTAL_BUGS_JSON_PATH",
+    "PORTAL_DRAFTS_FETCH_URL",
     "PORTAL_DRAFTS_URL",
     "collect_eligible_portal_draft_candidates",
     "save_portal_drafts_via_cdp",

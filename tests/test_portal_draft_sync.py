@@ -14,6 +14,7 @@ if str(RFCHUNT_ROOT) not in sys.path:
 from engine.hackerone_porter import HackerOneCampaign, HackerOneReportDraft, HackerOneTicketStore
 from engine.portal_draft_sync import (
     BLOCKED_508128_INTENT_ID,
+    PORTAL_DRAFTS_FETCH_URL,
     PORTAL_DRAFTS_URL,
     collect_eligible_portal_draft_candidates,
     save_portal_drafts_via_cdp,
@@ -154,6 +155,8 @@ class _FakePage:
     def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
         self.visited_urls.append(url)
         handler = self.routes.get(url)
+        if handler is None and url == PORTAL_DRAFTS_FETCH_URL:
+            handler = self.routes.get(PORTAL_DRAFTS_URL)
         if callable(handler):
             handler(self)
         elif isinstance(handler, dict):
@@ -1874,6 +1877,99 @@ def test_fetch_live_portal_drafts_text_row_fallback_and_dup_prevention(tmp_path:
     )
     assert len(col["candidates"]) == 1
     assert col["candidates"][0]["weakness_cwe"] == "CWE-918"
+
+
+def test_portal_drafts_fetch_url_and_hai_sidebar_strip_prevents_early_poll_exit() -> None:
+    from engine.hackerone_porter import validate_hackerone_url
+    from engine.portal_draft_sync import (
+        _fetch_live_portal_drafts,
+        _parse_portal_drafts_from_body_text,
+        _strip_hai_sidebar_text,
+    )
+
+    assert validate_hackerone_url(PORTAL_DRAFTS_FETCH_URL) == PORTAL_DRAFTS_FETCH_URL
+    assert "subject=user" in PORTAL_DRAFTS_FETCH_URL
+    for state_num in ("2", "3", "4", "5"):
+        assert (
+            f"program_states%5B%5D={state_num}" in PORTAL_DRAFTS_FETCH_URL
+            or f"program_states[]={state_num}" in PORTAL_DRAFTS_FETCH_URL
+        )
+
+    raw_with_hai = (
+        "Drafts\n"
+        "less than a minute ago\n"
+        "#4315308\n"
+        "SSRF in skill_catalog_mcp via unvalidated URL\n"
+        "To: IBM\n"
+        "hai for hackers\n"
+        "#9999999\n"
+        "Report #9999999\n"
+        "Phantom Hai summary\n"
+        "To: Phantom\n"
+    )
+    stripped = _strip_hai_sidebar_text(raw_with_hai)
+    assert "9999999" not in stripped
+    assert "#4315308" in stripped
+
+    parsed_rows = _parse_portal_drafts_from_body_text(raw_with_hai)
+    assert [r["id"] for r in parsed_rows] == ["4315308"]
+
+    class _PollingHaiPage(_FakePage):
+        def __init__(self) -> None:
+            super().__init__(routes={})
+            self.wait_calls: list[int] = []
+            self.bring_to_front_called = False
+
+        def bring_to_front(self) -> None:
+            self.bring_to_front_called = True
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
+            self.visited_urls.append(url)
+            self.url = url
+            # Initial render has ONLY the right-hand Hai sidebar with Report #9999999
+            self.body_text = (
+                "Drafts\n"
+                "Loading inbox...\n"
+                "Hai for Hackers\n"
+                "Ask Hai about:\n"
+                "Report #9999999\n"
+                "#9999999\n"
+                "Phantom Hai Sidebar Item\n"
+                "To: Phantom\n"
+            )
+            self.elements = {
+                'a[href*="/reports/"]': [
+                    {"href": "/reports/9999999", "text": "Report #9999999"},
+                ]
+            }
+
+        def wait_for_timeout(self, ms: int) -> None:
+            self.wait_calls.append(ms)
+            # Simulate real draft row hydrating on the 2nd 400ms poll cycle
+            if ms == 400 and self.wait_calls.count(400) == 2:
+                self.body_text = (
+                    "Drafts\n"
+                    "less than a minute ago\n"
+                    "#4315308\n"
+                    "SSRF in skill_catalog_mcp via unvalidated URL\n"
+                    "To: IBM\n"
+                    "Hai for Hackers\n"
+                    "Ask Hai about:\n"
+                    "Report #9999999\n"
+                    "#9999999\n"
+                    "Phantom Hai Sidebar Item\n"
+                    "To: Phantom\n"
+                )
+
+    page = _PollingHaiPage()
+    drafts, gate = _fetch_live_portal_drafts(page)
+    assert gate is None
+    assert page.bring_to_front_called is True
+    assert page.visited_urls == [PORTAL_DRAFTS_FETCH_URL]
+    assert page.wait_calls.count(400) >= 2
+    assert [d["id"] for d in drafts] == ["4315308"]
+    assert drafts[0]["program_handle"] == "ibm"
+    assert "9999999" not in {d["id"] for d in drafts}
 
 
 
