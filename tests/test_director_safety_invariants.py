@@ -2264,3 +2264,130 @@ def test_mcp_mantis_scan_all_parses_use_fusion_false_and_artex_rounds_zero(
         srv._execute_tool("mantis_scan_all", {"folder": str(repo_dir), "use_fusion": "false"})
 
 
+def test_mcp_run_ensemble_scan_forwards_embedded_llm_verify_and_codeql(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import engine.ensemble_orchestrator as ens_mod
+    from mcp_server import TerminatorMCPServer
+
+    repo_dir = tmp_path / "ens_repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    out_dir = repo_dir / "reports"
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "mcp_ens.db"), workspace_root=str(repo_dir))
+    tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+    props = tools["run_ensemble_scan"]["inputSchema"]["properties"]
+    assert props["embedded"]["default"] is False
+    assert props["enable_llm_verify"]["default"] is True
+    assert props["enable_codeql"]["default"] is True
+
+    captured_init: Dict[str, Any] = {}
+    captured_run: Dict[str, Any] = {}
+
+    class _FakeOrchestrator:
+        def __init__(self, *, reports_dir: Any = None, embedded: bool = False, enable_llm_verify: Any = None, **_kw: Any) -> None:
+            captured_init["reports_dir"] = reports_dir
+            captured_init["embedded"] = embedded
+            captured_init["enable_llm_verify"] = enable_llm_verify
+
+        def run_standalone(self, target_path: str, **kwargs: Any) -> Dict[str, Any]:
+            captured_run["target_path"] = target_path
+            captured_run.update(kwargs)
+            return {"status": "completed", "findings": [], "total_findings": 0}
+
+    monkeypatch.setattr(ens_mod, "EnsembleOrchestrator", _FakeOrchestrator)
+
+    srv._execute_tool(
+        "run_ensemble_scan",
+        {
+            "folder": str(repo_dir),
+            "output_dir": str(out_dir),
+            "embedded": True,
+            "enable_llm_verify": False,
+            "enable_codeql": False,
+        },
+    )
+    assert captured_init["embedded"] is True
+    assert captured_init["enable_llm_verify"] is False
+    assert captured_run["enable_codeql"] is False
+    assert captured_run["use_native_binaries"] is False
+
+    # Omitting flags preserves backwards-compatible defaults
+    captured_init.clear()
+    captured_run.clear()
+    srv._execute_tool(
+        "run_ensemble_scan",
+        {"folder": str(repo_dir), "output_dir": str(out_dir)},
+    )
+    assert captured_init["embedded"] is False
+    assert captured_init["enable_llm_verify"] is None
+    assert captured_run["enable_codeql"] is True
+    assert captured_run["use_native_binaries"] is None
+
+    with pytest.raises(ValueError):
+        srv._execute_tool("run_ensemble_scan", {"folder": str(repo_dir), "embedded": "true"})
+
+
+def test_cisco_defense_bridge_discovers_tools_bin_and_artex_chain_respects_use_fusion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import engine.cisco_defense_bridge as cisco_mod
+    import fusion_engine as fe_mod
+    from mcp_server import TerminatorMCPServer
+
+    # 1. CiscoDefenseBridge._find_scanner_binary resolves tools/bin & tools/cisco-scanner-venv/Scripts
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "engine").mkdir(parents=True)
+    (fake_repo / "tools" / "bin").mkdir(parents=True)
+    venv_dir = fake_repo / "tools" / "cisco-scanner-venv" / ("Scripts" if os.name == "nt" else "bin")
+    venv_dir.mkdir(parents=True)
+    ext = ".exe" if os.name == "nt" else ""
+    (fake_repo / "tools" / "bin" / f"mcp-scanner{ext}").write_text("", encoding="utf-8")
+    (venv_dir / f"skill-scanner{ext}").write_text("", encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cisco_mod, "__file__", str(fake_repo / "engine" / "cisco_defense_bridge.py"))
+        mcp_bin = cisco_mod.CiscoDefenseBridge._find_scanner_binary("mcp-scanner")
+        skill_bin = cisco_mod.CiscoDefenseBridge._find_scanner_binary("skill-scanner")
+        assert mcp_bin is not None and mcp_bin.resolve() == (fake_repo / "tools" / "bin" / f"mcp-scanner{ext}").resolve()
+        assert skill_bin is not None and skill_bin.resolve() == (venv_dir / f"skill-scanner{ext}").resolve()
+
+    # 2. artex_run_attack_chain schema has use_fusion=True default and honors use_fusion=False
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "mcp_artex_fusion.db"))
+    tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+    artex_props = tools["artex_run_attack_chain"]["inputSchema"]["properties"]
+    assert artex_props["use_fusion"]["type"] == "boolean"
+    assert artex_props["use_fusion"]["default"] is True
+
+    arbiter_calls: List[Dict[str, Any]] = []
+
+    class _FakeArbiter:
+        def __init__(self, **kwargs: Any) -> None:
+            arbiter_calls.append(dict(kwargs))
+
+    monkeypatch.setattr(fe_mod, "FusionArbiter", _FakeArbiter)
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+
+    res_no_fusion = srv._execute_tool(
+        "artex_run_attack_chain",
+        {"authorized": False, "hydrate_db": False, "rounds": 1, "use_fusion": False},
+    )
+    assert arbiter_calls == []
+    assert "chains" in res_no_fusion
+
+    res_def_fusion = srv._execute_tool(
+        "artex_run_attack_chain",
+        {"authorized": False, "hydrate_db": False, "rounds": 1},
+    )
+    assert len(arbiter_calls) == 1
+    assert "chains" in res_def_fusion
+
+    with pytest.raises(ValueError):
+        srv._execute_tool("artex_run_attack_chain", {"use_fusion": "false"})
+
+

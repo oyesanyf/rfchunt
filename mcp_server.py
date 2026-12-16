@@ -1037,6 +1037,9 @@ class TerminatorMCPServer:
                         "money_tools": {"type": "array", "items": {"type": "string"}},
                         "zap_intensity": {"type": "string", "enum": ["baseline", "passive", "full", "intense"], "default": "intense"},
                         "enable_compliance_map": {"type": "boolean", "default": True},
+                        "embedded": {"type": "boolean", "default": False, "description": "Use zero-subprocess embedded Python fallback adapters instead of slow external CLI binaries."},
+                        "enable_llm_verify": {"type": "boolean", "default": True, "description": "Enable optional LLM verification passes inside ensemble adapters."},
+                        "enable_codeql": {"type": "boolean", "default": True, "description": "Enable native CodeQL adapter when installed."},
                         "output_dir": {"type": "string", "default": "reports"},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general", "description": "Scan gating profile: 'general' (default) or 'hackerone'"},
                         "program_meta": {"type": "object", "description": "Optional HackerOne program metadata"},
@@ -1180,6 +1183,7 @@ class TerminatorMCPServer:
                         "artex_multiturn": {"type": "boolean", "default": False},
                         "max_intent_turns": {"type": "integer", "default": 0},
                         "max_intent_tokens": {"type": "integer", "default": 0},
+                        "use_fusion": {"type": "boolean", "default": True, "description": "Enable FusionArbiter LLM chaining (set false on CPU-only hosts for fast deterministic DB-hydrated chaining)."},
                         "approval_mode": {"type": "string", "enum": ["policy", "deny"], "default": "policy"},
                     },
                 },
@@ -3759,6 +3763,9 @@ class TerminatorMCPServer:
             money_tools = self._parse_str_list(args, "money_tools", None)
             zap_intensity = str(self._parse_strict_str(args, "zap_intensity", "intense") or "intense")
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
+            embedded_arg = bool(self._parse_strict_bool(args, "embedded", False))
+            enable_llm_verify_arg = self._parse_strict_bool(args, "enable_llm_verify", None)
+            enable_codeql_arg = bool(self._parse_strict_bool(args, "enable_codeql", True))
             from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
 
             raw_scan_profile = self._parse_strict_str(args, "scan_profile", None)
@@ -3772,11 +3779,16 @@ class TerminatorMCPServer:
                 policy_text=policy_text_arg,
             )
             with _suppress_stdout_to_stderr():
-                orch = EnsembleOrchestrator(reports_dir=reports_dir)
+                orch = EnsembleOrchestrator(
+                    reports_dir=reports_dir,
+                    embedded=embedded_arg,
+                    enable_llm_verify=enable_llm_verify_arg,
+                )
                 return orch.run_standalone(
                     resolved,
                     requested_tools=ensemble_tools,
                     enable_diff_review=enable_diff_review,
+                    enable_codeql=enable_codeql_arg,
                     enable_strix=enable_strix,
                     strix_mode=strix_mode,
                     enable_droid_llm_hunter=enable_dlh,
@@ -3785,6 +3797,7 @@ class TerminatorMCPServer:
                     authorized=authorized,
                     enable_compliance_map=enable_compliance_map,
                     auto_install=False,
+                    use_native_binaries=(False if embedded_arg else None),
                     scan_profile=eff_scan_profile,
                     program_meta=raw_program_meta,
                     policy_text=policy_text_arg,
@@ -3937,6 +3950,7 @@ class TerminatorMCPServer:
             t_port = self._parse_strict_int(args, "port", 8080, min_val=1, max_val=65535)
             use_tls = bool(self._parse_strict_bool(args, "use_tls", False))
             authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            use_fusion_arg = bool(self._parse_strict_bool(args, "use_fusion", True))
             rounds = int(self._parse_strict_int(args, "rounds", 2, min_val=1) or 2)
             budget_turns = int(self._parse_strict_int(args, "budget_turns", 0, min_val=0) or 0)
             multiturn = bool(
@@ -3984,7 +3998,7 @@ class TerminatorMCPServer:
                 authorized=authorized,
             )
             mcp_arbiter = None
-            if os.environ.get("RFCHUNT_OFFLINE") != "1":
+            if use_fusion_arg and os.environ.get("RFCHUNT_OFFLINE") != "1":
                 try:
                     from fusion_engine import FusionArbiter
                     mcp_arbiter = FusionArbiter(db=self.db, quiet=True)

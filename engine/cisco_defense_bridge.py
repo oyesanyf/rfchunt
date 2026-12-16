@@ -45,10 +45,19 @@ class CiscoDefenseBridge:
 
     @staticmethod
     def _find_scanner_binary(name: str) -> Optional[Path]:
-        """Locates the scanner CLI executable cross-platform across Python scripts, repo bin/, and PATH."""
+        """Locates the scanner CLI executable cross-platform across Python scripts, repo bin/, tools/, and PATH."""
         from engine.standalone_runtime import resolve_python_script_executable
 
-        return resolve_python_script_executable(name)
+        repo_root = Path(__file__).resolve().parent.parent
+        venv_bin = "Scripts" if os.name == "nt" else "bin"
+        return resolve_python_script_executable(
+            name,
+            repo_root=repo_root,
+            extra_dirs=[
+                repo_root / "tools" / "bin",
+                repo_root / "tools" / "cisco-scanner-venv" / venv_bin,
+            ],
+        )
 
     def is_mcp_scanner_available(self) -> bool:
         return self.mcp_scanner_bin is not None and self.mcp_scanner_bin.is_file()
