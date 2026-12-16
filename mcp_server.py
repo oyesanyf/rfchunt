@@ -960,7 +960,8 @@ class TerminatorMCPServer:
                             "enum": ["full", "fast", "threat-model", "scan", "reproduce", "patch"],
                             "default": "full",
                         },
-                        "artex_rounds": {"type": "integer", "default": 1},
+                        "use_fusion": {"type": "boolean", "default": True, "description": "Enable multi-model LLM fusion (set false on CPU-only hosts for fast deterministic scan)."},
+                        "artex_rounds": {"type": "integer", "default": 1, "minimum": 0},
                         "artex_url": {"type": "string", "description": "Optional headless BaaRai/ARTEX REST+SSE server URL (e.g. http://127.0.0.1:8787)"},
                         "artex_token": {"type": "string", "description": "Optional Bearer JWT token for headless ARTEX REST API"},
                         "artex_proxy": {"type": "string", "description": "Optional ARTEX recording MITM proxy URL (e.g. http://127.0.0.1:8788)"},
@@ -1107,7 +1108,8 @@ class TerminatorMCPServer:
                             "enum": ["full", "fast", "threat-model", "scan", "reproduce", "patch"],
                             "default": "full",
                         },
-                        "artex_rounds": {"type": "integer", "default": 1},
+                        "use_fusion": {"type": "boolean", "default": True, "description": "Enable multi-model LLM fusion (set false on CPU-only hosts for fast deterministic scan)."},
+                        "artex_rounds": {"type": "integer", "default": 1, "minimum": 0},
                         "artex_url": {"type": "string"},
                         "artex_token": {"type": "string"},
                         "artex_proxy": {"type": "string"},
@@ -1467,6 +1469,7 @@ class TerminatorMCPServer:
                             "enum": ["full", "fast", "threat-model", "scan", "reproduce", "patch"],
                             "default": "full",
                         },
+                        "use_fusion": {"type": "boolean", "default": True, "description": "Enable multi-model LLM fusion (set false on CPU-only hosts for fast deterministic scan)."},
                         "output_dir": {"type": "string", "default": "reports"},
                     },
                 },
@@ -3386,8 +3389,10 @@ class TerminatorMCPServer:
             artex_intent_tokens = int(self._parse_strict_int(args, "artex_intent_tokens", 0, min_val=0) or 0)
             depth = int(self._parse_strict_int(args, "depth", 30, min_val=1, max_val=100) or 30)
             mantis_mode = str(self._parse_strict_str(args, "mantis_mode", "full") or "full")
+            use_fusion_arg = bool(self._parse_strict_bool(args, "use_fusion", True))
             reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
-            artex_rounds = int(self._parse_strict_int(args, "artex_rounds", 1, min_val=1) or 1)
+            raw_artex_rounds = self._parse_strict_int(args, "artex_rounds", 1, min_val=0)
+            artex_rounds = 1 if raw_artex_rounds is None else int(raw_artex_rounds)
             artex_url = self._parse_strict_str(args, "artex_url", None)
             artex_token = self._parse_strict_str(args, "artex_token", None)
             artex_proxy = self._parse_strict_str(args, "artex_proxy", None)
@@ -3583,7 +3588,7 @@ class TerminatorMCPServer:
                     path=resolved_path,
                     depth=depth,
                     mantis_mode=mantis_mode,
-                    use_fusion=True,
+                    use_fusion=use_fusion_arg,
                     preferred_model=DEFAULT_ABLITERATED_MODEL,
                     db=self.db,
                     reports_dir=reports_dir,
@@ -3670,7 +3675,11 @@ class TerminatorMCPServer:
 
                         mcp_stride_out = Path(reports_dir) / "stride_threat_model"
                         stride_res = StrideThreatModeler(
-                            use_fusion=(os.environ.get("RFCHUNT_OFFLINE") != "1" and not bool(os.environ.get("CI"))),
+                            use_fusion=bool(
+                                use_fusion_arg
+                                and os.environ.get("RFCHUNT_OFFLINE") != "1"
+                                and not bool(os.environ.get("CI"))
+                            ),
                             embedded=False,
                         ).analyze_codebase(
                             local_stride_target,
@@ -4768,10 +4777,11 @@ class TerminatorMCPServer:
                 enforce_explicit_ws=self._has_explicit_output_confinement(args),
             )
 
+            use_fusion_arg = bool(self._parse_strict_bool(args, "use_fusion", True))
             integrator = MantisIntegrator(
                 db=self.db,
                 reports_dir=validated_out_dir,
-                use_fusion=True,
+                use_fusion=use_fusion_arg,
                 preferred_model=DEFAULT_ABLITERATED_MODEL,
             )
             return integrator.run_scan(

@@ -4971,6 +4971,7 @@ def run_unified_all_scans(
         paid_models_active = False
 
     # 0. Dynamic AI Model & Tool Provisioning BEFORE instantiating FusionArbiter / MantisIntegrator
+    is_fast_deterministic = (not enforced_fusion) and str(mantis_mode or "").strip().lower() == "fast"
     auto_install_enabled = (
         bool(auto_install_tools)
         if auto_install_tools is not None
@@ -4980,6 +4981,7 @@ def run_unified_all_scans(
         not offline_or_ci
         and auto_install_enabled
         and not _approval_deny
+        and not (auto_install_tools is None and is_fast_deterministic)
     )
     resolved_include_models = (
         False
@@ -4987,7 +4989,7 @@ def run_unified_all_scans(
         else (
             bool(include_models)
             if include_models is not None
-            else bool(should_provision)
+            else bool(should_provision and enforced_fusion)
         )
     )
     tools_provisioned: Dict[str, Any] = {}
@@ -5002,7 +5004,7 @@ def run_unified_all_scans(
                         requested_tools.append(ens_tid)
             if resolved_include_models and not paid_models_active:
                 requested_tools.extend(["ollama", "ollama_models"])
-            if os.name == "nt" or ext_scanners_active:
+            if (os.name == "nt" or ext_scanners_active) and not is_fast_deterministic:
                 requested_tools.append("raptor_docker")
             if run_httpx or enable_external_scanners is True:
                 requested_tools.append("httpx")
@@ -5072,7 +5074,7 @@ def run_unified_all_scans(
                     target_path=local_target_path if has_local else None,
                     prompt=str(preflight_prompt or ""),
                     target_host=clean_host if has_remote else None,
-                    live=bool(preflight_live) and (not offline_or_ci) and (not _approval_deny),
+                    live=bool(preflight_live) and (not offline_or_ci) and (not _approval_deny) and (not is_fast_deterministic),
                     enable_pqc=bool(preflight_pqc),
                     include_home_skills=(
                         bool(preflight_include_home_skills)
@@ -6788,8 +6790,32 @@ def run_unified_all_scans(
                                         response_body=str(f_item.get("description") or f_item.get("title") or ""),
                                     )
 
-                # Call with exact round_num keyword signature to preserve monkeypatch spy compatibility
-                cycle_res = artex.run_attack_chain_cycle(round_num=max(1, int(artex_rounds)))
+                if int(artex_rounds) <= 0:
+                    cycle_res = {
+                        "round": 0,
+                        "rounds_executed": 0,
+                        "task_id": shared_task_id,
+                        "total_assets": len(artex.asset_graph.nodes),
+                        "total_intents": len(artex.exploration_graph.nodes),
+                        "candidates_planned": 0,
+                        "exploits_verified": 0,
+                        "leads_recorded": 0,
+                        "multi_hop_chains_count": 0,
+                        "low_medium_chains_count": 0,
+                        "max_hop_count": 0,
+                        "goal_proven": False,
+                        "poe_breakdown": {},
+                        "todolist_summary": artex.todolist.summary(),
+                        "worker_traces_count": 0,
+                        "coverage": artex.compute_coverage_ledger(),
+                        "budget": artex.budget_ledger.snapshot(),
+                        "noise_stats": artex.noise_governor.get_stats(),
+                        "retest_results": [],
+                        "report_files": {},
+                    }
+                else:
+                    # Call with exact round_num keyword signature to preserve monkeypatch spy compatibility
+                    cycle_res = artex.run_attack_chain_cycle(round_num=max(1, int(artex_rounds)))
 
                 # Optional retest loop after chaining
                 retests_done: List[Any] = []

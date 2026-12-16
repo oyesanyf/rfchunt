@@ -2173,3 +2173,94 @@ def test_r1_portal_draft_tools_registered_and_enforce_hitl_and_loopback(tmp_path
     assert mcp_res["submission_allowed"] is False
     assert mcp_res["auto_submit_forbidden"] is True
 
+
+def test_mcp_mantis_scan_all_parses_use_fusion_false_and_artex_rounds_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import engine.mantis_integrator as mantis_mod
+    import engine.stride_threat_modeler as stride_mod
+    from mcp_server import TerminatorMCPServer
+
+    repo_dir = tmp_path / "target_repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    out_dir = repo_dir / "reports"
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "mcp_fusion.db"))
+    tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+    for tname in ("run_all_scans", "mantis_scan_all", "mantis_scan"):
+        props = tools[tname]["inputSchema"]["properties"]
+        assert "use_fusion" in props
+        assert props["use_fusion"]["type"] == "boolean"
+        assert props["use_fusion"]["default"] is True
+    assert tools["run_all_scans"]["inputSchema"]["properties"]["artex_rounds"].get("minimum") == 0
+    assert tools["mantis_scan_all"]["inputSchema"]["properties"]["artex_rounds"].get("minimum") == 0
+
+    captured_unified: Dict[str, Any] = {}
+    captured_stride_init: Dict[str, Any] = {}
+
+    def _fake_run_unified_all_scans(**kwargs: Any) -> Dict[str, Any]:
+        captured_unified.update(kwargs)
+        return {
+            "status": "completed",
+            "fusion_enabled": bool(kwargs.get("use_fusion")),
+            "artex_rounds": kwargs.get("artex_rounds"),
+            "findings": [],
+            "report_files": {},
+        }
+
+    class _FakeStride:
+        def __init__(self, *, use_fusion: bool = True, embedded: bool = False, **_kw: Any) -> None:
+            captured_stride_init["use_fusion"] = use_fusion
+            captured_stride_init["embedded"] = embedded
+
+        def analyze_codebase(self, *_a: Any, **_kw: Any) -> Dict[str, Any]:
+            return {"status": "completed", "report_files": {}}
+
+    monkeypatch.setattr(mantis_mod, "run_unified_all_scans", _fake_run_unified_all_scans)
+    monkeypatch.setattr(stride_mod, "StrideThreatModeler", _FakeStride)
+
+    res = srv._execute_tool(
+        "mantis_scan_all",
+        {
+            "folder": str(repo_dir),
+            "repo": str(repo_dir),
+            "output_dir": str(out_dir),
+            "mantis_mode": "fast",
+            "use_fusion": False,
+            "artex_rounds": 0,
+            "enable_ensemble": False,
+            "enable_external_scanners": False,
+            "enable_pqc_cbom": False,
+            "enable_har_hunt": False,
+            "enable_pe_audit": False,
+            "authorized": False,
+        },
+    )
+    assert res["fusion_enabled"] is False
+    assert captured_unified["use_fusion"] is False
+    assert captured_unified["artex_rounds"] == 0
+    assert captured_stride_init["use_fusion"] is False
+
+    # Omitting use_fusion preserves default True for backward compatibility
+    captured_unified.clear()
+    srv._execute_tool(
+        "run_all_scans",
+        {
+            "folder": str(repo_dir),
+            "output_dir": str(out_dir),
+            "enable_stride": False,
+        },
+    )
+    assert captured_unified["use_fusion"] is True
+    assert captured_unified["artex_rounds"] == 1
+
+    # Negative artex_rounds or non-bool use_fusion still fail strict validation
+    with pytest.raises(ValueError):
+        srv._execute_tool("mantis_scan_all", {"folder": str(repo_dir), "artex_rounds": -1})
+    with pytest.raises(ValueError):
+        srv._execute_tool("mantis_scan_all", {"folder": str(repo_dir), "use_fusion": "false"})
+
+
