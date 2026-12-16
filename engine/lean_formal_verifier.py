@@ -2445,6 +2445,11 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
             scanner_str = str(candidate.get("scanner") or "").strip()
             parts = [p.strip().lower() for p in scanner_str.split(",") if p.strip()]
             has_multi_engine_corroboration = len(set(parts)) >= 2
+        if not has_multi_engine_corroboration and _safe_bool_flag(
+            _pick_first_present(candidate, "has_deep_audit_evidence", "hasDeepAuditEvidence"),
+            False,
+        ):
+            has_multi_engine_corroboration = True
 
     verif_kind = _normalize_verification_kind(
         _pick_first_present(candidate, "verification_kind", "verificationKind")

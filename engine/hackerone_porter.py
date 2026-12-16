@@ -128,8 +128,11 @@ HACKERONE_SUBMITTED_TICKET_STATES = frozenset(
 
 _COOL_OFF_ENV_VARS: Tuple[str, ...] = ("RFCHUNT_HACKERONE_COOL_OFF", "HACKERONE_COOL_OFF")
 
-# Strict button label guards: on-site draft save may ONLY click explicit "Save draft" buttons, NEVER Submit
-HACKERONE_SAVE_DRAFT_BUTTON_RX = re.compile(r"\bsave(?:\s+as)?\s+draft\b", re.IGNORECASE)
+# Strict button label guards: on-site draft save may ONLY click explicit draft-save buttons, NEVER Submit
+HACKERONE_SAVE_DRAFT_BUTTON_RX = re.compile(
+    r"\b(?:save(?:\s+as)?|create|update)\s+draft\b",
+    re.IGNORECASE,
+)
 HACKERONE_SUBMIT_BUTTON_FORBIDDEN_RX = re.compile(
     r"\b(?:submit|publish|send\s+report|create\s+report|finalize\s+submission)\b",
     re.IGNORECASE,
@@ -140,7 +143,7 @@ HACKERONE_SUBMIT_REPORT_BUTTON_RX = re.compile(
     re.IGNORECASE,
 )
 HACKERONE_NON_SUBMIT_ACTION_RX = re.compile(
-    r"\b(?:save(?:\s+as)?\s+draft|delete|discard|cancel|close|remove|withdraw|back)\b",
+    r"\b(?:(?:save(?:\s+as)?|create|update)\s+draft|delete|discard|cancel|close|remove|withdraw|back)\b",
     re.IGNORECASE,
 )
 
@@ -2664,6 +2667,7 @@ def match_repo_or_url_to_structured_scope(
     github_url: str = "",
     asset_identifier: str = "",
     target_url: str = "",
+    program_handle: str = "",
 ) -> Optional[Dict[str, Any]]:
     """
     Deterministically matches a repository path, GitHub URL, asset identifier, or
@@ -2816,6 +2820,7 @@ def match_repo_or_url_to_structured_scope(
             is_ineligible_check
             and not ident_repo_urls
             and "/" not in ident_url_norm
+            and (sc.get("asset_type") == "SOURCE_CODE" or ident_url_norm in target_owners)
             and any(_token_in_text(owner, ident_low) for owner in target_owners)
         ):
             return (30, core_rank, bounty_rank)
@@ -2850,7 +2855,75 @@ def match_repo_or_url_to_structured_scope(
             best_rank = rank_tuple
             best_scope = dict(sc)
 
-    return best_scope
+    if best_scope is not None:
+        return best_scope
+
+    # 3. Umbrella `OTHER` scope fallback (e.g. IBM's `[10735] IBM Products`) ONLY when:
+    #    - `program_handle` is supplied,
+    #    - NO ineligible scope matched (checked fail-closed in Step 1 above),
+    #    - NO `SOURCE_CODE` or explicit git-hosting (`github.com/*`, etc.) scope exists on the program,
+    #    - The target repo org/product clearly belongs to `program_handle`.
+    clean_prog = str(program_handle or "").strip().lower()
+    prog_norm = re.sub(r"[^a-z0-9]", "", clean_prog)
+    if prog_norm:
+        has_source_code_or_git_scope = any(
+            sc.get("asset_type") == "SOURCE_CODE"
+            or bool(_SCOPE_GIT_URL_RX.search(sc.get("asset_identifier", "").lower()))
+            for sc in norm_scopes
+        )
+        if not has_source_code_or_git_scope:
+            owner_matches_prog = False
+            if target_owners:
+                for owner in target_owners:
+                    owner_norm = re.sub(r"[^a-z0-9]", "", owner)
+                    if not owner_norm:
+                        continue
+                    if (
+                        owner_norm == prog_norm
+                        or (len(prog_norm) >= 4 and owner_norm == f"{prog_norm}s")
+                        or (len(owner_norm) >= 4 and prog_norm == f"{owner_norm}s")
+                    ):
+                        owner_matches_prog = True
+                        break
+            else:
+                # Non-repo asset/host target clearly naming the program
+                if (asset_clean and _token_in_text(clean_prog, asset_clean)) or any(
+                    _token_in_text(clean_prog, h) for h in target_hosts
+                ):
+                    owner_matches_prog = True
+
+            if owner_matches_prog:
+                best_umbrella_rank: Optional[Tuple[int, int, int, int]] = None
+                best_umbrella: Optional[Dict[str, Any]] = None
+                for idx, sc in enumerate(norm_scopes):
+                    if sc["eligible_for_submission"] is not True or sc.get("asset_type") != "OTHER":
+                        continue
+                    ident_low = sc["asset_identifier"].lower()
+                    instr_low = sc["instruction"].lower()
+                    ident_norm = re.sub(r"[^a-z0-9]", "", ident_low)
+                    if not (
+                        _token_in_text(clean_prog, ident_low)
+                        or _token_in_text(clean_prog, instr_low)
+                        or (len(prog_norm) >= 3 and prog_norm in ident_norm)
+                    ):
+                        continue
+                    combined_meta = f"{ident_low} {instr_low}"
+                    if _NON_CORE_TAG_RX.search(combined_meta):
+                        core_rank = 2
+                    elif _CORE_TAG_RX.search(combined_meta):
+                        core_rank = 0
+                    else:
+                        core_rank = 1
+                    bounty_rank = 0 if sc.get("eligible_for_bounty") else 1
+                    prod_rank = 0 if "product" in ident_low else 1
+                    rank_tuple = (prod_rank, core_rank, bounty_rank, idx)
+                    if best_umbrella_rank is None or rank_tuple < best_umbrella_rank:
+                        best_umbrella_rank = rank_tuple
+                        best_umbrella = dict(sc)
+                if best_umbrella is not None:
+                    return best_umbrella
+
+    return None
 
 
 class HackerOneApiClient:
@@ -2877,6 +2950,8 @@ class HackerOneApiClient:
         self._weakness_cache: Dict[str, Dict[str, int]] = {}
         self._weakness_details_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._program_info_cache: Dict[str, Dict[str, Any]] = {}
+        self._program_id_handle_cache: Dict[str, str] = {}
+        self._program_id_handle_cache_loaded: bool = False
         self._scope_exclusions_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._rate_limiter = rate_limiter or _HackerOneApiRateLimiter()
         self._bypass_rate_limit = bool(bypass_rate_limit)
@@ -3187,17 +3262,34 @@ class HackerOneApiClient:
         out: List[Dict[str, Any]] = []
         cap = max(1, int(limit))
         page_size = min(100, max(10, cap))
+        needs_id_map = False
+        pending_prog_ids: List[Tuple[int, str]] = []
         for page_num in range(1, max(1, int(max_pages)) + 1):
             resp = self._request_json(f"hackers/me/reports?page[size]={page_size}&page[number]={page_num}")
             items = list(resp.get("data") or [])
             if not items:
                 break
+            included_prog_map: Dict[str, str] = {}
+            for inc in resp.get("included") or []:
+                if isinstance(inc, dict) and str(inc.get("type") or "").strip().lower() == "program":
+                    inc_id = str(inc.get("id") or "").strip()
+                    inc_handle = str((inc.get("attributes") or {}).get("handle") or "").strip().lower()
+                    if inc_id and inc_handle:
+                        included_prog_map[inc_id] = inc_handle
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 attrs = item.get("attributes") or {}
                 rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
-                prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+                rel_prog_id = str(rel_prog.get("id") or "").strip()
+                prog_handle = str(
+                    (rel_prog.get("attributes") or {}).get("handle")
+                    or included_prog_map.get(rel_prog_id)
+                    or ""
+                ).strip().lower()
+                if not prog_handle and rel_prog_id:
+                    needs_id_map = True
+                    pending_prog_ids.append((len(out), rel_prog_id))
                 out.append(
                     {
                         "id": str(item.get("id") or "").strip(),
@@ -3209,10 +3301,17 @@ class HackerOneApiClient:
                     }
                 )
                 if len(out) >= cap:
-                    return out[:cap]
+                    break
+            if len(out) >= cap:
+                break
             links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
             if not links.get("next"):
                 break
+        if needs_id_map and self.has_credentials:
+            id_map = self.resolve_program_id_map()
+            for idx_item, pid in pending_prog_ids:
+                if idx_item < len(out) and not out[idx_item]["program_handle"] and pid in id_map:
+                    out[idx_item]["program_handle"] = id_map[pid]
         return out[:cap]
 
     @staticmethod
@@ -3661,6 +3760,7 @@ class HackerOneApiClient:
         github_url: str = "",
         asset_identifier: str = "",
         target_url: str = "",
+        program_handle: str = "",
     ) -> Optional[Dict[str, Any]]:
         """Delegates to `match_repo_or_url_to_structured_scope(...)`."""
         return match_repo_or_url_to_structured_scope(
@@ -3669,6 +3769,7 @@ class HackerOneApiClient:
             github_url=github_url,
             asset_identifier=asset_identifier,
             target_url=target_url,
+            program_handle=program_handle,
         )
 
     def get_program_scope(
@@ -3821,6 +3922,7 @@ class HackerOneApiClient:
             github_url=github_url,
             asset_identifier=asset_identifier,
             target_url=target_url,
+            program_handle=clean_handle,
         )
         if matched is None or matched.get("eligible_for_submission") is not True or matched.get("id") is None:
             return None
@@ -3847,6 +3949,47 @@ class HackerOneApiClient:
             return None
         return int(matched["id"])
 
+    def resolve_program_id_map(self, *, max_pages: int = 10) -> Dict[str, str]:
+        """
+        Fetches & caches `{program_id: program_handle.lower()}` by paginating
+        `GET /v1/hackers/programs?page[size]=100&page[number]={page}`.
+        Fails safely returning `{}` on offline, unauthenticated, or mocked clients.
+        """
+        if not self.has_credentials:
+            return {}
+        if self._program_id_handle_cache_loaded:
+            return dict(self._program_id_handle_cache)
+        if str(os.environ.get("RFCHUNT_OFFLINE") or "").strip().lower() in ("1", "true", "yes"):
+            return {}
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            urlopen_mod = getattr(urllib.request.urlopen, "__module__", "")
+            req_fn = getattr(getattr(self, "_request_json", None), "__func__", None)
+            req_mod = getattr(req_fn, "__module__", "") if req_fn is not None else ""
+            if urlopen_mod == "urllib.request" and req_mod == "engine.hackerone_porter":
+                return {}
+
+        try:
+            for page_num in range(1, max(1, int(max_pages)) + 1):
+                resp = self._request_json(f"hackers/programs?page[size]=100&page[number]={page_num}")
+                items = list(resp.get("data") or [])
+                if not items:
+                    break
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    pid = str(item.get("id") or "").strip()
+                    attrs = item.get("attributes") or {}
+                    handle = str(attrs.get("handle") or "").strip().lower()
+                    if pid and handle:
+                        self._program_id_handle_cache[pid] = handle
+                links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
+                if not links.get("next"):
+                    break
+            self._program_id_handle_cache_loaded = True
+        except Exception:  # noqa: BLE001
+            return dict(self._program_id_handle_cache)
+        return dict(self._program_id_handle_cache)
+
     def list_report_intents(self, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
         """Lists the researcher's existing HackerOne Report Intents (server-side API drafts)."""
         out: List[Dict[str, Any]] = []
@@ -3857,12 +4000,24 @@ class HackerOneApiClient:
             items = list(resp.get("data") or [])
             if not items:
                 break
+            included_prog_map: Dict[str, str] = {}
+            for inc in resp.get("included") or []:
+                if isinstance(inc, dict) and str(inc.get("type") or "").strip().lower() == "program":
+                    inc_id = str(inc.get("id") or "").strip()
+                    inc_handle = str((inc.get("attributes") or {}).get("handle") or "").strip().lower()
+                    if inc_id and inc_handle:
+                        included_prog_map[inc_id] = inc_handle
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 attrs = item.get("attributes") or {}
                 rel_prog = ((item.get("relationships") or {}).get("program") or {}).get("data") or {}
-                prog_handle = str((rel_prog.get("attributes") or {}).get("handle") or "").strip().lower()
+                rel_prog_id = str(rel_prog.get("id") or "").strip()
+                prog_handle = str(
+                    (rel_prog.get("attributes") or {}).get("handle")
+                    or included_prog_map.get(rel_prog_id)
+                    or ""
+                ).strip().lower()
                 out.append(
                     {
                         "id": str(item.get("id") or "").strip(),
@@ -3870,13 +4025,21 @@ class HackerOneApiClient:
                         "title": str(attrs.get("title") or "").strip(),
                         "state": str(attrs.get("state") or "").strip().lower(),
                         "program_handle": prog_handle,
+                        "program_id": rel_prog_id,
                     }
                 )
                 if len(out) >= cap:
-                    return out[:cap]
+                    break
+            if len(out) >= cap:
+                break
             links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
             if not links.get("next"):
                 break
+        if any((not it["program_handle"]) and it["program_id"] for it in out) and self.has_credentials:
+            id_map = self.resolve_program_id_map()
+            for it in out:
+                if not it["program_handle"] and it["program_id"] in id_map:
+                    it["program_handle"] = id_map[it["program_id"]]
         return out[:cap]
 
     def get_report_intent(self, intent_id: Union[str, int]) -> Dict[str, Any]:

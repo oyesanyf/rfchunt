@@ -740,3 +740,117 @@ def test_run_sandbox_verification_defaults_to_true_and_stays_epistemically_hones
     assert staged_payload["poe_level"] == 1
     assert staged_payload["poc_verified_runtime"] is False
 
+
+def test_rule_field_extraction_and_colocation_corroboration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bb, "RFCHUNT_ROOT", tmp_path)
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "runner.py").write_text(
+        "\n" * 8
+        + "import subprocess\n"
+        + "def run_task(user_cmd):\n"
+        + "    return subprocess.run(user_cmd, shell=True)\n"
+        + "\n" * 60
+        + "def helper_noop(x):\n"
+        + "    return str(x)\n",
+        encoding="utf-8",
+    )
+
+    # 1. Candidates with rule in `rule`, `check_id`, or `category` (not `rule_id`) must NOT be marked EMPTY
+    for field_name, field_val in (("rule", "FAST-OODA-78"), ("check_id", "py.cmd.exec"), ("category", "command-injection")):
+        cand = {
+            "file_path": "src/runner.py",
+            "line_number": 11,
+            field_name: field_val,
+            "cwe": "CWE-78",
+            "detected_by": ["fast_ooda"],
+            "attacker_entry_point": "POST /run body.cmd",
+            "verification_transcript": "Taint reaches subprocess.run(shell=True)",
+        }
+        assert bb._classify_unsubstantiated_finding(cand, repo) is None
+
+    # Generic fallback rule in `rule` / `check_id` MUST still be rejected
+    assert bb._classify_unsubstantiated_finding(
+        {"file_path": "src/runner.py", "line_number": 11, "rule": "RFCHUNT-SEC-001", "detected_by": ["fast_ooda"]},
+        repo,
+    ) is not None
+    assert bb._classify_unsubstantiated_finding(
+        {"file_path": "src/runner.py", "line_number": 11, "check_id": "GENERIC-SEC-001", "detected_by": ["fast_ooda"]},
+        repo,
+    ) is not None
+
+    # 2. Co-location corroboration across distinct engines at same (basename, line // 5) bucket
+    elig = _seed_elig(tmp_path, "acme_coloc")
+    scopes = [
+        {
+            "id": "55010",
+            "asset_type": "SOURCE_CODE",
+            "asset_identifier": "https://github.com/acme/coloc",
+            "eligible_for_bounty": True,
+            "eligible_for_submission": True,
+            "instruction": "",
+        }
+    ]
+    weaknesses = [{"id": "78", "name": "OS Command Injection", "external_id": "CWE-78"}]
+
+    # Two independent engines flagging the same 5-line bucket (lines 10 and 11 -> bucket 2) with DIFFERENT rule IDs
+    # and without entry_point/verification_transcript: co-location yields multi-engine corroboration!
+    res = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "file_path": "src/runner.py",
+                "line_number": 10,
+                "check_id": "semgrep.py.subprocess-shell",
+                "cwe": "CWE-78",
+                "severity": "high",
+                "detected_by": ["semgrep"],
+                "title": "OS Command Injection in run_task via shell=True",
+                "description": "User input reaches subprocess.run with shell=True.",
+                "github_url": "https://github.com/acme/coloc",
+            },
+            {
+                "file_path": "src/runner.py",
+                "line_number": 11,
+                "rule": "B602",
+                "cwe": "CWE-78",
+                "severity": "high",
+                "detected_by": ["bandit"],
+                "title": "Subprocess call with shell=True in run_task",
+                "description": "Bandit B602 shell=True sink.",
+                "github_url": "https://github.com/acme/coloc",
+            },
+            # Distant single-engine finding (line 72 -> bucket 14) must NOT be corroborated
+            {
+                "file_path": "src/runner.py",
+                "line_number": 72,
+                "rule": "HEUR-ONLY-1",
+                "cwe": "CWE-20",
+                "severity": "medium",
+                "detected_by": ["heuristics"],
+                "title": "Distant single-detector hit",
+                "github_url": "https://github.com/acme/coloc",
+            },
+        ],
+        program_handle="acme_coloc",
+        repo_path=str(repo),
+        out_dir=str(tmp_path / "out_coloc"),
+        max_drafts=5,
+        dry_run=False,
+        eligibility_db_path=str(elig),
+        tickets_db_path=str(tmp_path / "out_coloc" / "tickets.db"),
+        create_verification_zip=True,
+        structured_scopes=scopes,
+        program_weaknesses=weaknesses,
+        enforce_lean4_gate=True,
+    )
+    assert res["filtered_unsubstantiated_count"] == 1
+    assert res["staged_count"] >= 1
+    assert any("filtered_unsubstantiated_single_detector" in r for r in res["rejected_reasons"])
+    staged_payload = json.loads(Path(res["staged_drafts"][0]["json_path"]).read_text(encoding="utf-8"))
+    assert "semgrep" in staged_payload["source_scanner"].lower()
+    assert "bandit" in staged_payload["source_scanner"].lower()
+
+

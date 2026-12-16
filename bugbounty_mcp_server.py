@@ -1628,7 +1628,14 @@ def _classify_noise_finding(finding: dict[str, Any], repo_root: Path) -> str | N
         line_num = int(finding.get("line_number") or finding.get("line") or 0)
     except (TypeError, ValueError):
         line_num = 0
-    if raw_file and "\x00" not in raw_file and line_num > 0 and repo_root is not None:
+    explicit_line = finding.get("_line_is_explicit")
+    if explicit_line is None:
+        explicit_line = (
+            finding.get("line_number") is not None
+            or finding.get("line") is not None
+            or bool(re.search(r"(?::\d+(?::\d+)?|#L\d+)$", raw_file, re.IGNORECASE))
+        )
+    if raw_file and "\x00" not in raw_file and explicit_line and line_num > 0 and repo_root is not None:
         try:
             repo_res = Path(repo_root).resolve(strict=True)
             clean_rel = raw_file.replace("\\", "/").lstrip("./").lstrip("/")
@@ -1698,7 +1705,19 @@ def _classify_unsubstantiated_finding(finding: dict[str, Any], repo_root: Path |
     if not isinstance(finding, dict):
         return "filtered_unsubstantiated_invalid_finding"
 
-    rule_id = str(finding.get("rule_id") or finding.get("source_rule_id") or "").strip().upper()
+    rule_id = str(
+        finding.get("rule_id")
+        or finding.get("source_rule_id")
+        or finding.get("rule")
+        or finding.get("check_id")
+        or finding.get("category")
+        or finding.get("detector_rule")
+        or finding.get("pattern_id")
+        or finding.get("cwe")
+        or finding.get("cwe_id")
+        or finding.get("weakness_cwe")
+        or ""
+    ).strip().upper()
     det_list = _extract_detectors_list(finding)
     distinct_det = {d.lower() for d in det_list if d.strip()}
     has_multi_engine = len(distinct_det) >= 2
@@ -1781,7 +1800,9 @@ def _classify_unsubstantiated_finding(finding: dict[str, Any], repo_root: Path |
             or any(k in combined_code.lower() for k in ("ssrf", "injection", "graphql", "httpx", "requests.", "aiohttp"))
         )
         if is_http_ssrf_inj and not _DYNAMIC_URL_FLOW_RX.search(combined_code):
-            if _HARDCODED_URL_ASSIGN_RX.search(combined_code) or _HARDCODED_HTTP_CALL_RX.search(combined_code):
+            if _HARDCODED_URL_ASSIGN_RX.search(combined_code) or (
+                _HARDCODED_HTTP_CALL_RX.search(combined_code) and not bool(finding.get("has_deep_audit_evidence"))
+            ):
                 return "filtered_unsubstantiated_hardcoded_url_fp"
 
     # 3. Generic fallback rule IDs (or RFCHUNT-SEC-001 / GENERIC-SEC-001 in legacy body)
@@ -2125,7 +2146,19 @@ def synthesize_and_stage_drafts(
             continue
 
         raw_file = str(raw_f.get("file_path") or raw_f.get("file") or "").strip()
-        rule_or_cwe = str(raw_f.get("rule_id") or raw_f.get("cwe") or raw_f.get("cwe_id") or "RULE").strip().upper()
+        rule_or_cwe = str(
+            raw_f.get("rule_id")
+            or raw_f.get("source_rule_id")
+            or raw_f.get("rule")
+            or raw_f.get("check_id")
+            or raw_f.get("category")
+            or raw_f.get("detector_rule")
+            or raw_f.get("pattern_id")
+            or raw_f.get("cwe")
+            or raw_f.get("cwe_id")
+            or raw_f.get("weakness_cwe")
+            or "RULE"
+        ).strip().upper()
         key = (rule_or_cwe, Path(raw_file).name.lower())
 
         raw_det = raw_f.get("detected_by") or raw_f.get("engines")
@@ -2161,6 +2194,40 @@ def synthesize_and_stage_drafts(
                 existing["_detected_by_list"] = merged_det
 
     triaged_list = list(dedup_map.values())
+
+    # Co-location corroboration across distinct engines at the same (basename, line // 5) bucket
+    coloc_engines: dict[tuple[str, int], list[str]] = {}
+    for item in triaged_list:
+        fp = str(item.get("file_path") or item.get("file") or "").strip()
+        bname = Path(fp).name.lower() if fp else ""
+        if not bname:
+            continue
+        try:
+            ln = int(item.get("line_number") or item.get("line") or 0)
+        except (TypeError, ValueError):
+            ln = 0
+        bucket = (ln // 5) if ln > 0 else 0
+        ckey = (bname, bucket)
+        bucket_list = coloc_engines.setdefault(ckey, [])
+        seen_low = {e.lower() for e in bucket_list}
+        for eng in item.get("_detected_by_list") or []:
+            es = str(eng).strip()
+            if es and es.lower() not in seen_low:
+                seen_low.add(es.lower())
+                bucket_list.append(es)
+    for item in triaged_list:
+        fp = str(item.get("file_path") or item.get("file") or "").strip()
+        bname = Path(fp).name.lower() if fp else ""
+        if not bname:
+            continue
+        try:
+            ln = int(item.get("line_number") or item.get("line") or 0)
+        except (TypeError, ValueError):
+            ln = 0
+        bucket = (ln // 5) if ln > 0 else 0
+        merged = coloc_engines.get((bname, bucket))
+        if merged and len(merged) > len(item.get("_detected_by_list") or []):
+            item["_detected_by_list"] = list(merged)
 
     def _rank_key(item: dict[str, Any]) -> tuple[int, int, int, int, int]:
         det = item.get("_detected_by_list") or []
@@ -2239,7 +2306,16 @@ def synthesize_and_stage_drafts(
             continue
 
         det_list = f_item.get("_detected_by_list") or ["RFCHunt"]
-        rule_id = str(f_item.get("rule_id") or "").strip()
+        rule_id = str(
+            f_item.get("rule_id")
+            or f_item.get("source_rule_id")
+            or f_item.get("rule")
+            or f_item.get("check_id")
+            or f_item.get("category")
+            or f_item.get("detector_rule")
+            or f_item.get("pattern_id")
+            or ""
+        ).strip()
         cwe_val = str(f_item.get("cwe") or f_item.get("cwe_id") or "CWE-20").strip().upper()
         if not cwe_val.startswith("CWE-"):
             cwe_val = f"CWE-{cwe_val}" if cwe_val.isdigit() else "CWE-20"
