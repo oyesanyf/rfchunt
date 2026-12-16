@@ -92,7 +92,10 @@ def test_research_detector_ast_safety_and_algebraic_contract(detector_path: Path
         assert isinstance(getattr(mod, "ARXIV_PAPER_ID", ""), str) and mod.ARXIV_PAPER_ID
         assert isinstance(getattr(mod, "ARXIV_RULE_ID", ""), str) and mod.ARXIV_RULE_ID
         indicators = getattr(mod, "MULTI_TOKEN_TECHNICAL_INDICATORS", ())
-        assert isinstance(indicators, (tuple, list)) and len(indicators) >= 1
+        det_status = str(getattr(mod, "DETECTOR_STATUS", ""))
+        assert isinstance(indicators, (tuple, list))
+        if det_status not in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized"):
+            assert len(indicators) >= 1
 
         # Verify DelegationScope meet-semilattice invariants (top identity, idempotence, commutativity)
         scope_cls = getattr(mod, "DelegationScope", None)

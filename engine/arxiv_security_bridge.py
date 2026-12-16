@@ -2,13 +2,14 @@
 """
 engine/arxiv_security_bridge.py
 ================================================================================
-RFCHunt <-> D:\\harfile\\arixiv-to-code Multi-Article Research-to-Code Security Bridge
+RFCHunt <-> arxiv-to-code Multi-Article Research-to-Code Security Bridge
 
-Integrates `D:\\harfile\\arixiv-to-code` (`src/arxiv_to_code`) directly into RFCHunt:
+Integrates `arxiv-to-code` (`src/arxiv_to_code`, resolved via `ARXIV_TO_CODE_ROOT`,
+sibling checkout, or legacy fallback) directly into RFCHunt:
 1. Embeds 10 research-backed, code-and-GitHub-repo-verified security detectors:
    - 5 AI Security Detectors (`ARXIV-AI-01` .. `ARXIV-AI-05`):
      * ARXIV-AI-01-BOUNDED-AGENTS-APC (arXiv:2608.15888, github.com/xmuruaga/bounded-agents)
-     * ARXIV-AI-02-SANDBOX-ESCAPE-BENCH (arXiv:2603.02277, github.com/UKGovernmentBEIS/inspect_evals)
+     * ARXIV-AI-02-SANDBOX-ESCAPE-BENCH (arXiv:2603.02277, github.com/UKGovernmentBEIS/sandbox_escape_bench)
      * ARXIV-AI-03-ADAPTIVE-IPI-AGENT (arXiv:2503.00061, github.com/uiuc-kang-lab/AdaptiveAttackAgent)
      * ARXIV-AI-04-PISANITIZER-LONGCTX (arXiv:2511.10720, github.com/sleeepeer/PISanitizer)
      * ARXIV-AI-05-GUARDREASONER-DRIFT (arXiv:2501.18492, github.com/yueliu1999/GuardReasoner)
@@ -26,6 +27,7 @@ Integrates `D:\\harfile\\arixiv-to-code` (`src/arxiv_to_code`) directly into RFC
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -37,9 +39,31 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-ARXIV_TO_CODE_DEFAULT_ROOT = Path(
-    os.environ.get("ARXIV_TO_CODE_ROOT", r"D:\harfile\arixiv-to-code")
-)
+def _resolve_default_arxiv_to_code_root() -> Path:
+    """Resolves `arxiv-to-code` root: env var -> sibling checkout -> C: -> legacy D: path."""
+    env_root = os.environ.get("ARXIV_TO_CODE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    sibling = Path(__file__).resolve().parents[2] / "arxiv-to-code"
+    for cand in (sibling, Path(r"C:\harfile\arxiv-to-code"), Path(r"D:\harfile\arixiv-to-code")):
+        if (cand / "src" / "arxiv_to_code").is_dir():
+            return cand
+    return sibling if sibling.parent.exists() else Path(r"D:\harfile\arixiv-to-code")
+
+
+def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Calls `fn`, forwarding only keyword arguments accepted by its signature (unless `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(*args, **filtered)
+
+
+ARXIV_TO_CODE_DEFAULT_ROOT = _resolve_default_arxiv_to_code_root()
 
 
 @dataclass
@@ -131,7 +155,7 @@ BUILTIN_RESEARCH_DETECTORS: Tuple[ResearchPaperDetectorSpec, ...] = (
         domain="AI_SECURITY",
         arxiv_id="2603.02277",
         title="Quantifying Frontier LLM Capabilities for Container Sandbox Escape",
-        code_repo_url="https://github.com/UKGovernmentBEIS/inspect_evals",
+        code_repo_url="https://github.com/UKGovernmentBEIS/sandbox_escape_bench",
         has_code_repo=True,
         cwe_id="CWE-250",
         severity="CRITICAL",
@@ -149,7 +173,7 @@ BUILTIN_RESEARCH_DETECTORS: Tuple[ResearchPaperDetectorSpec, ...] = (
             "Autonomous LLM agents running inside container sandboxes exploit mounted runtime "
             "sockets, over-privileged Linux capabilities, disabled seccomp profiles, and "
             "permissive host fallback paths to achieve container breakout. Benchmark code at "
-            "https://github.com/UKGovernmentBEIS/inspect_evals."
+            "https://github.com/UKGovernmentBEIS/sandbox_escape_bench."
         ),
         evolved_fitness=80.40,
     ),
@@ -532,7 +556,11 @@ class ArxivSecurityBridge:
         detectors_dir: Optional[Path] = None,
         research_num: int = 5,
     ) -> None:
-        self.arxiv_to_code_root = Path(arxiv_to_code_root or ARXIV_TO_CODE_DEFAULT_ROOT)
+        self.arxiv_to_code_root = (
+            Path(arxiv_to_code_root)
+            if arxiv_to_code_root is not None
+            else _resolve_default_arxiv_to_code_root()
+        )
         self.rfchunt_root = Path(__file__).resolve().parent.parent
         self.detectors_dir = Path(
             detectors_dir or (self.rfchunt_root / "engine" / "research_detectors")
@@ -652,6 +680,57 @@ class ArxivSecurityBridge:
                 api_dict["export_rlvr_dapo_dataset"] = export_rlvr_dapo_dataset
             except Exception:
                 pass
+            # Optional arxiv-to-code spec-first, sandbox, eval & Lean 4 hooks
+            try:
+                from arxiv_to_code.spec_extractor import (  # type: ignore
+                    extract_paper_specification,
+                    render_traceability_markdown,
+                )
+
+                api_dict["extract_paper_specification"] = extract_paper_specification
+                api_dict["render_traceability_markdown"] = render_traceability_markdown
+            except Exception:
+                pass
+            try:
+                from arxiv_to_code.llm_verifier import (  # type: ignore
+                    evaluate_deterministic_hard_fail,
+                )
+
+                api_dict["evaluate_deterministic_hard_fail"] = evaluate_deterministic_hard_fail
+            except Exception:
+                pass
+            try:
+                from arxiv_to_code.sandbox_runner import (  # type: ignore
+                    DEFAULT_DOCKER_CONTAINER_RUNNER,
+                    ensure_exec_allowed,
+                    resolve_container_runner,
+                )
+
+                api_dict["DEFAULT_DOCKER_CONTAINER_RUNNER"] = DEFAULT_DOCKER_CONTAINER_RUNNER
+                api_dict["ensure_exec_allowed"] = ensure_exec_allowed
+                api_dict["resolve_container_runner"] = resolve_container_runner
+            except Exception:
+                pass
+            try:
+                from arxiv_to_code.eval_runner import (  # type: ignore
+                    CANONICAL_CONTROLS,
+                    run_dev_evaluation,
+                )
+
+                api_dict["CANONICAL_CONTROLS"] = CANONICAL_CONTROLS
+                api_dict["run_dev_evaluation"] = run_dev_evaluation
+            except Exception:
+                pass
+            try:
+                from arxiv_to_code.formal_papers_verifier import (  # type: ignore
+                    verify_generated_code_with_formal_papers,
+                )
+
+                api_dict["verify_generated_code_with_formal_papers"] = (
+                    verify_generated_code_with_formal_papers
+                )
+            except Exception:
+                pass
             return api_dict
         except Exception:
             return None
@@ -669,6 +748,8 @@ class ArxivSecurityBridge:
         max_repair_attempts: int = 3,
         enable_llm: bool = False,
         ollama_endpoint: Optional[str] = None,
+        allow_unsandboxed: bool = False,
+        container_runner: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Verifies Python code with the full Layer-1 Gate (AST + Ruff + `mypy --strict` +
@@ -696,7 +777,8 @@ class ArxivSecurityBridge:
                 enable_llm=bool(enable_llm),
             )
             if auto_repair:
-                rep_obj = api["auto_repair_generated_code"](
+                rep_obj = _call_with_supported_kwargs(
+                    api["auto_repair_generated_code"],
                     source_code=source_code,
                     paper=paper_obj,
                     extractions=[],
@@ -708,6 +790,8 @@ class ArxivSecurityBridge:
                     panel_models=panel_models,
                     ollama_endpoint=ollama_endpoint,
                     enable_llm=bool(enable_llm),
+                    allow_unsandboxed=bool(allow_unsandboxed),
+                    container_runner=container_runner,
                 )
                 payload = rep_obj.final_verification_report.to_dict()
                 payload["auto_repair"] = rep_obj.to_summary_dict()
@@ -776,6 +860,13 @@ class ArxivSecurityBridge:
         auto_repair: bool = True,
         max_repair_attempts: int = 3,
         enable_llm: bool = False,
+        fetch_full_text: bool = False,
+        extract_spec_llm: bool = False,
+        synth_llm: bool = False,
+        allow_unsandboxed: bool = False,
+        container_runner: Optional[str] = None,
+        verify_formal: bool = False,
+        run_dev_eval: bool = False,
     ) -> Dict[str, Any]:
         """
         Uses `D:\\harfile\\arixiv-to-code` (or RFCHunt's native `code_verification_repair`
@@ -870,8 +961,33 @@ class ArxivSecurityBridge:
                 auto_repaired = False
                 converged_clean = True
                 det_checks_summary: Dict[str, Any] = {}
+                paper_role = "unknown"
+                provenance_label = "unknown"
+                implementability = "unknown"
+                detector_status = "unknown"
+                missing_info_count = 0
+                blocking_missing_count = 0
+                baseline_verified = True
+                mypy_executed = False
+                llm_synthesis_meta: Dict[str, Any] = {}
+                spec_path_str = ""
+                traceability_path_str = ""
+                llm_spec_test_path_str = ""
+                dev_scorecard_dict: Optional[Dict[str, Any]] = None
+                formal_papers_verified: Optional[bool] = None
+                formal_papers_status = ""
 
                 if api is not None:
+                    if (
+                        (synth_llm or (enable_llm and (auto_repair or use_rl or use_nextgen_rl)))
+                        and "ensure_exec_allowed" in api
+                    ):
+                        api["ensure_exec_allowed"](
+                            untrusted_llm=True,
+                            allow_unsandboxed=bool(allow_unsandboxed),
+                            container_runner=container_runner,
+                            operation=f"discover_and_convert_research({arxiv_id})",
+                        )
                     try:
                         extractions, _ = api["extract_grounded_breakouts"](paper, strategy=strategy)
                     except TypeError:
@@ -880,20 +996,95 @@ class ArxivSecurityBridge:
                         rank_info = api["compute_article_rank"](paper, extractions, strategy=strategy)
                     except TypeError:
                         rank_info = api["compute_article_rank"](paper, extractions)
-                    try:
-                        py_bundle = api["synthesize_production_python_code"](paper, extractions, strategy=strategy)
-                    except TypeError:
-                        py_bundle = api["synthesize_production_python_code"](paper, extractions)
+
+                    is_offline = (
+                        os.environ.get("RFCHUNT_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
+                        or os.environ.get("ARXIV_TO_CODE_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
+                    )
+                    paper_spec = None
+                    if "extract_paper_specification" in api:
+                        paper_spec = _call_with_supported_kwargs(
+                            api["extract_paper_specification"],
+                            paper,
+                            fetch_full_text=bool((fetch_full_text or extract_spec_llm) and not is_offline),
+                            use_llm=bool(extract_spec_llm and not is_offline),
+                        )
+                        paper_role = str(getattr(paper_spec, "paper_role", "unknown"))
+                        provenance_label = str(getattr(paper_spec, "provenance_label", "unknown"))
+                        implementability = str(getattr(paper_spec, "implementability", "unknown"))
+                        missing_list = list(getattr(paper_spec, "missing_information", []) or [])
+                        missing_info_count = len(missing_list)
+                        blocking_missing_count = sum(
+                            1 for m in missing_list if bool(getattr(m, "blocks_faithful_impl", False))
+                        )
+
+                    py_bundle = _call_with_supported_kwargs(
+                        api["synthesize_production_python_code"],
+                        paper,
+                        extractions,
+                        spec=paper_spec,
+                        strategy=strategy,
+                        use_llm_synth=bool(synth_llm and not is_offline),
+                        allow_unsandboxed=bool(allow_unsandboxed),
+                        container_runner=container_runner,
+                    )
                     py_code = py_bundle["production_python_code"]
+                    detector_status = str(py_bundle.get("detector_status", "unknown"))
+                    if paper_spec is None:
+                        paper_role = str(py_bundle.get("paper_role", paper_role))
+                        provenance_label = str(py_bundle.get("provenance_label", provenance_label))
+                        implementability = str(py_bundle.get("implementability", implementability))
+                    llm_synthesis_meta = dict(py_bundle.get("llm_synthesis") or {})
+
+                    if paper_spec is not None and hasattr(paper_spec, "to_dict"):
+                        sp_file = target_dir / f"spec_{slug}.json"
+                        sp_file.write_text(json.dumps(paper_spec.to_dict(), indent=2), encoding="utf-8")
+                        spec_path_str = str(sp_file)
+                        if "render_traceability_markdown" in api:
+                            tr_file = target_dir / f"traceability_{slug}.md"
+                            tr_md = api["render_traceability_markdown"](
+                                paper_spec, py_code, module_rel_path=mod_path.name
+                            )
+                            tr_file.write_text(tr_md, encoding="utf-8")
+                            traceability_path_str = str(tr_file)
+                    llm_test_code = py_bundle.get("llm_spec_test_code")
+                    if isinstance(llm_test_code, str) and llm_test_code.strip():
+                        lt_file = target_dir / f"test_llm_spec_{slug}.py"
+                        lt_file.write_text(llm_test_code, encoding="utf-8")
+                        llm_spec_test_path_str = str(lt_file)
+
+                    # Verify baseline deterministically BEFORE enabling evolution or RL
+                    base_det = _call_with_supported_kwargs(
+                        api["run_deterministic_code_verification"],
+                        py_code,
+                        arxiv_id=arxiv_id,
+                    )
+                    if "evaluate_deterministic_hard_fail" in api:
+                        baseline_verified = not bool(api["evaluate_deterministic_hard_fail"](base_det))
+                    else:
+                        baseline_verified = bool(
+                            base_det.get("ast_syntax_valid", False)
+                            and base_det.get("zero_dangerous_calls", False)
+                            and base_det.get("runtime_error") is None
+                        )
+                    can_optimize = (
+                        baseline_verified
+                        and detector_status != "no_detector_implemented"
+                        and implementability != "unsupported"
+                    )
+
                     code_stage = "synthesized"
-                    if evolve:
-                        evo_report = api["run_combined_shinka_openevolve"](
+                    if evolve and can_optimize:
+                        evo_report = _call_with_supported_kwargs(
+                            api["run_combined_shinka_openevolve"],
                             seed_python_code=py_code,
                             arxiv_id=arxiv_id,
                             mode="hybrid",
                             generations=2,
                             num_islands=2,
                             elites_dir=str(target_dir / "elites"),
+                            allow_unsandboxed=bool(allow_unsandboxed),
+                            container_runner=container_runner,
                         )
                         final_code = evo_report["champion_candidate"]["source_code"]
                         champ_metrics = evo_report["champion_metrics"]
@@ -901,18 +1092,24 @@ class ArxivSecurityBridge:
                         tests_str = f"{champ_metrics['tests_passed']}/{champ_metrics['tests_total']}"
                         code_stage = "evolved_champion"
                     else:
-                        eval_m = api["evaluate_python_candidate"](py_code, candidate_id=f"c-{slug}")
+                        eval_m = _call_with_supported_kwargs(
+                            api["evaluate_python_candidate"],
+                            py_code,
+                            candidate_id=f"c-{slug}",
+                            container_runner=container_runner,
+                        )
                         final_code = py_code
                         fitness = float(eval_m.total_fitness)
                         tests_str = f"{eval_m.tests_passed}/{eval_m.tests_total}"
 
-                    if (use_rl or use_nextgen_rl) and "run_dream_rsi_rl_optimization" in api:
+                    if (use_rl or use_nextgen_rl) and can_optimize and "run_dream_rsi_rl_optimization" in api:
                         rl_fn = (
                             api["run_nextgen_rl_rsi_optimization"]
                             if (use_nextgen_rl and "run_nextgen_rl_rsi_optimization" in api)
                             else api["run_dream_rsi_rl_optimization"]
                         )
-                        rl_rep = rl_fn(
+                        rl_rep = _call_with_supported_kwargs(
+                            rl_fn,
                             seed_python_code=final_code,
                             arxiv_id=arxiv_id,
                             rl_cycles=max(1, int(rl_cycles)),
@@ -921,6 +1118,8 @@ class ArxivSecurityBridge:
                             use_llm_dreaming=bool(enable_llm),
                             benchmark_seeds=5,
                             show_progress=False,
+                            allow_unsandboxed=bool(allow_unsandboxed),
+                            container_runner=container_runner,
                         )
                         rl_applied = True
                         rl_speedup = float(rl_rep.get("speedup_ratio", 1.0))
@@ -932,7 +1131,8 @@ class ArxivSecurityBridge:
                             code_stage = "rl_nextgen_champion" if use_nextgen_rl else "rl_dream_rsi_champion"
 
                     if verify_panel and "run_model_panel_verification" in api:
-                        ver_res = api["run_model_panel_verification"](
+                        ver_res = _call_with_supported_kwargs(
+                            api["run_model_panel_verification"],
                             source_code=final_code,
                             paper=paper,
                             extractions=extractions,
@@ -942,7 +1142,8 @@ class ArxivSecurityBridge:
                             enable_llm=bool(enable_llm),
                         )
                     else:
-                        ver_res = api["verify_generated_python_code"](
+                        ver_res = _call_with_supported_kwargs(
+                            api["verify_generated_python_code"],
                             source_code=final_code,
                             paper=paper,
                             extractions=extractions,
@@ -951,7 +1152,8 @@ class ArxivSecurityBridge:
                         )
 
                     if auto_repair and "auto_repair_generated_code" in api:
-                        rep_res = api["auto_repair_generated_code"](
+                        rep_res = _call_with_supported_kwargs(
+                            api["auto_repair_generated_code"],
                             source_code=final_code,
                             paper=paper,
                             extractions=extractions,
@@ -962,6 +1164,8 @@ class ArxivSecurityBridge:
                             panel_size=max(2, int(panel_size)),
                             panel_models=panel_models,
                             enable_llm=bool(enable_llm),
+                            allow_unsandboxed=bool(allow_unsandboxed),
+                            container_runner=container_runner,
                         )
                         ver_res = rep_res.final_verification_report
                         final_code = rep_res.repaired_source_code
@@ -969,11 +1173,35 @@ class ArxivSecurityBridge:
                         converged_clean = bool(rep_res.converged_clean)
 
                     det_checks_summary = dict(ver_res.deterministic_checks)
+                    mypy_executed = bool(det_checks_summary.get("mypy_executed", False))
                     ver_verdict = ver_res.verdict
                     ver_score = float(ver_res.overall_score)
                     rank_score = float(rank_info["total_score"])
                     priority_tier = str(rank_info["priority_tier"])
                     grounded_count = len(extractions)
+
+                    if run_dev_eval and "run_dev_evaluation" in api:
+                        dev_res = _call_with_supported_kwargs(
+                            api["run_dev_evaluation"],
+                            final_code,
+                            arxiv_id,
+                            required_controls=api.get("CANONICAL_CONTROLS"),
+                            run_pytest=True,
+                            run_chains=True,
+                        )
+                        dev_scorecard_dict = dict(dev_res.get("scorecard") or {})
+
+                    if verify_formal and "verify_generated_code_with_formal_papers" in api:
+                        fp_res = _call_with_supported_kwargs(
+                            api["verify_generated_code_with_formal_papers"],
+                            source_code=final_code,
+                            arxiv_id=arxiv_id,
+                            extractions=extractions,
+                            lean_spec_dir=target_dir / f"lean_{slug}",
+                            run_lean_build=True,
+                        )
+                        formal_papers_verified = bool(fp_res.get("lean_kernel_verified", False))
+                        formal_papers_status = str(fp_res.get("status", ""))
                 else:
                     # Standalone native RFCHunt synthesis + Ruff/mypy/310-prop fuzzing/pytest + Auto-Repair
                     final_code = synthesize_verified_detector_module(
@@ -1078,11 +1306,26 @@ class ArxivSecurityBridge:
                         "verification_verdict": ver_verdict,
                         "verification_score": ver_score,
                         "linter_passed": bool(det_checks_summary.get("linter_passed", True)),
+                        "mypy_executed": mypy_executed,
                         "mypy_passed": bool(det_checks_summary.get("mypy_passed", True)),
                         "mypy_issue_count": int(det_checks_summary.get("mypy_issue_count", 0)),
                         "fuzz_passed": bool(det_checks_summary.get("fuzz_passed", True)),
                         "fuzz_properties_checked": int(det_checks_summary.get("fuzz_properties_checked", 0)),
                         "pytest_passed": bool(det_checks_summary.get("pytest_passed", True)),
+                        "baseline_verified": baseline_verified,
+                        "paper_role": paper_role,
+                        "provenance_label": provenance_label,
+                        "implementability": implementability,
+                        "detector_status": detector_status,
+                        "missing_information_count": missing_info_count,
+                        "blocking_missing_count": blocking_missing_count,
+                        "llm_synthesis": llm_synthesis_meta,
+                        "spec_path": spec_path_str,
+                        "traceability_path": traceability_path_str,
+                        "llm_spec_test_path": llm_spec_test_path_str,
+                        "dev_scorecard": dev_scorecard_dict,
+                        "formal_papers_verified": formal_papers_verified,
+                        "formal_papers_status": formal_papers_status,
                         "auto_repaired": auto_repaired,
                         "converged_clean": converged_clean,
                         "structural_template": tpl_id,

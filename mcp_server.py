@@ -1563,10 +1563,11 @@ class TerminatorMCPServer:
             {
                 "name": "arxiv_discover_and_convert_security_research",
                 "description": (
-                    "[ArXiv-to-Code Security Bridge] Uses D:\\harfile\\arixiv-to-code to discover, extract 3-class "
-                    "Google LangExtract character-interval spans, synthesize # EVOLVE-BLOCK Python detector modules, "
-                    "evolve via ShinkaEvolve + OpenEvolve, verify 7/7 tests, and register --reseach-num / --research-num "
-                    "new AI Security and Application Code Security research articles with verified code & GitHub repositories."
+                    "[ArXiv-to-Code Security Bridge] Uses arxiv-to-code (ARXIV_TO_CODE_ROOT or sibling checkout) to discover, "
+                    "extract grounded PaperSpecifications + traceability, synthesize paper-specific Python detector modules "
+                    "(or explicit proposed_mitigation / no_detector_implemented stubs), verify the baseline before gated "
+                    "ShinkaEvolve + OpenEvolve / RL optimization, and register --reseach-num / --research-num new AI Security "
+                    "and Application Code Security research articles with verified code repositories."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1592,8 +1593,14 @@ class TerminatorMCPServer:
                         "strategy": {"type": "string", "description": "Optional arxiv-to-code PR #3 PaperPipelineStrategy override (e.g. 'autoresearch', 'standard')."},
                         "verify_panel": {"type": "boolean", "default": False, "description": "Run ModelFusion Panel-of-Models verification (glm4:9b + qwen2.5:7b -> Judge glm4:9b)."},
                         "panel_size": {"type": "integer", "default": 2},
-                        "auto_repair": {"type": "boolean", "default": True, "description": "Run iterative Auto-Repair retry loop (Ruff + mypy --strict + 310-property fuzzing + pytest + Ollama patcher)."},
+                        "auto_repair": {"type": "boolean", "default": True, "description": "Run iterative Auto-Repair retry loop (Ruff + mypy --strict + property fuzzing + pytest + optional Ollama patcher)."},
                         "max_repair_attempts": {"type": "integer", "default": 3},
+                        "fetch_full_text": {"type": "boolean", "default": False, "description": "Download and cache full arXiv LaTeX/PDF source prior to PaperSpecification extraction."},
+                        "extract_spec_llm": {"type": "boolean", "default": False, "description": "Opt-in chunked structured-JSON LLM PaperSpecification extraction via local Ollama."},
+                        "synth_llm": {"type": "boolean", "default": False, "description": "Opt-in verified LLM algorithm synthesis for arbitrary implementable papers (requires ARXIV_TO_CODE_CONTAINER_RUNNER or allow_unsandboxed=true)."},
+                        "allow_unsandboxed": {"type": "boolean", "default": False, "description": "Explicitly allow host-subprocess execution of untrusted LLM-generated code when no container runner is configured."},
+                        "verify_formal": {"type": "boolean", "default": False, "description": "Run companion Lean 4 specification build, axiom allowlist audit, and leanchecker."},
+                        "run_dev_eval": {"type": "boolean", "default": False, "description": "Run external dev pytest/hypothesis and enabled-vs-disabled chain evaluation."},
                     },
                 },
             },
@@ -1616,6 +1623,7 @@ class TerminatorMCPServer:
                         "auto_repair": {"type": "boolean", "default": True},
                         "max_repair_attempts": {"type": "integer", "default": 3},
                         "enable_llm": {"type": "boolean", "default": False},
+                        "allow_unsandboxed": {"type": "boolean", "default": False, "description": "Explicitly allow host-subprocess execution of untrusted LLM-repaired code when no container runner is configured."},
                     },
                     "required": ["python_source_code"],
                 },
@@ -4978,6 +4986,12 @@ class TerminatorMCPServer:
             max_repair_attempts = int(
                 self._parse_strict_int(args, "max_repair_attempts", 3, min_val=1, max_val=10) or 3
             )
+            fetch_full_text = bool(self._parse_strict_bool(args, "fetch_full_text", False))
+            extract_spec_llm = bool(self._parse_strict_bool(args, "extract_spec_llm", False))
+            synth_llm = bool(self._parse_strict_bool(args, "synth_llm", False))
+            allow_unsandboxed = bool(self._parse_strict_bool(args, "allow_unsandboxed", False))
+            verify_formal = bool(self._parse_strict_bool(args, "verify_formal", False))
+            run_dev_eval = bool(self._parse_strict_bool(args, "run_dev_eval", False))
             bridge = ArxivSecurityBridge(research_num=research_num)
             return bridge.discover_and_convert_research(
                 query=query,
@@ -4993,6 +5007,12 @@ class TerminatorMCPServer:
                 auto_repair=auto_repair,
                 max_repair_attempts=max_repair_attempts,
                 enable_llm=verify_panel,
+                fetch_full_text=fetch_full_text,
+                extract_spec_llm=extract_spec_llm,
+                synth_llm=synth_llm,
+                allow_unsandboxed=allow_unsandboxed,
+                verify_formal=verify_formal,
+                run_dev_eval=run_dev_eval,
             )
 
         elif name == "verify_and_auto_repair_python_code":
@@ -5012,6 +5032,7 @@ class TerminatorMCPServer:
                 self._parse_strict_int(args, "max_repair_attempts", 3, min_val=1, max_val=10) or 3
             )
             enable_llm = bool(self._parse_strict_bool(args, "enable_llm", False))
+            allow_unsandboxed = bool(self._parse_strict_bool(args, "allow_unsandboxed", False))
             bridge = ArxivSecurityBridge()
             return bridge.verify_and_repair_code(
                 source_code=src_code,
@@ -5022,6 +5043,7 @@ class TerminatorMCPServer:
                 auto_repair=auto_repair,
                 max_repair_attempts=max_repair_attempts,
                 enable_llm=enable_llm,
+                allow_unsandboxed=allow_unsandboxed,
             )
 
         elif name == "run_arxiv_ai_security_detectors":

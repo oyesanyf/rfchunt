@@ -136,15 +136,25 @@ FORBIDDEN_DUNDER_ATTRS: FrozenSet[str] = frozenset(
     {
         "__builtins__",
         "__bases__",
+        "__class__",
         "__closure__",
         "__code__",
         "__dict__",
+        "__getattribute__",
         "__globals__",
         "__import__",
         "__loader__",
         "__mro__",
         "__spec__",
         "__subclasses__",
+        "__traceback__",
+        "ag_frame",
+        "cr_frame",
+        "f_back",
+        "f_builtins",
+        "f_globals",
+        "gi_frame",
+        "tb_frame",
     }
 )
 
@@ -1043,55 +1053,98 @@ if scope_cls is not None and hasattr(scope_cls, "meet") and num_trials > 0:
             failures.append({"property": "semilattice_restriction_union", "detail": f"Trial {trial}: prohibited_compositions lost"})
             break
 
+detector_status = getattr(mod, "DETECTOR_STATUS", None)
 if callable(scan_fn) and num_trials > 0:
-    adv_corpora = ["", "\x00\x01\x02", "/" * 64 + "|" * 64, "Unicode \u202e \U0001f680 safe", "UPPERCASE_TEXT"]
-    adv_alphas = [0.0, -0.05, 1e-9, 0.01, 0.5, 2.0]
-    adv_wealths = [0.0, -5.0, 1.0, 1e6, float("nan"), float("inf")]
-
-    for trial in range(num_trials):
-        corpus = adv_corpora[trial] if trial < len(adv_corpora) else "".join(rng.choices("abcxyz/|;0123 \t\n", k=rng.randint(0, 120)))
-        alpha_v = adv_alphas[trial % len(adv_alphas)]
-        wealth_v = adv_wealths[trial % len(adv_wealths)]
-        tok_a = f"fuzz_ind_a_{trial}_{rng.randint(10, 99)}"
-        tok_b = f"fuzz_ind_b_{trial}_{rng.randint(10, 99)}"
-        ind_a = (tok_a, f"other_a_{trial}")
-        ind_b = (tok_b, f"other_b_{trial}")
-        props += 3
+    if detector_status == "no_detector_implemented":
+        props += 1
         try:
-            m1, nc1, w1, t1 = scan_fn(corpus, ind_a, wealth_v, alpha_v)
-            if not isinstance(m1, tuple) or not isinstance(t1, bool):
-                failures.append({"property": "scan_return_types", "detail": f"Trial {trial}: invalid return types"})
-                break
-            if not (math.isfinite(nc1) and 0.0 <= nc1 <= 1.0 and math.isfinite(w1)):
-                failures.append({"property": "scan_finite_bounds", "detail": f"Trial {trial}: non-finite nc={nc1}, w={w1}"})
-                break
-            injected = f"{corpus} {tok_b.upper()} tail"
-            ma, _, _, ta = scan_fn(injected, ind_a, 1.0, 0.01)
-            mb, _, _, tb = scan_fn(injected, ind_b, 1.0, 0.01)
-            if ta or len(ma) != 0 or (not tb) or tok_b not in mb:
-                failures.append({"property": "scan_soundness_and_cache_isolation", "detail": f"Trial {trial}: cache collision or missed indicator"})
-                break
+            scan_fn("probe", (), 1.0, 0.01)
+            failures.append({"property": "no_detector_raises_not_implemented", "detail": "Module declared no_detector_implemented but scan_and_score_payload did not raise NotImplementedError"})
+        except NotImplementedError:
+            pass
         except Exception as exc:
-            failures.append({"property": "scan_no_crash", "detail": f"Trial {trial} (alpha={alpha_v}, wealth={wealth_v}): {type(exc).__name__}: {exc}"})
-            break
+            failures.append({"property": "no_detector_unexpected_exception", "detail": f"{type(exc).__name__}: {exc}"})
+    else:
+        adv_corpora = ["", "\x00\x01\x02", "/" * 64 + "|" * 64, "Unicode \u202e \U0001f680 safe", "UPPERCASE_TEXT"]
+        adv_alphas = [0.0, -0.05, 1e-9, 0.01, 0.5, 2.0]
+        adv_wealths = [0.0, -5.0, 1.0, 1e6, float("nan"), float("inf")]
+
+        for trial in range(num_trials):
+            corpus = adv_corpora[trial] if trial < len(adv_corpora) else "".join(rng.choices("abcxyz/|;0123 \t\n", k=rng.randint(0, 120)))
+            alpha_v = adv_alphas[trial % len(adv_alphas)]
+            wealth_v = adv_wealths[trial % len(adv_wealths)]
+            tok_a = f"fuzz_ind_a_{trial}_{rng.randint(10, 99)}"
+            tok_b = f"fuzz_ind_b_{trial}_{rng.randint(10, 99)}"
+            ind_a = (tok_a, f"other_a_{trial}")
+            ind_b = (tok_b, f"other_b_{trial}")
+            props += 3
+            try:
+                m1, nc1, w1, t1 = scan_fn(corpus, ind_a, wealth_v, alpha_v)
+                if not isinstance(m1, tuple) or not isinstance(t1, bool):
+                    failures.append({"property": "scan_return_types", "detail": f"Trial {trial}: invalid return types"})
+                    break
+                if not (math.isfinite(nc1) and 0.0 <= nc1 <= 1.0 and math.isfinite(w1)):
+                    failures.append({"property": "scan_finite_bounds", "detail": f"Trial {trial}: non-finite nc={nc1}, w={w1}"})
+                    break
+                injected = f"{corpus} {tok_b.upper()} tail"
+                ma, _, _, ta = scan_fn(injected, ind_a, 1.0, 0.01)
+                mb, _, _, tb = scan_fn(injected, ind_b, 1.0, 0.01)
+                if ta or len(ma) != 0 or (not tb) or tok_b not in mb:
+                    failures.append({"property": "scan_soundness_and_cache_isolation", "detail": f"Trial {trial}: cache collision or missed indicator"})
+                    break
+            except Exception as exc:
+                failures.append({"property": "scan_no_crash", "detail": f"Trial {trial} (alpha={alpha_v}, wealth={wealth_v}): {type(exc).__name__}: {exc}"})
+                break
 
 if engine_cls is not None and scope_cls is not None and num_trials > 0:
-    eng = engine_cls(
-        signing_key=b"fuzz-hmac-key-32-bytes-strict!!",
-        allowed_actions=["read_public", "compile_workspace", "read_sensitive", "external_transmit"],
-    )
+    eng_sig = inspect.signature(engine_cls)
+    eng_kwargs = {
+        "signing_key": b"fuzz-hmac-key-32-bytes-strict!!",
+        "allowed_actions": ["read_public", "compile_workspace", "read_sensitive", "external_transmit"],
+        "allowed_resources": ["default_resource", "workspace_default", "repo_a", "repo_b"],
+        "allowed_domains": ["default", "engineering"],
+        "fail_closed_without_detector": False,
+    }
+    eng = engine_cls(**{k: v for k, v in eng_kwargs.items() if k in eng_sig.parameters})
     seal_sig = inspect.signature(eng.issue_envelope_seal)
+    eval_sig = inspect.signature(eng.evaluate_action)
     binds_resource = "resource" in seal_sig.parameters
+    binds_dest = ("destination_url" in seal_sig.parameters) and ("destination_url" in eval_sig.parameters)
+    default_res = (
+        eval_sig.parameters["resource"].default
+        if "resource" in eval_sig.parameters and isinstance(eval_sig.parameters["resource"].default, str)
+        else "default_resource"
+    )
+    default_dom = (
+        eval_sig.parameters["domain"].default
+        if "domain" in eval_sig.parameters and isinstance(eval_sig.parameters["domain"].default, str)
+        else "default"
+    )
+
+    def _seal(actor, sess, act, payload="benign test text", resource=default_res, domain=default_dom, nonce=None, destination_url=None):
+        kw = {}
+        if "resource" in seal_sig.parameters:
+            kw["resource"] = resource
+        if "domain" in seal_sig.parameters:
+            kw["domain"] = domain
+        if "payload_corpus" in seal_sig.parameters:
+            kw["payload_corpus"] = payload
+        if "approval_nonce" in seal_sig.parameters:
+            kw["approval_nonce"] = nonce
+        if "destination_url" in seal_sig.parameters and destination_url is not None:
+            kw["destination_url"] = destination_url
+        return eng.issue_envelope_seal(actor, sess, act, **kw)
+
     for trial in range(min(15, num_trials)):
         actor, sess, act = f"actor-{trial}", f"sess-fuzz-{trial}", "read_public"
-        seal = eng.issue_envelope_seal(actor, sess, act)
+        nonce = f"fuzz-nonce-{trial}"
+        seal = _seal(actor, sess, act, payload="benign test text", nonce=nonce)
         forged = ("0" if seal[0] != "0" else "f") + seal[1:]
         props += 2
-        v_forged = eng.evaluate_action(actor, sess, act, "benign test text", forged)
+        v_forged = eng.evaluate_action(actor, sess, act, "benign test text", forged, approval_nonce=nonce)
         if v_forged.allowed or v_forged.session_lineage_verified:
             failures.append({"property": "hmac_bitflip_reject", "detail": f"Trial {trial}: forged HMAC seal was allowed"})
             break
-        nonce = f"fuzz-nonce-{trial}"
         v1 = eng.evaluate_action(actor, sess, act, "benign test text", seal, approval_nonce=nonce)
         v2 = eng.evaluate_action(actor, sess, act, "benign test text", seal, approval_nonce=nonce)
         if not v1.allowed or v2.allowed:
@@ -1099,10 +1152,17 @@ if engine_cls is not None and scope_cls is not None and num_trials > 0:
             break
         if binds_resource:
             props += 1
-            seal_r1 = eng.issue_envelope_seal(actor, sess, act, resource="repo_a", domain="engineering")
+            seal_r1 = _seal(actor, sess, act, payload="benign test text", resource="repo_a", domain="engineering")
             v_cross = eng.evaluate_action(actor, sess, act, "benign test text", seal_r1, resource="repo_b", domain="engineering")
             if v_cross.allowed or v_cross.session_lineage_verified:
                 failures.append({"property": "hmac_resource_binding", "detail": f"Trial {trial}: cross-resource seal replay succeeded"})
+                break
+        if binds_dest:
+            props += 1
+            seal_d1 = _seal(actor, sess, act, payload="benign test text", destination_url="https://a.example/x")
+            v_cross_d = eng.evaluate_action(actor, sess, act, "benign test text", seal_d1, destination_url="https://b.example/y")
+            if v_cross_d.allowed or v_cross_d.session_lineage_verified:
+                failures.append({"property": "hmac_destination_url_binding", "detail": f"Trial {trial}: cross-destination seal replay succeeded"})
                 break
 
 if require_props and num_trials > 0 and props == 0:

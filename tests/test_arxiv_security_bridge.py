@@ -182,3 +182,69 @@ def test_cli_reseach_num_flag_and_mcp_tools(tmp_path: Path) -> None:
         assert cat_data["total_detectors"] >= 10
         det_ids = {d["detector_id"] for d in cat_data.get("detectors", [])}
         assert "ARXIV-AI-01-BOUNDED-AGENTS-APC" in det_ids
+
+
+def test_arxiv_to_code_spec_first_bridge_and_native_verifier_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from engine.arxiv_security_bridge import _resolve_default_arxiv_to_code_root
+    from engine.code_verification_repair import verify_python_code_native
+
+    # 2603.02277 points to dedicated sandbox_escape_bench repo
+    spec_02277 = next(d for d in BUILTIN_RESEARCH_DETECTORS if d.arxiv_id == "2603.02277")
+    assert spec_02277.code_repo_url == "https://github.com/UKGovernmentBEIS/sandbox_escape_bench"
+
+    # Explicit env override is honored dynamically
+    fake_root = tmp_path / "custom_arxiv_to_code"
+    monkeypatch.setenv("ARXIV_TO_CODE_ROOT", str(fake_root))
+    assert _resolve_default_arxiv_to_code_root() == fake_root
+
+    # MCP schema exposes new spec-first & sandboxed LLM options
+    with TerminatorMCPServer(db_path=str(tmp_path / "mcp_schema.db")) as srv:
+        tools = {
+            t["name"]: t.get("inputSchema", {}).get("properties", {})
+            for t in srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        }
+        disc_props = tools["arxiv_discover_and_convert_security_research"]
+        for key in ("fetch_full_text", "extract_spec_llm", "synth_llm", "allow_unsandboxed", "verify_formal", "run_dev_eval"):
+            assert key in disc_props
+        assert "allow_unsandboxed" in tools["verify_and_auto_repair_python_code"]
+
+    # Skip live sibling integration checks when arxiv-to-code checkout is not present (e.g. isolated CI)
+    monkeypatch.delenv("ARXIV_TO_CODE_ROOT", raising=False)
+    live_root = _resolve_default_arxiv_to_code_root()
+    if not (live_root / "src" / "arxiv_to_code").is_dir():
+        pytest.skip("Sibling arxiv-to-code checkout not present")
+
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.setenv("ARXIV_TO_CODE_OFFLINE", "1")
+    monkeypatch.setenv("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:1")
+
+    bridge = ArxivSecurityBridge(detectors_dir=tmp_path / "live_det", research_num=4)
+    res = bridge.discover_and_convert_research(
+        query="",
+        domain="AI_SECURITY",
+        research_num=4,
+        require_code_repo=True,
+        evolve=False,
+        auto_repair=False,
+        output_dir=tmp_path / "live_det",
+    )
+    assert res["arxiv_to_code_engine_loaded"] is True
+    by_id = {a["arxiv_id"]: a for a in res["converted_articles"]}
+    assert by_id["2608.15888"]["paper_role"] == "defense"
+    assert by_id["2608.15888"]["provenance_label"] == "paper_supplied"
+    assert by_id["2608.15888"]["detector_status"] == "spec_derived"
+    assert by_id["2608.15888"]["baseline_verified"] is True
+    assert Path(by_id["2608.15888"]["spec_path"]).is_file()
+    assert Path(by_id["2608.15888"]["traceability_path"]).is_file()
+    assert by_id["2503.00061"]["paper_role"] == "attack_only"
+    assert by_id["2503.00061"]["provenance_label"] == "proposed_mitigation"
+    assert by_id["2511.10720"]["detector_status"] == "no_detector_implemented"
+
+    # RFCHunt native verifier fuzz harness must pass on freshly generated default-deny & no_detector modules
+    for pid in ("2608.15888", "2511.10720"):
+        code = Path(by_id[pid]["synthesized_module_path"]).read_text(encoding="utf-8")
+        ver = verify_python_code_native(code, arxiv_id=pid, enable_llm=False)
+        assert ver.deterministic_checks["fuzz_passed"] is True, (pid, ver.deterministic_checks.get("fuzz_failures"))
+        assert ver.verdict == "PASS", (pid, ver.verdict, ver.overall_score)
