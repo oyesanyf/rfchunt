@@ -1324,6 +1324,7 @@ class PlannerTodolist:
         self.task_id = task_id
         self.db = db
         self.steps: Dict[str, TodoStep] = {}
+        self._steps_by_chain: Dict[str, List[TodoStep]] = {}
         self._recorded_chains: Set[str] = set()
         self._lock = threading.RLock()
 
@@ -1337,6 +1338,9 @@ class PlannerTodolist:
         """Records an ordered multi-step attack chain once into the durable todolist."""
         with self._lock:
             if chain_id in self._recorded_chains:
+                cached_steps = self._steps_by_chain.get(chain_id)
+                if cached_steps is not None:
+                    return list(cached_steps)
                 return [s for s in self.steps.values() if s.chain_id == chain_id]
 
             created: List[TodoStep] = []
@@ -1369,6 +1373,7 @@ class PlannerTodolist:
                     metadata=dict(raw_step),
                 )
                 self.steps[step_id] = step
+                self._steps_by_chain.setdefault(chain_id, []).append(step)
                 created.append(step)
                 prev_step_id = step_id
 
@@ -1393,14 +1398,25 @@ class PlannerTodolist:
             self._recorded_chains.add(chain_id)
             return created
 
-    def get_ready_steps(self, established_facts: Set[str]) -> List[TodoStep]:
+    def get_ready_steps(
+        self,
+        established_facts: Set[str],
+        chain_id: Optional[str] = None,
+    ) -> List[TodoStep]:
         """
         Returns ONLY pending steps whose upstream steps are COMPLETED and whose
         prerequisite facts are satisfied by `established_facts`.
+        When `chain_id` is supplied, restricts evaluation to that chain via index.
         """
         with self._lock:
             ready: List[TodoStep] = []
-            ordered = sorted(self.steps.values(), key=lambda s: (s.chain_id, s.step_order))
+            if chain_id is not None:
+                chain_steps = self._steps_by_chain.get(chain_id)
+                if chain_steps is None:
+                    chain_steps = [s for s in self.steps.values() if s.chain_id == chain_id]
+                ordered = sorted(chain_steps, key=lambda s: s.step_order)
+            else:
+                ordered = sorted(self.steps.values(), key=lambda s: (s.chain_id, s.step_order))
             for step in ordered:
                 if step.status not in ("PENDING", "READY"):
                     continue
@@ -1454,7 +1470,9 @@ class PlannerTodolist:
 
     def is_chain_complete(self, chain_id: str) -> bool:
         with self._lock:
-            chain_steps = [s for s in self.steps.values() if s.chain_id == chain_id]
+            chain_steps = self._steps_by_chain.get(chain_id)
+            if chain_steps is None:
+                chain_steps = [s for s in self.steps.values() if s.chain_id == chain_id]
             return bool(chain_steps) and all(s.status == "COMPLETED" for s in chain_steps)
 
     def _sync_status(self, step: TodoStep) -> None:
@@ -1492,6 +1510,16 @@ class PlannerTodolist:
                     yielded_fact_id=row.get("yielded_fact_id"),
                     metadata=dict(row.get("metadata") or {}),
                 )
+                chain_list = self._steps_by_chain.setdefault(step.chain_id, [])
+                if step.step_id not in self.steps:
+                    chain_list.append(step)
+                else:
+                    for idx_s, existing_s in enumerate(chain_list):
+                        if existing_s.step_id == step.step_id:
+                            chain_list[idx_s] = step
+                            break
+                    else:
+                        chain_list.append(step)
                 self.steps[step.step_id] = step
                 self._recorded_chains.add(step.chain_id)
                 restored += 1
@@ -1527,6 +1555,7 @@ class WorkerTraceStore:
         self.task_id = task_id
         self.db = db
         self.traces: Dict[str, WorkerTrace] = {}
+        self._search_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
         self._lock = threading.Lock()
 
     def record_trace(
@@ -1558,6 +1587,20 @@ class WorkerTraceStore:
                 traffic_id=traffic_id,
             )
             self.traces[tid] = tr
+            if self._search_cache:
+                tr_haystack = " ".join([
+                    tr.summary,
+                    tr.raw_observation,
+                    tr.tool_name,
+                    tr.target_asset_id or "",
+                    " ".join(tr.extracted_facts),
+                ]).lower()
+                stale_keys = [
+                    ck for ck in self._search_cache
+                    if not ck[0] or any(tok in tr_haystack for tok in ck[0].lower().split())
+                ]
+                for ck in stale_keys:
+                    self._search_cache.pop(ck, None)
         if self.db and hasattr(self.db, "save_worker_trace"):
             try:
                 self.db.save_worker_trace(
@@ -1621,32 +1664,47 @@ class WorkerTraceStore:
         error snippets, headers, routes, or extracted facts.
         """
         q = str(query or "").strip()
+        cache_key = (q, int(limit))
+        with self._lock:
+            cached = self._search_cache.get(cache_key)
+            if cached is not None:
+                return [dict(r) for r in cached]
+
+        result_rows: Optional[List[Dict[str, Any]]] = None
         if self.db and hasattr(self.db, "search_all_worker_traces"):
             try:
                 rows = self.db.search_all_worker_traces(query=q, task_id=self.task_id, limit=limit)
                 if rows:
-                    return rows
+                    result_rows = rows
             except Exception:
                 pass
-        tokens = [t.lower() for t in q.split() if t.strip()]
+        if result_rows is None:
+            tokens = [t.lower() for t in q.split() if t.strip()]
+            with self._lock:
+                candidates = list(self.traces.values())
+            if not tokens:
+                result_rows = [t.to_dict() for t in reversed(candidates)][:limit]
+            else:
+                matched: List[Tuple[int, WorkerTrace]] = []
+                for tr in candidates:
+                    haystack = " ".join([
+                        tr.summary,
+                        tr.raw_observation,
+                        tr.tool_name,
+                        tr.target_asset_id or "",
+                        " ".join(tr.extracted_facts),
+                    ]).lower()
+                    score = sum(1 for tok in tokens if tok in haystack)
+                    if score > 0:
+                        matched.append((score, tr))
+                matched.sort(key=lambda item: item[0], reverse=True)
+                result_rows = [tr.to_dict() for _, tr in matched[:limit]]
+
         with self._lock:
-            candidates = list(self.traces.values())
-        if not tokens:
-            return [t.to_dict() for t in reversed(candidates)][:limit]
-        matched: List[Tuple[int, WorkerTrace]] = []
-        for tr in candidates:
-            haystack = " ".join([
-                tr.summary,
-                tr.raw_observation,
-                tr.tool_name,
-                tr.target_asset_id or "",
-                " ".join(tr.extracted_facts),
-            ]).lower()
-            score = sum(1 for tok in tokens if tok in haystack)
-            if score > 0:
-                matched.append((score, tr))
-        matched.sort(key=lambda item: item[0], reverse=True)
-        return [tr.to_dict() for _, tr in matched[:limit]]
+            if len(self._search_cache) >= 512:
+                self._search_cache.clear()
+            self._search_cache[cache_key] = [dict(r) for r in result_rows]
+        return result_rows
 
 
 # ---------------------------------------------------------------------------
@@ -2418,6 +2476,11 @@ class ExplorationGraph:
         self.nodes: Dict[str, ExplorationNode] = {}
         self.edges: List[DirectedEdge] = []
         self.anchors: Set[Tuple[str, str]] = set()  # (node_id, asset_id)
+        self._facts_cache: Optional[Set[str]] = None
+
+    def invalidate_facts_cache(self) -> None:
+        with self._lock:
+            self._facts_cache = None
 
     def add_intent(
         self,
@@ -2439,7 +2502,21 @@ class ExplorationGraph:
             attributes=attrs,
         )
         with self._lock:
+            existed = node_id in self.nodes
             self.nodes[node_id] = node
+            if existed:
+                self._facts_cache = None
+            elif self._facts_cache is not None and node_type in ("FACT", "WIRE_PRIMITIVE", "FINDING_PRIMITIVE", "CONFIRMED_EXPLOIT", "FINDING") and status in ("VERIFIED", "PROVEN"):
+                self._facts_cache.add(node_id)
+                cap = attrs.get("capability_class")
+                if cap:
+                    self._facts_cache.add(f"CAP:{str(cap).upper()}")
+                rule_id = attrs.get("rule_id")
+                if rule_id:
+                    self._facts_cache.add(str(rule_id))
+                fact_key = attrs.get("fact_key")
+                if fact_key:
+                    self._facts_cache.add(str(fact_key))
         if anchored_asset_id:
             self.anchor_asset(node_id, anchored_asset_id)
         self.event_bus.emit("node_added", {"node_id": node_id, "node_type": node_type, "status": status})
@@ -2546,22 +2623,24 @@ class ExplorationGraph:
 
     def get_established_facts(self) -> Set[str]:
         """Returns the set of verified fact/primitive IDs and capability tags in the graph."""
-        facts: Set[str] = set()
         with self._lock:
-            nodes_snap = list(self.nodes.values())
-        for n in nodes_snap:
-            if n.node_type in ("FACT", "WIRE_PRIMITIVE", "FINDING_PRIMITIVE", "CONFIRMED_EXPLOIT", "FINDING") and n.status in ("VERIFIED", "PROVEN"):
-                facts.add(n.node_id)
-                cap = n.attributes.get("capability_class")
-                if cap:
-                    facts.add(f"CAP:{str(cap).upper()}")
-                rule_id = n.attributes.get("rule_id")
-                if rule_id:
-                    facts.add(str(rule_id))
-                fact_key = n.attributes.get("fact_key")
-                if fact_key:
-                    facts.add(str(fact_key))
-        return facts
+            if self._facts_cache is not None:
+                return set(self._facts_cache)
+            facts: Set[str] = set()
+            for n in self.nodes.values():
+                if n.node_type in ("FACT", "WIRE_PRIMITIVE", "FINDING_PRIMITIVE", "CONFIRMED_EXPLOIT", "FINDING") and n.status in ("VERIFIED", "PROVEN"):
+                    facts.add(n.node_id)
+                    cap = n.attributes.get("capability_class")
+                    if cap:
+                        facts.add(f"CAP:{str(cap).upper()}")
+                    rule_id = n.attributes.get("rule_id")
+                    if rule_id:
+                        facts.add(str(rule_id))
+                    fact_key = n.attributes.get("fact_key")
+                    if fact_key:
+                        facts.add(str(fact_key))
+            self._facts_cache = facts
+            return set(facts)
 
 
 # ---------------------------------------------------------------------------
@@ -4234,10 +4313,10 @@ class ArtexWorker:
             return True, []
 
         yielded_facts: List[str] = []
+        established = self.exploration_graph.get_established_facts()
         # Step through the chain sequentially so step N+1 unlocks only after step N yields a fact
         for _ in range(len(step_ids) + 1):
-            established = self.exploration_graph.get_established_facts()
-            ready_steps = [s for s in self.todolist.get_ready_steps(established) if s.chain_id == candidate.node_id]
+            ready_steps = self.todolist.get_ready_steps(established, chain_id=candidate.node_id)
             if not ready_steps:
                 break
             for step in ready_steps:
@@ -4257,6 +4336,9 @@ class ArtexWorker:
                 )
                 self.todolist.mark_completed(step.step_id, yielded_fact_id=fact_id)
                 yielded_facts.append(fact_id)
+                established.add(fact_id)
+                if step.capability_class:
+                    established.add(f"CAP:{str(step.capability_class).upper()}")
 
         return self.todolist.is_chain_complete(candidate.node_id), yielded_facts
 
@@ -6108,6 +6190,7 @@ class DualGraphAttackEngine:
                             attributes=attrs,
                         )
                         self.exploration_graph.nodes[nid] = exp_node
+                        self.exploration_graph._facts_cache = None
                         if scanner_n in table_scanners:
                             seen_table_sigs.add(sig)
                         if anchor_id:
@@ -6980,8 +7063,10 @@ class DualGraphAttackEngine:
 
             new_candidates = self.planner.plan_next_round(round_num=r_idx)
             round_candidates: List[ExplorationNode] = list(new_candidates)
+            seen_round_ids: Set[str] = {c.node_id for c in round_candidates}
             for p in self.exploration_graph.get_pending_candidates():
-                if p not in round_candidates:
+                if p.node_id not in seen_round_ids:
+                    seen_round_ids.add(p.node_id)
                     round_candidates.append(p)
 
             for cand in round_candidates:
@@ -6994,7 +7079,7 @@ class DualGraphAttackEngine:
 
             round_verified = 0
             effective_executor_fn = executor_fn if executor_fn is not None else self.default_executor_fn
-            if self.workers > 1 and len(round_candidates) > 1:
+            if effective_executor_fn is not None and self.workers > 1 and len(round_candidates) > 1:
                 _pool_workers = max(self.workers, min(6, len(round_candidates)))
                 with ThreadPoolExecutor(max_workers=_pool_workers) as pool:
                     futs = []
@@ -7019,21 +7104,35 @@ class DualGraphAttackEngine:
                         except Exception as exc:
                             logger.debug("Concurrent worker execution failed: %s", exc)
             else:
-                for idx, cand in enumerate(round_candidates, start=1):
-                    if not self.budget_ledger.can_start_worker():
+                _batch_chunk = 250
+                for chunk_start in range(0, len(round_candidates), _batch_chunk):
+                    chunk = round_candidates[chunk_start : chunk_start + _batch_chunk]
+                    chunk_ctx = (
+                        self.db.batch_writes()
+                        if (effective_executor_fn is None and self.db is not None and hasattr(self.db, "batch_writes"))
+                        else contextlib.nullcontext()
+                    )
+                    stopped_on_budget = False
+                    with chunk_ctx:
+                        for offset, cand in enumerate(chunk, start=1):
+                            idx = chunk_start + offset
+                            if not self.budget_ledger.can_start_worker():
+                                stopped_on_budget = True
+                                break
+                            if not self.budget_ledger.can_start_intent(
+                                intent_tokens=_safe_nonneg_int(cand.attributes.get("intent_tokens_used"), 0),
+                                intent_turns=_safe_nonneg_int(cand.attributes.get("intent_turns_used"), 0),
+                                intent_id=cand.node_id,
+                            ):
+                                cand.attributes["budget_deferred"] = True
+                                cand.attributes["intent_budget_exhausted"] = True
+                                continue
+                            worker_label = f"artex-worker-r{r_idx}-{((idx - 1) % self.workers) + 1}"
+                            if self.worker.execute_candidate(cand, executor_fn=effective_executor_fn, worker_id=worker_label):
+                                verified_count += 1
+                                round_verified += 1
+                    if stopped_on_budget:
                         break
-                    if not self.budget_ledger.can_start_intent(
-                        intent_tokens=_safe_nonneg_int(cand.attributes.get("intent_tokens_used"), 0),
-                        intent_turns=_safe_nonneg_int(cand.attributes.get("intent_turns_used"), 0),
-                        intent_id=cand.node_id,
-                    ):
-                        cand.attributes["budget_deferred"] = True
-                        cand.attributes["intent_budget_exhausted"] = True
-                        continue
-                    worker_label = f"artex-worker-r{r_idx}-{((idx - 1) % self.workers) + 1}"
-                    if self.worker.execute_candidate(cand, executor_fn=effective_executor_fn, worker_id=worker_label):
-                        verified_count += 1
-                        round_verified += 1
 
             drained = self.event_bus.drain()
             has_discovery_events = any(

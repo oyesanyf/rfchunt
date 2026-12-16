@@ -727,6 +727,14 @@ class Database:
                     "CREATE INDEX IF NOT EXISTS idx_blackboard_domain_rfc "
                     "ON blackboard_nodes(domain, rfc_id)"
                 )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_worker_traces_task_created "
+                    "ON worker_execution_traces(task_id, created_at DESC)"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_todolist_task_chain "
+                    "ON planner_todolist(task_id, chain_id, step_order)"
+                )
                 self.conn.commit()
             except Exception:
                 if self.conn.in_transaction:

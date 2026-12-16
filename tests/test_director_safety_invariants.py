@@ -2391,3 +2391,100 @@ def test_cisco_defense_bridge_discovers_tools_bin_and_artex_chain_respects_use_f
         srv._execute_tool("artex_run_attack_chain", {"use_fusion": "false"})
 
 
+def test_planner_todolist_chain_index_and_worker_advance_parity(tmp_path: Path) -> None:
+    from database import Database
+    from engine.dual_graph_engine import (
+        ArtexWorker,
+        ExplorationGraph,
+        PlannerTodolist,
+        WorkerTraceStore,
+    )
+
+    db = Database(str(tmp_path / "todo_idx.db"))
+    try:
+        eg = ExplorationGraph(db=db, task_id="task-idx")
+        eg.add_intent(
+            node_id="PRIM-1",
+            node_type="FINDING_PRIMITIVE",
+            label="SSRF primitive",
+            attributes={"capability_class": "SSRF_PIVOT", "rule_id": "SSRF-01"},
+            status="VERIFIED",
+        )
+        eg.add_intent(
+            node_id="PRIM-2",
+            node_type="FINDING_PRIMITIVE",
+            label="Auth primitive",
+            attributes={"capability_class": "AUTH_BOUNDARY", "rule_id": "AUTH-01"},
+            status="VERIFIED",
+        )
+
+        # Register two multi-step chains and verify chain_id-indexed get_ready_steps parity
+        todo_indexed = PlannerTodolist(task_id="task-idx", db=db)
+        todo_global = PlannerTodolist(task_id="task-idx", db=None)
+        for todo in (todo_indexed, todo_global):
+            steps_a = todo.register_chain_plan(
+                "CHAIN-A",
+                [
+                    {"desc": "Step A1", "capability": "SSRF_PIVOT"},
+                    {"desc": "Step A2", "capability": "EXPLOIT_PIVOT"},
+                ],
+                initial_prereq_facts=["PRIM-1"],
+            )
+            todo.register_chain_plan(
+                "CHAIN-B",
+                [
+                    {"desc": "Step B1", "capability": "AUTH_BOUNDARY"},
+                    {"desc": "Step B2", "capability": "PRIV_ESC"},
+                ],
+                initial_prereq_facts=["PRIM-2"],
+            )
+        assert len(steps_a) == 2
+
+        est = eg.get_established_facts()
+        assert "PRIM-1" in est and "CAP:SSRF_PIVOT" in est
+        ready_a = todo_indexed.get_ready_steps(est, chain_id="CHAIN-A")
+        ready_global_a = [s for s in todo_global.get_ready_steps(est) if s.chain_id == "CHAIN-A"]
+        assert [s.step_id for s in ready_a] == [s.step_id for s in ready_global_a] == ["TODO-CHAIN-A-S1"]
+        assert todo_indexed.is_chain_complete("CHAIN-A") is False
+
+        cand_a = eg.add_intent(
+            node_id="CHAIN-A",
+            node_type="ATTACK_CANDIDATE",
+            label="Chain A candidate",
+            attributes={"todolist_step_ids": ["TODO-CHAIN-A-S1", "TODO-CHAIN-A-S2"]},
+        )
+        trace_store = WorkerTraceStore(task_id="task-idx", db=db)
+        worker = ArtexWorker(
+            exploration_graph=eg,
+            db=db,
+            todolist=todo_indexed,
+            trace_store=trace_store,
+        )
+        ok_a, yielded_a = worker._advance_todolist_steps(cand_a, "worker-1")
+        assert ok_a is True
+        assert yielded_a == ["FACT-TODO-CHAIN-A-S1", "FACT-TODO-CHAIN-A-S2"]
+        assert todo_indexed.is_chain_complete("CHAIN-A") is True
+        assert todo_indexed.is_chain_complete("CHAIN-B") is False
+
+        # Established facts cache must include newly yielded facts & capabilities
+        est_after = eg.get_established_facts()
+        assert "FACT-TODO-CHAIN-A-S1" in est_after
+        assert "FACT-TODO-CHAIN-A-S2" in est_after
+        assert "CAP:EXPLOIT_PIVOT" in est_after
+
+        # restore_from_db repopulates _steps_by_chain accurately
+        restored_todo = PlannerTodolist(task_id="task-idx", db=db)
+        assert restored_todo.restore_from_db() == 4
+        assert restored_todo.is_chain_complete("CHAIN-A") is True
+        assert restored_todo.is_chain_complete("CHAIN-B") is False
+        assert [s.step_id for s in restored_todo.get_ready_steps(est_after, chain_id="CHAIN-B")] == ["TODO-CHAIN-B-S1"]
+
+        # WorkerTraceStore cache invalidates selectively on record_trace
+        assert trace_store.search_all_worker_traces("alpha_route", limit=5) == []
+        trace_store.record_trace("w1", "CHAIN-A", "ssrf_probe", summary="hit /alpha_route", raw_observation="alpha_route ok")
+        hits = trace_store.search_all_worker_traces("alpha_route", limit=5)
+        assert len(hits) == 1 and hits[0]["intent_id"] == "CHAIN-A"
+    finally:
+        db.close()
+
+
