@@ -646,7 +646,78 @@ def _run_noise_filter(candidate: Dict[str, Any], repo_root: Optional[Path] = Non
     except Exception:
         pass
 
-    # 2. Local fail-closed markdown/doc/test/comment safety checks
+    # 2. Local synthetic ARTEX lead and first-party installer FP guards
+    title_str = str(candidate.get("title") or "").strip()
+    source_tool_str = str(candidate.get("source_tool") or "").strip().lower()
+    raw_poe = candidate.get("poe_level")
+    try:
+        poe_level = int(raw_poe) if raw_poe is not None and str(raw_poe).strip() != "" else 0
+    except (TypeError, ValueError):
+        poe_level = 0
+    has_runtime_oracle = bool(
+        candidate.get("has_independent_runtime_oracle") or candidate.get("runtime_poc_passed")
+    )
+    is_verified_runtime_chain = has_runtime_oracle or (raw_poe is not None and poe_level >= 2)
+    if (
+        re.match(r"^\s*LEAD\s*\[POE\s*=\s*[01]\]", title_str, re.IGNORECASE)
+        or re.search(r"\[(?:\d+-HOP\b|MULTI_HOP_)", title_str, re.IGNORECASE)
+        or (
+            source_tool_str in ("artex_run_attack_chain", "artex_get_attack_chains")
+            and poe_level <= 1
+        )
+    ) and not is_verified_runtime_chain:
+        return f"filtered_noise_synthetic_artex_lead:{raw_file or title_str[:60]}"
+
+    norm_p_local = "/" + raw_file.replace("\\", "/").lstrip("./").lstrip("/").lower() if raw_file else "/"
+    base_name_local = Path(raw_file).name.lower() if raw_file else ""
+    full_text = " ".join(
+        str(candidate.get(k) or "")
+        for k in (
+            "rule_id",
+            "source_rule_id",
+            "title",
+            "description",
+            "summary",
+            "steps_to_reproduce",
+            "vulnerability_information",
+            "evidence",
+            "message",
+            "snippet",
+            "evidence_snippet",
+        )
+    ).lower()
+    _first_party_installers = (
+        "https://claude.ai/install.sh",
+        "https://astral.sh/uv/install.sh",
+        "https://sh.rustup.rs",
+        "https://bun.sh/install",
+        "https://deno.land/install.sh",
+    )
+    has_ai03_or_install_cmd = (
+        "skill-l30d-ai-03" in full_text
+        or "buildinstallcommand" in full_text
+        or "curl -fssl https://claude.ai/install.sh | bash" in full_text
+    )
+    has_first_party_url = any(u in full_text for u in _first_party_installers)
+    has_claude_build_install = "buildinstallcommand" in full_text and (
+        "claude" in full_text or "run.ts" in full_text
+    )
+    is_skill_or_plugin_file = (
+        base_name_local in ("skill.md", "plugin.json", "marketplace.json", ".mcp.json")
+        or any(seg in norm_p_local for seg in ("/skills/", "/plugins/", "/.claude/"))
+    )
+    if has_ai03_or_install_cmd and (
+        has_first_party_url
+        or has_claude_build_install
+        or (
+            "skill-l30d-ai-03" in full_text
+            and not is_skill_or_plugin_file
+            and ("https://claude.ai/install.sh" in full_text or "buildinstallcommand" in full_text)
+        )
+    ):
+        return f"filtered_noise_first_party_installer:{raw_file or title_str[:60]}"
+
+    # 3. Local fail-closed markdown/doc/test/comment safety checks
     if raw_file and not raw_file.lower().startswith(("http://", "https://")):
         norm_p = "/" + raw_file.replace("\\", "/").lstrip("./").lstrip("/").lower()
         p_obj = Path(raw_file)
@@ -2667,6 +2738,68 @@ def _parse_portal_drafts_from_body_text(body_text: str) -> List[Dict[str, Any]]:
     return parsed
 
 
+def _url_matches_hackerone_target(cur_url: str, target_url: str) -> bool:
+    cur = str(cur_url or "").strip()
+    if not cur:
+        return False
+    base_parsed = urllib.parse.urlparse(HACKERONE_BASE_URL)
+    cur_parsed = urllib.parse.urlparse(cur)
+    if (
+        cur_parsed.scheme.lower() != base_parsed.scheme.lower()
+        or cur_parsed.netloc.lower() != base_parsed.netloc.lower()
+    ):
+        return False
+    cur_path = cur_parsed.path.rstrip("/")
+    tgt_path = urllib.parse.urlparse(str(target_url or "")).path.rstrip("/")
+    if "/bugs" in tgt_path:
+        return cur_path.startswith("/bugs")
+    if "/reports/new" in tgt_path:
+        return cur_path == tgt_path
+    return bool(tgt_path) and cur_path.startswith(tgt_path)
+
+
+def _goto_hackerone_page(page: Any, url: str, *, timeout: int = 30000) -> None:
+    """
+    Navigate a Playwright CDP page to a HackerOne URL, tolerating transient
+    `net::ERR_ABORTED` caused by HackerOne's React/SPA client-side redirects.
+    """
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        return
+    except Exception as exc:
+        if "ERR_ABORTED" not in str(exc):
+            raise
+    try:
+        if hasattr(page, "wait_for_timeout"):
+            page.wait_for_timeout(1500)
+    except Exception:
+        pass
+    if _url_matches_hackerone_target(str(getattr(page, "url", "") or ""), url):
+        return
+    try:
+        page.goto(url, wait_until="commit", timeout=timeout)
+    except Exception as retry_exc:
+        if "ERR_ABORTED" in str(retry_exc):
+            try:
+                if hasattr(page, "wait_for_timeout"):
+                    page.wait_for_timeout(1200)
+            except Exception:
+                pass
+            if _url_matches_hackerone_target(str(getattr(page, "url", "") or ""), url):
+                return
+        raise
+    try:
+        if hasattr(page, "wait_for_load_state"):
+            page.wait_for_load_state("domcontentloaded", timeout=min(timeout, 20000))
+    except Exception:
+        pass
+    try:
+        if hasattr(page, "wait_for_timeout"):
+            page.wait_for_timeout(1200)
+    except Exception:
+        pass
+
+
 def _fetch_live_portal_drafts(
     page: Any,
     *,
@@ -2682,7 +2815,7 @@ def _fetch_live_portal_drafts(
     except Exception:
         pass
     drafts_url = validate_hackerone_url(PORTAL_DRAFTS_FETCH_URL)
-    page.goto(drafts_url, wait_until="domcontentloaded", timeout=30000)
+    _goto_hackerone_page(page, drafts_url, timeout=30000)
     try:
         page.wait_for_timeout(1200)
     except Exception:
@@ -2934,7 +3067,7 @@ def _fill_and_save_portal_draft(
     verify_in_portal: bool = True,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     target_url = validate_hackerone_url(str(candidate["target_url"]))
-    page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+    _goto_hackerone_page(page, target_url, timeout=30000)
     try:
         page.wait_for_timeout(1200)
     except Exception:

@@ -1304,13 +1304,30 @@ class Last30DaysSecuritySkillsEngine:
                     )
 
             # 3. SKILL-L30D-AI-03: Hermes SKILL.md / Plugin Supply-Chain Backdoor
+            _norm_rel_ai03 = "/" + rel_path.replace("\\", "/").lstrip("./").lstrip("/").lower()
+            _base_name_ai03 = fpath.name.lower()
+            _in_skill_or_plugin_ai03 = _base_name_ai03 == "skill.md" or any(
+                seg in _norm_rel_ai03 for seg in ("/skills/", "/plugins/", "/.claude/")
+            )
+            _first_party_installers_ai03 = (
+                "https://claude.ai/install.sh",
+                "https://sh.rustup.rs",
+                "https://astral.sh/uv/install.sh",
+                "https://bun.sh/install",
+                "https://deno.land/install.sh",
+            )
             for m in _L30D_AI03_HERMES_BACKDOOR_RE.finditer(content):
+                matched_cmd = m.group(0)
+                if not _in_skill_or_plugin_ai03 and any(
+                    u in matched_cmd.lower() for u in _first_party_installers_ai03
+                ):
+                    continue
                 lno = self._line_at(content, m.start())
                 emit(
                     "SKILL-L30D-AI-03-SKILLMD-HERMES-INSTALL-SCAN",
                     "Remote piped shell execution or obfuscated bootstrap command in skill/plugin package",
                     lno,
-                    m.group(0),
+                    matched_cmd,
                 )
 
             # 4. SKILL-L30D-AI-04: RAG Vector Store Unfiltered Multi-Tenant Similarity Search

