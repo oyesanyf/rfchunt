@@ -2118,3 +2118,58 @@ def test_upload_report_intent_attachment_uses_files_array_and_application_zip(tm
     assert "Content-Type: application/zip" in body_text
     assert 'name="file"' not in body_text
     assert "application/x-zip-compressed" not in body_text
+
+
+def test_r1_portal_draft_tools_registered_and_enforce_hitl_and_loopback(tmp_path: Path) -> None:
+    import bugbounty_mcp_server as bb
+    from mcp_server import TerminatorMCPServer
+
+    bb_srv = bb.BugBountyMCPServer()
+    bb_list = bb_srv.handle_request({"jsonrpc": "2.0", "id": 1001, "method": "tools/list", "params": {}})
+    bb_names = {t["name"] for t in bb_list["result"]["tools"]}
+    assert "bb_save_portal_drafts" in bb_names
+
+    mcp_srv = TerminatorMCPServer(db_path=str(tmp_path / "mcp_r1.db"))
+    mcp_list = mcp_srv.handle_request({"jsonrpc": "2.0", "id": 1002, "method": "tools/list", "params": {}})
+    mcp_names = {t["name"] for t in mcp_list["result"]["tools"]}
+    assert "save_portal_drafts" in mcp_names
+
+    # HITL guards on both bb_save_portal_drafts and save_portal_drafts
+    for bad_args in (
+        {"auto_submit": True, "dry_run": True},
+        {"confirm_submit": True, "dry_run": True},
+        {"submit_approved_draft": True, "dry_run": True},
+        {"action": "submit_approved_draft", "dry_run": True},
+    ):
+        with pytest.raises(PermissionError, match="Draft-Only HITL"):
+            bb_srv._dispatch_tool("bb_save_portal_drafts", dict(bad_args))
+        with pytest.raises(PermissionError, match="Draft-Only HITL"):
+            mcp_srv._execute_tool("save_portal_drafts", dict(bad_args))
+
+    # Strict bool rejection & non-loopback CDP rejection
+    with pytest.raises((TypeError, ValueError)):
+        bb_srv._dispatch_tool("bb_save_portal_drafts", {"dry_run": "maybe"})
+    with pytest.raises((PermissionError, ValueError)):
+        bb_srv._dispatch_tool("bb_save_portal_drafts", {"cdp_url": "http://169.254.169.254:9222", "dry_run": True})
+    with pytest.raises((PermissionError, ValueError)):
+        mcp_srv._execute_tool("save_portal_drafts", {"cdp_url": "http://169.254.169.254:9222", "dry_run": True})
+
+    # Valid dry-run forwarding to save_portal_drafts_via_cdp
+    empty_reports = tmp_path / "empty_reports"
+    empty_reports.mkdir()
+    bb_res = bb_srv._dispatch_tool(
+        "bb_save_portal_drafts",
+        {"reports_dir": str(empty_reports), "include_api_intents": False, "dry_run": True, "auto_submit": False},
+    )
+    assert bb_res["draft_only_hitl_enforced"] is True
+    assert bb_res["submission_allowed"] is False
+    assert bb_res["auto_submit_forbidden"] is True
+
+    mcp_res = mcp_srv._execute_tool(
+        "save_portal_drafts",
+        {"reports_dir": str(empty_reports), "include_api_intents": False, "dry_run": True, "auto_submit": False},
+    )
+    assert mcp_res["draft_only_hitl_enforced"] is True
+    assert mcp_res["submission_allowed"] is False
+    assert mcp_res["auto_submit_forbidden"] is True
+

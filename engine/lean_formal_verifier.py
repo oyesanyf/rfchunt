@@ -17,6 +17,7 @@ Two-Layer Integrity Model:
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import os
@@ -24,11 +25,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-from engine.host_containment import silent_subprocess_run
+from engine.host_containment import CREATE_NO_WINDOW, silent_subprocess_run
 
 
 _THEOREM_RE = re.compile(
@@ -2224,3 +2226,683 @@ def evaluate_lean_domains(
         violations_count=violations_count,
         degradation_reason=degradation_reason,
     )
+
+
+# ---------------------------------------------------------------------------
+# R9: Lean 4 + `lake` Machine-Checked Draft Quality Gate
+# ---------------------------------------------------------------------------
+
+_DRAFT_GATE_BUILD_LOCK = threading.Lock()
+_DRAFT_GATE_BUILD_CACHE: Dict[Tuple[str, str], float] = {}
+_LAKE_VERSION_CACHE: Dict[str, str] = {}
+
+_DOC_FILENAMES_STEM = frozenset({
+    "readme",
+    "changelog",
+    "contributing",
+    "license",
+    "code_of_conduct",
+    "security",
+    "notice",
+    "authors",
+    "history",
+})
+_DOC_MARKUP_EXTS = frozenset({".md", ".mdx", ".rst", ".adoc"})
+_DOC_STEM_EXTS = frozenset({"", ".md", ".mdx", ".rst", ".adoc", ".txt", ".markdown"})
+_STATIC_AST_METHODS = frozenset({
+    "static_local_check",
+    "ast",
+    "python_ast",
+    "node_check",
+    "cargo_check",
+    "cargo_metadata",
+    "gofmt",
+    "syntax_check",
+})
+_STATIC_FORMAL_METHODS = frozenset({"z3", "lean4", "formal", "static_formal"})
+
+
+def _default_lean4_dir() -> Path:
+    return (Path(__file__).resolve().parent.parent / "formal" / "lean4").resolve()
+
+
+def _resolve_lake_binary(lean_dir: Optional[Path] = None) -> Optional[str]:
+    exe_ext = ".exe" if os.name == "nt" else ""
+    candidates: List[Path] = []
+    which_lake = shutil.which("lake")
+    if which_lake:
+        candidates.append(Path(which_lake))
+    elan_home = os.environ.get("ELAN_HOME", "").strip()
+    if elan_home:
+        candidates.append(Path(elan_home) / "bin" / f"lake{exe_ext}")
+    candidates.append(Path.home() / ".elan" / "bin" / f"lake{exe_ext}")
+    if lean_dir is not None:
+        repo_root = lean_dir.parent.parent if lean_dir.name == "lean4" else lean_dir
+        candidates.append(repo_root / "tools" / "lean4" / "bin" / f"lake{exe_ext}")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand.resolve())
+        except OSError:
+            continue
+    return None
+
+
+def _get_lake_version(lake_bin: str, cwd: Path, timeout_seconds: float = 10.0) -> Optional[str]:
+    cached = _LAKE_VERSION_CACHE.get(lake_bin)
+    if cached is not None:
+        return cached
+    try:
+        proc = silent_subprocess_run(
+            [lake_bin, "--version"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=min(timeout_seconds, 10.0),
+        )
+        if proc.returncode == 0:
+            ver = (proc.stdout or "").strip().splitlines()[0].strip() if (proc.stdout or "").strip() else ""
+            if ver:
+                _LAKE_VERSION_CACHE[lake_bin] = ver
+                return ver
+    except Exception:
+        pass
+    return None
+
+
+def _pick_first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in mapping and mapping[k] is not None:
+            return mapping[k]
+    return None
+
+
+def _safe_bool_flag(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    try:
+        return _coerce_strict_bool(val, field_name="draft_gate_flag")
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_nonneg_int(val: Any, default: int = 1) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = int(val)
+        return parsed if parsed >= 0 else 0
+    except (ValueError, TypeError):
+        return default
+
+
+def _normalize_verification_kind(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    low = s.lower().replace("-", "_")
+    if low in ("staticast", "static_ast", "ast"):
+        return "staticAst"
+    if low in ("staticformal", "static_formal", "formal"):
+        return "staticFormal"
+    if low in ("runtimeexploit", "runtime_exploit", "runtime"):
+        return "runtimeExploit"
+    return None
+
+
+def _is_doc_or_markdown_path(raw_path: str) -> bool:
+    p_str = raw_path.strip().replace("\\", "/")
+    if not p_str:
+        return False
+    p = Path(p_str)
+    suffix = p.suffix.lower()
+    if suffix in _DOC_MARKUP_EXTS:
+        return True
+    if p.stem.lower() in _DOC_FILENAMES_STEM and suffix in _DOC_STEM_EXTS:
+        return True
+    return False
+
+
+def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Normalizes any candidate/draft/finding mapping into the exact 19 decidable
+    fields expected by `DraftQualityGate.DraftCandidate`, using fail-closed defaults.
+    """
+    if not isinstance(candidate, Mapping):
+        raise TypeError(f"candidate must be a mapping, got {type(candidate).__name__}")
+
+    raw_matched = _pick_first_present(candidate, "matched_structured_scope", "matchedStructuredScope")
+    if raw_matched is not None:
+        matched_structured_scope = _safe_bool_flag(raw_matched, False)
+    else:
+        scope_id = _pick_first_present(candidate, "structured_scope_id", "matched_scope_id", "scope_id")
+        scope_match = candidate.get("scope_match")
+        if scope_id is not None and str(scope_id).strip():
+            matched_structured_scope = True
+        elif isinstance(scope_match, Mapping):
+            matched_structured_scope = bool(scope_match.get("matched") or scope_match.get("id"))
+        else:
+            matched_structured_scope = False
+
+    raw_eligible = _pick_first_present(candidate, "eligible_for_submission", "eligibleForSubmission")
+    if raw_eligible is not None:
+        eligible_for_submission = _safe_bool_flag(raw_eligible, False)
+    elif isinstance(candidate.get("structured_scope"), Mapping):
+        eligible_for_submission = _safe_bool_flag(
+            candidate["structured_scope"].get("eligible_for_submission"),
+            False,
+        )
+    else:
+        eligible_for_submission = False
+
+    explicitly_out_of_scope = _safe_bool_flag(
+        _pick_first_present(candidate, "explicitly_out_of_scope", "explicitlyOutOfScope", "out_of_scope"),
+        False,
+    )
+
+    has_runtime_boundary_test = _safe_bool_flag(
+        _pick_first_present(
+            candidate,
+            "has_runtime_boundary_test",
+            "hasRuntimeBoundaryTest",
+            "has_independent_runtime_oracle",
+            "runtime_boundary_test_passed",
+            "runtime_poc_passed",
+        ),
+        False,
+    )
+
+    raw_z3 = _pick_first_present(candidate, "has_z3_sat_witness", "hasZ3SatWitness")
+    if raw_z3 is not None:
+        has_z3_sat_witness = _safe_bool_flag(raw_z3, False)
+    else:
+        z3_from_params = _safe_bool_flag(candidate.get("proof_oracle_from_candidate_params"), False)
+        z3_status = str(candidate.get("z3_status") or "").strip().lower()
+        po_res = candidate.get("proof_oracle_result")
+        po_res_sat = (
+            isinstance(po_res, Mapping)
+            and _safe_bool_flag(po_res.get("from_candidate_params"), False)
+            and str(po_res.get("verdict") or po_res.get("z3_status") or "").strip().lower() == "sat"
+        )
+        has_z3_sat_witness = (z3_from_params and z3_status == "sat") or po_res_sat
+
+    raw_multi = _pick_first_present(
+        candidate, "has_multi_engine_corroboration", "hasMultiEngineCorroboration"
+    )
+    if raw_multi is not None:
+        has_multi_engine_corroboration = _safe_bool_flag(raw_multi, False)
+    else:
+        det_list = _pick_first_present(
+            candidate, "detected_by", "_detected_by_list", "corroborating_engines"
+        )
+        if isinstance(det_list, (list, tuple, set)):
+            has_multi_engine_corroboration = len({str(x).strip().lower() for x in det_list if str(x).strip()}) >= 2
+        else:
+            scanner_str = str(candidate.get("scanner") or "").strip()
+            parts = [p.strip().lower() for p in scanner_str.split(",") if p.strip()]
+            has_multi_engine_corroboration = len(set(parts)) >= 2
+
+    verif_kind = _normalize_verification_kind(
+        _pick_first_present(candidate, "verification_kind", "verificationKind")
+    )
+    if verif_kind is None:
+        verif_method = str(
+            _pick_first_present(
+                candidate, "verification_method", "verification_mode", "verification_basis"
+            )
+            or ""
+        ).strip().lower()
+        static_ast_only = _safe_bool_flag(
+            _pick_first_present(candidate, "static_ast_only", "ast_only"), False
+        )
+        if static_ast_only or verif_method in _STATIC_AST_METHODS:
+            verif_kind = "staticAst"
+        elif has_runtime_boundary_test or _safe_bool_flag(candidate.get("poc_verified_runtime"), False):
+            verif_kind = "runtimeExploit"
+        elif (
+            has_z3_sat_witness
+            or _safe_bool_flag(candidate.get("has_lean4_witness"), False)
+            or verif_method in _STATIC_FORMAL_METHODS
+        ):
+            verif_kind = "staticFormal"
+        else:
+            verif_kind = "staticAst"
+
+    claimed_poe_level = _safe_nonneg_int(
+        _pick_first_present(candidate, "claimed_poe_level", "claimedPoeLevel", "poe_level"),
+        default=1,
+    )
+
+    raw_claims_rt = _pick_first_present(candidate, "claims_proven_runtime", "claimsProvenRuntime")
+    if raw_claims_rt is not None:
+        claims_proven_runtime = _safe_bool_flag(raw_claims_rt, False)
+    else:
+        ep_status = str(candidate.get("epistemic_status") or "").strip().upper()
+        ev_lane = str(candidate.get("evidence_lane") or "").strip().upper()
+        claims_proven_runtime = (ep_status == "PROVEN_RUNTIME") or (
+            ev_lane in ("VERIFIED_EXPLOIT", "LANE_1_PROVEN")
+        )
+
+    raw_doc = _pick_first_present(candidate, "is_doc_or_markdown", "isDocOrMarkdown")
+    if raw_doc is not None:
+        is_doc_or_markdown = _safe_bool_flag(raw_doc, False)
+    else:
+        raw_file = str(_pick_first_present(candidate, "file_path", "file", "asset") or "")
+        is_doc_or_markdown = _is_doc_or_markdown_path(raw_file)
+
+    is_docstring_or_comment = _safe_bool_flag(
+        _pick_first_present(
+            candidate,
+            "is_docstring_or_comment",
+            "isDocstringOrComment",
+            "docstring_or_comment_only",
+        ),
+        False,
+    )
+
+    raw_refuted = _pick_first_present(candidate, "proof_oracle_refuted", "proofOracleRefuted")
+    if raw_refuted is not None:
+        proof_oracle_refuted = _safe_bool_flag(raw_refuted, False)
+    else:
+        po_verdict = str(candidate.get("proof_oracle_verdict") or "").strip().upper()
+        z3_status = str(candidate.get("z3_status") or "").strip().lower()
+        po_res = candidate.get("proof_oracle_result")
+        po_res_ref = (
+            isinstance(po_res, Mapping)
+            and str(po_res.get("verdict") or "").strip().upper() == "REFUTED"
+        )
+        proof_oracle_refuted = (po_verdict == "REFUTED") or (z3_status == "unsat") or po_res_ref
+
+    is_hardcoded_url_parameterized_fp = _safe_bool_flag(
+        _pick_first_present(
+            candidate,
+            "is_hardcoded_url_parameterized_fp",
+            "isHardcodedUrlParameterizedFp",
+            "hardcoded_url_fp",
+        ),
+        False,
+    )
+
+    auto_submit_forbidden = _safe_bool_flag(
+        _pick_first_present(
+            candidate,
+            "auto_submit_forbidden",
+            "autoSubmitForbidden",
+            "draft_only_hitl_enforced",
+            "draftOnlyHitlEnforced",
+        ),
+        False,
+    )
+    raw_submission_allowed = _pick_first_present(
+        candidate, "submission_allowed", "submissionAllowed"
+    )
+    draft_only_hitl = _safe_bool_flag(
+        _pick_first_present(
+            candidate, "draft_only_hitl_enforced", "draftOnlyHitlEnforced"
+        ),
+        False,
+    )
+    if raw_submission_allowed is not None:
+        submission_allowed = _safe_bool_flag(raw_submission_allowed, True)
+    elif draft_only_hitl:
+        submission_allowed = False
+    else:
+        submission_allowed = True
+    requires_archive = _safe_bool_flag(
+        _pick_first_present(candidate, "requires_archive", "requiresArchive"),
+        True,
+    )
+
+    raw_arch_present = _pick_first_present(candidate, "archive_present", "archivePresent")
+    if raw_arch_present is not None:
+        archive_present = _safe_bool_flag(raw_arch_present, False)
+    else:
+        zip_path = _pick_first_present(candidate, "attachment_zip_path", "archive_path")
+        archive_present = bool(zip_path and Path(str(zip_path)).is_file())
+
+    raw_arch_ref = _pick_first_present(
+        candidate, "archive_referenced_in_body", "archiveReferencedInBody"
+    )
+    if raw_arch_ref is not None:
+        archive_referenced_in_body = _safe_bool_flag(raw_arch_ref, False)
+    else:
+        body = str(_pick_first_present(candidate, "vulnerability_information", "body") or "")
+        archive_referenced_in_body = (
+            "_verification.zip" in body or "Verification Archive Contents" in body
+        )
+
+    is_duplicate_intent = _safe_bool_flag(
+        _pick_first_present(
+            candidate, "is_duplicate_intent", "isDuplicateIntent", "is_duplicate"
+        ),
+        False,
+    )
+
+    return {
+        "matched_structured_scope": matched_structured_scope,
+        "eligible_for_submission": eligible_for_submission,
+        "explicitly_out_of_scope": explicitly_out_of_scope,
+        "verification_kind": verif_kind,
+        "claimed_poe_level": claimed_poe_level,
+        "claims_proven_runtime": claims_proven_runtime,
+        "is_doc_or_markdown": is_doc_or_markdown,
+        "is_docstring_or_comment": is_docstring_or_comment,
+        "proof_oracle_refuted": proof_oracle_refuted,
+        "is_hardcoded_url_parameterized_fp": is_hardcoded_url_parameterized_fp,
+        "has_multi_engine_corroboration": has_multi_engine_corroboration,
+        "has_z3_sat_witness": has_z3_sat_witness,
+        "has_runtime_boundary_test": has_runtime_boundary_test,
+        "auto_submit_forbidden": auto_submit_forbidden,
+        "submission_allowed": submission_allowed,
+        "requires_archive": requires_archive,
+        "archive_present": archive_present,
+        "archive_referenced_in_body": archive_referenced_in_body,
+        "is_duplicate_intent": is_duplicate_intent,
+    }
+
+
+def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
+    """Deterministic fallback mirror of `DraftQualityGate.gateRejectionReasons`."""
+    reasons: List[str] = []
+    if not facts["matched_structured_scope"]:
+        reasons.append("unmatched_structured_scope")
+    if not facts["eligible_for_submission"]:
+        reasons.append("ineligible_for_submission")
+    if facts["explicitly_out_of_scope"]:
+        reasons.append("explicitly_out_of_scope")
+
+    vk = facts["verification_kind"]
+    poe = int(facts["claimed_poe_level"])
+    if vk in ("staticAst", "staticFormal"):
+        if facts["claims_proven_runtime"]:
+            reasons.append("static_claim_marked_proven_runtime")
+        if poe > 2:
+            reasons.append("static_claim_poe_level_exceeds_2")
+    else:
+        if not facts["has_runtime_boundary_test"]:
+            reasons.append("runtime_claim_missing_boundary_test")
+        if poe > 3:
+            reasons.append("runtime_claim_poe_level_exceeds_3")
+
+    if facts["is_doc_or_markdown"]:
+        reasons.append("noise_doc_or_markdown")
+    if facts["is_docstring_or_comment"]:
+        reasons.append("noise_docstring_or_comment")
+    if facts["proof_oracle_refuted"]:
+        reasons.append("proof_oracle_refuted")
+    if facts["is_hardcoded_url_parameterized_fp"]:
+        reasons.append("hardcoded_url_parameterized_fp")
+    if not (
+        facts["has_multi_engine_corroboration"]
+        or facts["has_z3_sat_witness"]
+        or facts["has_runtime_boundary_test"]
+    ):
+        reasons.append("missing_substantiation_corroboration")
+
+    if not facts["auto_submit_forbidden"]:
+        reasons.append("hitl_auto_submit_not_forbidden")
+    if facts["submission_allowed"]:
+        reasons.append("hitl_submission_allowed_forbidden")
+    if facts["requires_archive"] and not facts["archive_present"]:
+        reasons.append("missing_verification_archive")
+    if facts["requires_archive"] and not facts["archive_referenced_in_body"]:
+        reasons.append("verification_archive_not_referenced_in_body")
+    if facts["is_duplicate_intent"]:
+        reasons.append("duplicate_intent")
+    return reasons
+
+
+def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
+    def _b(key: str) -> str:
+        return "true" if facts[key] else "false"
+
+    vk = facts["verification_kind"]
+    if vk not in ("staticAst", "staticFormal", "runtimeExploit"):
+        vk = "staticAst"
+    poe = max(0, int(facts["claimed_poe_level"]))
+
+    return "\n".join(
+        [
+            "import DraftQualityGate",
+            "",
+            "open DraftQualityGate",
+            "",
+            "def candidate : DraftCandidate := {",
+            f"  matchedStructuredScope := {_b('matched_structured_scope')}",
+            f"  eligibleForSubmission := {_b('eligible_for_submission')}",
+            f"  explicitlyOutOfScope := {_b('explicitly_out_of_scope')}",
+            f"  verificationKind := .{vk}",
+            f"  claimedPoeLevel := {poe}",
+            f"  claimsProvenRuntime := {_b('claims_proven_runtime')}",
+            f"  isDocOrMarkdown := {_b('is_doc_or_markdown')}",
+            f"  isDocstringOrComment := {_b('is_docstring_or_comment')}",
+            f"  proofOracleRefuted := {_b('proof_oracle_refuted')}",
+            f"  isHardcodedUrlParameterizedFp := {_b('is_hardcoded_url_parameterized_fp')}",
+            f"  hasMultiEngineCorroboration := {_b('has_multi_engine_corroboration')}",
+            f"  hasZ3SatWitness := {_b('has_z3_sat_witness')}",
+            f"  hasRuntimeBoundaryTest := {_b('has_runtime_boundary_test')}",
+            f"  autoSubmitForbidden := {_b('auto_submit_forbidden')}",
+            f"  submissionAllowed := {_b('submission_allowed')}",
+            f"  requiresArchive := {_b('requires_archive')}",
+            f"  archivePresent := {_b('archive_present')}",
+            f"  archiveReferencedInBody := {_b('archive_referenced_in_body')}",
+            f"  isDuplicateIntent := {_b('is_duplicate_intent')}",
+            "}",
+            "",
+            "#eval evaluateDraftGate candidate",
+            "#eval gateRejectionReasons candidate",
+            "",
+            "theorem candidate_approved : evaluateDraftGate candidate = true := by",
+            "  decide",
+            "",
+        ]
+    )
+
+
+def _parse_lean_gate_output(stdout: str) -> Tuple[Optional[bool], Optional[List[str]]]:
+    lines = [ln.rstrip() for ln in (stdout or "").splitlines()]
+    eval_bool: Optional[bool] = None
+    list_start_idx: Optional[int] = None
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if eval_bool is None and stripped in ("true", "false"):
+            eval_bool = stripped == "true"
+            continue
+        if eval_bool is not None and stripped.startswith("["):
+            list_start_idx = idx
+            break
+
+    reasons: Optional[List[str]] = None
+    if list_start_idx is not None:
+        buf: List[str] = []
+        for ln in lines[list_start_idx:]:
+            buf.append(ln)
+            joined = " ".join(x.strip() for x in buf)
+            if joined.endswith("]"):
+                try:
+                    parsed = ast.literal_eval(joined)
+                    if isinstance(parsed, list):
+                        reasons = [str(item) for item in parsed]
+                except Exception:
+                    reasons = None
+                break
+    return eval_bool, reasons
+
+
+def _ensure_draft_quality_gate_built(
+    root: Path,
+    lake_bin: str,
+    timeout_seconds: float,
+) -> Optional[str]:
+    """
+    Ensures `DraftQualityGate` is compiled to `.olean` in `root`, cached per
+    process by `DraftQualityGate.lean` mtime and `.olean` existence.
+    Returns `None` on success, or an error reason string on failure.
+    """
+    src_file = root / "DraftQualityGate.lean"
+    if not src_file.is_file():
+        return "missing_draft_quality_gate_lean"
+    audit = audit_lean_file(src_file)
+    if not audit.clean_proofs:
+        return "draft_quality_gate_proof_integrity_violation"
+
+    olean_file = root / ".lake" / "build" / "lib" / "lean" / "DraftQualityGate.olean"
+    try:
+        src_mtime = src_file.stat().st_mtime
+    except OSError:
+        return "draft_quality_gate_stat_failed"
+
+    cache_key = (str(root), lake_bin)
+    with _DRAFT_GATE_BUILD_LOCK:
+        cached_mtime = _DRAFT_GATE_BUILD_CACHE.get(cache_key)
+        if cached_mtime == src_mtime and olean_file.is_file():
+            return None
+
+        try:
+            proc = silent_subprocess_run(
+                [lake_bin, "build", "DraftQualityGate"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            return "lake_build_draft_quality_gate_timeout"
+        except OSError as exc:
+            return f"lake_build_os_error:{type(exc).__name__}"
+
+        if proc.returncode != 0 or not olean_file.is_file():
+            return f"lake_build_draft_quality_gate_failed:rc={proc.returncode}"
+
+        _DRAFT_GATE_BUILD_CACHE[cache_key] = src_mtime
+        return None
+
+
+def verify_draft_quality_with_lean4(
+    candidate_facts: Mapping[str, Any],
+    lean_dir: Optional[Union[str, Path]] = None,
+    timeout_seconds: float = 30.0,
+) -> Dict[str, Any]:
+    """
+    Machine-checks a candidate draft's concrete facts against `DraftQualityGate`
+    in Lean 4's kernel via `lake env lean --stdin` (`shell=False`).
+
+    Fail-closed: returns `passed=True` ONLY when `DraftQualityGate` builds cleanly
+    and Lean 4 proves `evaluateDraftGate candidate = true := by decide` with
+    returncode == 0 and empty rejection reasons.
+    """
+    t0 = time.monotonic()
+    theorem_name = "DraftQualityGate.draft_gate_sound"
+    root = Path(lean_dir).resolve() if lean_dir is not None else _default_lean4_dir()
+    facts = build_draft_gate_facts(candidate_facts)
+    fallback_reasons = _python_draft_gate_reasons(facts)
+
+    lake_bin = _resolve_lake_binary(root)
+    if not lake_bin or not (root / "lakefile.toml").is_file():
+        reasons = list(fallback_reasons)
+        reasons.append("lean4_lake_unavailable")
+        return {
+            "passed": False,
+            "kernel_checked": False,
+            "theorem": theorem_name,
+            "reasons": reasons,
+            "facts": facts,
+            "lake_version": None,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+    lake_version = _get_lake_version(lake_bin, root, timeout_seconds=timeout_seconds)
+    build_err = _ensure_draft_quality_gate_built(root, lake_bin, timeout_seconds=timeout_seconds)
+    if build_err is not None:
+        reasons = list(fallback_reasons)
+        if build_err not in reasons:
+            reasons.append(build_err)
+        return {
+            "passed": False,
+            "kernel_checked": False,
+            "theorem": theorem_name,
+            "reasons": reasons,
+            "facts": facts,
+            "lake_version": lake_version,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+    lean_src = _render_draft_candidate_lean(facts)
+    run_kwargs: Dict[str, Any] = {
+        "cwd": str(root),
+        "input": lean_src,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_seconds,
+        "shell": False,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = CREATE_NO_WINDOW
+
+    try:
+        proc = subprocess.run([lake_bin, "env", "lean", "--stdin"], **run_kwargs)
+    except subprocess.TimeoutExpired:
+        reasons = list(fallback_reasons)
+        reasons.append("lean_stdin_timeout")
+        return {
+            "passed": False,
+            "kernel_checked": False,
+            "theorem": theorem_name,
+            "reasons": reasons,
+            "facts": facts,
+            "lake_version": lake_version,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+    except OSError as exc:
+        reasons = list(fallback_reasons)
+        reasons.append(f"lean_stdin_os_error:{type(exc).__name__}")
+        return {
+            "passed": False,
+            "kernel_checked": False,
+            "theorem": theorem_name,
+            "reasons": reasons,
+            "facts": facts,
+            "lake_version": lake_version,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+    out_s = proc.stdout or ""
+    err_s = proc.stderr or ""
+    eval_bool, lean_reasons = _parse_lean_gate_output(out_s)
+    has_sorry_diag = "uses 'sorry'" in out_s.lower() or "uses 'sorry'" in err_s.lower()
+
+    if proc.returncode == 0 and eval_bool is True and lean_reasons == [] and not has_sorry_diag:
+        return {
+            "passed": True,
+            "kernel_checked": True,
+            "theorem": theorem_name,
+            "reasons": [],
+            "facts": facts,
+            "lake_version": lake_version,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+    # Kernel rejected via `by decide` proving `evaluateDraftGate candidate = true` is false,
+    # or Lean exited non-zero.
+    kernel_rejected = eval_bool is False and lean_reasons is not None
+    final_reasons = lean_reasons if lean_reasons is not None else list(fallback_reasons)
+    if not final_reasons:
+        final_reasons = [f"lean_kernel_rejected:rc={proc.returncode}"]
+
+    return {
+        "passed": False,
+        "kernel_checked": bool(kernel_rejected),
+        "theorem": theorem_name,
+        "reasons": final_reasons,
+        "facts": facts,
+        "lake_version": lake_version,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }

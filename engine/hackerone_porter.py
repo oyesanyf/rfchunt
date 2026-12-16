@@ -2072,6 +2072,45 @@ def validate_finding_against_scope(
     return "manual_verify_required"
 
 
+_RAW_AST_DUMP_LINE_RX = re.compile(
+    r"^(?:\s*(?:Module|FunctionDef|AsyncFunctionDef|ClassDef|Assign|Expr|Call|Attribute|Name|Constant)\s*\(.*|.*ast\.dump\(.*)$",
+    re.IGNORECASE,
+)
+_RAW_AST_DUMP_INLINE_RX = re.compile(
+    r"\b(?:Module|FunctionDef|AsyncFunctionDef|ClassDef|Assign|Expr|Call|Attribute)\s*\([^`\n]*(?:body|targets|func|args|value)\s*=[^`\n]*\)",
+    re.IGNORECASE,
+)
+_INTERNAL_SCANNER_LEAK_RX = re.compile(
+    r"(?:,?\s*draft_intel\s*=\s*`?[^`\s,)]+`?|VERIFIED_EXPLOIT\s*\(\s*poe_level\s*=\s*3\s*\)|\bRFCHUNT-SEC-001\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_internal_scanner_artifacts(text: str, *, allow_runtime_label: bool = False) -> str:
+    """Strips internal scanner debug artifacts (`draft_intel=...`, `RFCHUNT-SEC-001`, raw AST dumps)."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned_lines: List[str] = []
+    for ln in raw.splitlines():
+        if _RAW_AST_DUMP_LINE_RX.match(ln):
+            continue
+        ln_clean = _RAW_AST_DUMP_INLINE_RX.sub("", ln)
+        ln_clean = re.sub(r",?\s*draft_intel\s*=\s*`?[^`\s,)]+`?", "", ln_clean, flags=re.IGNORECASE)
+        ln_clean = re.sub(r"\s*\(?\s*`?RFCHUNT-SEC-001`?\s*\)?", "", ln_clean, flags=re.IGNORECASE)
+        if not allow_runtime_label:
+            ln_clean = re.sub(
+                r"VERIFIED_EXPLOIT\s*\(\s*poe_level\s*=\s*3\s*\)",
+                "Static source & AST verification",
+                ln_clean,
+                flags=re.IGNORECASE,
+            )
+        ln_clean = re.sub(r"\(\s*`\s*`\s*\)", "", ln_clean).rstrip()
+        if ln_clean or not ln.strip():
+            cleaned_lines.append(ln_clean)
+    return "\n".join(cleaned_lines).strip()
+
+
 def build_hackerone_report_draft(
     finding: Dict[str, Any],
     campaign: HackerOneCampaign,
@@ -2089,7 +2128,8 @@ def build_hackerone_report_draft(
     """Formats a verified or deterministic RFCHunt finding into a context-grounded, secret- & PHI-redacted HackerOne draft."""
     from engine.hackerone_draft_intel import build_intelligent_draft_sections
 
-    rule_id = str(finding.get("rule_id") or "RFCHUNT-SEC-001")
+    raw_rule_id = str(finding.get("rule_id") or "").strip()
+    rule_id = "" if raw_rule_id == "RFCHUNT-SEC-001" else raw_rule_id
     scanner = str(finding.get("scanner") or "RFCHunt")
     cwe = str(finding.get("cwe") or finding.get("cwe_id") or "CWE-20").upper()
     raw_sev = str(finding.get("severity") or "medium").strip().lower()
@@ -2104,11 +2144,19 @@ def build_hackerone_report_draft(
             else EpistemicStatus.PROVEN_STATIC_INVARIANT.value
         )
     ).upper()
+    is_runtime_proven = epistemic_status == EpistemicStatus.PROVEN_RUNTIME.value and poe_level >= 3
+    if not is_runtime_proven and poe_level >= 3:
+        poe_level = 2 if (finding.get("z3_witness") or finding.get("proof_oracle_result")) else 1
+
     file_path = str(finding.get("file_path") or finding.get("file") or "repository")
     line_num = int(finding.get("line_number") or finding.get("line") or 1)
 
-    title = _scrub_secrets_and_phi(str(finding.get("title") or f"{rule_id} security defect in {Path(file_path).name}"))[:140]
-    evidence = _scrub_secrets_and_phi(str(finding.get("evidence") or finding.get("raw_probe") or ""))
+    default_title_prefix = rule_id if rule_id else cwe
+    title = _scrub_secrets_and_phi(str(finding.get("title") or f"{default_title_prefix} security defect in {Path(file_path).name}"))[:140]
+    evidence = _strip_internal_scanner_artifacts(
+        _scrub_secrets_and_phi(str(finding.get("evidence") or finding.get("raw_probe") or "")),
+        allow_runtime_label=is_runtime_proven,
+    )
     witness = _scrub_secrets_and_phi(str(finding.get("counterexample_witness") or ""))
     formula = str(finding.get("violated_invariant_formula") or "").strip()
 
@@ -2121,7 +2169,7 @@ def build_hackerone_report_draft(
     eff_ai_disclosure = bool(include_ai_disclosure or policy_ai_req)
 
     intel = build_intelligent_draft_sections(
-        finding=finding,
+        finding={**finding, "rule_id": rule_id, "evidence": evidence},
         program_handle=campaign.handle,
         policy_text=campaign.policy_text,
         policy_rules=rules_dict,
@@ -2140,9 +2188,39 @@ def build_hackerone_report_draft(
     asset_id = asset_override.strip() or (campaign.in_scope_assets[0] if campaign.in_scope_assets else f"{Path(file_path).name}:{line_num}")
     scope_status = validate_finding_against_scope({**finding, "asset_identifier": asset_id}, campaign)
 
+    if is_runtime_proven:
+        verification_basis = f"Non-destructive runtime reproduction (`poe_level={poe_level}`)"
+    elif poe_level == 2 or bool(finding.get("z3_witness")) or bool(finding.get("proof_oracle_result")) or any(
+        tok in scanner.lower() for tok in ("z3", "lean", "prooforacle")
+    ):
+        verification_basis = "Formal Z3/Lean4 static witness"
+    else:
+        verification_basis = "Static source & AST verification"
+
+    detector_label = f"`{scanner}` / `{rule_id}`" if rule_id else f"`{scanner}`"
+    weakness_id_val = finding.get("weakness_id")
+    weakness_line = (
+        f"- **Weakness**: `{cwe}` (HackerOne `weakness_id={weakness_id_val}`)"
+        if weakness_id_val is not None
+        else f"- **Weakness**: `{cwe}`"
+    )
+    sv = (ev_dict or {}).get("stride_verdict") or {}
+    entry_pt = str(finding.get("attacker_entry_point") or finding.get("entry_point") or "").strip()
+    trust_bnd = str(finding.get("trust_boundary") or sv.get("target_boundary") or "").strip()
+    if entry_pt and trust_bnd:
+        boundary_line = f"- **Entry Point & Trust Boundary**: `{entry_pt}` crossing `{trust_bnd}`"
+    elif entry_pt:
+        boundary_line = f"- **Entry Point & Trust Boundary**: `{entry_pt}`"
+    elif trust_bnd:
+        boundary_line = f"- **Entry Point & Trust Boundary**: `{trust_bnd}`"
+    else:
+        sym_hint = str(finding.get("function_name") or finding.get("symbol") or "").strip()
+        loc_hint = f"{intel.display_path or file_path}:{line_num}" + (f" (`{sym_hint}`)" if sym_hint else "")
+        boundary_line = f"- **Entry Point & Trust Boundary**: Untrusted caller input reaching `{loc_hint}` (`{cwe}`)"
+
     vuln_info_parts: List[str] = [
         "## Executive Summary",
-        intel.executive_summary,
+        _strip_internal_scanner_artifacts(intel.executive_summary, allow_runtime_label=is_runtime_proven),
     ]
     if intel.policy_excerpts or intel.policy_alignment_summary:
         vuln_info_parts.extend(["", "## Policy Alignment", f"- {intel.policy_alignment_summary}"])
@@ -2153,10 +2231,11 @@ def build_hackerone_report_draft(
         [
             "",
             "## Affected Component & Location",
+            f"- **Structured Scope Asset**: `{asset_id}`",
             f"- **Asset / File**: `{intel.display_path or file_path}:{line_num}`",
-            f"- **Weakness**: `{cwe}`",
-            f"- **Epistemic Status**: `{epistemic_status}`",
-            f"- **Verification Tier**: `{lane}` (`poe_level={poe_level}`, detected by `{scanner}` / `{rule_id}`, draft_intel=`{intel.llm_status}`)",
+            weakness_line,
+            boundary_line,
+            f"- **Verification Basis**: {verification_basis} (detected by {detector_label})",
         ]
     )
     if intel.code_snippet:
@@ -2170,7 +2249,7 @@ def build_hackerone_report_draft(
         [
             "",
             "## Steps to Reproduce (PoC)",
-            "\n".join(intel.root_cause_steps),
+            _strip_internal_scanner_artifacts("\n".join(intel.root_cause_steps), allow_runtime_label=is_runtime_proven),
         ]
     )
     if formula:
@@ -2179,11 +2258,30 @@ def build_hackerone_report_draft(
         vuln_info_parts.extend(["", "## Supporting Evidence (Secrets & PHI Redacted)", f"```text\n{evidence[:1500]}\n```"])
     if witness:
         vuln_info_parts.extend(["", "## Counterexample Witness", f"```json\n{witness[:1000]}\n```"])
-    vuln_info_parts.extend(["", "## Recommended Fix", intel.remediation_guidance])
+    vuln_info_parts.extend(
+        [
+            "",
+            "## Recommended Fix",
+            _strip_internal_scanner_artifacts(intel.remediation_guidance, allow_runtime_label=is_runtime_proven),
+        ]
+    )
     if intel.verification_items:
         vuln_info_parts.extend(["", f"## {intel.verification_heading}"])
         for item in intel.verification_items:
-            vuln_info_parts.append(f"- {item}")
+            vuln_info_parts.append(f"- {_strip_internal_scanner_artifacts(item, allow_runtime_label=is_runtime_proven)}")
+    vuln_info_parts.extend(
+        [
+            "",
+            "## Verification Archive Contents",
+            "The attached `<slug>_verification.zip` archive contains the following redacted verification artifacts:",
+            "- `README.md` — Archive manifest, revision/file metadata, and offline inspection steps",
+            "- `report.md` — Full vulnerability narrative and impact summary",
+            "- `source_evidence.txt` — Redacted source snippet, pinned revision SHA, and file SHA-256",
+            "- `verification_transcript.txt` — Non-destructive verification transcript and assertion output",
+            "- `remediation.md` — Concrete defensive remediation guidance",
+            "- `metadata.json` — Structured draft metadata and Draft-Only HITL guard flags",
+        ]
+    )
     if eff_ai_disclosure:
         vuln_info_parts.extend(
             [
@@ -2196,9 +2294,12 @@ def build_hackerone_report_draft(
             ]
         )
 
-    impact_text = _scrub_secrets_and_phi(intel.security_impact)
+    impact_text = _strip_internal_scanner_artifacts(
+        _scrub_secrets_and_phi(intel.security_impact),
+        allow_runtime_label=is_runtime_proven,
+    )
 
-    raw_body = "\n".join(vuln_info_parts)
+    raw_body = _strip_internal_scanner_artifacts("\n".join(vuln_info_parts), allow_runtime_label=is_runtime_proven)
     try:
         from engine.draft_qa_checker import auto_repair_markdown
 
@@ -2358,6 +2459,400 @@ def match_scope_exclusion(
     return None
 
 
+_CWE_WEAKNESS_FALLBACKS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "cwe-78": (
+        ("os command injection", "command injection", "command injection - generic"),
+        ("cwe-77", "cwe-88", "cwe-94"),
+    ),
+    "cwe-77": (
+        ("command injection - generic", "command injection", "os command injection"),
+        ("cwe-78", "cwe-94"),
+    ),
+    "cwe-639": (
+        (
+            "insecure direct object reference (idor)",
+            "insecure direct object reference",
+            "idor",
+            "authorization bypass through user-controlled key",
+            "improper access control - generic",
+            "improper access control",
+        ),
+        ("cwe-284", "cwe-285", "cwe-862", "cwe-863"),
+    ),
+    "cwe-287": (
+        ("improper authentication - generic", "improper authentication", "authentication bypass"),
+        ("cwe-288", "cwe-306", "cwe-290", "cwe-347", "cwe-284"),
+    ),
+    "cwe-347": (
+        ("improper verification of cryptographic signature", "signature verification", "improper authentication"),
+        ("cwe-287", "cwe-345"),
+    ),
+    "cwe-89": (
+        ("sql injection", "sqli"),
+        ("cwe-943", "cwe-564"),
+    ),
+    "cwe-79": (
+        (
+            "cross-site scripting (xss) - generic",
+            "cross-site scripting (xss) - stored",
+            "cross-site scripting (xss) - reflected",
+            "cross-site scripting (xss) - dom",
+            "cross-site scripting",
+            "xss",
+        ),
+        ("cwe-80",),
+    ),
+    "cwe-22": (
+        ("path traversal", "directory traversal", "improper limitation of a pathname to a restricted directory"),
+        ("cwe-23", "cwe-36", "cwe-73"),
+    ),
+    "cwe-918": (
+        ("server-side request forgery (ssrf)", "server-side request forgery", "ssrf"),
+        ("cwe-601",),
+    ),
+    "cwe-94": (
+        ("code injection", "remote code execution", "improper control of generation of code"),
+        ("cwe-95", "cwe-78", "cwe-77"),
+    ),
+    "cwe-502": (
+        ("deserialization of untrusted data", "insecure deserialization"),
+        ("cwe-915",),
+    ),
+    "cwe-798": (
+        ("use of hard-coded credentials", "hard-coded credentials", "hardcoded credentials", "information disclosure"),
+        ("cwe-259", "cwe-321", "cwe-200"),
+    ),
+    "cwe-200": (
+        ("information disclosure", "exposure of sensitive information to an unauthorized actor"),
+        ("cwe-209", "cwe-532", "cwe-312", "cwe-798"),
+    ),
+    "cwe-352": (
+        ("cross-site request forgery (csrf)", "cross-site request forgery", "csrf"),
+        (),
+    ),
+    "cwe-434": (
+        ("unrestricted upload of file with dangerous type", "arbitrary file upload"),
+        ("cwe-22",),
+    ),
+    "cwe-611": (
+        ("improper restriction of xml external entity reference", "xml external entities (xxe)", "xxe"),
+        (),
+    ),
+    "cwe-284": (
+        ("improper access control - generic", "improper access control", "access control"),
+        ("cwe-862", "cwe-863", "cwe-639", "cwe-285"),
+    ),
+    "cwe-862": (
+        ("missing authorization", "improper access control - generic", "improper access control"),
+        ("cwe-284", "cwe-863", "cwe-639"),
+    ),
+    "cwe-863": (
+        ("incorrect authorization", "authorization bypass", "improper access control - generic", "improper access control"),
+        ("cwe-284", "cwe-862", "cwe-639"),
+    ),
+    "cwe-20": (
+        ("improper input validation", "violation of secure design principles"),
+        (),
+    ),
+    "cwe-400": (
+        ("uncontrolled resource consumption", "resource exhaustion", "denial of service"),
+        ("cwe-770",),
+    ),
+    "cwe-601": (
+        ("open redirect", "url redirection to untrusted site"),
+        (),
+    ),
+    "cwe-532": (
+        ("insertion of sensitive information into log file", "information disclosure"),
+        ("cwe-200",),
+    ),
+    "cwe-190": (
+        ("integer overflow or wraparound", "integer overflow"),
+        (),
+    ),
+    "cwe-125": (
+        ("out-of-bounds read",),
+        ("cwe-119", "cwe-787"),
+    ),
+    "cwe-787": (
+        ("out-of-bounds write", "heap overflow", "buffer overflow"),
+        ("cwe-119", "cwe-120", "cwe-121", "cwe-122"),
+    ),
+    "cwe-362": (
+        ("race condition", "time-of-check time-of-use (toctou)", "toctou"),
+        ("cwe-367",),
+    ),
+    "cwe-1321": (
+        ("improperly controlled modification of object prototype attributes ('prototype pollution')", "prototype pollution"),
+        ("cwe-915",),
+    ),
+    "cwe-436": (
+        ("interpretation conflict", "http request smuggling"),
+        ("cwe-444",),
+    ),
+    "cwe-444": (
+        ("inconsistent interpretation of http requests ('http request/response smuggling')", "http request smuggling"),
+        ("cwe-436",),
+    ),
+    "cwe-732": (
+        ("incorrect permission assignment for critical resource", "improper access control - generic"),
+        ("cwe-284",),
+    ),
+}
+
+_SCOPE_GIT_URL_RX = re.compile(
+    r"(?:https?://)?(github\.com|gitlab\.com|bitbucket\.org)/([A-Za-z0-9_.-]+)(?:/([A-Za-z0-9_.*-]+?))?(?:\.git)?(?=[/\s),;\]\"'#?]|$)",
+    re.IGNORECASE,
+)
+_LOCAL_FILE_EXT_RX = re.compile(
+    r"\.(?:py|pyi|js|jsx|mjs|cjs|ts|tsx|mts|cts|go|rs|c|h|cpp|cc|hpp|java|kt|cs|rb|php|sh|ps1|md|json|yml|yaml|txt)(?::\d+)?$",
+    re.IGNORECASE,
+)
+_CORE_TAG_RX = re.compile(r"\[\s*core\s*\]|(?<!non[- ])\bcore\b", re.IGNORECASE)
+_NON_CORE_TAG_RX = re.compile(r"\[\s*non[- ]?core\s*\]|\bnon[- ]?core\b", re.IGNORECASE)
+_GENERIC_REPO_NAME_BLACKLIST = frozenset({"src", "app", "api", "sdk", "cli", "docs", "test", "tests", "lib", "pkg", "repo"})
+
+
+def _normalize_structured_scope_item(sc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not isinstance(sc, dict):
+        return None
+    attrs = sc.get("attributes") if isinstance(sc.get("attributes"), dict) else sc
+    ident = str(attrs.get("asset_identifier") or "").strip()
+    if not ident:
+        return None
+    raw_id = sc.get("id")
+    try:
+        sc_id: Optional[int] = int(str(raw_id).strip()) if raw_id is not None and str(raw_id).strip() != "" else None
+    except (TypeError, ValueError):
+        sc_id = None
+    return {
+        "id": sc_id,
+        "asset_identifier": ident,
+        "asset_type": str(attrs.get("asset_type") or "OTHER").strip().upper(),
+        "eligible_for_submission": bool(attrs.get("eligible_for_submission", True)),
+        "eligible_for_bounty": bool(attrs.get("eligible_for_bounty", False)),
+        "instruction": str(attrs.get("instruction") or "").strip(),
+        "max_severity": str(attrs.get("max_severity") or "").strip(),
+    }
+
+
+def _extract_git_origin_url_from_repo(repo_path: str) -> str:
+    rp = str(repo_path or "").strip()
+    if not rp:
+        return ""
+    try:
+        cfg_p = Path(rp) / ".git" / "config"
+        if not cfg_p.is_file() or cfg_p.is_symlink():
+            return ""
+        cfg_txt = cfg_p.read_text(encoding="utf-8", errors="replace")[:8192]
+        m = re.search(
+            r"url\s*=\s*(?:https?://|git@)((?:github\.com|gitlab\.com|bitbucket\.org)[:/][A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?\s*$",
+            cfg_txt,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        if m:
+            return "https://" + m.group(1).replace(":", "/", 1)
+    except OSError:
+        pass
+    return ""
+
+
+def match_repo_or_url_to_structured_scope(
+    scopes: Sequence[Dict[str, Any]],
+    *,
+    repo_path: str = "",
+    github_url: str = "",
+    asset_identifier: str = "",
+    target_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Deterministically matches a repository path, GitHub URL, asset identifier, or
+    target URL against HackerOne `structured_scopes` (`asset_identifier` + `instruction`).
+
+    Fail-closed rules:
+      1. Explicitly ineligible scopes (`eligible_for_submission is False`) are checked FIRST.
+         If the target explicitly matches an ineligible scope (e.g. `github.com/modelcontextprotocol`),
+         returns `None` immediately without falling through to a broader wildcard scope.
+      2. Only `eligible_for_submission is True` scopes can be returned.
+      3. Deterministic ranking: exact repo URL / exact asset in `asset_identifier` > exact repo URL
+         in `instruction` > repo slug/name token match > domain wildcard > org wildcard, preferring
+         `[Core]` scopes over `[Non-Core]` scopes.
+    """
+    from engine.program_eligibility_db import _normalize_hostname, host_matches_scope_pattern
+
+    norm_scopes = [item for item in (_normalize_structured_scope_item(s) for s in (scopes or ())) if item is not None]
+    if not norm_scopes:
+        return None
+
+    git_origin = _extract_git_origin_url_from_repo(repo_path)
+    raw_inputs = [x for x in (github_url, target_url, asset_identifier, git_origin) if str(x or "").strip()]
+
+    target_repo_urls: set[str] = set()
+    target_org_urls: set[str] = set()
+    target_repo_slugs: set[str] = set()
+    target_owners: set[str] = set()
+    target_repo_names: set[str] = set()
+    target_hosts: set[str] = set()
+    target_urls_norm: set[str] = set()
+
+    for raw in raw_inputs:
+        s = str(raw).strip()
+        s_low = s.lower()
+        for m in _SCOPE_GIT_URL_RX.finditer(s_low):
+            host = m.group(1).lower()
+            owner = m.group(2).lower().rstrip(".,;:")
+            repo = (m.group(3) or "").lower().rstrip(".,;:")
+            if repo.endswith(".git"):
+                repo = repo[:-4]
+            if owner:
+                target_owners.add(owner)
+                target_org_urls.add(f"{host}/{owner}")
+            if repo and repo != "*":
+                target_repo_urls.add(f"{host}/{owner}/{repo}")
+                target_repo_slugs.add(f"{owner}/{repo}")
+                if repo not in _GENERIC_REPO_NAME_BLACKLIST and len(repo) >= 3:
+                    target_repo_names.add(repo)
+
+        is_local_file = bool(_LOCAL_FILE_EXT_RX.search(s_low)) or ("\\" in s)
+        if not is_local_file:
+            url_norm = re.sub(r"^https?://", "", s_low).rstrip("/").removesuffix(".git")
+            if url_norm:
+                target_urls_norm.add(url_norm)
+            h = _normalize_hostname(s)
+            if h and "." in h and h not in ALLOWED_SOURCE_REPO_HOSTS and not _LOCAL_FILE_EXT_RX.search(h):
+                target_hosts.add(h)
+
+    if repo_path and str(repo_path).strip():
+        rname = Path(str(repo_path).strip()).name.strip().lower()
+        if rname and rname not in (".", "..") and rname not in _GENERIC_REPO_NAME_BLACKLIST and len(rname) >= 3:
+            target_repo_names.add(rname)
+
+    asset_raw = str(asset_identifier or "").strip()
+    asset_is_local_file = bool(_LOCAL_FILE_EXT_RX.search(asset_raw)) or ("\\" in asset_raw)
+    asset_clean = "" if asset_is_local_file else asset_raw.lower()
+
+    if not any(
+        (target_repo_urls, target_org_urls, target_repo_slugs, target_repo_names, target_hosts, target_urls_norm, asset_clean)
+    ):
+        return None
+
+    def _token_in_text(tok: str, text_low: str) -> bool:
+        if not tok or not text_low:
+            return False
+        return bool(re.search(rf"(?<![a-z0-9_.-]){re.escape(tok)}(?![a-z0-9_.-])", text_low))
+
+    def _evaluate_match(sc: Dict[str, Any], *, is_ineligible_check: bool = False) -> Optional[Tuple[int, int, int]]:
+        ident = sc["asset_identifier"]
+        ident_low = ident.lower()
+        instr = sc["instruction"]
+        instr_low = instr.lower()
+        ident_url_norm = re.sub(r"^https?://", "", ident_low).rstrip("/").removesuffix(".git")
+        if ident_url_norm.endswith("/*"):
+            ident_org_base = ident_url_norm[:-2]
+        else:
+            ident_org_base = ident_url_norm
+
+        ident_repo_urls: set[str] = set()
+        ident_org_urls: set[str] = set()
+        for m in _SCOPE_GIT_URL_RX.finditer(ident_low):
+            host = m.group(1).lower()
+            owner = m.group(2).lower().rstrip(".,;:")
+            repo = (m.group(3) or "").lower().rstrip(".,;:")
+            if repo.endswith(".git"):
+                repo = repo[:-4]
+            if repo and repo != "*":
+                ident_repo_urls.add(f"{host}/{owner}/{repo}")
+            elif owner:
+                ident_org_urls.add(f"{host}/{owner}")
+
+        instr_repo_urls: set[str] = set()
+        instr_org_urls: set[str] = set()
+        for m in _SCOPE_GIT_URL_RX.finditer(instr_low):
+            host = m.group(1).lower()
+            owner = m.group(2).lower().rstrip(".,;:")
+            repo = (m.group(3) or "").lower().rstrip(".,;:")
+            if repo.endswith(".git"):
+                repo = repo[:-4]
+            if repo and repo != "*":
+                instr_repo_urls.add(f"{host}/{owner}/{repo}")
+            elif owner:
+                instr_org_urls.add(f"{host}/{owner}")
+
+        combined_meta = f"{ident_low} {instr_low}"
+        if _NON_CORE_TAG_RX.search(combined_meta):
+            core_rank = 2
+        elif _CORE_TAG_RX.search(combined_meta):
+            core_rank = 0
+        else:
+            core_rank = 1
+        bounty_rank = 0 if sc.get("eligible_for_bounty") else 1
+
+        # Tier 10: Exact repo URL or exact asset match in `asset_identifier`
+        if (
+            (ident_url_norm in target_repo_urls)
+            or (ident_repo_urls & target_repo_urls)
+            or (ident_url_norm in target_urls_norm)
+            or (asset_clean and ident_low == asset_clean)
+            or (ident_url_norm in target_hosts)
+        ):
+            return (10, core_rank, bounty_rank)
+
+        # Tier 20: Exact repo URL match inside `instruction`
+        if instr_repo_urls & target_repo_urls:
+            return (20, core_rank, bounty_rank)
+
+        # Tier 30: Exact repo slug (`owner/repo`) or distinct repo name token in `asset_identifier` or `instruction`
+        if any(_token_in_text(slug, ident_low) or _token_in_text(slug, instr_low) for slug in target_repo_slugs):
+            return (30, core_rank, bounty_rank)
+        if any(
+            (not ident_repo_urls or not target_repo_urls)
+            and _token_in_text(rname, ident_low)
+            or (not instr_repo_urls or not target_repo_urls)
+            and _token_in_text(rname, instr_low)
+            for rname in target_repo_names
+        ):
+            return (30, core_rank, bounty_rank)
+        if (
+            is_ineligible_check
+            and not ident_repo_urls
+            and "/" not in ident_url_norm
+            and any(_token_in_text(owner, ident_low) for owner in target_owners)
+        ):
+            return (30, core_rank, bounty_rank)
+
+        # Tier 40: Wildcard / domain pattern match (e.g. `*.chia.net` matching `api.chia.net`)
+        if target_hosts and any(host_matches_scope_pattern(h, ident_low) for h in target_hosts):
+            return (40, core_rank, bounty_rank)
+
+        # Tier 50: Org-level GitHub/GitLab/Bitbucket prefix match (`github.com/<owner>`)
+        if (ident_org_base in target_org_urls) or (ident_org_urls & target_org_urls) or (instr_org_urls & target_org_urls):
+            return (50, core_rank, bounty_rank)
+
+        return None
+
+    # 1. Fail-closed: explicitly ineligible scopes take absolute precedence
+    for sc in norm_scopes:
+        if sc["eligible_for_submission"] is False:
+            if _evaluate_match(sc, is_ineligible_check=True) is not None:
+                return None
+
+    # 2. Rank eligible scopes deterministically
+    best_rank: Optional[Tuple[int, int, int, int]] = None
+    best_scope: Optional[Dict[str, Any]] = None
+    for idx, sc in enumerate(norm_scopes):
+        if sc["eligible_for_submission"] is not True:
+            continue
+        score = _evaluate_match(sc, is_ineligible_check=False)
+        if score is None:
+            continue
+        rank_tuple = (score[0], score[1], score[2], idx)
+        if best_rank is None or rank_tuple < best_rank:
+            best_rank = rank_tuple
+            best_scope = dict(sc)
+
+    return best_scope
+
+
 class HackerOneApiClient:
     """
     Official HackerOne Hacker API v1 client (`https://api.hackerone.com/v1/hackers/...`).
@@ -2380,6 +2875,7 @@ class HackerOneApiClient:
         self.timeout_sec = max(2.0, float(timeout_sec))
         self._structured_scope_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._weakness_cache: Dict[str, Dict[str, int]] = {}
+        self._weakness_details_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._program_info_cache: Dict[str, Dict[str, Any]] = {}
         self._scope_exclusions_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._rate_limiter = rate_limiter or _HackerOneApiRateLimiter()
@@ -2581,6 +3077,8 @@ class HackerOneApiClient:
                     "asset_type": atype,
                     "eligible_for_submission": elig_sub,
                     "eligible_for_bounty": elig_bounty,
+                    "instruction": str(s_attrs.get("instruction") or "").strip(),
+                    "max_severity": str(s_attrs.get("max_severity") or "").strip(),
                 }
             )
             if elig_sub:
@@ -3155,6 +3653,58 @@ class HackerOneApiClient:
             )
         return out
 
+    @staticmethod
+    def match_repo_or_url_to_structured_scope(
+        scopes: Sequence[Dict[str, Any]],
+        *,
+        repo_path: str = "",
+        github_url: str = "",
+        asset_identifier: str = "",
+        target_url: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Delegates to `match_repo_or_url_to_structured_scope(...)`."""
+        return match_repo_or_url_to_structured_scope(
+            scopes,
+            repo_path=repo_path,
+            github_url=github_url,
+            asset_identifier=asset_identifier,
+            target_url=target_url,
+        )
+
+    def get_program_scope(
+        self,
+        program_handle: str,
+        *,
+        eligible_only: bool = True,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Fetches & returns cached structured scopes for `program_handle`."""
+        clean_handle = validate_hackerone_handle(program_handle)
+        if clean_handle not in self._structured_scope_cache:
+            self.fetch_campaign_scope(clean_handle)
+        scopes = list(self._structured_scope_cache.get(clean_handle) or [])
+        if eligible_only:
+            scopes = [s for s in scopes if s.get("eligible_for_submission") is True]
+        return [dict(s) for s in scopes[: max(1, int(limit))]]
+
+    def get_program_weaknesses(
+        self,
+        program_handle: str,
+        *,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Fetches & returns weakness records (`id`, `external_id`, `name`) for `program_handle`."""
+        clean_handle = validate_hackerone_handle(program_handle)
+        mapping = self.list_program_weaknesses(clean_handle)
+        cap = max(1, int(limit))
+        details = self._weakness_details_cache.get(clean_handle)
+        if details:
+            return [dict(item) for item in details[:cap]]
+        return [
+            {"id": int(wid), "external_id": ext_id, "name": ""}
+            for ext_id, wid in list(mapping.items())[:cap]
+        ]
+
     def list_program_weaknesses(self, handle: str, *, max_pages: int = 5) -> Dict[str, int]:
         """Fetches & caches `{cwe_lower: integer_weakness_id}` for `handle` from HackerOne API v1."""
         clean_handle = validate_hackerone_handle(handle)
@@ -3162,6 +3712,7 @@ class HackerOneApiClient:
             return dict(self._weakness_cache[clean_handle])
 
         mapping: Dict[str, int] = {}
+        details: List[Dict[str, Any]] = []
         for page_num in range(1, max(1, int(max_pages)) + 1):
             resp = self._request_json(
                 f"hackers/programs/{clean_handle}/weaknesses?page[size]=100&page[number]={page_num}"
@@ -3174,32 +3725,87 @@ class HackerOneApiClient:
                     continue
                 attrs = item.get("attributes") or {}
                 ext_id = str(attrs.get("external_id") or "").strip().lower()
+                w_name = str(attrs.get("name") or "").strip()
                 raw_id = str(item.get("id") or "").strip()
-                if ext_id and raw_id.isdigit():
-                    mapping[ext_id] = int(raw_id)
+                if raw_id.isdigit():
+                    wid = int(raw_id)
+                    if ext_id:
+                        mapping[ext_id] = wid
+                    details.append(
+                        {
+                            "id": wid,
+                            "external_id": ext_id,
+                            "name": w_name,
+                            "description": str(attrs.get("description") or "").strip(),
+                        }
+                    )
             links = resp.get("links") if isinstance(resp.get("links"), dict) else {}
             if not links.get("next"):
                 break
         self._weakness_cache[clean_handle] = mapping
+        self._weakness_details_cache[clean_handle] = details
         return dict(mapping)
 
     def resolve_weakness_id(self, handle: str, weakness_cwe: str) -> Optional[int]:
-        """Resolves a CWE string such as `'CWE-22'` to the program's exact HackerOne integer `weakness_id`."""
-        m = re.search(r"cwe[-_\s]?(\d+)", str(weakness_cwe or ""), re.IGNORECASE)
-        if not m:
+        """
+        Resolves a CWE string such as `'CWE-78'` (or weakness name) to the program's
+        exact HackerOne integer `weakness_id`, checking `external_id` first and
+        falling back to curated CWE-to-weakness-name & related-CWE matching.
+        """
+        raw_weak = str(weakness_cwe or "").strip()
+        if not raw_weak:
             return None
-        key = f"cwe-{m.group(1)}"
+        clean_handle = validate_hackerone_handle(handle)
+        m = re.search(r"cwe[-_\s]?(\d+)", raw_weak, re.IGNORECASE)
+        key = f"cwe-{int(m.group(1))}" if m else ""
         try:
-            mapping = self.list_program_weaknesses(handle)
-            return mapping.get(key)
+            mapping = self.list_program_weaknesses(clean_handle)
         except Exception:  # noqa: BLE001
             return None
 
-    def resolve_structured_scope_id(self, handle: str, asset_identifier: str) -> Optional[int]:
-        """Resolves a finding's asset/repo identifier to an eligible HackerOne integer `structured_scope_id`."""
+        if key and key in mapping:
+            return int(mapping[key])
+
+        details = self._weakness_details_cache.get(clean_handle) or []
+        if key and key in _CWE_WEAKNESS_FALLBACKS:
+            aliases, related_cwes = _CWE_WEAKNESS_FALLBACKS[key]
+            # 1. Exact or substring match against live weakness names
+            for alias in aliases:
+                for entry in details:
+                    w_name = str(entry.get("name") or "").strip().lower()
+                    if w_name and w_name == alias and entry.get("id") is not None:
+                        return int(entry["id"])
+            for alias in aliases:
+                for entry in details:
+                    w_name = str(entry.get("name") or "").strip().lower()
+                    if w_name and alias in w_name and entry.get("id") is not None:
+                        return int(entry["id"])
+            # 2. Related CWE external_id fallback
+            for rel_cwe in related_cwes:
+                if rel_cwe in mapping:
+                    return int(mapping[rel_cwe])
+
+        # 3. Direct name match if caller passed a descriptive weakness string
+        low_weak = raw_weak.lower()
+        for entry in details:
+            w_name = str(entry.get("name") or "").strip().lower()
+            if w_name and (w_name == low_weak or low_weak in w_name) and entry.get("id") is not None:
+                return int(entry["id"])
+
+        return None
+
+    def resolve_structured_scope(
+        self,
+        handle: str,
+        asset_identifier: str = "",
+        *,
+        repo_path: str = "",
+        github_url: str = "",
+        target_url: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Resolves a finding's repo/URL/asset to an eligible HackerOne structured scope dict."""
         clean_handle = validate_hackerone_handle(handle)
-        target = str(asset_identifier or "").strip().lower().rstrip("/")
-        if not target:
+        if not any(str(x or "").strip() for x in (asset_identifier, repo_path, github_url, target_url)):
             return None
         scopes = self._structured_scope_cache.get(clean_handle)
         if scopes is None:
@@ -3209,32 +3815,37 @@ class HackerOneApiClient:
             except Exception:  # noqa: BLE001
                 return None
 
-        eligible = [s for s in scopes if s.get("eligible_for_submission") and s.get("id") is not None]
-        if not eligible:
+        matched = match_repo_or_url_to_structured_scope(
+            scopes or [],
+            repo_path=repo_path,
+            github_url=github_url,
+            asset_identifier=asset_identifier,
+            target_url=target_url,
+        )
+        if matched is None or matched.get("eligible_for_submission") is not True or matched.get("id") is None:
             return None
+        return matched
 
-        target_norm = re.sub(r"^https?://", "", target).removesuffix(".git")
-        for sc in eligible:
-            ident_norm = (
-                re.sub(r"^https?://", "", str(sc.get("asset_identifier") or "").strip().lower())
-                .rstrip("/")
-                .removesuffix(".git")
-            )
-            if ident_norm == target_norm:
-                return int(sc["id"])
-        for sc in eligible:
-            ident_norm = (
-                re.sub(r"^https?://", "", str(sc.get("asset_identifier") or "").strip().lower())
-                .rstrip("/")
-                .removesuffix(".git")
-            )
-            if ident_norm.startswith("*.") and target_norm.endswith("." + ident_norm[2:]):
-                return int(sc["id"])
-            if "/" in ident_norm and (
-                target_norm.endswith("/" + ident_norm.split("/")[-1]) or ident_norm.endswith("/" + target_norm)
-            ):
-                return int(sc["id"])
-        return None
+    def resolve_structured_scope_id(
+        self,
+        handle: str,
+        asset_identifier: str = "",
+        *,
+        repo_path: str = "",
+        github_url: str = "",
+        target_url: str = "",
+    ) -> Optional[int]:
+        """Resolves a finding's asset/repo identifier to an eligible HackerOne integer `structured_scope_id`."""
+        matched = self.resolve_structured_scope(
+            handle,
+            asset_identifier,
+            repo_path=repo_path,
+            github_url=github_url,
+            target_url=target_url,
+        )
+        if matched is None or matched.get("id") is None:
+            return None
+        return int(matched["id"])
 
     def list_report_intents(self, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
         """Lists the researcher's existing HackerOne Report Intents (server-side API drafts)."""
@@ -3284,14 +3895,18 @@ class HackerOneApiClient:
         severity_rating: Optional[str] = None,
         weakness_id: Optional[int] = None,
         structured_scope_id: Optional[int] = None,
+        require_eligible_scope: bool = True,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
         Creates a new server-side HackerOne Draft (`POST /v1/hackers/report_intents`).
         Includes required `description` (and optional `title`/`severity_rating`/IDs) per
-        HackerOne Hacker API v1 schema. Never submits a live report to triage.
+        HackerOne Hacker API v1 schema. Fails closed when `require_eligible_scope` is True
+        and `structured_scope_id` is missing. Never submits a live report to triage.
         """
         clean_handle = validate_hackerone_handle(team_handle)
+        if require_eligible_scope and not structured_scope_id:
+            raise ValueError("fail_closed_missing_structured_scope_id")
         attrs: Dict[str, Any] = {
             "team_handle": clean_handle,
             "description": (
@@ -3551,6 +4166,24 @@ class HackerOneApiClient:
 
         weakness_id = self.resolve_weakness_id(clean_handle, draft.weakness_cwe) if resolve_ids else None
         scope_id = self.resolve_structured_scope_id(clean_handle, draft.asset_identifier) if resolve_ids else None
+        if scope_id is None and resolve_ids:
+            cached_scopes = self._structured_scope_cache.get(clean_handle) or []
+            matched_scope = match_repo_or_url_to_structured_scope(
+                cached_scopes,
+                asset_identifier=draft.asset_identifier,
+            )
+            if matched_scope is not None and matched_scope.get("id") is not None:
+                scope_id = int(matched_scope["id"])
+
+        if scope_id is None:
+            return {
+                "status": "blocked_ineligible_structured_scope",
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+                "error": "fail_closed_ineligible_structured_scope",
+            }
 
         has_required_custom_fields = False
         gateway_vpn_required = False

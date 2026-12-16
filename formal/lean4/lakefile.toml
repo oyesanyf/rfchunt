@@ -20,6 +20,7 @@ roots = [
   "RFCHunt",
   "ArtRewardInvariants",
   "AuthorizationInvariants",
+  "DraftQualityGate",
   "EpistemicPromotionInvariants",
   "EvidenceVerifierInvariants",
   "HttpFramingInvariants",

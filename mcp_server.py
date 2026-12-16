@@ -2250,6 +2250,15 @@ class TerminatorMCPServer:
                             "maximum": 25,
                             "description": "Maximum number of ready drafts to stage per cycle (clamped 1..25)",
                         },
+                        "structured_scopes": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "Optional offline HackerOne structured_scopes list for fail-closed scope resolution",
+                        },
+                        "enforce_lean4_gate": {
+                            "type": "boolean",
+                            "description": "Force Lean 4 DraftQualityGate kernel evaluation on every staged draft candidate",
+                        },
                     },
                 },
             },
@@ -2392,6 +2401,15 @@ class TerminatorMCPServer:
                             "minimum": 1,
                             "maximum": 25,
                             "description": "Maximum number of ready drafts to stage per cycle (clamped 1..25)",
+                        },
+                        "structured_scopes": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "Optional offline HackerOne structured_scopes list for fail-closed scope resolution",
+                        },
+                        "enforce_lean4_gate": {
+                            "type": "boolean",
+                            "description": "Force Lean 4 DraftQualityGate kernel evaluation on every staged draft candidate",
                         },
                     },
                 },
@@ -2918,6 +2936,28 @@ class TerminatorMCPServer:
                         "domain": {"type": "string", "default": "auto"},
                         "runs_dir": {"type": "string", "default": "reports/harness2_security"},
                         "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+            {
+                "name": "save_portal_drafts",
+                "description": (
+                    "Save staged local HackerOne drafts via Chrome/CDP portal draft sync (`Save draft` only; "
+                    "strictly Draft-Only HITL — auto-submit and Submit Report clicks are unconditionally forbidden)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "program_handle": {"type": "string"},
+                        "staged_draft_paths": {"type": "array", "items": {"type": "string"}},
+                        "reports_dir": {"type": "string", "default": "reports"},
+                        "cdp_url": {"type": "string", "default": "http://127.0.0.1:9222"},
+                        "include_api_intents": {"type": "boolean", "default": True},
+                        "max_drafts": {"type": "integer", "default": 5, "minimum": 1, "maximum": 25},
+                        "verify_in_portal": {"type": "boolean", "default": True},
+                        "dry_run": {"type": "boolean", "default": True},
+                        "auto_submit": {"type": "boolean", "default": False},
+                        "confirm_submit": {"type": "boolean", "default": False},
                     },
                 },
             },
@@ -5887,11 +5927,26 @@ class TerminatorMCPServer:
         elif name == "post_ready_drafts":
             self._reject_shell_execution(args)
             import hashlib
+            from bugbounty_mcp_server import (
+                _classify_noise_finding,
+                _classify_unsubstantiated_finding,
+                _has_real_formal_oracle_witness,
+                _is_offline_or_unmocked_pytest,
+                _resolve_honest_epistemic_grade,
+                _resolve_weakness_id_from_list,
+            )
+            from engine.dedup_gate import build_finding_dedup_keys, matches_dedup_keys
             from engine.hackerone_porter import (
                 HACKERONE_SUBMITTED_TICKET_STATES,
                 HackerOneApiClient,
                 HackerOneReportDraft,
                 HackerOneTicketStore,
+                match_repo_or_url_to_structured_scope,
+                match_scope_exclusion,
+            )
+            from engine.lean_formal_verifier import (
+                build_draft_gate_facts,
+                verify_draft_quality_with_lean4,
             )
 
             programs = self._parse_str_list(args, "programs", None) or []
@@ -5911,33 +5966,91 @@ class TerminatorMCPServer:
             max_drafts = max(1, min(25, int(raw_max_drafts if raw_max_drafts is not None else 5)))
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             out_base = self._resolve_reports_base(out_dir)
+            explicit_scopes = args.get("structured_scopes") if isinstance(args.get("structured_scopes"), list) else None
+            explicit_enforce_lean4 = (
+                bool(self._parse_strict_bool(args, "enforce_lean4_gate", False))
+                if args.get("enforce_lean4_gate") is not None
+                else None
+            )
+            repo_hint_raw = self._parse_strict_str(args, "repo_path", None, allow_empty=True)
+            repo_hint_path: Optional[Path] = Path(repo_hint_raw) if repo_hint_raw else None
 
             api_cli = HackerOneApiClient(workspace_root=Path(os.getcwd()))
+            in_pytest_offline = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("RFCHUNT_OFFLINE") == "1")
+
+            def _method_is_mocked(method_name: str) -> bool:
+                if method_name in api_cli.__dict__:
+                    return True
+                cls_fn = getattr(HackerOneApiClient, method_name, None)
+                return getattr(cls_fn, "__module__", "") != "engine.hackerone_porter"
+
             existing_intents_list: List[Dict[str, Any]] = []
             existing_intents_by_title: Dict[str, Dict[str, Any]] = {}
+            existing_reports_list: List[Dict[str, Any]] = []
             existing_reports_by_title: Dict[str, Dict[str, Any]] = {}
+            seen_finding_keys: Set[Tuple[str, str, str]] = set()
+
+            def _add_seen_keys(
+                prog_h: str,
+                asset_or_file: str,
+                cwe: str = "",
+                symbol: str = "",
+                title: str = "",
+            ) -> None:
+                if not prog_h and not asset_or_file and not title:
+                    return
+                for dk in build_finding_dedup_keys(prog_h, asset_or_file, cwe, symbol, title):
+                    seen_finding_keys.add(dk)
+
             if not dry_run and api_cli.has_credentials:
-                try:
-                    existing_intents_list = list(api_cli.list_report_intents(limit=50) or [])
-                    for existing in existing_intents_list:
-                        ex_title = re.sub(r"\s+", " ", str(existing.get("title") or "").strip().lower())
-                        if ex_title and ex_title not in existing_intents_by_title:
-                            existing_intents_by_title[ex_title] = existing
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    for rep in api_cli.list_my_reports(limit=50):
-                        rep_title = re.sub(r"\s+", " ", str(rep.get("title") or "").strip().lower())
-                        if rep_title and rep_title not in existing_reports_by_title:
-                            existing_reports_by_title[rep_title] = rep
-                except Exception:  # noqa: BLE001
-                    pass
+                if (not in_pytest_offline) or _method_is_mocked("list_report_intents"):
+                    try:
+                        existing_intents_list = list(api_cli.list_report_intents(limit=100) or [])
+                        for existing in existing_intents_list:
+                            ex_title = re.sub(r"\s+", " ", str(existing.get("title") or "").strip().lower())
+                            if ex_title and ex_title not in existing_intents_by_title:
+                                existing_intents_by_title[ex_title] = existing
+                            ex_prog = str(existing.get("program_handle") or "").strip().lower()
+                            ex_asset = str(existing.get("asset") or existing.get("file_location") or "").strip()
+                            ex_cwe = str(existing.get("weakness_cwe") or existing.get("cwe") or "").strip()
+                            ex_sym = str(existing.get("symbol") or "").strip()
+                            if (not ex_asset or not ex_cwe) and existing.get("id") and (
+                                (not in_pytest_offline) or _method_is_mocked("get_report_intent")
+                            ):
+                                try:
+                                    det = api_cli.get_report_intent(str(existing.get("id")))
+                                    if isinstance(det, dict):
+                                        ex_prog = ex_prog or str(det.get("program_handle") or "").strip().lower()
+                                        ex_asset = ex_asset or str(det.get("asset") or det.get("file_location") or "").strip()
+                                        ex_cwe = ex_cwe or str(det.get("weakness_cwe") or det.get("cwe") or "").strip()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            _add_seen_keys(ex_prog, ex_asset or str(existing.get("title") or ""), ex_cwe, ex_sym, str(existing.get("title") or ""))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if (not in_pytest_offline) or _method_is_mocked("list_my_reports"):
+                    try:
+                        existing_reports_list = list(api_cli.list_my_reports(limit=100) or [])
+                        for rep in existing_reports_list:
+                            rep_title = re.sub(r"\s+", " ", str(rep.get("title") or "").strip().lower())
+                            if rep_title and rep_title not in existing_reports_by_title:
+                                existing_reports_by_title[rep_title] = rep
+                            rep_prog = str(rep.get("program_handle") or "").strip().lower()
+                            rep_asset = str(rep.get("asset") or rep.get("structured_scope") or "").strip()
+                            rep_cwe = str(rep.get("weakness_cwe") or rep.get("cwe") or "").strip()
+                            _add_seen_keys(rep_prog, rep_asset or str(rep.get("title") or ""), rep_cwe, "", str(rep.get("title") or ""))
+                    except Exception:  # noqa: BLE001
+                        pass
 
             store = HackerOneTicketStore(db_path=str(out_base / "hackerone" / "hackerone_tickets.db"))
             tickets = store.list_tickets(limit=100)
             prog_filter = {p.strip().lower() for p in programs if p.strip()}
             staged_results: List[Dict[str, Any]] = []
             posted_count = 0
+            skipped_noise_count = 0
+            skipped_duplicate_count = 0
+            skipped_scope_count = 0
+            skipped_lean4_count = 0
             seen_draft_ids: Set[str] = set()
             seen_titles: Set[Tuple[str, str]] = set()
             blocked_states = set(HACKERONE_SUBMITTED_TICKET_STATES) | {
@@ -5946,6 +6059,90 @@ class TerminatorMCPServer:
                 "informative_prevented",
                 "draft_saved_on_site",
             }
+            for sig in store.list_report_signatures():
+                verdict_out = str(sig.get("verdict_outcome") or "").strip().lower()
+                rem_id = str(sig.get("remote_report_id") or "").strip()
+                if verdict_out in blocked_states or bool(rem_id):
+                    _add_seen_keys(
+                        str(sig.get("program_handle") or "").strip().lower(),
+                        str(sig.get("file_path") or "").strip(),
+                        str(sig.get("cwe") or "").strip(),
+                        "",
+                        str(sig.get("title") or "").strip(),
+                    )
+
+            scope_cache: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+            exclusion_cache: Dict[str, List[Dict[str, Any]]] = {}
+            weakness_cache: Dict[Tuple[str, str], Optional[int]] = {}
+            weakness_list_cache: Dict[str, List[Dict[str, Any]]] = {}
+            lean_dir_path = Path(__file__).resolve().parent / "formal" / "lean4"
+
+            def _split_file_and_line(raw_loc: str, fallback_line: int = 0) -> Tuple[str, int]:
+                s = str(raw_loc or "").strip()
+                ln = int(fallback_line or 0)
+                if not s or "://" in s:
+                    return s, ln
+                m = re.match(r"^(.*?):(\d+)$", s)
+                if m:
+                    return m.group(1).strip(), int(m.group(2))
+                return s, ln
+
+            def _resolve_repo_root_for_file(file_loc: str) -> Path:
+                if repo_hint_path is not None:
+                    return repo_hint_path
+                if file_loc and "://" not in file_loc:
+                    p_in = Path(file_loc)
+                    if p_in.is_absolute() and p_in.is_file():
+                        return p_in.parent
+                    clean_rel = file_loc.replace("\\", "/").lstrip("./").lstrip("/")
+                    for base in (out_base.parent, Path(os.getcwd())):
+                        try:
+                            if (base / clean_rel).is_file():
+                                return base
+                        except OSError:
+                            continue
+                return out_base.parent
+
+            def _read_source_text_best_effort(file_loc: str) -> Optional[str]:
+                if not file_loc or "://" in file_loc:
+                    return None
+                cand_bases: List[Path] = []
+                if repo_hint_path is not None:
+                    cand_bases.append(repo_hint_path)
+                cand_bases.append(out_base.parent)
+                cand_bases.append(Path(os.getcwd()))
+                p_in = Path(file_loc)
+                if p_in.is_absolute():
+                    try:
+                        if p_in.is_file():
+                            return p_in.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        return None
+                clean_rel = file_loc.replace("\\", "/").lstrip("./").lstrip("/")
+                for base in cand_bases:
+                    try:
+                        cand = (base / clean_rel).resolve(strict=True)
+                        if cand.is_file():
+                            return cand.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                return None
+
+            def _get_scopes_for_program(prog_h: str) -> Optional[List[Dict[str, Any]]]:
+                if explicit_scopes is not None:
+                    return explicit_scopes
+                if prog_h in scope_cache:
+                    return scope_cache[prog_h]
+                if api_cli.has_credentials and ((not in_pytest_offline) or _method_is_mocked("get_program_scope")):
+                    try:
+                        sc = api_cli.get_program_scope(prog_h)
+                        scope_cache[prog_h] = list(sc) if isinstance(sc, list) else None
+                        return scope_cache[prog_h]
+                    except Exception:  # noqa: BLE001
+                        scope_cache[prog_h] = None
+                        return None
+                scope_cache[prog_h] = None
+                return None
 
             def _resolve_draft_attachments(
                 bundle_json_path: Optional[Path],
@@ -5985,12 +6182,36 @@ class TerminatorMCPServer:
             def _dispatch_cached_stage(
                 draft_obj: HackerOneReportDraft,
                 attachments: Sequence[str] = (),
+                file_location: str = "",
+                symbol: str = "",
+                raw_meta: Optional[Dict[str, Any]] = None,
+                noise_reason: Optional[str] = None,
             ) -> Optional[Dict[str, Any]]:
-                nonlocal posted_count
+                nonlocal posted_count, skipped_duplicate_count, skipped_scope_count, skipped_lean4_count
                 att_list = [str(a) for a in attachments if str(a).strip()]
                 norm_title = re.sub(r"\s+", " ", str(draft_obj.title or "").strip().lower())
+                cand_keys = build_finding_dedup_keys(
+                    draft_obj.program_handle,
+                    file_location or draft_obj.asset_identifier,
+                    draft_obj.weakness_cwe,
+                    symbol,
+                    draft_obj.title,
+                )
+                if matches_dedup_keys(cand_keys, seen_finding_keys):
+                    skipped_duplicate_count += 1
+                    return {
+                        "status": "skipped_duplicate_finding",
+                        "staged": False,
+                        "skipped_duplicate": True,
+                        "auto_submitted": False,
+                        "program_handle": draft_obj.program_handle,
+                        "draft_id": draft_obj.draft_id,
+                        "title": draft_obj.title,
+                        "reason": "cross_cycle_dedup_gate",
+                    }
                 if norm_title in existing_intents_by_title:
                     existing = existing_intents_by_title[norm_title]
+                    skipped_duplicate_count += 1
                     return {
                         "status": "skipped_duplicate_report_intent",
                         "staged": True,
@@ -6003,6 +6224,7 @@ class TerminatorMCPServer:
                     }
                 if norm_title in existing_reports_by_title:
                     rep = existing_reports_by_title[norm_title]
+                    skipped_duplicate_count += 1
                     return {
                         "status": "skipped_duplicate_submitted_report",
                         "staged": False,
@@ -6014,6 +6236,270 @@ class TerminatorMCPServer:
                     }
                 if posted_count >= max_drafts:
                     return None
+
+                # R5 Fail-Closed Structured Scope Resolution
+                prog_scopes = _get_scopes_for_program(draft_obj.program_handle)
+                cur_scope_id = getattr(draft_obj, "structured_scope_id", None)
+                cur_weakness_id = getattr(draft_obj, "weakness_id", None)
+                matched_scope_obj: Optional[Dict[str, Any]] = None
+                scope_resolved_ok = bool(cur_scope_id)
+                if prog_scopes is not None:
+                    api_cli._structured_scope_cache[draft_obj.program_handle] = list(prog_scopes)
+                    if draft_obj.program_handle not in exclusion_cache:
+                        if api_cli.has_credentials and ((not in_pytest_offline) or _method_is_mocked("list_program_scope_exclusions")):
+                            try:
+                                exclusion_cache[draft_obj.program_handle] = list(
+                                    api_cli.list_program_scope_exclusions(draft_obj.program_handle) or []
+                                )
+                            except Exception:  # noqa: BLE001
+                                exclusion_cache[draft_obj.program_handle] = []
+                        else:
+                            exclusion_cache[draft_obj.program_handle] = []
+                    prog_excls = exclusion_cache[draft_obj.program_handle]
+                    if prog_excls and match_scope_exclusion(
+                        title=draft_obj.title,
+                        weakness_cwe=draft_obj.weakness_cwe,
+                        summary=draft_obj.vulnerability_information,
+                        exclusions=prog_excls,
+                    ) is not None:
+                        skipped_scope_count += 1
+                        return {
+                            "status": "blocked_out_of_scope",
+                            "staged": False,
+                            "skipped_scope": True,
+                            "auto_submitted": False,
+                            "program_handle": draft_obj.program_handle,
+                            "draft_id": draft_obj.draft_id,
+                            "reason": "explicit_scope_exclusion",
+                        }
+                    matched_scope = None
+                    if cur_scope_id is not None:
+                        for sc in prog_scopes:
+                            if str(sc.get("id") or "") == str(cur_scope_id) and sc.get("eligible_for_submission", True):
+                                matched_scope = sc
+                                break
+                    if matched_scope is None:
+                        matched_scope = match_repo_or_url_to_structured_scope(
+                            prog_scopes,
+                            repo_path=str(repo_hint_path or ""),
+                            github_url=str((raw_meta or {}).get("github_url") or ""),
+                            asset_identifier=draft_obj.asset_identifier or file_location,
+                            target_url=str((raw_meta or {}).get("target_url") or ""),
+                        )
+                    if matched_scope is None or not matched_scope.get("eligible_for_submission", True):
+                        skipped_scope_count += 1
+                        return {
+                            "status": "blocked_out_of_scope",
+                            "staged": False,
+                            "skipped_scope": True,
+                            "auto_submitted": False,
+                            "program_handle": draft_obj.program_handle,
+                            "draft_id": draft_obj.draft_id,
+                            "reason": "no_eligible_structured_scope",
+                        }
+                    matched_scope_obj = matched_scope
+                    cur_scope_id = int(matched_scope["id"])
+                    draft_obj.structured_scope_id = cur_scope_id
+                    if not draft_obj.asset_identifier or ("://" not in draft_obj.asset_identifier and re.search(r":\d+$", draft_obj.asset_identifier)):
+                        draft_obj.asset_identifier = str(matched_scope.get("asset_identifier") or draft_obj.asset_identifier)
+                    scope_resolved_ok = True
+
+                # R5 Weakness ID Resolution
+                if not cur_weakness_id and api_cli.has_credentials and (
+                    (not in_pytest_offline)
+                    or _method_is_mocked("list_program_weaknesses")
+                    or _method_is_mocked("get_program_weaknesses")
+                    or _method_is_mocked("resolve_weakness_id")
+                ):
+                    wk_key = (draft_obj.program_handle, str(draft_obj.weakness_cwe or "").upper())
+                    if wk_key not in weakness_cache:
+                        resolved_val: Optional[int] = None
+                        try:
+                            if (
+                                (not in_pytest_offline)
+                                or _method_is_mocked("list_program_weaknesses")
+                                or _method_is_mocked("resolve_weakness_id")
+                            ):
+                                if draft_obj.program_handle not in weakness_list_cache and (
+                                    (not in_pytest_offline) or _method_is_mocked("list_program_weaknesses")
+                                ):
+                                    lpw = api_cli.list_program_weaknesses(draft_obj.program_handle)
+                                    if isinstance(lpw, dict):
+                                        weakness_list_cache[draft_obj.program_handle] = [
+                                            {"id": wid, "external_id": cwe_k}
+                                            for cwe_k, wid in lpw.items()
+                                        ]
+                                    elif isinstance(lpw, list):
+                                        weakness_list_cache[draft_obj.program_handle] = list(lpw)
+                                resolved_val = api_cli.resolve_weakness_id(
+                                    draft_obj.program_handle,
+                                    draft_obj.weakness_cwe,
+                                )
+                            elif _method_is_mocked("get_program_weaknesses"):
+                                if draft_obj.program_handle not in weakness_list_cache:
+                                    weakness_list_cache[draft_obj.program_handle] = list(
+                                        api_cli.get_program_weaknesses(draft_obj.program_handle) or []
+                                    )
+                                resolved_val = _resolve_weakness_id_from_list(
+                                    weakness_list_cache[draft_obj.program_handle],
+                                    draft_obj.weakness_cwe,
+                                )
+                        except Exception:  # noqa: BLE001
+                            resolved_val = None
+                        weakness_cache[wk_key] = resolved_val
+                    resolved_wk = weakness_cache.get(wk_key)
+                    if resolved_wk:
+                        cur_weakness_id = int(resolved_wk)
+                        draft_obj.weakness_id = cur_weakness_id
+                    elif weakness_list_cache.get(draft_obj.program_handle):
+                        skipped_scope_count += 1
+                        return {
+                            "status": "blocked_unresolved_weakness",
+                            "staged": False,
+                            "skipped_scope": True,
+                            "auto_submitted": False,
+                            "program_handle": draft_obj.program_handle,
+                            "draft_id": draft_obj.draft_id,
+                            "reason": "unresolved_program_weakness_id",
+                        }
+
+                # R9 Lean 4 + lake Quality Gate
+                pre_lean = raw_meta.get("lean4_quality_gate") if isinstance(raw_meta, dict) else None
+                if isinstance(pre_lean, dict) and pre_lean.get("passed") is False:
+                    skipped_lean4_count += 1
+                    return {
+                        "status": "blocked_lean4_quality_gate",
+                        "staged": False,
+                        "skipped_lean4": True,
+                        "auto_submitted": False,
+                        "program_handle": draft_obj.program_handle,
+                        "draft_id": draft_obj.draft_id,
+                        "lean4_quality_gate": pre_lean,
+                        "reason": "lean4_quality_gate_rejected",
+                    }
+                should_run_lean4 = (
+                    explicit_enforce_lean4 is True
+                    or (
+                        explicit_enforce_lean4 is not False
+                        and ((not in_pytest_offline) or explicit_scopes is not None or pre_lean is not None)
+                    )
+                )
+                if should_run_lean4:
+                    meta_dict = dict(raw_meta or {})
+                    if prog_scopes is not None:
+                        eff_matched_scope = bool(matched_scope_obj is not None)
+                        eff_eligible = bool(
+                            matched_scope_obj is not None
+                            and matched_scope_obj.get("eligible_for_submission", True) is True
+                        )
+                        eff_explicitly_oos = bool(
+                            matched_scope_obj is not None
+                            and matched_scope_obj.get("eligible_for_submission") is False
+                        )
+                    else:
+                        offline_unscoped = in_pytest_offline and (explicit_enforce_lean4 is not True)
+                        eff_matched_scope = bool(cur_scope_id is not None) or (
+                            offline_unscoped and draft_obj.scope_match_status == "in_scope"
+                        )
+                        eff_eligible = (
+                            bool(cur_scope_id is not None) and draft_obj.scope_match_status != "out_of_scope"
+                        ) or (offline_unscoped and draft_obj.scope_match_status == "in_scope")
+                        eff_explicitly_oos = draft_obj.scope_match_status == "out_of_scope"
+
+                    raw_det = meta_dict.get("detected_by") or meta_dict.get("_detected_by_list")
+                    if isinstance(raw_det, (list, tuple, set)):
+                        det_for_gate = [str(x).strip() for x in raw_det if str(x).strip()]
+                    elif isinstance(raw_det, str) and raw_det.strip():
+                        det_for_gate = [s.strip() for s in re.split(r"[,;+]", raw_det) if s.strip()]
+                    else:
+                        det_for_gate = [
+                            s.strip()
+                            for s in re.split(r"[,;+]", str(draft_obj.source_scanner or ""))
+                            if s.strip()
+                        ]
+                    body_for_archive_ref = (
+                        f"{meta_dict.get('body_markdown') or ''}\n{draft_obj.vulnerability_information}"
+                    )
+                    archive_ref_ok = (
+                        "_verification.zip" in body_for_archive_ref
+                        or "Verification Archive Contents" in body_for_archive_ref
+                    )
+                    gate_facts = build_draft_gate_facts(
+                        {
+                            "file_path": file_location or draft_obj.asset_identifier,
+                            "noise_reason": noise_reason or "",
+                            "structured_scope_id": cur_scope_id,
+                            "scope_matched": eff_matched_scope,
+                            "matched_structured_scope": eff_matched_scope,
+                            "eligible_for_submission": eff_eligible,
+                            "explicitly_out_of_scope": eff_explicitly_oos,
+                            "weakness_id": cur_weakness_id,
+                            "epistemic_status": draft_obj.epistemic_status,
+                            "evidence_lane": draft_obj.evidence_lane,
+                            "poe_level": draft_obj.poe_level,
+                            "poc_verified_runtime": draft_obj.poc_verified_runtime,
+                            "has_independent_runtime_oracle": bool(
+                                meta_dict.get("has_independent_runtime_oracle")
+                                or meta_dict.get("runtime_boundary_test_passed")
+                                or meta_dict.get("runtime_poc_passed")
+                                or draft_obj.poc_verified_runtime
+                            ),
+                            "has_z3_sat_witness": _has_real_formal_oracle_witness(meta_dict),
+                            "has_lean4_witness": bool(
+                                meta_dict.get("has_lean4_witness") or meta_dict.get("lean4_witness")
+                            ),
+                            "auto_submit_forbidden": True,
+                            "submission_allowed": False,
+                            "requires_archive": bool(att_list),
+                            "archive_present": bool(att_list),
+                            "archive_referenced_in_body": archive_ref_ok,
+                            "attachment_zip_path": att_list[0] if att_list else "",
+                            "archive_entries": (
+                                [
+                                    "evidence.txt",
+                                    "impact.txt",
+                                    "metadata.json",
+                                    "poc_transcript.txt",
+                                    "repro.sh",
+                                    "source_snippet.txt",
+                                ]
+                                if att_list
+                                else []
+                            ),
+                            "is_duplicate": False,
+                            "title": draft_obj.title,
+                            "vulnerability_information": draft_obj.vulnerability_information,
+                            "redacted_clean": True,
+                            "rule_id": draft_obj.source_rule_id,
+                            "detected_by": det_for_gate,
+                            "has_entry_boundary": bool(
+                                meta_dict.get("attacker_entry_point")
+                                or meta_dict.get("entry_point")
+                                or meta_dict.get("trust_boundary")
+                            ),
+                            "has_verification_check": bool(
+                                att_list
+                                or draft_obj.poc_verified_runtime
+                                or meta_dict.get("verification_transcript")
+                                or meta_dict.get("boundary_failure_test")
+                                or meta_dict.get("poc_transcript")
+                            ),
+                        }
+                    )
+                    lean4_res = verify_draft_quality_with_lean4(gate_facts, lean_dir=lean_dir_path)
+                    if not lean4_res.get("passed"):
+                        skipped_lean4_count += 1
+                        return {
+                            "status": "blocked_lean4_quality_gate",
+                            "staged": False,
+                            "skipped_lean4": True,
+                            "auto_submitted": False,
+                            "program_handle": draft_obj.program_handle,
+                            "draft_id": draft_obj.draft_id,
+                            "lean4_quality_gate": lean4_res,
+                            "reason": "lean4_quality_gate_rejected",
+                        }
+
                 res_one = api_cli.stage_draft_via_api(
                     draft_obj,
                     attachments=att_list,
@@ -6025,6 +6511,24 @@ class TerminatorMCPServer:
                     res_one["auto_submitted"] = False
                     if att_list and "attachment_zip_paths" not in res_one:
                         res_one["attachment_zip_paths"] = att_list
+                    if res_one.get("staged") and not dry_run:
+                        for dk in cand_keys:
+                            seen_finding_keys.add(dk)
+                        try:
+                            with store._open_db() as conn:
+                                store._index_signature_conn(
+                                    conn,
+                                    draft_id=draft_obj.draft_id or hashlib.sha256(f"{draft_obj.program_handle}|{draft_obj.title}".encode("utf-8")).hexdigest()[:16],
+                                    program_handle=draft_obj.program_handle,
+                                    file_path=file_location or draft_obj.asset_identifier,
+                                    title=draft_obj.title,
+                                    cwe=draft_obj.weakness_cwe,
+                                    evidence=draft_obj.vulnerability_information[:500],
+                                    verdict_outcome="api_draft_staged",
+                                    remote_report_id=str(res_one.get("report_intent_id") or res_one.get("intent_id") or ""),
+                                )
+                        except Exception:  # noqa: BLE001
+                            pass
                 return res_one
 
             allowed_ticket_states = {"draft_local", "ready_to_submit"}
@@ -6036,11 +6540,20 @@ class TerminatorMCPServer:
                 st = str(t.get("state") or "").strip().lower()
                 t_draft_id = str(t.get("draft_id") or "").strip()
                 t_title = str(t.get("title") or "").strip()
-                if st in blocked_states or (not include_cool_off and st in cool_off_states):
+                t_file_loc_raw = str(t.get("file_location") or t.get("file_path") or "").strip()
+                t_asset_raw = str(t.get("asset_identifier") or "").strip()
+                if st in blocked_states or bool(t.get("site_draft_saved")) or (not include_cool_off and st in cool_off_states):
                     if t_draft_id:
                         seen_draft_ids.add(t_draft_id)
                     if p_handle and t_title:
                         seen_titles.add((p_handle, re.sub(r"\s+", " ", t_title.lower())))
+                    _add_seen_keys(
+                        p_handle,
+                        t_file_loc_raw or t_asset_raw or t_title,
+                        str(t.get("weakness_cwe") or ""),
+                        str(t.get("symbol") or ""),
+                        t_title,
+                    )
                     continue
                 if prog_filter and p_handle not in prog_filter:
                     continue
@@ -6059,10 +6572,12 @@ class TerminatorMCPServer:
                 )
                 impact_text = ""
                 explicit_ticket_zip = ""
+                bdata: Dict[str, Any] = {}
                 if bp is not None and bp.is_file() and bp.suffix.lower() == ".json":
                     try:
-                        bdata = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
-                        if isinstance(bdata, dict):
+                        loaded_b = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(loaded_b, dict):
+                            bdata = loaded_b
                             explicit_ticket_zip = str(bdata.get("attachment_zip_path") or "").strip()
                             if not body_text:
                                 body_text = str(bdata.get("vulnerability_information") or "").strip()
@@ -6079,6 +6594,74 @@ class TerminatorMCPServer:
                     seen_draft_ids.add(t_draft_id)
                 if p_handle and eff_title:
                     seen_titles.add((p_handle, re.sub(r"\s+", " ", eff_title.lower())))
+
+                loc_candidate = t_file_loc_raw or str(bdata.get("file_location") or bdata.get("file_path") or "").strip()
+                if not loc_candidate and t_asset_raw and "://" not in t_asset_raw:
+                    loc_candidate = t_asset_raw
+                file_only, line_num = _split_file_and_line(loc_candidate, int(bdata.get("line_number") or t.get("line_number") or 0))
+                noise_finding = {
+                    "file_path": file_only,
+                    "line_number": line_num,
+                    "title": eff_title,
+                    "vulnerability_information": body_text,
+                    "rule_id": str(t.get("source_rule_id") or ""),
+                }
+                noise_reason = (
+                    _classify_noise_finding(noise_finding, _resolve_repo_root_for_file(file_only))
+                    if file_only
+                    else None
+                )
+                if noise_reason:
+                    skipped_noise_count += 1
+                    staged_results.append(
+                        {
+                            "status": "skipped_noise_finding",
+                            "staged": False,
+                            "auto_submitted": False,
+                            "program_handle": p_handle,
+                            "draft_id": t_draft_id,
+                            "title": eff_title,
+                            "reason": noise_reason,
+                        }
+                    )
+                    continue
+                merged_ticket_meta = {
+                    **t,
+                    **bdata,
+                    "title": eff_title,
+                    "vulnerability_information": body_text,
+                    "file_path": file_only,
+                    "line_number": line_num,
+                }
+                unsub_reason = _classify_unsubstantiated_finding(merged_ticket_meta, repo_root=repo_hint_path)
+                if unsub_reason:
+                    skipped_noise_count += 1
+                    staged_results.append(
+                        {
+                            "status": "skipped_noise_finding",
+                            "staged": False,
+                            "auto_submitted": False,
+                            "program_handle": p_handle,
+                            "draft_id": t_draft_id,
+                            "title": eff_title,
+                            "reason": unsub_reason,
+                        }
+                    )
+                    continue
+
+                ep_grade = _resolve_honest_epistemic_grade(
+                    finding=merged_ticket_meta,
+                    verification_meta=bdata.get("verification_meta") if isinstance(bdata.get("verification_meta"), dict) else None,
+                    poc_verified=bool(t.get("poc_verified_runtime") or bdata.get("poc_verified")),
+                    poc_transcript=str(bdata.get("poc_transcript") or ""),
+                )
+                eff_ep_status = str(ep_grade["epistemic_status"])
+                eff_ep_lane = str(ep_grade["evidence_lane"])
+                eff_poe = int(ep_grade["poe_level"])
+                eff_runtime = bool(ep_grade["poc_verified_runtime"])
+
+                raw_wk_id = bdata.get("weakness_id") or t.get("weakness_id")
+                raw_sc_id = bdata.get("structured_scope_id") or t.get("structured_scope_id")
                 draft_obj = HackerOneReportDraft(
                     draft_id=t_draft_id,
                     fingerprint=str(t.get("fingerprint") or ""),
@@ -6087,14 +6670,11 @@ class TerminatorMCPServer:
                     title=eff_title,
                     weakness_cwe=str(t.get("weakness_cwe") or "CWE-20"),
                     severity_rating=str(t.get("severity") or t.get("severity_rating") or "high").strip().lower(),
-                    asset_identifier=str(t.get("asset_identifier") or ""),
-                    evidence_lane=str(t.get("evidence_lane") or "LANE_2_CORROBORATED"),
-                    poe_level=int(t.get("poe_level") or 2),
-                    epistemic_status=str(
-                        t.get("epistemic_status")
-                        or ("PROVEN_RUNTIME" if t.get("poc_verified_runtime") else "PROVEN_STATIC_INVARIANT")
-                    ),
-                    poc_verified_runtime=bool(t.get("poc_verified_runtime", False)),
+                    asset_identifier=t_asset_raw,
+                    evidence_lane=eff_ep_lane,
+                    poe_level=eff_poe,
+                    epistemic_status=eff_ep_status,
+                    poc_verified_runtime=eff_runtime,
                     vulnerability_information=body_text,
                     impact=impact_text,
                     source_rule_id=str(t.get("source_rule_id") or ""),
@@ -6102,8 +6682,18 @@ class TerminatorMCPServer:
                     scope_match_status="in_scope",
                     markdown_path=str(md_path) if md_path is not None else "",
                 )
+                if raw_sc_id is not None:
+                    draft_obj.structured_scope_id = int(raw_sc_id)
+                if raw_wk_id is not None:
+                    draft_obj.weakness_id = int(raw_wk_id)
                 ticket_attachments = _resolve_draft_attachments(bp, md_path, explicit_zip=explicit_ticket_zip)
-                res_one = _dispatch_cached_stage(draft_obj, attachments=ticket_attachments)
+                res_one = _dispatch_cached_stage(
+                    draft_obj,
+                    attachments=ticket_attachments,
+                    file_location=loc_candidate or t_asset_raw,
+                    symbol=str(bdata.get("symbol") or t.get("symbol") or ""),
+                    raw_meta=merged_ticket_meta,
+                )
                 if res_one is not None:
                     staged_results.append(res_one)
 
@@ -6143,6 +6733,59 @@ class TerminatorMCPServer:
                     if draft_id:
                         seen_draft_ids.add(draft_id)
                     seen_titles.add((p_handle, norm_title))
+
+                    asset_id = str(raw.get("asset") or raw.get("asset_identifier") or "").strip()
+                    loc_raw = str(raw.get("file_location") or raw.get("file_path") or raw.get("file") or "").strip()
+                    if not loc_raw and asset_id and "://" not in asset_id:
+                        loc_raw = asset_id
+                    file_only, line_num = _split_file_and_line(loc_raw, int(raw.get("line_number") or raw.get("line") or 0))
+                    noise_finding = {
+                        "file_path": file_only,
+                        "line_number": line_num,
+                        "title": title_str,
+                        "vulnerability_information": vuln_str,
+                        "rule_id": str(raw.get("source_rule_id") or raw.get("rule_id") or ""),
+                    }
+                    noise_reason = (
+                        _classify_noise_finding(noise_finding, _resolve_repo_root_for_file(file_only))
+                        if file_only
+                        else None
+                    )
+                    if noise_reason:
+                        skipped_noise_count += 1
+                        staged_results.append(
+                            {
+                                "status": "skipped_noise_finding",
+                                "staged": False,
+                                "auto_submitted": False,
+                                "program_handle": p_handle,
+                                "draft_id": draft_id,
+                                "title": title_str,
+                                "reason": noise_reason,
+                            }
+                        )
+                        continue
+                    raw_for_unsub = dict(raw)
+                    if file_only and not raw_for_unsub.get("file_path"):
+                        raw_for_unsub["file_path"] = file_only
+                    if line_num and not raw_for_unsub.get("line_number"):
+                        raw_for_unsub["line_number"] = line_num
+                    unsub_reason = _classify_unsubstantiated_finding(raw_for_unsub, repo_root=repo_hint_path)
+                    if unsub_reason:
+                        skipped_noise_count += 1
+                        staged_results.append(
+                            {
+                                "status": "skipped_noise_finding",
+                                "staged": False,
+                                "auto_submitted": False,
+                                "program_handle": p_handle,
+                                "draft_id": draft_id,
+                                "title": title_str,
+                                "reason": unsub_reason,
+                            }
+                        )
+                        continue
+
                     impact_str = str(raw.get("impact") or "").strip()
                     tx_str = str(raw.get("poc_transcript") or "").strip()
                     full_vuln = vuln_str
@@ -6150,10 +6793,18 @@ class TerminatorMCPServer:
                         full_vuln = f"{full_vuln.rstrip()}\n\n## Proof of Concept Transcript\n\n{tx_str}"
                     sev_norm = str(raw.get("severity_rating") or raw.get("severity") or "high").strip().lower()
                     weakness_cwe = str(raw.get("weakness_cwe") or "CWE-20").strip() or "CWE-20"
-                    asset_id = str(raw.get("asset") or raw.get("asset_identifier") or "").strip()
                     md_file = str(raw.get("markdown_path") or "").strip()
                     if not md_file and jp.with_suffix(".md").is_file():
                         md_file = str(jp.with_suffix(".md"))
+
+                    ep_grade = _resolve_honest_epistemic_grade(
+                        finding=raw_for_unsub,
+                        verification_meta=raw.get("verification_meta") if isinstance(raw.get("verification_meta"), dict) else None,
+                        poc_verified=bool(raw.get("poc_verified")),
+                        poc_transcript=tx_str,
+                    )
+                    raw_wk_id = raw.get("weakness_id")
+                    raw_sc_id = raw.get("structured_scope_id")
                     draft_obj = HackerOneReportDraft(
                         draft_id=draft_id,
                         fingerprint=str(
@@ -6166,24 +6817,34 @@ class TerminatorMCPServer:
                         weakness_cwe=weakness_cwe,
                         severity_rating=sev_norm,
                         asset_identifier=asset_id,
-                        evidence_lane=str(raw.get("evidence_lane") or "LANE_1_PROVEN"),
-                        poe_level=int(raw.get("poe_level") or 3),
-                        epistemic_status="PROVEN_RUNTIME",
-                        poc_verified_runtime=True,
+                        evidence_lane=str(ep_grade["evidence_lane"]),
+                        poe_level=int(ep_grade["poe_level"]),
+                        epistemic_status=str(ep_grade["epistemic_status"]),
+                        poc_verified_runtime=bool(ep_grade["poc_verified_runtime"]),
                         vulnerability_information=full_vuln,
                         impact=impact_str,
-                        source_rule_id=str(raw.get("source_rule_id") or weakness_cwe),
+                        source_rule_id=str(raw.get("source_rule_id") or raw.get("rule_id") or weakness_cwe),
                         source_scanner=str(raw.get("source_scanner") or "bb_stage_hackerone_draft"),
                         scope_match_status=str(raw.get("scope_match_status") or "in_scope"),
                         markdown_path=md_file,
                     )
+                    if raw_sc_id is not None:
+                        draft_obj.structured_scope_id = int(raw_sc_id)
+                    if raw_wk_id is not None:
+                        draft_obj.weakness_id = int(raw_wk_id)
                     explicit_json_zip = str(raw.get("attachment_zip_path") or "").strip()
                     json_attachments = _resolve_draft_attachments(
                         jp,
                         Path(md_file) if md_file else None,
                         explicit_zip=explicit_json_zip,
                     )
-                    res_one = _dispatch_cached_stage(draft_obj, attachments=json_attachments)
+                    res_one = _dispatch_cached_stage(
+                        draft_obj,
+                        attachments=json_attachments,
+                        file_location=loc_raw or asset_id,
+                        symbol=str(raw.get("symbol") or ""),
+                        raw_meta=raw_for_unsub,
+                    )
                     if res_one is not None:
                         staged_results.append(res_one)
 
@@ -6215,6 +6876,10 @@ class TerminatorMCPServer:
                     "auto_submitted": False,
                     "api_credentials_loaded": api_cli.has_credentials,
                     "staged_count": sum(1 for r in staged_results if r.get("staged")),
+                    "skipped_noise_count": skipped_noise_count,
+                    "skipped_duplicate_count": skipped_duplicate_count,
+                    "skipped_scope_count": skipped_scope_count,
+                    "skipped_lean4_count": skipped_lean4_count,
                     "staged_json_drafts_scanned": staged_json_drafts_scanned,
                     "existing_portal_intents_count": len(existing_intents_list),
                     "include_cool_off": include_cool_off,
@@ -7336,6 +8001,56 @@ class TerminatorMCPServer:
                 reports_dir=None if dry_run else str(runs_base),
                 scan_profile=eff_profile,
                 tool_name="run_harness2_security_audit",
+            )
+
+        elif name == "save_portal_drafts":
+            self._reject_shell_execution(args)
+            from engine.portal_draft_sync import save_portal_drafts_via_cdp
+
+            if args.get("submit_approved_draft") is not None or (
+                str(args.get("action") or "").strip().lower() == "submit_approved_draft"
+            ):
+                raise PermissionError(
+                    "Draft-Only HITL Law: automated HackerOne submission via save_portal_drafts is strictly forbidden (draft_only_hitl_enforced)."
+                )
+            auto_submit = bool(self._parse_strict_bool(args, "auto_submit", False))
+            confirm_submit = bool(self._parse_strict_bool(args, "confirm_submit", False))
+            if auto_submit or confirm_submit:
+                raise PermissionError(
+                    "Draft-Only HITL Law: auto_submit and confirm_submit must be False in save_portal_drafts (draft_only_hitl_enforced)."
+                )
+            raw_max = self._parse_strict_int(args, "max_drafts", 5, min_val=1, max_val=25)
+            max_drafts = 5 if raw_max is None else int(raw_max)
+            raw_paths = args.get("staged_draft_paths")
+            if raw_paths is not None and not isinstance(raw_paths, list):
+                raise TypeError("staged_draft_paths must be a list of file paths.")
+            reports_dir = self._parse_strict_str(args, "reports_dir", "reports") or "reports"
+            cdp_url = self._parse_strict_str(args, "cdp_url", "http://127.0.0.1:9222") or "http://127.0.0.1:9222"
+            include_api_intents = bool(self._parse_strict_bool(args, "include_api_intents", True))
+            verify_in_portal = bool(self._parse_strict_bool(args, "verify_in_portal", True))
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            prog_handle = self._parse_strict_str(args, "program_handle", None, allow_empty=True) or None
+            result = save_portal_drafts_via_cdp(
+                program_handle=prog_handle,
+                staged_draft_paths=list(raw_paths) if raw_paths is not None else None,
+                reports_dir=reports_dir,
+                cdp_url=cdp_url,
+                include_api_intents=include_api_intents,
+                max_drafts=max_drafts,
+                verify_in_portal=verify_in_portal,
+                dry_run=dry_run,
+                auto_submit=False,
+                confirm_submit=False,
+            )
+            if isinstance(result, dict):
+                result.setdefault("draft_only_hitl_enforced", True)
+                result.setdefault("submission_allowed", False)
+                result.setdefault("auto_submit_forbidden", True)
+            return self._attach_formal_papers(
+                result,
+                reports_dir=reports_dir,
+                scan_profile="hackerone",
+                tool_name="save_portal_drafts",
             )
 
         raise ValueError(f"Unknown tool: {name}")

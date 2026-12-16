@@ -432,8 +432,8 @@ def build_local_verification_checklist(
         ladder = {
             "language": "general",
             "bug_class": "general",
-            "recommended_tools": ["hypothesis"],
-            "rationale": "Property-based invariant reproduction against actual target code.",
+            "recommended_tools": ["targeted_boundary_test"],
+            "rationale": "Non-destructive invariant assertion against target boundary code.",
         }
 
     lang = str(ladder.get("language") or "general")
@@ -892,10 +892,12 @@ def build_intelligent_draft_sections(
     )
 
     cwe = str(finding.get("cwe") or finding.get("cwe_id") or "CWE-20").upper()
-    rule_id = str(finding.get("rule_id") or "RFCHUNT-SEC-001")
-    title = scrub(str(finding.get("title") or f"{rule_id} security defect"))
+    raw_rule_id = str(finding.get("rule_id") or "").strip()
+    rule_id = "" if raw_rule_id == "RFCHUNT-SEC-001" else raw_rule_id
+    title = scrub(str(finding.get("title") or (f"{rule_id} security defect" if rule_id else f"{cwe} security defect")))
     raw_desc = scrub(str(finding.get("description") or "").strip())
     raw_rem = scrub(str(finding.get("remediation") or "").strip())
+    raw_evidence = scrub(str(finding.get("evidence") or finding.get("raw_probe") or "").strip())
     formula = scrub(str(finding.get("violated_invariant_formula") or "").strip())
     witness = scrub(str(finding.get("counterexample_witness") or "").strip())
     line_num = max(1, int(finding.get("line_number") or finding.get("line") or 1))
@@ -905,14 +907,17 @@ def build_intelligent_draft_sections(
     stride_cat = str(sv.get("stride_category") or "")
     stride_verdict = str(sv.get("verdict") or "")
     target_boundary = str(sv.get("target_boundary") or "")
+    entry_point = scrub(str(finding.get("attacker_entry_point") or finding.get("entry_point") or "").strip())
+    trust_boundary = scrub(str(finding.get("trust_boundary") or target_boundary or "").strip())
 
     # Deterministic Executive Summary (replaces generic title echo)
     summary_parts: List[str] = []
     if raw_desc and raw_desc.lower() != title.lower():
         summary_parts.append(raw_desc)
     else:
+        rule_suffix = f" (`{rule_id}`)" if rule_id else ""
         summary_parts.append(
-            f"`{disp_path}:{line_num}` exhibits `{cwe}` (`{rule_id}`): {title}."
+            f"`{disp_path}:{line_num}` exhibits `{cwe}`{rule_suffix}: {title}."
         )
     if target_boundary or stride_cat:
         summary_parts.append(
@@ -934,13 +939,24 @@ def build_intelligent_draft_sections(
     if existing_trace:
         det_steps = existing_trace
     else:
-        det_steps = [
-            f"1. Inspect `{disp_path}` at line `{line_num}` where untrusted input reaches the `{cwe}` sink (`{rule_id}`).",
-        ]
+        rule_note = f" (`{rule_id}`)" if rule_id else ""
+        if entry_point or trust_boundary:
+            det_steps = [
+                (
+                    f"1. Untrusted input enters via `{entry_point or 'external caller'}` across "
+                    f"`{trust_boundary or 'application trust boundary'}` and reaches `{disp_path}:{line_num}` (`{cwe}`)."
+                )
+            ]
+        else:
+            det_steps = [
+                f"1. Inspect `{disp_path}` at line `{line_num}` where untrusted input reaches the `{cwe}` sink{rule_note}."
+            ]
         if code_ctx.get("snippet"):
             det_steps.append(f"2. Review the source context around `{disp_path}:{line_num}` showing the missing boundary check.")
+        elif raw_evidence:
+            det_steps.append(f"2. Trace data flow into `{disp_path}:{line_num}` (`{raw_evidence[:200]}`).")
         else:
-            det_steps.append(f"2. Trace data flow into the `{rule_id}` sink without a fail-closed pre-condition.")
+            det_steps.append(f"2. Trace data flow into `{disp_path}:{line_num}` (`{cwe}`) without a fail-closed pre-condition.")
         if code_ctx.get("sibling_contrasts"):
             first_sib = code_ctx["sibling_contrasts"][0]
             det_steps.append(
@@ -948,10 +964,17 @@ def build_intelligent_draft_sections(
             )
         elif witness:
             det_steps.append(f"3. Evaluate the invariant witness `{witness[:180]}` showing the violated condition.")
+        elif formula:
+            det_steps.append(
+                f"3. Assert the violated invariant `{formula}` against `{disp_path}:{line_num}` with a targeted non-destructive boundary check."
+            )
+        elif raw_evidence:
+            det_steps.append(
+                f"3. Verify the non-destructive boundary evidence at `{disp_path}:{line_num}` (`{raw_evidence[:180]}`)."
+            )
         else:
             det_steps.append(
-                f"3. Validate locally using `{', '.join(checklist.get('recommended_tools') or ['unit_test'])}` "
-                "to confirm boundary failure before patching."
+                f"3. Execute a targeted non-destructive boundary assertion on `{disp_path}:{line_num}` before patching."
             )
 
     # Deterministic Domain-Specific Impact

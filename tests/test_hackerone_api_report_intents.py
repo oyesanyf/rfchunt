@@ -284,31 +284,23 @@ def test_submit_report_api_and_intent_enforce_hitl_and_populate_ids(
     cli = HackerOneApiClient(username="researcher", api_token="tok_unit_test")
     draft = _make_sample_draft()
 
-    # Without hitl_approved=True, BOTH live submit methods MUST fail closed with zero network traffic
-    with pytest.raises(PermissionError, match="human-in-the-loop"):
+    # Draft-Only HITL Law: BOTH live submit methods MUST unconditionally raise PermissionError with zero network traffic
+    with pytest.raises(PermissionError, match="Draft-Only HITL"):
         cli.submit_report_api(draft, hitl_approved=False, weakness_id=19, structured_scope_id=610594, resolve_ids=False)
-    with pytest.raises(PermissionError, match="human-in-the-loop"):
+    with pytest.raises(PermissionError, match="Draft-Only HITL"):
         cli.submit_report_intent("551234", draft, hitl_approved=False)
+    with pytest.raises(PermissionError, match="Draft-Only HITL"):
+        cli.submit_report_api(
+            draft,
+            hitl_approved=True,
+            require_runtime_poc=False,
+            weakness_id=19,
+            structured_scope_id=610594,
+            resolve_ids=False,
+        )
+    with pytest.raises(PermissionError, match="Draft-Only HITL"):
+        cli.submit_report_intent("551234", draft, hitl_approved=True, require_runtime_poc=False, dry_run=True)
     assert posted == []
-
-    # With explicit hitl_approved=True + verified PoE + HIGH severity -> populates weakness_id & structured_scope_id
-    resp = cli.submit_report_api(
-        draft,
-        hitl_approved=True,
-        require_runtime_poc=False,
-        weakness_id=19,
-        structured_scope_id=610594,
-        resolve_ids=False,
-    )
-    assert resp["report_id"] == "998877"
-    assert posted[0][1]["data"]["attributes"]["weakness_id"] == 19
-    assert posted[0][1]["data"]["attributes"]["structured_scope_id"] == 610594
-
-    # Dry-run submit_report_intent never posts
-    dry_sub = cli.submit_report_intent("551234", draft, require_runtime_poc=False, dry_run=True)
-    assert dry_sub["dry_run"] is True
-    assert dry_sub["submitted"] is False
-    assert len(posted) == 1
 
 
 def test_cli_and_mcp_expose_stage_drafts_api_and_api_draft_delivery_mode() -> None:
@@ -445,4 +437,247 @@ def test_program_flag_orchestrator_routes_per_program_and_pauses_on_violations(t
     assert gate["action"] == "PAUSE_AND_HOLD"
     assert gate["pause_sentinel_written"] is True
     assert sentinel.is_file()
+
+
+def test_r5_synthesize_and_post_ready_resolve_structured_scope_and_weakness_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bugbounty_mcp_server as bb
+    from engine.program_eligibility_db import ProgramEligibilityDB
+    from mcp_server import TerminatorMCPServer
+
+    monkeypatch.setattr(bb, "RFCHUNT_ROOT", tmp_path)
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "def verify(token):\n    if token == 'none':\n        return True\n    return False\n",
+        encoding="utf-8",
+    )
+
+    elig = tmp_path / "elig.db"
+    ProgramEligibilityDB(db_path=elig).upsert(
+        "acme_r5",
+        "UNLOCKED",
+        signal_required=0.0,
+        offers_bounties=True,
+    )
+
+    scopes = [
+        {
+            "id": "88101",
+            "asset_type": "SOURCE_CODE",
+            "asset_identifier": "https://github.com/acme/repo",
+            "eligible_for_bounty": True,
+            "eligible_for_submission": True,
+            "instruction": "",
+        },
+        {
+            "id": "88102",
+            "asset_type": "URL",
+            "asset_identifier": "https://out.example.com",
+            "eligible_for_bounty": False,
+            "eligible_for_submission": False,
+            "instruction": "out of scope",
+        },
+    ]
+    weaknesses = [
+        {"id": "19", "name": "Improper Authentication", "external_id": "CWE-287"},
+        {"id": "69", "name": "Improper Control of Generation of Code", "external_id": "CWE-94"},
+    ]
+
+    # 1. Fail-closed when structured_scopes has no matching eligible asset
+    res_oos = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "file_path": "src/auth.py",
+                "line_number": 2,
+                "title": "JWT alg=none authentication bypass in verify()",
+                "cwe": "CWE-287",
+                "severity": "high",
+                "rule_id": "SEM-AUTH-001",
+                "detected_by": ["bandit", "semgrep"],
+                "description": "Attacker token='none' bypasses auth.",
+                "github_url": "https://github.com/other/unrelated",
+            }
+        ],
+        program_handle="acme_r5",
+        repo_path=str(repo_dir),
+        out_dir=str(tmp_path / "out_oos"),
+        dry_run=True,
+        eligibility_db_path=str(elig),
+        tickets_db_path=str(tmp_path / "tickets_oos.db"),
+        create_verification_zip=False,
+        structured_scopes=[scopes[1]],
+        program_weaknesses=weaknesses,
+    )
+    assert res_oos["staged_count"] == 0
+    assert res_oos["rejected_reasons"]
+
+    # 2. Succeeds with matched structured_scope_id & weakness_id; asset_override is scope asset (not file:line)
+    reports_root = tmp_path / "reports"
+    h1_out = reports_root / "hackerone"
+    res_ok = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "file_path": "src/auth.py",
+                "line_number": 2,
+                "title": "JWT alg=none authentication bypass in verify()",
+                "cwe": "CWE-287",
+                "severity": "high",
+                "rule_id": "SEM-AUTH-001",
+                "detected_by": ["bandit", "semgrep"],
+                "description": "Attacker token='none' bypasses auth.",
+                "github_url": "https://github.com/acme/repo/blob/deadbeef/src/auth.py#L2",
+                "attacker_entry_point": "HTTP Authorization Bearer header",
+                "boundary_failure_test": "token='none' accepted",
+            }
+        ],
+        program_handle="acme_r5",
+        repo_path=str(repo_dir),
+        out_dir=str(h1_out),
+        dry_run=False,
+        eligibility_db_path=str(elig),
+        tickets_db_path=str(h1_out / "hackerone_tickets.db"),
+        create_verification_zip=True,
+        structured_scopes=scopes,
+        program_weaknesses=weaknesses,
+        enforce_lean4_gate=True,
+    )
+    assert res_ok["staged_count"] == 1
+    staged_item = res_ok["staged_drafts"][0]
+    assert staged_item["structured_scope_id"] == 88101
+    assert staged_item["weakness_id"] == 19
+    staged_json = json.loads(Path(staged_item["json_path"]).read_text(encoding="utf-8"))
+    assert staged_json["asset"] == "https://github.com/acme/repo"
+    assert staged_json["file_location"] == "src/auth.py:2"
+    assert staged_json["structured_scope_id"] == 88101
+    assert staged_json["weakness_id"] == 19
+
+    # 3. post_ready_drafts propagates structured_scope_id & weakness_id to HackerOneApiClient.stage_draft_via_api
+    monkeypatch.setenv("HACKERONE_API_USERNAME", "researcher")
+    monkeypatch.setenv("HACKERONE_API_TOKEN", "tok_r5")
+    captured_drafts: list[Any] = []
+
+    def _fake_stage(self: Any, draft: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_drafts.append(draft)
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "program_handle": draft.program_handle,
+            "draft_id": draft.draft_id,
+            "structured_scope_id": draft.structured_scope_id,
+            "weakness_id": draft.weakness_id,
+        }
+
+    monkeypatch.setattr(HackerOneApiClient, "list_report_intents", lambda self, **kw: [])
+    monkeypatch.setattr(HackerOneApiClient, "list_my_reports", lambda self, **kw: [])
+    monkeypatch.setattr(HackerOneApiClient, "get_program_scope", lambda self, h: scopes)
+    monkeypatch.setattr(HackerOneApiClient, "get_program_weaknesses", lambda self, h: weaknesses)
+    monkeypatch.setattr(HackerOneApiClient, "stage_draft_via_api", _fake_stage)
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "srv.db"))
+    post_res = srv._execute_tool(
+        "post_ready_drafts",
+        {
+            "output_dir": str(reports_root),
+            "dry_run": False,
+            "structured_scopes": scopes,
+            "enforce_lean4_gate": True,
+        },
+    )
+    assert post_res["staged_count"] == 1
+    assert len(captured_drafts) == 1
+    assert captured_drafts[0].structured_scope_id == 88101
+    assert captured_drafts[0].weakness_id == 19
+
+
+def test_r5_post_ready_drafts_calls_real_resolve_weakness_id_via_get_program_weaknesses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: post_ready_drafts calls HackerOneApiClient.resolve_weakness_id(handle, cwe) with 2 args."""
+    from mcp_server import TerminatorMCPServer
+
+    reports_root = tmp_path / "reports"
+    h1_dir = reports_root / "hackerone"
+    h1_dir.mkdir(parents=True)
+
+    # Staged JSON WITHOUT pre-set weakness_id (forces post_ready_drafts to call real resolve_weakness_id)
+    (h1_dir / "needs_weakness_res.json").write_text(
+        json.dumps(
+            {
+                "draft_id": "d_wk_res_1",
+                "program_handle": "acme_wk",
+                "asset": "https://github.com/acme/wk",
+                "file_location": "src/auth.py:12",
+                "weakness_cwe": "CWE-287",
+                "severity_rating": "high",
+                "title": "Authentication bypass via missing signature check",
+                "vulnerability_information": "Unverified JWT signature accepted in verify().",
+                "impact": "Full auth bypass.",
+                "poc_verified": True,
+                "staged": True,
+                "status": "staged_ready",
+                "source_rule_id": "SEM-AUTH-287",
+                "source_scanner": "bandit; semgrep",
+                "structured_scope_id": 9101,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scopes = [
+        {
+            "id": "9101",
+            "asset_type": "SOURCE_CODE",
+            "asset_identifier": "https://github.com/acme/wk",
+            "eligible_for_bounty": True,
+            "eligible_for_submission": True,
+            "instruction": "",
+        }
+    ]
+    weaknesses = [
+        {"id": "19", "name": "Improper Authentication", "external_id": "CWE-287"},
+    ]
+
+    monkeypatch.setenv("HACKERONE_API_USERNAME", "researcher")
+    monkeypatch.setenv("HACKERONE_API_TOKEN", "tok_wk")
+
+    captured: list[Any] = []
+
+    def _fake_stage(self: Any, draft: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.append(draft)
+        return {
+            "status": "api_draft_staged",
+            "staged": True,
+            "auto_submitted": False,
+            "program_handle": draft.program_handle,
+            "draft_id": draft.draft_id,
+            "weakness_id": getattr(draft, "weakness_id", None),
+        }
+
+    # IMPORTANT: Do NOT mock resolve_weakness_id — let the real 2-arg method execute against list_program_weaknesses!
+    monkeypatch.setattr(HackerOneApiClient, "list_report_intents", lambda self, **kw: [])
+    monkeypatch.setattr(HackerOneApiClient, "list_my_reports", lambda self, **kw: [])
+    monkeypatch.setattr(HackerOneApiClient, "get_program_scope", lambda self, h: scopes)
+    monkeypatch.setattr(HackerOneApiClient, "list_program_weaknesses", lambda self, h, **kw: {"cwe-287": 19})
+    monkeypatch.setattr(HackerOneApiClient, "stage_draft_via_api", _fake_stage)
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "srv_wk.db"))
+    res = srv._execute_tool(
+        "post_ready_drafts",
+        {
+            "output_dir": str(reports_root),
+            "dry_run": False,
+            "structured_scopes": scopes,
+            "enforce_lean4_gate": True,
+        },
+    )
+    assert res["staged_count"] == 1, res
+    assert len(captured) == 1
+    assert getattr(captured[0], "weakness_id", None) == 19
+
+
 

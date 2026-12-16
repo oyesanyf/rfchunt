@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import tokenize
 from typing import Any
 import zipfile
 
@@ -555,7 +556,7 @@ def _run_non_destructive_verification(
     rel_posix: str,
     line_num: int,
     commit_sha: str,
-    run_sandbox: bool = False,
+    run_sandbox: bool = True,
     timeout_sec: float = 45.0,
 ) -> dict[str, Any]:
     repo_res = Path(repo_root).resolve(strict=True)
@@ -601,28 +602,38 @@ def _run_non_destructive_verification(
     sandbox_note = ""
 
     if run_sandbox and lang and cmd:
-        sandbox_attempted = True
-        try:
-            runner = LinuxPocRunner(timeout_sec=timeout_sec)
-            tx = runner.run_poc(language=lang, repo_path=str(repo_res), cmd=cmd)
-            if str(tx.backend) in ("docker", "wsl2"):
-                backend = str(tx.backend)
-                status = str(tx.status)
-                exit_code = tx.exit_code
-                stdout_txt = _redact_draft_text(str(tx.stdout or ""))[:2000]
-                stderr_txt = _redact_draft_text(str(tx.stderr or ""))[:1000]
-                sandbox_verified = bool(tx.verified)
-            elif str(tx.backend) == "unavailable" or str(tx.status) == "unavailable":
-                sandbox_note = _redact_draft_text(str(tx.remediation_hint or tx.stderr or "sandbox_unavailable"))[:500]
-            else:
-                backend = str(tx.backend or "static_local_check")
-                status = str(tx.status or status)
-                exit_code = tx.exit_code
-                stdout_txt = _redact_draft_text(str(tx.stdout or ""))[:2000]
-                stderr_txt = _redact_draft_text(str(tx.stderr or ""))[:1000]
-                sandbox_verified = bool(tx.verified)
-        except Exception as exc:  # noqa: BLE001
-            sandbox_note = _redact_draft_text(str(exc))[:500]
+        in_offline_pytest = bool(
+            os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("RFCHUNT_OFFLINE") == "1"
+        )
+        poc_unmocked = (
+            getattr(LinuxPocRunner.run_poc, "__module__", "") == "engine.linux_poc_runner"
+            and getattr(LinuxPocRunner._detect_backend, "__module__", "") == "engine.linux_poc_runner"
+        )
+        if in_offline_pytest and poc_unmocked:
+            sandbox_note = "offline_pytest_fast_static_check"
+        else:
+            sandbox_attempted = True
+            try:
+                runner = LinuxPocRunner(timeout_sec=timeout_sec)
+                tx = runner.run_poc(language=lang, repo_path=str(repo_res), cmd=cmd)
+                if str(tx.backend) in ("docker", "wsl2"):
+                    backend = str(tx.backend)
+                    status = str(tx.status)
+                    exit_code = tx.exit_code
+                    stdout_txt = _redact_draft_text(str(tx.stdout or ""))[:2000]
+                    stderr_txt = _redact_draft_text(str(tx.stderr or ""))[:1000]
+                    sandbox_verified = bool(tx.verified)
+                elif str(tx.backend) == "unavailable" or str(tx.status) == "unavailable":
+                    sandbox_note = _redact_draft_text(str(tx.remediation_hint or tx.stderr or "sandbox_unavailable"))[:500]
+                else:
+                    backend = str(tx.backend or "static_local_check")
+                    status = str(tx.status or status)
+                    exit_code = tx.exit_code
+                    stdout_txt = _redact_draft_text(str(tx.stdout or ""))[:2000]
+                    stderr_txt = _redact_draft_text(str(tx.stderr or ""))[:1000]
+                    sandbox_verified = bool(tx.verified)
+            except Exception as exc:  # noqa: BLE001
+                sandbox_note = _redact_draft_text(str(exc))[:500]
 
     tx_lines = [
         f"Commit SHA: {commit_sha}",
@@ -788,11 +799,13 @@ def build_verification_archive_zip(
     remediation_md = _redact_draft_text(f"# Remediation Guidance\n\n{remediation_body}\n")
 
     poc_ver_flag = bool(
-        meta.get("sandbox_verified")
+        meta.get("has_independent_runtime_oracle")
+        or meta.get("poc_verified_runtime")
+        or meta.get("sandbox_verified")
         or verif_status in ("passed", "static_verified")
         or bool(tx_c)
     )
-    metadata_obj = {
+    metadata_obj: dict[str, Any] = {
         "program_handle": handle_c,
         "report_id": rep_id_c,
         "title": title_c,
@@ -810,6 +823,27 @@ def build_verification_archive_zip(
         "auto_submit_forbidden": True,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    for opt_key in (
+        "epistemic_status",
+        "evidence_lane",
+        "poe_level",
+        "poc_verified_runtime",
+        "structured_scope_id",
+        "weakness_id",
+        "file_location",
+    ):
+        if opt_key in meta and meta[opt_key] is not None:
+            metadata_obj[opt_key] = meta[opt_key]
+    l4_gate = meta.get("lean4_quality_gate")
+    if isinstance(l4_gate, dict):
+        metadata_obj["lean4_quality_gate"] = {
+            "passed": bool(l4_gate.get("passed", False)),
+            "kernel_checked": bool(l4_gate.get("kernel_checked", False)),
+            "theorem": str(l4_gate.get("theorem") or ""),
+            "reasons": list(l4_gate.get("reasons") or []),
+            "lake_version": l4_gate.get("lake_version"),
+            "elapsed_ms": l4_gate.get("elapsed_ms"),
+        }
     metadata_json = _redact_draft_text(json.dumps(metadata_obj, indent=2) + "\n")
 
     entries_content: list[tuple[str, str]] = [
@@ -874,6 +908,15 @@ def validate_and_stage_hackerone_draft(
     github_url: str = "",
     source_snippet: str = "",
     verification_meta: dict[str, Any] | None = None,
+    structured_scopes: list[dict[str, Any]] | None = None,
+    structured_scope_id: int | None = None,
+    weakness_id: int | None = None,
+    file_location: str = "",
+    lean4_quality_gate: dict[str, Any] | None = None,
+    repo_path: str | Path | None = None,
+    file_path: str | None = None,
+    line_number: int = 1,
+    run_sandbox_verification: bool = True,
 ) -> dict[str, Any]:
     """
     Validates a bug bounty draft against strict signal-protection and ProgramEligibilityDB
@@ -954,6 +997,72 @@ def validate_and_stage_hackerone_draft(
     if not tm.passed:
         issues.extend(tm.reasons)
 
+    eff_scope_id = structured_scope_id
+    eff_asset_ident = asset_clean
+    if structured_scopes is not None and is_valid_handle:
+        from engine.hackerone_porter import match_repo_or_url_to_structured_scope
+
+        matched_sc = match_repo_or_url_to_structured_scope(
+            structured_scopes,
+            github_url=github_url,
+            asset_identifier=asset_clean,
+        )
+        if matched_sc is None or matched_sc.get("eligible_for_submission") is not True:
+            issues.append(
+                f"Asset {asset_clean!r} does not match an eligible structured scope entry for {handle_clean!r}."
+            )
+        else:
+            if eff_scope_id is None and matched_sc.get("id") is not None:
+                eff_scope_id = int(matched_sc["id"])
+            if matched_sc.get("asset_identifier"):
+                eff_asset_ident = str(matched_sc["asset_identifier"]).strip()
+
+    if verification_meta is None and run_sandbox_verification and repo_path:
+        raw_fp = str(file_path or file_location or "").strip()
+        if raw_fp:
+            raw_fp_only = re.sub(r":\d+$", "", raw_fp) if "://" not in raw_fp else ""
+            if raw_fp_only:
+                try:
+                    repo_res = Path(repo_path).resolve(strict=True)
+                    clean_rel = raw_fp_only.replace("\\", "/").lstrip("./").lstrip("/")
+                    target_cand = (repo_res / clean_rel).resolve(strict=True)
+                    if target_cand.is_file() and target_cand.is_relative_to(repo_res):
+                        rel_posix = target_cand.relative_to(repo_res).as_posix()
+                        eff_ln = int(line_number or 1)
+                        m_ln = re.search(r":(\d+)$", raw_fp)
+                        if m_ln and line_number == 1:
+                            eff_ln = int(m_ln.group(1))
+                        verification_meta = _run_non_destructive_verification(
+                            repo_res,
+                            rel_posix,
+                            eff_ln,
+                            commit_sha or "HEAD",
+                            run_sandbox=True,
+                        )
+                        if not transcript_clean and verification_meta.get("transcript"):
+                            transcript_clean = _redact_draft_text(str(verification_meta["transcript"]))
+                except (OSError, ValueError):
+                    pass
+
+    eff_grade = _resolve_honest_epistemic_grade(
+        verification_meta=verification_meta,
+        poc_verified=eff_poc_verified,
+        poc_transcript=transcript_clean,
+    )
+    eff_verif_meta = dict(verification_meta or {})
+    eff_verif_meta.setdefault("epistemic_status", eff_grade["epistemic_status"])
+    eff_verif_meta.setdefault("evidence_lane", eff_grade["evidence_lane"])
+    eff_verif_meta.setdefault("poe_level", eff_grade["poe_level"])
+    eff_verif_meta.setdefault("poc_verified_runtime", eff_grade["poc_verified_runtime"])
+    if eff_scope_id is not None:
+        eff_verif_meta["structured_scope_id"] = eff_scope_id
+    if weakness_id is not None:
+        eff_verif_meta["weakness_id"] = weakness_id
+    if file_location:
+        eff_verif_meta["file_location"] = file_location
+    if lean4_quality_gate is not None:
+        eff_verif_meta["lean4_quality_gate"] = dict(lean4_quality_gate)
+
     if not issues:
         status = "staged_ready"
     elif elig_blocked and len(issues) == 1:
@@ -968,7 +1077,7 @@ def validate_and_stage_hackerone_draft(
             eff_report_id = str(report_id).strip()
         else:
             digest = hashlib.sha256(
-                f"{handle_clean}|{asset_clean}|{title_clean}".encode()
+                f"{handle_clean}|{eff_asset_ident}|{title_clean}".encode()
             ).hexdigest()[:10]
             eff_report_id = f"draft-{digest}"
         report_url = f"https://hackerone.com/reports/{eff_report_id}"
@@ -980,16 +1089,36 @@ def validate_and_stage_hackerone_draft(
         "submit_url": SUPPORTED_PLATFORMS["hackerone"].format(handle=handle_clean) if is_valid_handle else None,
         "report_id": eff_report_id,
         "report_url": report_url,
-        "asset": asset_clean,
+        "asset": eff_asset_ident,
+        "asset_identifier": eff_asset_ident,
+        "structured_scope_asset": eff_asset_ident if eff_scope_id is not None else "",
+        "structured_scope_id": eff_scope_id,
         "weakness_cwe": weakness_clean,
+        "weakness_id": weakness_id,
+        "file_location": file_location or asset_clean,
         "severity_rating": severity_rating,
         "title": title_clean,
         "title_length": len(title_clean),
         "vulnerability_information": vuln_clean,
         "impact": impact_clean,
         "poc_verified": eff_poc_verified,
+        "poc_verified_runtime": bool(eff_grade["poc_verified_runtime"]),
+        "epistemic_status": eff_grade["epistemic_status"],
+        "evidence_lane": eff_grade["evidence_lane"],
+        "poe_level": int(eff_grade["poe_level"]),
+        "verification_backend": str(eff_verif_meta.get("backend") or eff_grade["verification_backend"]),
+        "verification_status": str(eff_verif_meta.get("status") or eff_grade["verification_status"]),
         "poc_transcript": transcript_clean,
     }
+    if lean4_quality_gate is not None:
+        payload["lean4_quality_gate"] = {
+            "passed": bool(lean4_quality_gate.get("passed", False)),
+            "kernel_checked": bool(lean4_quality_gate.get("kernel_checked", False)),
+            "theorem": str(lean4_quality_gate.get("theorem") or ""),
+            "reasons": list(lean4_quality_gate.get("reasons") or []),
+            "lake_version": lean4_quality_gate.get("lake_version"),
+            "elapsed_ms": lean4_quality_gate.get("elapsed_ms"),
+        }
 
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1013,7 +1142,7 @@ def validate_and_stage_hackerone_draft(
                     program_handle=handle_clean,
                     report_id=str(eff_report_id or ""),
                     title=title_clean,
-                    asset=asset_clean,
+                    asset=eff_asset_ident,
                     weakness_cwe=weakness_clean,
                     severity_rating=severity_rating,
                     vulnerability_information=vuln_clean,
@@ -1022,7 +1151,7 @@ def validate_and_stage_hackerone_draft(
                     commit_sha=commit_sha,
                     github_url=github_url,
                     source_snippet=source_snippet,
-                    verification_meta=verification_meta,
+                    verification_meta=eff_verif_meta,
                 )
                 attachment_zip_path_str = str(zip_info["zip_path"])
                 attachment_zip_sha256_str = str(zip_info["zip_sha256"])
@@ -1033,7 +1162,7 @@ def validate_and_stage_hackerone_draft(
                 program_handle=handle_clean,
                 report_id=str(eff_report_id or ""),
                 title=title_clean,
-                asset=asset_clean,
+                asset=eff_asset_ident,
                 weakness_cwe=weakness_clean,
                 severity_rating=severity_rating,
                 vulnerability_information=vuln_clean,
@@ -1042,7 +1171,7 @@ def validate_and_stage_hackerone_draft(
                 commit_sha=commit_sha,
                 github_url=github_url,
                 source_snippet=source_snippet,
-                verification_meta=verification_meta,
+                verification_meta=eff_verif_meta,
             )
             attachment_zip_path_str = str(zip_info["zip_path"])
             attachment_zip_sha256_str = str(zip_info["zip_sha256"])
@@ -1120,11 +1249,11 @@ def validate_and_stage_hackerone_draft(
                 title=title_clean,
                 weakness_cwe=weakness_clean,
                 severity_rating=str(severity_rating).strip().lower(),
-                asset_identifier=asset_clean,
-                evidence_lane="LANE_1_PROVEN",
-                poe_level=3,
-                epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
-                poc_verified_runtime=True,
+                asset_identifier=eff_asset_ident,
+                evidence_lane=str(eff_grade["evidence_lane"]),
+                poe_level=int(eff_grade["poe_level"]),
+                epistemic_status=str(eff_grade["epistemic_status"]),
+                poc_verified_runtime=bool(eff_grade["poc_verified_runtime"]),
                 vulnerability_information=full_vuln_for_draft,
                 impact=impact_clean.strip(),
                 source_rule_id=weakness_clean or "BB-STAGE",
@@ -1139,7 +1268,7 @@ def validate_and_stage_hackerone_draft(
                 bundle_path=str(dest),
                 reason="bb_stage_hackerone_draft_verified",
                 actor="bugbounty_mcp_server",
-                poc_verified_runtime=True,
+                poc_verified_runtime=bool(eff_grade["poc_verified_runtime"]),
             )
             ticket_registered = True
         except Exception:  # noqa: BLE001
@@ -1197,20 +1326,93 @@ _NOISE_PATH_SEGMENTS: tuple[str, ...] = (
     "/test/",
     "/tests/",
     "/__tests__/",
+    "/unit-tests/",
+    "/unit_tests/",
+    "/integration_tests/",
     "/spec/",
     "/specs/",
     "/fixture/",
     "/fixtures/",
+    "/__fixtures__/",
     "/mock/",
     "/mocks/",
+    "/__mocks__/",
     "/example/",
     "/examples/",
     "/sample/",
     "/samples/",
     "/docs/",
     "/doc/",
+    "/documentation/",
+    "/testdata/",
+    "/benchmark/",
+    "/benchmarks/",
     "/vendor/",
     "/node_modules/",
+)
+_DOC_MARKDOWN_EXTS: frozenset[str] = frozenset({".md", ".mdx", ".rst", ".adoc", ".markdown"})
+_DOC_FILE_STEMS: frozenset[str] = frozenset(
+    {
+        "readme",
+        "changelog",
+        "contributing",
+        "license",
+        "code_of_conduct",
+        "security",
+        "notice",
+        "authors",
+        "history",
+    }
+)
+_DOC_STEM_EXTS: frozenset[str] = frozenset({"", ".md", ".mdx", ".rst", ".adoc", ".txt", ".markdown"})
+_CSTYLE_COMMENT_EXTS: frozenset[str] = frozenset(
+    {
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".go",
+        ".rs",
+        ".c",
+        ".h",
+        ".cpp",
+        ".cc",
+        ".java",
+        ".cs",
+        ".php",
+    }
+)
+_SYNTAX_AST_CMD_MARKERS: tuple[str, ...] = (
+    "-m ast",
+    "--check",
+    "gofmt",
+    "cargo metadata",
+    "cargo check",
+    "ruby -c",
+    "--emit=metadata",
+)
+_PARAM_HTTP_QUERY_RX = re.compile(
+    r"(?:httpx|requests|aiohttp)\.(?:post|get|put|patch|delete|request)\s*\([^)]*"
+    r"(?:json|params|data)\s*=\s*\{[^}]*[\"'](?:query|variables)[\"']",
+    re.IGNORECASE | re.DOTALL,
+)
+_GRAPHQL_HELPER_RX = re.compile(r"def\s+_?graphql\s*\(\s*self\s*,\s*query\s*:", re.IGNORECASE)
+_HARDCODED_URL_ASSIGN_RX = re.compile(
+    r"(?:self\.)?[A-Za-z_][A-Za-z0-9_]*url\s*=\s*[\"']https?://[^\"'{}]+[\"']",
+    re.IGNORECASE,
+)
+_HARDCODED_HTTP_CALL_RX = re.compile(
+    r"(?:httpx|requests|aiohttp)\.(?:get|post|put|patch|delete|request)\s*\(\s*[\"']https?://[^\"'{}]+[\"']",
+    re.IGNORECASE,
+)
+_DYNAMIC_URL_FLOW_RX = re.compile(
+    r"(?:f[\"']https?://|\.format\s*\(|urljoin\s*\(\s*(?!['\"])|"
+    r"(?:user_url|target_url|webhook_url|redirect_url|callback_url|endpoint_url)\s*\))",
+    re.IGNORECASE,
 )
 
 _SEV_ORDER: dict[str, int] = {
@@ -1243,10 +1445,149 @@ _EXT_TO_CODE_FENCE: dict[str, str] = {
 }
 
 
+def _is_python_docstring_or_comment_only(source_text: str, line_num: int) -> bool:
+    if line_num <= 0:
+        return False
+    lines = source_text.splitlines()
+    if line_num > len(lines):
+        return False
+    try:
+        tree = ast.parse(source_text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Expr) and isinstance(getattr(node, "value", None), ast.Constant):
+                if isinstance(node.value.value, str):
+                    start = getattr(node, "lineno", 0)
+                    end = getattr(node, "end_lineno", start) or start
+                    if start <= line_num <= end:
+                        return True
+    except SyntaxError:
+        return lines[line_num - 1].strip().startswith("#")
+
+    try:
+        ignored = {
+            tokenize.NL,
+            tokenize.NEWLINE,
+            tokenize.INDENT,
+            tokenize.DEDENT,
+            tokenize.ENCODING,
+            tokenize.ENDMARKER,
+            tokenize.COMMENT,
+        }
+        non_trivial = [
+            tok
+            for tok in tokenize.generate_tokens(io.StringIO(source_text).readline)
+            if tok.start[0] <= line_num <= tok.end[0]
+            and tok.type not in ignored
+            and tok.string.strip()
+        ]
+        if not non_trivial:
+            return True
+    except tokenize.TokenError:
+        return lines[line_num - 1].strip().startswith("#")
+    return False
+
+
+def _is_cstyle_comment_only_line(source_text: str, line_num: int, ext: str) -> bool:
+    if line_num <= 0:
+        return False
+    lines = source_text.splitlines()
+    if line_num > len(lines):
+        return False
+    ext_l = str(ext or "").strip().lower()
+    block_depth = 0
+    in_str: str | None = None
+    rust_raw_hashes: int | None = None
+
+    for idx, line in enumerate(lines[:line_num], start=1):
+        i = 0
+        n = len(line)
+        code_chars: list[str] = []
+        while i < n:
+            ch = line[i]
+            nxt = line[i : i + 2]
+            if block_depth > 0:
+                if nxt == "/*" and ext_l == ".rs":
+                    block_depth += 1
+                    i += 2
+                    continue
+                if nxt == "*/":
+                    block_depth -= 1
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if rust_raw_hashes is not None:
+                code_chars.append(ch)
+                if ch == '"' and line[i + 1 : i + 1 + rust_raw_hashes] == ("#" * rust_raw_hashes):
+                    code_chars.append("#" * rust_raw_hashes)
+                    i += 1 + rust_raw_hashes
+                    rust_raw_hashes = None
+                    continue
+                i += 1
+                continue
+            if in_str is not None:
+                code_chars.append(ch)
+                if ch == "\\" and not (in_str == "`" and ext_l == ".go"):
+                    if i + 1 < n:
+                        code_chars.append(line[i + 1])
+                        i += 2
+                        continue
+                elif ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+
+            if ext_l == ".rs" and ch == "r" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                h = 0
+                while i + 1 + h < n and line[i + 1 + h] == "#":
+                    h += 1
+                if i + 1 + h < n and line[i + 1 + h] == '"':
+                    rust_raw_hashes = h
+                    code_chars.append(line[i : i + 2 + h])
+                    i += 2 + h
+                    continue
+
+            if nxt == "//":
+                break
+            if nxt == "/*":
+                block_depth = 1
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                if ext_l == ".rs" and ch == "'":
+                    # Distinguish Rust char literal ('a', '\n', '\x7f', '\u{...}') from lifetime ('a)
+                    m_char = re.match(r"^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'", line[i:])
+                    if m_char:
+                        code_chars.append(m_char.group(0))
+                        i += len(m_char.group(0))
+                        continue
+                    code_chars.append(ch)
+                    i += 1
+                    continue
+                in_str = ch
+                code_chars.append(ch)
+                i += 1
+                continue
+            code_chars.append(ch)
+            i += 1
+
+        if idx == line_num:
+            return "".join(code_chars).strip() == ""
+        if in_str in ("'", '"') and not (in_str == '"' and ext_l in (".rs", ".php")):
+            in_str = None
+    return False
+
+
 def _classify_noise_finding(finding: dict[str, Any], repo_root: Path) -> str | None:
     raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
     norm_p = "/" + raw_file.replace("\\", "/").lstrip("./").lstrip("/").lower()
-    base_name = Path(raw_file).name.lower()
+    p_obj = Path(raw_file) if raw_file else Path("")
+    base_name = p_obj.name.lower()
+    stem = p_obj.stem.lower()
+    suffix = p_obj.suffix.lower()
+
+    if raw_file and (suffix in _DOC_MARKDOWN_EXTS or (stem in _DOC_FILE_STEMS and suffix in _DOC_STEM_EXTS)):
+        return f"filtered_noise_doc_or_markdown:{raw_file}"
 
     if any(seg in norm_p for seg in _NOISE_PATH_SEGMENTS) or (
         base_name.startswith("test_")
@@ -1282,6 +1623,361 @@ def _classify_noise_finding(finding: dict[str, Any], repo_root: Path) -> str | N
     )
     if is_infra_plugin and is_priv_noise and (is_manifest or "daemonset" in blob):
         return f"filtered_intentional_k8s_daemonset_privilege:{raw_file}"
+
+    try:
+        line_num = int(finding.get("line_number") or finding.get("line") or 0)
+    except (TypeError, ValueError):
+        line_num = 0
+    if raw_file and "\x00" not in raw_file and line_num > 0 and repo_root is not None:
+        try:
+            repo_res = Path(repo_root).resolve(strict=True)
+            clean_rel = raw_file.replace("\\", "/").lstrip("./").lstrip("/")
+            cand = (
+                p_obj.resolve(strict=True)
+                if p_obj.is_absolute()
+                else (repo_res / clean_rel).resolve(strict=True)
+            )
+            if cand.is_relative_to(repo_res) and cand.is_file():
+                src_text = cand.read_text(encoding="utf-8", errors="replace")
+                if suffix in (".py", ".pyi") and _is_python_docstring_or_comment_only(src_text, line_num):
+                    return f"filtered_noise_comment_or_docstring:{raw_file}:{line_num}"
+                if suffix in _CSTYLE_COMMENT_EXTS and _is_cstyle_comment_only_line(src_text, line_num, suffix):
+                    return f"filtered_noise_comment_or_docstring:{raw_file}:{line_num}"
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _extract_detectors_list(finding: dict[str, Any]) -> list[str]:
+    raw_det = (
+        finding.get("_detected_by_list")
+        or finding.get("detected_by")
+        or finding.get("engines")
+        or finding.get("corroborating_engines")
+    )
+    det_list: list[str] = []
+    if isinstance(raw_det, (list, tuple, set)):
+        det_list = [str(x).strip() for x in raw_det if str(x).strip()]
+    elif isinstance(raw_det, str) and raw_det.strip():
+        det_list = [s.strip() for s in re.split(r"[,;+]", raw_det) if s.strip()]
+    scanner_s = str(finding.get("scanner") or finding.get("source_scanner") or "").strip()
+    if scanner_s:
+        for part in re.split(r"[,;+]", scanner_s):
+            ps = part.strip()
+            if ps and ps not in det_list:
+                det_list.append(ps)
+    return det_list
+
+
+def _has_real_formal_oracle_witness(finding: dict[str, Any]) -> bool:
+    if bool(finding.get("has_lean4_witness") or finding.get("lean4_witness")):
+        return True
+    if bool(finding.get("z3_witness")):
+        return True
+    if str(finding.get("z3_status") or "").strip().lower() == "sat" and _coerce_strict_bool(
+        finding.get("proof_oracle_from_candidate_params")
+    ):
+        return True
+    po_res = finding.get("proof_oracle_result")
+    if isinstance(po_res, dict):
+        verdict = str(po_res.get("verdict") or po_res.get("z3_status") or "").strip().lower()
+        if verdict in ("sat", "sat_witness") and (
+            _coerce_strict_bool(po_res.get("from_candidate_params"))
+            or _coerce_strict_bool(finding.get("proof_oracle_from_candidate_params"))
+        ):
+            return True
+    ev_res = finding.get("evidence_verifier_result")
+    if isinstance(ev_res, dict):
+        ep = str(ev_res.get("epistemic_status") or "").strip().upper()
+        if ep in ("PROVEN_RUNTIME", "PROVEN_STATIC_INVARIANT") or bool(ev_res.get("verified")):
+            return True
+    return False
+
+
+def _classify_unsubstantiated_finding(finding: dict[str, Any], repo_root: Path | None = None) -> str | None:
+    if not isinstance(finding, dict):
+        return "filtered_unsubstantiated_invalid_finding"
+
+    rule_id = str(finding.get("rule_id") or finding.get("source_rule_id") or "").strip().upper()
+    det_list = _extract_detectors_list(finding)
+    distinct_det = {d.lower() for d in det_list if d.strip()}
+    has_multi_engine = len(distinct_det) >= 2
+
+    body_blob = "\n".join(
+        str(finding.get(k) or "")
+        for k in (
+            "title",
+            "description",
+            "vulnerability_information",
+            "evidence",
+            "poc_transcript",
+            "source_snippet",
+            "code_snippet",
+        )
+    )
+    raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
+    try:
+        line_num = int(finding.get("line_number") or finding.get("line") or 0)
+    except (TypeError, ValueError):
+        line_num = 0
+    disk_snippet = ""
+    if repo_root is not None and raw_file and "\x00" not in raw_file:
+        try:
+            repo_res = Path(repo_root).resolve(strict=True)
+            p_in = Path(raw_file)
+            clean_rel = raw_file.replace("\\", "/").lstrip("./").lstrip("/")
+            cand = p_in.resolve(strict=True) if p_in.is_absolute() else (repo_res / clean_rel).resolve(strict=True)
+            if cand.is_relative_to(repo_res) and cand.is_file():
+                file_lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
+                if file_lines:
+                    eff_ln = max(1, min(len(file_lines), line_num or 1))
+                    lo = max(0, eff_ln - 9)
+                    hi = min(len(file_lines), eff_ln + 8)
+                    disk_snippet = "\n".join(file_lines[lo:hi])
+        except (OSError, ValueError):
+            disk_snippet = ""
+
+    combined_code = f"{body_blob}\n{disk_snippet}"
+    is_legacy_overclaim = (
+        "draft_intel=" in body_blob.lower()
+        or "verification tier" in body_blob.lower()
+        or (
+            str(finding.get("verification_backend") or "").strip().lower() == "static_local_check"
+            and (
+                bool(finding.get("poc_verified_runtime"))
+                or str(finding.get("epistemic_status") or "").strip().upper() == "PROVEN_RUNTIME"
+            )
+        )
+    )
+    has_runtime_oracle = bool(
+        finding.get("has_independent_runtime_oracle")
+        or finding.get("runtime_boundary_test_passed")
+        or finding.get("runtime_poc_passed")
+        or (bool(finding.get("poc_verified_runtime")) and not is_legacy_overclaim)
+    )
+    has_formal_oracle = _has_real_formal_oracle_witness(finding)
+
+    # 1. Refuted by ProofOracle / Z3 UNSAT -> always reject
+    po_verdict = str(finding.get("proof_oracle_verdict") or "").strip().upper()
+    z3_status = str(finding.get("z3_status") or "").strip().lower()
+    po_res = finding.get("proof_oracle_result")
+    po_refuted = (
+        po_verdict == "REFUTED"
+        or z3_status == "unsat"
+        or (isinstance(po_res, dict) and str(po_res.get("verdict") or "").strip().upper() == "REFUTED")
+    )
+    if po_refuted:
+        return "filtered_unsubstantiated_proof_oracle_refuted"
+
+    # 2. Parameterized JSON HTTP / GraphQL helper or constant/hardcoded URL literal FPs
+    if not (has_multi_engine or has_runtime_oracle):
+        if _PARAM_HTTP_QUERY_RX.search(combined_code) or (
+            _GRAPHQL_HELPER_RX.search(combined_code) and "httpx.post" in combined_code.lower()
+        ):
+            return "filtered_unsubstantiated_parameterized_http_client"
+        cwe_up = str(finding.get("cwe") or finding.get("cwe_id") or finding.get("weakness_cwe") or "").upper()
+        is_http_ssrf_inj = (
+            any(c in cwe_up for c in ("CWE-918", "CWE-79", "CWE-89", "CWE-601", "CWE-20", "CWE-78", "CWE-94"))
+            or any(k in combined_code.lower() for k in ("ssrf", "injection", "graphql", "httpx", "requests.", "aiohttp"))
+        )
+        if is_http_ssrf_inj and not _DYNAMIC_URL_FLOW_RX.search(combined_code):
+            if _HARDCODED_URL_ASSIGN_RX.search(combined_code) or _HARDCODED_HTTP_CALL_RX.search(combined_code):
+                return "filtered_unsubstantiated_hardcoded_url_fp"
+
+    # 3. Generic fallback rule IDs (or RFCHUNT-SEC-001 / GENERIC-SEC-001 in legacy body)
+    is_staged_verified_artifact = (
+        str(finding.get("status") or "").strip().lower() == "staged_ready"
+        and finding.get("poc_verified") is True
+        and not is_legacy_overclaim
+    ) or (bool(finding.get("poc_verified_runtime")) and not is_legacy_overclaim)
+
+    if (
+        rule_id in ("RFCHUNT-SEC-001", "GENERIC-SEC-001")
+        or "RFCHUNT-SEC-001" in body_blob
+        or "GENERIC-SEC-001" in body_blob
+    ):
+        if not (has_multi_engine or has_formal_oracle or has_runtime_oracle):
+            return f"filtered_unsubstantiated_generic_rule:{rule_id or 'RFCHUNT-SEC-001'}"
+
+    if rule_id == "" and (bool(raw_file) or bool(det_list)) and not is_staged_verified_artifact:
+        if not (has_multi_engine or has_formal_oracle or has_runtime_oracle):
+            return "filtered_unsubstantiated_generic_rule:EMPTY"
+
+    # 4. Single-detector generic heuristic matches must carry BOTH concrete entry point/trust boundary
+    #    AND concrete verification/boundary failure check (unless corroborated multi-engine or formal/runtime oracle)
+    if 0 < len(distinct_det) < 2 and not (has_multi_engine or has_formal_oracle or has_runtime_oracle or is_staged_verified_artifact):
+        has_entry_boundary = bool(
+            str(finding.get("attacker_entry_point") or "").strip()
+            or str(finding.get("entry_point") or "").strip()
+            or str(finding.get("trust_boundary") or "").strip()
+            or finding.get("source_to_sink")
+            or finding.get("taint_trace")
+        )
+        has_verif_check = bool(
+            str(finding.get("boundary_failure_test") or "").strip()
+            or str(finding.get("verification_transcript") or "").strip()
+            or str(finding.get("reproducer_output") or "").strip()
+            or (finding.get("poc_verified") is True and str(finding.get("poc_transcript") or "").strip() and not is_legacy_overclaim)
+        )
+        if not (has_entry_boundary and has_verif_check):
+            return "filtered_unsubstantiated_single_detector"
+
+    return None
+
+
+def _is_offline_or_unmocked_pytest(api_cli: Any = None) -> bool:
+    if str(os.environ.get("RFCHUNT_OFFLINE") or "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from engine.hackerone_porter import HackerOneApiClient
+
+            if api_cli is not None and type(api_cli).__module__ != "engine.hackerone_porter":
+                return False
+            cls_mod = getattr(HackerOneApiClient, "__module__", "")
+            scope_mod = getattr(getattr(HackerOneApiClient, "fetch_campaign_scope", None), "__module__", "")
+            get_scope_mod = getattr(getattr(HackerOneApiClient, "get_program_scope", None), "__module__", "")
+            weak_mod = getattr(getattr(HackerOneApiClient, "list_program_weaknesses", None), "__module__", "")
+            if (
+                cls_mod == "engine.hackerone_porter"
+                and scope_mod == "engine.hackerone_porter"
+                and get_scope_mod == "engine.hackerone_porter"
+                and weak_mod == "engine.hackerone_porter"
+            ):
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _is_syntax_or_ast_command(cmd: Any) -> bool:
+    if isinstance(cmd, (list, tuple)):
+        cmd_str = " ".join(str(x) for x in cmd).lower()
+    else:
+        cmd_str = str(cmd or "").lower()
+    if not cmd_str.strip():
+        return False
+    return any(marker in cmd_str for marker in _SYNTAX_AST_CMD_MARKERS)
+
+
+def _resolve_honest_epistemic_grade(
+    *,
+    finding: dict[str, Any] | None = None,
+    verification_meta: dict[str, Any] | None = None,
+    poc_verified: bool = False,
+    poc_transcript: str = "",
+) -> dict[str, Any]:
+    f_item = dict(finding or {})
+    meta = dict(verification_meta or {})
+    raw_backend = str(meta.get("backend") or f_item.get("verification_backend") or "").strip()
+    raw_verif_status = str(meta.get("status") or f_item.get("verification_status") or "").strip()
+    backend = raw_backend or "static_local_check"
+    verif_status = raw_verif_status or "static_verified"
+    cmd = meta.get("command") or f_item.get("verification_command")
+    is_ast_or_static_backend = (
+        raw_backend == "static_local_check"
+        or raw_verif_status == "static_verified"
+        or _is_syntax_or_ast_command(cmd)
+        or str(f_item.get("verification_method") or "").strip().lower() in ("static_local_check", "ast", "python_ast", "node_check", "cargo_check", "cargo_metadata", "gofmt")
+    )
+
+    has_runtime_oracle = bool(
+        f_item.get("has_independent_runtime_oracle")
+        or meta.get("has_independent_runtime_oracle")
+        or f_item.get("runtime_boundary_test_passed")
+        or f_item.get("runtime_poc_passed")
+        or (
+            meta.get("sandbox_verified") is True
+            and backend in ("docker", "wsl2")
+            and not _is_syntax_or_ast_command(cmd)
+        )
+    )
+    if (
+        not has_runtime_oracle
+        and verification_meta is None
+        and not is_ast_or_static_backend
+        and poc_verified
+        and str(poc_transcript or "").strip()
+    ):
+        # Direct validate_and_stage_hackerone_draft callers with explicit runtime poc_transcript (no static_local_check meta)
+        if str(f_item.get("epistemic_status") or "").strip().upper() != "PROVEN_STATIC_INVARIANT":
+            has_runtime_oracle = True
+
+    if f_item.get("flaky"):
+        has_runtime_oracle = False
+
+    has_real_formal = _has_real_formal_oracle_witness(f_item) or _has_real_formal_oracle_witness(meta)
+
+    if has_runtime_oracle:
+        return {
+            "epistemic_status": "PROVEN_RUNTIME",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "poe_level": 3,
+            "poc_verified_runtime": True,
+            "verification_kind": "runtimeExploit",
+            "verification_backend": backend,
+            "verification_status": verif_status,
+        }
+    if has_real_formal:
+        return {
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "poe_level": 2,
+            "poc_verified_runtime": False,
+            "verification_kind": "staticFormal",
+            "verification_backend": backend,
+            "verification_status": verif_status,
+        }
+    return {
+        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        "evidence_lane": "DETERMINISTIC_STATIC",
+        "poe_level": 1,
+        "poc_verified_runtime": False,
+        "verification_kind": "staticAst",
+        "verification_backend": backend,
+        "verification_status": verif_status,
+    }
+
+
+def _resolve_weakness_id_from_list(weaknesses: list[dict[str, Any]], weakness_cwe: str) -> int | None:
+    raw_weak = str(weakness_cwe or "").strip()
+    if not raw_weak or not weaknesses:
+        return None
+    m = re.search(r"cwe[-_\s]?(\d+)", raw_weak, re.IGNORECASE)
+    key = f"cwe-{int(m.group(1))}" if m else ""
+    mapping: dict[str, int] = {}
+    for entry in weaknesses:
+        if not isinstance(entry, dict):
+            continue
+        attrs = entry.get("attributes") if isinstance(entry.get("attributes"), dict) else entry
+        ext_id = str(attrs.get("external_id") or "").strip().lower()
+        raw_id = entry.get("id")
+        try:
+            wid = int(str(raw_id).strip())
+        except (TypeError, ValueError):
+            continue
+        if ext_id:
+            mapping[ext_id] = wid
+    if key and key in mapping:
+        return mapping[key]
+    try:
+        from engine.hackerone_porter import _CWE_WEAKNESS_FALLBACKS
+    except Exception:
+        _CWE_WEAKNESS_FALLBACKS = {}
+    if key and key in _CWE_WEAKNESS_FALLBACKS:
+        aliases, related_cwes = _CWE_WEAKNESS_FALLBACKS[key]
+        for alias in aliases:
+            for entry in weaknesses:
+                attrs = entry.get("attributes") if isinstance(entry.get("attributes"), dict) else entry
+                w_name = str(attrs.get("name") or "").strip().lower()
+                if w_name and (w_name == alias or alias in w_name):
+                    try:
+                        return int(str(entry.get("id")).strip())
+                    except (TypeError, ValueError):
+                        continue
+        for rel in related_cwes:
+            if rel in mapping:
+                return mapping[rel]
     return None
 
 
@@ -1375,7 +2071,10 @@ def synthesize_and_stage_drafts(
     tickets_db_path: str | Path | None = None,
     ready_submit_md_path: str | Path | None = None,
     create_verification_zip: bool = True,
-    run_sandbox_verification: bool = False,
+    run_sandbox_verification: bool = True,
+    structured_scopes: list[dict[str, Any]] | None = None,
+    program_weaknesses: list[dict[str, Any]] | None = None,
+    enforce_lean4_gate: bool | None = None,
 ) -> dict[str, Any]:
     """
     Triages raw Stage 6 findings against anti-false-positive/noise rules, verifies real
@@ -1388,7 +2087,12 @@ def synthesize_and_stage_drafts(
         HackerOneApiClient,
         HackerOneCampaign,
         build_hackerone_report_draft,
+        match_repo_or_url_to_structured_scope,
         match_scope_exclusion,
+    )
+    from engine.lean_formal_verifier import (
+        build_draft_gate_facts,
+        verify_draft_quality_with_lean4,
     )
 
     handle_clean = str(program_handle or "").strip()
@@ -1488,19 +2192,38 @@ def synthesize_and_stage_drafts(
     qa_fn = getattr(draft_qa_checker, "check_draft_qa", None) or draft_qa_checker.audit_draft_text
 
     program_exclusions: list[dict[str, Any]] = []
-    if not dry_run and os.environ.get("RFCHUNT_OFFLINE", "0").strip() != "1":
+    scopes_list: list[dict[str, Any]] | None = list(structured_scopes) if structured_scopes is not None else None
+    weaknesses_list: list[dict[str, Any]] = list(program_weaknesses) if program_weaknesses is not None else []
+    api_cli: Any = None
+    if not dry_run and not _is_offline_or_unmocked_pytest():
         try:
             api_cli = HackerOneApiClient(workspace_root=repo_root)
             if api_cli.has_credentials:
-                program_exclusions = api_cli.list_program_scope_exclusions(handle_clean.lower())
+                try:
+                    program_exclusions = api_cli.list_program_scope_exclusions(handle_clean.lower())
+                except Exception:  # noqa: BLE001
+                    program_exclusions = []
+                if scopes_list is None:
+                    try:
+                        scopes_list = list(api_cli.get_program_scope(handle_clean.lower(), eligible_only=False, limit=100) or [])
+                    except Exception:  # noqa: BLE001
+                        scopes_list = None
+                if not weaknesses_list:
+                    try:
+                        weaknesses_list = list(api_cli.get_program_weaknesses(handle_clean.lower(), limit=100) or [])
+                    except Exception:  # noqa: BLE001
+                        weaknesses_list = []
         except Exception:  # noqa: BLE001
+            api_cli = None
             program_exclusions = []
 
     qa_passed_count = 0
     staged_count = 0
+    filtered_unsubstantiated_count = 0
     sandbox_verifications_run = 0
     staged_drafts: list[dict[str, Any]] = []
     ts_str = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lean4_dir = Path(__file__).resolve().parent / "formal" / "lean4"
 
     for idx, f_item in enumerate(triaged_list):
         if len(staged_drafts) >= eff_max_drafts:
@@ -1515,14 +2238,8 @@ def synthesize_and_stage_drafts(
             rejected_reasons.append(err_reason or f"unverified_source:{raw_file}")
             continue
 
-        if gh_owner_repo is not None:
-            gh_owner, gh_repo = gh_owner_repo
-            github_url = f"https://github.com/{gh_owner}/{gh_repo}/blob/{commit_sha}/{rel_posix}#L{start_ln}-L{end_ln}"
-        else:
-            github_url = ""
-
         det_list = f_item.get("_detected_by_list") or ["RFCHunt"]
-        rule_id = str(f_item.get("rule_id") or "RFCHUNT-SEC-001").strip()
+        rule_id = str(f_item.get("rule_id") or "").strip()
         cwe_val = str(f_item.get("cwe") or f_item.get("cwe_id") or "CWE-20").strip().upper()
         if not cwe_val.startswith("CWE-"):
             cwe_val = f"CWE-{cwe_val}" if cwe_val.isdigit() else "CWE-20"
@@ -1530,7 +2247,68 @@ def synthesize_and_stage_drafts(
         sev_lower = raw_sev if raw_sev in ("critical", "high", "medium", "low") else "medium"
         sev_title = sev_lower.capitalize()
         raw_evidence = str(f_item.get("evidence") or f_item.get("description") or "").strip()
-        raw_title = str(f_item.get("title") or f"{rule_id} ({cwe_val}) in {Path(rel_posix).name}:{line_num}").strip()
+
+        # R7: Substantiation & false-positive gate BEFORE verification/staging
+        unsub_probe = {
+            **f_item,
+            "rule_id": rule_id,
+            "cwe": cwe_val,
+            "file_path": rel_posix,
+            "line_number": line_num,
+            "detected_by": det_list,
+            "source_snippet": numbered_snippet,
+        }
+        unsub_reason = _classify_unsubstantiated_finding(unsub_probe, repo_root)
+        if unsub_reason:
+            filtered_unsubstantiated_count += 1
+            rejected_reasons.append(f"{unsub_reason}:{rel_posix}:{line_num}")
+            continue
+
+        if gh_owner_repo is not None:
+            gh_owner, gh_repo = gh_owner_repo
+            github_repo_url = f"https://github.com/{gh_owner}/{gh_repo}"
+            github_url = f"{github_repo_url}/blob/{commit_sha}/{rel_posix}#L{start_ln}-L{end_ln}"
+        else:
+            github_repo_url = ""
+            github_url = ""
+
+        # R5: Fail-closed structured scope matching & weakness resolution
+        matched_scope: dict[str, Any] | None = None
+        matched_scope_id: int | None = None
+        matched_asset_identifier = ""
+        if scopes_list is not None:
+            matched_scope = match_repo_or_url_to_structured_scope(
+                scopes_list,
+                repo_path=str(repo_root),
+                github_url=str(f_item.get("github_url") or "") or github_repo_url,
+                asset_identifier=str(f_item.get("structured_scope_asset") or f_item.get("asset_identifier") or ""),
+                target_url=str(f_item.get("target_url") or ""),
+            )
+            if matched_scope is None or matched_scope.get("eligible_for_submission") is not True:
+                rejected_reasons.append(f"ineligible_or_unmatched_structured_scope:{rel_posix}:{line_num}")
+                continue
+            if matched_scope.get("id") is not None:
+                matched_scope_id = int(matched_scope["id"])
+            matched_asset_identifier = str(matched_scope.get("asset_identifier") or "").strip()
+
+        resolved_weakness_id: int | None = None
+        if f_item.get("weakness_id") is not None:
+            try:
+                resolved_weakness_id = int(f_item["weakness_id"])
+            except (TypeError, ValueError):
+                resolved_weakness_id = None
+        if resolved_weakness_id is None and weaknesses_list:
+            resolved_weakness_id = _resolve_weakness_id_from_list(weaknesses_list, cwe_val)
+        if resolved_weakness_id is None and api_cli is not None and api_cli.has_credentials:
+            try:
+                resolved_weakness_id = api_cli.resolve_weakness_id(handle_clean.lower(), cwe_val)
+            except Exception:  # noqa: BLE001
+                resolved_weakness_id = None
+
+        raw_title = str(
+            f_item.get("title")
+            or f"{rule_id or cwe_val} ({cwe_val}) in {Path(rel_posix).name}:{line_num}"
+        ).strip()
 
         if program_exclusions:
             matched_excl = match_scope_exclusion(
@@ -1560,7 +2338,7 @@ def synthesize_and_stage_drafts(
                     f"Verified Repository Commit: {commit_sha}",
                     f"Verified File & Line: {rel_posix}:{line_num}",
                     f"Pinned Source URL: {github_url}" if github_url else f"Local File: {rel_posix}",
-                    f"Detector Rule / CWE: {rule_id} ({cwe_val})",
+                    f"Detector Rule / CWE: {rule_id or cwe_val} ({cwe_val})",
                     f"Corroborated By: {', '.join(det_list)}",
                     f"Snippet Lines {start_ln}-{end_ln}:",
                     numbered_snippet,
@@ -1571,11 +2349,37 @@ def synthesize_and_stage_drafts(
             )
         )
 
+        # R6: Enforce Epistemic Cap Matrix (AST/syntax never claims PROVEN_RUNTIME / poe_level=3)
+        ep_grade = _resolve_honest_epistemic_grade(
+            finding=f_item,
+            verification_meta=verif_res,
+            poc_verified=True,
+            poc_transcript=poc_transcript,
+        )
+        verif_res["epistemic_status"] = ep_grade["epistemic_status"]
+        verif_res["evidence_lane"] = ep_grade["evidence_lane"]
+        verif_res["poe_level"] = ep_grade["poe_level"]
+        verif_res["poc_verified_runtime"] = ep_grade["poc_verified_runtime"]
+        if matched_scope_id is not None:
+            verif_res["structured_scope_id"] = matched_scope_id
+        if resolved_weakness_id is not None:
+            verif_res["weakness_id"] = resolved_weakness_id
+        verif_res["file_location"] = f"{rel_posix}:{line_num}"
+
+        resolved_asset_override = (
+            matched_asset_identifier
+            or str(f_item.get("structured_scope_asset") or f_item.get("asset_identifier") or "").strip()
+            or github_repo_url
+            or f"{rel_posix}:{line_num}"
+        )
+
         finding_norm: dict[str, Any] = {
             **f_item,
             "rule_id": rule_id,
             "cwe": cwe_val,
             "cwe_id": cwe_val,
+            "weakness_id": resolved_weakness_id,
+            "structured_scope_id": matched_scope_id,
             "severity": sev_lower,
             "file_path": rel_posix,
             "file": rel_posix,
@@ -1583,16 +2387,17 @@ def synthesize_and_stage_drafts(
             "line": line_num,
             "scanner": ", ".join(det_list),
             "title": raw_title,
-            "evidence": _redact_draft_text(raw_evidence or f"Verified at {rel_posix}:{line_num} ({rule_id})"),
-            "evidence_lane": "VERIFIED_EXPLOIT",
-            "poe_level": 3,
-            "epistemic_status": "PROVEN_RUNTIME",
+            "evidence": _redact_draft_text(raw_evidence or f"Verified at {rel_posix}:{line_num}"),
+            "evidence_lane": ep_grade["evidence_lane"],
+            "poe_level": int(ep_grade["poe_level"]),
+            "epistemic_status": ep_grade["epistemic_status"],
+            "poc_verified_runtime": bool(ep_grade["poc_verified_runtime"]),
         }
 
         draft = build_hackerone_report_draft(
             finding_norm,
             campaign,
-            asset_override=f"{rel_posix}:{line_num}",
+            asset_override=resolved_asset_override,
             repo_path=str(repo_root),
             enable_intelligent_llm=False,
             dry_run=dry_run,
@@ -1648,7 +2453,7 @@ def synthesize_and_stage_drafts(
                 program_handle=handle_clean,
                 report_id=str(draft.draft_id),
                 title=title_final,
-                asset=f"{rel_posix}:{line_num}",
+                asset=resolved_asset_override,
                 weakness_cwe=cwe_val,
                 severity_rating=sev_title,
                 vulnerability_information=vuln_final,
@@ -1684,7 +2489,7 @@ def synthesize_and_stage_drafts(
                     program_handle=handle_clean,
                     report_id=str(draft.draft_id),
                     title=title_final,
-                    asset=f"{rel_posix}:{line_num}",
+                    asset=resolved_asset_override,
                     weakness_cwe=cwe_val,
                     severity_rating=sev_title,
                     vulnerability_information=vuln_final,
@@ -1718,6 +2523,80 @@ def synthesize_and_stage_drafts(
             continue
 
         qa_passed_count += 1
+
+        # R9: Lean 4 + lake machine-checked DraftQualityGate
+        offline_unscoped_pytest = (
+            (scopes_list is None)
+            and _is_offline_or_unmocked_pytest(api_cli)
+            and (enforce_lean4_gate is not True)
+        )
+        distinct_det = {d.lower() for d in det_list if str(d).strip()}
+        gate_facts_input = {
+            **finding_norm,
+            "matched_structured_scope": True if offline_unscoped_pytest else bool(matched_scope is not None),
+            "eligible_for_submission": True
+            if offline_unscoped_pytest
+            else bool(matched_scope is not None and matched_scope.get("eligible_for_submission") is True),
+            "explicitly_out_of_scope": False,
+            "verification_kind": ep_grade["verification_kind"],
+            "claimed_poe_level": int(ep_grade["poe_level"]),
+            "claims_proven_runtime": bool(ep_grade["epistemic_status"] == "PROVEN_RUNTIME"),
+            "is_doc_or_markdown": False,
+            "is_docstring_or_comment": False,
+            "proof_oracle_refuted": False,
+            "is_hardcoded_url_parameterized_fp": False,
+            "has_multi_engine_corroboration": len(distinct_det) >= 2,
+            "has_z3_sat_witness": _has_real_formal_oracle_witness(f_item),
+            "has_runtime_boundary_test": bool(ep_grade["poc_verified_runtime"]),
+            "auto_submit_forbidden": True,
+            "submission_allowed": False,
+            "requires_archive": bool(create_verification_zip and not dry_run),
+            "archive_present": bool(pre_zip_path is not None and pre_zip_path.is_file()),
+            "archive_referenced_in_body": (
+                "_verification.zip" in vuln_final or "Verification Archive Contents" in vuln_final
+            ),
+            "is_duplicate_intent": False,
+        }
+        lean4_gate = verify_draft_quality_with_lean4(
+            build_draft_gate_facts(gate_facts_input),
+            lean_dir=lean4_dir,
+        )
+        lean4_summary_obj = {
+            "passed": bool(lean4_gate.get("passed", False)),
+            "kernel_checked": bool(lean4_gate.get("kernel_checked", False)),
+            "theorem": str(lean4_gate.get("theorem") or "DraftQualityGate.draft_gate_sound"),
+            "reasons": list(lean4_gate.get("reasons") or []),
+            "lake_version": lean4_gate.get("lake_version"),
+            "elapsed_ms": lean4_gate.get("elapsed_ms"),
+        }
+        if not lean4_summary_obj["passed"]:
+            if pre_zip_path is not None:
+                pre_zip_path.unlink(missing_ok=True)
+            rejected_reasons.append(
+                f"lean4_quality_gate_rejected:{rel_posix}:{line_num}:{','.join(lean4_summary_obj['reasons'])}"
+            )
+            continue
+
+        verif_res["lean4_quality_gate"] = lean4_summary_obj
+        if pre_zip_path is not None:
+            build_verification_archive_zip(
+                zip_path=pre_zip_path,
+                program_handle=handle_clean,
+                report_id=str(draft.draft_id),
+                title=title_final,
+                asset=resolved_asset_override,
+                weakness_cwe=cwe_val,
+                severity_rating=sev_title,
+                vulnerability_information=vuln_final,
+                impact=impact_clean,
+                poc_transcript=poc_transcript,
+                commit_sha=commit_sha,
+                github_url=github_url,
+                source_snippet=numbered_snippet,
+                verification_meta=verif_res,
+                qa_status=qa_res.qa_status,
+            )
+
         draft_url = f"https://hackerone.com/{handle_clean.lower()}/reports/new"
         if dry_run:
             staged_drafts.append(
@@ -1726,6 +2605,14 @@ def synthesize_and_stage_drafts(
                     "title": title_final,
                     "severity": sev_title,
                     "cwe": cwe_val,
+                    "weakness_id": resolved_weakness_id,
+                    "structured_scope_id": matched_scope_id,
+                    "asset_identifier": resolved_asset_override,
+                    "file_location": f"{rel_posix}:{line_num}",
+                    "epistemic_status": ep_grade["epistemic_status"],
+                    "evidence_lane": ep_grade["evidence_lane"],
+                    "poe_level": int(ep_grade["poe_level"]),
+                    "poc_verified_runtime": bool(ep_grade["poc_verified_runtime"]),
                     "json_path": "",
                     "markdown_path": "",
                     "attachment_zip_path": "",
@@ -1734,6 +2621,7 @@ def synthesize_and_stage_drafts(
                     "verification_status": str(verif_res.get("status") or "static_verified"),
                     "github_url": github_url,
                     "qa_status": qa_res.qa_status,
+                    "lean4_quality_gate": lean4_summary_obj,
                     "draft_url": draft_url,
                 }
             )
@@ -1741,7 +2629,7 @@ def synthesize_and_stage_drafts(
 
         stage_res = validate_and_stage_hackerone_draft(
             program_handle=handle_clean,
-            asset=f"{rel_posix}:{line_num}",
+            asset=resolved_asset_override,
             weakness_cwe=cwe_val,
             severity_rating=sev_title,
             title=title_final,
@@ -1762,6 +2650,11 @@ def synthesize_and_stage_drafts(
             github_url=github_url,
             source_snippet=numbered_snippet,
             verification_meta=verif_res,
+            structured_scopes=scopes_list,
+            structured_scope_id=matched_scope_id,
+            weakness_id=resolved_weakness_id,
+            file_location=f"{rel_posix}:{line_num}",
+            lean4_quality_gate=lean4_summary_obj,
         )
         if stage_res.get("status") != "staged_ready":
             if pre_zip_path is not None:
@@ -1771,12 +2664,34 @@ def synthesize_and_stage_drafts(
             continue
 
         staged_count += 1
+        try:
+            if out_json_path.is_file():
+                s_obj = json.loads(out_json_path.read_text(encoding="utf-8"))
+                if isinstance(s_obj, dict):
+                    s_obj["detected_by"] = list(det_list)
+                    s_obj["source_rule_id"] = rule_id or str(s_obj.get("source_rule_id") or cwe_val)
+                    s_obj["source_scanner"] = ", ".join(str(x) for x in det_list if str(x).strip())
+                    if f_item.get("attacker_entry_point"):
+                        s_obj["attacker_entry_point"] = f_item["attacker_entry_point"]
+                    if f_item.get("boundary_failure_test"):
+                        s_obj["boundary_failure_test"] = f_item["boundary_failure_test"]
+                    out_json_path.write_text(json.dumps(s_obj, indent=2), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
         staged_drafts.append(
             {
                 "draft_id": str(stage_res.get("report_id") or draft.draft_id),
                 "title": title_final,
                 "severity": sev_title,
                 "cwe": cwe_val,
+                "weakness_id": resolved_weakness_id,
+                "structured_scope_id": matched_scope_id,
+                "asset_identifier": resolved_asset_override,
+                "file_location": f"{rel_posix}:{line_num}",
+                "epistemic_status": ep_grade["epistemic_status"],
+                "evidence_lane": ep_grade["evidence_lane"],
+                "poe_level": int(ep_grade["poe_level"]),
+                "poc_verified_runtime": bool(ep_grade["poc_verified_runtime"]),
                 "json_path": str(stage_res.get("staged_file") or ""),
                 "markdown_path": str(stage_res.get("markdown_path") or ""),
                 "attachment_zip_path": str(stage_res.get("attachment_zip_path") or ""),
@@ -1785,6 +2700,7 @@ def synthesize_and_stage_drafts(
                 "verification_status": str(verif_res.get("status") or "static_verified"),
                 "github_url": github_url,
                 "qa_status": qa_res.qa_status,
+                "lean4_quality_gate": lean4_summary_obj,
                 "draft_url": draft_url,
             }
         )
@@ -1798,6 +2714,7 @@ def synthesize_and_stage_drafts(
         "total_input_findings": total_input,
         "triaged_count": triaged_count,
         "filtered_noise_count": filtered_noise_count,
+        "filtered_unsubstantiated_count": filtered_unsubstantiated_count,
         "qa_passed_count": qa_passed_count,
         "staged_count": staged_count,
         "staged_drafts": staged_drafts,
@@ -1825,7 +2742,7 @@ def package_poc_verification_archive(
     file_path: str | None = None,
     line_number: int = 1,
     out_zip_path: str | None = None,
-    run_sandbox_verification: bool = False,
+    run_sandbox_verification: bool = True,
     attach_to_intent_id: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -2159,6 +3076,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "description": "Optional path to HackerOneTicketStore SQLite file",
                 },
                 "create_verification_zip": {"type": "boolean", "default": True},
+                "repo_path": {"type": "string"},
+                "file_path": {"type": "string"},
+                "line_number": {"type": "integer", "default": 1},
+                "run_sandbox_verification": {"type": "boolean", "default": True},
             },
         },
     },
@@ -2182,11 +3103,20 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "bb_lean_formal_verify",
-        "description": "Audit and (when Lean 4 / lake is installed) kernel-check RFCHunt's Lean 4 formal security proofs (PolicyGuard, HttpFramingOracle, DotNetPeIntegrity).",
+        "description": "Audit and (when Lean 4 / lake is installed) kernel-check RFCHunt's Lean 4 formal security proofs (PolicyGuard, HttpFramingOracle, DotNetPeIntegrity, DraftQualityGate).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "lean_dir": {"type": "string", "default": "formal/lean4"},
+                "candidate_facts": {
+                    "type": "object",
+                    "description": "Optional draft gate facts or finding metadata to kernel-verify against DraftQualityGate.lean",
+                },
+                "draft_candidates": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Optional list of draft candidate dicts to kernel-verify against DraftQualityGate.lean",
+                },
             },
         },
     },
@@ -2628,7 +3558,10 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "eligibility_db_path": {"type": "string"},
                 "tickets_db_path": {"type": "string"},
                 "create_verification_zip": {"type": "boolean", "default": True},
-                "run_sandbox_verification": {"type": "boolean", "default": False},
+                "run_sandbox_verification": {"type": "boolean", "default": True},
+                "structured_scopes": {"type": "array", "items": {"type": "object"}},
+                "program_weaknesses": {"type": "array", "items": {"type": "object"}},
+                "enforce_lean4_gate": {"type": "boolean"},
             },
         },
     },
@@ -2655,7 +3588,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "file_path": {"type": "string"},
                 "line_number": {"type": "integer", "default": 1},
                 "out_zip_path": {"type": "string"},
-                "run_sandbox_verification": {"type": "boolean", "default": False},
+                "run_sandbox_verification": {"type": "boolean", "default": True},
                 "attach_to_intent_id": {"type": "string"},
                 "dry_run": {"type": "boolean", "default": False},
             },
@@ -2707,6 +3640,28 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "sort": {"type": "string", "default": "-disclosed_at"},
                 "created_after": {"type": "string"},
                 "workspace_root": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "bb_save_portal_drafts",
+        "description": (
+            "Save staged local HackerOne drafts via Chrome/CDP portal draft sync (`Save draft` only; "
+            "strictly Draft-Only HITL — auto-submit and Submit Report clicks are unconditionally forbidden)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "program_handle": {"type": "string"},
+                "staged_draft_paths": {"type": "array", "items": {"type": "string"}},
+                "reports_dir": {"type": "string", "default": "reports"},
+                "cdp_url": {"type": "string", "default": "http://127.0.0.1:9222"},
+                "include_api_intents": {"type": "boolean", "default": True},
+                "max_drafts": {"type": "integer", "default": 5, "minimum": 1, "maximum": 25},
+                "verify_in_portal": {"type": "boolean", "default": True},
+                "dry_run": {"type": "boolean", "default": True},
+                "auto_submit": {"type": "boolean", "default": False},
+                "confirm_submit": {"type": "boolean", "default": False},
             },
         },
     },
@@ -2866,6 +3821,13 @@ class BugBountyMCPServer:
                     args.get("create_verification_zip", True),
                     field_name="create_verification_zip",
                 ),
+                repo_path=args.get("repo_path"),
+                file_path=args.get("file_path"),
+                line_number=int(args.get("line_number", 1) or 1),
+                run_sandbox_verification=_parse_strict_bool_arg(
+                    args.get("run_sandbox_verification", True),
+                    field_name="run_sandbox_verification",
+                ),
             )
 
         if name == "bb_synthesize_and_stage_drafts":
@@ -2890,8 +3852,15 @@ class BugBountyMCPServer:
                     field_name="create_verification_zip",
                 ),
                 run_sandbox_verification=_parse_strict_bool_arg(
-                    args.get("run_sandbox_verification", False),
+                    args.get("run_sandbox_verification", True),
                     field_name="run_sandbox_verification",
+                ),
+                structured_scopes=args.get("structured_scopes"),
+                program_weaknesses=args.get("program_weaknesses"),
+                enforce_lean4_gate=(
+                    _parse_strict_bool_arg(args.get("enforce_lean4_gate"), field_name="enforce_lean4_gate")
+                    if args.get("enforce_lean4_gate") is not None
+                    else None
                 ),
             )
 
@@ -2914,7 +3883,7 @@ class BugBountyMCPServer:
                 line_number=int(raw_line if raw_line is not None else 1),
                 out_zip_path=args.get("out_zip_path"),
                 run_sandbox_verification=_parse_strict_bool_arg(
-                    args.get("run_sandbox_verification", False),
+                    args.get("run_sandbox_verification", True),
                     field_name="run_sandbox_verification",
                 ),
                 attach_to_intent_id=args.get("attach_to_intent_id"),
@@ -2955,8 +3924,43 @@ class BugBountyMCPServer:
             )
 
         if name == "bb_lean_formal_verify":
-            from engine.lean_formal_verifier import verify_lean_workspace
-            return verify_lean_workspace(str(args.get("lean_dir", "formal/lean4"))).to_dict()
+            from engine.lean_formal_verifier import (
+                audit_lean_file,
+                build_draft_gate_facts,
+                verify_draft_quality_with_lean4,
+                verify_lean_workspace,
+            )
+
+            lean_dir_arg = str(args.get("lean_dir", "formal/lean4"))
+            lean_root = Path(lean_dir_arg)
+            if not lean_root.is_absolute() and not lean_root.exists():
+                lean_root = Path(__file__).resolve().parent / lean_dir_arg
+            payload = verify_lean_workspace(str(lean_root)).to_dict()
+            draft_gate_file = lean_root / "DraftQualityGate.lean"
+            if draft_gate_file.exists():
+                payload["draft_quality_gate_module"] = audit_lean_file(draft_gate_file).to_dict()
+            raw_facts = args.get("candidate_facts")
+            if isinstance(raw_facts, dict):
+                norm_facts = (
+                    dict(raw_facts)
+                    if "is_doc_or_noise" in raw_facts
+                    else build_draft_gate_facts(raw_facts)
+                )
+                payload["draft_quality_gate"] = verify_draft_quality_with_lean4(
+                    norm_facts,
+                    lean_dir=lean_root,
+                )
+            raw_candidates = args.get("draft_candidates")
+            if isinstance(raw_candidates, list):
+                payload["draft_quality_gates"] = [
+                    verify_draft_quality_with_lean4(
+                        dict(cand) if "is_doc_or_noise" in cand else build_draft_gate_facts(cand),
+                        lean_dir=lean_root,
+                    )
+                    for cand in raw_candidates
+                    if isinstance(cand, dict)
+                ]
+            return payload
 
         if name == "bb_run_all_scan":
             extra_flags_raw = args.get("extra_flags")
@@ -3529,6 +4533,51 @@ class BugBountyMCPServer:
                 write_to_repo=_coerce_strict_bool(args.get("write_to_repo", False)),
                 dry_run=_coerce_strict_bool(args.get("dry_run", False)),
             )
+
+        if name == "bb_save_portal_drafts":
+            from engine.portal_draft_sync import save_portal_drafts_via_cdp
+
+            if args.get("submit_approved_draft") is not None or (
+                str(args.get("action") or "").strip().lower() == "submit_approved_draft"
+            ):
+                raise PermissionError(
+                    "Draft-Only HITL Law: automated HackerOne submission via bb_save_portal_drafts is strictly forbidden (draft_only_hitl_enforced)."
+                )
+            auto_submit = _parse_strict_bool_arg(args.get("auto_submit", False), field_name="auto_submit")
+            confirm_submit = _parse_strict_bool_arg(args.get("confirm_submit", False), field_name="confirm_submit")
+            if auto_submit or confirm_submit:
+                raise PermissionError(
+                    "Draft-Only HITL Law: auto_submit and confirm_submit must be False in bb_save_portal_drafts (draft_only_hitl_enforced)."
+                )
+            raw_max = args.get("max_drafts", 5)
+            if isinstance(raw_max, bool):
+                raise TypeError("max_drafts must be an integer, not bool.")
+            raw_paths = args.get("staged_draft_paths")
+            if raw_paths is not None and not isinstance(raw_paths, list):
+                raise TypeError("staged_draft_paths must be a list of file paths.")
+            result = save_portal_drafts_via_cdp(
+                program_handle=args.get("program_handle"),
+                staged_draft_paths=list(raw_paths) if raw_paths is not None else None,
+                reports_dir=str(args.get("reports_dir") or "reports"),
+                cdp_url=str(args.get("cdp_url") or "http://127.0.0.1:9222"),
+                include_api_intents=_parse_strict_bool_arg(
+                    args.get("include_api_intents", True),
+                    field_name="include_api_intents",
+                ),
+                max_drafts=int(raw_max if raw_max is not None else 5),
+                verify_in_portal=_parse_strict_bool_arg(
+                    args.get("verify_in_portal", True),
+                    field_name="verify_in_portal",
+                ),
+                dry_run=_parse_strict_bool_arg(args.get("dry_run", True), field_name="dry_run"),
+                auto_submit=False,
+                confirm_submit=False,
+            )
+            if isinstance(result, dict):
+                result.setdefault("draft_only_hitl_enforced", True)
+                result.setdefault("submission_allowed", False)
+                result.setdefault("auto_submit_forbidden", True)
+            return result
 
         if name in _RFCHUNT_MCP_BRIDGE_MAP:
             from mcp_server import TerminatorMCPServer

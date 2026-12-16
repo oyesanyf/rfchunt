@@ -42,7 +42,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -985,18 +985,313 @@ def score_draft_batch(
     return scored
 
 
+DedupKey = Tuple[str, str, str]
+
+_DEDUP_URL_SCHEME_RX = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+_DEDUP_URL_HOST_PORT_ONLY_RX = re.compile(r"^https?://[^/]+:\d+$", re.IGNORECASE)
+_DEDUP_GITHUB_LINE_ANCHOR_RX = re.compile(r"#l\d+(?:-l?\d+)?$", re.IGNORECASE)
+_DEDUP_TRAILING_LINE_COL_RX = re.compile(r":\d+(?::\d+)?$")
+_DEDUP_CWE_RX = re.compile(r"cwe[-_\s]*(\d+)", re.IGNORECASE)
+
+_DEDUP_BACKTICK_TOKEN_RX = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]{1,96})`")
+_DEDUP_FUNC_CALL_RX = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,64})\s*\(\)")
+_DEDUP_PREP_SYMBOL_RX = re.compile(
+    r"\b(?:in|at|via|function|method|handler|endpoint|def|class)\s+`?([A-Za-z_][A-Za-z0-9_]{2,64})`?\b",
+    re.IGNORECASE,
+)
+_DEDUP_SNAKE_CASE_RX = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+_DEDUP_CAMEL_CASE_RX = re.compile(r"\b([a-z]+[A-Z][A-Za-z0-9]{1,60})\b")
+
+_DEDUP_SOURCE_EXT_SUFFIXES = (
+    ".py",
+    ".pyi",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".go",
+    ".rs",
+    ".c",
+    ".h",
+    ".cpp",
+    ".cc",
+    ".hpp",
+    ".java",
+    ".kt",
+    ".cs",
+    ".rb",
+    ".php",
+    ".sh",
+    ".ps1",
+    ".md",
+    ".json",
+    ".yml",
+    ".yaml",
+    ".txt",
+)
+
+_DEDUP_GENERIC_TITLE_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "onto",
+        "upon",
+        "this",
+        "that",
+        "file",
+        "line",
+        "code",
+        "module",
+        "script",
+        "function",
+        "method",
+        "handler",
+        "endpoint",
+        "route",
+        "request",
+        "response",
+        "parameter",
+        "param",
+        "input",
+        "output",
+        "missing",
+        "unvalidated",
+        "unsanitized",
+        "arbitrary",
+        "remote",
+        "local",
+        "bypass",
+        "injection",
+        "traversal",
+        "ssrf",
+        "xss",
+        "csrf",
+        "idor",
+        "rce",
+        "auth",
+        "authentication",
+        "authorization",
+        "repository",
+        "unknown",
+    }
+)
+
+
+def normalize_location(asset_or_file: str) -> str:
+    """
+    Normalizes a file path, `file:line`, GitHub `#L10-L20` URL, or asset string
+    into a canonical lowercase forward-slash identifier without line anchors.
+    """
+    raw = str(asset_or_file or "").strip()
+    if not raw:
+        return ""
+    loc = raw.replace("\\", "/").strip()
+    loc = _DEDUP_GITHUB_LINE_ANCHOR_RX.sub("", loc)
+    if not _DEDUP_URL_HOST_PORT_ONLY_RX.match(loc):
+        loc = _DEDUP_TRAILING_LINE_COL_RX.sub("", loc)
+    loc = loc.lower().strip()
+    is_url = bool(_DEDUP_URL_SCHEME_RX.match(loc))
+    if is_url:
+        loc = loc.rstrip("/")
+        if loc.endswith(".git"):
+            loc = loc[:-4]
+    else:
+        while loc.startswith("./"):
+            loc = loc[2:]
+        loc = loc.lstrip("/")
+    return loc
+
+
+def normalize_cwe(weakness_cwe: str) -> str:
+    """Normalizes a CWE string to `CWE-<N>` uppercase or normalized lowercase text."""
+    raw = str(weakness_cwe or "").strip()
+    if not raw:
+        return ""
+    m = _DEDUP_CWE_RX.search(raw)
+    if m:
+        return f"CWE-{int(m.group(1))}"
+    if raw.isdigit():
+        return f"CWE-{int(raw)}"
+    return re.sub(r"\s+", " ", raw.lower()).strip()
+
+
+def _is_valid_dedup_symbol_token(tok: str) -> bool:
+    s = str(tok or "").strip().strip("()`")
+    if len(s) < 3:
+        return False
+    if "/" in s or "\\" in s:
+        return False
+    low = s.lower()
+    if low.endswith(_DEDUP_SOURCE_EXT_SUFFIXES):
+        return False
+    if low in _DEDUP_GENERIC_TITLE_WORDS:
+        return False
+    if _DEDUP_CWE_RX.fullmatch(low):
+        return False
+    return True
+
+
+def extract_symbol_from_text(symbol: str = "", title: str = "") -> str:
+    """
+    Normalizes an explicit `symbol` or deterministically extracts a likely
+    function/method/symbol identifier from `title`.
+    """
+    explicit = str(symbol or "").strip().strip("()`").lower()
+    if explicit and _is_valid_dedup_symbol_token(explicit):
+        return explicit
+
+    t = str(title or "").strip()
+    if not t:
+        return ""
+
+    for m in _DEDUP_BACKTICK_TOKEN_RX.finditer(t):
+        cand = m.group(1)
+        if _is_valid_dedup_symbol_token(cand):
+            return cand.lower()
+
+    for m in _DEDUP_FUNC_CALL_RX.finditer(t):
+        cand = m.group(1)
+        if _is_valid_dedup_symbol_token(cand):
+            return cand.lower()
+
+    for m in _DEDUP_PREP_SYMBOL_RX.finditer(t):
+        cand = m.group(1)
+        if _is_valid_dedup_symbol_token(cand) and ("_" in cand or any(ch.isupper() for ch in cand[1:])):
+            return cand.lower()
+
+    for m in _DEDUP_SNAKE_CASE_RX.finditer(t):
+        cand = m.group(1)
+        if _is_valid_dedup_symbol_token(cand):
+            return cand.lower()
+
+    for m in _DEDUP_CAMEL_CASE_RX.finditer(t):
+        cand = m.group(1)
+        if _is_valid_dedup_symbol_token(cand):
+            return cand.lower()
+
+    return ""
+
+
+def build_finding_dedup_keys(
+    program_handle: str,
+    asset_or_file: str,
+    weakness_cwe: str = "",
+    symbol: str = "",
+    title: str = "",
+) -> List[DedupKey]:
+    """
+    Emits deterministic, deduplicated `(program_handle, location, identifier)`
+    tuples covering full path/asset, file basename, CWE, and symbol so findings
+    on the same root defect collide across rephrased titles and path styles.
+    """
+    prog = str(program_handle or "").strip().lower()
+    clean_loc = normalize_location(asset_or_file)
+    is_url = bool(_DEDUP_URL_SCHEME_RX.match(clean_loc)) if clean_loc else False
+    file_base = "" if (not clean_loc or is_url) else clean_loc.rsplit("/", 1)[-1]
+    weak = normalize_cwe(weakness_cwe)
+    sym = extract_symbol_from_text(symbol=symbol, title=title)
+
+    raw_candidates: List[DedupKey] = []
+    if sym and (clean_loc or sym):
+        raw_candidates.append((prog, clean_loc, sym))
+    if weak and (clean_loc or weak):
+        raw_candidates.append((prog, clean_loc, weak))
+    if not sym and not weak and clean_loc:
+        raw_candidates.append((prog, clean_loc, ""))
+
+    base_id = sym or weak
+    if file_base and base_id:
+        raw_candidates.append((prog, file_base, base_id))
+    elif file_base and not base_id:
+        raw_candidates.append((prog, file_base, ""))
+
+    seen: Set[DedupKey] = set()
+    out: List[DedupKey] = []
+    for item in raw_candidates:
+        if not item[1] and not item[2]:
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def dedup_key_strings(
+    program_handle: str,
+    asset_or_file: str,
+    weakness_cwe: str = "",
+    symbol: str = "",
+    title: str = "",
+) -> List[str]:
+    """String-serialized `program|location|identifier` keys for SQLite/JSON storage."""
+    return [
+        f"{p}|{loc}|{ident}"
+        for (p, loc, ident) in build_finding_dedup_keys(
+            program_handle=program_handle,
+            asset_or_file=asset_or_file,
+            weakness_cwe=weakness_cwe,
+            symbol=symbol,
+            title=title,
+        )
+    ]
+
+
+def _coerce_dedup_key(item: Union[DedupKey, str]) -> Optional[DedupKey]:
+    if isinstance(item, tuple) and len(item) == 3:
+        return (str(item[0]).strip().lower(), str(item[1]).strip(), str(item[2]).strip())
+    if isinstance(item, str) and "|" in item:
+        parts = item.split("|", 2)
+        if len(parts) == 3:
+            return (parts[0].strip().lower(), parts[1].strip(), parts[2].strip())
+    return None
+
+
+def matches_dedup_keys(
+    candidate_keys: Iterable[Union[DedupKey, str]],
+    seen_keys: Iterable[Union[DedupKey, str]],
+) -> bool:
+    """Returns True if any candidate dedup key matches any key in `seen_keys`."""
+    seen_set: Set[DedupKey] = set()
+    for sk in seen_keys:
+        coerced = _coerce_dedup_key(sk)
+        if coerced is not None and (coerced[1] or coerced[2]):
+            seen_set.add(coerced)
+    if not seen_set:
+        return False
+    for ck in candidate_keys:
+        coerced = _coerce_dedup_key(ck)
+        if coerced is not None and coerced in seen_set:
+            return True
+    return False
+
+
 __all__ = [
     "CROSS_REPORT_SIMILARITY_HOLD_THRESHOLD",
     "CROSS_REPORT_SIMILARITY_WARN_THRESHOLD",
     "DedupGateResult",
+    "DedupKey",
     "FreshCodeSlice",
     "LocalGitHistoryResult",
     "StructuralSignature",
     "SurfaceCongestionResult",
     "UpstreamGateResult",
+    "build_finding_dedup_keys",
     "build_structural_signature",
+    "dedup_key_strings",
     "evaluate_dedup_gate",
+    "extract_symbol_from_text",
     "inspect_local_git_history",
+    "matches_dedup_keys",
+    "normalize_cwe",
+    "normalize_location",
     "query_github_upstream_dedup",
     "score_cross_report_similarity",
     "score_draft_batch",
