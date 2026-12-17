@@ -347,15 +347,22 @@ class FreshnessStateStore:
             self.db_path = Path(":memory:")
             connect_target = ":memory:"
 
+        from engine.sqlite_utils import open_sqlite_wal
+
         self._lock = threading.RLock()
         self._closed = False
-        self._conn = sqlite3.connect(connect_target, check_same_thread=False, timeout=10.0)
+        self._conn = open_sqlite_wal(
+            connect_target,
+            timeout=30.0,
+            busy_timeout_ms=30000,
+            check_same_thread=False,
+        )
         self._configure_pragmas()
         self._init_schema()
 
     def _configure_pragmas(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA busy_timeout=10000;")
+            self._conn.execute("PRAGMA busy_timeout=30000;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             if not self.is_memory:
                 self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -2006,19 +2013,18 @@ def check_public_issue_duplicates(
         root = Path(local_repo_path).resolve(strict=False)
         if (root / ".git").exists():
             checked_sources.append("local_git_log")
-            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            from engine.host_containment import silent_subprocess_run
+
             is_shallow_repo = (root / ".git" / "shallow").is_file()
             head_commit_count: int | None = None
             try:
-                cnt_proc = subprocess.run(
+                cnt_proc = silent_subprocess_run(
                     ["git", "-C", str(root), "rev-list", "--count", "HEAD"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=5,
-                    shell=False,
-                    creationflags=cf,
                     check=False,
                 )
                 if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
@@ -2028,15 +2034,13 @@ def check_public_issue_duplicates(
 
             if not is_shallow_repo:
                 try:
-                    sh_proc = subprocess.run(
+                    sh_proc = silent_subprocess_run(
                         ["git", "-C", str(root), "rev-parse", "--is-shallow-repository"],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
                         timeout=5,
-                        shell=False,
-                        creationflags=cf,
                         check=False,
                     )
                     if sh_proc.returncode == 0 and sh_proc.stdout.strip().lower() == "true":
@@ -2047,15 +2051,13 @@ def check_public_issue_duplicates(
             parsed_commits: list[tuple[str, str, str, int]] = []
             eligible_sha10: set[str] = set()
             try:
-                proc = subprocess.run(
+                proc = silent_subprocess_run(
                     ["git", "-C", str(root), "log", "-n", "30", "--shortstat", "--format=RFCHUNT_LOG|%H|%P|%ct|%s"],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=10,
-                    shell=False,
-                    creationflags=cf,
                     check=False,
                 )
                 if proc.returncode == 0 and proc.stdout:

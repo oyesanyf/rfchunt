@@ -745,20 +745,19 @@ def _run_quiet_subprocess(
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     """Executes an argv list with shell=False, hidden window on Windows, and closed stdin."""
-    return subprocess.run(
-        [str(a) for a in argv],
-        shell=False,
+    from engine.host_containment import get_silent_subprocess_kwargs
+
+    silent_kw = get_silent_subprocess_kwargs(
         cwd=str(cwd) if cwd else None,
         env=env,
-        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
         check=False,
-        creationflags=_creation_flags(),
     )
+    return subprocess.run([str(a) for a in argv], **silent_kw)
 
 
 def register_process_bin_dir(bin_dir: Path) -> None:
@@ -2794,15 +2793,36 @@ class ToolProvisioner:
         if argv is None:
             npm_bin = shutil.which("npm")
             if npm_bin:
-                argv = [
-                    npm_bin,
-                    "install",
-                    "--no-audit",
-                    "--no-fund",
-                    "--prefix",
-                    str(self.npm_prefix),
-                    REA_NPM_PACKAGE,
-                ]
+                npm_p = Path(npm_bin).resolve()
+                npm_dir = npm_p.parent
+                resolved_node = Path(node_bin).resolve() if node_bin else (npm_dir / ("node.exe" if os.name == "nt" else "node"))
+                if resolved_node.is_file():
+                    for npm_cli in (
+                        npm_dir / "node_modules" / "npm" / "bin" / "npm-cli.js",
+                        npm_dir.parent / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js",
+                    ):
+                        if npm_cli.is_file():
+                            argv = [
+                                str(resolved_node),
+                                str(npm_cli),
+                                "install",
+                                "--no-audit",
+                                "--no-fund",
+                                "--prefix",
+                                str(self.npm_prefix),
+                                REA_NPM_PACKAGE,
+                            ]
+                            break
+                if argv is None:
+                    argv = [
+                        npm_bin,
+                        "install",
+                        "--no-audit",
+                        "--no-fund",
+                        "--prefix",
+                        str(self.npm_prefix),
+                        REA_NPM_PACKAGE,
+                    ]
 
         if argv is None:
             return ToolStatus(

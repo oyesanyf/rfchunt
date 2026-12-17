@@ -152,15 +152,15 @@ def _default_run_cmd(
     *,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    from engine.host_containment import silent_subprocess_run
+
+    return silent_subprocess_run(
         list(argv),
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
-        shell=False,
-        creationflags=_creationflags(),
         check=False,
     )
 
@@ -453,34 +453,95 @@ def _copy_ntfs_acl(
     *,
     run_cmd: Callable[..., subprocess.CompletedProcess] = _default_run_cmd,
 ) -> Tuple[bool, str]:
-    """Copies exact Windows NTFS ACL (including Hyper-V VM SIDs) from `src` to `dst`."""
+    """Copies exact Windows NTFS DACL (including Hyper-V VM SIDs) from `src` to `dst` via Win32 advapi32."""
+    del run_cmd  # Kept in signature for caller compatibility; Win32 advapi32 avoids spawning PowerShell.
     if os.name != "nt":
         return True, "non_windows_noop"
-    ps_script = (
-        "$s = $env:RFCHUNT_ACL_SRC; $d = $env:RFCHUNT_ACL_DST; "
-        "$acl = Get-Acl -LiteralPath $s; Set-Acl -LiteralPath $d -AclObject $acl"
-    )
-    env = dict(os.environ)
-    env["RFCHUNT_ACL_SRC"] = str(src)
-    env["RFCHUNT_ACL_DST"] = str(dst)
+
+    se_file_object = 1
+    dacl_security_information = 0x00000004
+    protected_dacl_security_information = 0x80000000
+    unprotected_dacl_security_information = 0x20000000
+    se_dacl_protected = 0x1000
+
+    p_sd = ctypes.c_void_p()
+    p_dacl = ctypes.c_void_p()
     try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30.0,
-            env=env,
-            shell=False,
-            creationflags=_creationflags(),
-            check=False,
+        advapi32 = ctypes.windll.advapi32
+        kernel32 = ctypes.windll.kernel32
+
+        advapi32.GetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        advapi32.GetSecurityDescriptorControl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.WORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        rc = advapi32.GetNamedSecurityInfoW(
+            str(src),
+            se_file_object,
+            dacl_security_information,
+            None,
+            None,
+            ctypes.byref(p_dacl),
+            None,
+            ctypes.byref(p_sd),
         )
-        if proc.returncode == 0:
-            return True, "acl_copied"
-        return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
+        if rc != 0:
+            return False, f"GetNamedSecurityInfoW failed (rc={rc})"
+
+        ctrl = wintypes.WORD()
+        rev = wintypes.DWORD()
+        sec_info = dacl_security_information
+        if advapi32.GetSecurityDescriptorControl(p_sd, ctypes.byref(ctrl), ctypes.byref(rev)):
+            if ctrl.value & se_dacl_protected:
+                sec_info |= protected_dacl_security_information
+            else:
+                sec_info |= unprotected_dacl_security_information
+
+        rc_set = advapi32.SetNamedSecurityInfoW(
+            str(dst),
+            se_file_object,
+            sec_info,
+            None,
+            None,
+            p_dacl,
+            None,
+        )
+        if rc_set != 0:
+            return False, f"SetNamedSecurityInfoW failed (rc={rc_set})"
+        return True, "acl_copied"
     except Exception as exc:
         return False, str(exc)
+    finally:
+        if p_sd and p_sd.value:
+            try:
+                ctypes.windll.kernel32.LocalFree(p_sd)
+            except Exception:
+                pass
 
 
 def stream_copy_to_uncompressed_vhdx(
@@ -689,10 +750,21 @@ def repair_docker_wsl(
     if launch_docker and before.docker_desktop_exe:
         try:
             if os.name == "nt" and not allow_in_tests:
+                from engine.host_containment import CREATE_NO_WINDOW, STARTF_USESHOWWINDOW
+
+                # Launch explorer.exe with SW_SHOWNORMAL (not SW_HIDE) so the user's
+                # Explorer/Docker Desktop GUI window is never hidden, while keeping
+                # CREATE_NO_WINDOW + stdin=DEVNULL so no console flashes.
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= STARTF_USESHOWWINDOW
+                si.wShowWindow = 1  # SW_SHOWNORMAL
                 subprocess.Popen(
                     ["explorer.exe", before.docker_desktop_exe],
                     shell=False,
-                    creationflags=_creationflags(),
+                    stdin=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW,
+                    startupinfo=si,
+                    close_fds=True,
                 )
             else:
                 run_cmd(["explorer.exe", before.docker_desktop_exe], timeout=10.0)

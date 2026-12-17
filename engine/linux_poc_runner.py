@@ -1211,7 +1211,10 @@ def probe_optional_backends(
     wsl_thread.start()
 
     results: Dict[str, Dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    from engine.concurrency_budget import resolve_inner_workers
+
+    probe_workers = max(1, resolve_inner_workers(default=4, workload="native"))
+    with ThreadPoolExecutor(max_workers=probe_workers) as pool:
         f_lean = pool.submit(_probe_lean4)
         f_oracle = pool.submit(_probe_lean_oracle)
         f_angr = pool.submit(_probe_angr)

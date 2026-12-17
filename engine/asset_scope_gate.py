@@ -327,15 +327,15 @@ class AssetScopeGate:
                     cache_hit = True
             if not cache_hit:
                 try:
-                    res = subprocess.run(
+                    from engine.host_containment import silent_subprocess_run
+
+                    res = silent_subprocess_run(
                         ["git", "log", "-1", "--format=%ct"],
                         cwd=str(root),
                         capture_output=True,
                         text=True,
-                        shell=False,
                         check=False,
                         timeout=15.0,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                     )
                     if res.returncode == 0 and res.stdout.strip().isdigit():
                         ts = int(res.stdout.strip())

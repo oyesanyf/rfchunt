@@ -835,7 +835,10 @@ class Last30DaysSecuritySkillsEngine:
             raw_sightings.extend(self._harvest_local_corpus_skillmd(corpus_dirs))
 
         if os.environ.get("RFCHUNT_OFFLINE") != "1":
-            with ThreadPoolExecutor(max_workers=5) as pool:
+            from engine.concurrency_budget import resolve_inner_workers
+
+            lane_workers = max(1, resolve_inner_workers(default=5, workload="io"))
+            with ThreadPoolExecutor(max_workers=lane_workers) as pool:
                 f_hn = pool.submit(self._harvest_hackernews_keyless, topic, days)
                 f_rd = pool.submit(self._harvest_reddit_keyless, topic)
                 f_gh = pool.submit(self._harvest_github_keyless, topic, days)
@@ -1511,7 +1514,9 @@ class Last30DaysSecuritySkillsEngine:
         files = self._collect_files(target)
         findings: List[SecuritySkillFinding] = []
         if files:
-            max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+            from engine.concurrency_budget import resolve_inner_workers
+
+            max_workers = max(1, resolve_inner_workers(default=4, workload="io"))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = [pool.submit(self._scan_file, f, target, enabled_domains) for f in files]
                 for fut in futs:

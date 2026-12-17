@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -42,6 +43,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+from engine.host_containment import silent_subprocess_run
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -107,59 +110,61 @@ class RaptorIntegrator:
         if not skip_docker_pull and not prov.is_offline_or_blocked():
             docker_res = prov.ensure_tool("raptor_docker")
 
-        # Preserve PowerShell setup script fallback on Windows if raptor.py is still missing
-        if not (self.raptor_root / "raptor.py").exists() and os.name == "nt" and self.REPO_SETUP_SCRIPT.exists() and not prov.is_offline_or_blocked():
-            cmd = [
-                "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(self.REPO_SETUP_SCRIPT),
-                "-RaptorRoot",
-                str(self.raptor_root),
-            ]
-            if skip_docker_pull:
-                cmd.append("-SkipDockerPull")
-            cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
-            proc = subprocess.run(
-                cmd,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=1800,
-                check=False,
-                creationflags=cf,
-            )
-            self._ensure_docker_host_loopback_bypass()
-            return {
-                "installed": (self.raptor_root / "raptor.py").exists(),
-                "raptor_root": str(self.raptor_root),
-                "docker_ready": bool(docker_res and docker_res.installed),
-                "returncode": proc.returncode,
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-            }
+        # Direct Python bootstrap & Docker image verification (zero PowerShell)
+        if not (self.raptor_root / "raptor.py").exists() and not prov.is_offline_or_blocked():
+            try:
+                self.raptor_root.parent.mkdir(parents=True, exist_ok=True)
+                silent_subprocess_run(
+                    ["git", "clone", f"{RAPTOR_REPO_URL}.git", str(self.raptor_root)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=300,
+                    check=False,
+                )
+            except Exception as exc:
+                self.on_trace(f"[-] RAPTOR git clone fallback notice: {exc}")
+
+        docker_ready = bool(docker_res and docker_res.installed)
+        if not skip_docker_pull and not prov.is_offline_or_blocked() and not docker_ready:
+            try:
+                insp = silent_subprocess_run(
+                    ["docker", "image", "inspect", RAPTOR_DOCKER_IMAGE, "--format", "{{.Id}}"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+                if insp.returncode == 0 and insp.stdout.strip():
+                    docker_ready = True
+                else:
+                    pull_proc = silent_subprocess_run(
+                        ["docker", "pull", RAPTOR_DOCKER_IMAGE],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=1200,
+                        check=False,
+                    )
+                    docker_ready = pull_proc.returncode == 0
+            except Exception as exc:
+                self.on_trace(f"[-] RAPTOR Docker inspect/pull notice: {exc}")
 
         self._ensure_docker_host_loopback_bypass()
         return {
             "installed": (self.raptor_root / "raptor.py").exists(),
             "raptor_root": str(self.raptor_root),
-            "docker_ready": bool(docker_res and docker_res.installed),
+            "docker_ready": docker_ready,
             "method": repo_res.method,
             "error": repo_res.error,
         }
 
     def _resolve_invoke_script(self) -> Path:
-        """Returns the RAPTOR PowerShell launcher, auto-bootstrapping if missing and online."""
-        if not (self.raptor_root / "raptor.py").exists():
-            from engine.tool_provisioner import is_automated_or_offline_env
-            is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
-            if not is_mocked and not is_automated_or_offline_env():
-                self.on_trace(f"[*] RAPTOR not found at {self.raptor_root}. Bootstrapping automatically...")
-                self.ensure_installed()
+        """Deprecated: kept only for backwards-compatible introspection/tests; runtime uses direct Docker/Python."""
         if (self.raptor_root / "Invoke-RaptorScan.ps1").exists():
             return self.raptor_root / "Invoke-RaptorScan.ps1"
         if self.INVOKE_SCRIPT.exists():
@@ -168,12 +173,139 @@ class RaptorIntegrator:
             return self.REPO_INVOKE_SCRIPT
         return self.INVOKE_SCRIPT
 
+    def _run_raptor_docker(
+        self,
+        *,
+        mode: str,
+        target_path: Optional[Path] = None,
+        target_url: Optional[str] = None,
+        cli_model: str = RAPTOR_DEFAULT_MODEL,
+        policy_groups: str = "",
+        include_codeql: bool = False,
+        timeout_sec: int = 1800,
+        env: Optional[Dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
+        """
+        Executes RAPTOR inside `danielcuthbert/raptor:latest` directly via `docker run`
+        using `silent_subprocess_run` (zero PowerShell, zero console popups), preserving
+        exact mounts, staging exclusions, environment variables, and output sync.
+        """
+        if target_url or mode == "web":
+            raw_url = target_url or ""
+            from urllib.parse import urlparse
+
+            parsed = urlparse(raw_url)
+            host_part = parsed.hostname or "target"
+            slug = "web_" + re.sub(r"[\.:]", "_", host_part)
+            resolved_mode = "web"
+            mount_target = Path.cwd().resolve()
+            container_url = re.sub(
+                r"://(127\.0\.0\.1|localhost)(:\d+)?",
+                r"://host.docker.internal\2",
+                raw_url,
+                flags=re.IGNORECASE,
+            )
+        else:
+            assert target_path is not None
+            mount_target = target_path.resolve()
+            slug = re.sub(r"\s+", "_", mount_target.name)
+            resolved_mode = mode
+            container_url = ""
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        host_out_dir_name = f"{slug}_{resolved_mode}_{ts}"
+        host_out_dir = self.out_root / host_out_dir_name
+        host_out_dir.mkdir(parents=True, exist_ok=True)
+
+        container_tmp_out = f"/tmp/raptor_{slug}_{ts}"
+        container_repo = f"/tmp/raptor_repo_{ts}"
+        stage_cmd = (
+            f"mkdir -p '{container_repo}' && tar -C /workspaces/target "
+            "--exclude='./target' --exclude='./target_alt' --exclude='./target_ci_check' "
+            "--exclude='./.git' --exclude='./sigma' --exclude='./rules' --exclude='./yara' "
+            "--exclude='./tmp_stix' --exclude='./backups' --exclude='./cache' "
+            "--exclude='./quarantine' --exclude='./models' --exclude='./database' "
+            "--exclude='./logs' --exclude='./runs' --exclude='./bin' "
+            "--exclude='./deploy' --exclude='./node_modules' -cf - . "
+            f"| tar -C '{container_repo}' -xf -"
+        )
+        sync_out = f"cp -r {container_tmp_out}/* /workspaces/raptor/out/{host_out_dir_name}/ 2>/dev/null || true"
+        codeql_flag = "--codeql" if include_codeql else "--no-codeql"
+        pg_flag = f"--policy-groups {shlex.quote(policy_groups)}" if policy_groups else ""
+        q_model = shlex.quote(cli_model)
+
+        if resolved_mode == "all":
+            inner_cmd = (
+                f"{stage_cmd} ; python3 raptor.py doctor | tee {container_tmp_out}/doctor.txt || true ; {sync_out} ; "
+                f"python3 raptor.py describe --target {container_repo} | tee {container_tmp_out}/describe.txt || true ; {sync_out} ; "
+                f"python3 raptor.py scan --repo {container_repo} --out {container_tmp_out}/scan ; {sync_out} ; "
+                f"python3 raptor.py scan --repo {container_repo} --policy-groups crypto --out {container_tmp_out}/crypto ; {sync_out} ; "
+                f"python3 raptor.py sca --repo {container_repo} --out {container_tmp_out}/sca || true ; {sync_out} ; "
+                f"python3 raptor.py openant --repo {container_repo} --forecast --out {container_tmp_out}/openant || true ; {sync_out} ; "
+                f"python3 raptor.py agentic --repo {container_repo} --sarif {container_tmp_out}/scan/combined.sarif "
+                f"--model {q_model} --accept-weakened-defenses --max-findings 10 --no-exploits --phase-timeout 0 "
+                f"{codeql_flag} --out {container_tmp_out}/agentic || true ; {sync_out}"
+            )
+        elif resolved_mode == "web":
+            inner_cmd = f"python3 raptor.py web --url {shlex.quote(container_url)} --out {container_tmp_out}"
+        elif resolved_mode == "describe":
+            inner_cmd = f"{stage_cmd} ; python3 raptor.py describe --target {container_repo}"
+        elif resolved_mode == "crypto":
+            inner_cmd = f"{stage_cmd} ; python3 raptor.py scan --repo {container_repo} --policy-groups crypto --out {container_tmp_out}"
+        elif resolved_mode == "sca":
+            inner_cmd = f"{stage_cmd} ; python3 raptor.py sca --repo {container_repo} --out {container_tmp_out}"
+        elif resolved_mode == "openant":
+            inner_cmd = f"{stage_cmd} ; python3 raptor.py openant --repo {container_repo} --forecast --out {container_tmp_out}"
+        elif resolved_mode == "agentic":
+            inner_cmd = (
+                f"{stage_cmd} ; python3 raptor.py agentic --repo {container_repo} --model {q_model} "
+                f"--accept-weakened-defenses --max-findings 10 --no-exploits --phase-timeout 0 "
+                f"{codeql_flag} {pg_flag} --out {container_tmp_out}"
+            )
+        else:
+            inner_cmd = f"{stage_cmd} ; python3 raptor.py scan --repo {container_repo} {pg_flag} --out {container_tmp_out}"
+
+        bash_script = (
+            f"mkdir -p '{container_tmp_out}' ; {inner_cmd} ; "
+            f"EXIT_CODE=$? ; if [ -d '{container_tmp_out}' ]; then {sync_out} ; fi ; exit $EXIT_CODE"
+        )
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--add-host=host.docker.internal:host-gateway",
+            "-v",
+            f"{self.raptor_root}:/workspaces/raptor",
+            "-v",
+            f"{mount_target}:/workspaces/target",
+            "-e",
+            "OLLAMA_HOST=http://host.docker.internal:11434",
+            "-e",
+            "RAPTOR_ALLOW_DEGRADED_UNTRUSTED=1",
+            RAPTOR_DOCKER_IMAGE,
+            "bash",
+            "-c",
+            bash_script,
+        ]
+        return silent_subprocess_run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+
     def _ensure_docker_host_loopback_bypass(self) -> None:
         """
         Ensures RAPTOR's in-process egress proxy treats 'host.docker.internal' as a local
         loopback bypass so plain-HTTP Ollama requests from inside Docker do not fail with
         HTTP 400 at the CONNECT-only proxy chokepoint.
         """
+        from engine.sqlite_utils import atomic_write_text
+
         egress_py = self.raptor_root / "core" / "llm" / "egress.py"
         if egress_py.exists():
             try:
@@ -183,7 +315,7 @@ class RaptorIntegrator:
                         '"localhost", "127.0.0.1", "::1", "0.0.0.0",',
                         '"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal",',
                     )
-                    egress_py.write_text(txt, encoding="utf-8")
+                    atomic_write_text(egress_py, txt, encoding="utf-8")
             except Exception:
                 pass
         detection_py = self.raptor_root / "core" / "llm" / "detection.py"
@@ -195,7 +327,7 @@ class RaptorIntegrator:
                         'if host in ("localhost", "0.0.0.0"):',
                         'if host in ("localhost", "0.0.0.0", "host.docker.internal"):',
                     )
-                    detection_py.write_text(txt, encoding="utf-8")
+                    atomic_write_text(detection_py, txt, encoding="utf-8")
             except Exception:
                 pass
 
@@ -284,19 +416,15 @@ class RaptorIntegrator:
         }
 
         # 1. Check Docker container image
-        cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
         try:
-            res = subprocess.run(
+            res = silent_subprocess_run(
                 ["docker", "image", "inspect", RAPTOR_DOCKER_IMAGE, "--format", "{{.Id}}"],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=6,
                 check=False,
-                creationflags=cf,
             )
             if res.returncode == 0 and res.stdout.strip():
                 status["docker_ready"] = True
@@ -355,13 +483,9 @@ class RaptorIntegrator:
             return {"error": f"Target path {target} does not exist."}
 
         self.on_trace(f"[*] RAPTOR Target Profiler running on: {target}")
-        import shutil as _shutil
 
         self._ensure_docker_host_loopback_bypass()
-        ps_script = self._resolve_invoke_script()
         is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
-        ps_exe = _shutil.which("powershell") or _shutil.which("pwsh")
-        cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
         docker_ok = False
         if not is_mocked:
             try:
@@ -374,40 +498,27 @@ class RaptorIntegrator:
         if os.path.isdir(py_scripts) and py_scripts.lower() not in run_env.get("PATH", "").lower():
             run_env["PATH"] = py_scripts + os.pathsep + run_env.get("PATH", "")
 
-        if not is_mocked and (not ps_exe or not docker_ok) and (self.raptor_root / "raptor.py").is_file():
-            cmd = [sys.executable, str(self.raptor_root / "raptor.py"), "describe", "--target", str(target)]
-            run_cwd: Optional[str] = str(self.raptor_root)
-        else:
-            if not ps_script.exists():
-                return {"error": f"RAPTOR helper script {ps_script} not found."}
-            cmd = [
-                ps_exe or "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ps_script),
-                "-TargetPath",
-                str(target),
-                "-Mode",
-                "describe",
-            ]
-            run_cwd = None
-
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                cwd=run_cwd,
-                env=run_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-                check=False,
-                creationflags=cf,
-            )
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                cmd = [sys.executable, str(self.raptor_root / "raptor.py"), "describe", "--target", str(target)]
+                proc = silent_subprocess_run(
+                    cmd,
+                    cwd=str(self.raptor_root),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    check=False,
+                )
+            else:
+                proc = self._run_raptor_docker(
+                    mode="describe",
+                    target_path=target,
+                    timeout_sec=120,
+                    env=run_env,
+                )
             return {
                 "target": str(target),
                 "returncode": proc.returncode,
@@ -481,11 +592,6 @@ class RaptorIntegrator:
         self.on_trace(f"    Framework      : {RAPTOR_PROJECT_TITLE} (Authors: {RAPTOR_AUTHORS})")
         self.on_trace(f"{'='*75}\n")
 
-        import shutil as _shutil
-
-        ps_script = self._resolve_invoke_script()
-        ps_exe = _shutil.which("powershell") or _shutil.which("pwsh")
-        cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
         docker_ok = False
         if not is_mocked:
             try:
@@ -501,51 +607,36 @@ class RaptorIntegrator:
             run_env["PATH"] = py_scripts + os.pathsep + run_env.get("PATH", "")
 
         slug = re.sub(r"\s+", "_", target.name)
-        direct_out: Optional[Path] = None
-        if not is_mocked and (not ps_exe or not docker_ok) and (self.raptor_root / "raptor.py").is_file():
-            direct_out = self.out_root / f"{slug}_{mode}_{int(time.time())}"
-            direct_out.mkdir(parents=True, exist_ok=True)
-            raptor_sub = "scan" if mode == "all" else mode
-            cmd = [sys.executable, str(self.raptor_root / "raptor.py"), raptor_sub, "--repo", str(target), "--out", str(direct_out)]
-            if policy_groups and raptor_sub == "scan":
-                cmd.extend(["--policy-groups", policy_groups])
-            run_cwd: Optional[str] = str(self.raptor_root)
-        else:
-            cmd = [
-                ps_exe or "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ps_script),
-                "-TargetPath",
-                str(target),
-                "-Mode",
-                mode,
-            ]
-            if mode in ("agentic", "all"):
-                cmd.extend(["-Model", cli_model])
-            if policy_groups:
-                cmd.extend(["-PolicyGroups", policy_groups])
-            if include_codeql:
-                cmd.append("-IncludeCodeQL")
-            run_cwd = None
-
         t_start = time.time()
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                cwd=run_cwd,
-                env=run_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                check=False,
-                creationflags=cf,
-            )
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                direct_out = self.out_root / f"{slug}_{mode}_{int(time.time())}"
+                direct_out.mkdir(parents=True, exist_ok=True)
+                raptor_sub = "scan" if mode == "all" else mode
+                cmd = [sys.executable, str(self.raptor_root / "raptor.py"), raptor_sub, "--repo", str(target), "--out", str(direct_out)]
+                if policy_groups and raptor_sub == "scan":
+                    cmd.extend(["--policy-groups", policy_groups])
+                proc = silent_subprocess_run(
+                    cmd,
+                    cwd=str(self.raptor_root),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            else:
+                proc = self._run_raptor_docker(
+                    mode=mode,
+                    target_path=target,
+                    cli_model=cli_model,
+                    policy_groups=policy_groups,
+                    include_codeql=include_codeql,
+                    timeout_sec=timeout_sec,
+                    env=run_env,
+                )
             duration = time.time() - t_start
         except subprocess.TimeoutExpired:
             return {"error": f"RAPTOR scan timed out after {timeout_sec}s.", "duration_sec": timeout_sec}
@@ -639,48 +730,37 @@ class RaptorIntegrator:
         self.on_trace(f"    Authors        : {RAPTOR_AUTHORS}")
         self.on_trace(f"{'='*75}\n")
 
-        import shutil as _shutil
-
-        ps_script = self._resolve_invoke_script()
         is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
-        ps_exe = _shutil.which("powershell") or _shutil.which("pwsh")
-        cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
         host_clean = re.sub(r"[\.:]", "_", host)
-
-        if not is_mocked and not ps_exe and (self.raptor_root / "raptor.py").is_file():
-            direct_out = self.out_root / f"web_{host_clean}_web_{int(time.time())}"
-            direct_out.mkdir(parents=True, exist_ok=True)
-            cmd = [sys.executable, str(self.raptor_root / "raptor.py"), "web", "--url", target_url, "--out", str(direct_out)]
-            run_cwd: Optional[str] = str(self.raptor_root)
-        else:
-            cmd = [
-                ps_exe or "powershell",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(ps_script),
-                "-TargetPath",
-                target_url,
-                "-Mode",
-                "web",
-            ]
-            run_cwd = None
+        docker_ok = False
+        if not is_mocked:
+            try:
+                docker_ok = bool(self.check_status().get("docker_ready", False))
+            except Exception:
+                docker_ok = False
 
         t_start = time.time()
         try:
-            proc = subprocess.run(
-                cmd,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                cwd=run_cwd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                check=False,
-                creationflags=cf,
-            )
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                direct_out = self.out_root / f"web_{host_clean}_web_{int(time.time())}"
+                direct_out.mkdir(parents=True, exist_ok=True)
+                cmd = [sys.executable, str(self.raptor_root / "raptor.py"), "web", "--url", target_url, "--out", str(direct_out)]
+                proc = silent_subprocess_run(
+                    cmd,
+                    cwd=str(self.raptor_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            else:
+                proc = self._run_raptor_docker(
+                    mode="web",
+                    target_url=target_url,
+                    timeout_sec=timeout_sec,
+                )
             duration = time.time() - t_start
         except subprocess.TimeoutExpired:
             return {"error": f"RAPTOR host scan timed out after {timeout_sec}s.", "duration_sec": timeout_sec}

@@ -215,15 +215,69 @@ def _sanitize_safe_rel_path(
     return clean_rel
 
 
+_REPO_WALK_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".lake",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    "target",
+    "dist",
+    "build",
+    ".agents",
+    ".cargo",
+    "out",
+    "reports",
+    "runs",
+    "logs",
+    ".ruff_cache",
+})
+_REPO_WALK_CACHE: dict[str, tuple[float, list[str]]] = {}
+_REPO_WALK_CACHE_LOCK = threading.Lock()
+_REPO_WALK_CACHE_MAX = 16
+
+
+def _get_cached_repo_walk(repo_root: Path, *, ttl_sec: float = 60.0) -> list[str]:
+    """Single shared per-target os.walk cache reused across all Stage 1 checks."""
+    if not repo_root.is_dir():
+        return []
+    key = str(repo_root.resolve())
+    now = time.monotonic()
+    with _REPO_WALK_CACHE_LOCK:
+        cached = _REPO_WALK_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < ttl_sec:
+            return cached[1]
+    rel_files: list[str] = []
+    for cur_root, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in _REPO_WALK_SKIP_DIRS]
+        for fn in sorted(filenames):
+            fpath = Path(cur_root) / fn
+            try:
+                rel_files.append(fpath.relative_to(repo_root).as_posix())
+            except ValueError:
+                continue
+    with _REPO_WALK_CACHE_LOCK:
+        if len(_REPO_WALK_CACHE) >= _REPO_WALK_CACHE_MAX:
+            oldest = min(_REPO_WALK_CACHE, key=lambda k: _REPO_WALK_CACHE[k][0])
+            _REPO_WALK_CACHE.pop(oldest, None)
+        _REPO_WALK_CACHE[key] = (now, rel_files)
+    return rel_files
+
+
 def _has_js_ts_assets(
     repo_root: Path,
     active_target_files: Sequence[str],
     *,
     max_files: int = 80,
+    cached_files: Sequence[str] | None = None,
 ) -> bool:
     js_ts_suffixes = (".js", ".jsx", ".ts", ".tsx", ".mjs", "package.json")
     if active_target_files:
         return any(f.lower().endswith(js_ts_suffixes) for f in active_target_files)
+    if cached_files is not None:
+        return any(f.lower().endswith(js_ts_suffixes) for f in cached_files)
     skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "target", "dist", "build", ".agents", ".cargo"}
     visited = 0
     for _cur_root, dirnames, filenames in os.walk(repo_root):
@@ -288,21 +342,24 @@ class SqliteBlackboard:
             self.db_path = Path(":memory:")
             connect_target = ":memory:"
 
+        from engine.sqlite_utils import open_sqlite_wal
+
         self._lock = threading.RLock()
         self._closed = False
-        self._conn = sqlite3.connect(
+        self._conn = open_sqlite_wal(
             connect_target,
+            timeout=30.0,
+            busy_timeout_ms=30000,
             check_same_thread=False,
-            timeout=10.0,
-            isolation_level=None,
         )
+        self._conn.isolation_level = None
         self._conn.row_factory = sqlite3.Row
         self._configure_pragmas()
         self._init_schema()
 
     def _configure_pragmas(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._conn.execute("PRAGMA busy_timeout=30000;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
         if not self.is_memory:
@@ -1026,10 +1083,29 @@ def _coerce_probe_bytes(raw_probe: Any) -> bytes:
     return b""
 
 
-def _discover_formal_spec_files(repo_root: Path, max_files: int = 8) -> dict[str, list[Path]]:
+def _discover_formal_spec_files(
+    repo_root: Path,
+    max_files: int = 8,
+    *,
+    cached_files: Sequence[str] | None = None,
+) -> dict[str, list[Path]]:
     """Bounded discovery of OpenAPI / IAM / StateMachine spec files in a repo."""
     discovered: dict[str, list[Path]] = {"openapi": [], "iam": [], "state_machine": []}
     if not repo_root.is_dir():
+        return discovered
+
+    if cached_files is not None:
+        for rel in cached_files[:400]:
+            low = Path(rel).name.lower()
+            if not low.endswith((".json", ".yaml", ".yml")):
+                continue
+            fpath = repo_root / rel
+            if any(k in low for k in ("openapi", "swagger")) and len(discovered["openapi"]) < max_files:
+                discovered["openapi"].append(fpath)
+            elif any(k in low for k in ("iam", "policy")) and len(discovered["iam"]) < max_files:
+                discovered["iam"].append(fpath)
+            elif any(k in low for k in ("state_machine", "statemachine", "workflow_sm")) and len(discovered["state_machine"]) < max_files:
+                discovered["state_machine"].append(fpath)
         return discovered
 
     scanned = 0
@@ -1332,6 +1408,12 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
 
     if repo_exists and repo_root is not None:
         parity_targets = active_target_files if has_explicit_targets else None
+        raw_cached_files = payload.get("cached_repo_files")
+        cached_walk: list[str] = (
+            [str(f) for f in raw_cached_files]
+            if isinstance(raw_cached_files, (list, tuple)) and raw_cached_files
+            else _get_cached_repo_walk(repo_root)
+        )
         raw_allowed = payload.get("allowed_scanners")
         allowed_set: set[str] | None = (
             {str(s).strip().lower() for s in raw_allowed if str(s).strip()}
@@ -1367,6 +1449,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                 res = audit_parity_and_invariants(
                     repo_root,
                     target_files=parity_targets,
+                    cached_files=cached_walk,
                 )
                 for item in res or ():
                     raw_findings.append(_normalize_finding_dict(item, default_engine="parity_auditor"))
@@ -1387,6 +1470,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                         embedded=embedded,
                         no_external_scanners=no_external_scanners,
                         target_files=parity_targets,
+                        cached_files=cached_walk,
                     )
                     for item in res or ():
                         raw_findings.append(_normalize_finding_dict(item, default_engine="trufflehog"))
@@ -1406,6 +1490,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                         embedded=embedded,
                         no_external_scanners=no_external_scanners,
                         target_files=parity_targets,
+                        cached_files=cached_walk,
                     )
                     for item in res or ():
                         raw_findings.append(_normalize_finding_dict(item, default_engine="mobile_mobsf"))
@@ -1427,6 +1512,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                         no_external_scanners=no_external_scanners,
                         allow_live=False,
                         target_files=parity_targets,
+                        cached_files=cached_walk,
                     )
                     for item in res or ():
                         raw_findings.append(_normalize_finding_dict(item, default_engine="api_jwt_sdjwt"))
@@ -1441,7 +1527,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                     from engine.ai_infra_guard_auditor import audit_ai_infra  # type: ignore
 
                     scanners_run.append("ai_infra_guard")
-                    res = audit_ai_infra(repo_root, target_files=parity_targets)
+                    res = audit_ai_infra(repo_root, target_files=parity_targets, cached_files=cached_walk)
                     for item in res or ():
                         raw_findings.append(_normalize_finding_dict(item, default_engine="ai_infra_guard"))
                 except ImportError:
@@ -1451,7 +1537,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
 
             # 7. Existing deterministic REA hook (only when JS/TS assets exist, write_reports=False)
             try:
-                has_js_ts = _has_js_ts_assets(repo_root, active_target_files, max_files=80)
+                has_js_ts = _has_js_ts_assets(repo_root, active_target_files, max_files=80, cached_files=cached_walk)
                 if has_js_ts:
                     from engine.linux_poc_runner import run_rea_hook
 
@@ -1464,7 +1550,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
 
             # 8. Bounded Formal spec check if OpenAPI/IAM/StateMachine files exist in repo_root
             try:
-                specs = _discover_formal_spec_files(repo_root, max_files=2)
+                specs = _discover_formal_spec_files(repo_root, max_files=2, cached_files=cached_walk)
                 if specs["openapi"] or specs["iam"] or specs["state_machine"]:
                     scanners_run.append("z3_formal")
                     formal_sub = run_formal_and_differential_check(
@@ -1736,6 +1822,7 @@ def emit_sibling_parity_intents(
     repo: str = "",
     lane: int = 2,
     priority: float = 0.75,
+    seen_scopes: set[tuple[str, str, tuple[str, ...]]] | None = None,
 ) -> list[str]:
     """
     Loop 2 Sibling Parity Fan-Out:
@@ -1770,9 +1857,17 @@ def emit_sibling_parity_intents(
     )
     trigger_digest = hashlib.sha256(trigger_sig.encode("utf-8")).hexdigest()[:16]
 
+    local_seen_scopes: set[tuple[str, str, tuple[str, ...]]] = set()
+
     def _emit_one(scope_label: str, sibling_kind: str, files: Sequence[str], sdk_lang: str = "") -> None:
         if len(enqueued_ids) >= max_intents:
             return
+        scope_sig = (sibling_kind, scope_label, tuple(sorted(str(f) for f in files)))
+        if scope_sig in local_seen_scopes or (seen_scopes is not None and scope_sig in seen_scopes):
+            return
+        local_seen_scopes.add(scope_sig)
+        if seen_scopes is not None:
+            seen_scopes.add(scope_sig)
         dedup = hashlib.sha256(
             f"{task_id}:{repo_str}:{sibling_kind}:{scope_label}:{next_depth}:{trigger_digest}".encode()
         ).hexdigest()[:24]
@@ -2286,7 +2381,9 @@ def sync_eligibility_and_stage_unlocks(
             "drafts": staged_drafts,
             "primary_url": staged_drafts[0]["draft_url"],
         }
-        ready_path.write_text(json.dumps(ready_payload, indent=2), encoding="utf-8")
+        from engine.sqlite_utils import atomic_write_json
+
+        atomic_write_json(ready_path, ready_payload, indent=2)
 
     return {
         "unlocked_programs": sorted(current_unlocked),
@@ -2400,13 +2497,18 @@ async def run_local_rfchunt_async(
         intents_completed = 0
         intents_failed = 0
         loop2_emitted: list[str] = []
+        seen_loop2_pairs: set[tuple[str, str]] = set()
+        seen_loop2_scopes: set[tuple[str, str, tuple[str, ...]]] = set()
         state_lock = asyncio.Lock()
         work_cond = asyncio.Condition()
         in_flight_workers = 0
         loop = asyncio.get_running_loop()
-        mp_ctx = multiprocessing.get_context("spawn")
+        repo_path_obj = Path(repo_path)
+        if eff_workers <= 1 and repo_path_obj.is_dir():
+            _get_cached_repo_walk(repo_path_obj)
+        mp_ctx = multiprocessing.get_context("spawn") if eff_workers > 1 else None
 
-        async def _worker_loop(worker_idx: int, pool: ProcessPoolExecutor) -> None:
+        async def _worker_loop(worker_idx: int, pool: ProcessPoolExecutor | None) -> None:
             nonlocal stage1_noise_count, intents_completed, intents_failed, in_flight_workers
             worker_id = f"spawn_worker_{worker_idx}"
             while True:
@@ -2507,11 +2609,17 @@ async def run_local_rfchunt_async(
                             intents_completed += 1
                     else:
                         if itype in ("formal_check", "formal_and_differential", "differential_check"):
-                            res = await loop.run_in_executor(pool, run_formal_and_differential_check, payload)
+                            if pool is None:
+                                res = await asyncio.to_thread(run_formal_and_differential_check, payload)
+                            else:
+                                res = await loop.run_in_executor(pool, run_formal_and_differential_check, payload)
                             prod_items = list(res.get("findings") or [])
                         else:
                             worker_payload = {**payload, "intent_type": itype}
-                            res = await loop.run_in_executor(pool, run_stage1_cpu_check, worker_payload)
+                            if pool is None:
+                                res = await asyncio.to_thread(run_stage1_cpu_check, worker_payload)
+                            else:
+                                res = await loop.run_in_executor(pool, run_stage1_cpu_check, worker_payload)
                             prod_items = list(res.get("production_findings") or [])
 
                         pid = int(res.get("worker_pid", 0) or 0)
@@ -2542,6 +2650,7 @@ async def run_local_rfchunt_async(
                             landed_fact = True
 
                         # Loop 2: Security-fix keyword OR landed Fact triggers sibling parity propagation
+                        # Deduplicate checked (file_path, rule_id) & sibling scopes so we never rescan 24x serially.
                         sig_kws = detect_security_fix_signal(
                             str(payload.get("commit_message") or ""),
                             str(payload.get("diff_text") or ""),
@@ -2549,15 +2658,27 @@ async def run_local_rfchunt_async(
                         cur_depth = int(payload.get("depth", 0) or 0)
                         max_depth = int(payload.get("max_depth", 2) or 2)
                         enable_loop2 = bool(payload.get("propagate_siblings", True))
-                        if enable_loop2 and cur_depth < max_depth and (sig_kws or landed_fact):
+                        is_sibling_intent = (itype == "sibling_parity") or bool(payload.get("sibling_kind"))
+                        unseen_changed_from_facts: list[str] = []
+                        if landed_fact:
+                            async with state_lock:
+                                for item in prod_items:
+                                    fp_i = str(item.get("file_path") or "").strip()
+                                    rid_i = str(item.get("rule_id") or "").strip()
+                                    pair_k = (fp_i, rid_i)
+                                    if fp_i and pair_k not in seen_loop2_pairs:
+                                        seen_loop2_pairs.add(pair_k)
+                                        if fp_i not in unseen_changed_from_facts:
+                                            unseen_changed_from_facts.append(fp_i)
+                        if (
+                            enable_loop2
+                            and cur_depth < max_depth
+                            and (sig_kws or (landed_fact and not is_sibling_intent and unseen_changed_from_facts))
+                        ):
                             eff_repo = str(payload.get("repo_path") or repo_path)
                             eff_changed = list(payload.get("changed_files") or payload.get("target_files") or ())
-                            if not eff_changed and prod_items:
-                                eff_changed = [
-                                    str(f.get("file_path"))
-                                    for f in prod_items
-                                    if str(f.get("file_path") or "").strip()
-                                ]
+                            if not eff_changed and unseen_changed_from_facts:
+                                eff_changed = unseen_changed_from_facts
                             if eff_changed:
                                 reason = f"security_fix:{','.join(sig_kws)}" if sig_kws else "landed_fact"
                                 emitted = await asyncio.to_thread(
@@ -2573,6 +2694,7 @@ async def run_local_rfchunt_async(
                                     program=program,
                                     repo=repo,
                                     lane=2,
+                                    seen_scopes=seen_loop2_scopes,
                                 )
                                 async with state_lock:
                                     loop2_emitted.extend(emitted)
@@ -2592,8 +2714,11 @@ async def run_local_rfchunt_async(
                         in_flight_workers -= 1
                         work_cond.notify_all()
 
-        with ProcessPoolExecutor(max_workers=eff_workers, mp_context=mp_ctx) as pool:
-            await asyncio.gather(*[_worker_loop(idx, pool) for idx in range(eff_workers)])
+        if eff_workers <= 1:
+            await _worker_loop(0, None)
+        else:
+            with ProcessPoolExecutor(max_workers=eff_workers, mp_context=mp_ctx) as pool:
+                await asyncio.gather(*[_worker_loop(idx, pool) for idx in range(eff_workers)])
 
         # Stage 2 ACDSO ranking (< 1s)
         stage2_result = rank_stage2_candidates(stage1_production_findings, top_k=5)

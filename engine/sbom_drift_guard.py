@@ -3070,15 +3070,13 @@ def run_git_readonly(
         str(repo_path),
         *list(args),
     ]
-    kwargs: Dict[str, Any] = {
-        "shell": False,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "timeout": timeout,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    from engine.host_containment import get_silent_subprocess_kwargs
+
+    kwargs = get_silent_subprocess_kwargs(
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
 
     try:
         proc = subprocess.run(cmd, **kwargs)

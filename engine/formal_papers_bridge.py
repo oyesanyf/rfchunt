@@ -27,7 +27,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from functools import lru_cache
+import hashlib
 import json
 import logging
 import os
@@ -99,6 +101,7 @@ STANDARD_LEAN_AXIOMS: Tuple[str, ...] = ("propext", "Classical.choice", "Quot.so
 _SKIP_DIRS = frozenset({
     ".git", ".lake", "node_modules", ".venv", "venv", "__pycache__", "bin",
     "dist", "build", "target", ".pytest_cache", ".pytest_temp", ".pytest_tmp_e2e",
+    "out", "reports", "benchmarks", ".ruff_cache", "runs", "logs", "rfcs",
 })
 
 # Source-hygiene regexes adapted from `scripts/check_source_options.py` & `scripts/lean_source.py`
@@ -140,19 +143,17 @@ def _run_quiet_proc(
     cwd: Optional[Path] = None,
     timeout: int = 90,
 ) -> subprocess.CompletedProcess:
-    cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
-    return subprocess.run(
+    from engine.host_containment import silent_subprocess_run
+
+    return silent_subprocess_run(
         [str(a) for a in argv],
-        shell=False,
         cwd=str(cwd) if cwd else None,
-        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
         check=False,
-        creationflags=cf,
     )
 
 
@@ -731,6 +732,38 @@ class PaperLibCatalog:
 _AUDIT_CACHE_LOCK = threading.Lock()
 _AUDIT_RESULT_CACHE: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
 _AUDIT_CACHE_MAX = 16
+_DISK_CACHE_FILENAME = ".formal_papers_audit_cache.json"
+_DISK_CACHE_MAX_ENTRIES = 16
+
+
+def _collect_lean_files_bounded(root: Path, *, max_files: int = 500) -> List[Path]:
+    lean_files: List[Path] = []
+    if root.is_file() and root.suffix.lower() == ".lean":
+        return [root]
+    if not root.is_dir():
+        return lean_files
+    explicit_tools = "tools" in [p.lower() for p in root.parts]
+    for dirpath, dirs, filenames in os.walk(root):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d.lower() not in _SKIP_DIRS
+            and (explicit_tools or d.lower() != "tools")
+            and not d.startswith(".pytest_")
+        )
+        for fn in sorted(filenames):
+            if fn.lower().endswith(".lean"):
+                lean_files.append(Path(dirpath) / fn)
+                if len(lean_files) >= max_files:
+                    return lean_files
+    return lean_files
+
+
+def _hash_stat(h: "hashlib._Hash", label: str, p: Path) -> None:
+    try:
+        st = p.stat()
+        h.update(f"{label}|{st.st_mtime_ns}|{st.st_size}\n".encode("utf-8"))
+    except OSError:
+        h.update(f"{label}|missing\n".encode("utf-8"))
 
 
 def _formal_lean4_fingerprint(lean4_dir: Path) -> float:
@@ -746,6 +779,100 @@ def _formal_lean4_fingerprint(lean4_dir: Path) -> float:
             except OSError:
                 continue
     return latest
+
+
+def _compute_formal_papers_cache_fingerprint(
+    *,
+    root: Path,
+    lean4_dir: Path,
+    target_resolved: Path,
+    reports_dir: Optional[Path],
+    allow_native: bool,
+    run_lake_builds: bool,
+) -> Tuple[str, bool, List[Path]]:
+    """
+    Computes a fast stat-based SHA-256 fingerprint over `formal/lean4/` (`*.lean`,
+    `lakefile.*`, `lean-toolchain`, `formalization.yaml`), target `.lean` presence/stats,
+    `TargetInvariants.lean` (if any), and native/build flags.
+    """
+    h = hashlib.sha256()
+    h.update(f"root={root}|native={bool(allow_native)}|build={bool(run_lake_builds)}\n".encode("utf-8"))
+
+    if lean4_dir.is_dir():
+        seen_core: set[Path] = set()
+        core_candidates: List[Path] = []
+        for pat in ("*.lean", "lakefile.*", "lean-toolchain", "formalization.yaml", "scripts/*.lean", "PaperLib/**/*.lean"):
+            for p in lean4_dir.glob(pat):
+                if p not in seen_core and p.is_file():
+                    seen_core.add(p)
+                    core_candidates.append(p)
+        for p in sorted(core_candidates, key=lambda x: x.as_posix()):
+            try:
+                rel = p.relative_to(lean4_dir).as_posix()
+            except ValueError:
+                rel = p.name
+            _hash_stat(h, f"core:{rel}", p)
+    else:
+        h.update(b"core:missing\n")
+
+    target_lean_files: List[Path] = []
+    target_has_artifacts = False
+    if target_resolved != lean4_dir and target_resolved.exists():
+        target_lean_files = _collect_lean_files_bounded(target_resolved, max_files=500)
+        target_yaml = target_resolved / "formalization.yaml"
+        has_yaml = target_yaml.is_file()
+        target_has_artifacts = bool(target_lean_files or has_yaml)
+        h.update(f"target_has_lean={1 if target_lean_files else 0}|yaml={1 if has_yaml else 0}\n".encode("utf-8"))
+        if target_has_artifacts:
+            h.update(f"target_root={target_resolved}\n".encode("utf-8"))
+            if has_yaml:
+                _hash_stat(h, "target_yaml", target_yaml)
+            for lf in target_lean_files:
+                try:
+                    rel_t = lf.relative_to(target_resolved).as_posix()
+                except ValueError:
+                    rel_t = lf.name
+                _hash_stat(h, f"target_lean:{rel_t}", lf)
+    else:
+        h.update(b"target_has_lean=0|yaml=0\n")
+
+    if reports_dir is not None:
+        targ_lean = reports_dir / "lean4" / "TargetInvariants.lean"
+        if targ_lean.is_file():
+            h.update(f"target_obligation_path={targ_lean}\n".encode("utf-8"))
+            _hash_stat(h, "target_obligation", targ_lean)
+
+    olean_marker = lean4_dir / ".lake" / "build" / "lib" / "lean" / "EpistemicPromotionInvariants.olean"
+    _hash_stat(h, "core_olean", olean_marker)
+    return h.hexdigest(), target_has_artifacts, target_lean_files
+
+
+def _load_disk_audit_cache(cache_path: Path) -> Dict[str, Dict[str, Any]]:
+    try:
+        if not cache_path.is_file():
+            return {}
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if isinstance(entries, dict):
+            return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return {}
+    return {}
+
+
+def _save_disk_audit_cache(cache_path: Path, fp_hash: str, result: Dict[str, Any]) -> None:
+    try:
+        from engine.sqlite_utils import atomic_write_json
+
+        existing = _load_disk_audit_cache(cache_path)
+        existing[fp_hash] = result
+        while len(existing) > _DISK_CACHE_MAX_ENTRIES:
+            oldest_key = next(iter(existing))
+            existing.pop(oldest_key, None)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(cache_path, {"version": 1, "entries": existing}, indent=2)
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
 
 
 def _find_exe_or_lake_cmd(lean4_dir: Path, exe_name: str, lake_bin: Optional[Path]) -> Optional[List[str]]:
@@ -805,13 +932,38 @@ def run_formal_papers_audits(
     lean4_dir = root / "formal" / "lean4"
     allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
 
-    fp_mtime = _formal_lean4_fingerprint(lean4_dir)
-    cache_key = (str(root), str(target_resolved), fp_mtime, allow_native, bool(run_lake_builds))
+    fp_hash, target_has_artifacts, target_lean_files = _compute_formal_papers_cache_fingerprint(
+        root=root,
+        lean4_dir=lean4_dir,
+        target_resolved=target_resolved,
+        reports_dir=reports_dir,
+        allow_native=allow_native,
+        run_lake_builds=bool(run_lake_builds),
+    )
+    cache_key = (
+        str(root),
+        str(target_resolved) if target_has_artifacts else "__no_target_lean__",
+        fp_hash,
+        allow_native,
+        bool(run_lake_builds),
+    )
+    use_disk_cache = (not _is_pytest_env()) or (reports_dir is not None)
+    disk_cache_path = (
+        (Path(reports_dir) if reports_dir is not None else (root / "reports")) / _DISK_CACHE_FILENAME
+    )
     with _AUDIT_CACHE_LOCK:
         cached = _AUDIT_RESULT_CACHE.get(cache_key)
         if cached is not None:
             _AUDIT_RESULT_CACHE.move_to_end(cache_key)
-            return dict(cached)
+            return copy.deepcopy(cached)
+        if use_disk_cache:
+            disk_entries = _load_disk_audit_cache(disk_cache_path)
+            disk_hit = disk_entries.get(fp_hash)
+            if isinstance(disk_hit, dict) and "axioms" in disk_hit:
+                _AUDIT_RESULT_CACHE[cache_key] = copy.deepcopy(disk_hit)
+                while len(_AUDIT_RESULT_CACHE) > _AUDIT_CACHE_MAX:
+                    _AUDIT_RESULT_CACHE.popitem(last=False)
+                return copy.deepcopy(disk_hit)
 
     core_budget = evaluate_resource_budget("formal_papers_lean_core", target_path=str(root))
     mathlib_budget = evaluate_resource_budget("formal_papers_mathlib_cache", target_path=str(root))
@@ -828,7 +980,7 @@ def run_formal_papers_audits(
     }
     target_source_audit = (
         audit_lean_sources(target_resolved)
-        if target_resolved != lean4_dir and target_resolved.exists()
+        if target_resolved != lean4_dir and target_resolved.exists() and target_lean_files
         else {"status": "passed", "files_scanned": 0, "clean_files": 0, "violations_count": 0, "violations": [], "findings": []}
     )
 
@@ -1007,9 +1159,11 @@ def run_formal_papers_audits(
     }
 
     with _AUDIT_CACHE_LOCK:
-        _AUDIT_RESULT_CACHE[cache_key] = dict(result)
+        _AUDIT_RESULT_CACHE[cache_key] = copy.deepcopy(result)
         while len(_AUDIT_RESULT_CACHE) > _AUDIT_CACHE_MAX:
             _AUDIT_RESULT_CACHE.popitem(last=False)
+        if use_disk_cache:
+            _save_disk_audit_cache(disk_cache_path, fp_hash, result)
 
     return result
 

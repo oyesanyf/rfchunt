@@ -1204,13 +1204,9 @@ class MantisThreatModeler:
 
     @staticmethod
     def _resolve_inner_workers() -> int:
-        env_w = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
-        if env_w is not None and env_w.strip():
-            try:
-                return max(1, int(env_w.strip()))
-            except ValueError:
-                pass
-        return min(16, max(4, (os.cpu_count() or 4) * 2))
+        from engine.concurrency_budget import resolve_inner_workers
+
+        return max(1, resolve_inner_workers(default=4, workload="cpu"))
 
     def build_threat_model(self, target_path: str, files: List[str]) -> MantisThreatModel:
         resolved = os.path.abspath(target_path)
@@ -1508,14 +1504,7 @@ class MantisHypothesisGenerator:
         passes = int(profile["passes"])
 
         hypotheses_by_key: Dict[Tuple[str, str, int], MantisHypothesis] = {}
-        env_w = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
-        if env_w is not None and env_w.strip():
-            try:
-                max_workers = max(1, int(env_w.strip()))
-            except ValueError:
-                max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
-        else:
-            max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+        max_workers = MantisThreatModeler._resolve_inner_workers()
 
         for pass_idx in range(1, passes + 1):
             if max_workers <= 1:
@@ -5984,7 +5973,10 @@ def run_unified_all_scans(
                 pass
             return mantis_engine.run_scan(scan_root, effective_depth, mantis_mode)
 
-        with ThreadPoolExecutor(max_workers=10) as pool:
+        from engine.concurrency_budget import resolve_inner_workers
+
+        _orchestration_workers = max(1, resolve_inner_workers(default=6, workload="io"))
+        with ThreadPoolExecutor(max_workers=_orchestration_workers) as pool:
             def _submit_ctx(fn: Callable[..., Any], *a: Any, **kw: Any) -> Any:
                 return pool.submit(contextvars.copy_context().run, fn, *a, **kw)
 
@@ -6086,7 +6078,11 @@ def run_unified_all_scans(
                     try:
                         from engine.ensemble_orchestrator import EnsembleOrchestrator
 
-                        _skip_exh: set[str] = set()
+                        _skip_exh: set[str] = {
+                            str(t).strip().lower()
+                            for t in (ensemble_disabled_tools or ())
+                            if str(t).strip()
+                        }
                         if enable_rea and rea_local_root and str(rea_res.get("status") or "") not in ("disabled", "rejected_unsafe"):
                             _skip_exh.add("rea")
                         if enable_ensemble and isinstance(ensemble_run_res, dict):

@@ -1532,7 +1532,9 @@ class DeltaReconStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path))
+        from engine.sqlite_utils import open_sqlite_wal
+
+        return open_sqlite_wal(self.db_path, timeout=30.0, busy_timeout_ms=30000)
 
     def _init_db(self) -> None:
         with self._connect() as conn:

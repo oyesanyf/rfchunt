@@ -33,6 +33,22 @@ _STDOUT_REDIRECT_LOCK = threading.Lock()
 _STDOUT_REDIRECT_DEPTH = 0
 _STDOUT_ORIG = None
 
+_TERMINATOR_SERVER_LOCK = threading.RLock()
+_TERMINATOR_SERVER_INSTANCE: Any = None
+
+
+def _get_shared_terminator_mcp_server() -> Any:
+    """Returns a lazy singleton `TerminatorMCPServer` guarded by `threading.RLock()`."""
+    global _TERMINATOR_SERVER_INSTANCE
+    if _TERMINATOR_SERVER_INSTANCE is not None:
+        return _TERMINATOR_SERVER_INSTANCE
+    with _TERMINATOR_SERVER_LOCK:
+        if _TERMINATOR_SERVER_INSTANCE is None:
+            from mcp_server import TerminatorMCPServer
+
+            _TERMINATOR_SERVER_INSTANCE = TerminatorMCPServer()
+        return _TERMINATOR_SERVER_INSTANCE
+
 
 @contextlib.contextmanager
 def _suppress_stdout_to_stderr():
@@ -4630,10 +4646,12 @@ class BugBountyMCPServer:
                 out_dir=eff_out_dir,
                 trigger_browser=_coerce_strict_bool(args.get("trigger_browser", False)),
             )
+            from engine.sqlite_utils import atomic_write_json
+
             out_dir_path = Path(eff_out_dir)
             out_dir_path.mkdir(parents=True, exist_ok=True)
             report_path = out_dir_path / "fast_ooda_report.json"
-            report_path.write_text(json.dumps(ooda_res, indent=2, default=str), encoding="utf-8")
+            atomic_write_json(report_path, ooda_res, indent=2, default=str)
             ooda_res["out_dir"] = str(out_dir_path)
             ooda_res["report_path"] = str(report_path)
             return ooda_res
@@ -5132,9 +5150,7 @@ class BugBountyMCPServer:
             return result
 
         if name in _RFCHUNT_MCP_BRIDGE_MAP:
-            from mcp_server import TerminatorMCPServer
-
-            return TerminatorMCPServer()._execute_tool(_RFCHUNT_MCP_BRIDGE_MAP[name], dict(args or {}))
+            return _get_shared_terminator_mcp_server()._execute_tool(_RFCHUNT_MCP_BRIDGE_MAP[name], dict(args or {}))
 
         raise ValueError(f"Unknown tool: {name}")
 

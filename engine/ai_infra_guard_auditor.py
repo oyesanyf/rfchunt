@@ -753,6 +753,7 @@ def audit_ai_infra(
     repo_path: Path | str,
     *,
     target_files: Sequence[Path | str] | None = None,
+    cached_files: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Multithreaded pure-Python static auditor for AI serving configs, deserialization,
@@ -765,9 +766,10 @@ def audit_ai_infra(
     root = Path(resolved_repo)
 
     targets: list[Path] = []
-    if target_files is not None:
+    eff_file_list = target_files if target_files is not None else cached_files
+    if eff_file_list is not None:
         seen_paths: set[Path] = set()
-        for raw_f in target_files:
+        for raw_f in eff_file_list:
             cand = Path(raw_f)
             cand = (root / cand).resolve() if not cand.is_absolute() else cand.resolve()
             try:
@@ -792,7 +794,9 @@ def audit_ai_infra(
     if not targets:
         return []
 
-    max_workers = min(8, max(2, os.cpu_count() or 4))
+    from engine.concurrency_budget import resolve_inner_workers
+
+    max_workers = max(1, resolve_inner_workers(default=4, workload="io"))
     findings: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for file_hits in pool.map(lambda p: _audit_single_file(root, p), targets):

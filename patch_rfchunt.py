@@ -5,7 +5,9 @@ from pathlib import Path
 def patch_db():
     db_file = Path("d:/harfile/rfchunt/terminator.db")
     if db_file.exists():
-        conn = sqlite3.connect(str(db_file))
+        from engine.sqlite_utils import open_sqlite_wal
+
+        conn = open_sqlite_wal(db_file, timeout=30.0, busy_timeout_ms=30000)
         try:
             conn.execute("ALTER TABLE evaluations ADD COLUMN finding_status TEXT DEFAULT 'UNVERIFIED'")
         except Exception as e:

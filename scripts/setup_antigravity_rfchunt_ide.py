@@ -121,10 +121,12 @@ def install_requirements(python_exe: str) -> None:
         print(f"[!] requirements.txt not found at {req_file}; skipping pip install.")
         return
     print(f"[*] Installing Python requirements from {req_file}...")
-    subprocess.check_call(
+    from engine.host_containment import silent_subprocess_run
+
+    silent_subprocess_run(
         [python_exe, "-m", "pip", "install", "-r", str(req_file), "pytest"],
         cwd=str(REPO_ROOT),
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+        check=True,
     )
 
 

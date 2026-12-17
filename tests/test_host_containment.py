@@ -549,10 +549,10 @@ def test_subprocess_silencing_audited_in_source_files():
     raptor_path = os.path.join(root_dir, "engine", "raptor_integrator.py")
     with open(raptor_path, "r", encoding="utf-8") as f:
         raptor_code = f.read()
+    assert "silent_subprocess_run" in raptor_code
     assert "CREATE_NO_WINDOW" in raptor_code and "0x08000000" in raptor_code
-    # Every subprocess.run in raptor_integrator must include creationflags and stdin
-    run_calls = re.findall(r"subprocess\.run\([^)]+\)", raptor_code, re.DOTALL)
-    assert len(run_calls) >= 4
+    # Any remaining direct subprocess.run in raptor_integrator must include creationflags and stdin
+    run_calls = re.findall(r"(?<!silent_)subprocess\.run\([^)]+\)", raptor_code, re.DOTALL)
     for call in run_calls:
         assert "creationflags" in call
         assert "stdin=subprocess.DEVNULL" in call

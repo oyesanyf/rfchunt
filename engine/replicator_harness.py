@@ -779,10 +779,12 @@ class ReplicatorDefenseHarness:
         }
 
         if reports_dir is not None:
+            from engine.sqlite_utils import atomic_write_json
+
             rdir = Path(reports_dir)
             rdir.mkdir(parents=True, exist_ok=True)
             out_path = rdir / "replicator_harness_scorecard.json"
-            out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(out_path, payload, indent=2)
             payload["scorecard_path"] = str(out_path)
 
         return payload

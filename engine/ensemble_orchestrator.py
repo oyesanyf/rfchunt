@@ -568,20 +568,16 @@ def _run_safe_subprocess(
     timeout: int = 180,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
-    cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
-    return subprocess.run(
+    return silent_subprocess_run(
         [str(a) for a in argv],
-        shell=False,
         cwd=cwd,
         env=env,
-        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
         check=False,
-        creationflags=cf,
     )
 
 
@@ -665,7 +661,9 @@ class RuntimeCapabilityProbe:
         total_ram = float(sys_res["total_ram_gb"])
         cpu_count = int(sys_res["cpu_count"])
         free_disk_gb = float(sys_res["free_disk_gb"])
-        max_workers = 2 if (free_ram < 4.0 and free_vram < 2048.0) else 4
+        from engine.concurrency_budget import resolve_inner_workers
+
+        max_workers = max(1, resolve_inner_workers(default=4, workload="native"))
 
         prov = ToolProvisioner()
         bin_names = (
@@ -7391,78 +7389,73 @@ class EnsembleOrchestrator:
                 }
 
         if tasks:
+            from engine.concurrency_budget import inner_workers_scope
+
             outer_workers = (
                 min(2, max(1, int(caps.max_scanner_workers or 2)))
                 if not allow_native
                 else max(1, int(caps.max_scanner_workers or 4))
             )
-            prev_inner_workers = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
-            if not allow_native:
-                os.environ["RFCHUNT_SCANNER_INNER_WORKERS"] = "1"
-            pool = ThreadPoolExecutor(max_workers=outer_workers, thread_name_prefix="ensemble-scan")
-            all_finished = False
-            try:
-                futs = {pool.submit(contextvars.copy_context().run, fn): tid for tid, fn in tasks.items()}
-                pending = set(futs.keys())
-                while pending:
-                    wait_timeout: float | None = None
-                    if stage1_deadline is not None:
-                        rem = stage1_deadline - time.monotonic()
-                        if rem <= 0:
+            with inner_workers_scope(1 if not allow_native else None):
+                pool = ThreadPoolExecutor(max_workers=outer_workers, thread_name_prefix="ensemble-scan")
+                all_finished = False
+                try:
+                    futs = {pool.submit(contextvars.copy_context().run, fn): tid for tid, fn in tasks.items()}
+                    pending = set(futs.keys())
+                    while pending:
+                        wait_timeout: float | None = None
+                        if stage1_deadline is not None:
+                            rem = stage1_deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            wait_timeout = rem
+                        done, pending = cf_wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
+                        if not done:
                             break
-                        wait_timeout = rem
-                    done, pending = cf_wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
-                    if not done:
-                        break
-                    for fut in done:
+                        for fut in done:
+                            tid = futs[fut]
+                            try:
+                                res = fut.result()
+                            except (
+                                ImportError,
+                                RuntimeError,
+                                ValueError,
+                                TypeError,
+                                KeyError,
+                                AttributeError,
+                                LookupError,
+                                OSError,
+                                subprocess.SubprocessError,
+                                json.JSONDecodeError,
+                                re.error,
+                            ) as exc:
+                                res = {
+                                    "tool_id": tid,
+                                    "status": "error",
+                                    "mode": "error",
+                                    "error": str(exc),
+                                    "total_findings": 0,
+                                    "findings": [],
+                                    "elapsed_sec": 0.0,
+                                }
+                            scanner_results[tid] = res
+                            for f in (res.get("findings") or []):
+                                if isinstance(f, dict):
+                                    all_findings.append(f)
+                    for fut in pending:
+                        fut.cancel()
                         tid = futs[fut]
-                        try:
-                            res = fut.result()
-                        except (
-                            ImportError,
-                            RuntimeError,
-                            ValueError,
-                            TypeError,
-                            KeyError,
-                            AttributeError,
-                            LookupError,
-                            OSError,
-                            subprocess.SubprocessError,
-                            json.JSONDecodeError,
-                            re.error,
-                        ) as exc:
-                            res = {
-                                "tool_id": tid,
-                                "status": "error",
-                                "mode": "error",
-                                "error": str(exc),
-                                "total_findings": 0,
-                                "findings": [],
-                                "elapsed_sec": 0.0,
-                            }
-                        scanner_results[tid] = res
-                        for f in (res.get("findings") or []):
-                            if isinstance(f, dict):
-                                all_findings.append(f)
-                for fut in pending:
-                    fut.cancel()
-                    tid = futs[fut]
-                    scanner_results[tid] = {
-                        "tool_id": tid,
-                        "status": "budget_exhausted_partial",
-                        "mode": "budget_exhausted",
-                        "total_findings": 0,
-                        "findings": [],
-                        "elapsed_sec": round(time.monotonic() - t0, 3),
-                    }
-                all_finished = not pending
-            finally:
-                pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
-                if not allow_native:
-                    if prev_inner_workers is None:
-                        os.environ.pop("RFCHUNT_SCANNER_INNER_WORKERS", None)
-                    else:
-                        os.environ["RFCHUNT_SCANNER_INNER_WORKERS"] = prev_inner_workers
+                        scanner_results[tid] = {
+                            "tool_id": tid,
+                            "status": "budget_exhausted_partial",
+                            "mode": "budget_exhausted",
+                            "total_findings": 0,
+                            "findings": [],
+                            "elapsed_sec": round(time.monotonic() - t0, 3),
+                        }
+                    all_finished = not pending
+                finally:
+                    pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
 
         # Stage 2 (Cross-Layer Correlators): Run ARTEX Dual-Graph, Lean 4 target obligation proofs,
         # and Dynamic STRIDE Threat Model AFTER Stage 1 so they correlate ALL findings from EVERY scanner
@@ -7733,6 +7726,8 @@ class EnsembleOrchestrator:
                 report_files[rk] = str(rv)
         if "formal_z3" in merged_statuses or "formal_lean4" in merged_statuses:
             try:
+                from engine.sqlite_utils import atomic_write_json
+
                 fv_path = self.reports_dir / "formal_verification_report.json"
                 fv_payload = {
                     "target_root": target_root,
@@ -7740,10 +7735,12 @@ class EnsembleOrchestrator:
                     "z3_smt": merged_statuses.get("formal_z3") or {"status": "disabled"},
                     "lean4": merged_statuses.get("formal_lean4") or {"status": "disabled"},
                 }
-                fv_path.write_text(json.dumps(fv_payload, indent=2), encoding="utf-8")
+                atomic_write_json(fv_path, fv_payload, indent=2)
                 report_files["formal_verification_json"] = str(fv_path)
             except (OSError, TypeError, ValueError) as exc:
                 logger.debug("Formal verification report write warning: %s", exc)
+
+        from engine.sqlite_utils import atomic_write_json
 
         # 1. Lossless JSON ledger containing 100% of every finding (all severities + ARTEX chains)
         ens_json_path = self.reports_dir / "ensemble_all_findings.json"
@@ -7767,7 +7764,7 @@ class EnsembleOrchestrator:
             "chains": preserved_chains,
             "all_findings": preserved,
         }
-        ens_json_path.write_text(json.dumps(ens_json_payload, indent=2), encoding="utf-8")
+        atomic_write_json(ens_json_path, ens_json_payload, indent=2)
         report_files["ensemble_all_findings_json"] = str(ens_json_path)
 
         # 2. Lossless SARIF 2.1.0 containing 100% of every finding (zero skips)
@@ -7781,7 +7778,7 @@ class EnsembleOrchestrator:
                 target_root=target_root,
                 findings=preserved,
             )
-            ens_sarif_path.write_text(json.dumps(sarif_doc, indent=2), encoding="utf-8")
+            atomic_write_json(ens_sarif_path, sarif_doc, indent=2)
             report_files["ensemble_sarif"] = str(ens_sarif_path)
         except (ImportError, OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
             logger.debug("Ensemble SARIF write warning: %s", exc)
@@ -8697,7 +8694,20 @@ class EnsembleOrchestrator:
                 ]
             )
 
-        skip_set = {str(s).strip().lower() for s in (skip_engines or ()) if str(s).strip()}
+        _skip_aliases = {
+            "formal_z3": "z3_formal",
+            "formal_lean4": "lean4",
+            "raptor": "raptor_semgrep",
+            "web_llm": "web_llm+atlas_stix",
+            "js_delta": "js_bundle",
+        }
+        skip_set: set[str] = set()
+        for s in (skip_engines or ()):
+            tok = str(s).strip().lower()
+            if tok:
+                skip_set.add(tok)
+                if tok in _skip_aliases:
+                    skip_set.add(_skip_aliases[tok])
         tasks: list[tuple[str, Callable[[], tuple[str, list[EngineFinding], dict[str, Any]]]]] = []
         for eng_key, fn in named_tasks:
             if eng_key.lower() in skip_set:
@@ -8712,42 +8722,17 @@ class EnsembleOrchestrator:
             tasks = []
 
         if tasks:
-            env_inner_raw = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
-            try:
-                inner_cap = int(env_inner_raw) if env_inner_raw else None
-            except ValueError:
-                inner_cap = None
-            outer_workers = min(8, len(tasks))
-            if inner_cap is not None and inner_cap >= 1:
-                outer_workers = min(outer_workers, max(1, inner_cap if inner_cap > 1 else 2))
-            prev_inner_workers = env_inner_raw
-            if embedded and prev_inner_workers is None:
-                os.environ["RFCHUNT_SCANNER_INNER_WORKERS"] = "1"
-            pool = ThreadPoolExecutor(max_workers=max(1, outer_workers), thread_name_prefix="exh-local")
-            all_finished = False
-            try:
-                fut_map = {pool.submit(fn): eng_key for eng_key, fn in tasks}
-                if deadline is None:
-                    for fut, eng_key in fut_map.items():
-                        try:
-                            eng_name, eng_findings, info = fut.result()
-                            telemetry["engines_executed"].append(eng_name)
-                            telemetry[eng_name] = info
-                            collected.extend(eng_findings)
-                        except Exception as exc:  # noqa: BLE001
-                            telemetry.setdefault("errors", []).append(f"{eng_key}: {exc}")
-                    all_finished = True
-                else:
-                    pending = set(fut_map.keys())
-                    while pending:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        done, pending = cf_wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
-                        if not done:
-                            break
-                        for fut in done:
-                            eng_key = fut_map[fut]
+            from engine.concurrency_budget import inner_workers_scope, resolve_inner_workers
+
+            inner_cap = resolve_inner_workers(default=4, workload="cpu")
+            outer_workers = min(8, len(tasks), max(1, inner_cap if inner_cap > 1 else 2))
+            with inner_workers_scope(1 if embedded else None):
+                pool = ThreadPoolExecutor(max_workers=max(1, outer_workers), thread_name_prefix="exh-local")
+                all_finished = False
+                try:
+                    fut_map = {pool.submit(contextvars.copy_context().run, fn): eng_key for eng_key, fn in tasks}
+                    if deadline is None:
+                        for fut, eng_key in fut_map.items():
                             try:
                                 eng_name, eng_findings, info = fut.result()
                                 telemetry["engines_executed"].append(eng_name)
@@ -8755,16 +8740,33 @@ class EnsembleOrchestrator:
                                 collected.extend(eng_findings)
                             except Exception as exc:  # noqa: BLE001
                                 telemetry.setdefault("errors", []).append(f"{eng_key}: {exc}")
-                    for fut in pending:
-                        fut.cancel()
-                        eng_key = fut_map[fut]
-                        telemetry["budget_exhausted"] = True
-                        telemetry[eng_key] = {"status": "budget_exhausted_partial"}
-                    all_finished = not pending
-            finally:
-                pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
-                if embedded and prev_inner_workers is None:
-                    os.environ.pop("RFCHUNT_SCANNER_INNER_WORKERS", None)
+                        all_finished = True
+                    else:
+                        pending = set(fut_map.keys())
+                        while pending:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            done, pending = cf_wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                            if not done:
+                                break
+                            for fut in done:
+                                eng_key = fut_map[fut]
+                                try:
+                                    eng_name, eng_findings, info = fut.result()
+                                    telemetry["engines_executed"].append(eng_name)
+                                    telemetry[eng_name] = info
+                                    collected.extend(eng_findings)
+                                except Exception as exc:  # noqa: BLE001
+                                    telemetry.setdefault("errors", []).append(f"{eng_key}: {exc}")
+                        for fut in pending:
+                            fut.cancel()
+                            eng_key = fut_map[fut]
+                            telemetry["budget_exhausted"] = True
+                            telemetry[eng_key] = {"status": "budget_exhausted_partial"}
+                        all_finished = not pending
+                finally:
+                    pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
 
         if eff_llm_verify and (deadline is None or (deadline - time.monotonic()) > 2.0):
             from engine.gha_llm_verifier import verify_gha_findings_with_llm
@@ -9926,9 +9928,11 @@ class EnsembleOrchestrator:
         redacted_sarif = _redact_payload(report.to_sarif())
         redacted_md = _redact_inline_tokens(render_ensemble_markdown(report))
 
-        json_path.write_text(json.dumps(redacted_report, indent=2), encoding="utf-8")
-        sarif_path.write_text(json.dumps(redacted_sarif, indent=2), encoding="utf-8")
-        md_path.write_text(redacted_md, encoding="utf-8")
+        from engine.sqlite_utils import atomic_write_json, atomic_write_text
+
+        atomic_write_json(json_path, redacted_report, indent=2)
+        atomic_write_json(sarif_path, redacted_sarif, indent=2)
+        atomic_write_text(md_path, redacted_md, encoding="utf-8")
 
         exported = {
             "json": str(json_path),

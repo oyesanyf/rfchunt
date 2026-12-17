@@ -2273,7 +2273,14 @@ class AssetGraph:
                     return node
         return None
 
-    def hydrate_from_database(self, db: Optional[Any] = None) -> Dict[str, Any]:
+    def hydrate_from_database(
+        self,
+        db: Optional[Any] = None,
+        *,
+        max_nodes: Optional[int] = 2000,
+        max_edges: Optional[int] = 5000,
+        full_hydration: bool = False,
+    ) -> Dict[str, Any]:
         """Hydrates persisted ASSET nodes/edges from `dual_graph_nodes`/`dual_graph_edges` without redundant DB writes."""
         target_db = db or self.db
         loaded = 0
@@ -2281,8 +2288,16 @@ class AssetGraph:
         if target_db is None or not hasattr(target_db, "get_dual_graph_nodes"):
             return {"assets_loaded": 0, "alias_map": alias_map}
 
+        eff_max_nodes = None if (full_hydration or max_nodes is None or int(max_nodes) <= 0) else int(max_nodes)
+        eff_max_edges = None if (full_hydration or max_edges is None or int(max_edges) <= 0) else int(max_edges)
+
         try:
-            rows = target_db.get_dual_graph_nodes(graph_type="ASSET")
+            try:
+                rows = target_db.get_dual_graph_nodes(graph_type="ASSET", limit=eff_max_nodes)
+            except TypeError:
+                rows = list(target_db.get_dual_graph_nodes(graph_type="ASSET") or [])
+                if eff_max_nodes is not None:
+                    rows = rows[:eff_max_nodes]
         except Exception as exc:
             logger.debug("AssetGraph.hydrate_from_database nodes error: %s", exc)
             return {"assets_loaded": 0, "alias_map": alias_map}
@@ -2339,7 +2354,14 @@ class AssetGraph:
             if hasattr(target_db, "get_dual_graph_edges"):
                 try:
                     existing_edges = {(e.source_id, e.target_id, e.relationship) for e in self.edges}
-                    for erow in target_db.get_dual_graph_edges():
+                    loaded_db_ids = list(alias_map.keys())
+                    try:
+                        edge_rows = target_db.get_dual_graph_edges(limit=eff_max_edges, node_ids=loaded_db_ids)
+                    except TypeError:
+                        edge_rows = list(target_db.get_dual_graph_edges() or [])
+                        if eff_max_edges is not None:
+                            edge_rows = edge_rows[:eff_max_edges]
+                    for erow in edge_rows:
                         src = alias_map.get(str(erow.get("source_id") or ""), str(erow.get("source_id") or ""))
                         tgt = alias_map.get(str(erow.get("target_id") or ""), str(erow.get("target_id") or ""))
                         rel = str(erow.get("relationship") or "").strip()
@@ -5408,6 +5430,48 @@ class DualGraphAttackEngine:
         self._primitive_to_task_id: Dict[str, str] = {}
         self._fact_meta_by_id: Dict[str, Dict[str, Any]] = {}
         self._ingested_vuln_ids: Set[str] = set()
+        self._fp_chain_cache: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+
+    def _validate_chains_once(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with self.exploration_graph._lock:
+            chain_graph_sig = tuple(
+                sorted(
+                    (
+                        nid,
+                        n.node_type,
+                        n.status,
+                        str((n.attributes or {}).get("poe_level") if (n.attributes or {}).get("poe_level") is not None else ""),
+                    )
+                    for nid, n in self.exploration_graph.nodes.items()
+                    if n.node_type in ("CONFIRMED_EXPLOIT", "MANUAL_REVIEW_LEAD", "ATTACK_CANDIDATE")
+                )
+            )
+        sig = (
+            chain_graph_sig,
+            bool(items),
+            bool(self.formal_use_native_binary),
+            str(self.reports_dir),
+        )
+        cached = self._fp_chain_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        if not items and cached is not None and cached[0][0] == chain_graph_sig and cached[0][2:] == sig[2:]:
+            prev = cached[1]
+            return {
+                "findings": [],
+                "dropped_count": 0,
+                "formal_papers_audit": dict(prev.get("formal_papers_audit") or {}),
+                "axiom_dependencies": list(prev.get("axiom_dependencies") or []),
+                "megatheorem_dependencies": list(prev.get("megatheorem_dependencies") or []),
+                "paperlib_references": list(prev.get("paperlib_references") or []),
+            }
+        res = validate_artex_chains_with_formal_papers(
+            items,
+            reports_dir=self.reports_dir,
+            use_native_binary=self.formal_use_native_binary,
+        )
+        self._fp_chain_cache = (sig, res)
+        return res
 
     def _ensure_goal_node(self) -> ExplorationNode:
         with self.exploration_graph._lock:
@@ -5841,11 +5905,20 @@ class DualGraphAttackEngine:
         except (ValueError, TypeError):
             return "1"
 
-    def ingest_from_database(self, db: Optional[Any] = None, limit_per_table: int = 100) -> Dict[str, int]:
+    def ingest_from_database(
+        self,
+        db: Optional[Any] = None,
+        limit_per_table: int = 100,
+        *,
+        max_nodes: Optional[int] = 2000,
+        max_edges: Optional[int] = 5000,
+        full_hydration: bool = False,
+    ) -> Dict[str, int]:
         """
-        Hydrates the Dual-Graph from ALL findings & persisted graph nodes in `terminator.db`
+        Hydrates the Dual-Graph from findings & persisted graph nodes in `terminator.db`
         (dual_graph_nodes/edges, mantis_findings, ai_security_findings, reproducible_vulnerabilities,
-        evaluations, anomalies, cascade_hypotheses).
+        evaluations, anomalies, cascade_hypotheses), bounded by `max_nodes` / `max_edges`
+        unless `full_hydration=True`.
         """
         target_db = db or self.db
         counts: Dict[str, int] = {
@@ -5861,17 +5934,29 @@ class DualGraphAttackEngine:
         if target_db is None:
             return counts
 
+        eff_max_nodes = None if (full_hydration or max_nodes is None or int(max_nodes) <= 0) else int(max_nodes)
+
         # 0. Hydrate persisted ASSET nodes & edges from dual_graph_nodes / dual_graph_edges
-        asset_res = self.asset_graph.hydrate_from_database(target_db)
+        asset_res = self.asset_graph.hydrate_from_database(
+            target_db,
+            max_nodes=max_nodes,
+            max_edges=max_edges,
+            full_hydration=full_hydration,
+        )
         self._last_hydrated_assets_count = int(asset_res.get("assets_loaded", 0) or 0)
         alias_map: Dict[str, str] = dict(asset_res.get("alias_map") or {})
 
-        # Pre-scan persisted & in-memory EXPLORATION primitive signatures so Steps 1-3 never
-        # re-ingest SQLite finding rows that were already persisted into dual_graph_nodes.
+        # Pre-scan persisted & in-memory EXPLORATION primitive signatures once (single pass)
+        # so Steps 1-3 never re-ingest SQLite finding rows and Step 4 reuses decoded rows.
         exp_rows: List[Dict[str, Any]] = []
         if hasattr(target_db, "get_dual_graph_nodes"):
             try:
-                exp_rows = list(target_db.get_dual_graph_nodes(graph_type="EXPLORATION") or [])
+                try:
+                    exp_rows = list(target_db.get_dual_graph_nodes(graph_type="EXPLORATION", limit=eff_max_nodes) or [])
+                except TypeError:
+                    exp_rows = list(target_db.get_dual_graph_nodes(graph_type="EXPLORATION") or [])
+                    if eff_max_nodes is not None:
+                        exp_rows = exp_rows[:eff_max_nodes]
             except Exception as exc:
                 logger.debug("ingest_from_database pre-scan dual_graph_nodes error: %s", exc)
                 exp_rows = []
@@ -5890,20 +5975,24 @@ class DualGraphAttackEngine:
                             str(n_attrs.get("title") or n.label or ""),
                         )
                     )
+        parsed_exp_primitives: List[Tuple[str, str, str, Dict[str, Any], str, Tuple[str, str, str, str, str]]] = []
         for erow in exp_rows:
             ntype = str(erow.get("node_type") or "").strip()
             if ntype not in ("FINDING_PRIMITIVE", "WIRE_PRIMITIVE"):
                 continue
             attrs = dict(erow.get("attributes") or {})
-            known_primitive_sigs.add(
-                (
-                    str(attrs.get("scanner") or ""),
-                    str(attrs.get("rule_id") or ""),
-                    str(attrs.get("file_path") or ""),
-                    self._attr_line_number(attrs),
-                    str(attrs.get("title") or erow.get("label") or ""),
-                )
+            scanner_n = str(attrs.get("scanner") or "")
+            sig = (
+                scanner_n,
+                str(attrs.get("rule_id") or ""),
+                str(attrs.get("file_path") or ""),
+                self._attr_line_number(attrs),
+                str(attrs.get("title") or erow.get("label") or ""),
             )
+            known_primitive_sigs.add(sig)
+            nid = str(erow.get("node_id") or "").strip()
+            if nid:
+                parsed_exp_primitives.append((nid, ntype, str(erow.get("label") or ""), attrs, scanner_n, sig))
 
         # 1. Mantis findings
         if hasattr(target_db, "get_mantis_findings"):
@@ -6093,7 +6182,12 @@ class DualGraphAttackEngine:
                 db_anchors: Dict[str, List[str]] = {}
                 if hasattr(target_db, "get_exploration_anchors"):
                     try:
-                        for arow in target_db.get_exploration_anchors():
+                        eff_task = self.task_id if getattr(self, "task_id", None) else None
+                        try:
+                            anchor_rows = target_db.get_exploration_anchors(task_id=eff_task, limit=eff_max_nodes)
+                        except TypeError:
+                            anchor_rows = target_db.get_exploration_anchors()
+                        for arow in anchor_rows:
                             nid_a = str(arow.get("node_id") or "")
                             aid_a = str(arow.get("asset_id") or "")
                             if nid_a and aid_a:
@@ -6128,22 +6222,7 @@ class DualGraphAttackEngine:
                 ip_ports = self.asset_graph.find_endpoints_by_type("IP_PORT")
                 domains = self.asset_graph.find_endpoints_by_type("DOMAIN")
 
-                for erow in exp_rows:
-                    ntype = str(erow.get("node_type") or "").strip()
-                    if ntype not in ("FINDING_PRIMITIVE", "WIRE_PRIMITIVE"):
-                        continue
-                    nid = str(erow.get("node_id") or "").strip()
-                    if not nid:
-                        continue
-                    attrs = dict(erow.get("attributes") or {})
-                    scanner_n = str(attrs.get("scanner") or "")
-                    sig = (
-                        scanner_n,
-                        str(attrs.get("rule_id") or ""),
-                        str(attrs.get("file_path") or ""),
-                        self._attr_line_number(attrs),
-                        str(attrs.get("title") or erow.get("label") or ""),
-                    )
+                for nid, ntype, row_label, attrs, scanner_n, sig in parsed_exp_primitives:
                     if scanner_n in table_scanners and sig in seen_table_sigs:
                         continue
 
@@ -6184,7 +6263,7 @@ class DualGraphAttackEngine:
                         exp_node = ExplorationNode(
                             node_id=nid,
                             node_type=ntype,
-                            label=str(erow.get("label") or nid),
+                            label=(row_label or nid),
                             status=status_val,
                             anchored_asset_id=anchor_id,
                             attributes=attrs,
@@ -6994,17 +7073,8 @@ class DualGraphAttackEngine:
         """
         ledger = AssetCoverageLedger(self.asset_graph, self.exploration_graph).compute()
         try:
-            with self.exploration_graph._lock:
-                chain_nodes = [
-                    {"chain_id": n.node_id, "label": n.label, **n.attributes}
-                    for n in self.exploration_graph.nodes.values()
-                    if n.node_type in ("CONFIRMED_EXPLOIT", "MANUAL_REVIEW_LEAD", "ATTACK_CANDIDATE")
-                ]
-            fp_out = validate_artex_chains_with_formal_papers(
-                chain_nodes,
-                reports_dir=self.reports_dir,
-                use_native_binary=self.formal_use_native_binary,
-            )
+            sarif_items = self.export_attack_chains_to_sarif_findings()
+            fp_out = self._validate_chains_once(sarif_items)
             fp_audit = fp_out.get("formal_papers_audit") or {}
             ledger["formal_papers_coverage"] = {
                 "catalog_domains_total": int(fp_audit.get("catalog_domains_total") or 0),
@@ -7206,11 +7276,7 @@ class DualGraphAttackEngine:
         fp_cycle_axioms: List[str] = []
         try:
             chain_items = self.export_attack_chains_to_sarif_findings()
-            fp_cycle = validate_artex_chains_with_formal_papers(
-                chain_items,
-                reports_dir=self.reports_dir,
-                use_native_binary=self.formal_use_native_binary,
-            )
+            fp_cycle = self._validate_chains_once(chain_items)
             fp_cycle_audit = dict(fp_cycle.get("formal_papers_audit") or {})
             fp_cycle_axioms = list(fp_cycle.get("axiom_dependencies") or [])
         except Exception:
@@ -7309,20 +7375,16 @@ class DualGraphAttackEngine:
             todo_list = [s.to_dict() for s in sorted(list(self.todolist.steps.values()), key=lambda x: (x.chain_id, x.step_order))]
         with self.trace_store._lock:
             traces_list = [t.to_dict() for t in list(self.trace_store.traces.values())]
-        coverage = self.compute_coverage_ledger()
         fp_report_audit: Dict[str, Any] = {}
         fp_report_axioms: List[str] = []
         try:
             chain_sarif = self.export_attack_chains_to_sarif_findings()
-            fp_rep = validate_artex_chains_with_formal_papers(
-                chain_sarif,
-                reports_dir=self.reports_dir,
-                use_native_binary=self.formal_use_native_binary,
-            )
+            fp_rep = self._validate_chains_once(chain_sarif)
             fp_report_audit = dict(fp_rep.get("formal_papers_audit") or {})
             fp_report_axioms = list(fp_rep.get("axiom_dependencies") or [])
         except Exception:
             pass
+        coverage = self.compute_coverage_ledger()
 
         # 1. JSON Report
         json_data = {
@@ -7352,7 +7414,9 @@ class DualGraphAttackEngine:
             "budget": self.budget_ledger.snapshot(),
             "noise_governor": self.noise_governor.get_stats(),
         }
-        json_file.write_text(json.dumps(json_data, indent=2), encoding="utf-8")
+        from engine.sqlite_utils import atomic_write_json, atomic_write_text
+
+        atomic_write_json(json_file, json_data, indent=2)
 
         # 2. Text Summary Report
         lines = [
@@ -7381,7 +7445,7 @@ class DualGraphAttackEngine:
                 lines.append(f"      Evidence: {e['attributes']['evidence']}")
 
         lines.append("=" * 74)
-        summary_file.write_text("\n".join(lines), encoding="utf-8")
+        atomic_write_text(summary_file, "\n".join(lines), encoding="utf-8")
 
         return {
             "json": str(json_file),
@@ -7516,11 +7580,7 @@ class DualGraphAttackEngine:
             )
             findings.append(finding)
         try:
-            validated = validate_artex_chains_with_formal_papers(
-                findings,
-                reports_dir=self.reports_dir,
-                use_native_binary=self.formal_use_native_binary,
-            )
-            return list(validated.get("findings") or findings)
+            validated = self._validate_chains_once(findings)
+            return [dict(item) for item in (validated.get("findings") or findings)]
         except Exception:
             return findings

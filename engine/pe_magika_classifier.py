@@ -3949,9 +3949,15 @@ def audit_pe_dotnet_target(
     findings: List[Dict[str, Any]] = []
 
     if candidates:
-        cpu_hw = os.cpu_count() or 4
-        default_workers = min(len(candidates), max(4, min(32, cpu_hw * 2)))
-        workers = max_workers if (max_workers is not None and max_workers > 0) else default_workers
+        from engine.concurrency_budget import resolve_inner_workers
+
+        _budget_workers = resolve_inner_workers(default=max_workers or 4, workload="io")
+        _requested_workers = (
+            min(int(max_workers), _budget_workers)
+            if (max_workers is not None and max_workers > 0)
+            else _budget_workers
+        )
+        workers = max(1, min(len(candidates), _requested_workers))
         results_list: List[Dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [

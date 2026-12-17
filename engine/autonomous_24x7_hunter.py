@@ -1639,10 +1639,10 @@ class Autonomous24x7StateStore:
         self._lock = threading.RLock()
 
     def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        from engine.sqlite_utils import open_sqlite_wal
+
+        conn = open_sqlite_wal(self.db_path, timeout=30.0, busy_timeout_ms=30000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         self._init_schema(conn)
         return conn
 

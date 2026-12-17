@@ -43,20 +43,36 @@ logger = logging.getLogger("rfchunt.host_containment")
 # =============================================================================
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+CREATE_NEW_CONSOLE: int = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+STARTF_USESHOWWINDOW: int = getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+SW_HIDE: int = getattr(subprocess, "SW_HIDE", 0)
 
 
 def get_silent_subprocess_kwargs(**overrides) -> Dict[str, Any]:
     """
     Returns standard subprocess keyword arguments guaranteed to suppress console
-    popups on Windows (CREATE_NO_WINDOW) and prevent hanging standard input (DEVNULL).
-    Any user-supplied overrides take precedence.
+    popups on Windows (CREATE_NO_WINDOW + STARTUPINFO SW_HIDE), disable shell=True
+    by default, and prevent hanging standard input (stdin=DEVNULL).
+    User-supplied overrides are respected except that Windows console-suppression
+    flags and hidden STARTUPINFO cannot be stripped.
     """
     kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
+        "shell": False,
     }
-    if sys.platform == "win32" or os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW
     kwargs.update(overrides)
+    if sys.platform == "win32" or os.name == "nt":
+        cf = int(kwargs.get("creationflags") or 0)
+        cf &= ~CREATE_NEW_CONSOLE
+        kwargs["creationflags"] = cf | CREATE_NO_WINDOW
+        si = kwargs.get("startupinfo")
+        startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+        if si is None and startupinfo_cls is not None:
+            si = startupinfo_cls()
+        if si is not None:
+            si.dwFlags = int(getattr(si, "dwFlags", 0) or 0) | STARTF_USESHOWWINDOW
+            si.wShowWindow = SW_HIDE
+            kwargs["startupinfo"] = si
     return kwargs
 
 

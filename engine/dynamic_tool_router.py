@@ -265,17 +265,16 @@ def _detect_local_git_diff(target_path: str) -> bool:
         tp = Path(target_path)
         if not (tp / ".git").exists():
             return False
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             ["git", "-C", str(tp), "status", "--porcelain"],
-            shell=False,
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=3,
             check=False,
-            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         return proc.returncode == 0 and bool(proc.stdout.strip())
     except Exception:

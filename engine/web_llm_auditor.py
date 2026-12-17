@@ -376,7 +376,15 @@ def audit_web_llm_repository(target_dir: str | Path, max_workers: Optional[int] 
                     candidates.append(p)
 
     report.files_scanned = len(candidates)
-    workers = max_workers or min(16, max(2, (os.cpu_count() or 4)))
+    from engine.concurrency_budget import resolve_inner_workers
+
+    _budget_workers = resolve_inner_workers(default=max_workers or 4, workload="io")
+    workers = max(
+        1,
+        min(int(max_workers), _budget_workers)
+        if (max_workers is not None and max_workers > 0)
+        else _budget_workers,
+    )
 
     if candidates:
         with ThreadPoolExecutor(max_workers=workers) as pool:

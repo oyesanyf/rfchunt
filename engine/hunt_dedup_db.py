@@ -307,21 +307,10 @@ class HuntDedupDB:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        from engine.sqlite_utils import open_sqlite_wal
+
+        conn = open_sqlite_wal(self.db_path, timeout=30.0, busy_timeout_ms=30000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=15000;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        for attempt in range(6):
-            try:
-                row = conn.execute("PRAGMA journal_mode;").fetchone()
-                if row is None or str(row[0]).lower() != "wal":
-                    conn.execute("PRAGMA journal_mode=WAL;")
-                break
-            except sqlite3.OperationalError as exc:
-                if ("locked" in str(exc).lower() or "busy" in str(exc).lower()) and attempt < 5:
-                    time.sleep(0.02 * (2 ** attempt))
-                    continue
-                raise
         return conn
 
     def _init_schema(self) -> None:

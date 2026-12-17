@@ -586,11 +586,10 @@ class ProgramEligibilityDB:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        from engine.sqlite_utils import open_sqlite_wal
+
+        conn = open_sqlite_wal(self.db_path, timeout=30.0, busy_timeout_ms=30000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=10000;")
         return conn
 
     def _init_schema(self) -> None:

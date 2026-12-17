@@ -1771,7 +1771,9 @@ class ArxivSecurityBridge:
         all_findings: List[ResearchSecurityFinding] = []
 
         if files:
-            max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+            from engine.concurrency_budget import resolve_inner_workers
+
+            max_workers = max(1, resolve_inner_workers(default=4, workload="io"))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [
                     pool.submit(self._scan_single_file, f, target, enabled_domains)

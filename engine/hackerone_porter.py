@@ -6455,10 +6455,10 @@ class HackerOneTicketStore:
         self.db_path = Path(db_path).resolve(strict=False)
 
     def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        from engine.sqlite_utils import open_sqlite_wal
+
+        conn = open_sqlite_wal(self.db_path, timeout=30.0, busy_timeout_ms=30000)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         self._init_schema(conn)
         return conn
@@ -8029,15 +8029,15 @@ class HackerOneAutonomousRunner:
         safe_url = validate_source_repo_url(repo_url)
         repo_slug = safe_url.rstrip("/").split("/")[-1]
         clone_dir = dst_dir / re.sub(r"[^A-Za-z0-9._-]+", "_", repo_slug)
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             ["git", "clone", "--depth", "1", "--no-tags", safe_url, str(clone_dir)],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=120,
-            shell=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             raise RuntimeError(f"git clone failed for {safe_url}: {(proc.stderr or proc.stdout)[:300]}")

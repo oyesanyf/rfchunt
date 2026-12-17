@@ -619,7 +619,9 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
             tmp_py = Path(tmpdir) / "generated_module.py"
             tmp_py.write_text(source_code, encoding="utf-8")
             try:
-                proc = subprocess.run(
+                from engine.host_containment import silent_subprocess_run
+
+                proc = silent_subprocess_run(
                     [
                         sys.executable,
                         "-m",
@@ -756,7 +758,9 @@ def run_mypy_type_checker(
         cache_dir = tmp_root / "mypy_cache"
         src_file.write_text(source_code, encoding="utf-8")
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 [
                     sys.executable,
                     "-m",
@@ -880,7 +884,9 @@ def run_generated_code_pytest(
         basetemp = tmp_root / "basetemp"
         test_file.write_text(source_code, encoding="utf-8")
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 [
                     sys.executable,
                     "-m",
@@ -1199,7 +1205,9 @@ def run_property_based_fuzzing_and_benchmark(
         cand_file.write_text(source_code, encoding="utf-8")
         runner_file.write_text(_SUBPROCESS_FUZZ_AND_BENCH_HARNESS, encoding="utf-8")
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 [
                     sys.executable,
                     str(runner_file),

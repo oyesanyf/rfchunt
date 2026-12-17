@@ -149,13 +149,13 @@ class CiscoDefenseBridge:
             cmd.extend(["--analyzers", ",".join(active_analyzers)])
             cmd.extend(["--format", "raw"])
 
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,
-                shell=False,
-                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
 
             stdout = (proc.stdout or "").strip()
@@ -236,13 +236,13 @@ class CiscoDefenseBridge:
             cmd.append("--use-llm")
 
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,
-                shell=False,
-                creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
 
             stdout = (proc.stdout or "").strip()

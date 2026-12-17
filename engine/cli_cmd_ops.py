@@ -398,7 +398,9 @@ def cmd_vulns(args):
         print(f"[-] Database {db_path} does not exist.")
         return
 
-    con = sqlite3.connect(db_path)
+    from engine.sqlite_utils import open_sqlite_wal
+
+    con = open_sqlite_wal(db_path, timeout=30.0, busy_timeout_ms=30000)
     try:
         cur = con.cursor()
 

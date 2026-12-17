@@ -1216,7 +1216,15 @@ def run_trust_boundary_review(
 
     all_findings: List[TrustBoundaryFinding] = []
     if ranked:
-        workers = max(1, min(int(max_workers or min(8, (os.cpu_count() or 4) * 2)), len(ranked)))
+        from engine.concurrency_budget import resolve_inner_workers
+
+        _budget_workers = resolve_inner_workers(default=max_workers or 4, workload="io")
+        _requested_workers = (
+            min(int(max_workers), _budget_workers)
+            if (max_workers is not None and max_workers > 0)
+            else _budget_workers
+        )
+        workers = max(1, min(_requested_workers, len(ranked)))
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(_audit_single_trust_file, fp, cat, root) for fp, cat, _ in ranked]
             for fut in concurrent.futures.as_completed(futs):
@@ -1747,11 +1755,13 @@ upstream.close();
 console.log(JSON.stringify({{ status: 'completed', target: `127.0.0.1:${{pPort}}`, results }}));
 process.exit(0);
 """
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    from engine.host_containment import silent_subprocess_run
+
     scrubbed_env = build_scrubbed_enterprise_env()
     with tempfile.TemporaryDirectory(prefix="rfchunt_node_sandbox_") as isolated_cwd:
-        proc = subprocess.run(
+        proc = silent_subprocess_run(
             [node_exe, "--input-type=module", "-"],
+            stdin=None,
             input=script,
             cwd=isolated_cwd,
             env=scrubbed_env,
@@ -1760,8 +1770,6 @@ process.exit(0);
             encoding="utf-8",
             errors="replace",
             timeout=timeout_sec,
-            shell=False,
-            creationflags=creationflags,
             check=False,
         )
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -2022,15 +2030,14 @@ def run_live_proxy_fuzz(
             )
             isolated_tmp_dir = tempfile.TemporaryDirectory(prefix="rfchunt_proxy_cwd_")
             exec_cwd = str(root) if effective_allow_repo_exec else isolated_tmp_dir.name
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            spawned_proc = subprocess.Popen(
+            from engine.host_containment import silent_subprocess_popen
+
+            spawned_proc = silent_subprocess_popen(
                 argv,
                 cwd=exec_cwd,
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                shell=False,
-                creationflags=creationflags,
             )
             if not _wait_for_loopback_port("127.0.0.1", active_port, timeout_sec=8.0):
                 return {

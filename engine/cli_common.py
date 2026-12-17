@@ -397,6 +397,18 @@ def _collect_ensemble_disabled_tools(args: Any) -> List[str]:
             disabled.append(tid)
     if getattr(args, "enable_droid_llm_hunter", None) is False and "droid_llm_hunter" not in disabled:
         disabled.append("droid_llm_hunter")
+    for raw_attr in ("disabled_tools", "skip_engines"):
+        raw_val = getattr(args, raw_attr, None)
+        if isinstance(raw_val, str) and raw_val.strip():
+            for tok in raw_val.split(","):
+                t_clean = tok.strip().lower()
+                if t_clean and t_clean not in disabled:
+                    disabled.append(t_clean)
+        elif isinstance(raw_val, (list, tuple, set)):
+            for tok in raw_val:
+                t_clean = str(tok or "").strip().lower()
+                if t_clean and t_clean not in disabled:
+                    disabled.append(t_clean)
     return disabled
 
 __all__ = [

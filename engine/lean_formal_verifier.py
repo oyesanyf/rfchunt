@@ -3003,19 +3003,19 @@ def verify_draft_quality_with_lean4(
             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
         }
 
+    from engine.host_containment import get_silent_subprocess_kwargs
+
     lean_src = _render_draft_candidate_lean(facts)
-    run_kwargs: Dict[str, Any] = {
-        "cwd": str(root),
-        "input": lean_src,
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout_seconds,
-        "shell": False,
-    }
-    if os.name == "nt":
-        run_kwargs["creationflags"] = CREATE_NO_WINDOW
+    run_kwargs = get_silent_subprocess_kwargs(
+        stdin=None,
+        cwd=str(root),
+        input=lean_src,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_seconds,
+    )
 
     try:
         proc = subprocess.run([lake_bin, "env", "lean", "--stdin"], **run_kwargs)

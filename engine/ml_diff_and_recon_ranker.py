@@ -1406,7 +1406,14 @@ class JSBundleDeltaMonitor:
         self.db_path = str(resolved)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        from engine.sqlite_utils import open_sqlite_wal
+
+        self._conn = open_sqlite_wal(
+            self.db_path,
+            timeout=30.0,
+            busy_timeout_ms=30000,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 

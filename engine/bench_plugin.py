@@ -1352,12 +1352,9 @@ def run_roguebench_cli(
     if extra_env:
         run_env.update(extra_env)
 
-    run_kwargs: Dict[str, Any] = {"check": True, "env": run_env, "shell": False}
-    if sys.platform == "win32":
-        c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if c_flags:
-            run_kwargs["creationflags"] = c_flags
-    subprocess.run(cmd, **run_kwargs)
+    from engine.host_containment import silent_subprocess_run
+
+    silent_subprocess_run(cmd, check=True, env=run_env)
     return report_file
 
 

@@ -405,6 +405,7 @@ def scan_secrets_with_trufflehog(
     no_external_scanners: bool = False,
     only_verified: bool = False,
     target_files: Sequence[Path | str] | None = None,
+    cached_files: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Scans `repo_path` (or strictly `target_files` when supplied for fast `<72h` diff scanning)
@@ -430,9 +431,10 @@ def scan_secrets_with_trufflehog(
         return []
 
     targets: list[Path] = []
-    if target_files is not None:
+    eff_file_list = target_files if target_files is not None else cached_files
+    if eff_file_list is not None:
         seen_paths: set[Path] = set()
-        for raw_f in target_files:
+        for raw_f in eff_file_list:
             cand = Path(raw_f)
             cand = (root / cand).resolve() if not cand.is_absolute() else cand.resolve()
             try:
@@ -455,7 +457,9 @@ def scan_secrets_with_trufflehog(
     if not targets:
         return []
 
-    max_workers = min(8, max(2, os.cpu_count() or 4))
+    from engine.concurrency_budget import resolve_inner_workers
+
+    max_workers = max(1, resolve_inner_workers(default=4, workload="io"))
     findings: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for file_hits in pool.map(lambda p: _scan_file_offline(root, p), targets):

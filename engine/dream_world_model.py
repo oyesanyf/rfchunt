@@ -225,7 +225,9 @@ class ProtocolWorldModel:
             p = Path(str(db_path))
             if not p.exists():
                 return 0
-            conn = sqlite3.connect(str(p))
+            from engine.sqlite_utils import open_sqlite_wal
+
+            conn = open_sqlite_wal(p, timeout=30.0, busy_timeout_ms=30000)
             conn.row_factory = sqlite3.Row
             owns_conn = True
         elif isinstance(db_path, sqlite3.Connection):

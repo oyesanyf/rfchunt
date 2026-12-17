@@ -879,14 +879,14 @@ def maybe_start_modelfusion_server(
     if db_path.is_file():
         cmd.extend(["--db-path", str(db_path)])
 
-    creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW on Windows
     try:
-        subprocess.Popen(
+        from engine.host_containment import silent_subprocess_popen
+
+        silent_subprocess_popen(
             cmd,
             cwd=str(cli_path.parent),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
         )
     except OSError as exc:
         return {"started": False, "reachable": False, "endpoint": endpoint, "note": f"spawn_failed:{exc}"}

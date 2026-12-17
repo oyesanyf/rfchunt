@@ -848,8 +848,9 @@ def probe_runtime_free_memory(*, check_gpu: Optional[bool] = None) -> RuntimeMem
         nv_smi = shutil.which("nvidia-smi")
         if nv_smi:
             try:
-                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                proc = subprocess.run(
+                from engine.host_containment import silent_subprocess_run
+
+                proc = silent_subprocess_run(
                     [nv_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                     capture_output=True,
                     text=True,
@@ -857,8 +858,6 @@ def probe_runtime_free_memory(*, check_gpu: Optional[bool] = None) -> RuntimeMem
                     errors="replace",
                     timeout=0.4,
                     check=False,
-                    shell=False,
-                    creationflags=creation_flags,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     vals: List[float] = []

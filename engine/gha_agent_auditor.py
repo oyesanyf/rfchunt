@@ -260,7 +260,15 @@ def audit_gha_agent_repository(
             if p.suffix.lower() in _EXTS:
                 candidates.append(p)
 
-    workers = max_workers or min(16, max(2, os.cpu_count() or 4))
+    from engine.concurrency_budget import resolve_inner_workers
+
+    _budget_workers = resolve_inner_workers(default=max_workers or 4, workload="io")
+    workers = max(
+        1,
+        min(int(max_workers), _budget_workers)
+        if (max_workers is not None and max_workers > 0)
+        else _budget_workers,
+    )
     all_findings: List[GhaAgentFinding] = []
     if candidates:
         with ThreadPoolExecutor(max_workers=workers) as pool:

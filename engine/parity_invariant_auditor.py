@@ -545,10 +545,15 @@ def _collect_repo_files(repo_root: Path, include_noise: bool) -> list[tuple[str,
     return files
 
 
+_PARITY_FUNC_CACHE: dict[tuple[str, int, int], list[_ExtractedFunction]] = {}
+_PARITY_FUNC_CACHE_MAX = 1024
+
+
 def audit_parity_and_invariants(
     repo_path: Path | str,
     *,
     target_files: Sequence[str] | None = None,
+    cached_files: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Scans `repo_path` for:
@@ -577,7 +582,25 @@ def audit_parity_and_invariants(
                 pass
             norm_targets.add(tf_str.replace("\\", "/").lstrip("./"))
 
-    candidates = _collect_repo_files(root, include_noise=bool(norm_targets))
+    include_noise = bool(norm_targets)
+    if cached_files is not None:
+        candidates: list[tuple[str, Path]] = []
+        resolved_root = root.resolve()
+        for cf in cached_files:
+            p = Path(cf)
+            fpath = (root / p).resolve() if not p.is_absolute() else p.resolve()
+            if fpath.suffix.lower() not in _SUPPORTED_EXTS:
+                continue
+            try:
+                rel = fpath.relative_to(resolved_root).as_posix()
+                if not include_noise and is_non_production_noise(rel):
+                    continue
+                if fpath.is_file() and fpath.stat().st_size <= _MAX_FILE_BYTES:
+                    candidates.append((rel, fpath))
+            except (OSError, ValueError):
+                continue
+    else:
+        candidates = _collect_repo_files(root, include_noise=include_noise)
     if not candidates:
         return []
 
@@ -586,12 +609,23 @@ def audit_parity_and_invariants(
         if is_non_production_noise(rel) and (not norm_targets or rel not in norm_targets):
             return []
         try:
+            st = fpath.stat()
+            cache_k = (str(fpath), st.st_mtime_ns, st.st_size)
+            cached = _PARITY_FUNC_CACHE.get(cache_k)
+            if cached is not None:
+                return cached
             text = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return []
-        return _extract_functions_from_file(rel, text)
+        extracted = _extract_functions_from_file(rel, text)
+        if len(_PARITY_FUNC_CACHE) >= _PARITY_FUNC_CACHE_MAX:
+            _PARITY_FUNC_CACHE.clear()
+        _PARITY_FUNC_CACHE[cache_k] = extracted
+        return extracted
 
-    max_workers = min(8, max(2, os.cpu_count() or 4))
+    from engine.concurrency_budget import resolve_inner_workers
+
+    max_workers = max(1, resolve_inner_workers(default=4, workload="io"))
     all_funcs: list[_ExtractedFunction] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for fn_list in pool.map(_scan_one, candidates):

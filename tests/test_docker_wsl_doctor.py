@@ -60,7 +60,7 @@ def _setup_fake_docker_tree(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
 
 
 def test_docker_doctor_module_has_zero_gui_imports_and_no_shell_true():
-    src = Path(r"d:\harfile\rfchunt\engine\docker_wsl_doctor.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parent.parent / "engine" / "docker_wsl_doctor.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     forbidden = {"tkinter", "PyQt5", "PyQt6", "PySide6", "wx", "webbrowser"}
     for node in ast.walk(tree):

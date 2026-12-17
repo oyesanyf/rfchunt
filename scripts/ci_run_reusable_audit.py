@@ -382,12 +382,12 @@ def main() -> int:
         depth=depth,
     )
     print(f"[rfchunt-ci] Executing: {' '.join(argv)}", flush=True)
-    proc = subprocess.run(
+    from engine.host_containment import silent_subprocess_run
+
+    proc = silent_subprocess_run(
         argv,
         cwd=str(rfchunt_root),
-        shell=False,
         check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
     )
     if proc.returncode != 0:
         print(f"[rfchunt-ci] RFCHunt CLI exited with code {proc.returncode}", file=sys.stderr, flush=True)

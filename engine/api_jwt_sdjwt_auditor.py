@@ -2257,6 +2257,7 @@ def audit_api_and_jwt(
     max_rps: float = 2.0,
     target_hosts: Sequence[str] | None = None,
     target_files: Sequence[Path | str] | None = None,
+    cached_files: Sequence[Path | str] | None = None,
     researcher_handle: str | None = None,
 ) -> list[dict[str, Any]]:
     """
@@ -2272,9 +2273,10 @@ def audit_api_and_jwt(
 
     code_targets: list[Path] = []
     spec_targets: list[Path] = []
-    if target_files is not None:
+    eff_file_list = target_files if target_files is not None else cached_files
+    if eff_file_list is not None:
         seen_paths: set[Path] = set()
-        for raw_f in target_files:
+        for raw_f in eff_file_list:
             cand = Path(raw_f)
             cand = (root / cand).resolve() if not cand.is_absolute() else cand.resolve()
             try:
@@ -2314,7 +2316,9 @@ def audit_api_and_jwt(
             return _audit_openapi_spec(rel, text)
         return _audit_code_file(rel, text)
 
-    max_workers = min(8, max(2, os.cpu_count() or 4))
+    from engine.concurrency_budget import resolve_inner_workers
+
+    max_workers = max(1, resolve_inner_workers(default=4, workload="io"))
     findings: list[dict[str, Any]] = []
     if code_targets or spec_targets:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:

@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 class Database:
@@ -31,12 +31,22 @@ class Database:
         self._batch_depth = 0
         use_uri = self._raw_db_path.startswith("file:")
         connect_target = self._raw_db_path if (self._raw_db_path in ("", ":memory:") or use_uri) else str(self.db_path)
-        self.conn = sqlite3.connect(
-            connect_target,
-            timeout=timeout,
-            check_same_thread=False,
-            uri=use_uri,
-        )
+        if not use_uri and not self._is_memory_db():
+            from engine.sqlite_utils import open_sqlite_wal
+
+            self.conn = open_sqlite_wal(
+                connect_target,
+                timeout=timeout,
+                busy_timeout_ms=30000,
+                check_same_thread=False,
+            )
+        else:
+            self.conn = sqlite3.connect(
+                connect_target,
+                timeout=timeout,
+                check_same_thread=False,
+                uri=use_uri,
+            )
         self.conn.row_factory = sqlite3.Row
         self._configure_pragmas()
         self._init_schema()
@@ -734,6 +744,26 @@ class Database:
                 self.conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_todolist_task_chain "
                     "ON planner_todolist(task_id, chain_id, step_order)"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dual_graph_nodes_graph_type "
+                    "ON dual_graph_nodes(graph_type)"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dual_graph_edges_src_dst "
+                    "ON dual_graph_edges(source_id, target_id)"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_exploration_anchors_task_id "
+                    "ON exploration_anchors(task_id)"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_exploration_anchors_asset_id "
+                    "ON exploration_anchors(asset_id)"
+                )
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_attack_chains_task_created "
+                    "ON attack_chains(task_id, created_at)"
                 )
                 self.conn.commit()
             except Exception:
@@ -1615,28 +1645,130 @@ class Database:
                     (source_id, target_id, relationship, attrs_json),
                 )
 
-    def get_dual_graph_nodes(self, graph_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Retrieves Dual-Graph nodes, optionally filtered by graph_type ('ASSET' or 'EXPLORATION')."""
+    def get_dual_graph_nodes(
+        self,
+        graph_type: Optional[str] = None,
+        *,
+        limit: Optional[int] = None,
+        task_id: Optional[str] = None,
+        node_ids: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieves Dual-Graph nodes, optionally bounded by graph_type, task_id, node_ids, or limit."""
+        if node_ids is not None:
+            unique_ids = list(dict.fromkeys(str(nid) for nid in node_ids if str(nid)))
+            if not unique_ids:
+                return []
+        else:
+            unique_ids = None
+
+        base_clauses: List[str] = []
+        base_params: List[Any] = []
+        if graph_type:
+            base_clauses.append("graph_type = ?")
+            base_params.append(graph_type)
+        if task_id:
+            base_clauses.append(
+                "(EXISTS (SELECT 1 FROM exploration_anchors ea WHERE ea.node_id = dual_graph_nodes.node_id AND ea.task_id = ?) "
+                "OR json_extract(attributes_json, '$.task_id') = ?)"
+            )
+            base_params.extend([task_id, task_id])
+
+        eff_limit = int(limit) if (limit is not None and int(limit) > 0) else None
         with self._lock:
             cur = self.conn.cursor()
-            if graph_type:
-                cur.execute("SELECT * FROM dual_graph_nodes WHERE graph_type = ?", (graph_type,))
+            rows: List[sqlite3.Row] = []
+            if unique_ids is not None:
+                chunk_size = 500
+                for start in range(0, len(unique_ids), chunk_size):
+                    chunk = unique_ids[start : start + chunk_size]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    clauses = [*base_clauses, f"node_id IN ({placeholders})"]
+                    params = [*base_params, *chunk]
+                    where_sql = f"WHERE {' AND '.join(clauses)}"
+                    if eff_limit is not None:
+                        rem = eff_limit - len(rows)
+                        if rem <= 0:
+                            break
+                        cur.execute(
+                            f"SELECT * FROM dual_graph_nodes {where_sql} ORDER BY rowid DESC LIMIT ?",
+                            (*params, rem),
+                        )
+                    else:
+                        cur.execute(f"SELECT * FROM dual_graph_nodes {where_sql}", tuple(params))
+                    rows.extend(cur.fetchall())
             else:
-                cur.execute("SELECT * FROM dual_graph_nodes")
+                where_sql = f"WHERE {' AND '.join(base_clauses)}" if base_clauses else ""
+                if eff_limit is not None:
+                    cur.execute(
+                        f"SELECT * FROM dual_graph_nodes {where_sql} ORDER BY rowid DESC LIMIT ?",
+                        (*base_params, eff_limit),
+                    )
+                else:
+                    cur.execute(f"SELECT * FROM dual_graph_nodes {where_sql}", tuple(base_params))
+                rows = cur.fetchall()
+
             res = []
-            for r in cur.fetchall():
+            for r in rows:
                 d = dict(r)
                 d["attributes"] = json.loads(d.get("attributes_json") or "{}")
                 res.append(d)
             return res
 
-    def get_dual_graph_edges(self) -> List[Dict[str, Any]]:
-        """Retrieves all Dual-Graph edges."""
+    def get_dual_graph_edges(
+        self,
+        *,
+        limit: Optional[int] = None,
+        node_ids: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieves Dual-Graph edges, optionally bounded by endpoint node_ids and/or limit."""
+        if node_ids is not None:
+            unique_ids = list(dict.fromkeys(str(nid) for nid in node_ids if str(nid)))
+            if not unique_ids:
+                return []
+        else:
+            unique_ids = None
+
+        eff_limit = int(limit) if (limit is not None and int(limit) > 0) else None
         with self._lock:
             cur = self.conn.cursor()
-            cur.execute("SELECT * FROM dual_graph_edges")
+            rows: List[sqlite3.Row] = []
+            if unique_ids is not None:
+                chunk_size = 450
+                seen_edge_ids: set[int] = set()
+                for start in range(0, len(unique_ids), chunk_size):
+                    chunk = unique_ids[start : start + chunk_size]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    sql = (
+                        f"SELECT * FROM dual_graph_edges "
+                        f"WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders}) "
+                        f"ORDER BY id DESC"
+                    )
+                    params: List[Any] = [*chunk, *chunk]
+                    if eff_limit is not None:
+                        rem = eff_limit - len(rows)
+                        if rem <= 0:
+                            break
+                        sql += " LIMIT ?"
+                        params.append(rem)
+                    cur.execute(sql, tuple(params))
+                    for r in cur.fetchall():
+                        rid = r["id"]
+                        if rid not in seen_edge_ids:
+                            seen_edge_ids.add(rid)
+                            rows.append(r)
+                        if eff_limit is not None and len(rows) >= eff_limit:
+                            break
+                    if eff_limit is not None and len(rows) >= eff_limit:
+                        break
+            elif eff_limit is not None:
+                cur.execute("SELECT * FROM dual_graph_edges ORDER BY id DESC LIMIT ?", (eff_limit,))
+                rows = cur.fetchall()
+            else:
+                cur.execute("SELECT * FROM dual_graph_edges")
+                rows = cur.fetchall()
+
             res = []
-            for r in cur.fetchall():
+            for r in rows:
                 d = dict(r)
                 d["attributes"] = json.loads(d.get("attributes_json") or "{}")
                 res.append(d)
@@ -1823,6 +1955,8 @@ class Database:
         self,
         task_id: Optional[str] = None,
         asset_id: Optional[str] = None,
+        *,
+        limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Retrieves exploration_anchors linking exploration nodes and target assets."""
         clauses: List[str] = []
@@ -1834,9 +1968,16 @@ class Database:
             clauses.append("asset_id = ?")
             params.append(asset_id)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        eff_limit = int(limit) if (limit is not None and int(limit) > 0) else None
         with self._lock:
             cur = self.conn.cursor()
-            cur.execute(f"SELECT * FROM exploration_anchors {where_sql} ORDER BY id ASC", tuple(params))
+            if eff_limit is not None:
+                cur.execute(
+                    f"SELECT * FROM exploration_anchors {where_sql} ORDER BY id DESC LIMIT ?",
+                    (*params, eff_limit),
+                )
+            else:
+                cur.execute(f"SELECT * FROM exploration_anchors {where_sql} ORDER BY id ASC", tuple(params))
             return [dict(r) for r in cur.fetchall()]
 
     def save_todolist_item(

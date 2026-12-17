@@ -425,7 +425,9 @@ def _run_safe_subprocess(
     cwd: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    from engine.host_containment import silent_subprocess_run
+
+    return silent_subprocess_run(
         list(argv),
         capture_output=True,
         text=True,
@@ -434,9 +436,7 @@ def _run_safe_subprocess(
         timeout=timeout,
         cwd=cwd,
         env=env,
-        shell=False,
         check=False,
-        creationflags=_CREATE_NO_WINDOW,
     )
 
 
@@ -3161,7 +3161,9 @@ class QuantumReadyCBOMScanner:
         report_md_path = out_dir / "pqc_cbom_report.md"
         report_sarif_path = out_dir / "pqc_cbom.sarif"
 
-        cbom_path.write_text(json.dumps(cbom_doc, indent=2), encoding="utf-8")
+        from engine.sqlite_utils import atomic_write_json, atomic_write_text
+
+        atomic_write_json(cbom_path, cbom_doc, indent=2)
 
         report_files: Dict[str, str] = {
             "cbom_cdx_json": str(cbom_path),
@@ -3178,7 +3180,7 @@ class QuantumReadyCBOMScanner:
                 target_root=target_label,
                 findings=normalized_findings,
             )
-            report_sarif_path.write_text(json.dumps(sarif_doc, indent=2), encoding="utf-8")
+            atomic_write_json(report_sarif_path, sarif_doc, indent=2)
             report_files["pqc_cbom_sarif"] = str(report_sarif_path)
         except Exception as exc:
             logger.debug("PQC CBOM SARIF export warning: %s", exc)
@@ -3209,8 +3211,8 @@ class QuantumReadyCBOMScanner:
             "elapsed_sec": elapsed,
         }
 
-        report_json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        report_md_path.write_text(cls._render_markdown_report(payload), encoding="utf-8")
+        atomic_write_json(report_json_path, payload, indent=2)
+        atomic_write_text(report_md_path, cls._render_markdown_report(payload), encoding="utf-8")
         return payload
 
 

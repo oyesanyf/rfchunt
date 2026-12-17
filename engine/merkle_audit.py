@@ -706,7 +706,9 @@ class MerkleAuditTrail:
                     lines.append(json.dumps({"record_type": "trajectory_leaf", **leaf_dict}, sort_keys=True))
                 out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             elif suffix in (".db", ".sqlite", ".sqlite3"):
-                conn = sqlite3.connect(str(out_path))
+                from engine.sqlite_utils import open_sqlite_wal
+
+                conn = open_sqlite_wal(out_path, timeout=30.0, busy_timeout_ms=30000)
                 try:
                     cur = conn.cursor()
                     cur.execute(
@@ -754,7 +756,9 @@ class MerkleAuditTrail:
 
         suffix = in_path.suffix.lower()
         if suffix in (".db", ".sqlite", ".sqlite3"):
-            conn = sqlite3.connect(str(in_path))
+            from engine.sqlite_utils import open_sqlite_wal
+
+            conn = open_sqlite_wal(in_path, timeout=30.0, busy_timeout_ms=30000)
             try:
                 cur = conn.cursor()
                 row = cur.execute(

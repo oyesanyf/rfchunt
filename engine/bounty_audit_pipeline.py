@@ -68,15 +68,15 @@ def get_repo_head_sha(repo_path: Union[str, Path]) -> str:
     if not (root / ".git").exists():
         return ""
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             ["git", "-C", str(root), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
-            shell=False,
-            creationflags=_CREATE_NO_WINDOW,
         )
         if proc.returncode == 0:
             return proc.stdout.strip()

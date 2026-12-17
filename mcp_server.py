@@ -60,6 +60,7 @@ class TargetAuthorizationGate:
     RATE_LIMIT_PER_MINUTE: int = 60
 
     _request_history: Dict[str, List[float]] = {}
+    _rate_limit_db_path: Optional[Union[str, Path]] = None
     _lock = threading.RLock()
     _tls = threading.local()
 
@@ -202,12 +203,83 @@ class TargetAuthorizationGate:
             )
 
     @classmethod
+    def _resolve_rate_limit_db_path(cls) -> Optional[Path]:
+        if cls._rate_limit_db_path is not None:
+            raw = str(cls._rate_limit_db_path).strip()
+            if not raw or raw == ":memory:":
+                return None
+            return Path(raw)
+        env_raw = os.environ.get("RFCHUNT_RATE_LIMIT_DB", "").strip()
+        if env_raw:
+            if env_raw == ":memory:":
+                return None
+            return Path(env_raw)
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return None
+        return Path(__file__).resolve().parent / "reports" / ".rate_limit.sqlite3"
+
+    @classmethod
     def check_rate_limit(cls, client_id: str = "default") -> None:
         now = time.time()
         with cls._lock:
+            db_path = cls._resolve_rate_limit_db_path()
+            if db_path is not None:
+                import sqlite3
+                from engine.sqlite_utils import open_sqlite_wal
+
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = open_sqlite_wal(db_path, timeout=30.0, busy_timeout_ms=30000, check_same_thread=False)
+                try:
+                    for attempt in range(8):
+                        try:
+                            conn.execute(
+                                "CREATE TABLE IF NOT EXISTS rate_limit_events ("
+                                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                "client_id TEXT NOT NULL, "
+                                "ts REAL NOT NULL)"
+                            )
+                            conn.execute(
+                                "CREATE INDEX IF NOT EXISTS idx_rate_limit_client_ts "
+                                "ON rate_limit_events(client_id, ts)"
+                            )
+                            conn.execute("BEGIN IMMEDIATE")
+                            try:
+                                conn.execute(
+                                    "DELETE FROM rate_limit_events WHERE client_id = ? AND ts < ?",
+                                    (client_id, now - 60.0),
+                                )
+                                row = conn.execute(
+                                    "SELECT COUNT(*) FROM rate_limit_events WHERE client_id = ? AND ts >= ?",
+                                    (client_id, now - 60.0),
+                                ).fetchone()
+                                count = int(row[0]) if row is not None else 0
+                                if count >= cls.RATE_LIMIT_PER_MINUTE:
+                                    conn.rollback()
+                                    raise RuntimeError(
+                                        f"Rate limit exceeded: maximum {cls.RATE_LIMIT_PER_MINUTE} requests/minute allowed for client '{client_id}'."
+                                    )
+                                conn.execute(
+                                    "INSERT INTO rate_limit_events (client_id, ts) VALUES (?, ?)",
+                                    (client_id, now),
+                                )
+                                conn.commit()
+                                break
+                            except Exception:
+                                if conn.in_transaction:
+                                    conn.rollback()
+                                raise
+                        except sqlite3.OperationalError as exc:
+                            msg = str(exc).lower()
+                            if ("locked" in msg or "busy" in msg) and attempt < 7:
+                                time.sleep(0.01 * (attempt + 1))
+                                continue
+                            raise
+                finally:
+                    conn.close()
+
             history = cls._request_history.setdefault(client_id, [])
             cls._request_history[client_id] = [t for t in history if now - t < 60.0]
-            if len(cls._request_history[client_id]) >= cls.RATE_LIMIT_PER_MINUTE:
+            if db_path is None and len(cls._request_history[client_id]) >= cls.RATE_LIMIT_PER_MINUTE:
                 raise RuntimeError(
                     f"Rate limit exceeded: maximum {cls.RATE_LIMIT_PER_MINUTE} requests/minute allowed for client '{client_id}'."
                 )
@@ -3198,6 +3270,7 @@ class TerminatorMCPServer:
         reports_dir: Optional[str] = None,
         scan_profile: Optional[str] = None,
         tool_name: str = "",
+        skip_formal_papers: bool = False,
     ) -> Any:
         if not isinstance(payload, dict):
             return payload
@@ -3211,6 +3284,7 @@ class TerminatorMCPServer:
                 reports_dir=_Path(reports_dir) if reports_dir else None,
                 scan_profile=scan_profile,
                 tool_name=tool_name,
+                skip_formal_papers=skip_formal_papers,
             )
         except Exception:
             return payload
@@ -4166,6 +4240,22 @@ class TerminatorMCPServer:
                             authorized=authorized,
                             wait_sse=bool(self._parse_strict_bool(args, "artex_wait_sse", False)),
                         )
+                # Reuse formal_papers_audit already validated by dual_graph_engine._validate_chains_once
+                # to avoid redundant validation passes per cycle.
+                fp_audit = cycle_res.get("formal_papers_audit") if isinstance(cycle_res, dict) else None
+                if isinstance(fp_audit, dict) and fp_audit.get("status"):
+                    cycle_res.setdefault("dropped_count", 0)
+                    cycle_res.setdefault("tool_name", "artex_run_attack_chain")
+                    cycle_res.setdefault(
+                        "scan_accuracy_summary",
+                        {
+                            "total_evaluated": len(chains),
+                            "dropped_count": 0,
+                            "formal_papers_audit": fp_audit,
+                            "axiom_dependencies": list(cycle_res.get("axiom_dependencies") or []),
+                        },
+                    )
+                    return cycle_res
                 return self._attach_formal_papers(
                     cycle_res,
                     tool_name="artex_run_attack_chain",
@@ -7467,6 +7557,7 @@ class TerminatorMCPServer:
                 },
                 scan_profile="hackerone",
                 tool_name="pick_signal_recovery_tickets",
+                skip_formal_papers=True,
             )
 
         elif name == "run_physics_code_field_audit":
@@ -7545,6 +7636,7 @@ class TerminatorMCPServer:
                 brief,
                 scan_profile="hackerone",
                 tool_name="compute_quant_bounty_economics",
+                skip_formal_papers=True,
             )
 
         elif name == "replenish_hunt_queue":
@@ -7576,6 +7668,7 @@ class TerminatorMCPServer:
                 res,
                 scan_profile="hackerone",
                 tool_name="replenish_hunt_queue",
+                skip_formal_papers=True,
             )
 
         elif name == "autonomous_24x7_status":

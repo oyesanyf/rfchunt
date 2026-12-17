@@ -453,18 +453,17 @@ def inspect_local_git_history(
     if not rel_target or rel_target.startswith("-") or ".." in rel_target.split("/"):
         return LocalGitHistoryResult(git_available=True)
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     cmd = ["git", "-C", str(root), "log", "-n", "10", "--format=%H|%ct|%s", "--", rel_target]
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
-            shell=False,
-            creationflags=creationflags,
         )
     except Exception:
         return LocalGitHistoryResult(git_available=False)
@@ -521,7 +520,6 @@ def slice_changed_hunks(repo_path: str, *, since_hours: int = 72, max_files: int
         return []
 
     hours = max(1, int(since_hours or 72))
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     cmd = [
         "git",
         "-C",
@@ -534,15 +532,15 @@ def slice_changed_hunks(repo_path: str, *, since_hours: int = 72, max_files: int
         "--format=RFCHUNT_COMMIT|%H|%ct|%s",
     ]
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=20,
-            shell=False,
-            creationflags=creationflags,
         )
     except Exception:
         return []

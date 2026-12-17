@@ -70,8 +70,8 @@ def resolve_python_script_executable(
     base_names: List[str] = [clean]
     if is_win:
         low = clean.lower()
-        if not low.endswith((".exe", ".cmd", ".bat")):
-            base_names = [f"{clean}.exe", f"{clean}.cmd", f"{clean}.bat", clean]
+        if not low.endswith((".exe", ".com", ".cmd", ".bat")):
+            base_names = [f"{clean}.exe", f"{clean}.com", f"{clean}.cmd", f"{clean}.bat", clean]
     else:
         if clean.lower().endswith(".exe"):
             base_names = [clean[:-4], clean]

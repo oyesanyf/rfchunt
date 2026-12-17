@@ -3120,6 +3120,7 @@ def cmd_all(args):
                             no_external_scanners=bool(getattr(args, "no_external_scanners", False)),
                             lean_dir=orch.lean_dir,
                             program=str(getattr(args, "program", "generic") or "generic"),
+                            skip_engines=_collect_ensemble_disabled_tools(args),
                         )
                         orch.last_telemetry = local_tele
                         merged_findings.extend(local_findings)
@@ -3174,7 +3175,9 @@ def cmd_all(args):
                 if _stm_rf.get("attack_tree_pngs"):
                     rf["stride_attack_tree_pngs"] = list(_stm_rf["attack_tree_pngs"])
             if combined_json_str and Path(combined_json_str).parent.exists():
-                Path(combined_json_str).write_text(_ens_json.dumps(res, indent=2), encoding="utf-8")
+                from engine.sqlite_utils import atomic_write_json
+
+                atomic_write_json(Path(combined_json_str), res, indent=2, default=str)
         else:
             # Even when --ensemble and --hunt are NOT passed, --all runs all local defensive tools
             # (TruffleHog, Mobile/MobSF, API/JWT/SD-JWT, AI Infra Guard, Parity/Invariants,
@@ -3237,6 +3240,7 @@ def cmd_all(args):
                                 or (_local_target_p.is_file() and _local_target_p.suffix.lower() in (".yml", ".yaml")),
                                 no_external_scanners=bool(getattr(args, "no_external_scanners", False)) or _all_offline,
                                 program=str(getattr(args, "program", "generic") or "generic"),
+                                skip_engines=_collect_ensemble_disabled_tools(args),
                             )
                         _prod_cands = [
                             ef.to_dict()
@@ -3368,10 +3372,10 @@ def cmd_all(args):
                             out_dir=_ooda_out,
                             trigger_browser=False,
                         )
+                    from engine.sqlite_utils import atomic_write_json
+
                     _ooda_out.mkdir(parents=True, exist_ok=True)
-                    (_ooda_out / "fast_ooda_report.json").write_text(
-                        _ooda_all_json.dumps(_ooda_res, indent=2, default=str), encoding="utf-8"
-                    )
+                    atomic_write_json(_ooda_out / "fast_ooda_report.json", _ooda_res, indent=2, default=str)
                     res["fast_ooda"] = _ooda_res
                     res.setdefault("engines", {})["fast_ooda"] = {
                         "status": _ooda_res.get("status", "completed"),
@@ -4731,9 +4735,11 @@ def cmd_fast_ooda(args) -> int:
             out_dir=out_dir,
             trigger_browser=False,
         )
+    from engine.sqlite_utils import atomic_write_json
+
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
-    (out_p / "fast_ooda_report.json").write_text(_ooda_json.dumps(res, indent=2, default=str), encoding="utf-8")
+    atomic_write_json(out_p / "fast_ooda_report.json", res, indent=2, default=str)
     if as_json:
         print(_ooda_json.dumps(res, indent=2, default=str))
     else:

@@ -27,7 +27,7 @@
 param(
     [string]$TaskName = "Antigravity-Global-ConPTY-Deadlock-Watchdog",
     [int]$EveryMinutes = 5,
-    [string]$CleanerScript = "D:\harfile\rfchunt\scripts\clear_conpty_deadlocks.ps1",
+    [string]$CleanerScript = "D:\harfile\rfchunt\scripts\clear_conpty_deadlocks.py",
     [string]$LogPath = "D:\harfile\rfchunt\reports\ensemble_hunt\conpty_deadlock_watchdog.log",
     [switch]$Uninstall
 )
@@ -56,35 +56,46 @@ if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
 }
 
 $interval = [math]::Max(1, [math]::Min(60, $EveryMinutes))
-$hiddenLauncher = Join-Path (Split-Path -Parent $CleanerScript) "run_hidden_watchdog.pyw"
-$pythonwCmd = Get-Command "pythonw.exe" -ErrorAction SilentlyContinue
-if ($pythonwCmd -and (Test-Path -LiteralPath $hiddenLauncher)) {
-    # GUI-subsystem pythonw.exe + CREATE_NO_WINDOW prevents Windows Task Scheduler
-    # from flashing a black powershell.exe console window every $interval minutes.
-    $argList = @(
-        "`"$hiddenLauncher`"",
-        "-GlobalScan",
-        "-IncludeStaleWorkers",
-        "-MinAgeMinutes", "3",
-        "-Quiet",
-        "-LogPath", "`"$LogPath`""
-    ) -join " "
-    $action = New-ScheduledTaskAction -Execute $pythonwCmd.Source -Argument $argList
-} else {
-    $argList = @(
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle", "Hidden",
-        "-ExecutionPolicy", "Bypass",
-        "-File", "`"$CleanerScript`"",
-        "-GlobalScan",
-        "-IncludeStaleWorkers",
-        "-MinAgeMinutes", "3",
-        "-Quiet",
-        "-LogPath", "`"$LogPath`""
-    ) -join " "
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argList
+$scriptsDir = Split-Path -Parent $CleanerScript
+$hiddenLauncher = Join-Path $scriptsDir "run_hidden_watchdog.pyw"
+if (-not (Test-Path -LiteralPath $hiddenLauncher)) {
+    throw "Hidden watchdog launcher not found at '$hiddenLauncher'."
 }
+
+$pythonwExe = $null
+$pythonwCmd = Get-Command "pythonw.exe" -ErrorAction SilentlyContinue
+if ($pythonwCmd) {
+    $pythonwExe = $pythonwCmd.Source
+} else {
+    $pythonCmd = Get-Command "python.exe" -ErrorAction SilentlyContinue
+    if ($pythonCmd) {
+        $siblingPythonw = Join-Path (Split-Path -Parent $pythonCmd.Source) "pythonw.exe"
+        if (Test-Path -LiteralPath $siblingPythonw) {
+            $pythonwExe = $siblingPythonw
+        }
+    }
+}
+if (-not $pythonwExe) {
+    $candidatePythonw = Get-ChildItem -Path "C:\Python*" -Filter "pythonw.exe" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($candidatePythonw) {
+        $pythonwExe = $candidatePythonw.FullName
+    }
+}
+if (-not $pythonwExe) {
+    throw "pythonw.exe is required to register '$TaskName' without flashing console windows (PowerShell scheduled-task fallback is disabled)."
+}
+
+# GUI-subsystem pythonw.exe + CREATE_NO_WINDOW prevents Windows Task Scheduler
+# from flashing a black console window every $interval minutes.
+$argList = @(
+    "`"$hiddenLauncher`"",
+    "--global-scan",
+    "--include-stale-workers",
+    "--min-age-minutes", "3",
+    "--quiet",
+    "--log-path", "`"$LogPath`""
+) -join " "
+$action = New-ScheduledTaskAction -Execute $pythonwExe -Argument $argList
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $interval) -RepetitionDuration (New-TimeSpan -Days 3650)
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -109,7 +120,7 @@ Write-Host "[+] Registered global Windows Scheduled Task '$TaskName' (every $int
 Write-Host "[+] Watchdog log: $LogPath" -ForegroundColor Cyan
 
 Write-Host "[*] Running initial global sweep now..." -ForegroundColor Cyan
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $CleanerScript -GlobalScan -IncludeStaleWorkers -MinAgeMinutes 3 -LogPath $LogPath
+& $pythonwExe $hiddenLauncher --global-scan --include-stale-workers --min-age-minutes 3 --log-path $LogPath
 $rc = $LASTEXITCODE
 Write-Host ("[+] Initial sweep exited with code {0}. Task status:" -f $rc) -ForegroundColor Green
 Get-ScheduledTask -TaskName $TaskName | Select-Object TaskName, State | Format-Table -AutoSize

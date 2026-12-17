@@ -1985,7 +1985,9 @@ def load_board_snapshot_from_db(
         if not p.exists():
             raise FileNotFoundError(f"RFCHunt SQLite database not found: {p}")
 
-    conn = sqlite3.connect(path_str, timeout=5.0)
+    from engine.sqlite_utils import open_sqlite_wal
+
+    conn = open_sqlite_wal(path_str, timeout=30.0, busy_timeout_ms=30000)
     conn.row_factory = sqlite3.Row
     try:
         cur = conn.cursor()

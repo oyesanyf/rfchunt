@@ -294,7 +294,9 @@ def shrink_sqlite_db(db_path: Union[str, Path]) -> bool:
         return False
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(str(p), timeout=2.0)
+        from engine.sqlite_utils import open_sqlite_wal
+
+        conn = open_sqlite_wal(p, timeout=2.0, busy_timeout_ms=2000)
         try:
             row = conn.execute("PRAGMA journal_mode").fetchone()
             if row and str(row[0]).strip().lower() == "wal":
@@ -679,15 +681,13 @@ def terminate_process_tree(pid: int, *, timeout_sec: float = 3.0) -> int:
 
     if not psutil_handled and os.name == "nt":
         try:
-            win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            res = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            res = silent_subprocess_run(
                 ["taskkill.exe", "/F", "/T", "/PID", str(target_pid)],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=5.0,
                 check=False,
-                creationflags=win_flags,
             )
             if res.returncode == 0:
                 killed = max(killed, 1)
