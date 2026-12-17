@@ -653,6 +653,45 @@ def test_reusable_ci_audit_runner_emits_valid_sarif_and_respects_gates(tmp_path,
     assert ok_high is False
 
 
+def test_reusable_ci_audit_runner_runs_without_repo_on_sys_path(tmp_path):
+    """Running `python scripts/ci_run_reusable_audit.py` outside repo root must import `engine.host_containment`."""
+    import os
+    import subprocess
+    import sys
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "ci_run_reusable_audit.py"
+    fake_root = tmp_path / "fake_rfchunt"
+    (fake_root / "engine").mkdir(parents=True)
+    (fake_root / "engine" / "__init__.py").write_text("", encoding="utf-8")
+    marker = tmp_path / "invoked.txt"
+    (fake_root / "engine" / "host_containment.py").write_text(
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "def silent_subprocess_run(*args, **kwargs):\n"
+        f"    Path({str(marker)!r}).write_text('ok', encoding='utf-8')\n"
+        "    return SimpleNamespace(returncode=42)\n",
+        encoding="utf-8",
+    )
+    (fake_root / "rfc_hunt_swarm.py").write_text("", encoding="utf-8")
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["RFCHUNT_ROOT"] = str(fake_root)
+    env["TARGET_REPO"] = str(tmp_path)
+    env["REPORT_DIR"] = str(tmp_path / "reports")
+    proc = subprocess.run(
+        [sys.executable, "-u", str(script_path)],
+        check=False,
+        cwd=str(tmp_path),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 42, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert marker.read_text(encoding="utf-8") == "ok"
+
+
 def test_enterprise_proxy_isolation_env_scrubbing_ephemeral_sink_and_repo_exec_guard(tmp_path, monkeypatch):
     """
     Verifies all 4 enterprise proxy security & operational safeguards:

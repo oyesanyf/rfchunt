@@ -13,7 +13,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -382,6 +381,9 @@ def main() -> int:
         depth=depth,
     )
     print(f"[rfchunt-ci] Executing: {' '.join(argv)}", flush=True)
+    rfchunt_root_str = str(rfchunt_root)
+    if rfchunt_root_str not in sys.path:
+        sys.path.insert(0, rfchunt_root_str)
     from engine.host_containment import silent_subprocess_run
 
     proc = silent_subprocess_run(
