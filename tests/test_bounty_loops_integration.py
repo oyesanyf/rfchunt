@@ -623,7 +623,11 @@ def test_revenue_cli_fast_ooda_and_ensemble_audit_blackboard_flags(
     assert (out_ens / "ensemble_report.json").is_file()
 
 
-def test_bugbounty_mcp_server_fast_ooda_stage_draft_and_toolchain_14_keys(tmp_path: Path) -> None:
+def test_bugbounty_mcp_server_fast_ooda_stage_draft_and_toolchain_14_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bugbounty_mcp_server, "RFCHUNT_ROOT", tmp_path)
     srv = BugBountyMCPServer()
     list_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tool_names = {t["name"] for t in list_resp["result"]["tools"]}
@@ -692,6 +696,8 @@ def test_bugbounty_mcp_server_fast_ooda_stage_draft_and_toolchain_14_keys(tmp_pa
                         "poc_verified": True,
                         "out_path": str(tmp_path / "blocked.json"),
                         "eligibility_db_path": str(elig.db_path),
+                        "tickets_db_path": str(tmp_path / "tickets.db"),
+                        "ready_submit_md_path": str(tmp_path / "READY.md"),
                     },
                 },
             }
@@ -731,6 +737,8 @@ def test_bugbounty_mcp_server_fast_ooda_stage_draft_and_toolchain_14_keys(tmp_pa
                         "sink_expression": "jwt.decode(req.headers.authorization, verify=False)",
                         "out_path": str(staged_path),
                         "eligibility_db_path": str(elig.db_path),
+                        "tickets_db_path": str(tmp_path / "tickets.db"),
+                        "ready_submit_md_path": str(tmp_path / "READY.md"),
                     },
                 },
             }

@@ -2599,6 +2599,8 @@ def test_tier1_f17_05_mcp_bb_stage_hackerone_draft_eligible_returns_clickable_ur
             trust_boundary="unauthenticated HTTP client -> API gateway JWT verifier",
             sink_expression="jwt.decode(req.headers.authorization, verify=False)",
             out_path=str(tmp_path / "staged.json"),
+            tickets_db_path=str(tmp_path / "tickets.db"),
+            ready_submit_md_path=str(tmp_path / "READY.md"),
         )
     assert res["status"] == "staged_ready"
     url = str(res.get("report_url") or res.get("submit_url") or "")
@@ -4410,6 +4412,8 @@ def test_tier2_f16_05_stage_draft_rejects_long_title_and_short_description(tmp_p
             impact="High",
             poc_verified=True,
             out_path=str(tmp_path / "t1.json"),
+            tickets_db_path=str(tmp_path / "tickets.db"),
+            ready_submit_md_path=str(tmp_path / "READY.md"),
         )
         assert r_title["status"] == "blocked_quality_gate"
 
@@ -4424,6 +4428,8 @@ def test_tier2_f16_05_stage_draft_rejects_long_title_and_short_description(tmp_p
             impact="High",
             poc_verified=True,
             out_path=str(tmp_path / "t2.json"),
+            tickets_db_path=str(tmp_path / "tickets.db"),
+            ready_submit_md_path=str(tmp_path / "READY.md"),
         )
         assert r_body["status"] == "blocked_quality_gate"
 
@@ -4456,7 +4462,9 @@ def test_tier2_f17_03_mcp_unknown_jsonrpc_method_returns_32601() -> None:
     assert resp["error"]["code"] == -32601
 
 
-def test_tier2_f17_04_mcp_bb_stage_hackerone_draft_blocks_ineligible_shopify(tmp_path: Path) -> None:
+def test_tier2_f17_04_mcp_bb_stage_hackerone_draft_blocks_ineligible_shopify(
+    tmp_path: Path,
+) -> None:
     elig = ProgramEligibilityDB(tmp_path / "elig.sqlite3")
     elig.seed_observed_hackerone_baseline()
     srv = BugBountyMCPServer()
@@ -4471,6 +4479,8 @@ def test_tier2_f17_04_mcp_bb_stage_hackerone_draft_blocks_ineligible_shopify(tmp
         "poc_verified": True,
         "out_path": str(tmp_path / "blocked_draft.json"),
         "eligibility_db_path": str(elig.db_path),
+        "tickets_db_path": str(tmp_path / "tickets.db"),
+        "ready_submit_md_path": str(tmp_path / "READY.md"),
     }
     with _scoped_env(RFCHUNT_ELIGIBILITY_DB=str(elig.db_path)):
         resp = srv.handle_request(
@@ -5141,7 +5151,9 @@ def test_tier3_11_loop5_lane1_reservation_feeds_loop1_etag_poller(tmp_path: Path
         _close_if_supported(bb)
 
 
-def test_tier3_12_eligibility_flip_to_auto_stage_to_mcp_hackerone_url(tmp_path: Path) -> None:
+def test_tier3_12_eligibility_flip_to_auto_stage_to_mcp_hackerone_url(
+    tmp_path: Path,
+) -> None:
     from engine.async_blackboard_runtime import SqliteBlackboard, sync_eligibility_and_stage_unlocks
 
     elig = ProgramEligibilityDB(tmp_path / "elig.sqlite3")
@@ -5194,6 +5206,8 @@ def test_tier3_12_eligibility_flip_to_auto_stage_to_mcp_hackerone_url(tmp_path: 
                         **draft_payload,
                         "out_path": str(tmp_path / "mcp_staged.json"),
                         "eligibility_db_path": str(elig.db_path),
+                        "tickets_db_path": str(tmp_path / "tickets.db"),
+                        "ready_submit_md_path": str(tmp_path / "READY.md"),
                     },
                 },
             }

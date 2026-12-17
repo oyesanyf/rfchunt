@@ -5,6 +5,9 @@ Unit tests for ClientAuditPackager and BugBountyMCPServer.
 import json
 from pathlib import Path
 
+import pytest
+
+import bugbounty_mcp_server as bb
 from bugbounty_mcp_server import BugBountyMCPServer
 from engine.client_audit_packager import ClientAuditPackager
 
@@ -56,7 +59,11 @@ def test_client_audit_packager_emits_all_5_artifacts_with_redaction_and_escaping
     assert len(sarif["runs"][0]["results"]) == 1
 
 
-def test_bugbounty_mcp_server_initialize_list_and_tools(tmp_path: Path):
+def test_bugbounty_mcp_server_initialize_list_and_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bb, "RFCHUNT_ROOT", tmp_path)
     srv = BugBountyMCPServer()
 
     init_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -114,6 +121,8 @@ def test_bugbounty_mcp_server_initialize_list_and_tools(tmp_path: Path):
                     "impact": "Concrete impact",
                     "poc_verified": False,
                     "out_path": str(tmp_path / "draft_blocked.json"),
+                    "tickets_db_path": str(tmp_path / "tickets.db"),
+                    "ready_submit_md_path": str(tmp_path / "READY.md"),
                 },
             },
         }

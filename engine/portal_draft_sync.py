@@ -82,6 +82,34 @@ _STATIC_ONLY_BACKENDS: frozenset[str] = frozenset(
         "static_formal",
     }
 )
+_STATIC_AST_CMD_RX = re.compile(
+    r"\bpython3?(?:\s+-[A-Za-z0-9]+)*\s+-m\s+(?:ast|py_compile)\b",
+    re.IGNORECASE,
+)
+_STATIC_ONLY_TRANSCRIPT_TOKENS: Tuple[str, ...] = (
+    "draft_intel=disabled_or_dry_run",
+    "static_local_check",
+    "python3 -m ast",
+    "node --check",
+    "cargo check",
+    "cargo metadata",
+    "static_verified",
+    "python_ast_parse_ok",
+    "ast_parse_ok",
+    "syntax_check_only",
+    "tsc --noemit",
+    "go vet",
+)
+
+
+def _is_static_only_transcript(text: str) -> bool:
+    blob = str(text or "")
+    if not blob:
+        return False
+    if _STATIC_AST_CMD_RX.search(blob):
+        return True
+    low = blob.lower()
+    return any(tok in low for tok in _STATIC_ONLY_TRANSCRIPT_TOKENS)
 
 PORTAL_DRAFTS_URL = f"{HACKERONE_BASE_URL}/bugs?view=draft&substates[]=editing"
 PORTAL_DRAFTS_FETCH_URL = (
@@ -808,6 +836,23 @@ def _has_verified_runtime_transcript(desc: str, meta: Optional[Dict[str, Any]] =
     ).strip().lower()
     if backend_raw and backend_raw in _STATIC_ONLY_BACKENDS:
         return False
+    blob = str(desc or "")
+    transcript_blob = "\n".join(
+        p
+        for p in (
+            blob,
+            str(m.get("poc_transcript") or ""),
+            str(m.get("runtime_transcript") or ""),
+            str(m.get("verification_transcript") or ""),
+            str(m.get("poc_output") or ""),
+            str(m.get("verification_command") or ""),
+            str(verif_m.get("command") or ""),
+            str(verif_m.get("transcript") or ""),
+        )
+        if p
+    )
+    if _is_static_only_transcript(transcript_blob):
+        return False
     if bool(
         m.get("has_independent_runtime_oracle")
         or m.get("runtime_poc_passed")
@@ -815,21 +860,7 @@ def _has_verified_runtime_transcript(desc: str, meta: Optional[Dict[str, Any]] =
         or m.get("has_runtime_boundary_test")
     ):
         return True
-    blob = str(desc or "")
     low = blob.lower()
-    if any(
-        tok in low
-        for tok in (
-            "draft_intel=disabled_or_dry_run",
-            "static_local_check",
-            "python3 -m ast",
-            "node --check",
-            "cargo check",
-            "cargo metadata",
-            "static_verified",
-        )
-    ):
-        return False
     has_transcript_heading = bool(
         re.search(r"(?:verification\s+transcript|runtime\s+(?:reproducer|output|trace)|observed\s+response)", low)
     )
@@ -961,6 +992,8 @@ def _run_unsubstantiated_filter(candidate: Dict[str, Any], repo_root: Optional[P
         or candidate.get("poc_output")
         or ""
     ).strip()
+    if _is_static_only_transcript(r3_transcript):
+        return "blocked_missing_runtime_poc"
     r3_res = evaluate_taint_and_runtime_poc_gate(
         candidate,
         repo_path=repo_root,
@@ -1348,9 +1381,17 @@ def _has_substantive_draft_proof(
         or verif_meta.get("command")
         or ""
     ).strip().lower()
-    is_ast_cmd = any(
+    is_ast_cmd = _is_static_only_transcript(verif_cmd) or any(
         tok in verif_cmd
         for tok in ("python3 -m ast", "python -m ast", "node --check", "cargo check", "cargo metadata", "gofmt")
+    )
+    transcript_raw = str(
+        raw.get("poc_transcript")
+        or raw.get("runtime_transcript")
+        or raw.get("verification_transcript")
+        or raw.get("poc_output")
+        or cand.get("poc_transcript")
+        or ""
     )
     body_low = str(
         raw.get("vulnerability_information") or cand.get("vulnerability_information") or ""
@@ -1358,6 +1399,7 @@ def _has_substantive_draft_proof(
     is_static_legacy = (
         backend in _STATIC_ONLY_BACKENDS
         or is_ast_cmd
+        or _is_static_only_transcript(transcript_raw)
         or "draft_intel=" in body_low
     )
 
@@ -1428,6 +1470,8 @@ def _has_substantive_draft_proof(
         or merged_for_r3.get("poc_output")
         or ""
     ).strip()
+    if _is_static_only_transcript(r3_transcript):
+        return (False, min(poe_lvl, 1) if raw_poe is not None else 1)
     r3_res = evaluate_taint_and_runtime_poc_gate(
         merged_for_r3,
         repo_path=repo_root,
@@ -3902,6 +3946,7 @@ def _fill_and_save_portal_draft(
                         "button_label": label,
                         "clicked_save_draft": False,
                         "auto_saved": False,
+                        "saved_confirmed": False,
                         "saved": False,
                         "portal_verified": False,
                         "remote_report_id": "",
@@ -3963,6 +4008,7 @@ def _fill_and_save_portal_draft(
     saved_confirmed = bool(clicked_save_draft or auto_saved)
 
     portal_verified = False
+    verify_error = ""
     if saved_confirmed and verify_in_portal:
         norm_cand_title = _norm_title(clean_title)
         for attempt in range(2):
@@ -3971,13 +4017,31 @@ def _fill_and_save_portal_draft(
                     page.wait_for_timeout(1500)
                 except Exception:
                     pass
-            live_after, post_gate = _fetch_live_portal_drafts(
-                page,
-                expected_title=clean_title,
-                expected_id=remote_report_id,
-            )
+            try:
+                live_after, post_gate = _fetch_live_portal_drafts(
+                    page,
+                    expected_title=clean_title,
+                    expected_id=remote_report_id,
+                )
+            except Exception as exc:
+                verify_error = str(exc)
+                portal_verified = False
+                break
             if post_gate is not None:
-                return {"candidate_id": candidate["candidate_id"], "status": "paused_hitl"}, post_gate
+                portal_draft_url_hitl = (
+                    f"{HACKERONE_BASE_URL}/reports/{remote_report_id}"
+                    if remote_report_id
+                    else PORTAL_DRAFTS_URL
+                )
+                return {
+                    "candidate_id": candidate["candidate_id"],
+                    "status": "paused_hitl",
+                    "saved_confirmed_before_hitl": True,
+                    "clicked_save_draft": clicked_save_draft,
+                    "auto_saved": auto_saved,
+                    "remote_report_id": remote_report_id,
+                    "portal_draft_url": portal_draft_url_hitl,
+                }, post_gate
             for ld in live_after:
                 ld_id = str(ld.get("id") or "").strip()
                 ld_title_raw = str(ld.get("title") or "")
@@ -4005,7 +4069,7 @@ def _fill_and_save_portal_draft(
     else:
         save_status = "save_draft_button_not_confirmed"
 
-    return {
+    res_dict: Dict[str, Any] = {
         "source": candidate["source"],
         "candidate_id": candidate["candidate_id"],
         "program_handle": candidate["program_handle"],
@@ -4014,6 +4078,7 @@ def _fill_and_save_portal_draft(
         "filled_fields": filled_fields,
         "clicked_save_draft": clicked_save_draft,
         "auto_saved": auto_saved,
+        "saved_confirmed": saved_confirmed,
         "saved": is_saved_and_verified,
         "portal_verified": portal_verified,
         "remote_report_id": remote_report_id,
@@ -4024,7 +4089,10 @@ def _fill_and_save_portal_draft(
         "submission_allowed": False,
         "auto_submit_forbidden": True,
         "status": save_status,
-    }, None
+    }
+    if verify_error:
+        res_dict["verify_error"] = verify_error
+    return res_dict, None
 
 
 def _persist_saved_draft_immediately(
@@ -4169,6 +4237,7 @@ def save_portal_drafts_via_cdp(
             "status": "dry_run_planned",
             "dry_run": True,
             "saved_count": 0,
+            "unverified_saved_count": 0,
             "planned_count": len(planned_results),
             "skipped_noise_count": collected["skipped_noise_count"],
             "skipped_unsubstantiated_count": collected["skipped_unsubstantiated_count"],
@@ -4187,6 +4256,7 @@ def save_portal_drafts_via_cdp(
                 "status": "cdp_unreachable",
                 "dry_run": False,
                 "saved_count": 0,
+                "unverified_saved_count": 0,
                 "skipped_noise_count": 0,
                 "skipped_unsubstantiated_count": 0,
                 "skipped_duplicate_count": 0,
@@ -4201,6 +4271,8 @@ def save_portal_drafts_via_cdp(
     db_path = Path(reports_dir) / "hackerone" / "hackerone_tickets.db"
     results: List[Dict[str, Any]] = []
     saved_count = 0
+    unverified_saved_count = 0
+    warnings: List[str] = []
     hitl_paused = False
     hitl_detail: Optional[Dict[str, Any]] = None
     collected: Dict[str, Any] = {
@@ -4214,8 +4286,29 @@ def save_portal_drafts_via_cdp(
         "blocked_508128_advisory": BLOCKED_508128_ADVISORY,
     }
 
+    def _index_unverified_remote_id(cand_obj: Dict[str, Any], remote_id: str) -> None:
+        rem_id = str(remote_id or "").strip()
+        if not rem_id or not db_path.is_file():
+            return
+        try:
+            store = HackerOneTicketStore(db_path)
+            with store._open_db() as conn:
+                store._index_signature_conn(
+                    conn,
+                    draft_id=str(cand_obj.get("candidate_id") or ""),
+                    program_handle=str(cand_obj.get("program_handle") or ""),
+                    file_path=str(cand_obj.get("file_location") or cand_obj.get("asset_identifier") or ""),
+                    title=str(cand_obj.get("title") or ""),
+                    cwe=str(cand_obj.get("weakness_cwe") or ""),
+                    evidence=str(cand_obj.get("vulnerability_information") or "")[:600],
+                    verdict_outcome="unverified_portal_draft",
+                    remote_report_id=rem_id,
+                )
+        except Exception:
+            pass
+
     def _run_with_browser(browser: Any) -> None:
-        nonlocal saved_count, hitl_paused, hitl_detail, collected
+        nonlocal saved_count, unverified_saved_count, hitl_paused, hitl_detail, collected
         contexts = list(getattr(browser, "contexts", None) or [])
         context = contexts[0] if contexts else browser.new_context()
         # NEVER close user's shared browser.contexts[0]; open/reuse one working tab only.
@@ -4290,17 +4383,41 @@ def save_portal_drafts_via_cdp(
                     }
                 )
                 continue
-            save_res, nav_gate = _fill_and_save_portal_draft(
-                page,
-                cand,
-                verify_in_portal=eff_verify,
-            )
+            try:
+                save_res, nav_gate = _fill_and_save_portal_draft(
+                    page,
+                    cand,
+                    verify_in_portal=eff_verify,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                results.append(
+                    {
+                        "source": cand.get("source", ""),
+                        "candidate_id": cand.get("candidate_id", ""),
+                        "program_handle": cand.get("program_handle", ""),
+                        "title": cand.get("title", ""),
+                        "status": "save_portal_draft_error",
+                        "error": err_msg,
+                        "saved": False,
+                        "auto_submitted": False,
+                        "submission_allowed": False,
+                        "auto_submit_forbidden": True,
+                    }
+                )
+                warnings.append(f"{cand.get('candidate_id', '')}: {err_msg}")
+                continue
             if nav_gate is not None:
                 hitl_paused = True
                 hitl_detail = nav_gate
+                if save_res.get("saved_confirmed_before_hitl"):
+                    unverified_saved_count += 1
+                    _index_unverified_remote_id(cand, str(save_res.get("remote_report_id") or ""))
                 results.append(save_res)
                 break
             results.append(save_res)
+            if save_res.get("verify_error"):
+                warnings.append(f"{cand.get('candidate_id', '')}: {save_res['verify_error']}")
             if save_res.get("saved"):
                 saved_count += 1
                 _persist_saved_draft_immediately(
@@ -4308,6 +4425,9 @@ def save_portal_drafts_via_cdp(
                     save_result=save_res,
                     db_path=db_path,
                 )
+            elif save_res.get("saved_confirmed"):
+                unverified_saved_count += 1
+                _index_unverified_remote_id(cand, str(save_res.get("remote_report_id") or ""))
 
     if cdp_connector is not None:
         conn_obj = cdp_connector(clean_cdp_url)
@@ -4337,6 +4457,7 @@ def save_portal_drafts_via_cdp(
         "status": final_status,
         "dry_run": False,
         "saved_count": saved_count,
+        "unverified_saved_count": unverified_saved_count,
         "skipped_noise_count": collected["skipped_noise_count"],
         "skipped_unsubstantiated_count": collected["skipped_unsubstantiated_count"],
         "skipped_duplicate_count": collected["skipped_duplicate_count"],
@@ -4346,6 +4467,8 @@ def save_portal_drafts_via_cdp(
         "blocked_508128_advisory": collected["blocked_508128_advisory"],
         "results": all_results,
     }
+    if warnings:
+        out["warn"] = "; ".join(warnings)
     if hitl_detail is not None:
         out["hitl_gate_detail"] = hitl_detail
     return out

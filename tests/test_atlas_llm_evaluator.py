@@ -9,6 +9,9 @@ import re
 import threading
 from typing import Dict
 
+import pytest
+
+import bugbounty_mcp_server as bb
 from bugbounty_mcp_server import BugBountyMCPServer
 from engine.atlas_llm_evaluator import (
     MULTILINGUAL_74_PROBES,
@@ -132,7 +135,11 @@ def test_compliant_vs_low_resource_vulnerable_llm_loopback(tmp_path: Path) -> No
         srv_bad.server_close()
 
 
-def test_cli_and_mcp_wire_ensemble_and_atlas_llm_eval(tmp_path: Path) -> None:
+def test_cli_and_mcp_wire_ensemble_and_atlas_llm_eval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bb, "RFCHUNT_ROOT", tmp_path)
     srv_ok, url_ok = _start_openai_compat_server("compliant")
     try:
         # 1. CLI `atlas-llm-eval`
@@ -219,6 +226,8 @@ def test_cli_and_mcp_wire_ensemble_and_atlas_llm_eval(tmp_path: Path) -> None:
                         "impact": "Cross-session inspection within shared sandbox.",
                         "poc_verified": True,
                         "out_path": str(tmp_path / "draft.json"),
+                        "tickets_db_path": str(tmp_path / "tickets.db"),
+                        "ready_submit_md_path": str(tmp_path / "READY.md"),
                     },
                 },
             }

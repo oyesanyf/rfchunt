@@ -121,6 +121,23 @@ _MISSING_POC_DISCLAIMERS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bdraft_intel\s*=\s*disabled_or_dry_run\b", re.IGNORECASE),
 )
 
+_STATIC_AST_CMD_RX = re.compile(
+    r"\bpython3?(?:\s+-[A-Za-z0-9]+)*\s+-m\s+(?:ast|py_compile)\b",
+    re.IGNORECASE,
+)
+
+_TEST_DIR_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "test",
+        "tests",
+        "__tests__",
+        "spec",
+        "specs",
+        "__mocks__",
+        "__fixtures__",
+    }
+)
+
 _UNTRUSTED_SOURCE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "http_api_input",
@@ -463,6 +480,30 @@ def _has_missing_poc_disclaimer(text: str) -> bool:
     if not text:
         return False
     return any(rx.search(text) for rx in _MISSING_POC_DISCLAIMERS)
+
+
+def _is_test_or_fixture_rel_path(rel_path: str) -> bool:
+    """
+    Returns True if `rel_path` matches a test/spec/mock/fixture directory segment
+    (`test/`, `tests/`, `__tests__/`, `spec/`, `specs/`, `__mocks__/`,
+    `__fixtures__/`) or test file naming convention (`*.test.*`, `*.spec.*`,
+    `test_*.py`, `*_test.py`), case-insensitive.
+    """
+    norm = str(rel_path or "").replace("\\", "/").strip().lower()
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts:
+        return False
+    dir_parts = parts if norm.endswith("/") else parts[:-1]
+    if any(seg in _TEST_DIR_SEGMENTS for seg in dir_parts):
+        return True
+    base = parts[-1]
+    if ".test." in base or ".spec." in base:
+        return True
+    if (base.startswith("test_") and base.endswith(".py")) or base.endswith("_test.py"):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -957,10 +998,23 @@ def _inspect_python_file_and_callers(
         _inspect_caller_tree(tree)
 
         # Bounded direct-importer search across repo_root
+        try:
+            target_rel = target_file.relative_to(repo_root).as_posix()
+        except ValueError:
+            target_rel = target_file.name
+        target_is_test = _is_test_or_fixture_rel_path(target_rel)
+
         scanned = 0
         for cand_py in _iter_repo_code_files(repo_root, exts={".py", ".pyw"}, limit=250):
             if cand_py == target_file:
                 continue
+            if not target_is_test:
+                try:
+                    cand_rel = cand_py.relative_to(repo_root).as_posix()
+                except ValueError:
+                    cand_rel = cand_py.name
+                if _is_test_or_fixture_rel_path(cand_rel):
+                    continue
             try:
                 txt = cand_py.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -1229,7 +1283,7 @@ def _ts_extract_template_interpolations(inner: str) -> List[str]:
                     q = ch
                     j += 1
                     while j < n:
-                        if inner[j] == "\\" and q != "`":
+                        if inner[j] == "\\":
                             j += 2
                             continue
                         if inner[j] == q:
@@ -1570,26 +1624,192 @@ def _ts_is_constant_expr(
     return False
 
 
+def _ts_mask_string_literals(code: str) -> str:
+    """
+    Masks TS/JS string literals (`'...'`, `"..."`) and literal chunks of
+    backtick template literals (`` `...` ``) outside `${...}` interpolations by
+    replacing masked characters with spaces while preserving exact length and
+    all `\\n` / `\\r` characters so offsets and line numbers match `code` 1:1.
+    """
+    n = len(code)
+    out: List[str] = []
+    i = 0
+    in_template = False
+    template_stack: List[int] = []
+
+    while i < n:
+        ch = code[i]
+
+        if in_template:
+            if ch == "\\":
+                out.append(" ")
+                if i + 1 < n:
+                    nxt = code[i + 1]
+                    out.append(nxt if nxt in ("\n", "\r") else " ")
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if ch == "$" and i + 1 < n and code[i + 1] == "{":
+                out.append("${")
+                template_stack.append(0)
+                in_template = False
+                i += 2
+                continue
+            if ch == "`":
+                out.append("`")
+                in_template = False
+                i += 1
+                continue
+            out.append(ch if ch in ("\n", "\r") else " ")
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\":
+                    out.append(" ")
+                    if i + 1 < n:
+                        nxt = code[i + 1]
+                        if nxt == "\r" and i + 2 < n and code[i + 2] == "\n":
+                            out.append("\r\n")
+                            i += 3
+                        else:
+                            out.append(nxt if nxt in ("\n", "\r") else " ")
+                            i += 2
+                    else:
+                        i += 1
+                    continue
+                if c == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                if c == "\r":
+                    out.append("\r")
+                    i += 1
+                    if i < n and code[i] == "\n":
+                        out.append("\n")
+                        i += 1
+                    break
+                if c == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "`":
+            out.append("`")
+            in_template = True
+            i += 1
+            continue
+
+        if ch == "{":
+            if template_stack:
+                template_stack[-1] += 1
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "}":
+            if template_stack:
+                if template_stack[-1] == 0:
+                    template_stack.pop()
+                    in_template = True
+                else:
+                    template_stack[-1] -= 1
+            out.append(ch)
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _ts_find_matching_paren_in_masked(masked: str, open_p: int) -> int:
+    """Finds the matching `)` for `(` at `open_p` inside string-masked TS/JS code."""
+    n = len(masked)
+    if open_p < 0 or open_p >= n or masked[open_p] != "(":
+        return -1
+    depth = 0
+    i = open_p
+    while i < n:
+        ch = masked[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _ts_split_top_level_args_masked(orig_arg_str: str, masked_arg_str: str) -> List[str]:
+    """
+    Splits TS/JS call arguments on top-level commas using `masked_arg_str`
+    (where string/template literal chunks are masked to spaces) so balanced
+    `(...)`, `[...]`, `{...}` and commas inside literals never mis-split.
+    Slices exact `(start, end)` spans from `orig_arg_str`.
+    """
+    if not masked_arg_str.strip():
+        return []
+    spans: List[Tuple[int, int]] = []
+    depth_p = depth_b = depth_c = 0
+    start = 0
+    n = len(masked_arg_str)
+    for idx, ch in enumerate(masked_arg_str):
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+        elif ch == "[":
+            depth_b += 1
+        elif ch == "]":
+            depth_b = max(0, depth_b - 1)
+        elif ch == "{":
+            depth_c += 1
+        elif ch == "}":
+            depth_c = max(0, depth_c - 1)
+        elif ch == "," and depth_p == 0 and depth_b == 0 and depth_c == 0:
+            spans.append((start, idx))
+            start = idx + 1
+    if start < n and masked_arg_str[start:].strip():
+        spans.append((start, n))
+    elif not spans:
+        spans.append((start, n))
+    return [orig_arg_str[s:e].strip() for s, e in spans]
+
+
 def _ts_find_calls_by_name(stripped_code: str, fn_name: str) -> List[Tuple[int, List[str]]]:
     """Extracts `(line_no, arguments)` for all call sites of `fn_name(...)` in `stripped_code`."""
     out: List[Tuple[int, List[str]]] = []
     if not fn_name:
         return out
+    masked = _ts_mask_string_literals(stripped_code)
     rx = re.compile(rf"(?:[A-Za-z_$][\w$.]*\.)?\b{re.escape(fn_name)}\s*\(")
-    for m in rx.finditer(stripped_code):
-        prefix = stripped_code[max(0, m.start() - 24) : m.start()]
+    for m in rx.finditer(masked):
+        prefix = masked[max(0, m.start() - 24) : m.start()]
         if re.search(r"\b(?:function|async\s+function)\s+$", prefix):
             continue
         open_p = m.end() - 1
-        close_p = _find_matching_paren(stripped_code, open_p) if _find_matching_paren else stripped_code.find(")", open_p)
+        close_p = _ts_find_matching_paren_in_masked(masked, open_p)
         if close_p == -1:
             continue
         # Skip method/function definitions whose ')' is followed by optional return type + '{'
-        after_p = stripped_code[close_p + 1 : close_p + 80]
+        after_p = masked[close_p + 1 : close_p + 80]
         if re.match(r"^(?:\s*:\s*[^{;=\n]+)?\s*\{", after_p):
             continue
-        arg_str = stripped_code[open_p + 1 : close_p]
-        args = _split_top_level_args(arg_str) if _split_top_level_args else [a.strip() for a in arg_str.split(",") if a.strip()]
+        orig_arg_str = stripped_code[open_p + 1 : close_p]
+        masked_arg_str = masked[open_p + 1 : close_p]
+        args = _ts_split_top_level_args_masked(orig_arg_str, masked_arg_str)
         ln = _offset_to_line(stripped_code, m.start()) if _offset_to_line else stripped_code.count("\n", 0, m.start()) + 1
         out.append((ln, args))
     return out
@@ -1645,17 +1865,20 @@ def _inspect_ts_js_file_and_callers(
     if enc_sym is None and target_call is None and line_number > 0 and 1 <= line_number <= len(lines):
         stripped_lines = stripped.splitlines()
         ln_txt = stripped_lines[line_number - 1] if line_number - 1 < len(stripped_lines) else ""
-        m_call = re.search(r"(?:[A-Za-z_$][\w$.]*\.)?([A-Za-z_$][\w$]*)\s*\(", ln_txt)
+        ln_masked = _ts_mask_string_literals(ln_txt)
+        m_call = re.search(r"(?:[A-Za-z_$][\w$.]*\.)?([A-Za-z_$][\w$]*)\s*\(", ln_masked)
         if m_call and m_call.group(1) not in CONTROL_KEYWORDS:
-            prefix = ln_txt[: m_call.start()]
+            prefix = ln_masked[: m_call.start()]
             if not re.search(r"\b(?:function|class)\s*$", prefix):
                 open_p = m_call.end() - 1
-                close_p = _find_matching_paren(ln_txt, open_p) if _find_matching_paren else ln_txt.find(")", open_p)
+                close_p = _ts_find_matching_paren_in_masked(ln_masked, open_p)
                 if close_p != -1:
-                    after_p = ln_txt[close_p + 1 :]
+                    after_p = ln_masked[close_p + 1 :]
                     if not re.match(r"^(?:\s*:\s*[^{;=\n]+)?\s*\{", after_p):
-                        arg_str = ln_txt[open_p + 1 : close_p]
-                        top_level_call_args = _split_top_level_args(arg_str) if _split_top_level_args else [a.strip() for a in arg_str.split(",") if a.strip()]
+                        top_level_call_args = _ts_split_top_level_args_masked(
+                            ln_txt[open_p + 1 : close_p],
+                            ln_masked[open_p + 1 : close_p],
+                        )
                         top_level_call_expr = ln_txt[m_call.start() : close_p + 1][:160]
 
     if enc_sym is None and top_level_call_args is None:
@@ -1687,6 +1910,14 @@ def _inspect_ts_js_file_and_callers(
     if target_call is not None:
         sink_expr_str = target_call.raw_expr[:160]
         args_to_check = list(target_call.arguments)
+        # Re-extract with string-masked TS/JS scanner so escaped backticks / nested ${...} do not truncate args
+        if target_call.callee_name:
+            re_calls = _ts_find_calls_by_name(stripped, target_call.callee_name)
+            same_line_calls = [c_args for c_ln, c_args in re_calls if c_ln == target_call.line]
+            if len(same_line_calls) == 1:
+                args_to_check = list(same_line_calls[0])
+                if len(args_to_check) > len(target_call.arguments):
+                    sink_expr_str = f"{target_call.callee_name}({', '.join(args_to_check)})"[:160]
         all_direct_const = bool(args_to_check)
         for arg in args_to_check:
             if not _ts_is_constant_expr(
@@ -1819,11 +2050,19 @@ def _inspect_ts_js_file_and_callers(
         _inspect_ts_caller_file(target_file, source, language)
 
         # Bounded direct-importer callers across repo_root
+        target_is_test = _is_test_or_fixture_rel_path(rel_path)
         scanned = 0
         ts_exts = {".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
         for cand_ts in _iter_repo_code_files(repo_root, exts=ts_exts, limit=250):
             if cand_ts == target_file:
                 continue
+            if not target_is_test:
+                try:
+                    cand_rel = cand_ts.relative_to(repo_root).as_posix()
+                except ValueError:
+                    cand_rel = cand_ts.name
+                if _is_test_or_fixture_rel_path(cand_rel):
+                    continue
             try:
                 txt = cand_ts.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -2071,9 +2310,34 @@ def _evaluate_runtime_poc(
     if not transcript:
         return False, "Missing non-empty reproduced runtime PoC transcript."
 
-    if _has_missing_poc_disclaimer(transcript) or any(
-        tok in transcript.lower()
-        for tok in ("static_local_check", "python3 -m ast", "node --check", "cargo check")
+    static_check_texts = [
+        transcript,
+        cand.get("verification_command"),
+        cand.get("command"),
+        merged_meta.get("verification_command"),
+        merged_meta.get("command"),
+        verif_res.get("verification_command"),
+        verif_res.get("command"),
+    ]
+    static_blob = "\n".join(str(x) for x in static_check_texts if isinstance(x, str) and x.strip())
+    low_static_blob = static_blob.lower()
+    if (
+        _has_missing_poc_disclaimer(static_blob)
+        or _STATIC_AST_CMD_RX.search(static_blob)
+        or any(
+            tok in low_static_blob
+            for tok in (
+                "static_local_check",
+                "python3 -m ast",
+                "node --check",
+                "cargo check",
+                "python_ast_parse_ok",
+                "ast_parse_ok",
+                "syntax_check_only",
+                "tsc --noemit",
+                "go vet",
+            )
+        )
     ):
         return False, "Runtime PoC transcript contains static-only or missing-PoC disclaimer."
 

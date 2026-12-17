@@ -78,6 +78,7 @@ def _make_zip(path: Path) -> Path:
 @pytest.mark.parametrize("poc_rt_flag", [False, True])
 def test_challenger_validate_and_stage_blocks_unspecified_backend_even_when_poc_verified_true(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     poc_rt_flag: bool,
 ) -> None:
     """
@@ -85,6 +86,7 @@ def test_challenger_validate_and_stage_blocks_unspecified_backend_even_when_poc_
     `_resolve_honest_epistemic_grade` must NOT promote `verification_backend=""` (or
     `poc_verified_runtime=False`) into `PROVEN_RUNTIME` / `poe_level=3` / `"runtime_oracle"`.
     """
+    monkeypatch.setattr(bb, "RFCHUNT_ROOT", tmp_path)
     elig = _seed_elig(tmp_path, "anthropic")
     out_json = tmp_path / f"spoof_rt_{poc_rt_flag}.json"
     res = bb.validate_and_stage_hackerone_draft(
@@ -105,6 +107,8 @@ def test_challenger_validate_and_stage_blocks_unspecified_backend_even_when_poc_
         taint_path="req.body.cmd -> subprocess.run(cmd, shell=True)",
         out_path=str(out_json),
         eligibility_db=elig,
+        tickets_db_path=str(tmp_path / "tickets.db"),
+        ready_submit_md_path=str(tmp_path / "READY.md"),
     )
     assert res["staged"] is False, res
     assert res["status"] == "blocked_quality_gate", res

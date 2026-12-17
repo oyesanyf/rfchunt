@@ -2358,6 +2358,265 @@ def test_api_intent_with_weakness_id_only_is_not_fabricated_and_is_blocked(tmp_p
     )
 
 
+def test_static_ast_transcript_with_runtime_flags_blocked_in_collection(tmp_path: Path) -> None:
+    from engine.portal_draft_sync import _has_substantive_draft_proof, _has_verified_runtime_transcript
+
+    direct_res = _has_substantive_draft_proof(
+        {
+            "poc_transcript": "python3 -B -m ast foo.py",
+            "verification_backend": "docker",
+            "poc_verified_runtime": True,
+            "poe_level": 3,
+        }
+    )
+    assert direct_res == (False, 1)
+    assert isinstance(direct_res, tuple) and len(direct_res) == 2 and direct_res[0] is False
+
+    static_transcript = (
+        "Verification Backend: docker\n"
+        "Local Check: python_ast_parse_ok (ok=True)\n"
+        "Offline Verification Command: python3 -B -m ast foo.py\n"
+        "exit_code=0"
+    )
+    meta = {
+        "verification_backend": "docker",
+        "poc_verified_runtime": True,
+        "poe_level": 3,
+        "epistemic_status": "PROVEN_RUNTIME",
+        "has_independent_runtime_oracle": True,
+        "poc_transcript": static_transcript,
+    }
+    assert _has_verified_runtime_transcript(static_transcript, meta) is False
+    assert _has_verified_runtime_transcript("Static summary", meta) is False
+    assert _has_verified_runtime_transcript("Check: python -m py_compile app.py", {"has_independent_runtime_oracle": True}) is False
+    assert _has_verified_runtime_transcript("Check: tsc --noemit", {"has_independent_runtime_oracle": True}) is False
+    assert _has_verified_runtime_transcript("Check: go vet ./...", {"has_independent_runtime_oracle": True}) is False
+
+    h1_dir = tmp_path / "hackerone"
+    _make_staged_json(
+        h1_dir,
+        "static_ast_overclaim.json",
+        program_handle="acme",
+        report_id="H1-ACME-STATIC01",
+        title="SQLi in `query_items`",
+        asset="src/items.py:21",
+        extra={
+            "verification_backend": "docker",
+            "poc_verified_runtime": True,
+            "poe_level": 3,
+            "epistemic_status": "PROVEN_RUNTIME",
+            "has_independent_runtime_oracle": True,
+            "poc_transcript": static_transcript,
+        },
+    )
+
+    res = collect_eligible_portal_draft_candidates(
+        reports_dir=tmp_path,
+        include_api_intents=False,
+        dry_run=True,
+    )
+    assert res["candidates"] == []
+    assert res["skipped_unsubstantiated_count"] == 1
+    assert len(res["skipped"]) == 1
+    assert res["skipped"][0]["id"] == "H1-ACME-STATIC01"
+    assert res["skipped"][0]["status"] == "blocked_missing_runtime_poc"
+
+
+def test_trailing_fetch_error_preserves_saved_count_and_marks_unverified(tmp_path: Path) -> None:
+    h1_dir = tmp_path / "hackerone"
+    jp1 = _make_staged_json(
+        h1_dir,
+        "01_first.json",
+        program_handle="acme",
+        report_id="H1-ACME-OK01",
+        title="Auth bypass in `check_session`",
+        asset="src/session.py:14",
+    )
+    jp2 = _make_staged_json(
+        h1_dir,
+        "02_second.json",
+        program_handle="otherprog",
+        report_id="H1-OTHER-ERR02",
+        title="Path traversal in `read_export`",
+        asset="src/export.py:33",
+    )
+    db_path = h1_dir / "hackerone_tickets.db"
+    store = HackerOneTicketStore(db_path)
+    store.upsert_draft(
+        HackerOneReportDraft(
+            draft_id="H1-OTHER-ERR02",
+            fingerprint="othererr02fp",
+            program_handle="otherprog",
+            title="Path traversal in `read_export`",
+            weakness_cwe="CWE-22",
+            severity_rating="high",
+            epistemic_status="PROVEN_RUNTIME",
+            evidence_lane="VERIFIED_EXPLOIT",
+            poe_level=3,
+            poc_verified_runtime=True,
+            verification_backend="docker",
+            poc_transcript="HTTP/1.1 200 OK\nPASS: traversal reproduced",
+            taint_path="req.query.file -> open(file)",
+            asset_identifier="src/export.py:33",
+            scope_match_status="in_scope",
+            source_rule_id="OTHER-TRAV-1",
+            source_scanner="semgrep, bandit",
+            vulnerability_information="## Summary\nTraversal via req.query.file.",
+            impact="Arbitrary file read.",
+            submit_url="https://hackerone.com/otherprog/reports/new?type=team&report_type=vulnerability",
+        ),
+        state="ready_to_submit",
+    )
+
+    url1 = "https://hackerone.com/acme/reports/new?type=team&report_type=vulnerability"
+    url2 = "https://hackerone.com/otherprog/reports/new?type=team&report_type=vulnerability"
+
+    class _TrailingPollErrPage(_FakePage):
+        def __init__(self, routes: dict) -> None:
+            super().__init__(routes=routes)
+            self.fail_drafts_poll = False
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
+            if self.fail_drafts_poll and url == PORTAL_DRAFTS_FETCH_URL:
+                raise RuntimeError("Page.goto: net::ERR_ABORTED")
+            super().goto(url, wait_until=wait_until, timeout=timeout)
+
+    def _arm_poll_failure(page: _TrailingPollErrPage) -> None:
+        page.url = "https://hackerone.com/reports/888002"
+        page.body_text += "\nDraft saved"
+        page.fail_drafts_poll = True
+
+    elements2 = _standard_form_elements("https://hackerone.com/reports/888002", bugs_after=[])
+    elements2['button:has-text("Save draft")'] = [{"text": "Save draft", "on_click": _arm_poll_failure}]
+
+    page = _TrailingPollErrPage(
+        routes={
+            PORTAL_DRAFTS_URL: {"url": PORTAL_DRAFTS_URL, "body": "Drafts"},
+            url1: {
+                "url": url1,
+                "body": "Report Form 1",
+                "elements": _standard_form_elements(
+                    "https://hackerone.com/reports/888001",
+                    [{"id": "888001", "title": "Auth bypass in `check_session`", "substate": "editing"}],
+                ),
+            },
+            url2: {
+                "url": url2,
+                "body": "Report Form 2",
+                "elements": elements2,
+            },
+        }
+    )
+    ctx = _FakeContext(page)
+    browser = _FakeBrowser(ctx)
+
+    res = save_portal_drafts_via_cdp(
+        reports_dir=tmp_path,
+        include_api_intents=False,
+        verify_in_portal=True,
+        dry_run=False,
+        cdp_connector=lambda _u: browser,
+    )
+
+    assert res["status"] == "completed"
+    assert res["saved_count"] == 1
+    assert res["unverified_saved_count"] == 1
+    assert res["auto_submitted"] is False
+    assert res["submission_allowed"] is False
+    assert res["auto_submit_forbidden"] is True
+    assert "ERR_ABORTED" in res["warn"]
+
+    by_id = {r["candidate_id"]: r for r in res["results"]}
+    assert set(by_id.keys()) == {"H1-ACME-OK01", "H1-OTHER-ERR02"}
+    assert by_id["H1-ACME-OK01"]["status"] == "saved_portal_draft"
+    assert by_id["H1-ACME-OK01"]["saved"] is True
+    assert by_id["H1-OTHER-ERR02"]["status"] == "unverified_portal_draft"
+    assert by_id["H1-OTHER-ERR02"]["saved"] is False
+    assert by_id["H1-OTHER-ERR02"]["saved_confirmed"] is True
+    assert "ERR_ABORTED" in by_id["H1-OTHER-ERR02"]["verify_error"]
+
+    # Draft #1 persisted; draft #2 NOT marked saved in tickets/JSON, but remote_report_id indexed in signatures
+    assert json.loads(jp1.read_text(encoding="utf-8"))["portal_draft_saved"] is True
+    assert json.loads(jp2.read_text(encoding="utf-8")).get("portal_draft_saved") is not True
+    t2 = store.get_ticket("H1-OTHER-ERR02")
+    assert t2 is not None
+    assert t2["state"] == "ready_to_submit"
+    assert t2["site_draft_saved"] == 0
+    sigs = store.list_report_signatures(program_handle="otherprog")
+    assert any(s.get("remote_report_id") == "888002" and s.get("verdict_outcome") == "unverified_portal_draft" for s in sigs)
+
+
+def test_pre_save_exception_preserves_saved_count_and_partial_results(tmp_path: Path) -> None:
+    h1_dir = tmp_path / "hackerone"
+    jp1 = _make_staged_json(
+        h1_dir,
+        "01_first.json",
+        program_handle="acme",
+        report_id="H1-ACME-OK10",
+        title="Auth bypass in `check_admin`",
+        asset="src/admin.py:18",
+    )
+    _make_staged_json(
+        h1_dir,
+        "02_second.json",
+        program_handle="otherprog",
+        report_id="H1-OTHER-BOOM20",
+        title="Command injection in `run_tool`",
+        asset="src/tool.py:42",
+    )
+
+    url1 = "https://hackerone.com/acme/reports/new?type=team&report_type=vulnerability"
+    url2 = "https://hackerone.com/otherprog/reports/new?type=team&report_type=vulnerability"
+
+    def _raise_boom(_page: _FakePage) -> None:
+        raise RuntimeError("boom")
+
+    page = _FakePage(
+        routes={
+            PORTAL_DRAFTS_URL: {"url": PORTAL_DRAFTS_URL, "body": "Drafts"},
+            url1: {
+                "url": url1,
+                "body": "Report Form 1",
+                "elements": _standard_form_elements(
+                    "https://hackerone.com/reports/888010",
+                    [{"id": "888010", "title": "Auth bypass in `check_admin`", "substate": "editing"}],
+                ),
+            },
+            url2: _raise_boom,
+        }
+    )
+    ctx = _FakeContext(page)
+    browser = _FakeBrowser(ctx)
+
+    res = save_portal_drafts_via_cdp(
+        reports_dir=tmp_path,
+        include_api_intents=False,
+        verify_in_portal=True,
+        dry_run=False,
+        cdp_connector=lambda _u: browser,
+    )
+
+    assert res["status"] == "completed"
+    assert res["saved_count"] == 1
+    assert res["unverified_saved_count"] == 0
+    assert res["auto_submitted"] is False
+    assert res["submission_allowed"] is False
+    assert res["auto_submit_forbidden"] is True
+    assert "boom" in res["warn"]
+
+    by_id = {r["candidate_id"]: r for r in res["results"]}
+    assert set(by_id.keys()) == {"H1-ACME-OK10", "H1-OTHER-BOOM20"}
+    assert by_id["H1-ACME-OK10"]["status"] == "saved_portal_draft"
+    assert by_id["H1-ACME-OK10"]["saved"] is True
+    assert by_id["H1-OTHER-BOOM20"]["status"] == "save_portal_draft_error"
+    assert by_id["H1-OTHER-BOOM20"]["error"] == "boom"
+    assert by_id["H1-OTHER-BOOM20"]["saved"] is False
+    assert by_id["H1-OTHER-BOOM20"]["auto_submitted"] is False
+    assert by_id["H1-OTHER-BOOM20"]["submission_allowed"] is False
+    assert by_id["H1-OTHER-BOOM20"]["auto_submit_forbidden"] is True
+    assert json.loads(jp1.read_text(encoding="utf-8"))["portal_draft_saved"] is True
+
+
 
 
 

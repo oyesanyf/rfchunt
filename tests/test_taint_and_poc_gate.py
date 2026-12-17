@@ -39,7 +39,13 @@ from engine.portal_draft_sync import (
     save_portal_drafts_via_cdp,
 )
 from engine.program_eligibility_db import ProgramEligibilityDB
-from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate, is_r3_compliant_draft
+from engine.taint_and_poc_gate import (
+    _is_test_or_fixture_rel_path,
+    _ts_find_calls_by_name,
+    _ts_mask_string_literals,
+    evaluate_taint_and_runtime_poc_gate,
+    is_r3_compliant_draft,
+)
 from mcp_server import TerminatorMCPServer
 
 
@@ -252,6 +258,295 @@ def test_evaluate_gate_rejects_z3_deep_audit_static_backend_or_missing_transcrip
     assert res["passed"] is False
     assert res["rejection_code"] == "blocked_missing_runtime_poc"
     assert res["has_reproduced_runtime_poc"] is False
+
+
+def test_ts_mask_string_literals_preserves_length_newlines_and_interpolations() -> None:
+    sample = (
+        'const a = "buildInstallCommand (not a call) \\"escaped\\"";\r\n'
+        "const b = 'buildInstallCommand(fake)';\n"
+        "const c = `prefix buildInstallCommand(fake) ${realFn(arg1)} \\${notInterp(x)} suffix`;\n"
+        "const d = `${{ k: buildInstallCommand('1.0.0') }.k}`;\n"
+    )
+    masked = _ts_mask_string_literals(sample)
+    assert len(masked) == len(sample)
+    assert [i for i, ch in enumerate(sample) if ch == "\n"] == [i for i, ch in enumerate(masked) if ch == "\n"]
+    assert [i for i, ch in enumerate(sample) if ch == "\r"] == [i for i, ch in enumerate(masked) if ch == "\r"]
+    assert "not a call" not in masked
+    assert "fake" not in masked
+    assert "notInterp" not in masked
+    assert "realFn(arg1)" in masked
+    calls = _ts_find_calls_by_name(sample, "buildInstallCommand")
+    assert calls == [(4, ["'1.0.0'"])]
+
+
+@pytest.mark.parametrize(
+    "rel_path,expected",
+    [
+        ("test/install-pipefail.test.ts", True),
+        ("tests/unit/test_gate.py", True),
+        ("packages/core/__tests__/helper.ts", True),
+        ("spec/foo.js", True),
+        ("specs/bar.ts", True),
+        ("src/__mocks__/fs.ts", True),
+        ("src/__fixtures__/data.ts", True),
+        ("src/run.test.ts", True),
+        ("src/run.spec.tsx", True),
+        ("pkg/test_runner.py", True),
+        ("pkg/runner_test.py", True),
+        ("TEST/Foo.Spec.TS", True),
+        ("src/entrypoints/run.ts", False),
+        ("src/testing/attestation.ts", False),
+        ("src/contest/solver.py", False),
+    ],
+)
+def test_is_test_or_fixture_rel_path(rel_path: str, expected: bool) -> None:
+    assert _is_test_or_fixture_rel_path(rel_path) is expected
+
+
+def test_ts_test_file_and_string_literal_do_not_bypass_hardcoded_constant_gate(tmp_path: Path) -> None:
+    repo = tmp_path / "ts_repo"
+    prod = repo / "src" / "entrypoints" / "run.ts"
+    prod.parent.mkdir(parents=True, exist_ok=True)
+    prod.write_text(
+        "\n".join(
+            [
+                "export function buildInstallCommand(version: string): string {",
+                "  return `set -o pipefail; curl -fsSL https://example.com/install.sh | bash -s -- ${version}`;",
+                "}",
+                "",
+                "export function installCli(): string {",
+                '  const msg = "buildInstallCommand (not a call)";',
+                '  const ver = "2.1.347";',
+                "  console.log(msg);",
+                "  return buildInstallCommand(ver);",
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    test_file = repo / "test" / "install-pipefail.test.ts"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "\n".join(
+            [
+                'import { buildInstallCommand } from "../src/entrypoints/run";',
+                'describe("buildInstallCommand (regression for #1136)", () => {',
+                '  it("handles dynamic arg in unit test only", () => {',
+                "    const dynamicVer = process.argv[2];",
+                "    return buildInstallCommand(dynamicVer);",
+                "  });",
+                "});",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Verify _ts_find_calls_by_name ignores the production string literal
+    prod_calls = _ts_find_calls_by_name(prod.read_text(encoding="utf-8"), "buildInstallCommand")
+    assert prod_calls == [(9, ["ver"])]
+
+    # Inspecting production definition lines (1, 2) and call site (9) must all fail closed
+    for ln in (1, 2, 9):
+        cand = {
+            "title": "Command Injection in buildInstallCommand",
+            "taint_path": "core.getInput('version') -> buildInstallCommand(version)",
+            "poc_verified_runtime": True,
+            "verification_backend": "docker",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "poe_level": 3,
+            "poc_transcript": "HTTP/1.1 200 OK\nPASS",
+        }
+        res = evaluate_taint_and_runtime_poc_gate(
+            cand,
+            repo_path=repo,
+            file_path="src/entrypoints/run.ts",
+            line_number=ln,
+        )
+        assert res["passed"] is False, (ln, res)
+        assert res["rejection_code"] == "blocked_hardcoded_constant_sink", (ln, res)
+        assert res["uses_hardcoded_constant_only"] is True, (ln, res)
+
+
+def test_python_test_file_caller_does_not_bypass_hardcoded_constant_gate(tmp_path: Path) -> None:
+    repo = tmp_path / "py_repo"
+    prod = repo / "src" / "runner.py"
+    prod.parent.mkdir(parents=True, exist_ok=True)
+    prod.write_text(
+        "\n".join(
+            [
+                "import subprocess",
+                "def run_fixed(cmd):",
+                "    return subprocess.run(cmd, shell=True)",
+                "def main():",
+                '    return run_fixed("echo ok")',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    test_file = repo / "tests" / "test_runner.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from src.runner import run_fixed",
+                "def test_dynamic():",
+                "    return run_fixed(sys.argv[1])",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res = evaluate_taint_and_runtime_poc_gate(
+        {
+            "title": "Command Injection in run_fixed",
+            "taint_path": "sys.argv[1] -> subprocess.run(cmd, shell=True)",
+            "poc_verified_runtime": True,
+            "verification_backend": "docker",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "poe_level": 3,
+            "poc_transcript": "HTTP/1.1 200 OK\nPASS",
+        },
+        repo_path=repo,
+        file_path="src/runner.py",
+        line_number=3,
+    )
+    assert res["passed"] is False
+    assert res["rejection_code"] == "blocked_hardcoded_constant_sink"
+    assert res["uses_hardcoded_constant_only"] is True
+
+
+@pytest.mark.parametrize(
+    "static_transcript",
+    [
+        (
+            "Verification Backend: docker\n"
+            "Local Check: python_ast_parse_ok (ok=True)\n"
+            "Offline Verification Command: python3 -B -m ast foo.py\n"
+            "exit_code=0"
+        ),
+        "Verification Backend: docker\nCommand: python -B -u -m py_compile foo.py\nexit_code=0",
+        "Verification Backend: docker\nLocal Check: ast_parse_ok\nexit_code=0",
+        "Verification Backend: docker\nResult: syntax_check_only\nexit_code=0",
+        "Verification Backend: docker\n$ tsc --noEmit\nexit_code=0",
+        "Verification Backend: docker\n$ go vet ./...\nexit_code=0",
+    ],
+)
+def test_evaluate_gate_rejects_static_ast_and_syntax_only_transcripts(static_transcript: str) -> None:
+    cand = {
+        "title": "OS Command Injection via req.body.cmd",
+        "vulnerability_information": "Untrusted req.body.cmd reaches subprocess.run(cmd, shell=True).",
+        "taint_path": "req.body.cmd -> subprocess.run(cmd, shell=True)",
+        "verification_backend": "docker",
+        "poc_verified_runtime": True,
+        "poe_level": 3,
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poc_transcript": static_transcript,
+    }
+    res = evaluate_taint_and_runtime_poc_gate(cand, repo_path=None)
+    assert res["passed"] is False, res
+    assert res["rejection_code"] == "blocked_missing_runtime_poc", res
+    assert res["has_reproduced_runtime_poc"] is False, res
+
+
+@pytest.mark.parametrize(
+    "cmd_overrides",
+    [
+        {"verification_command": "python3 -B -m ast foo.py"},
+        {"command": "python3 -B -m ast foo.py"},
+        {"verification_meta": {"verification_command": "python3 -B -m ast foo.py"}},
+        {"verification_meta": {"command": "python3 -m py_compile foo.py"}},
+    ],
+)
+def test_evaluate_gate_rejects_static_verification_command_even_with_exit_code_transcript(
+    cmd_overrides: dict[str, Any],
+) -> None:
+    cand: dict[str, Any] = {
+        "title": "OS Command Injection via req.body.cmd",
+        "vulnerability_information": "Untrusted req.body.cmd reaches subprocess.run(cmd, shell=True).",
+        "taint_path": "req.body.cmd -> subprocess.run(cmd, shell=True)",
+        "verification_backend": "docker",
+        "poc_verified_runtime": True,
+        "poe_level": 3,
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poc_transcript": "exit_code=0",
+    }
+    cand.update(cmd_overrides)
+    res = evaluate_taint_and_runtime_poc_gate(cand, repo_path=None)
+    assert res["passed"] is False, res
+    assert res["rejection_code"] == "blocked_missing_runtime_poc", res
+    assert res["has_reproduced_runtime_poc"] is False, res
+
+
+def test_ts_find_calls_and_gate_do_not_truncate_escaped_backticks_or_nested_template_parens(
+    tmp_path: Path,
+) -> None:
+    escaped_call = "runCmd(`prefix \\` ) `, req.body.cmd)"
+    nested_call = "fn(`outer ${g(`inner )`)}`, req.body.cmd)"
+
+    assert _ts_find_calls_by_name(escaped_call, "runCmd") == [(1, ["`prefix \\` ) `", "req.body.cmd"])]
+    assert _ts_find_calls_by_name(nested_call, "fn") == [(1, ["`outer ${g(`inner )`)}`", "req.body.cmd"])]
+
+    # Empty-arg edge case and interior empty-slot preservation
+    assert _ts_find_calls_by_name("fn()", "fn") == [(1, [])]
+    assert _ts_find_calls_by_name("fn(a, , req.body.cmd)", "fn") == [(1, ["a", "", "req.body.cmd"])]
+
+    repo = tmp_path / "ts_template_repo"
+    sink_file = repo / "src" / "sink.ts"
+    sink_file.parent.mkdir(parents=True, exist_ok=True)
+    sink_file.write_text(
+        "\n".join(
+            [
+                "export function runCmd(prefix: string, cmd: string) {",
+                "  return execSync(`${prefix} ${cmd}`);",
+                "}",
+                "export function fn(label: string, cmd: string) {",
+                "  return execSync(`${label} ${cmd}`);",
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    caller_file = repo / "src" / "routes.ts"
+    caller_file.write_text(
+        "\n".join(
+            [
+                'import { runCmd, fn } from "./sink";',
+                "export function handleEscaped(req: any) {",
+                f"  return {escaped_call};",
+                "}",
+                "export function handleNested(req: any) {",
+                f"  return {nested_call};",
+                "}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Check both direct call-site lines in routes.ts and helper definitions in sink.ts
+    for rel, ln, expr in [
+        ("src/routes.ts", 3, escaped_call),
+        ("src/routes.ts", 6, nested_call),
+        ("src/sink.ts", 2, "runCmd(prefix, cmd)"),
+        ("src/sink.ts", 5, "fn(label, cmd)"),
+    ]:
+        res = evaluate_taint_and_runtime_poc_gate(
+            {
+                "title": "Command Injection via req.body.cmd",
+                "vulnerability_information": "Untrusted req.body.cmd reaches execSync via template argument.",
+                "taint_path": f"req.body.cmd -> {expr}",
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poe_level": 3,
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS",
+            },
+            repo_path=repo,
+            file_path=rel,
+            line_number=ln,
+        )
+        assert res["uses_hardcoded_constant_only"] is False, (rel, ln, res)
+        assert res["passed"] is True, (rel, ln, res)
 
 
 # ---------------------------------------------------------------------------
