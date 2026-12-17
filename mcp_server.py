@@ -1011,6 +1011,11 @@ class TerminatorMCPServer:
                         "enable_money_toolkit": {"type": "boolean", "default": False, "description": "Enable M7 8-tool money-making bug bounty toolkit on authorized remote hosts"},
                         "money_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of M7 toolkit adapter names"},
                         "zap_intensity": {"type": "string", "enum": ["baseline", "passive", "full", "intense"], "default": "intense"},
+                        "enable_exhaustive_local": {"type": "boolean", "default": True, "description": "Run exhaustive passive/offline local engines (Zizmor, Actionlint, GHA Agent, WebLLM+ATLAS, Mobile/MobSF, API/JWT/SD-JWT, AI Infra Guard, Parity Auditor, Physics Code Field, JS Bundle Analyzer)"},
+                        "enable_codex_review": {"type": "boolean", "default": False, "description": "Opt-in OpenAI Codex / OpenAI-compatible security review adapter"},
+                        "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
+                        "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
+                        "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds for ensemble and exhaustive local stages"},
                     },
                 },
             },
@@ -1157,6 +1162,11 @@ class TerminatorMCPServer:
                         "enable_stride": {"type": "boolean"},
                         "stride_diagrams": {"type": "array", "items": {"type": "string"}},
                         "stride_write_repo": {"type": "boolean", "default": False},
+                        "enable_exhaustive_local": {"type": "boolean", "default": True, "description": "Run exhaustive passive/offline local engines (Zizmor, Actionlint, GHA Agent, WebLLM+ATLAS, Mobile/MobSF, API/JWT/SD-JWT, AI Infra Guard, Parity Auditor, Physics Code Field, JS Bundle Analyzer)"},
+                        "enable_codex_review": {"type": "boolean", "default": False, "description": "Opt-in OpenAI Codex / OpenAI-compatible security review adapter"},
+                        "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
+                        "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
+                        "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds for ensemble and exhaustive local stages"},
                     },
                 },
             },
@@ -3457,6 +3467,19 @@ class TerminatorMCPServer:
             enable_ensemble = bool(self._parse_strict_bool(args, "enable_ensemble", True))
             ensemble_tools = self._parse_str_list(args, "ensemble_tools", None)
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
+            enable_exhaustive_local = bool(self._parse_strict_bool(args, "enable_exhaustive_local", True))
+            enable_codex_review = bool(self._parse_strict_bool(args, "enable_codex_review", False))
+            enable_strix = bool(self._parse_strict_bool(args, "enable_strix", False))
+            strix_mode = (self._parse_strict_str(args, "strix_mode", "quick") or "quick").strip().lower()
+            if strix_mode not in ("quick", "standard", "deep"):
+                raise ValueError(f"Unsupported strix_mode {strix_mode!r}; expected 'quick', 'standard', or 'deep'.")
+            max_duration_sec = self._parse_strict_float(
+                args,
+                "max_duration_sec",
+                None,
+                min_val=1.0,
+                max_val=3600.0,
+            )
             enable_compliance_map = bool(self._parse_strict_bool(args, "enable_compliance_map", True))
             enable_pqc_cbom = bool(self._parse_strict_bool(args, "enable_pqc_cbom", True))
             panel_models = self._parse_str_list(args, "panel_models", None)
@@ -3691,6 +3714,11 @@ class TerminatorMCPServer:
                     zap_intensity=str(self._parse_strict_str(args, "zap_intensity", "intense") or "intense"),
                     workspace_root=explicit_ws_root,
                     confine_reports_to_workspace_root=explicit_out_ws,
+                    enable_exhaustive_local=enable_exhaustive_local,
+                    enable_codex_review=enable_codex_review,
+                    enable_strix=enable_strix,
+                    strix_mode=strix_mode,
+                    max_duration_sec=max_duration_sec,
                 )
                 local_stride_target = resolved_repo or resolved_path
                 if (

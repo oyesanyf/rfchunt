@@ -4579,6 +4579,11 @@ def run_unified_all_scans(
     zap_intensity: str = "intense",
     workspace_root: Optional[Union[str, Path]] = None,
     confine_reports_to_workspace_root: bool = True,
+    enable_exhaustive_local: bool = True,
+    enable_codex_review: bool = False,
+    enable_strix: bool = False,
+    strix_mode: str = "quick",
+    max_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Execute ALL integrated RFCHunt security scanners against `--repo`, `--path`, or remote `--host` in one pass,
@@ -4600,6 +4605,11 @@ def run_unified_all_scans(
       - MultiImplementationDifferentialOracle: Differential 4-parser evaluation
     """
     t0 = time.monotonic()
+    _unified_deadline: Optional[float] = (
+        (t0 + float(max_duration_sec))
+        if (max_duration_sec is not None and float(max_duration_sec) > 0)
+        else None
+    )
     from engine.scan_accuracy_gate import SCAN_PROFILE_HACKERONE, resolve_scan_profile
 
     effective_scan_profile = resolve_scan_profile(
@@ -5351,12 +5361,18 @@ def run_unified_all_scans(
                 for dup_tid in ("mantis", "aiscan", "raptor", "rea", "artex", "phi", "droid_llm_hunter", "pqc_cbom"):
                     if not req_low or dup_tid not in req_low:
                         eff_disabled.add(dup_tid)
+                _rem_ens_budget: Optional[float] = None
+                if _unified_deadline is not None:
+                    _rem_ens_budget = max(1.0, _unified_deadline - time.monotonic())
                 return orch.run_free_scanners(
                     scan_root,
                     requested_tools=ensemble_tools,
                     disabled_tools=eff_disabled,
                     enable_diff_review=bool(enable_diff_review),
                     enable_pyrit_eval=bool(enable_pyrit_eval),
+                    enable_codex_review=bool(enable_codex_review),
+                    enable_strix=bool(enable_strix),
+                    strix_mode=str(strix_mode or "quick"),
                     enable_droid_llm_hunter=enable_droid_llm_hunter,
                     apk_path=apk_path,
                     android_package=android_package,
@@ -5371,6 +5387,7 @@ def run_unified_all_scans(
                     enable_money_toolkit=bool(enable_money_toolkit),
                     money_tools=money_tools,
                     zap_intensity=zap_intensity,
+                    max_duration_sec=_rem_ens_budget,
                 )
             except Exception as exc:
                 return {"status": "error", "error": str(exc), "runtime_capabilities": {}, "planner": {}, "scanners": {}, "total_findings": 0, "findings": []}
@@ -6030,6 +6047,78 @@ def run_unified_all_scans(
                 h2_desync_res = fut_h2_desync.result()
             if fut_oracle is not None:
                 oracle_res = fut_oracle.result()
+
+        # 1b. Exhaustive passive/offline local engines (Zizmor, Actionlint, GHA Agent, WebLLM+ATLAS,
+        #     Mobile/MobSF, API/JWT/SD-JWT, AI Infra Guard, Parity Auditor, Physics Code Field, JS Bundle)
+        exhaustive_local_executed = False
+        exhaustive_local_res: Dict[str, Any] = {
+            "status": "skipped:disabled" if not enable_exhaustive_local else "skipped:no_local_target",
+            "engines_executed": [],
+            "total_findings": 0,
+            "telemetry": {},
+            "findings": [],
+        }
+        if enable_exhaustive_local and has_local and local_target_path:
+            _exh_target_p = Path(local_target_path)
+            if _exh_target_p.is_dir() or (
+                _exh_target_p.is_file() and _exh_target_p.suffix.lower() in (".yml", ".yaml")
+            ):
+                _rem_exh = (_unified_deadline - time.monotonic()) if _unified_deadline is not None else None
+                if _rem_exh is not None and _rem_exh <= 5.0:
+                    exhaustive_local_res["status"] = "skipped:budget_exhausted"
+                else:
+                    try:
+                        from engine.ensemble_orchestrator import EnsembleOrchestrator
+
+                        _skip_exh: set[str] = set()
+                        if enable_rea and rea_local_root and str(rea_res.get("status") or "") not in ("disabled", "rejected_unsafe"):
+                            _skip_exh.add("rea")
+                        if enable_ensemble and isinstance(ensemble_run_res, dict):
+                            _ens_sc = ensemble_run_res.get("scanners") or {}
+                            for _ek, _exh_k in (
+                                ("semantic_boundaries", "semantic_boundaries"),
+                                ("graphql_openapi_authz", "graphql_openapi_authz"),
+                                ("phi_three_engine", "phi_three_engine"),
+                                ("formal_z3", "z3_formal"),
+                            ):
+                                _st_str = str((_ens_sc.get(_ek) or {}).get("status") or "")
+                                if _st_str.startswith(("executed_", "completed")):
+                                    _skip_exh.add(_exh_k)
+
+                        _exh_orch = EnsembleOrchestrator(reports_dir=str(out_dir), embedded=True)
+                        _exh_findings, _exh_tele = _exh_orch.run_exhaustive_local_engines(
+                            _exh_target_p,
+                            refresh_stix=False,
+                            embedded=True,
+                            model=None,
+                            enable_llm_verify=False,
+                            gha_only=bool(_exh_target_p.is_file() and _exh_target_p.suffix.lower() in (".yml", ".yaml")),
+                            no_external_scanners=True,
+                            program="generic",
+                            deadline=_unified_deadline,
+                            skip_engines=_skip_exh,
+                        )
+                        _exh_dicts = [
+                            ef.to_dict() if hasattr(ef, "to_dict") else dict(ef)
+                            for ef in (_exh_findings or ())
+                        ]
+                        exhaustive_local_executed = True
+                        exhaustive_local_res = {
+                            "status": "completed",
+                            "engines_executed": list(_exh_tele.get("engines_executed") or []),
+                            "total_findings": len(_exh_dicts),
+                            "telemetry": dict(_exh_tele or {}),
+                            "findings": _exh_dicts,
+                        }
+                    except Exception as _exh_exc:
+                        exhaustive_local_res = {
+                            "status": "degraded_error",
+                            "engines_executed": [],
+                            "total_findings": 0,
+                            "telemetry": {},
+                            "findings": [],
+                            "error": str(_exh_exc),
+                        }
 
         # 2. Synthesize Cross-Layer Prompt Smuggling & RFC Desync Probes (Module 19) before ARTEX chaining
         smuggle_res: Dict[str, Any] = {"probes_generated": 0, "probes": []}
@@ -7554,6 +7643,23 @@ def run_unified_all_scans(
                     "poe_level": int(hf_item.get("poe_level", 2) or 2),
                 })
 
+        for ex_f in (exhaustive_local_res.get("findings") if isinstance(exhaustive_local_res, dict) else []) or []:
+            if isinstance(ex_f, dict):
+                raw_aggregated_findings.append({
+                    **ex_f,
+                    "rule_id": ex_f.get("rule_id") or "EXHAUSTIVE-LOCAL-001",
+                    "title": ex_f.get("title") or "Exhaustive Local Engine Finding",
+                    "severity": str(ex_f.get("severity") or "MEDIUM").upper(),
+                    "cwe": ex_f.get("cwe") or "CWE-20",
+                    "file_path": ex_f.get("file_path") or target_path,
+                    "line_number": int(ex_f.get("line_number") or ex_f.get("line") or 1),
+                    "description": ex_f.get("description") or ex_f.get("summary") or "",
+                    "remediation": ex_f.get("remediation") or "",
+                    "scanner": ex_f.get("scanner") or ex_f.get("engine") or "ExhaustiveLocalEngine",
+                    "evidence_lane": ex_f.get("evidence_lane") or "DETERMINISTIC_STATIC",
+                    "poe_level": int(ex_f.get("poe_level") or 2),
+                })
+
         # Lossless Zero-Skip Intelligent Ensemble Consensus across EVERY raw finding (dropped_count == 0)
         ensemble_finalized: Dict[str, Any] = {
             "zero_findings_dropped": True,
@@ -7602,6 +7708,11 @@ def run_unified_all_scans(
                         "mode": "har_detectors_rea_llm",
                         "total_findings": int(har_hunt_res.get("total_findings", 0) or 0),
                         "report_files": har_hunt_res.get("report_files") or {},
+                    },
+                    "exhaustive_local_engines": {
+                        "status": str(exhaustive_local_res.get("status", "disabled")),
+                        "mode": "exhaustive_local_embedded",
+                        "total_findings": int(exhaustive_local_res.get("total_findings", 0) or 0),
                     },
                 }
                 ensemble_finalized = _ens_orch.finalize_lossless_artifacts(
@@ -8468,7 +8579,15 @@ def run_unified_all_scans(
                 "har_threat_hunter": {
                     k: v for k, v in har_hunt_res.items() if k != "findings"
                 },
+                "exhaustive_local_engines": {
+                    k: v for k, v in exhaustive_local_res.items() if k != "findings"
+                },
             },
+            "exhaustive_local_engines_executed": exhaustive_local_executed,
+            "exhaustive_local_engines": {
+                k: v for k, v in exhaustive_local_res.items() if k != "findings"
+            },
+            "exhaustive_local_findings": list(exhaustive_local_res.get("findings") or []),
             "runtime_capabilities": ensemble_run_res.get("runtime_capabilities") or {},
             "ensemble": {
                 "enabled": bool(enable_ensemble),

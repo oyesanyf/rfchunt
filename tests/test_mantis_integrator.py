@@ -826,6 +826,7 @@ def test_unified_all_scans_none_findings_and_none_threat_model(monkeypatch: pyte
             repo=str(sample_repo),
             use_fusion=False,
             enable_ensemble=False,
+            enable_exhaustive_local=False,
             enable_verification_inversion=False,
             enable_pqc_cbom=False,
             enable_arxiv_detect=False,

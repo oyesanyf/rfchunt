@@ -327,3 +327,237 @@ def test_mcp_semantic_boundary_max_duration_sec(tmp_path: Path):
         assert bb_resp["result"]["isError"] is False
     finally:
         srv.db.close()
+
+
+def test_unified_all_scans_runs_exhaustive_local_and_forwards_flags_no_double_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from unittest.mock import patch
+
+    import engine.aiscan_integrator as ai_mod
+    import engine.cli_cmd_scanners as cli_scanners
+    import engine.mantis_integrator as mi_mod
+    from engine.cli_parser import build_swarm_parser
+    from engine.ensemble_orchestrator import EnsembleOrchestrator
+    from mcp_server import TerminatorMCPServer
+
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    repo = tmp_path / "mini_exh_repo"
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "name: CI\non: pull_request_target\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{ github.event.pull_request.title }}\n",
+        encoding="utf-8",
+    )
+    (repo / "app.js").write_text("function x(u){ document.body.innerHTML = u; }\n", encoding="utf-8")
+
+    # (a) Default enable_exhaustive_local=True executes run_exhaustive_local_engines & merges findings;
+    #     enable_exhaustive_local=False skips cleanly with status 'skipped:disabled'.
+    with (
+        patch.object(mi_mod.MantisIntegrator, "run_scan", return_value={"findings": [], "threat_model": {}, "total_findings": 0}),
+        patch.object(ai_mod.AiscanIntegrator, "scan_target", return_value={"findings": [], "endpoints": [], "total_findings": 0}),
+        patch.object(mi_mod, "_run_cross_platform_raptor_fallback", return_value={"findings": [], "total_findings": 0}),
+    ):
+        res_on = mi_mod.run_unified_all_scans(
+            repo=str(repo),
+            use_fusion=False,
+            enable_ensemble=False,
+            enable_preflight=False,
+            enable_rea=False,
+            enable_pqc_cbom=False,
+            enable_droid_llm_hunter=False,
+            enable_verification_inversion=False,
+            enable_arxiv_detect=False,
+            enable_last30days_skills=False,
+            enable_pe_audit=False,
+            reports_dir=str(tmp_path / "rep_on"),
+            quiet=True,
+        )
+        assert res_on["exhaustive_local_engines_executed"] is True
+        assert res_on["exhaustive_local_engines"]["status"] == "completed"
+        assert {"zizmor", "actionlint", "gha_agent", "js_bundle"}.issubset(
+            set(res_on["exhaustive_local_engines"]["engines_executed"])
+        )
+        assert res_on["total_aggregated_findings"] >= 1
+
+        res_off = mi_mod.run_unified_all_scans(
+            repo=str(repo),
+            use_fusion=False,
+            enable_ensemble=False,
+            enable_exhaustive_local=False,
+            enable_preflight=False,
+            enable_rea=False,
+            enable_pqc_cbom=False,
+            enable_droid_llm_hunter=False,
+            enable_verification_inversion=False,
+            enable_arxiv_detect=False,
+            enable_last30days_skills=False,
+            enable_pe_audit=False,
+            reports_dir=str(tmp_path / "rep_off"),
+            quiet=True,
+        )
+        assert res_off["exhaustive_local_engines_executed"] is False
+        assert res_off["exhaustive_local_engines"]["status"] == "skipped:disabled"
+
+    # (b) Forwarding of enable_codex_review, enable_strix, strix_mode, max_duration_sec in run_unified_all_scans & MCP schema
+    captured_free: dict = {}
+
+    def _spy_run_free(self, target_path: str, **kwargs):
+        captured_free.update(kwargs)
+        return {
+            "target_path": target_path,
+            "runtime_capabilities": {},
+            "native_binary_summary": {},
+            "planner": {"target_root": target_path, "total_files_discovered": 1},
+            "provision_summary": {},
+            "scanners": {},
+            "chains": [],
+            "chains_synthesized": 0,
+            "attack_chaining": {},
+            "total_findings": 0,
+            "findings": [],
+            "elapsed_sec": 0.01,
+        }
+
+    with (
+        patch.object(mi_mod.MantisIntegrator, "run_scan", return_value={"findings": [], "threat_model": {}, "total_findings": 0}),
+        patch.object(ai_mod.AiscanIntegrator, "scan_target", return_value={"findings": [], "endpoints": [], "total_findings": 0}),
+        patch.object(mi_mod, "_run_cross_platform_raptor_fallback", return_value={"findings": [], "total_findings": 0}),
+        patch.object(EnsembleOrchestrator, "run_free_scanners", _spy_run_free),
+    ):
+        mi_mod.run_unified_all_scans(
+            repo=str(repo),
+            use_fusion=False,
+            enable_ensemble=True,
+            enable_exhaustive_local=False,
+            enable_codex_review=True,
+            enable_strix=True,
+            strix_mode="standard",
+            max_duration_sec=120.0,
+            enable_preflight=False,
+            enable_rea=False,
+            enable_pqc_cbom=False,
+            enable_droid_llm_hunter=False,
+            enable_verification_inversion=False,
+            enable_arxiv_detect=False,
+            enable_last30days_skills=False,
+            enable_pe_audit=False,
+            reports_dir=str(tmp_path / "rep_fwd"),
+            quiet=True,
+        )
+    assert captured_free["enable_codex_review"] is True
+    assert captured_free["enable_strix"] is True
+    assert captured_free["strix_mode"] == "standard"
+    assert captured_free["max_duration_sec"] is not None and 1.0 <= captured_free["max_duration_sec"] <= 120.0
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "mcp_schema.db"), workspace_root=str(tmp_path))
+    try:
+        tools = {t["name"]: t for t in srv._get_tool_definitions()}
+        for tname in ("run_all_scans", "mantis_scan_all"):
+            props = tools[tname]["inputSchema"]["properties"]
+            for key in ("enable_exhaustive_local", "enable_codex_review", "enable_strix", "strix_mode", "max_duration_sec"):
+                assert key in props, f"{key} missing from {tname} schema"
+
+        mcp_fwd: dict = {}
+
+        def _fake_unified(**kw):
+            mcp_fwd.update(kw)
+            return {"status": "ok", "findings": [], "report_files": {}}
+
+        with patch("engine.mantis_integrator.run_unified_all_scans", side_effect=_fake_unified):
+            srv._execute_tool(
+                "run_all_scans",
+                {
+                    "repo": str(repo),
+                    "output_dir": str(tmp_path / "mcp_fwd_out"),
+                    "enable_exhaustive_local": False,
+                    "enable_codex_review": True,
+                    "enable_strix": True,
+                    "strix_mode": "deep",
+                    "max_duration_sec": 75.0,
+                    "enable_stride": False,
+                },
+            )
+        assert mcp_fwd["enable_exhaustive_local"] is False
+        assert mcp_fwd["enable_codex_review"] is True
+        assert mcp_fwd["enable_strix"] is True
+        assert mcp_fwd["strix_mode"] == "deep"
+        assert mcp_fwd["max_duration_sec"] == 75.0
+    finally:
+        srv.db.close()
+
+    # (c) cmd_all does NOT double-run run_exhaustive_local_engines when unified result already executed it
+    exh_calls: list[str] = []
+    orig_exh = EnsembleOrchestrator.run_exhaustive_local_engines
+
+    def _counting_exh(*a, **kw):
+        exh_calls.append("called")
+        return orig_exh(*a, **kw)
+
+    unified_stub = {
+        "target_path": str(repo),
+        "mode": "unified_all_scans",
+        "elapsed_sec": 0.05,
+        "total_aggregated_findings": 0,
+        "primary_findings_count": 0,
+        "verified_exploits_count": 0,
+        "deterministic_static_count": 0,
+        "speculative_hypotheses_count": 0,
+        "chains_synthesized": 0,
+        "severity_counts": {},
+        "findings": [],
+        "exhaustive_local_engines_executed": True,
+        "exhaustive_local_engines": {
+            "status": "completed",
+            "engines_executed": ["zizmor", "actionlint", "js_bundle"],
+            "total_findings": 0,
+            "telemetry": {"engines_executed": ["zizmor", "actionlint", "js_bundle"]},
+        },
+        "exhaustive_local_findings": [],
+        "report_files": {"combined_json": str(tmp_path / "cmd_all_out" / "combined.json")},
+    }
+    (tmp_path / "cmd_all_out").mkdir(parents=True, exist_ok=True)
+    parser = build_swarm_parser()
+
+    # Non-ensemble branch of cmd_all
+    args_no_ens = parser.parse_args(
+        [
+            "--all",
+            "--repo",
+            str(repo),
+            "--output-dir",
+            str(tmp_path / "cmd_all_out"),
+            "--db",
+            str(tmp_path / "cmd_all1.db"),
+            "--no-stride",
+            "--json",
+        ]
+    )
+    with (
+        patch("engine.mantis_integrator.run_unified_all_scans", return_value=dict(unified_stub)),
+        patch.object(EnsembleOrchestrator, "run_exhaustive_local_engines", side_effect=_counting_exh),
+    ):
+        cli_scanners.cmd_all(args_no_ens)
+    assert exh_calls == []
+
+    # Ensemble branch of cmd_all
+    args_ens = parser.parse_args(
+        [
+            "--all",
+            "--ensemble",
+            "--repo",
+            str(repo),
+            "--output-dir",
+            str(tmp_path / "cmd_all_out"),
+            "--db",
+            str(tmp_path / "cmd_all2.db"),
+            "--no-stride",
+            "--embedded",
+            "--json",
+        ]
+    )
+    with (
+        patch("engine.mantis_integrator.run_unified_all_scans", return_value=dict(unified_stub)),
+        patch.object(EnsembleOrchestrator, "run_exhaustive_local_engines", side_effect=_counting_exh),
+    ):
+        cli_scanners.cmd_all(args_ens)
+    assert exh_calls == []

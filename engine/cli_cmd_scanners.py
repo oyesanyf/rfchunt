@@ -2746,6 +2746,9 @@ def cmd_all(args):
             "ensemble_disabled_tools": _collect_ensemble_disabled_tools(args),
             "enable_diff_review": bool(getattr(args, "enable_diff_review", False)),
             "enable_pyrit_eval": bool(getattr(args, "enable_pyrit_eval", False)),
+            "enable_codex_review": bool(getattr(args, "enable_codex_review", False)),
+            "enable_strix": bool(getattr(args, "enable_strix", False)),
+            "strix_mode": str(getattr(args, "strix_mode", "quick") or "quick"),
             "enable_cloudflare_audit": not bool(getattr(args, "no_cloudflare_audit", False)),
             "enable_compliance_map": not bool(getattr(args, "no_compliance_map", False)),
             "panel_models": _parse_csv_list(getattr(args, "panel_models", None)) or None,
@@ -3103,19 +3106,23 @@ def cmd_all(args):
 
             with _stdout_ctx:
                 if is_local_target:
-                    local_findings, local_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
-                        ens_target_p,
-                        refresh_stix=(not ens_offline),
-                        embedded=ens_embedded,
-                        model=ens_model,
-                        enable_llm_verify=ens_llm_verify,
-                        gha_only=bool(getattr(args, "gha_only", False)) or (ens_target_p.is_file() and ens_target_p.suffix.lower() in (".yml", ".yaml")),
-                        no_external_scanners=bool(getattr(args, "no_external_scanners", False)),
-                        lean_dir=orch.lean_dir,
-                        program=str(getattr(args, "program", "generic") or "generic"),
-                    )
-                    orch.last_telemetry = local_tele
-                    merged_findings.extend(local_findings)
+                    if res.get("exhaustive_local_engines_executed") is True and not bool(getattr(args, "gha_only", False)):
+                        _exh_meta = res.get("exhaustive_local_engines") or {}
+                        orch.last_telemetry = dict(_exh_meta.get("telemetry") or {})
+                    else:
+                        local_findings, local_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
+                            ens_target_p,
+                            refresh_stix=(not ens_offline),
+                            embedded=ens_embedded,
+                            model=ens_model,
+                            enable_llm_verify=ens_llm_verify,
+                            gha_only=bool(getattr(args, "gha_only", False)) or (ens_target_p.is_file() and ens_target_p.suffix.lower() in (".yml", ".yaml")),
+                            no_external_scanners=bool(getattr(args, "no_external_scanners", False)),
+                            lean_dir=orch.lean_dir,
+                            program=str(getattr(args, "program", "generic") or "generic"),
+                        )
+                        orch.last_telemetry = local_tele
+                        merged_findings.extend(local_findings)
 
                 ens_rep = orch.run(
                     ensemble_target,
@@ -3190,38 +3197,66 @@ def cmd_all(args):
                         or (not bool(getattr(args, "preflight_live", True)))
                     )
                     _all_embedded = bool(getattr(args, "embedded", False))
-                    _all_tools_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
-                    with _all_tools_ctx:
-                        _extra_local_findings, _extra_local_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
-                            _local_target_p,
-                            refresh_stix=False,
-                            embedded=_all_embedded,
-                            model=None,
-                            enable_llm_verify=False,
-                            gha_only=bool(getattr(args, "gha_only", False))
-                            or (_local_target_p.is_file() and _local_target_p.suffix.lower() in (".yml", ".yaml")),
-                            no_external_scanners=bool(getattr(args, "no_external_scanners", False)) or _all_offline,
-                            program=str(getattr(args, "program", "generic") or "generic"),
+                    if res.get("exhaustive_local_engines_executed") is True and not bool(getattr(args, "gha_only", False)):
+                        _exh_meta = res.get("exhaustive_local_engines") or {}
+                        _exh_dicts = list(res.get("exhaustive_local_findings") or [])
+                        _extra_local_tele = dict(_exh_meta.get("telemetry") or {})
+                        _prod_cands = [
+                            ef_d
+                            for ef_d in _exh_dicts
+                            if isinstance(ef_d, dict) and not bool(ef_d.get("non_production_noise", False))
+                        ]
+                        _acdso_s2 = (
+                            rank_stage2_candidates(_prod_cands, top_k=5)
+                            if _prod_cands
+                            else {"selected": [], "pareto_count": 0, "total_candidates": 0}
                         )
-                    _prod_cands = [
-                        ef.to_dict()
-                        for ef in _extra_local_findings
-                        if not getattr(ef, "non_production_noise", False)
-                    ]
-                    _acdso_s2 = (
-                        rank_stage2_candidates(_prod_cands, top_k=5)
-                        if _prod_cands
-                        else {"selected": [], "pareto_count": 0, "total_candidates": 0}
-                    )
-                    res["exhaustive_local_findings"] = [ef.to_dict() for ef in _extra_local_findings]
-                    res.setdefault("engines", {})["exhaustive_local_tools"] = {
-                        "status": "completed",
-                        "engines_executed": list(_extra_local_tele.get("engines_executed") or []),
-                        "total_findings": len(_extra_local_findings),
-                        "production_findings": len(_prod_cands),
-                        "telemetry": _extra_local_tele,
-                        "acdso_stage2": _acdso_s2,
-                    }
+                        res["exhaustive_local_findings"] = _exh_dicts
+                        res.setdefault("engines", {})["exhaustive_local_tools"] = {
+                            "status": "completed",
+                            "engines_executed": list(
+                                _extra_local_tele.get("engines_executed")
+                                or _exh_meta.get("engines_executed")
+                                or []
+                            ),
+                            "total_findings": len(_exh_dicts),
+                            "production_findings": len(_prod_cands),
+                            "telemetry": _extra_local_tele,
+                            "acdso_stage2": _acdso_s2,
+                        }
+                    else:
+                        _all_tools_ctx = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+                        with _all_tools_ctx:
+                            _extra_local_findings, _extra_local_tele = EnsembleOrchestrator.run_exhaustive_local_engines(
+                                _local_target_p,
+                                refresh_stix=False,
+                                embedded=_all_embedded,
+                                model=None,
+                                enable_llm_verify=False,
+                                gha_only=bool(getattr(args, "gha_only", False))
+                                or (_local_target_p.is_file() and _local_target_p.suffix.lower() in (".yml", ".yaml")),
+                                no_external_scanners=bool(getattr(args, "no_external_scanners", False)) or _all_offline,
+                                program=str(getattr(args, "program", "generic") or "generic"),
+                            )
+                        _prod_cands = [
+                            ef.to_dict()
+                            for ef in _extra_local_findings
+                            if not getattr(ef, "non_production_noise", False)
+                        ]
+                        _acdso_s2 = (
+                            rank_stage2_candidates(_prod_cands, top_k=5)
+                            if _prod_cands
+                            else {"selected": [], "pareto_count": 0, "total_candidates": 0}
+                        )
+                        res["exhaustive_local_findings"] = [ef.to_dict() for ef in _extra_local_findings]
+                        res.setdefault("engines", {})["exhaustive_local_tools"] = {
+                            "status": "completed",
+                            "engines_executed": list(_extra_local_tele.get("engines_executed") or []),
+                            "total_findings": len(_extra_local_findings),
+                            "production_findings": len(_prod_cands),
+                            "telemetry": _extra_local_tele,
+                            "acdso_stage2": _acdso_s2,
+                        }
                     _combined_json_p = str((res.get("report_files") or {}).get("combined_json") or "").strip()
                     if _combined_json_p and Path(_combined_json_p).parent.exists():
                         Path(_combined_json_p).write_text(_all_tools_json.dumps(res, indent=2, default=str), encoding="utf-8")

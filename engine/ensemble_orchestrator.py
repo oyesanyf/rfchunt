@@ -8036,6 +8036,8 @@ class EnsembleOrchestrator:
         no_external_scanners: bool = False,
         lean_dir: str | Path | None = None,
         program: str = "generic",
+        deadline: float | None = None,
+        skip_engines: Sequence[str] | set[str] | None = None,
     ) -> tuple[list[EngineFinding], dict[str, Any]]:
         """
         Default exhaustive multi-engine local fan-out (bounded ThreadPoolExecutor).
@@ -8669,40 +8671,102 @@ class EnsembleOrchestrator:
             out = [_finding_from_dict(item, default_engine="phi_three_engine") for item in (res.get("findings") or ())]
             return ("phi_three_engine", out, {"status": res.get("status", "completed"), "findings": len(out)})
 
-        tasks = [_run_zizmor, _run_actionlint, _run_gha_agent_auditor]
+        named_tasks: list[tuple[str, Callable[[], tuple[str, list[EngineFinding], dict[str, Any]]]]] = [
+            ("zizmor", _run_zizmor),
+            ("actionlint", _run_actionlint),
+            ("gha_agent", _run_gha_agent_auditor),
+        ]
         if not gha_only:
-            tasks.extend(
+            named_tasks.extend(
                 [
-                    _run_web_llm_atlas,
-                    _run_lean4,
-                    _run_semgrep_raptor,
-                    _run_rea,
-                    _run_trufflehog,
-                    _run_mobile_mobsf,
-                    _run_api_jwt_sdjwt,
-                    _run_ai_infra_guard,
-                    _run_parity_auditor,
-                    _run_physics_code_field,
-                    _run_z3_formal,
-                    _run_js_bundle_analyzer,
-                    _run_semantic_boundaries,
-                    _run_graphql_openapi,
-                    _run_phi_three_engine,
+                    ("web_llm+atlas_stix", _run_web_llm_atlas),
+                    ("lean4", _run_lean4),
+                    ("raptor_semgrep", _run_semgrep_raptor),
+                    ("rea", _run_rea),
+                    ("trufflehog", _run_trufflehog),
+                    ("mobile_mobsf", _run_mobile_mobsf),
+                    ("api_jwt_sdjwt", _run_api_jwt_sdjwt),
+                    ("ai_infra_guard", _run_ai_infra_guard),
+                    ("parity_auditor", _run_parity_auditor),
+                    ("physics_code_field", _run_physics_code_field),
+                    ("z3_formal", _run_z3_formal),
+                    ("js_bundle", _run_js_bundle_analyzer),
+                    ("semantic_boundaries", _run_semantic_boundaries),
+                    ("graphql_openapi_authz", _run_graphql_openapi),
+                    ("phi_three_engine", _run_phi_three_engine),
                 ]
             )
 
-        with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
-            futs = [pool.submit(fn) for fn in tasks]
-            for fut in futs:
-                try:
-                    eng_name, eng_findings, info = fut.result()
-                    telemetry["engines_executed"].append(eng_name)
-                    telemetry[eng_name] = info
-                    collected.extend(eng_findings)
-                except Exception as exc:  # noqa: BLE001
-                    telemetry.setdefault("errors", []).append(str(exc))
+        skip_set = {str(s).strip().lower() for s in (skip_engines or ()) if str(s).strip()}
+        tasks: list[tuple[str, Callable[[], tuple[str, list[EngineFinding], dict[str, Any]]]]] = []
+        for eng_key, fn in named_tasks:
+            if eng_key.lower() in skip_set:
+                telemetry[eng_key] = {"status": "skipped_already_executed"}
+            else:
+                tasks.append((eng_key, fn))
 
-        if eff_llm_verify:
+        if deadline is not None and time.monotonic() >= deadline:
+            telemetry["budget_exhausted"] = True
+            for eng_key, _ in tasks:
+                telemetry[eng_key] = {"status": "budget_exhausted_partial"}
+            tasks = []
+
+        if tasks:
+            env_inner_raw = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
+            try:
+                inner_cap = int(env_inner_raw) if env_inner_raw else None
+            except ValueError:
+                inner_cap = None
+            outer_workers = min(8, len(tasks))
+            if inner_cap is not None and inner_cap >= 1:
+                outer_workers = min(outer_workers, max(1, inner_cap if inner_cap > 1 else 2))
+            prev_inner_workers = env_inner_raw
+            if embedded and prev_inner_workers is None:
+                os.environ["RFCHUNT_SCANNER_INNER_WORKERS"] = "1"
+            pool = ThreadPoolExecutor(max_workers=max(1, outer_workers), thread_name_prefix="exh-local")
+            all_finished = False
+            try:
+                fut_map = {pool.submit(fn): eng_key for eng_key, fn in tasks}
+                if deadline is None:
+                    for fut, eng_key in fut_map.items():
+                        try:
+                            eng_name, eng_findings, info = fut.result()
+                            telemetry["engines_executed"].append(eng_name)
+                            telemetry[eng_name] = info
+                            collected.extend(eng_findings)
+                        except Exception as exc:  # noqa: BLE001
+                            telemetry.setdefault("errors", []).append(f"{eng_key}: {exc}")
+                    all_finished = True
+                else:
+                    pending = set(fut_map.keys())
+                    while pending:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        done, pending = cf_wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                        if not done:
+                            break
+                        for fut in done:
+                            eng_key = fut_map[fut]
+                            try:
+                                eng_name, eng_findings, info = fut.result()
+                                telemetry["engines_executed"].append(eng_name)
+                                telemetry[eng_name] = info
+                                collected.extend(eng_findings)
+                            except Exception as exc:  # noqa: BLE001
+                                telemetry.setdefault("errors", []).append(f"{eng_key}: {exc}")
+                    for fut in pending:
+                        fut.cancel()
+                        eng_key = fut_map[fut]
+                        telemetry["budget_exhausted"] = True
+                        telemetry[eng_key] = {"status": "budget_exhausted_partial"}
+                    all_finished = not pending
+            finally:
+                pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
+                if embedded and prev_inner_workers is None:
+                    os.environ.pop("RFCHUNT_SCANNER_INNER_WORKERS", None)
+
+        if eff_llm_verify and (deadline is None or (deadline - time.monotonic()) > 2.0):
             from engine.gha_llm_verifier import verify_gha_findings_with_llm
 
             llm_candidates = [
@@ -8720,7 +8784,7 @@ class EnsembleOrchestrator:
         else:
             telemetry["gha_llm"] = {
                 "backend": "disabled",
-                "status": "skipped_embedded" if embedded else "skipped_disabled",
+                "status": "skipped_embedded" if embedded else ("budget_exhausted_partial" if eff_llm_verify else "skipped_disabled"),
             }
 
         return collected, telemetry
