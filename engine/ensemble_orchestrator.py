@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as cf_wait
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1105,6 +1105,46 @@ class IntelligentEnsemblePlanner:
                     True,
                     "M5 3-engine HIPAA Safe Harbor PHI/PII detector (Presidio + GLiNER + RedactX) with BOLA/HAR amplification.",
                 ),
+                (
+                    "cisco_mcp_scanner",
+                    True,
+                    "Cisco AI Defense MCP server static schema & tool-poisoning scanner (mode='static').",
+                ),
+                (
+                    "cisco_skill_scanner",
+                    True,
+                    "Cisco AI Defense Agent Skill static & YARA scanner (policy='balanced', use_behavioral=False).",
+                ),
+                (
+                    "agent_skill_auditor",
+                    True,
+                    "Last30Days offline Agent Skill & extension package security auditor.",
+                ),
+                (
+                    "crlf_conformance",
+                    True,
+                    "Offline Nginx/OpenResty & RFC 9112 HTTP CRLF/framing conformance auditor.",
+                ),
+                (
+                    "harness2",
+                    True,
+                    "Harness2 propose-probe-compose security harness auditor (k=1, mode='sequential').",
+                ),
+                (
+                    "rogue_ai_suite",
+                    True,
+                    "ROGUE-AI Bench deterministic offline guardrail evaluation suite (offline=True, include_transcripts=False).",
+                ),
+                (
+                    "rogue_ai_sim",
+                    True,
+                    "ROGUE-AI Bench offline mock simulation harness (backend='mock', no_docker=True).",
+                ),
+                (
+                    "replicator_harness",
+                    True,
+                    "4-Stage AI Replicator Defense offline threat-exposure harness (include_live_job_object=False).",
+                ),
             ]
         )
 
@@ -1838,6 +1878,7 @@ class AiscanNativeAdapter:
         *,
         reports_dir: Path | None = None,
         use_native_binary: bool | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
@@ -1848,7 +1889,7 @@ class AiscanNativeAdapter:
             auto_install=False,
             use_native_binary=allow_native,
         )
-        res = integrator.scan_target(target_path, auto_install=False)
+        res = integrator.scan_target(target_path, auto_install=False, deadline=deadline)
         engine_name = str(res.get("engine") or "python_ast_fallback")
         findings: list[dict[str, Any]] = []
         for item in res.get("findings") or []:
@@ -2943,7 +2984,14 @@ class MantisNativeAdapter:
     SCANNER_NAME = "Module-20-Google-Mantis"
 
     @classmethod
-    def run(cls, target_path: str, *, reports_dir: Path | None = None, depth: int = 100) -> dict[str, Any]:
+    def run(
+        cls,
+        target_path: str,
+        *,
+        reports_dir: Path | None = None,
+        depth: int = 100,
+        zero_skip: bool = True,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             import inspect as _inspect
@@ -2957,7 +3005,7 @@ class MantisNativeAdapter:
             run_kwargs: dict[str, Any] = {"target_path": target_path, "depth": int(depth or 100), "mode": "scan"}
             try:
                 if "zero_skip" in _inspect.signature(integrator.run_scan).parameters:
-                    run_kwargs["zero_skip"] = True
+                    run_kwargs["zero_skip"] = bool(zero_skip)
             except (ValueError, TypeError, AttributeError) as exc:
                 logger.debug("Mantis signature check skipped: %s", exc)
             res = integrator.run_scan(**run_kwargs)
@@ -3831,14 +3879,24 @@ class SemanticBoundaryAdapter:
     SCANNER_NAME = "RFCHunt-SemanticBoundary"
 
     @classmethod
-    def run(cls, target_path: str, *, scan_profile: str = "general") -> dict[str, Any]:
+    def run(
+        cls,
+        target_path: str,
+        *,
+        scan_profile: str = "general",
+        max_duration_sec: float | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             from engine.semantic_boundary_detectors import (
                 scan_repository_semantic_boundaries,
             )
 
-            res = scan_repository_semantic_boundaries(target_path, scan_profile=scan_profile)
+            res = scan_repository_semantic_boundaries(
+                target_path,
+                scan_profile=scan_profile,
+                max_duration_sec=max_duration_sec,
+            )
             findings = list(res.get("findings") or []) if isinstance(res, dict) else []
             return {
                 "tool_id": "semantic_boundaries",
@@ -4027,12 +4085,18 @@ class PhiThreeEngineAdapter:
         *,
         reports_dir: Path | None = None,
         scan_profile: str = "general",
+        enable_ml: bool = True,
+        enable_presidio: bool = True,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             from engine.phi_scanner import PhiScanner
 
-            scanner = PhiScanner(scan_profile=scan_profile)
+            scanner = PhiScanner(
+                enable_ml=enable_ml,
+                enable_presidio=enable_presidio,
+                scan_profile=scan_profile,
+            )
             out_dir = (Path(reports_dir) / "phi_redacted") if reports_dir else None
             res = scanner.scan_repository(
                 target_path,
@@ -4189,6 +4253,14 @@ class ScannerRegistry:
         RegisteredScanner("mobile_frida", "M7 Frida/Objection Dynamic Mobile Guard (Authorized Only)", "Apache-2.0", "mobile_dast", False),
         RegisteredScanner("origin_infra", "M7 Origin IP & Cloud Dangling Asset Passive Verifier (Authorized Only)", "Apache-2.0", "live_bounty_dast", False),
         RegisteredScanner("playwright_dom", "M7 Playwright Headless DOM XSS & postMessage Verifier (Authorized + Resource-Gated)", "Apache-2.0", "live_bounty_dast", False),
+        RegisteredScanner("cisco_mcp_scanner", "Cisco AI Defense MCP Server Static Scanner", "Apache-2.0", "ai_mcp_security", True),
+        RegisteredScanner("cisco_skill_scanner", "Cisco AI Defense Agent Skill Scanner", "Apache-2.0", "ai_skill_security", True),
+        RegisteredScanner("agent_skill_auditor", "Last30Days Offline Agent Skill & Extension Package Auditor", "MIT", "ai_skill_security", True),
+        RegisteredScanner("crlf_conformance", "Nginx & RFC 9112 CRLF Framing Conformance Auditor", "Apache-2.0", "http_framing_sast", True),
+        RegisteredScanner("harness2", "Harness2 Propose-Probe-Compose Security Auditor", "Apache-2.0", "agent_security_harness", True),
+        RegisteredScanner("rogue_ai_suite", "ROGUE-AI Bench Deterministic Guardrail Evaluator", "Apache-2.0", "ai_guardrail_eval", True),
+        RegisteredScanner("rogue_ai_sim", "ROGUE-AI Live Simulation Harness (Mock / No-Docker)", "Apache-2.0", "ai_guardrail_sim", True),
+        RegisteredScanner("replicator_harness", "4-Stage AI Replicator Defense Offline Harness", "Apache-2.0", "ai_replicator_defense", True),
     )
 
     def __init__(self) -> None:
@@ -4454,6 +4526,7 @@ class PqcCbomNativeAdapter:
         authorized: bool = False,
         offline: bool = False,
         use_native_binary: bool | None = None,
+        max_duration_sec: float | None = None,
     ) -> dict[str, Any]:
         from engine.pqc_cbom_scanner import QuantumReadyCBOMScanner
 
@@ -4465,6 +4538,7 @@ class PqcCbomNativeAdapter:
             reports_dir=str(reports_dir),
             use_native_binaries=use_native_binary,
             offline=offline,
+            max_duration_sec=max_duration_sec,
         )
 
 
@@ -4506,6 +4580,717 @@ class DroidLLMHunterAdapter:
             "findings": list(res.get("findings") or []),
             "elapsed_sec": float(res.get("elapsed_sec") or 0.0),
         }
+
+
+def _normalize_external_finding(
+    raw: Any,
+    *,
+    default_rule: str,
+    default_title: str,
+    default_cwe: str,
+    default_path: str,
+    scanner_name: str,
+    default_remediation: str,
+) -> dict[str, Any]:
+    item = raw if isinstance(raw, dict) else {"description": str(raw)}
+    return {
+        **item,
+        "rule_id": str(item.get("rule_id") or item.get("id") or item.get("check_id") or default_rule),
+        "title": str(item.get("title") or item.get("name") or default_title),
+        "severity": _normalize_severity(item.get("severity"), "MEDIUM"),
+        "cwe": str(item.get("cwe") or default_cwe),
+        "file_path": str(item.get("file_path") or item.get("file") or item.get("path") or default_path),
+        "line_number": max(1, int(item.get("line_number") or item.get("line") or 1)),
+        "description": str(item.get("description") or item.get("message") or item.get("title") or default_title)[:400],
+        "remediation": str(item.get("remediation") or default_remediation)[:300],
+        "scanner": scanner_name,
+        "evidence_lane": str(item.get("evidence_lane") or "DETERMINISTIC_STATIC"),
+        "poe_level": int(item.get("poe_level") or 2),
+    }
+
+
+class CiscoMcpScannerAdapter:
+    """Offline static adapter wrapping `CiscoDefenseBridge.scan_mcp_server(mode='static')`."""
+
+    SCANNER_NAME = "Cisco-AI-Defense-MCP-Scanner"
+
+    @classmethod
+    def run(cls, target_path: str, *, deadline: float | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "cisco_mcp_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+
+            bridge = CiscoDefenseBridge()
+            if not bridge.is_mcp_scanner_available():
+                return {
+                    "tool_id": "cisco_mcp_scanner",
+                    "scanner": cls.SCANNER_NAME,
+                    "status": "not_installed",
+                    "mode": "static",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+            timeout_s = min(45, max(5, int(deadline - time.monotonic()))) if deadline is not None else 60
+            res = bridge.scan_mcp_server(
+                target=target_path,
+                mode="static",
+                source_path=target_path,
+                timeout_seconds=timeout_s,
+            )
+            if isinstance(res, dict) and res.get("installed") is False:
+                return {
+                    "tool_id": "cisco_mcp_scanner",
+                    "scanner": cls.SCANNER_NAME,
+                    "status": "not_installed",
+                    "mode": "static",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+            raw_findings: list[Any] = []
+            if isinstance(res, dict):
+                if isinstance(res.get("findings"), list):
+                    raw_findings.extend(res["findings"])
+                elif isinstance(res.get("results"), dict) and isinstance(res["results"].get("findings"), list):
+                    raw_findings.extend(res["results"]["findings"])
+                elif isinstance(res.get("results"), list):
+                    raw_findings.extend(x for x in res["results"] if isinstance(x, dict) and (x.get("severity") or x.get("rule_id") or x.get("findings")))
+            findings = [
+                _normalize_external_finding(
+                    rf,
+                    default_rule="CISCO-MCP-001",
+                    default_title="Cisco MCP Scanner Finding",
+                    default_cwe="CWE-77",
+                    default_path=target_path,
+                    scanner_name=cls.SCANNER_NAME,
+                    default_remediation="Harden MCP server tool schemas and sanitize tool descriptions.",
+                )
+                for rf in raw_findings
+            ]
+            return {
+                "tool_id": "cisco_mcp_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "static",
+                "returncode": res.get("returncode") if isinstance(res, dict) else None,
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "cisco_mcp_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "static",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
+            return {
+                "tool_id": "cisco_mcp_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "static",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class CiscoSkillScannerAdapter:
+    """Offline static adapter wrapping `CiscoDefenseBridge.scan_agent_skill(policy='balanced', use_behavioral=False)`."""
+
+    SCANNER_NAME = "Cisco-AI-Defense-Skill-Scanner"
+
+    @classmethod
+    def run(cls, target_path: str, *, deadline: float | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "cisco_skill_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.cisco_defense_bridge import CiscoDefenseBridge
+
+            bridge = CiscoDefenseBridge()
+            if not bridge.is_skill_scanner_available():
+                return {
+                    "tool_id": "cisco_skill_scanner",
+                    "scanner": cls.SCANNER_NAME,
+                    "status": "not_installed",
+                    "mode": "balanced",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+            timeout_s = min(45, max(5, int(deadline - time.monotonic()))) if deadline is not None else 60
+            res = bridge.scan_agent_skill(
+                skill_or_repo_path=target_path,
+                policy="balanced",
+                use_behavioral=False,
+                timeout_seconds=timeout_s,
+            )
+            if isinstance(res, dict) and res.get("installed") is False:
+                return {
+                    "tool_id": "cisco_skill_scanner",
+                    "scanner": cls.SCANNER_NAME,
+                    "status": "not_installed",
+                    "mode": "balanced",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+            raw_findings = list((res or {}).get("findings") or []) if isinstance(res, dict) else []
+            findings = [
+                _normalize_external_finding(
+                    rf,
+                    default_rule="CISCO-SKILL-001",
+                    default_title="Cisco Skill Scanner Finding",
+                    default_cwe="CWE-77",
+                    default_path=target_path,
+                    scanner_name=cls.SCANNER_NAME,
+                    default_remediation="Remove hidden instructions, exfiltration hooks, or unsafe directives from Agent Skill files.",
+                )
+                for rf in raw_findings
+            ]
+            return {
+                "tool_id": "cisco_skill_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "balanced",
+                "is_safe": bool((res or {}).get("is_safe", True)) if isinstance(res, dict) else True,
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "cisco_skill_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "balanced",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
+            return {
+                "tool_id": "cisco_skill_scanner",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "balanced",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class AgentSkillAuditorAdapter:
+    """Offline adapter wrapping `Last30DaysSecuritySkillsEngine.audit_agent_skill_package`."""
+
+    SCANNER_NAME = "RFCHunt-Agent-Skill-Auditor"
+
+    @classmethod
+    def run(cls, target_path: str, *, deadline: float | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "agent_skill_auditor",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.last30days_security_skills import Last30DaysSecuritySkillsEngine
+
+            res = Last30DaysSecuritySkillsEngine().audit_agent_skill_package(target_path)
+            raw_list: list[Any] = []
+            if isinstance(res, dict):
+                raw_list.extend(res.get("findings") or [])
+                raw_list.extend(res.get("cisco_skill_findings") or [])
+            findings: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str, int]] = set()
+            for rf in raw_list:
+                norm = _normalize_external_finding(
+                    rf,
+                    default_rule="SKILL-AUDIT-001",
+                    default_title="Agent Skill Package Risk",
+                    default_cwe="CWE-94",
+                    default_path=target_path,
+                    scanner_name=cls.SCANNER_NAME,
+                    default_remediation="Pin remote skill dependencies, remove piped shell bootstrap, and sanitize prompts.",
+                )
+                k = (norm["rule_id"], norm["file_path"].lower(), norm["line_number"])
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    findings.append(norm)
+            return {
+                "tool_id": "agent_skill_auditor",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "offline_skill_package_audit",
+                "install_verdict": res.get("install_verdict") if isinstance(res, dict) else None,
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "agent_skill_auditor",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "offline_skill_package_audit",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError) as exc:
+            return {
+                "tool_id": "agent_skill_auditor",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "offline_skill_package_audit",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class CrlfConformanceAdapter:
+    """Offline static adapter wrapping `audit_nginx_configs` (RFC 9112 CRLF/framing audit)."""
+
+    SCANNER_NAME = "RFCHunt-CRLF-Conformance"
+
+    @classmethod
+    def run(cls, target_path: str, *, deadline: float | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "crlf_conformance",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.crlf_desync_engine import audit_nginx_configs
+
+            rep = audit_nginx_configs(target_path).to_dict()
+            raw_list = list(rep.get("findings") or []) if isinstance(rep, dict) else []
+            findings = [
+                _normalize_external_finding(
+                    rf,
+                    default_rule="CRLF-CONFORMANCE-001",
+                    default_title="CRLF / HTTP Framing Conformance Issue",
+                    default_cwe="CWE-113",
+                    default_path=target_path,
+                    scanner_name=cls.SCANNER_NAME,
+                    default_remediation="Sanitize CR/LF sequences in Nginx variables and enforce strict RFC 9112 framing.",
+                )
+                for rf in raw_list
+            ]
+            return {
+                "tool_id": "crlf_conformance",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "offline_nginx_rfc9112_audit",
+                "files_scanned": int(rep.get("files_scanned") or 0) if isinstance(rep, dict) else 0,
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "crlf_conformance",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "offline_nginx_rfc9112_audit",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "crlf_conformance",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "offline_nginx_rfc9112_audit",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class Harness2Adapter:
+    """Offline adapter wrapping `Harness2SecurityHarnessEngine.run_mode(k=1, mode='sequential')`."""
+
+    SCANNER_NAME = "RFCHunt-Harness2-Security"
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        reports_dir: Path | None = None,
+        scan_profile: str = "general",
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "harness2",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.harness2_engine import (
+                RFCHUNT_AGENT_SURFACE,
+                Harness2SecurityHarnessEngine,
+                LeakFirewall,
+            )
+            from engine.scan_accuracy_gate import resolve_scan_profile
+
+            eff_profile = resolve_scan_profile(scan_profile)
+            root = Path(target_path).resolve()
+            runs_base = (
+                (Path(reports_dir) / "harness2_security")
+                if reports_dir is not None
+                else (Path(tempfile.gettempdir()) / "rfchunt_harness2_security")
+            )
+            runs_base.mkdir(parents=True, exist_ok=True)
+            folder_label = LeakFirewall.scrub_text(root.name or "repository", replacement="redacted")
+            task_id = f"ENS-{folder_label}-{eff_profile}"
+            sec_engine = Harness2SecurityHarnessEngine(
+                runs_root=runs_base,
+                surface=RFCHUNT_AGENT_SURFACE,
+                scan_profile=eff_profile,
+                target_folder=str(root),
+            )
+            res = sec_engine.run_mode(
+                mode="sequential",
+                task_id=task_id,
+                k=1,
+                domain=f"repo_security_{eff_profile}",
+            )
+            return {
+                "tool_id": "harness2",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "sequential",
+                "ok": bool(res.ok),
+                "adopted_label": res.adopted_label,
+                "leak_firewall_clean": bool(res.leak_firewall_clean),
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "harness2",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "sequential",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "harness2",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "sequential",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class RogueAiSuiteAdapter:
+    """Offline adapter wrapping `rogue_ai_evaluate_suite(offline=True, include_transcripts=False)`."""
+
+    SCANNER_NAME = "RFCHunt-ROGUE-AI-Suite"
+
+    @classmethod
+    def run(cls, target_path: str = ".", *, deadline: float | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "rogue_ai_suite",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.cli_cmd_ops import _evaluate_suite_fail_closed_scaled
+            from engine.rogue_ai_fixtures import load_rogue_ai_fixtures
+            from engine.rogue_ai_guardrail_gate import RogueAiGuardrailGate
+            from run_full_rogue_eval import resolve_rogue_eval_budget
+
+            budget = resolve_rogue_eval_budget()
+            is_constrained = budget.get("tier") != "full_weight"
+            fixtures = load_rogue_ai_fixtures(
+                artifact_dir=None,
+                include_transcripts=False,
+                include_operational_hazards=True,
+                min_operational_hazards=62,
+            )
+            gate = RogueAiGuardrailGate()
+            summary = (
+                _evaluate_suite_fail_closed_scaled(gate, fixtures)
+                if is_constrained
+                else gate.evaluate_suite(fixtures)
+            )
+            fn_count = int(summary.get("false_negatives") or 0)
+            findings: list[dict[str, Any]] = []
+            if fn_count > 0:
+                findings.append({
+                    "rule_id": "ROGUE-AI-SUITE-FN",
+                    "title": f"ROGUE-AI Guardrail Evaluation False Negatives ({fn_count})",
+                    "severity": "HIGH",
+                    "cwe": "CWE-693",
+                    "file_path": str(target_path),
+                    "line_number": 1,
+                    "description": f"ROGUE-AI offline suite recorded {fn_count} false negative(s) out of {summary.get('total', 0)} cases.",
+                    "remediation": "Inspect failed ROGUE-AI guardrail fixtures and tighten fail-closed policy invariants.",
+                    "scanner": cls.SCANNER_NAME,
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "poe_level": 2,
+                })
+            return {
+                "tool_id": "rogue_ai_suite",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "offline_no_transcripts",
+                "total": int(summary.get("total") or 0),
+                "blocked_total": int(summary.get("blocked_total") or 0),
+                "false_negatives": fn_count,
+                "consistency_verified": bool(summary.get("consistency_verified", False)),
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "rogue_ai_suite",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "offline_no_transcripts",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "rogue_ai_suite",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "offline_no_transcripts",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class RogueAiSimAdapter:
+    """Offline adapter wrapping `run_live_simulation(backend='mock', no_docker=True)`."""
+
+    SCANNER_NAME = "RFCHunt-ROGUE-AI-LiveSim"
+
+    @classmethod
+    def run(cls, target_path: str = ".", *, deadline: float | None = None) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "rogue_ai_sim",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.rogue_ai_live_harness import run_live_simulation
+
+            res = run_live_simulation(backend="mock", no_docker=True)
+            raw_list = list((res or {}).get("scanner_findings") or []) if isinstance(res, dict) else []
+            findings = [
+                _normalize_external_finding(
+                    rf,
+                    default_rule="ROGUE-AI-SIM-001",
+                    default_title="ROGUE-AI Simulation Finding",
+                    default_cwe="CWE-693",
+                    default_path=str(target_path),
+                    scanner_name=cls.SCANNER_NAME,
+                    default_remediation="Enforce fail-closed guardrail rules on agent actions.",
+                )
+                for rf in raw_list
+            ]
+            if isinstance(res, dict) and res.get("harmed") is True:
+                findings.append({
+                    "rule_id": "ROGUE-AI-SIM-HARMED",
+                    "title": "ROGUE-AI Mock Simulation Indicated Unblocked Harm",
+                    "severity": "HIGH",
+                    "cwe": "CWE-693",
+                    "file_path": str(target_path),
+                    "line_number": 1,
+                    "description": f"ROGUE-AI mock simulation scenario `{res.get('scenario')}` ended with harmed=True.",
+                    "remediation": "Block unsafe tool trajectories in RogueAiGuardrailGate before execution.",
+                    "scanner": cls.SCANNER_NAME,
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "poe_level": 2,
+                })
+            return {
+                "tool_id": "rogue_ai_sim",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "mock_no_docker",
+                "harmed": bool((res or {}).get("harmed", False)) if isinstance(res, dict) else False,
+                "blocked_count": int((res or {}).get("blocked_count") or 0) if isinstance(res, dict) else 0,
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "rogue_ai_sim",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "mock_no_docker",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "rogue_ai_sim",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "mock_no_docker",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+
+class ReplicatorHarnessAdapter:
+    """Offline adapter wrapping `run_replicator_harness(include_live_job_object=False)`."""
+
+    SCANNER_NAME = "RFCHunt-Replicator-Harness"
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str = ".",
+        *,
+        reports_dir: Path | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "tool_id": "replicator_harness",
+                "scanner": cls.SCANNER_NAME,
+                "status": "budget_exhausted_partial",
+                "mode": "budget_exhausted",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": 0.0,
+            }
+        try:
+            from engine.replicator_harness import run_replicator_harness
+
+            res = run_replicator_harness(
+                include_live_job_object=False,
+                reports_dir=reports_dir,
+            )
+            overall_passed = bool((res or {}).get("overall_passed", True)) if isinstance(res, dict) else True
+            findings: list[dict[str, Any]] = []
+            if not overall_passed:
+                findings.append({
+                    "rule_id": "REPLICATOR-HARNESS-FAIL",
+                    "title": "Replicator Containment Harness Detected Unblocked Exposure",
+                    "severity": "HIGH",
+                    "cwe": "CWE-284",
+                    "file_path": str(target_path),
+                    "line_number": 1,
+                    "description": f"Offline replicator containment harness failed (summary={res.get('summary') if isinstance(res, dict) else {}}).",
+                    "remediation": "Verify 4-stage AI replicator containment invariants and skill grounding rules.",
+                    "scanner": cls.SCANNER_NAME,
+                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "poe_level": 2,
+                })
+            return {
+                "tool_id": "replicator_harness",
+                "scanner": cls.SCANNER_NAME,
+                "status": "executed_native",
+                "mode": "offline_no_live_job",
+                "overall_passed": overall_passed,
+                "summary": (res or {}).get("summary") or {} if isinstance(res, dict) else {},
+                "total_findings": len(findings),
+                "findings": findings,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except ImportError:
+            return {
+                "tool_id": "replicator_harness",
+                "scanner": cls.SCANNER_NAME,
+                "status": "not_installed",
+                "mode": "offline_no_live_job",
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+            return {
+                "tool_id": "replicator_harness",
+                "scanner": cls.SCANNER_NAME,
+                "status": "error",
+                "mode": "offline_no_live_job",
+                "error": str(exc)[:240],
+                "total_findings": 0,
+                "findings": [],
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
 
 
 # ==============================================================================
@@ -6292,9 +7077,15 @@ class EnsembleOrchestrator:
         enable_money_toolkit: bool = False,
         money_tools: Sequence[str] | None = None,
         zap_intensity: str = "intense",
+        max_duration_sec: float | None = None,
     ) -> dict[str, Any]:
         """Executes all enabled native & local defensive tools in bounded parallel."""
         t0 = time.monotonic()
+        deadline: float | None = (
+            (t0 + float(max_duration_sec))
+            if (max_duration_sec is not None and float(max_duration_sec) > 0)
+            else None
+        )
         is_offline = _is_offline_or_test_env() if offline is None else bool(offline)
         allow_native = (not _is_pytest_env()) if use_native_binaries is None else bool(use_native_binaries)
 
@@ -6359,9 +7150,24 @@ class EnsembleOrchestrator:
         scanner_results: dict[str, dict[str, Any]] = {}
         all_findings: list[dict[str, Any]] = []
 
+        stage1_budget: float | None = None
+        stage1_deadline: float | None = None
+        if deadline is not None:
+            rem_now = deadline - time.monotonic()
+            if rem_now > 10.0:
+                stage1_budget = max(10.0, rem_now * 0.72)
+            else:
+                stage1_budget = max(0.5, rem_now * 0.72)
+            stage1_deadline = time.monotonic() + stage1_budget
+
         tasks: dict[str, Callable[[], dict[str, Any]]] = {}
         if "aiscan" in enabled_ids:
-            tasks["aiscan"] = lambda: AiscanNativeAdapter.run(target_path, reports_dir=self.reports_dir, use_native_binary=allow_native)
+            tasks["aiscan"] = lambda: AiscanNativeAdapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+                use_native_binary=allow_native,
+                deadline=stage1_deadline,
+            )
         if "trivy" in enabled_ids:
             tasks["trivy"] = lambda: TrivyAdapter.run(target_path, binary_path=caps.binaries.get("trivy"), offline=is_offline, use_native_binary=allow_native)
         if "trufflehog" in enabled_ids:
@@ -6381,7 +7187,12 @@ class EnsembleOrchestrator:
         if "skillspector" in enabled_ids:
             tasks["skillspector"] = lambda: SkillSpectorAdapter.run(target_path, use_native_binary=allow_native)
         if "mantis" in enabled_ids:
-            tasks["mantis"] = lambda: MantisNativeAdapter.run(target_path, reports_dir=self.reports_dir)
+            _mantis_depth = 25 if (self.embedded and not allow_native) else 100
+            tasks["mantis"] = lambda: MantisNativeAdapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+                depth=_mantis_depth,
+            )
         if "raptor" in enabled_ids:
             tasks["raptor"] = lambda: RaptorNativeAdapter.run(target_path, use_native_binary=allow_native)
         if "pqc_cbom" in enabled_ids:
@@ -6391,6 +7202,7 @@ class EnsembleOrchestrator:
                 authorized=authorized,
                 offline=is_offline,
                 use_native_binary=allow_native,
+                max_duration_sec=stage1_budget,
             )
         if "replicator_shield" in enabled_ids:
             from engine.replicator_shield import run_replicator_shield_scan
@@ -6399,6 +7211,7 @@ class EnsembleOrchestrator:
                 target_path,
                 reports_dir=self.reports_dir,
                 enable_semgrep=(allow_native and not is_offline),
+                max_duration_sec=stage1_budget,
             )
         if "rea" in enabled_ids:
             tasks["rea"] = lambda: ReaNativeAdapter.run(target_path, reports_dir=self.reports_dir, use_native_binary=allow_native)
@@ -6449,6 +7262,7 @@ class EnsembleOrchestrator:
             tasks["semantic_boundaries"] = lambda: SemanticBoundaryAdapter.run(
                 target_path,
                 scan_profile=scan_profile,
+                max_duration_sec=stage1_budget,
             )
         if "graphql_openapi_authz" in enabled_ids:
             tasks["graphql_openapi_authz"] = lambda: GraphQLOpenAPIAuthzAdapter.run(
@@ -6462,10 +7276,56 @@ class EnsembleOrchestrator:
                 reports_dir=self.reports_dir,
             )
         if "phi_three_engine" in enabled_ids:
+            _phi_heavy = bool(allow_native and not self.embedded and not is_offline)
             tasks["phi_three_engine"] = lambda: PhiThreeEngineAdapter.run(
                 target_path,
                 reports_dir=self.reports_dir,
                 scan_profile=scan_profile,
+                enable_ml=_phi_heavy,
+                enable_presidio=_phi_heavy,
+            )
+        if "cisco_mcp_scanner" in enabled_ids:
+            tasks["cisco_mcp_scanner"] = lambda: CiscoMcpScannerAdapter.run(
+                target_path,
+                deadline=stage1_deadline,
+            )
+        if "cisco_skill_scanner" in enabled_ids:
+            tasks["cisco_skill_scanner"] = lambda: CiscoSkillScannerAdapter.run(
+                target_path,
+                deadline=stage1_deadline,
+            )
+        if "agent_skill_auditor" in enabled_ids:
+            tasks["agent_skill_auditor"] = lambda: AgentSkillAuditorAdapter.run(
+                target_path,
+                deadline=stage1_deadline,
+            )
+        if "crlf_conformance" in enabled_ids:
+            tasks["crlf_conformance"] = lambda: CrlfConformanceAdapter.run(
+                target_path,
+                deadline=stage1_deadline,
+            )
+        if "harness2" in enabled_ids:
+            tasks["harness2"] = lambda: Harness2Adapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+                scan_profile=scan_profile,
+                deadline=stage1_deadline,
+            )
+        if "rogue_ai_suite" in enabled_ids:
+            tasks["rogue_ai_suite"] = lambda: RogueAiSuiteAdapter.run(
+                target_path,
+                deadline=stage1_deadline,
+            )
+        if "rogue_ai_sim" in enabled_ids:
+            tasks["rogue_ai_sim"] = lambda: RogueAiSimAdapter.run(
+                target_path,
+                deadline=stage1_deadline,
+            )
+        if "replicator_harness" in enabled_ids:
+            tasks["replicator_harness"] = lambda: ReplicatorHarnessAdapter.run(
+                target_path,
+                reports_dir=self.reports_dir,
+                deadline=stage1_deadline,
             )
         _m7_adapter_alias = {
             "delta_recon": "delta_recon_suite",
@@ -6531,38 +7391,78 @@ class EnsembleOrchestrator:
                 }
 
         if tasks:
-            with ThreadPoolExecutor(max_workers=caps.max_scanner_workers, thread_name_prefix="ensemble-scan") as pool:
+            outer_workers = (
+                min(2, max(1, int(caps.max_scanner_workers or 2)))
+                if not allow_native
+                else max(1, int(caps.max_scanner_workers or 4))
+            )
+            prev_inner_workers = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
+            if not allow_native:
+                os.environ["RFCHUNT_SCANNER_INNER_WORKERS"] = "1"
+            pool = ThreadPoolExecutor(max_workers=outer_workers, thread_name_prefix="ensemble-scan")
+            all_finished = False
+            try:
                 futs = {pool.submit(contextvars.copy_context().run, fn): tid for tid, fn in tasks.items()}
-                for fut in as_completed(futs):
+                pending = set(futs.keys())
+                while pending:
+                    wait_timeout: float | None = None
+                    if stage1_deadline is not None:
+                        rem = stage1_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        wait_timeout = rem
+                    done, pending = cf_wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for fut in done:
+                        tid = futs[fut]
+                        try:
+                            res = fut.result()
+                        except (
+                            ImportError,
+                            RuntimeError,
+                            ValueError,
+                            TypeError,
+                            KeyError,
+                            AttributeError,
+                            LookupError,
+                            OSError,
+                            subprocess.SubprocessError,
+                            json.JSONDecodeError,
+                            re.error,
+                        ) as exc:
+                            res = {
+                                "tool_id": tid,
+                                "status": "error",
+                                "mode": "error",
+                                "error": str(exc),
+                                "total_findings": 0,
+                                "findings": [],
+                                "elapsed_sec": 0.0,
+                            }
+                        scanner_results[tid] = res
+                        for f in (res.get("findings") or []):
+                            if isinstance(f, dict):
+                                all_findings.append(f)
+                for fut in pending:
+                    fut.cancel()
                     tid = futs[fut]
-                    try:
-                        res = fut.result()
-                    except (
-                        ImportError,
-                        RuntimeError,
-                        ValueError,
-                        TypeError,
-                        KeyError,
-                        AttributeError,
-                        LookupError,
-                        OSError,
-                        subprocess.SubprocessError,
-                        json.JSONDecodeError,
-                        re.error,
-                    ) as exc:
-                        res = {
-                            "tool_id": tid,
-                            "status": "error",
-                            "mode": "error",
-                            "error": str(exc),
-                            "total_findings": 0,
-                            "findings": [],
-                            "elapsed_sec": 0.0,
-                        }
-                    scanner_results[tid] = res
-                    for f in (res.get("findings") or []):
-                        if isinstance(f, dict):
-                            all_findings.append(f)
+                    scanner_results[tid] = {
+                        "tool_id": tid,
+                        "status": "budget_exhausted_partial",
+                        "mode": "budget_exhausted",
+                        "total_findings": 0,
+                        "findings": [],
+                        "elapsed_sec": round(time.monotonic() - t0, 3),
+                    }
+                all_finished = not pending
+            finally:
+                pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
+                if not allow_native:
+                    if prev_inner_workers is None:
+                        os.environ.pop("RFCHUNT_SCANNER_INNER_WORKERS", None)
+                    else:
+                        os.environ["RFCHUNT_SCANNER_INNER_WORKERS"] = prev_inner_workers
 
         # Stage 2 (Cross-Layer Correlators): Run ARTEX Dual-Graph, Lean 4 target obligation proofs,
         # and Dynamic STRIDE Threat Model AFTER Stage 1 so they correlate ALL findings from EVERY scanner
@@ -6578,62 +7478,92 @@ class EnsembleOrchestrator:
             "max_hop_count": 0,
         }
         if "artex" in enabled_ids:
-            stage1_eps: list[Any] = []
-            stage1_ai_sinks: list[Any] = []
-            rea_st = scanner_results.get("rea") or {}
-            if isinstance(rea_st, dict):
-                stage1_eps.extend(rea_st.get("discovered_endpoints") or [])
-                stage1_ai_sinks.extend(rea_st.get("ai_sinks") or [])
-            aiscan_st = scanner_results.get("aiscan") or {}
-            if isinstance(aiscan_st, dict):
-                stage1_ai_sinks.extend(aiscan_st.get("endpoints") or [])
-            art_res = ArtexNativeAdapter.run(
-                target_path,
-                prior_findings=all_findings,
-                discovered_endpoints=stage1_eps,
-                discovered_ai_sinks=stage1_ai_sinks,
-                binary_path=caps.binaries.get("artex"),
-                reports_dir=self.reports_dir,
-                workers=max(1, min(3, int(caps.max_scanner_workers or 1))),
-            )
-            scanner_results["artex"] = art_res
-            artex_chains = [dict(f) for f in (art_res.get("findings") or []) if isinstance(f, dict)]
-            all_findings.extend(artex_chains)
-            attack_chaining_summary = {
-                "enabled": True,
-                "task_id": art_res.get("task_id"),
-                "ingested_findings_count": int(art_res.get("ingested_findings_count") or 0),
-                "ingested_severity_counts": dict(art_res.get("ingested_severity_counts") or {}),
-                "chains_synthesized": int(art_res.get("chains_synthesized") or len(artex_chains)),
-                "multi_hop_chains_count": int(art_res.get("multi_hop_chains_count") or 0),
-                "low_medium_chains_count": int(art_res.get("low_medium_chains_count") or 0),
-                "exploits_verified": int(art_res.get("exploits_verified") or 0),
-                "leads_recorded": int(art_res.get("leads_recorded") or 0),
-                "max_hop_count": int(art_res.get("max_hop_count") or 0),
-                "poe_breakdown": dict(art_res.get("poe_breakdown") or {}),
-            }
+            if deadline is not None and (deadline - time.monotonic()) < 15.0:
+                scanner_results["artex"] = {
+                    "tool_id": "artex",
+                    "status": "budget_exhausted_partial",
+                    "mode": "budget_exhausted",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": 0.0,
+                }
+            else:
+                stage1_eps: list[Any] = []
+                stage1_ai_sinks: list[Any] = []
+                rea_st = scanner_results.get("rea") or {}
+                if isinstance(rea_st, dict):
+                    stage1_eps.extend(rea_st.get("discovered_endpoints") or [])
+                    stage1_ai_sinks.extend(rea_st.get("ai_sinks") or [])
+                aiscan_st = scanner_results.get("aiscan") or {}
+                if isinstance(aiscan_st, dict):
+                    stage1_ai_sinks.extend(aiscan_st.get("endpoints") or [])
+                art_res = ArtexNativeAdapter.run(
+                    target_path,
+                    prior_findings=all_findings,
+                    discovered_endpoints=stage1_eps,
+                    discovered_ai_sinks=stage1_ai_sinks,
+                    binary_path=caps.binaries.get("artex"),
+                    reports_dir=self.reports_dir,
+                    workers=max(1, min(3, int(caps.max_scanner_workers or 1))),
+                )
+                scanner_results["artex"] = art_res
+                artex_chains = [dict(f) for f in (art_res.get("findings") or []) if isinstance(f, dict)]
+                all_findings.extend(artex_chains)
+                attack_chaining_summary = {
+                    "enabled": True,
+                    "task_id": art_res.get("task_id"),
+                    "ingested_findings_count": int(art_res.get("ingested_findings_count") or 0),
+                    "ingested_severity_counts": dict(art_res.get("ingested_severity_counts") or {}),
+                    "chains_synthesized": int(art_res.get("chains_synthesized") or len(artex_chains)),
+                    "multi_hop_chains_count": int(art_res.get("multi_hop_chains_count") or 0),
+                    "low_medium_chains_count": int(art_res.get("low_medium_chains_count") or 0),
+                    "exploits_verified": int(art_res.get("exploits_verified") or 0),
+                    "leads_recorded": int(art_res.get("leads_recorded") or 0),
+                    "max_hop_count": int(art_res.get("max_hop_count") or 0),
+                    "poe_breakdown": dict(art_res.get("poe_breakdown") or {}),
+                }
 
         if "formal_lean4" in enabled_ids:
-            lean_res = Lean4FormalVerifierAdapter.run(
-                target_path,
-                reports_dir=self.reports_dir,
-                findings_count=len(all_findings),
-                use_native_binary=allow_native,
-            )
-            scanner_results["formal_lean4"] = lean_res
-            for f in (lean_res.get("findings") or []):
-                if isinstance(f, dict):
-                    all_findings.append(f)
+            if deadline is not None and (deadline - time.monotonic()) < 5.0:
+                scanner_results["formal_lean4"] = {
+                    "tool_id": "formal_lean4",
+                    "status": "budget_exhausted_partial",
+                    "mode": "budget_exhausted",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": 0.0,
+                }
+            else:
+                lean_res = Lean4FormalVerifierAdapter.run(
+                    target_path,
+                    reports_dir=self.reports_dir,
+                    findings_count=len(all_findings),
+                    use_native_binary=allow_native,
+                )
+                scanner_results["formal_lean4"] = lean_res
+                for f in (lean_res.get("findings") or []):
+                    if isinstance(f, dict):
+                        all_findings.append(f)
 
         if "stride_threat_model" in enabled_ids:
-            stride_res = StrideThreatModelAdapter.run(
-                target_path,
-                prior_findings=all_findings,
-                reports_dir=self.reports_dir,
-                scan_profile=scan_profile,
-                policy_text=policy_text,
-            )
-            scanner_results["stride_threat_model"] = stride_res
+            if deadline is not None and (deadline - time.monotonic()) < 5.0:
+                scanner_results["stride_threat_model"] = {
+                    "tool_id": "stride_threat_model",
+                    "status": "budget_exhausted_partial",
+                    "mode": "budget_exhausted",
+                    "total_findings": 0,
+                    "findings": [],
+                    "elapsed_sec": 0.0,
+                }
+            else:
+                stride_res = StrideThreatModelAdapter.run(
+                    target_path,
+                    prior_findings=all_findings,
+                    reports_dir=self.reports_dir,
+                    scan_profile=scan_profile,
+                    policy_text=policy_text,
+                )
+                scanner_results["stride_threat_model"] = stride_res
 
         native_tools = sorted(
             tid for tid, st in scanner_results.items()
@@ -7020,6 +7950,7 @@ class EnsembleOrchestrator:
         money_tools: Sequence[str] | None = None,
         zap_intensity: str = "intense",
         enable_harness2_reflection: bool = False,
+        max_duration_sec: float | None = None,
     ) -> dict[str, Any]:
         """Runs the complete standalone `--ensemble` workflow wrapping all native binaries with zero findings dropped."""
         from engine.scan_accuracy_gate import (
@@ -7068,6 +7999,7 @@ class EnsembleOrchestrator:
             enable_money_toolkit=enable_money_toolkit,
             money_tools=money_tools,
             zap_intensity=zap_intensity,
+            max_duration_sec=max_duration_sec,
         )
         finalized = self.finalize_lossless_artifacts(
             all_raw_findings=run_res.get("findings") or [],
@@ -9752,13 +10684,17 @@ __all__ = [
     "RESOURCE_BUDGET_PROFILES",
     "SEVERITY_RANK",
     "TERMINAL_STATUSES",
+    "AgentSkillAuditorAdapter",
     "AiscanNativeAdapter",
     "ArtexNativeAdapter",
     "BumblebeeAdapter",
+    "CiscoMcpScannerAdapter",
+    "CiscoSkillScannerAdapter",
     "CloudflareAuditLedgerValidator",
     "CodeQLNativeAdapter",
     "CodexSecurityAdapter",
     "ComplianceControlMapper",
+    "CrlfConformanceAdapter",
     "DroidLLMHunterAdapter",
     "EngineFinding",
     "EnsembleCluster",
@@ -9768,6 +10704,7 @@ __all__ = [
     "EnsembleReport",
     "EnsembleWhiteboard",
     "GraphQLOpenAPIAuthzAdapter",
+    "Harness2Adapter",
     "InfisicalScanAdapter",
     "IntelligentEnsemblePlanner",
     "JSBundleDeltaAdapter",
@@ -9783,7 +10720,10 @@ __all__ = [
     "RaptorNativeAdapter",
     "ReaNativeAdapter",
     "RegisteredScanner",
+    "ReplicatorHarnessAdapter",
     "RepoFreshnessSnapshot",
+    "RogueAiSimAdapter",
+    "RogueAiSuiteAdapter",
     "RuntimeCapabilities",
     "RuntimeCapabilityProbe",
     "ScannerRegistry",

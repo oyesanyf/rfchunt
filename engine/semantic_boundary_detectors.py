@@ -47,9 +47,11 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+import functools
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
@@ -96,8 +98,26 @@ SKIP_DIRS = frozenset({
     ".nuxt",
     ".output",
     ".turbo",
+    ".cache",
+    "storybook-static",
     "coverage",
 })
+
+_SKIP_LOCKFILES = frozenset({
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "cargo.lock",
+    "poetry.lock",
+    "bun.lock",
+    "bun.lockb",
+    "composer.lock",
+    "gemfile.lock",
+    "pdm.lock",
+    "uv.lock",
+    "shrinkwrap.json",
+})
+_SKIP_ASSET_SUFFIXES = (".min.js", ".min.css", ".bundle.js", ".map")
 
 _TEST_DIR_NAMES = frozenset({
     "test",
@@ -590,7 +610,7 @@ def _discover_repo_files(
     target_files: Optional[Sequence[Union[str, Path]]] = None,
     scan_profile: str = "general",
     max_files: int = 2500,
-    max_file_bytes: int = 1_048_576,
+    max_file_bytes: int = 524_288,
 ) -> List[Tuple[Path, str]]:
     is_h1 = str(scan_profile or "general").strip().lower() == "hackerone"
     collected: List[Tuple[Path, str]] = []
@@ -603,6 +623,9 @@ def _discover_repo_files(
                 continue
             cand = Path(tf_s) if Path(tf_s).is_absolute() else (root / tf_s)
             cand = cand.resolve(strict=False)
+            cand_low = cand.name.lower()
+            if cand_low in _SKIP_LOCKFILES or cand_low.endswith(_SKIP_ASSET_SUFFIXES):
+                continue
             if not cand.is_file() or cand.suffix.lower() not in ALL_SCANNABLE_EXTS:
                 continue
             try:
@@ -642,6 +665,9 @@ def _discover_repo_files(
         for fname in sorted(filenames):
             if len(collected) >= max(1, int(max_files)):
                 return collected
+            fl = fname.lower()
+            if fl in _SKIP_LOCKFILES or fl.endswith(_SKIP_ASSET_SUFFIXES):
+                continue
             fp = cur / fname
             if fp.suffix.lower() not in ALL_SCANNABLE_EXTS:
                 continue
@@ -664,63 +690,40 @@ def _discover_repo_files(
 
 # ── Comment Stripping & Structural Block Helpers ──────────────────────────────
 
+_C_COMMENT_OR_STR_RE = re.compile(
+    r'"(?:\\[\s\S]|[^"\\])*(?:"|$)'
+    r"|'(?:\\[\s\S]|[^'\\])*(?:'|$)"
+    r"|`(?:\\[\s\S]|[^`\\])*(?:`|$)"
+    r"|//[^\n]*"
+    r"|/\*[\s\S]*?(?:\*/|$)"
+)
+
+
+def _c_comment_repl(m: re.Match[str]) -> str:
+    s = m.group(0)
+    if s[0] == "/":
+        return "" if len(s) > 1 and s[1] == "/" else ("\n" * s.count("\n"))
+    return s
+
+
+@functools.lru_cache(maxsize=64)
 def _strip_c_comments_preserve_lines(text: str) -> str:
     """Strips `/* ... */` and `// ...` outside string literals while preserving line count."""
-    out: List[str] = []
-    i = 0
-    n = len(text)
-    in_quote: Optional[str] = None
-    in_line_comment = False
-    in_block_comment = False
-    escaped = False
-
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-                out.append("\n")
-            i += 1
-            continue
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            if ch == "\n":
-                out.append("\n")
-            i += 1
-            continue
-        if in_quote is not None:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch in ("'", '"', "`"):
-            in_quote = ch
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    if "//" not in text and "/*" not in text:
+        return text
+    return _C_COMMENT_OR_STR_RE.sub(_c_comment_repl, text)
 
 
+@functools.lru_cache(maxsize=64)
 def _strip_hash_comments_preserve_lines(text: str) -> str:
     """Strips `# ...` comments outside single/double quotes while preserving line numbers."""
+    if "#" not in text:
+        return text
     out_lines: List[str] = []
     for line in text.splitlines():
+        if "#" not in line:
+            out_lines.append(line)
+            continue
         in_quote: Optional[str] = None
         escaped = False
         cut = len(line)
@@ -1063,23 +1066,31 @@ _SPRING_METHOD_MAP_RE = re.compile(
 
 
 def _extract_ts_routes(fp: Path, rel_path: str, text: str) -> List[RouteEndpoint]:
+    is_route_stem = Path(rel_path).stem.lower() == "route"
+    if not is_route_stem and not _TS_ROUTE_RE.search(text):
+        return []
     cleaned = _strip_c_comments_preserve_lines(text)
+    has_nextjs = is_route_stem and bool(_NEXTJS_EXPORT_HANDLER_RE.search(cleaned))
+    has_ts_route = bool(_TS_ROUTE_RE.search(cleaned))
+    if not has_nextjs and not has_ts_route:
+        return []
     lines = cleaned.splitlines()
     routes: List[RouteEndpoint] = []
 
     # Collect router.use / addHook guards with their line numbers
     router_mw_lines: Dict[str, List[Tuple[int, Set[str]]]] = {}
-    for idx, ln in enumerate(lines, 1):
-        m_mw = _TS_USE_MW_RE.search(ln)
-        if m_mw:
-            r_var = m_mw.group(1)
-            mw_args = m_mw.group(2)
-            guards = set(g.group(1) for g in _AUTH_GUARD_RE.finditer(mw_args))
-            if guards:
-                router_mw_lines.setdefault(r_var, []).append((idx, guards))
+    if has_ts_route and _TS_USE_MW_RE.search(cleaned):
+        for idx, ln in enumerate(lines, 1):
+            m_mw = _TS_USE_MW_RE.search(ln)
+            if m_mw:
+                r_var = m_mw.group(1)
+                mw_args = m_mw.group(2)
+                guards = set(g.group(1) for g in _AUTH_GUARD_RE.finditer(mw_args))
+                if guards:
+                    router_mw_lines.setdefault(r_var, []).append((idx, guards))
 
     # Next.js App Router (`app/api/.../route.ts`)
-    if Path(rel_path).stem.lower() == "route" and _NEXTJS_EXPORT_HANDLER_RE.search(cleaned):
+    if has_nextjs:
         parts = [p for p in Path(rel_path).parts[:-1] if p.lower() not in ("src", "app", "pages")]
         inferred_path = _normalize_route_path("/" + "/".join(parts))
         for m in _NEXTJS_EXPORT_HANDLER_RE.finditer(cleaned):
@@ -1779,11 +1790,19 @@ def _scan_token_jwt_session_file(
 ) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     cleaned = _strip_hash_comments_preserve_lines(text) if lang in ("python", "ruby") else _strip_c_comments_preserve_lines(text)
+
+    run_scope_check = bool((repo_uses_scoped_tokens or _SCOPED_TOKEN_CONTEXT_RE.search(cleaned)) and _ADMIN_PRIV_CHECK_RE.search(cleaned))
+    run_jwt_stale = bool(_JWT_STATELESS_PRIV_CLAIM_RE.search(cleaned))
+    run_jwt_omit = bool(_JWT_ALG_NONE_OR_UNVERIFIED_RE.search(cleaned) or _JWT_DECODE_CALL_RE.search(cleaned))
+    run_cookie_cors = bool(_CORS_WILDCARD_RE.search(cleaned) or _COOKIE_SET_RE.search(cleaned) or _CSRF_DISABLE_RE.search(cleaned))
+    if not (run_scope_check or run_jwt_stale or run_jwt_omit or run_cookie_cors):
+        return findings
+
     lines = cleaned.splitlines()
     raw_lines = text.splitlines()
 
     # 1. SEM-TOKEN-SCOPE-BYPASS-005
-    if repo_uses_scoped_tokens or _SCOPED_TOKEN_CONTEXT_RE.search(cleaned):
+    if run_scope_check:
         for idx, ln in enumerate(lines, 1):
             if not _ADMIN_PRIV_CHECK_RE.search(ln):
                 continue
@@ -1816,120 +1835,96 @@ def _scan_token_jwt_session_file(
                     break
 
     # 2. SEM-JWT-STALE-CLAIM-006
-    for idx, ln in enumerate(lines, 1):
-        m_claim = _JWT_STATELESS_PRIV_CLAIM_RE.search(ln)
-        if not m_claim:
-            continue
-        win = "\n".join(lines[max(0, idx - 15) : min(len(lines), idx + 15)])
-        has_local_rehydrate = bool(
-            _DB_USER_HYDRATION_RE.search(win)
-            or re.search(r"\b(token_version|iat\s*<|password_changed_at\s*>|is_revoked|revoked_at)\b", win)
-        )
-        if not has_local_rehydrate and (repo_has_db_user_store or "jwt" in cleaned.lower() or "decode" in cleaned.lower()):
-            claim_name = m_claim.group(1)
-            findings.append(
-                _build_finding(
-                    rule_id="SEM-JWT-STALE-CLAIM-006",
-                    file_path=fp,
-                    rel_path=rel_path,
-                    line_number=idx,
-                    end_line=min(len(lines), idx + 5),
-                    function_name="jwt_claim_authz",
-                    title=f"Authorization trusts mutable JWT claim `{claim_name}` without DB re-hydration in {rel_path}:{idx}",
-                    summary=(
-                        f"Code authorizes using stateless JWT/token claim `{claim_name}` without querying "
-                        "authoritative DB/session user state or verifying `token_version`/`password_changed_at`."
-                    ),
-                    impact="Demoted admins, disabled users, or users whose passwords rotated retain stale elevated privileges until token expiration.",
-                    evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
-                    remediation="Re-hydrate mutable user roles/status from authoritative DB/session state (or validate `token_version`/`iat >= password_changed_at`) on privileged requests.",
-                    scan_profile=scan_profile,
-                    keywords=["jwt", "stale-claim", claim_name],
-                )
+    if run_jwt_stale:
+        for idx, ln in enumerate(lines, 1):
+            m_claim = _JWT_STATELESS_PRIV_CLAIM_RE.search(ln)
+            if not m_claim:
+                continue
+            win = "\n".join(lines[max(0, idx - 15) : min(len(lines), idx + 15)])
+            has_local_rehydrate = bool(
+                _DB_USER_HYDRATION_RE.search(win)
+                or re.search(r"\b(token_version|iat\s*<|password_changed_at\s*>|is_revoked|revoked_at)\b", win)
             )
-            break
+            if not has_local_rehydrate and (repo_has_db_user_store or "jwt" in cleaned.lower() or "decode" in cleaned.lower()):
+                claim_name = m_claim.group(1)
+                findings.append(
+                    _build_finding(
+                        rule_id="SEM-JWT-STALE-CLAIM-006",
+                        file_path=fp,
+                        rel_path=rel_path,
+                        line_number=idx,
+                        end_line=min(len(lines), idx + 5),
+                        function_name="jwt_claim_authz",
+                        title=f"Authorization trusts mutable JWT claim `{claim_name}` without DB re-hydration in {rel_path}:{idx}",
+                        summary=(
+                            f"Code authorizes using stateless JWT/token claim `{claim_name}` without querying "
+                            "authoritative DB/session user state or verifying `token_version`/`password_changed_at`."
+                        ),
+                        impact="Demoted admins, disabled users, or users whose passwords rotated retain stale elevated privileges until token expiration.",
+                        evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
+                        remediation="Re-hydrate mutable user roles/status from authoritative DB/session state (or validate `token_version`/`iat >= password_changed_at`) on privileged requests.",
+                        scan_profile=scan_profile,
+                        keywords=["jwt", "stale-claim", claim_name],
+                    )
+                )
+                break
 
     # 3. SEM-JWT-CLAIMS-OMIT-007
-    for idx, ln in enumerate(lines, 1):
-        if _JWT_ALG_NONE_OR_UNVERIFIED_RE.search(ln):
-            # Ignore if explicitly only inspecting header before full verify (e.g. kid lookup followed by jwt.decode)
-            after_win = "\n".join(lines[idx : min(len(lines), idx + 10)])
-            if "get_unverified_header" in ln and _JWT_DECODE_CALL_RE.search(after_win):
-                continue
-            findings.append(
-                _build_finding(
-                    rule_id="SEM-JWT-CLAIMS-OMIT-007",
-                    file_path=fp,
-                    rel_path=rel_path,
-                    line_number=idx,
-                    end_line=min(len(lines), idx + 4),
-                    function_name="jwt_verify",
-                    title=f"JWT verification disables signature, algorithm, or expiration checks in {rel_path}:{idx}",
-                    summary="JWT verification accepts `alg=none`, disables signature verification, or ignores token expiration (`exp`).",
-                    impact="Attackers can forge arbitrary JWTs or replay expired tokens to impersonate any user or admin.",
-                    evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
-                    remediation="Pin explicit asymmetric/symmetric algorithms (never `none`) and enforce signature, `exp`, `aud`, `iss`, and `typ` verification.",
-                    scan_profile=scan_profile,
-                    keywords=["jwt", "alg-none", "signature-bypass"],
-                )
-            )
-            break
-        if _JWT_DECODE_CALL_RE.search(ln):
-            call_win = "\n".join(lines[idx - 1 : min(len(lines), idx + 10)])
-            has_aud = bool(re.search(r"\b(?:audience|aud|verify_aud)\b", call_win))
-            has_iss = bool(re.search(r"\b(?:issuer|iss|verify_iss)\b", call_win))
-            has_disabled_aud_iss = bool(re.search(r"(?:verify_aud\s*[:=]\s*False|verify_iss\s*[:=]\s*False)", call_win))
-            if has_disabled_aud_iss or (not has_aud and not has_iss):
+    if run_jwt_omit:
+        for idx, ln in enumerate(lines, 1):
+            if _JWT_ALG_NONE_OR_UNVERIFIED_RE.search(ln):
+                # Ignore if explicitly only inspecting header before full verify (e.g. kid lookup followed by jwt.decode)
+                after_win = "\n".join(lines[idx : min(len(lines), idx + 10)])
+                if "get_unverified_header" in ln and _JWT_DECODE_CALL_RE.search(after_win):
+                    continue
                 findings.append(
                     _build_finding(
                         rule_id="SEM-JWT-CLAIMS-OMIT-007",
                         file_path=fp,
                         rel_path=rel_path,
                         line_number=idx,
-                        end_line=min(len(lines), idx + 6),
-                        function_name="jwt_decode",
-                        title=f"JWT verification omits audience (`aud`) and issuer (`iss`) validation in {rel_path}:{idx}",
-                        summary="JWT verification does not bind expected `aud` and `iss` claims, allowing cross-service or wrong-token-type confusion.",
-                        impact="Tokens issued for one audience/service or purpose can be replayed against this verifier.",
+                        end_line=min(len(lines), idx + 4),
+                        function_name="jwt_verify",
+                        title=f"JWT verification disables signature, algorithm, or expiration checks in {rel_path}:{idx}",
+                        summary="JWT verification accepts `alg=none`, disables signature verification, or ignores token expiration (`exp`).",
+                        impact="Attackers can forge arbitrary JWTs or replay expired tokens to impersonate any user or admin.",
                         evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
-                        remediation="Require strict `aud`, `iss`, `exp`, and token `typ` validation in every JWT verification call.",
+                        remediation="Pin explicit asymmetric/symmetric algorithms (never `none`) and enforce signature, `exp`, `aud`, `iss`, and `typ` verification.",
                         scan_profile=scan_profile,
-                        keywords=["jwt", "aud", "iss"],
+                        keywords=["jwt", "alg-none", "signature-bypass"],
                     )
                 )
                 break
+            if _JWT_DECODE_CALL_RE.search(ln):
+                call_win = "\n".join(lines[idx - 1 : min(len(lines), idx + 10)])
+                has_aud = bool(re.search(r"\b(?:audience|aud|verify_aud)\b", call_win))
+                has_iss = bool(re.search(r"\b(?:issuer|iss|verify_iss)\b", call_win))
+                has_disabled_aud_iss = bool(re.search(r"(?:verify_aud\s*[:=]\s*False|verify_iss\s*[:=]\s*False)", call_win))
+                if has_disabled_aud_iss or (not has_aud and not has_iss):
+                    findings.append(
+                        _build_finding(
+                            rule_id="SEM-JWT-CLAIMS-OMIT-007",
+                            file_path=fp,
+                            rel_path=rel_path,
+                            line_number=idx,
+                            end_line=min(len(lines), idx + 6),
+                            function_name="jwt_decode",
+                            title=f"JWT verification omits audience (`aud`) and issuer (`iss`) validation in {rel_path}:{idx}",
+                            summary="JWT verification does not bind expected `aud` and `iss` claims, allowing cross-service or wrong-token-type confusion.",
+                            impact="Tokens issued for one audience/service or purpose can be replayed against this verifier.",
+                            evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
+                            remediation="Require strict `aud`, `iss`, `exp`, and token `typ` validation in every JWT verification call.",
+                            scan_profile=scan_profile,
+                            keywords=["jwt", "aud", "iss"],
+                        )
+                    )
+                    break
 
     # 4. SEM-SESSION-COOKIE-CORS-008
-    for idx, ln in enumerate(lines, 1):
-        win = "\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 8)])
-        if _CORS_WILDCARD_RE.search(ln) and _CORS_CREDENTIALS_TRUE_RE.search(win):
-            findings.append(
-                _build_finding(
-                    rule_id="SEM-SESSION-COOKIE-CORS-008",
-                    file_path=fp,
-                    rel_path=rel_path,
-                    line_number=idx,
-                    end_line=min(len(lines), idx + 6),
-                    function_name="cors_config",
-                    title=f"Permissive wildcard/reflected CORS combined with credentials=True in {rel_path}:{idx}",
-                    summary="CORS configuration enables `credentials=True` alongside wildcard or unconditionally reflected `Origin`.",
-                    impact="Arbitrary malicious origins can make credentialed cross-origin requests and read authenticated responses.",
-                    evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
-                    remediation="Restrict CORS origins to an explicit allowlist of exact trusted origins when credentials are enabled.",
-                    scan_profile=scan_profile,
-                    keywords=["cors", "credentials"],
-                )
-            )
-            break
-        if _COOKIE_SET_RE.search(ln) and _AUTH_COOKIE_NAME_RE.search(win):
-            missing_flags: List[str] = []
-            if not re.search(r"\bhttponly\s*[:=]\s*true\b", win, re.IGNORECASE):
-                missing_flags.append("HttpOnly")
-            if not re.search(r"\bsecure\s*[:=]\s*true\b", win, re.IGNORECASE):
-                missing_flags.append("Secure")
-            if not re.search(r"\bsamesite\b", win, re.IGNORECASE):
-                missing_flags.append("SameSite")
-            if missing_flags:
+    if run_cookie_cors:
+        for idx, ln in enumerate(lines, 1):
+            win = "\n".join(lines[max(0, idx - 3) : min(len(lines), idx + 8)])
+            if _CORS_WILDCARD_RE.search(ln) and _CORS_CREDENTIALS_TRUE_RE.search(win):
                 findings.append(
                     _build_finding(
                         rule_id="SEM-SESSION-COOKIE-CORS-008",
@@ -1937,36 +1932,63 @@ def _scan_token_jwt_session_file(
                         rel_path=rel_path,
                         line_number=idx,
                         end_line=min(len(lines), idx + 6),
-                        function_name="set_auth_cookie",
-                        title=f"Auth/session cookie missing security attribute(s) ({', '.join(missing_flags)}) in {rel_path}:{idx}",
-                        summary=f"Session/auth cookie is set without {', '.join(missing_flags)} security flag(s).",
-                        impact="Exposes session cookies to XSS theft (missing HttpOnly), plaintext transport (missing Secure), or CSRF (missing SameSite).",
+                        function_name="cors_config",
+                        title=f"Permissive wildcard/reflected CORS combined with credentials=True in {rel_path}:{idx}",
+                        summary="CORS configuration enables `credentials=True` alongside wildcard or unconditionally reflected `Origin`.",
+                        impact="Arbitrary malicious origins can make credentialed cross-origin requests and read authenticated responses.",
                         evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
-                        remediation="Set `HttpOnly=True`, `Secure=True`, and `SameSite='Lax'` (or `'Strict'`) on all session/auth cookies.",
+                        remediation="Restrict CORS origins to an explicit allowlist of exact trusted origins when credentials are enabled.",
                         scan_profile=scan_profile,
-                        keywords=["cookie", "httponly", "samesite"],
+                        keywords=["cors", "credentials"],
                     )
                 )
                 break
-        if _CSRF_DISABLE_RE.search(ln):
-            findings.append(
-                _build_finding(
-                    rule_id="SEM-SESSION-COOKIE-CORS-008",
-                    file_path=fp,
-                    rel_path=rel_path,
-                    line_number=idx,
-                    end_line=idx + 1,
-                    function_name="csrf_disabled",
-                    title=f"CSRF protection explicitly disabled in {rel_path}:{idx}",
-                    summary="Handler or middleware explicitly disables CSRF protection.",
-                    impact="Authenticated state-changing endpoints become vulnerable to Cross-Site Request Forgery.",
-                    evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
-                    remediation="Re-enable CSRF token validation or require non-cookie bearer authentication with strict origin verification.",
-                    scan_profile=scan_profile,
-                    keywords=["csrf"],
+            if _COOKIE_SET_RE.search(ln) and _AUTH_COOKIE_NAME_RE.search(win):
+                missing_flags: List[str] = []
+                if not re.search(r"\bhttponly\s*[:=]\s*true\b", win, re.IGNORECASE):
+                    missing_flags.append("HttpOnly")
+                if not re.search(r"\bsecure\s*[:=]\s*true\b", win, re.IGNORECASE):
+                    missing_flags.append("Secure")
+                if not re.search(r"\bsamesite\b", win, re.IGNORECASE):
+                    missing_flags.append("SameSite")
+                if missing_flags:
+                    findings.append(
+                        _build_finding(
+                            rule_id="SEM-SESSION-COOKIE-CORS-008",
+                            file_path=fp,
+                            rel_path=rel_path,
+                            line_number=idx,
+                            end_line=min(len(lines), idx + 6),
+                            function_name="set_auth_cookie",
+                            title=f"Auth/session cookie missing security attribute(s) ({', '.join(missing_flags)}) in {rel_path}:{idx}",
+                            summary=f"Session/auth cookie is set without {', '.join(missing_flags)} security flag(s).",
+                            impact="Exposes session cookies to XSS theft (missing HttpOnly), plaintext transport (missing Secure), or CSRF (missing SameSite).",
+                            evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
+                            remediation="Set `HttpOnly=True`, `Secure=True`, and `SameSite='Lax'` (or `'Strict'`) on all session/auth cookies.",
+                            scan_profile=scan_profile,
+                            keywords=["cookie", "httponly", "samesite"],
+                        )
+                    )
+                    break
+            if _CSRF_DISABLE_RE.search(ln):
+                findings.append(
+                    _build_finding(
+                        rule_id="SEM-SESSION-COOKIE-CORS-008",
+                        file_path=fp,
+                        rel_path=rel_path,
+                        line_number=idx,
+                        end_line=idx + 1,
+                        function_name="csrf_disabled",
+                        title=f"CSRF protection explicitly disabled in {rel_path}:{idx}",
+                        summary="Handler or middleware explicitly disables CSRF protection.",
+                        impact="Authenticated state-changing endpoints become vulnerable to Cross-Site Request Forgery.",
+                        evidence=raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else ln.strip(),
+                        remediation="Re-enable CSRF token validation or require non-cookie bearer authentication with strict origin verification.",
+                        scan_profile=scan_profile,
+                        keywords=["csrf"],
+                    )
                 )
-            )
-            break
+                break
 
     return findings
 
@@ -2501,6 +2523,16 @@ def _python_ast_taint_and_summaries(
     return findings, summaries, call_sites
 
 
+_STRUCTURAL_FN_PAT = re.compile(
+    r"(?:^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)"
+    r"|^\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>"
+    r"|^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"
+    r"|^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"
+    r"|^\s*def\s+([A-Za-z_][A-Za-z0-9_!?]*)\s*(?:\(([^)]*)\))?"
+    r"|^\s*(?:public|protected|private)\s+[A-Za-z0-9_<>\[\]]+\s+([a-zA-Z_][A-Za-z0-9_]*)\s*\(([^)]*)\))"
+)
+
+
 def _scan_structural_taint_and_oauth(
     fp: Path,
     rel_path: str,
@@ -2569,15 +2601,7 @@ def _scan_structural_taint_and_oauth(
     if lang == "python":
         return findings, summaries, call_sites
 
-    # For TS/JS, Go, Rust, Ruby, Java: extract functions, track untrusted params/locals, and check sinks
-    fn_pat = re.compile(
-        r"(?:^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)"
-        r"|^\s*(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>"
-        r"|^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"
-        r"|^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"
-        r"|^\s*def\s+([A-Za-z_][A-Za-z0-9_!?]*)\s*(?:\(([^)]*)\))?"
-        r"|^\s*(?:public|protected|private)\s+[A-Za-z0-9_<>\[\]]+\s+([a-zA-Z_][A-Za-z0-9_]*)\s*\(([^)]*)\))"
-    )
+    fn_pat = _STRUCTURAL_FN_PAT
 
     for idx, ln in enumerate(lines, 1):
         fm = fn_pat.match(ln)
@@ -2912,35 +2936,43 @@ def _scan_cloud_iam_file(
         cleaned = _strip_hash_comments_preserve_lines(text)
     else:
         cleaned = _strip_c_comments_preserve_lines(text)
+
+    has_passrole = bool(_IAM_PASSROLE_OR_WILDCARD_RE.search(cleaned))
+    m_tp = _TRUST_PRINCIPAL_STAR_RE.search(cleaned)
+    has_pub_acl = bool(_PUBLIC_STORAGE_ACL_RE.search(cleaned))
+    has_imds = bool(_IMDS_OPTIONAL_RE.search(cleaned) or _IMDS_URL_RE.search(cleaned))
+    if not (has_passrole or m_tp or has_pub_acl or has_imds):
+        return findings
+
     lines = cleaned.splitlines()
     raw_lines = text.splitlines()
 
     # 1. Broad IAM PassRole / wildcard Action + Resource:* without Condition
-    for idx, ln in enumerate(lines, 1):
-        if _IAM_PASSROLE_OR_WILDCARD_RE.search(ln):
-            win = "\n".join(lines[max(0, idx - 4) : min(len(lines), idx + 10)])
-            if _IAM_RESOURCE_STAR_RE.search(win) and not _IAM_CONDITION_RE.search(win):
-                findings.append(
-                    _build_finding(
-                        rule_id="SEM-CLOUD-IAM-WILDCARD-018",
-                        file_path=fp,
-                        rel_path=rel_path,
-                        line_number=idx,
-                        end_line=min(len(lines), idx + 6),
-                        function_name="iam_policy",
-                        title=f"Overly broad IAM wildcard/PassRole policy (`Resource: *` without Condition) in {rel_path}:{idx}",
-                        summary="IAM policy grants `iam:PassRole` or wildcard actions over `Resource: '*'` without an explicit `Condition` (`iam:PassedToService`, `aws:SourceArn`, etc.).",
-                        impact="Enables IAM privilege escalation or cross-service confused-deputy role assumption.",
-                        evidence=ln.strip(),
-                        remediation="Scope `Resource` to explicit role/resource ARNs and require `iam:PassedToService` / `aws:SourceArn` conditions.",
-                        scan_profile=scan_profile,
-                        keywords=["cloud", "iam", "PassRole", "wildcard"],
+    if has_passrole:
+        for idx, ln in enumerate(lines, 1):
+            if _IAM_PASSROLE_OR_WILDCARD_RE.search(ln):
+                win = "\n".join(lines[max(0, idx - 4) : min(len(lines), idx + 10)])
+                if _IAM_RESOURCE_STAR_RE.search(win) and not _IAM_CONDITION_RE.search(win):
+                    findings.append(
+                        _build_finding(
+                            rule_id="SEM-CLOUD-IAM-WILDCARD-018",
+                            file_path=fp,
+                            rel_path=rel_path,
+                            line_number=idx,
+                            end_line=min(len(lines), idx + 6),
+                            function_name="iam_policy",
+                            title=f"Overly broad IAM wildcard/PassRole policy (`Resource: *` without Condition) in {rel_path}:{idx}",
+                            summary="IAM policy grants `iam:PassRole` or wildcard actions over `Resource: '*'` without an explicit `Condition` (`iam:PassedToService`, `aws:SourceArn`, etc.).",
+                            impact="Enables IAM privilege escalation or cross-service confused-deputy role assumption.",
+                            evidence=ln.strip(),
+                            remediation="Scope `Resource` to explicit role/resource ARNs and require `iam:PassedToService` / `aws:SourceArn` conditions.",
+                            scan_profile=scan_profile,
+                            keywords=["cloud", "iam", "PassRole", "wildcard"],
+                        )
                     )
-                )
-                return findings
+                    return findings
 
     # 2. Wildcard Trust Policy Principal without Condition
-    m_tp = _TRUST_PRINCIPAL_STAR_RE.search(cleaned)
     if m_tp:
         ln_no = cleaned[: m_tp.start()].count("\n") + 1
         win = "\n".join(lines[max(0, ln_no - 4) : min(len(lines), ln_no + 12)])
@@ -2965,51 +2997,9 @@ def _scan_cloud_iam_file(
             return findings
 
     # 3. Public storage bucket/object ACL
-    for idx, ln in enumerate(lines, 1):
-        if _PUBLIC_STORAGE_ACL_RE.search(ln):
-            findings.append(
-                _build_finding(
-                    rule_id="SEM-CLOUD-IAM-WILDCARD-018",
-                    file_path=fp,
-                    rel_path=rel_path,
-                    line_number=idx,
-                    end_line=idx + 1,
-                    function_name="storage_acl",
-                    title=f"Public cloud storage ACL / disabled Public Access Block in {rel_path}:{idx}",
-                    summary="Cloud storage configuration sets a public ACL (`public-read` / `allUsers`) or disables `BlockPublicAcls`.",
-                    impact="Exposes stored objects or buckets to unauthenticated public internet access.",
-                    evidence=ln.strip(),
-                    remediation="Enforce private ACLs and enable `BlockPublicAcls=True`, `IgnorePublicAcls=True`, `BlockPublicPolicy=True`.",
-                    scan_profile=scan_profile,
-                    keywords=["cloud", "s3", "storage", "public-acl"],
-                )
-            )
-            return findings
-
-    # 4. Unpinned IMDSv1 / optional metadata tokens
-    for idx, ln in enumerate(lines, 1):
-        if _IMDS_OPTIONAL_RE.search(ln):
-            findings.append(
-                _build_finding(
-                    rule_id="SEM-CLOUD-IAM-WILDCARD-018",
-                    file_path=fp,
-                    rel_path=rel_path,
-                    line_number=idx,
-                    end_line=idx + 1,
-                    function_name="imds_config",
-                    title=f"IMDSv1 permitted (`HttpTokens: optional`) in {rel_path}:{idx}",
-                    summary="Instance metadata configuration sets `HttpTokens` to `optional`, permitting unauthenticated IMDSv1 credential retrieval.",
-                    impact="SSRF vulnerabilities can directly steal temporary IAM instance credentials via IMDSv1.",
-                    evidence=ln.strip(),
-                    remediation="Require IMDSv2 (`HttpTokens: 'required'`) with `HttpPutResponseHopLimit: 1`.",
-                    scan_profile=scan_profile,
-                    keywords=["cloud", "imds", "imdsv1"],
-                )
-            )
-            return findings
-        if _IMDS_URL_RE.search(ln):
-            win = "\n".join(lines[max(0, idx - 4) : min(len(lines), idx + 6)])
-            if not _IMDS_V2_OR_HEADER_RE.search(win) and not _SSRF_GUARD_RE.search(win):
+    if has_pub_acl:
+        for idx, ln in enumerate(lines, 1):
+            if _PUBLIC_STORAGE_ACL_RE.search(ln):
                 findings.append(
                     _build_finding(
                         rule_id="SEM-CLOUD-IAM-WILDCARD-018",
@@ -3017,17 +3007,61 @@ def _scan_cloud_iam_file(
                         rel_path=rel_path,
                         line_number=idx,
                         end_line=idx + 1,
-                        function_name="imds_client",
-                        title=f"Direct unpinned cloud metadata endpoint access without IMDSv2 token/Metadata-Flavor header in {rel_path}:{idx}",
-                        summary="Code queries cloud instance metadata (`169.254.169.254` / `metadata.google.internal`) without IMDSv2 session token or `Metadata-Flavor: Google` enforcement.",
-                        impact="Exposes instance credentials via IMDSv1-style metadata queries.",
+                        function_name="storage_acl",
+                        title=f"Public cloud storage ACL / disabled Public Access Block in {rel_path}:{idx}",
+                        summary="Cloud storage configuration sets a public ACL (`public-read` / `allUsers`) or disables `BlockPublicAcls`.",
+                        impact="Exposes stored objects or buckets to unauthenticated public internet access.",
                         evidence=ln.strip(),
-                        remediation="Use IMDSv2 session token headers (`X-aws-ec2-metadata-token`) or `Metadata-Flavor: Google`.",
+                        remediation="Enforce private ACLs and enable `BlockPublicAcls=True`, `IgnorePublicAcls=True`, `BlockPublicPolicy=True`.",
                         scan_profile=scan_profile,
-                        keywords=["cloud", "imds"],
+                        keywords=["cloud", "s3", "storage", "public-acl"],
                     )
                 )
                 return findings
+
+    # 4. Unpinned IMDSv1 / optional metadata tokens
+    if has_imds:
+        for idx, ln in enumerate(lines, 1):
+            if _IMDS_OPTIONAL_RE.search(ln):
+                findings.append(
+                    _build_finding(
+                        rule_id="SEM-CLOUD-IAM-WILDCARD-018",
+                        file_path=fp,
+                        rel_path=rel_path,
+                        line_number=idx,
+                        end_line=idx + 1,
+                        function_name="imds_config",
+                        title=f"IMDSv1 permitted (`HttpTokens: optional`) in {rel_path}:{idx}",
+                        summary="Instance metadata configuration sets `HttpTokens` to `optional`, permitting unauthenticated IMDSv1 credential retrieval.",
+                        impact="SSRF vulnerabilities can directly steal temporary IAM instance credentials via IMDSv1.",
+                        evidence=ln.strip(),
+                        remediation="Require IMDSv2 (`HttpTokens: 'required'`) with `HttpPutResponseHopLimit: 1`.",
+                        scan_profile=scan_profile,
+                        keywords=["cloud", "imds", "imdsv1"],
+                    )
+                )
+                return findings
+            if _IMDS_URL_RE.search(ln):
+                win = "\n".join(lines[max(0, idx - 4) : min(len(lines), idx + 6)])
+                if not _IMDS_V2_OR_HEADER_RE.search(win) and not _SSRF_GUARD_RE.search(win):
+                    findings.append(
+                        _build_finding(
+                            rule_id="SEM-CLOUD-IAM-WILDCARD-018",
+                            file_path=fp,
+                            rel_path=rel_path,
+                            line_number=idx,
+                            end_line=idx + 1,
+                            function_name="imds_client",
+                            title=f"Direct unpinned cloud metadata endpoint access without IMDSv2 token/Metadata-Flavor header in {rel_path}:{idx}",
+                            summary="Code queries cloud instance metadata (`169.254.169.254` / `metadata.google.internal`) without IMDSv2 session token or `Metadata-Flavor: Google` enforcement.",
+                            impact="Exposes instance credentials via IMDSv1-style metadata queries.",
+                            evidence=ln.strip(),
+                            remediation="Use IMDSv2 session token headers (`X-aws-ec2-metadata-token`) or `Metadata-Flavor: Google`.",
+                            scan_profile=scan_profile,
+                            keywords=["cloud", "imds"],
+                        )
+                    )
+                    return findings
 
     return findings
 
@@ -3040,7 +3074,8 @@ def scan_repository_semantic_boundaries(
     target_files: Optional[Sequence[Union[str, Path]]] = None,
     scan_profile: str = "general",
     max_files: int = 2500,
-    max_file_bytes: int = 1_048_576,
+    max_file_bytes: int = 524_288,
+    max_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Runs generalized cross-language, cross-route, cloud/IAM, and trust-boundary semantic
@@ -3055,6 +3090,12 @@ def scan_repository_semantic_boundaries(
         "findings_by_family": Dict[str, int],
       }`.
     """
+    t0 = time.monotonic()
+    deadline = (
+        (t0 + float(max_duration_sec))
+        if (max_duration_sec is not None and float(max_duration_sec) > 0)
+        else None
+    )
     eff_profile = str(scan_profile or "general").strip().lower()
     if eff_profile not in ("general", "hackerone"):
         eff_profile = "general"
@@ -3071,8 +3112,12 @@ def scan_repository_semantic_boundaries(
     loaded_sources: List[Tuple[Path, str, str, str, Optional[ast.Module]]] = []
     repo_has_db_user_store = False
     repo_uses_scoped_tokens = False
+    budget_exhausted = False
 
     for fp, rel_posix in files:
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_exhausted = True
+            break
         ext = fp.suffix.lower()
         lang = _EXT_LANG_MAP.get(ext, "")
         if not lang:
@@ -3098,8 +3143,13 @@ def scan_repository_semantic_boundaries(
     all_findings: List[Dict[str, Any]] = []
     all_summaries: List[CalleeSinkSummary] = []
     all_call_sites: List[CrossFileCallSite] = []
+    files_processed = 0
 
     for fp, rel_posix, lang, text, py_tree in loaded_sources:
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_exhausted = True
+            break
+        files_processed += 1
         if lang == "config":
             all_findings.extend(_scan_cloud_iam_file(fp, rel_posix, text, scan_profile=eff_profile))
             continue
@@ -3193,16 +3243,19 @@ def scan_repository_semantic_boundaries(
         fam = str(f.get("rule_family") or "other")
         by_family[fam] = by_family.get(fam, 0) + 1
 
-    return {
+    out_payload: Dict[str, Any] = {
         "status": "completed",
         "scan_profile": eff_profile,
-        "files_scanned": len(loaded_sources),
+        "files_scanned": files_processed,
         "routes_discovered": len(all_routes),
         "findings_count": len(deduped),
         "findings": deduped,
         "findings_by_family": by_family,
         "dropped_count": 0,
     }
+    if budget_exhausted:
+        out_payload["budget_exhausted"] = True
+    return out_payload
 
 
 __all__ = [

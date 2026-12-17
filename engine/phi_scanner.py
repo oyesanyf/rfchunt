@@ -147,6 +147,14 @@ PHI_CONTEXT_KEYWORDS: Tuple[str, ...] = (
     "street_address",
     "street address",
 )
+_PHI_CONTEXT_RX = re.compile(
+    "|".join(re.escape(kw) for kw in sorted(PHI_CONTEXT_KEYWORDS, key=len, reverse=True)),
+    re.IGNORECASE,
+)
+_FAST_PHI_LINE_CHAR_RX = re.compile(r"[\d@%+=]|\A\s*[A-Za-z+/]{8,}=*\s*\Z")
+_PHI_ASSIGN_RX = re.compile(
+    r"\b(?:const|let|var|val|mut)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=?|=)\s*([^\r\n;]+)"
+)
 
 _STRUCTURAL_DELIM_RX = re.compile(r'[\s\x00-\x1f\{\}\[\]\(\)<>:;,"\'\`=&?\\/|]+')
 _TRIM_CHARS = ".!?`()\"',;:[]{}=&"
@@ -470,7 +478,32 @@ EXCLUDED_PHI_DIRS: Set[str] = {
     ".next",
     ".nuxt",
     ".output",
+    ".turbo",
+    ".cache",
+    "storybook-static",
 }
+
+_SKIP_PHI_FILENAMES: Set[str] = {
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "cargo.lock",
+    "poetry.lock",
+    "bun.lock",
+    "bun.lockb",
+    "composer.lock",
+    "gemfile.lock",
+    "pdm.lock",
+    "uv.lock",
+    "shrinkwrap.json",
+}
+
+_SKIP_PHI_SUFFIXES: Tuple[str, ...] = (
+    ".min.js",
+    ".min.css",
+    ".bundle.js",
+    ".map",
+)
 
 _TEST_DIR_NAMES: Set[str] = {
     "test",
@@ -600,9 +633,16 @@ def _resolve_safe_max_workers(
     cpu_count = max(1, int(res.get("cpu_count") or os.cpu_count() or 4))
     ram_cap = 4 if total_ram <= 8.5 else 16
     if requested is not None:
-        return max(1, min(ram_cap, int(requested)))
-    default_workers = min(ram_cap, max(2, cpu_count if total_ram <= 8.5 else cpu_count * 2))
-    return default_workers
+        workers = max(1, min(ram_cap, int(requested)))
+    else:
+        workers = min(ram_cap, max(2, cpu_count if total_ram <= 8.5 else cpu_count * 2))
+    env_w = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
+    if env_w is not None and env_w.strip():
+        try:
+            workers = max(1, min(workers, int(env_w.strip())))
+        except ValueError:
+            pass
+    return workers
 
 
 def _is_test_rel_path(rel_path: str) -> bool:
@@ -1729,8 +1769,7 @@ class PresidioGlinerPiiZeroGuard:
 
     @staticmethod
     def has_phi_context(text: str) -> bool:
-        lower = (text or "").lower()
-        return any(kw in lower for kw in PHI_CONTEXT_KEYWORDS)
+        return bool(_PHI_CONTEXT_RX.search(text or ""))
 
     def _mode_span_threshold(self) -> float:
         if self.redactx_operating_mode in ("zero_leakage", "compliance", "mode_a", "a"):
@@ -1801,72 +1840,79 @@ class PresidioGlinerPiiZeroGuard:
             )
 
         for depth, enc_label, layer_text in layers:
+            has_digit = any("0" <= c <= "9" for c in layer_text)
+            has_at = "@" in layer_text
+            if not has_digit and not has_at and not (depth == 0 and self.redactx.backend_label is not None) and not self.enable_ml and not self.enable_presidio:
+                continue
             ctx = self.has_phi_context(layer_text) or self.has_phi_context(text)
 
-            # 1. SSN (strict SSA validation)
-            for m in _SSN_RX.finditer(layer_text):
-                if RedactXStructuredValidator.ssn_valid(m.group(1), m.group(2), m.group(3)):
-                    _add("SSN", m.group(0), (m.start(), m.end()), 0.99 if ctx else 0.95, "redactx_v3", depth, enc_label, layer_text)
+            if has_digit:
+                # 1. SSN (strict SSA validation)
+                for m in _SSN_RX.finditer(layer_text):
+                    if RedactXStructuredValidator.ssn_valid(m.group(1), m.group(2), m.group(3)):
+                        _add("SSN", m.group(0), (m.start(), m.end()), 0.99 if ctx else 0.95, "redactx_v3", depth, enc_label, layer_text)
 
-            # 2. Payment Card PAN (Luhn 13-19 digits)
-            for pan in RedactXStructuredValidator.pan_scan(layer_text):
-                pos = layer_text.find(pan)
-                _add("PAN", pan, (max(0, pos), max(0, pos) + len(pan)), 0.99, "redactx_v3", depth, enc_label, layer_text)
+                # 2. Payment Card PAN (Luhn 13-19 digits)
+                for pan in RedactXStructuredValidator.pan_scan(layer_text):
+                    pos = layer_text.find(pan)
+                    _add("PAN", pan, (max(0, pos), max(0, pos) + len(pan)), 0.99, "redactx_v3", depth, enc_label, layer_text)
 
-            # 3. Tagged & contextual 10-digit NPI (ISO 80840 Luhn)
-            for m in _NPI_TAGGED_RX.finditer(layer_text):
-                cand = m.group(1)
-                if RedactXStructuredValidator.npi_valid(cand):
-                    _add("NPI", cand, (m.start(1), m.end(1)), 0.98, "redactx_v3", depth, enc_label, layer_text)
-            if ctx:
-                for tok in tokenize_dlp_payload(layer_text):
-                    cand = tok[3:].lstrip(":=-#") if tok.lower().startswith("npi") else tok
-                    if len(cand) == 10 and cand.isdigit() and RedactXStructuredValidator.npi_valid(cand):
-                        pos = layer_text.find(cand)
-                        _add("NPI", cand, (max(0, pos), max(0, pos) + len(cand)), 0.98, "redactx_v3", depth, enc_label, layer_text)
-
-            # 4. Mod-11 Medical Record Number (MRN) in clinical context
-            for mrn in RedactXStructuredValidator.mrn_scan(layer_text):
-                pos = layer_text.find(mrn)
-                _add("MRN", mrn, (max(0, pos), max(0, pos) + len(mrn)), 0.96, "redactx_v3", depth, enc_label, layer_text)
-
-            # 5. Passport, Driver's License & Street Address (HIPAA SH-02 / SH-11)
-            for pport in RedactXStructuredValidator.passport_scan(layer_text):
-                pos = layer_text.find(pport)
-                _add("PASSPORT", pport, (max(0, pos), max(0, pos) + len(pport)), 0.94, "redactx_v3", depth, enc_label, layer_text)
-
-            for dl_id in RedactXStructuredValidator.drivers_license_scan(layer_text):
-                pos = layer_text.find(dl_id)
-                _add("DRIVERS_LICENSE", dl_id, (max(0, pos), max(0, pos) + len(dl_id)), 0.93, "redactx_v3", depth, enc_label, layer_text)
-
-            if ctx or any(k in layer_text.lower() for k in ("address", "street", "residence", "home", "discharged")):
-                for addr in RedactXStructuredValidator.street_address_scan(layer_text):
-                    pos = layer_text.find(addr)
-                    _add("STREET_ADDRESS", addr, (max(0, pos), max(0, pos) + len(addr)), 0.89, "redactx_v3", depth, enc_label, layer_text)
-
-            # 6. CMS MBI, DEA, DOB, ICD-10, Email, Phone, IP (clinical context)
-            if ctx:
-                for m in _MBI_RX.finditer(layer_text):
+                # 3. Tagged & contextual 10-digit NPI (ISO 80840 Luhn)
+                for m in _NPI_TAGGED_RX.finditer(layer_text):
                     cand = m.group(1)
-                    if RedactXStructuredValidator.mbi_valid(cand):
-                        _add("MBI", cand, (m.start(1), m.end(1)), 0.96, "redactx_v3", depth, enc_label, layer_text)
-                for m in _DEA_RX.finditer(layer_text):
-                    cand = m.group(1)
-                    if "dea" in layer_text.lower() and RedactXStructuredValidator.dea_valid(cand):
-                        _add("DEA", cand, (m.start(1), m.end(1)), 0.95, "redactx_v3", depth, enc_label, layer_text)
-                for m in _DOB_RX.finditer(layer_text):
-                    _add("DOB", m.group(1), (m.start(1), m.end(1)), 0.93, "redactx_v3", depth, enc_label, layer_text)
-                for m in _ICD10_RX.finditer(layer_text):
-                    _add("ICD10", m.group(1), (m.start(1), m.end(1)), 0.91, "redactx_v3", depth, enc_label, layer_text)
+                    if RedactXStructuredValidator.npi_valid(cand):
+                        _add("NPI", cand, (m.start(1), m.end(1)), 0.98, "redactx_v3", depth, enc_label, layer_text)
+                if ctx:
+                    for tok in tokenize_dlp_payload(layer_text):
+                        cand = tok[3:].lstrip(":=-#") if tok.lower().startswith("npi") else tok
+                        if len(cand) == 10 and cand.isdigit() and RedactXStructuredValidator.npi_valid(cand):
+                            pos = layer_text.find(cand)
+                            _add("NPI", cand, (max(0, pos), max(0, pos) + len(cand)), 0.98, "redactx_v3", depth, enc_label, layer_text)
+
+                # 4. Mod-11 Medical Record Number (MRN) in clinical context
+                for mrn in RedactXStructuredValidator.mrn_scan(layer_text):
+                    pos = layer_text.find(mrn)
+                    _add("MRN", mrn, (max(0, pos), max(0, pos) + len(mrn)), 0.96, "redactx_v3", depth, enc_label, layer_text)
+
+                # 5. Passport, Driver's License & Street Address (HIPAA SH-02 / SH-11)
+                for pport in RedactXStructuredValidator.passport_scan(layer_text):
+                    pos = layer_text.find(pport)
+                    _add("PASSPORT", pport, (max(0, pos), max(0, pos) + len(pport)), 0.94, "redactx_v3", depth, enc_label, layer_text)
+
+                for dl_id in RedactXStructuredValidator.drivers_license_scan(layer_text):
+                    pos = layer_text.find(dl_id)
+                    _add("DRIVERS_LICENSE", dl_id, (max(0, pos), max(0, pos) + len(dl_id)), 0.93, "redactx_v3", depth, enc_label, layer_text)
+
+                if ctx or any(k in layer_text.lower() for k in ("address", "street", "residence", "home", "discharged")):
+                    for addr in RedactXStructuredValidator.street_address_scan(layer_text):
+                        pos = layer_text.find(addr)
+                        _add("STREET_ADDRESS", addr, (max(0, pos), max(0, pos) + len(addr)), 0.89, "redactx_v3", depth, enc_label, layer_text)
+
+                # 6. CMS MBI, DEA, DOB, ICD-10, Phone (clinical context)
+                if ctx:
+                    for m in _MBI_RX.finditer(layer_text):
+                        cand = m.group(1)
+                        if RedactXStructuredValidator.mbi_valid(cand):
+                            _add("MBI", cand, (m.start(1), m.end(1)), 0.96, "redactx_v3", depth, enc_label, layer_text)
+                    for m in _DEA_RX.finditer(layer_text):
+                        cand = m.group(1)
+                        if "dea" in layer_text.lower() and RedactXStructuredValidator.dea_valid(cand):
+                            _add("DEA", cand, (m.start(1), m.end(1)), 0.95, "redactx_v3", depth, enc_label, layer_text)
+                    for m in _DOB_RX.finditer(layer_text):
+                        _add("DOB", m.group(1), (m.start(1), m.end(1)), 0.93, "redactx_v3", depth, enc_label, layer_text)
+                    for m in _ICD10_RX.finditer(layer_text):
+                        _add("ICD10", m.group(1), (m.start(1), m.end(1)), 0.91, "redactx_v3", depth, enc_label, layer_text)
+                    for m in _PHONE_RX.finditer(layer_text):
+                        ph = m.group(0).strip()
+                        area = m.group(1) or m.group(2) or ""
+                        if area and not area.startswith(("0", "1")):
+                            _add("PHONE", ph, (m.start(), m.end()), 0.89, "redactx_v3", depth, enc_label, layer_text)
+
+            if ctx and has_at:
                 for m in _EMAIL_RX.finditer(layer_text):
                     em = m.group(0)
                     if RedactXStructuredValidator.rfc5321_email_valid(em):
                         _add("EMAIL", em, (m.start(), m.end()), 0.90, "redactx_v3", depth, enc_label, layer_text)
-                for m in _PHONE_RX.finditer(layer_text):
-                    ph = m.group(0).strip()
-                    area = m.group(1) or m.group(2) or ""
-                    if area and not area.startswith(("0", "1")):
-                        _add("PHONE", ph, (m.start(), m.end()), 0.89, "redactx_v3", depth, enc_label, layer_text)
 
             # 7. RedactX-v3 Neural Engine (HTTP REST or In-Process OpenJev with 600/150 sliding window)
             if depth == 0 and self.redactx.backend_label is not None:
@@ -2326,26 +2372,43 @@ def _analyze_structural_phi_sinks(
             )
         )
 
-    # Track tainted local variables in JS/TS/Go/Rust/Ruby/Java
-    tainted_vars: Set[str] = set()
-    assign_rx = re.compile(
-        r"\b(?:const|let|var|val|mut)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=?|=)\s*([^\r\n;]+)"
-    )
-    for m in assign_rx.finditer(content):
-        lhs, rhs = m.group(1), m.group(2)
-        if _PHI_FIELD_TOKEN_RX.search(rhs) and not _PHI_REDACT_GUARD_RX.search(rhs):
-            tainted_vars.add(lhs)
-
     is_template = ext in (".html", ".htm", ".erb", ".ejs", ".jinja", ".jinja2", ".j2", ".hbs", ".mustache", ".jsx", ".tsx")
     is_openapi = ("openapi" in content_lower or "swagger" in content_lower) and ext in (".json", ".yaml", ".yml")
     is_sql = ext == ".sql"
+
+    has_any_sink = bool(
+        is_sql
+        or is_openapi
+        or (is_template and _PHI_TEMPLATE_ATTR_RX.search(content))
+        or (ext != ".py" and _PHI_LOG_SINK_RX.search(content))
+        or _PHI_URL_QUERY_RX.search(content)
+        or _PHI_REDIRECT_OR_FETCH_QUERY_RX.search(content)
+        or (_PHI_HTTP_ERR_CALL_RX.search(content) and _PHI_FIELD_TOKEN_RX.search(content))
+        or (ext != ".py" and _PHI_LLM_EGRESS_CALL_RX.search(content))
+        or _PHI_CLIENT_STORE_RX.search(content)
+        or (ext != ".py" and _PHI_UNSCOPED_QUERY_RX.search(content))
+    )
+    if not has_any_sink:
+        return findings
+
+    # Track tainted local variables in JS/TS/Go/Rust/Ruby/Java
+    tainted_vars: Set[str] = set()
+    for m in _PHI_ASSIGN_RX.finditer(content):
+        lhs, rhs = m.group(1), m.group(2)
+        if _PHI_FIELD_TOKEN_RX.search(rhs) and not _PHI_REDACT_GUARD_RX.search(rhs):
+            tainted_vars.add(lhs)
+    tainted_rx = (
+        re.compile(r"\b(?:" + "|".join(re.escape(tv) for tv in sorted(tainted_vars)) + r")\b")
+        if tainted_vars
+        else None
+    )
 
     for lineno, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         is_redacted = bool(_PHI_REDACT_GUARD_RX.search(line))
-        has_phi_tok = bool(_PHI_FIELD_TOKEN_RX.search(line)) or any(
-            re.search(rf"\b{re.escape(tv)}\b", line) for tv in tainted_vars
+        has_phi_tok = bool(_PHI_FIELD_TOKEN_RX.search(line)) or (
+            tainted_rx is not None and bool(tainted_rx.search(line))
         )
 
         # 1. Logging / Telemetry / Sentry / OTel (CWE-532)
@@ -2633,9 +2696,12 @@ class PhiScanner:
             dirnames[:] = kept_dirs
 
             for fn in filenames:
+                fn_low = fn.lower()
+                if fn_low in _SKIP_PHI_FILENAMES or fn_low.endswith(_SKIP_PHI_SUFFIXES):
+                    continue
                 p = Path(root) / fn
                 ext = p.suffix.lower()
-                if ext not in PHI_SCAN_EXTENSIONS and not fn.lower().startswith(".env") and fn.lower() != "dockerfile":
+                if ext not in PHI_SCAN_EXTENSIONS and not fn_low.startswith(".env") and fn_low != "dockerfile":
                     continue
                 try:
                     if p.stat().st_size > self.max_file_bytes:
@@ -2692,14 +2758,24 @@ class PhiScanner:
         findings.extend(_analyze_structural_phi_sinks(content, lines, file_path, self.guard))
 
         # 2. Line-by-line literal & Depth-8 encoded PHI detection + sliding-window neural scan on long files
+        fast_deterministic_only = (
+            not self.guard.enable_ml
+            and not self.guard.enable_presidio
+            and self.guard.redactx.backend_label is None
+        )
         for lineno, line in enumerate(lines, start=1):
             if not line.strip():
+                continue
+            if fast_deterministic_only and not _FAST_PHI_LINE_CHAR_RX.search(line):
                 continue
 
             if scan_profile == "hackerone":
                 raw_line_entities = self.guard.detect_entities(line, scan_profile="general")
-                line_entities = self.guard.detect_entities(line, scan_profile="hackerone", rel_path=rel_path)
-                suppressed_fp_count += max(0, len(raw_line_entities) - len(line_entities))
+                if raw_line_entities:
+                    line_entities = self.guard.detect_entities(line, scan_profile="hackerone", rel_path=rel_path)
+                    suppressed_fp_count += max(0, len(raw_line_entities) - len(line_entities))
+                else:
+                    line_entities = []
             else:
                 line_entities = self.guard.detect_entities(line, scan_profile="general")
 
@@ -2840,23 +2916,36 @@ class PhiScanner:
         suppressed_fps = suppressed_files
         repo_root = root if root.is_dir() else root.parent
 
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            futs = [
-                pool.submit(
-                    self._scan_single_file,
+        if eff_workers <= 1:
+            for fp in files:
+                f_list, receipt, sup_cnt = self._scan_single_file(
                     fp,
                     redact_output_dir=redact_dir,
                     repo_root=repo_root,
                     scan_profile=eff_profile,
                 )
-                for fp in files
-            ]
-            for fut in as_completed(futs):
-                f_list, receipt, sup_cnt = fut.result()
                 all_findings.extend(f_list)
                 suppressed_fps += sup_cnt
                 if receipt is not None:
                     redaction_receipts.append(receipt)
+        else:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                futs = [
+                    pool.submit(
+                        self._scan_single_file,
+                        fp,
+                        redact_output_dir=redact_dir,
+                        repo_root=repo_root,
+                        scan_profile=eff_profile,
+                    )
+                    for fp in files
+                ]
+                for fut in as_completed(futs):
+                    f_list, receipt, sup_cnt = fut.result()
+                    all_findings.extend(f_list)
+                    suppressed_fps += sup_cnt
+                    if receipt is not None:
+                        redaction_receipts.append(receipt)
 
         sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
         all_findings.sort(

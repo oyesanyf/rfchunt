@@ -74,7 +74,22 @@ _SKIP_DIRS: Set[str] = {
     ".mypy_cache", ".ruff_cache", ".venv", "venv", "env", "dist", "build",
     "target", "vendor", "bin", "tools", "reports", "rfcs", "runs",
     ".pytest_temp", ".idea", ".vscode",
+    ".next", ".nuxt", ".output", ".turbo", ".cache", "storybook-static", "coverage",
 }
+
+_SKIP_FILENAMES: Set[str] = {
+    "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "cargo.lock",
+    "poetry.lock", "bun.lock", "bun.lockb", "composer.lock",
+    "gemfile.lock", "pdm.lock", "uv.lock", "shrinkwrap.json",
+}
+
+_SKIP_SUFFIXES: Tuple[str, ...] = (".min.js", ".min.css", ".bundle.js", ".map")
+
+_SEMGREP_EXCLUDES: Tuple[str, ...] = (
+    "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "Cargo.lock",
+    "poetry.lock", "bun.lock", "bun.lockb", "composer.lock",
+    "Gemfile.lock", "uv.lock", "*.min.js", "*.min.css", "*.bundle.js", "*.map",
+)
 
 _SOURCE_EXTS: Set[str] = {
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
@@ -434,6 +449,9 @@ def _walk_target_files(root: Path, *, exts: Set[str], max_files: int = 800, max_
     for dirpath, dirnames, filenames in os.walk(str(root)):
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".pytest_temp"))
         for fname in sorted(filenames):
+            fl = fname.lower()
+            if fl in _SKIP_FILENAMES or fl.endswith(_SKIP_SUFFIXES):
+                continue
             fp = Path(dirpath) / fname
             if fp.suffix.lower() not in exts:
                 continue
@@ -1137,15 +1155,20 @@ class MultiLangCryptoStructuralScanner:
             # Python files are analyzed deeply by PythonCryptoASTAnalyzer; still scan PQC markers in non-py/configs
             is_py = fp.suffix.lower() == ".py"
             try:
-                lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                raw_text = fp.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
+            candidate_pats = [
+                item for item in _MULTILANG_CRYPTO_PATTERNS
+                if not (is_py and not item[6]) and item[1].search(raw_text)
+            ]
+            if not candidate_pats:
+                continue
+            lines = raw_text.splitlines()
             for idx, line in enumerate(lines, start=1):
                 if not line.strip() or line.lstrip().startswith(("#", "//", "/*", "*")):
                     continue
-                for rule_id, pat, alg, prim, sev, q_lvl, is_pqc, is_draft in _MULTILANG_CRYPTO_PATTERNS:
-                    if is_py and not is_pqc:
-                        continue
+                for rule_id, pat, alg, prim, sev, q_lvl, is_pqc, is_draft in candidate_pats:
                     if pat.search(line):
                         cat = CRYPTO_ALGORITHM_CATALOG.get(alg, {})
                         assets.append(
@@ -1261,9 +1284,12 @@ class SemgrepCryptoASTScanner:
             "--no-git-ignore",
             "--jobs",
             "1",
+            "--max-target-bytes=524288",
         ]
         for skip_d in sorted(_SKIP_DIRS):
             argv.extend(["--exclude", skip_d])
+        for skip_f in _SEMGREP_EXCLUDES:
+            argv.extend(["--exclude", skip_f])
         argv.append(str(target_path))
 
         env = os.environ.copy()
@@ -2919,12 +2945,18 @@ class QuantumReadyCBOMScanner:
         use_native_binaries: Optional[bool] = None,
         offline: Optional[bool] = None,
         tls_timeout: float = 5.0,
+        max_duration_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Executes the full dedicated Quantum-Ready CBOM & Hybrid PQC scan across
         local source code/certificates and/or authorized live TLS endpoints.
         """
         t0 = time.monotonic()
+        deadline = (
+            (t0 + float(max_duration_sec))
+            if (max_duration_sec is not None and float(max_duration_sec) > 0)
+            else None
+        )
         is_off = _is_offline_env() if offline is None else bool(offline)
         out_dir = Path(reports_dir) if reports_dir else Path("reports")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2980,44 +3012,81 @@ class QuantumReadyCBOMScanner:
             }
 
             if enable_semgrep_crypto:
-                sg_res = SemgrepCryptoASTScanner.run(
-                    local_root,
-                    use_native_binary=use_native_binaries,
-                )
-                sg_assets = sg_res.get("assets") or []
-                sg_findings = sg_res.get("findings") or []
-                static_assets.extend(sg_assets)
-                all_findings.extend(sg_findings)
-                engines_status["semgrep_crypto_ast"] = {
-                    k: v for k, v in sg_res.items() if k not in ("assets", "findings")
-                }
-                engines_status["semgrep_crypto_ast"]["assets_found"] = len(sg_assets)
-                engines_status["semgrep_crypto_ast"]["total_findings"] = len(sg_findings)
+                rem_sg = (deadline - time.monotonic()) if deadline is not None else None
+                if rem_sg is not None and rem_sg < 6.0:
+                    engines_status["semgrep_crypto_ast"] = {
+                        "status": "skipped_budget",
+                        "mode": "skipped_budget",
+                        "assets_found": 0,
+                        "total_findings": 0,
+                    }
+                else:
+                    sg_timeout = min(45, max(5, int(rem_sg - 2))) if rem_sg is not None else 120
+                    sg_res = SemgrepCryptoASTScanner.run(
+                        local_root,
+                        use_native_binary=use_native_binaries,
+                        timeout=sg_timeout,
+                    )
+                    sg_assets = sg_res.get("assets") or []
+                    sg_findings = sg_res.get("findings") or []
+                    static_assets.extend(sg_assets)
+                    all_findings.extend(sg_findings)
+                    engines_status["semgrep_crypto_ast"] = {
+                        k: v for k, v in sg_res.items() if k not in ("assets", "findings")
+                    }
+                    engines_status["semgrep_crypto_ast"]["assets_found"] = len(sg_assets)
+                    engines_status["semgrep_crypto_ast"]["total_findings"] = len(sg_findings)
             else:
                 engines_status["semgrep_crypto_ast"] = {"status": "disabled", "mode": "disabled"}
 
             if enable_external_cbom:
-                ibm_res = IBMQuantumSafeCBOMKitWrapper.run(local_root, offline=is_off)
-                ibm_assets = ibm_res.get("assets") or []
-                ibm_findings = ibm_res.get("findings") or []
-                static_assets.extend(ibm_assets)
-                all_findings.extend(ibm_findings)
-                engines_status["ibm_quantum_safe_cbomkit"] = {
-                    k: v for k, v in ibm_res.items() if k not in ("assets", "findings")
-                }
-                engines_status["ibm_quantum_safe_cbomkit"]["assets_found"] = len(ibm_assets)
-                engines_status["ibm_quantum_safe_cbomkit"]["total_findings"] = len(ibm_findings)
+                rem_ext = (deadline - time.monotonic()) if deadline is not None else None
+                if rem_ext is not None and rem_ext < 6.0:
+                    engines_status["ibm_quantum_safe_cbomkit"] = {
+                        "status": "skipped_budget",
+                        "mode": "skipped_budget",
+                        "assets_found": 0,
+                        "total_findings": 0,
+                    }
+                    engines_status["pqshield_cli"] = {
+                        "status": "skipped_budget",
+                        "mode": "skipped_budget",
+                        "assets_found": 0,
+                        "total_findings": 0,
+                    }
+                else:
+                    ext_timeout = min(30, max(5, int(rem_ext - 2))) if rem_ext is not None else 120
+                    ibm_res = IBMQuantumSafeCBOMKitWrapper.run(local_root, offline=is_off, timeout=ext_timeout)
+                    ibm_assets = ibm_res.get("assets") or []
+                    ibm_findings = ibm_res.get("findings") or []
+                    static_assets.extend(ibm_assets)
+                    all_findings.extend(ibm_findings)
+                    engines_status["ibm_quantum_safe_cbomkit"] = {
+                        k: v for k, v in ibm_res.items() if k not in ("assets", "findings")
+                    }
+                    engines_status["ibm_quantum_safe_cbomkit"]["assets_found"] = len(ibm_assets)
+                    engines_status["ibm_quantum_safe_cbomkit"]["total_findings"] = len(ibm_findings)
 
-                pqs_res = PQShieldCLIWrapper.run(local_root)
-                pqs_assets = pqs_res.get("assets") or []
-                pqs_findings = pqs_res.get("findings") or []
-                static_assets.extend(pqs_assets)
-                all_findings.extend(pqs_findings)
-                engines_status["pqshield_cli"] = {
-                    k: v for k, v in pqs_res.items() if k not in ("assets", "findings")
-                }
-                engines_status["pqshield_cli"]["assets_found"] = len(pqs_assets)
-                engines_status["pqshield_cli"]["total_findings"] = len(pqs_findings)
+                    rem_pqs = (deadline - time.monotonic()) if deadline is not None else None
+                    if rem_pqs is not None and rem_pqs < 5.0:
+                        engines_status["pqshield_cli"] = {
+                            "status": "skipped_budget",
+                            "mode": "skipped_budget",
+                            "assets_found": 0,
+                            "total_findings": 0,
+                        }
+                    else:
+                        pqs_timeout = min(30, max(5, int(rem_pqs - 2))) if rem_pqs is not None else 120
+                        pqs_res = PQShieldCLIWrapper.run(local_root, timeout=pqs_timeout)
+                        pqs_assets = pqs_res.get("assets") or []
+                        pqs_findings = pqs_res.get("findings") or []
+                        static_assets.extend(pqs_assets)
+                        all_findings.extend(pqs_findings)
+                        engines_status["pqshield_cli"] = {
+                            k: v for k, v in pqs_res.items() if k not in ("assets", "findings")
+                        }
+                        engines_status["pqshield_cli"]["assets_found"] = len(pqs_assets)
+                        engines_status["pqshield_cli"]["total_findings"] = len(pqs_findings)
             else:
                 engines_status["ibm_quantum_safe_cbomkit"] = {"status": "disabled", "mode": "disabled"}
                 engines_status["pqshield_cli"] = {"status": "disabled", "mode": "disabled"}
@@ -3159,6 +3228,7 @@ def run_pqc_cbom_scan(
     use_native_binaries: Optional[bool] = None,
     offline: Optional[bool] = None,
     tls_timeout: float = 5.0,
+    max_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Convenience entrypoint for Module 24 Quantum-Ready CBOM & Hybrid PQC Scanner."""
     return QuantumReadyCBOMScanner.run(
@@ -3174,6 +3244,7 @@ def run_pqc_cbom_scan(
         use_native_binaries=use_native_binaries,
         offline=offline,
         tls_timeout=tls_timeout,
+        max_duration_sec=max_duration_sec,
     )
 
 

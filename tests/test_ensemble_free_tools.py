@@ -209,3 +209,121 @@ def test_mcp_run_ensemble_scan_tool(tmp_path: Path, monkeypatch):
         assert res["accounting_proof"]["dropped_count"] == 0
     finally:
         srv.db.close()
+
+
+def test_eight_safe_offline_adapters_wired_and_deduplicated(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    from engine.ensemble_orchestrator import (
+        AgentSkillAuditorAdapter,
+        CiscoMcpScannerAdapter,
+        CiscoSkillScannerAdapter,
+        CrlfConformanceAdapter,
+        EnsembleOrchestrator,
+        Harness2Adapter,
+        IntelligentEnsemblePlanner,
+        ReplicatorHarnessAdapter,
+        RogueAiSimAdapter,
+        RogueAiSuiteAdapter,
+        RuntimeCapabilityProbe,
+        ScannerRegistry,
+    )
+
+    expected_ids = {
+        "cisco_mcp_scanner",
+        "cisco_skill_scanner",
+        "agent_skill_auditor",
+        "crlf_conformance",
+        "harness2",
+        "rogue_ai_suite",
+        "rogue_ai_sim",
+        "replicator_harness",
+    }
+
+    reg_ids = {s["tool_id"] for s in ScannerRegistry().list_scanners()}
+    assert expected_ids <= reg_ids
+
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / "SKILL.md").write_text("---\nname: safe-skill\ndescription: Clean\n---\nHello\n", encoding="utf-8")
+
+    caps = RuntimeCapabilityProbe.probe(allow_daemon_probes=False)
+    plan_all = IntelligentEnsemblePlanner.build_plan(str(repo), caps, disabled_tools=None)
+    sched_all = {s["tool_id"]: s for s in plan_all["scheduled_scanners"]}
+    for tid in expected_ids:
+        assert tid in sched_all
+        assert sched_all[tid]["enabled"] is True
+
+    plan_dis = IntelligentEnsemblePlanner.build_plan(str(repo), caps, disabled_tools=expected_ids)
+    sched_dis = {s["tool_id"]: s for s in plan_dis["scheduled_scanners"]}
+    for tid in expected_ids:
+        assert sched_dis[tid]["enabled"] is False
+        assert sched_dis[tid]["reason"] == "explicitly_disabled_by_flag"
+
+    reports_dir = tmp_path / "reports"
+    adapter_calls = (
+        ("cisco_mcp_scanner", lambda: CiscoMcpScannerAdapter.run(str(repo))),
+        ("cisco_skill_scanner", lambda: CiscoSkillScannerAdapter.run(str(repo))),
+        ("agent_skill_auditor", lambda: AgentSkillAuditorAdapter.run(str(repo))),
+        ("crlf_conformance", lambda: CrlfConformanceAdapter.run(str(repo))),
+        ("harness2", lambda: Harness2Adapter.run(str(repo), reports_dir=reports_dir, scan_profile="general")),
+        ("rogue_ai_suite", lambda: RogueAiSuiteAdapter.run(str(repo))),
+        ("rogue_ai_sim", lambda: RogueAiSimAdapter.run(str(repo))),
+        ("replicator_harness", lambda: ReplicatorHarnessAdapter.run(str(repo), reports_dir=reports_dir)),
+    )
+    for tid, fn in adapter_calls:
+        out = fn()
+        assert out["tool_id"] == tid
+        assert out["status"] in ("executed_native", "not_installed")
+        assert isinstance(out["findings"], list)
+        assert isinstance(out["elapsed_sec"], (int, float))
+
+    orch = EnsembleOrchestrator(reports_dir=reports_dir, embedded=True, enable_llm_verify=False)
+    ens_res = orch.run_free_scanners(
+        str(repo),
+        requested_tools=sorted(expected_ids),
+        disabled_tools=expected_ids,
+        auto_install=False,
+        offline=True,
+        use_native_binaries=False,
+        max_duration_sec=30.0,
+    )
+    for tid in expected_ids:
+        assert ens_res["scanners"][tid]["status"] == "skipped:explicitly_disabled_by_flag"
+
+
+def test_mcp_semantic_boundary_max_duration_sec(tmp_path: Path):
+    from bugbounty_mcp_server import TOOLS_SCHEMA as BB_TOOLS_SCHEMA, BugBountyMCPServer
+    from mcp_server import TerminatorMCPServer
+
+    repo = tmp_path / "sem_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("import requests\ndef f(request):\n    return requests.get(request.args['u'])\n", encoding="utf-8")
+
+    bb_sem = next(t for t in BB_TOOLS_SCHEMA if t["name"] == "bb_run_semantic_boundary_audit")
+    assert "max_duration_sec" in bb_sem["inputSchema"]["properties"]
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "sem.db"), workspace_root=str(tmp_path))
+    try:
+        tools = {t["name"]: t for t in srv._get_tool_definitions()}
+        assert "max_duration_sec" in tools["run_semantic_boundary_audit"]["inputSchema"]["properties"]
+        res = srv._execute_tool(
+            "run_semantic_boundary_audit",
+            {"folder": str(repo), "scan_profile": "general", "max_duration_sec": 20.0},
+        )
+        assert res["status"] == "completed"
+        assert res["findings_count"] >= 1
+
+        bb_srv = BugBountyMCPServer()
+        bb_resp = bb_srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "bb_run_semantic_boundary_audit",
+                "arguments": {"folder": str(repo), "scan_profile": "general", "max_duration_sec": 20.0},
+            },
+        })
+        assert bb_resp["result"]["isError"] is False
+    finally:
+        srv.db.close()

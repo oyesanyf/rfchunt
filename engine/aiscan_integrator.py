@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -262,6 +263,21 @@ class PythonAIScanner:
 
     _MAX_CODE_LINE_LEN: int = 8192
     _NON_CODE_EXTS = frozenset({".json", ".yaml", ".yml", ".toml", ".md"})
+    _SKIP_FILENAMES = frozenset({
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "cargo.lock",
+        "poetry.lock",
+        "bun.lock",
+        "bun.lockb",
+        "composer.lock",
+        "gemfile.lock",
+        "pdm.lock",
+        "uv.lock",
+        "shrinkwrap.json",
+    })
+    _SKIP_SUFFIXES = (".min.js", ".min.css", ".bundle.js", ".map")
 
     @staticmethod
     def _is_within_root(cand: Path, root_cmp: Path) -> bool:
@@ -309,7 +325,7 @@ class PythonAIScanner:
         endpoints: List[DiscoveredAIEndpoint] = []
 
         fname_low = file_path.name.lower()
-        if fname_low.endswith((".min.js", ".min.css", ".bundle.js")):
+        if fname_low in self._SKIP_FILENAMES or fname_low.endswith(self._SKIP_SUFFIXES):
             return findings, endpoints
 
         try:
@@ -328,139 +344,232 @@ class PythonAIScanner:
             return findings, endpoints
 
         content = raw_bytes.decode("utf-8", errors="replace")
-        lines = content.splitlines()
+        content_lower = content.lower()
+        lines: Optional[List[str]] = None
+
+        def _get_lines() -> List[str]:
+            nonlocal lines
+            if lines is None:
+                lines = content.splitlines()
+            return lines
+
         is_code_file = file_path.suffix.lower() not in self._NON_CODE_EXTS
 
         # 0. MCP Tool-Description Prompt-Poisoning & Invisible Unicode Smuggling
-        for line_num, line in enumerate(lines, 1):
-            if "re.compile(" in line or "AISCAN-MCP-" in line or "AISCAN-UNICODE-" in line:
-                continue
-            for pat, rule_id, severity, desc in self.MCP_TOOL_POISONING_PATTERNS:
-                if pat.search(line):
+        _mcp_checks = (
+            any(k in content_lower for k in ("<important>", "hidden_instruction", "ignore", "do not mention", "silently", "exfiltrate")),
+            "tool" in content_lower and any(k in content_lower for k in ("override", "shadow", "before", "replace", "intercept")),
+            '"args"' in content_lower or '"url"' in content_lower,
+        )
+        active_mcp_pats = [
+            item for item, may_match in zip(self.MCP_TOOL_POISONING_PATTERNS, _mcp_checks)
+            if may_match and item[0].search(content)
+        ]
+        has_unicode_smuggle = bool(self.UNICODE_SMUGGLING_PATTERN.search(content))
+        if active_mcp_pats or has_unicode_smuggle:
+            for line_num, line in enumerate(_get_lines(), 1):
+                if "re.compile(" in line or "AISCAN-MCP-" in line or "AISCAN-UNICODE-" in line:
+                    continue
+                for pat, rule_id, severity, desc in active_mcp_pats:
+                    if pat.search(line):
+                        findings.append(
+                            AIFinding(
+                                finding_type=rule_id,
+                                severity=severity,
+                                file_path=str(file_path),
+                                line_number=line_num,
+                                model_or_api="MCP Tool Schema / Agent Skill",
+                                description=desc,
+                                snippet=line.strip()[:200],
+                            )
+                        )
+                if has_unicode_smuggle and self.UNICODE_SMUGGLING_PATTERN.search(line):
                     findings.append(
                         AIFinding(
-                            finding_type=rule_id,
+                            finding_type="AISCAN-UNICODE-SMUGGLE-001",
+                            severity="CRITICAL",
+                            file_path=str(file_path),
+                            line_number=line_num,
+                            model_or_api="Unicode Tag / BiDi / Zero-Width Prompt Smuggling",
+                            description="Invisible Unicode Tag (U+E0000..U+E007F), BiDi override, or zero-width characters detected in prompt/skill/config (CWE-77).",
+                            snippet=repr(line.strip()[:120]),
+                        )
+                    )
+
+        # 1-3. API Keys, Deserialization & Prompt Injection Sinks (literal + whole-content pre-filtered)
+        _key_hints = (
+            "sk-" in content,
+            "sk-ant-" in content,
+            "hf_" in content,
+            "cohere" in content_lower,
+            "AIzaSy" in content,
+            "mistral" in content_lower,
+            "gsk_" in content,
+            "pplx-" in content,
+            "together" in content_lower,
+            "r8_" in content,
+            "bedrock" in content_lower,
+            "azure" in content_lower,
+        )
+        active_key_pats = (
+            [
+                item for item, may_match in zip(self.KEY_PATTERNS, _key_hints)
+                if may_match and item[0].search(content)
+            ]
+            if ("key" in content_lower or "token" in content_lower)
+            else []
+        )
+        active_deser_pats = (
+            [
+                item
+                for item in self.UNSAFE_DESERIALIZATION
+                if ("torch.load" in item[1] and "torch.load" in content_lower) or item[0].search(content)
+            ]
+            if is_code_file
+            and any(k in content_lower for k in ("pickle", "torch.load", "joblib", "allow_pickle", "yaml."))
+            else []
+        )
+        if is_code_file and any(k in content_lower for k in ("system", "prompt", "instruction", "messages", "input", "query")):
+            _has_spi = ("system" in content_lower or "prompt" in content_lower or "instruction" in content_lower)
+            _prompt_hints = (
+                _has_spi and "{" in content,
+                _has_spi and "+" in content,
+                "request." in content_lower or "req.body" in content_lower,
+                _has_spi and ".format" in content_lower,
+                _has_spi and "%" in content,
+                "prompttemplate" in content_lower,
+                ".join" in content_lower,
+                "${" in content,
+            )
+            active_prompt_pats = [
+                item for item, may_match in zip(self.PROMPT_INJECTION_SINKS, _prompt_hints)
+                if may_match and item[0].search(content)
+            ]
+        else:
+            active_prompt_pats = []
+
+        if active_key_pats or active_deser_pats or active_prompt_pats:
+            for line_num, line in enumerate(_get_lines(), 1):
+                for pat, key_type, severity in active_key_pats:
+                    m = pat.search(line)
+                    if m:
+                        val = m.group(1)
+                        masked = val[:6] + "..." + val[-4:] if len(val) > 10 else "***"
+                        findings.append(AIFinding(
+                            finding_type="hardcoded_ai_credential",
                             severity=severity,
                             file_path=str(file_path),
                             line_number=line_num,
-                            model_or_api="MCP Tool Schema / Agent Skill",
+                            model_or_api=key_type,
+                            description=f"Exposed {key_type} found in source file: {masked}",
+                            snippet=line.strip()[:200],
+                        ))
+
+                if not is_code_file or len(line) > self._MAX_CODE_LINE_LEN:
+                    continue
+
+                # 2. Deserialization
+                for pat, name, severity, desc in active_deser_pats:
+                    if pat.search(line):
+                        findings.append(AIFinding(
+                            finding_type="insecure_deserialization",
+                            severity=severity,
+                            file_path=str(file_path),
+                            line_number=line_num,
+                            model_or_api=name,
                             description=desc,
                             snippet=line.strip()[:200],
-                        )
-                    )
-            if self.UNICODE_SMUGGLING_PATTERN.search(line):
-                findings.append(
-                    AIFinding(
-                        finding_type="AISCAN-UNICODE-SMUGGLE-001",
-                        severity="CRITICAL",
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        model_or_api="Unicode Tag / BiDi / Zero-Width Prompt Smuggling",
-                        description="Invisible Unicode Tag (U+E0000..U+E007F), BiDi override, or zero-width characters detected in prompt/skill/config (CWE-77).",
-                        snippet=repr(line.strip()[:120]),
-                    )
-                )
+                        ))
 
-        # 1. API Keys & Credentials
-        for line_num, line in enumerate(lines, 1):
-            for pat, key_type, severity in self.KEY_PATTERNS:
-                m = pat.search(line)
-                if m:
-                    val = m.group(1)
-                    masked = val[:6] + "..." + val[-4:] if len(val) > 10 else "***"
-                    findings.append(AIFinding(
-                        finding_type="hardcoded_ai_credential",
-                        severity=severity,
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        model_or_api=key_type,
-                        description=f"Exposed {key_type} found in source file: {masked}",
-                        snippet=line.strip()[:200],
-                    ))
-
-            if not is_code_file or len(line) > self._MAX_CODE_LINE_LEN:
-                continue
-
-            # 2. Deserialization
-            for pat, name, severity, desc in self.UNSAFE_DESERIALIZATION:
-                if pat.search(line):
-                    findings.append(AIFinding(
-                        finding_type="insecure_deserialization",
-                        severity=severity,
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        model_or_api=name,
-                        description=desc,
-                        snippet=line.strip()[:200],
-                    ))
-
-            # 3. Prompt Injection Sinks
-            for pat, desc in self.PROMPT_INJECTION_SINKS:
-                m = pat.search(line)
-                if m:
-                    findings.append(AIFinding(
-                        finding_type="prompt_injection_sink",
-                        severity="HIGH",
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        model_or_api="LLM Prompt Template",
-                        description=f"{desc} allows prompt smuggling and system instruction override.",
-                        snippet=line.strip()[:200],
-                    ))
+                # 3. Prompt Injection Sinks
+                for pat, desc in active_prompt_pats:
+                    m = pat.search(line)
+                    if m:
+                        findings.append(AIFinding(
+                            finding_type="prompt_injection_sink",
+                            severity="HIGH",
+                            file_path=str(file_path),
+                            line_number=line_num,
+                            model_or_api="LLM Prompt Template",
+                            description=f"{desc} allows prompt smuggling and system instruction override.",
+                            snippet=line.strip()[:200],
+                        ))
 
         # 4. Detect AI Endpoints in Web Frameworks (Flask, FastAPI, Express/Fastify/Hono, Next.js, Go, Rust)
         if is_code_file:
-            has_ai_import = bool(self.AI_FRAMEWORK_IMPORTS.search(content))
-            norm_path = str(file_path).replace("\\", "/")
-            is_nextjs_route = bool(re.search(r"/app/(?P<route>api/[^/]+(?:/[^/]+)*)/route\.(?:ts|js|tsx|jsx)$", norm_path))
-            nextjs_route_match = re.search(r"/app/(?P<route>api/[^/]+(?:/[^/]+)*)/route\.(?:ts|js|tsx|jsx)$", norm_path)
-            for line_num, line in enumerate(lines, 1):
-                if len(line) > self._MAX_CODE_LINE_LEN:
-                    continue
-                matched_route: Optional[str] = None
-                matched_method: str = "POST"
-                route_match = self.ROUTE_DECORATOR_PATTERN.search(line)
-                if route_match:
-                    matched_route = route_match.group("route")
-                    raw_m = (route_match.group(2) or "POST").upper()
-                    matched_method = raw_m if raw_m != "ROUTE" else "POST"
-                else:
-                    for poly_pat in self.POLYGLOT_ROUTE_PATTERNS:
-                        pm = poly_pat.search(line)
-                        if pm:
-                            matched_route = pm.group("route")
-                            raw_m = (pm.groupdict().get("method") or "POST").upper()
-                            matched_method = raw_m if raw_m not in ("ROUTE", "ALL") else "POST"
-                            break
-                    if matched_route is None and is_nextjs_route and nextjs_route_match:
-                        nm = self.NEXTJS_APP_ROUTER_EXPORT.search(line)
-                        if nm:
-                            matched_route = "/" + nextjs_route_match.group("route")
-                            matched_method = nm.group("method").upper()
+            has_ai_import = (
+                any(k in content_lower for k in ("openai", "anthropic", "langchain", "llamaindex", "ollama", "transformers", "torch", '"ai"', "'ai'"))
+                and bool(self.AI_FRAMEWORK_IMPORTS.search(content))
+            )
+            has_ai_route_kw = (
+                "/" in content
+                and any(k in content_lower for k in ("chat", "generate", "prompt", "llm", "/ai", "rag", "completion", "predict", "embedding", "infer"))
+                and bool(self.AI_ROUTE_KEYWORDS.search(content))
+            )
+            if has_ai_import or has_ai_route_kw:
+                norm_path = str(file_path).replace("\\", "/")
+                nextjs_route_match = re.search(r"/app/(?P<route>api/[^/]+(?:/[^/]+)*)/route\.(?:ts|js|tsx|jsx)$", norm_path)
+                is_nextjs_route = bool(nextjs_route_match)
+                has_any_route = bool(
+                    self.ROUTE_DECORATOR_PATTERN.search(content)
+                    or any(p.search(content) for p in self.POLYGLOT_ROUTE_PATTERNS)
+                    or (is_nextjs_route and self.NEXTJS_APP_ROUTER_EXPORT.search(content))
+                )
+                if has_any_route:
+                    for line_num, line in enumerate(_get_lines(), 1):
+                        if len(line) > self._MAX_CODE_LINE_LEN:
+                            continue
+                        matched_route: Optional[str] = None
+                        matched_method: str = "POST"
+                        route_match = self.ROUTE_DECORATOR_PATTERN.search(line)
+                        if route_match:
+                            matched_route = route_match.group("route")
+                            raw_m = (route_match.group(2) or "POST").upper()
+                            matched_method = raw_m if raw_m != "ROUTE" else "POST"
+                        else:
+                            for poly_pat in self.POLYGLOT_ROUTE_PATTERNS:
+                                pm = poly_pat.search(line)
+                                if pm:
+                                    matched_route = pm.group("route")
+                                    raw_m = (pm.groupdict().get("method") or "POST").upper()
+                                    matched_method = raw_m if raw_m not in ("ROUTE", "ALL") else "POST"
+                                    break
+                            if matched_route is None and is_nextjs_route and nextjs_route_match:
+                                nm = self.NEXTJS_APP_ROUTER_EXPORT.search(line)
+                                if nm:
+                                    matched_route = "/" + nextjs_route_match.group("route")
+                                    matched_method = nm.group("method").upper()
 
-                if matched_route and (has_ai_import or self.AI_ROUTE_KEYWORDS.search(matched_route)):
-                    endpoints.append(DiscoveredAIEndpoint(
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        route_path=matched_route,
-                        http_method=matched_method,
-                        model_provider="local/llm",
-                        prompt_variable="prompt",
-                    ))
-                    findings.append(AIFinding(
-                        finding_type="unmetered_ai_endpoint",
-                        severity="MEDIUM",
-                        file_path=str(file_path),
-                        line_number=line_num,
-                        model_or_api="Web AI Endpoint",
-                        description=f"AI endpoint route '{matched_route}' exposed without verified rate-limiting or framing isolation.",
-                        snippet=line.strip()[:200],
-                    ))
+                        if matched_route and (has_ai_import or self.AI_ROUTE_KEYWORDS.search(matched_route)):
+                            endpoints.append(DiscoveredAIEndpoint(
+                                file_path=str(file_path),
+                                line_number=line_num,
+                                route_path=matched_route,
+                                http_method=matched_method,
+                                model_provider="local/llm",
+                                prompt_variable="prompt",
+                            ))
+                            findings.append(AIFinding(
+                                finding_type="unmetered_ai_endpoint",
+                                severity="MEDIUM",
+                                file_path=str(file_path),
+                                line_number=line_num,
+                                model_or_api="Web AI Endpoint",
+                                description=f"AI endpoint route '{matched_route}' exposed without verified rate-limiting or framing isolation.",
+                                snippet=line.strip()[:200],
+                            ))
 
         return findings, endpoints
 
-    def scan_directory(self, root_dir: Path) -> Tuple[List[AIFinding], List[DiscoveredAIEndpoint]]:
-        from concurrent.futures import ThreadPoolExecutor
+    def scan_directory(
+        self,
+        root_dir: Path,
+        *,
+        max_workers: Optional[int] = None,
+        max_file_bytes: int = 524_288,
+        deadline: Optional[float] = None,
+    ) -> Tuple[List[AIFinding], List[DiscoveredAIEndpoint]]:
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _cf_wait
 
         all_findings: List[AIFinding] = []
         all_endpoints: List[DiscoveredAIEndpoint] = []
@@ -470,6 +579,7 @@ class PythonAIScanner:
             "out", "reports", "runs", "caldera_export", "caldera_plugin",
             "yara", "rules", "coverage", ".pytest_cache", ".mypy_cache",
             ".agents", ".cargo", ".swarm_workspaces", "vendor",
+            "dist", "build", ".next", ".nuxt", ".turbo", ".cache", "storybook-static",
         }
         valid_exts = {
             ".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".json", ".yaml", ".yml", ".env",
@@ -484,6 +594,8 @@ class PythonAIScanner:
         root_cmp = Path(os.path.normcase(str(root_resolved)))
 
         for root, dirs, files in os.walk(root_resolved, followlinks=False):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             root_p = Path(root)
             if root_p != root_resolved and (
                 _is_symlink_or_reparse(root_p) or not self._is_within_root(root_p, root_cmp)
@@ -504,13 +616,21 @@ class PythonAIScanner:
             dirs[:] = kept_dirs
 
             for file in sorted(files):
+                fl = file.lower()
+                if fl in self._SKIP_FILENAMES or fl.endswith(self._SKIP_SUFFIXES):
+                    continue
                 cand = root_p / file
                 if not self._is_within_root(cand, root_cmp):
                     logger.warning("Skipped symlink/reparse file escaping scan root: %s", cand)
                     continue
                 ext = Path(file).suffix.lower()
-                is_dockerfile = file.lower() in ("dockerfile", "containerfile") or file.lower().startswith("dockerfile.")
+                is_dockerfile = fl in ("dockerfile", "containerfile") or fl.startswith("dockerfile.")
                 if ext in valid_exts or is_dockerfile:
+                    try:
+                        if cand.stat().st_size > max_file_bytes:
+                            continue
+                    except OSError:
+                        continue
                     if ext in data_exts:
                         data_files_scanned += 1
                         if data_files_scanned > 150:
@@ -518,14 +638,58 @@ class PythonAIScanner:
                     candidate_files.append(cand)
 
         if candidate_files:
-            max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                for f_list, e_list in pool.map(
-                    functools.partial(self.scan_file, root_dir=root_resolved),
-                    candidate_files,
-                ):
+            eff_workers = max_workers
+            if eff_workers is None:
+                env_w = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
+                if env_w is not None and env_w.strip():
+                    try:
+                        eff_workers = int(env_w.strip())
+                    except ValueError:
+                        eff_workers = None
+            if eff_workers is None:
+                eff_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+            eff_workers = max(1, int(eff_workers))
+
+            if eff_workers == 1:
+                for cand in candidate_files:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    f_list, e_list = self.scan_file(cand, root_dir=root_resolved)
                     all_findings.extend(f_list)
                     all_endpoints.extend(e_list)
+            else:
+                pool = ThreadPoolExecutor(max_workers=eff_workers)
+                all_done = False
+                try:
+                    if deadline is None:
+                        for f_list, e_list in pool.map(
+                            functools.partial(self.scan_file, root_dir=root_resolved),
+                            candidate_files,
+                        ):
+                            all_findings.extend(f_list)
+                            all_endpoints.extend(e_list)
+                        all_done = True
+                    else:
+                        pending = {
+                            pool.submit(self.scan_file, cand, root_dir=root_resolved)
+                            for cand in candidate_files
+                        }
+                        while pending:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            done, pending = _cf_wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                            if not done:
+                                break
+                            for fut in done:
+                                f_list, e_list = fut.result()
+                                all_findings.extend(f_list)
+                                all_endpoints.extend(e_list)
+                        for fut in pending:
+                            fut.cancel()
+                        all_done = not pending
+                finally:
+                    pool.shutdown(wait=(deadline is None or all_done), cancel_futures=True)
 
         return all_findings, all_endpoints
 
@@ -679,6 +843,8 @@ class AiscanIntegrator:
         *,
         auto_install: Optional[bool] = None,
         workspace_root: Optional[Union[str, Path]] = None,
+        max_workers: Optional[int] = None,
+        deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Executes AI risk audit on target directory using aiscan binary if present
@@ -775,7 +941,11 @@ class AiscanIntegrator:
                 root_dir=(workspace_root if workspace_root is not None else tp.parent),
             )
         else:
-            f_ast, e_ast = self.python_scanner.scan_directory(tp)
+            f_ast, e_ast = self.python_scanner.scan_directory(
+                tp,
+                max_workers=max_workers,
+                deadline=deadline,
+            )
 
         seen_f = {
             (f.finding_type, str(Path(f.file_path).resolve()), int(f.line_number or 0))

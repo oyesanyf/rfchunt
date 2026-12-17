@@ -188,7 +188,35 @@ _SKIP_SCAN_DIRS: FrozenSet[str] = frozenset({
     ".pytest_cache",
     ".venv",
     "venv",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "storybook-static",
+    "coverage",
 })
+
+_SKIP_SCAN_FILENAMES: FrozenSet[str] = frozenset({
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "cargo.lock",
+    "poetry.lock",
+    "bun.lock",
+    "bun.lockb",
+    "composer.lock",
+    "gemfile.lock",
+    "pdm.lock",
+    "uv.lock",
+    "shrinkwrap.json",
+})
+
+_SKIP_SCAN_SUFFIXES: Tuple[str, ...] = (
+    ".min.js",
+    ".min.css",
+    ".bundle.js",
+    ".map",
+)
 
 _SCANNABLE_EXTS: FrozenSet[str] = frozenset({
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx",
@@ -655,6 +683,21 @@ _STATIC_RULES: Tuple[Tuple[str, str, str, str, re.Pattern[str], str], ...] = (
 )
 
 
+_STATIC_RULES_MULTILINE: Tuple[Tuple[str, str, str, str, re.Pattern[str], str], ...] = tuple(
+    (
+        rule_id,
+        stage,
+        severity,
+        cwe,
+        re.compile(rx.pattern, rx.flags | re.MULTILINE)
+        if (("^" in rx.pattern or "$" in rx.pattern) and not (rx.flags & re.MULTILINE))
+        else rx,
+        desc,
+    )
+    for rule_id, stage, severity, cwe, rx, desc in _STATIC_RULES
+)
+
+
 class ReplicatorShieldScanner:
     """
     Module 25 static scanner detecting 4-stage AI weight-based replicator
@@ -662,18 +705,36 @@ class ReplicatorShieldScanner:
     """
 
     @staticmethod
-    def _iter_files(target_root: Path, max_files: int = 800) -> List[Path]:
+    def _iter_files(
+        target_root: Path,
+        max_files: int = 800,
+        max_file_bytes: int = 524_288,
+    ) -> List[Path]:
         if target_root.is_file():
+            try:
+                if os.path.getsize(target_root) > max_file_bytes:
+                    return []
+            except OSError:
+                return []
             return [target_root]
         out: List[Path] = []
         for dirpath, dirnames, filenames in os.walk(target_root):
             dirnames[:] = [d for d in dirnames if d not in _SKIP_SCAN_DIRS and not d.startswith(".pytest_temp")]
             for fname in filenames:
+                fl = fname.lower()
+                if fl in _SKIP_SCAN_FILENAMES or fl.endswith(_SKIP_SCAN_SUFFIXES):
+                    continue
                 p = Path(dirpath) / fname
-                if p.suffix.lower() in _SCANNABLE_EXTS:
-                    out.append(p)
-                    if len(out) >= max_files:
-                        return out
+                if p.suffix.lower() not in _SCANNABLE_EXTS:
+                    continue
+                try:
+                    if os.path.getsize(p) > max_file_bytes:
+                        continue
+                except OSError:
+                    continue
+                out.append(p)
+                if len(out) >= max_files:
+                    return out
         return out
 
     @classmethod
@@ -684,8 +745,11 @@ class ReplicatorShieldScanner:
         reports_dir: Optional[Union[str, Path]] = None,
         enable_semgrep: bool = True,
         max_files: int = 800,
+        max_file_bytes: int = 524_288,
+        max_duration_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
+        deadline = (t0 + float(max_duration_sec)) if (max_duration_sec is not None and float(max_duration_sec) > 0) else None
         root = Path(target_path).resolve()
         findings: List[Dict[str, Any]] = []
         stages_by_file: Dict[str, Set[str]] = {}
@@ -703,7 +767,9 @@ class ReplicatorShieldScanner:
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
 
-        for fpath in cls._iter_files(root, max_files=max_files):
+        for fpath in cls._iter_files(root, max_files=max_files, max_file_bytes=max_file_bytes):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             # Never self-flag RFCHunt's own replicator defense signatures/tests if scanning RFCHunt itself
             rel = str(fpath.relative_to(root) if root.is_dir() else fpath.name).replace("\\", "/")
             if rel.endswith((
@@ -719,29 +785,35 @@ class ReplicatorShieldScanner:
             except OSError:
                 continue
             files_scanned += 1
-            lines = content.splitlines()
-            for rule_id, stage, severity, cwe, rx, desc in _STATIC_RULES:
-                for idx, line in enumerate(lines, start=1):
-                    if rx.search(line):
-                        stages_by_file.setdefault(rel, set()).add(stage)
-                        all_stages_seen.add(stage)
-                        item: Dict[str, Any] = {
-                            "finding_id": f"{rule_id}-{rel}:{idx}",
-                            "rule_id": rule_id,
-                            "scanner": "replicator_shield",
-                            "title": f"[{stage}] {rule_id} in {rel}:{idx}",
-                            "description": desc,
-                            "severity": severity,
-                            "cwe": cwe,
-                            "file_path": rel,
-                            "line": idx,
-                            "snippet": line.strip()[:220],
-                            "replicator_stage": stage,
-                            "independent_oracles": ["deterministic_static"],
-                        }
-                        attach_epistemic_metadata(item)
-                        findings.append(item)
-                        break  # 1 match per rule per file to avoid noisy flooding
+            if "\r" in content:
+                content_norm = content.replace("\r\n", "\n").replace("\r", "\n")
+            else:
+                content_norm = content
+            for rule_id, stage, severity, cwe, rx, desc in _STATIC_RULES_MULTILINE:
+                m = rx.search(content_norm)
+                if m:
+                    idx = content_norm.count("\n", 0, m.start()) + 1
+                    ls = content_norm.rfind("\n", 0, m.start()) + 1
+                    le = content_norm.find("\n", m.start())
+                    snippet_line = content_norm[ls:] if le < 0 else content_norm[ls:le]
+                    stages_by_file.setdefault(rel, set()).add(stage)
+                    all_stages_seen.add(stage)
+                    item: Dict[str, Any] = {
+                        "finding_id": f"{rule_id}-{rel}:{idx}",
+                        "rule_id": rule_id,
+                        "scanner": "replicator_shield",
+                        "title": f"[{stage}] {rule_id} in {rel}:{idx}",
+                        "description": desc,
+                        "severity": severity,
+                        "cwe": cwe,
+                        "file_path": rel,
+                        "line": idx,
+                        "snippet": snippet_line.strip()[:220],
+                        "replicator_stage": stage,
+                        "independent_oracles": ["deterministic_static"],
+                    }
+                    attach_epistemic_metadata(item)
+                    findings.append(item)
 
         # Optional native Semgrep pass (--jobs 1 --disable-version-check --no-git-ignore)
         semgrep_status = "skipped"
@@ -749,53 +821,71 @@ class ReplicatorShieldScanner:
         semgrep_bin = shutil.which("semgrep") or str(Path(sys.executable).parent / "Scripts" / "semgrep.exe")
         in_offline = os.environ.get("RFCHUNT_OFFLINE") == "1"
         if enable_semgrep and (not in_offline) and rules_yaml.is_file() and Path(semgrep_bin).is_file():
-            try:
-                env = os.environ.copy()
-                env["SEMGREP_ENABLE_VERSION_CHECK"] = "0"
-                proc = silent_subprocess_run(
-                    [
-                        semgrep_bin,
-                        "--config",
-                        str(rules_yaml),
-                        "--json",
-                        "--jobs",
-                        "1",
-                        "--disable-version-check",
-                        "--no-git-ignore",
-                        str(root),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=60,
-                )
-                if proc.stdout and proc.stdout.strip().startswith("{"):
-                    semgrep_status = "executed_native"
-                    data = json.loads(proc.stdout)
-                    for r in (data.get("results") or []):
-                        rp = str(r.get("path") or "").replace("\\", "/")
-                        if rp.endswith(("replicator_shield.py", "ai_replicator_defense.yaml", "test_replicator_shield.py")):
-                            continue
-                        meta = (r.get("extra") or {}).get("metadata") or {}
-                        st = str(meta.get("replicator_stage") or "STAGE_UNKNOWN")
-                        all_stages_seen.add(st)
-                        item = {
-                            "finding_id": f"SG-{r.get('check_id', 'REPLICATOR')}-{rp}:{(r.get('start') or {}).get('line', 0)}",
-                            "rule_id": str(r.get("check_id") or "rfchunt.replicator"),
-                            "scanner": "replicator_shield_semgrep",
-                            "title": f"[{st}] {r.get('check_id', 'replicator')} in {rp}",
-                            "description": str((r.get("extra") or {}).get("message") or ""),
-                            "severity": "HIGH" if str((r.get("extra") or {}).get("severity", "")).upper() == "ERROR" else "MEDIUM",
-                            "cwe": str(meta.get("cwe") or "CWE-284"),
-                            "file_path": rp,
-                            "line": int((r.get("start") or {}).get("line") or 0),
-                            "replicator_stage": st,
-                            "independent_oracles": ["semgrep_native"],
-                        }
-                        attach_epistemic_metadata(item)
-                        findings.append(item)
-            except Exception as exc:
-                semgrep_status = f"fallback_python_only ({exc})"
+            remaining_sec: Optional[float] = (deadline - time.monotonic()) if deadline is not None else None
+            if remaining_sec is not None and remaining_sec < 6.0:
+                semgrep_status = "skipped_budget"
+            else:
+                semgrep_timeout = min(45, max(5, int(remaining_sec - 2))) if remaining_sec is not None else 60
+                try:
+                    env = os.environ.copy()
+                    env["SEMGREP_ENABLE_VERSION_CHECK"] = "0"
+                    proc = silent_subprocess_run(
+                        [
+                            semgrep_bin,
+                            "--config",
+                            str(rules_yaml),
+                            "--json",
+                            "--jobs",
+                            "1",
+                            "--disable-version-check",
+                            "--no-git-ignore",
+                            "--exclude=node_modules",
+                            "--exclude=.git",
+                            "--exclude=dist",
+                            "--exclude=build",
+                            "--exclude=pnpm-lock.yaml",
+                            "--exclude=package-lock.json",
+                            "--exclude=yarn.lock",
+                            "--exclude=Cargo.lock",
+                            "--exclude=poetry.lock",
+                            "--exclude=*.min.js",
+                            "--exclude=*.min.css",
+                            "--exclude=*.map",
+                            "--max-target-bytes=524288",
+                            str(root),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=semgrep_timeout,
+                    )
+                    if proc.stdout and proc.stdout.strip().startswith("{"):
+                        semgrep_status = "executed_native"
+                        data = json.loads(proc.stdout)
+                        for r in (data.get("results") or []):
+                            rp = str(r.get("path") or "").replace("\\", "/")
+                            if rp.endswith(("replicator_shield.py", "ai_replicator_defense.yaml", "test_replicator_shield.py")):
+                                continue
+                            meta = (r.get("extra") or {}).get("metadata") or {}
+                            st = str(meta.get("replicator_stage") or "STAGE_UNKNOWN")
+                            all_stages_seen.add(st)
+                            item = {
+                                "finding_id": f"SG-{r.get('check_id', 'REPLICATOR')}-{rp}:{(r.get('start') or {}).get('line', 0)}",
+                                "rule_id": str(r.get("check_id") or "rfchunt.replicator"),
+                                "scanner": "replicator_shield_semgrep",
+                                "title": f"[{st}] {r.get('check_id', 'replicator')} in {rp}",
+                                "description": str((r.get("extra") or {}).get("message") or ""),
+                                "severity": "HIGH" if str((r.get("extra") or {}).get("severity", "")).upper() == "ERROR" else "MEDIUM",
+                                "cwe": str(meta.get("cwe") or "CWE-284"),
+                                "file_path": rp,
+                                "line": int((r.get("start") or {}).get("line") or 0),
+                                "replicator_stage": st,
+                                "independent_oracles": ["semgrep_native"],
+                            }
+                            attach_epistemic_metadata(item)
+                            findings.append(item)
+                except Exception as exc:
+                    semgrep_status = f"fallback_python_only ({exc})"
 
         # Escalate multi-stage co-occurrence into a CRITICAL AI Replicator Kill-Chain alert
         distinct_major_stages = {s.split("_")[1] for s in all_stages_seen if "_" in s}
@@ -857,12 +947,16 @@ def run_replicator_shield_scan(
     reports_dir: Optional[Union[str, Path]] = None,
     enable_semgrep: bool = True,
     max_files: int = 800,
+    max_file_bytes: int = 524_288,
+    max_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     return ReplicatorShieldScanner.scan(
         target_path,
         reports_dir=reports_dir,
         enable_semgrep=enable_semgrep,
         max_files=max_files,
+        max_file_bytes=max_file_bytes,
+        max_duration_sec=max_duration_sec,
     )
 
 

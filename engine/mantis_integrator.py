@@ -1006,9 +1006,14 @@ def discover_candidate_files(target_path: str, max_bytes: int = 1_500_000) -> Li
                     verified_safe_dirs.add(os.path.normcase(sub_dir))
                 kept_dirs.append(d)
         dirs[:] = kept_dirs
+        _SKIP_LOCKFILES = frozenset({
+            "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "cargo.lock",
+            "poetry.lock", "bun.lock", "bun.lockb", "composer.lock",
+            "gemfile.lock", "pdm.lock", "uv.lock", "shrinkwrap.json",
+        })
         for fname in sorted(files):
             fl = fname.lower()
-            if fl.endswith((".min.js", ".min.css", ".bundle.js")):
+            if fl in _SKIP_LOCKFILES or fl.endswith((".min.js", ".min.css", ".bundle.js", ".map")):
                 continue
             ext = os.path.splitext(fname)[1].lower()
             is_dockerfile = fname.lower() in ("dockerfile", "containerfile") or fname.lower().startswith(("dockerfile.", "containerfile."))
@@ -1197,27 +1202,46 @@ class MantisThreatModeler:
         else:
             self.fusion_models = [DEFAULT_ABLITERATED_MODEL, DEFAULT_SEC_MODEL, DEFAULT_ARBITER_MODEL]
 
+    @staticmethod
+    def _resolve_inner_workers() -> int:
+        env_w = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
+        if env_w is not None and env_w.strip():
+            try:
+                return max(1, int(env_w.strip()))
+            except ValueError:
+                pass
+        return min(16, max(4, (os.cpu_count() or 4) * 2))
+
     def build_threat_model(self, target_path: str, files: List[str]) -> MantisThreatModel:
         resolved = os.path.abspath(target_path)
-        max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+        max_workers = self._resolve_inner_workers()
         ranked: List[Dict[str, Any]] = []
         entry_points: List[Dict[str, Any]] = []
         trust_boundaries: List[Dict[str, Any]] = []
         data_flows: List[Dict[str, Any]] = []
         assets: Set[str] = {"Source Repository", "Configuration & Credentials", "Execution Environment"}
 
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {
-                pool.submit(contextvars.copy_context().run, self._inspect_file_surface, fp, resolved): fp
-                for fp in files
-            }
-            for fut in as_completed(futures):
-                file_risk, file_entries, file_boundaries, file_flows, file_assets = fut.result()
+        if max_workers <= 1:
+            for fp in files:
+                file_risk, file_entries, file_boundaries, file_flows, file_assets = self._inspect_file_surface(fp, resolved)
                 ranked.append(file_risk)
                 entry_points.extend(file_entries)
                 trust_boundaries.extend(file_boundaries)
                 data_flows.extend(file_flows)
                 assets.update(file_assets)
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    pool.submit(contextvars.copy_context().run, self._inspect_file_surface, fp, resolved): fp
+                    for fp in files
+                }
+                for fut in as_completed(futures):
+                    file_risk, file_entries, file_boundaries, file_flows, file_assets = fut.result()
+                    ranked.append(file_risk)
+                    entry_points.extend(file_entries)
+                    trust_boundaries.extend(file_boundaries)
+                    data_flows.extend(file_flows)
+                    assets.update(file_assets)
 
         ranked.sort(key=lambda item: item["risk_score"], reverse=True)
 
@@ -1484,22 +1508,39 @@ class MantisHypothesisGenerator:
         passes = int(profile["passes"])
 
         hypotheses_by_key: Dict[Tuple[str, str, int], MantisHypothesis] = {}
-        max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+        env_w = os.environ.get("RFCHUNT_SCANNER_INNER_WORKERS")
+        if env_w is not None and env_w.strip():
+            try:
+                max_workers = max(1, int(env_w.strip()))
+            except ValueError:
+                max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+        else:
+            max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
 
         for pass_idx in range(1, passes + 1):
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = {
-                    pool.submit(contextvars.copy_context().run, self._scan_file_ast_and_rules, fp, allowed_tiers, pass_idx): fp
-                    for fp in selected_files
-                }
-                for fut in as_completed(futures):
-                    for hyp in fut.result():
+            if max_workers <= 1:
+                for fp in selected_files:
+                    for hyp in self._scan_file_ast_and_rules(fp, allowed_tiers, pass_idx):
                         key = (hyp.rule_id, hyp.file_path, hyp.line_number)
                         if key in hypotheses_by_key:
                             hypotheses_by_key[key].passes_matched += 1
                             hypotheses_by_key[key].confidence = min(0.99, hypotheses_by_key[key].confidence + 0.04)
                         else:
                             hypotheses_by_key[key] = hyp
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = {
+                        pool.submit(contextvars.copy_context().run, self._scan_file_ast_and_rules, fp, allowed_tiers, pass_idx): fp
+                        for fp in selected_files
+                    }
+                    for fut in as_completed(futures):
+                        for hyp in fut.result():
+                            key = (hyp.rule_id, hyp.file_path, hyp.line_number)
+                            if key in hypotheses_by_key:
+                                hypotheses_by_key[key].passes_matched += 1
+                                hypotheses_by_key[key].confidence = min(0.99, hypotheses_by_key[key].confidence + 0.04)
+                            else:
+                                hypotheses_by_key[key] = hyp
 
         results = sorted(
             hypotheses_by_key.values(),

@@ -1026,6 +1026,8 @@ class TerminatorMCPServer:
                         "host": {"type": "string", "description": "Optional authorized remote target host/URL for M7 live adapters"},
                         "har_path": {"type": "string", "description": "Optional HAR 1.2 file path for Two-Account BOLA HAR replay"},
                         "ensemble_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of free ensemble tools"},
+                        "disabled_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional list of ensemble tool IDs to disable/skip"},
+                        "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds (defaults to 165.0 when embedded=true)"},
                         "enable_diff_review": {"type": "boolean", "default": False},
                         "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
                         "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
@@ -1088,6 +1090,7 @@ class TerminatorMCPServer:
                         "enable_semgrep_crypto": {"type": "boolean", "default": True, "description": "Run custom multi-language Semgrep cryptographic AST rules"},
                         "enable_live_tls": {"type": "boolean", "default": True, "description": "Probe live TLS handshake key-exchange when host is provided"},
                         "enable_external_cbom": {"type": "boolean", "default": True, "description": "Auto-discover native IBM Quantum Safe/CBOMkit & PQShield CLIs if installed"},
+                        "max_duration_sec": {"type": "number", "default": 35.0, "description": "Optional cooperative scan time budget in seconds (defaults to 35.0)"},
                         "output_dir": {"type": "string", "default": "reports"},
                     },
                 },
@@ -1891,6 +1894,7 @@ class TerminatorMCPServer:
                         "folder": {"type": "string", "default": "."},
                         "target_path": {"type": "string", "default": ""},
                         "enable_semgrep": {"type": "boolean", "default": True},
+                        "max_duration_sec": {"type": "number", "default": 35.0, "description": "Optional cooperative scan time budget in seconds (defaults to 35.0)"},
                     },
                 },
             },
@@ -2863,6 +2867,7 @@ class TerminatorMCPServer:
                         "repo_path": {"type": "string", "default": "."},
                         "path": {"type": "string"},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds"},
                     },
                 },
             },
@@ -2895,6 +2900,7 @@ class TerminatorMCPServer:
                         "authorized": {"type": "boolean", "default": False},
                         "allow_live_replay": {"type": "boolean", "default": False},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds"},
                     },
                 },
             },
@@ -2943,6 +2949,7 @@ class TerminatorMCPServer:
                         "authorized": {"type": "boolean", "default": False},
                         "path": {"type": "string", "default": "/"},
                         "scan_profile": {"type": "string", "enum": ["general", "hackerone"], "default": "general"},
+                        "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds"},
                     },
                 },
             },
@@ -3763,6 +3770,12 @@ class TerminatorMCPServer:
                 enforce_explicit_ws=self._has_explicit_output_confinement(args),
             )
             ensemble_tools = self._parse_str_list(args, "ensemble_tools", None)
+            disabled_tools_list = self._parse_str_list(args, "disabled_tools", None)
+            disabled_tools = (
+                {t.strip().lower() for t in disabled_tools_list if t and t.strip()}
+                if disabled_tools_list
+                else None
+            )
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
             enable_strix = bool(self._parse_strict_bool(args, "enable_strix", False))
             strix_mode = self._parse_strict_str(args, "strix_mode", "quick") or "quick"
@@ -3776,6 +3789,13 @@ class TerminatorMCPServer:
             embedded_arg = bool(self._parse_strict_bool(args, "embedded", False))
             enable_llm_verify_arg = self._parse_strict_bool(args, "enable_llm_verify", None)
             enable_codeql_arg = bool(self._parse_strict_bool(args, "enable_codeql", True))
+            max_duration_sec = self._parse_strict_float(
+                args,
+                "max_duration_sec",
+                (165.0 if embedded_arg else None),
+                min_val=1.0,
+                max_val=3600.0,
+            )
             from engine.scan_accuracy_gate import resolve_scan_profile as _mcp_resolve_scan_profile
 
             raw_scan_profile = self._parse_strict_str(args, "scan_profile", None)
@@ -3797,6 +3817,7 @@ class TerminatorMCPServer:
                 return orch.run_standalone(
                     resolved,
                     requested_tools=ensemble_tools,
+                    disabled_tools=disabled_tools,
                     enable_diff_review=enable_diff_review,
                     enable_codeql=enable_codeql_arg,
                     enable_strix=enable_strix,
@@ -3816,6 +3837,7 @@ class TerminatorMCPServer:
                     enable_money_toolkit=enable_money_toolkit,
                     money_tools=money_tools,
                     zap_intensity=zap_intensity,
+                    max_duration_sec=max_duration_sec,
                 )
 
         elif name == "run_formal_verification":
@@ -3879,6 +3901,7 @@ class TerminatorMCPServer:
             enable_semgrep_crypto = bool(self._parse_strict_bool(args, "enable_semgrep_crypto", True))
             enable_live_tls = bool(self._parse_strict_bool(args, "enable_live_tls", True))
             enable_external_cbom = bool(self._parse_strict_bool(args, "enable_external_cbom", True))
+            pqc_max_duration_sec = self._parse_strict_float(args, "max_duration_sec", 35.0, min_val=1.0, max_val=600.0)
             reports_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
 
             if remote_host is not None:
@@ -3912,6 +3935,7 @@ class TerminatorMCPServer:
                         enable_semgrep_crypto=enable_semgrep_crypto,
                         enable_live_tls=enable_live_tls,
                         enable_external_cbom=enable_external_cbom,
+                        max_duration_sec=pqc_max_duration_sec,
                     ),
                     target_root=resolved_local,
                     reports_dir=reports_dir,
@@ -5370,10 +5394,12 @@ class TerminatorMCPServer:
             folder_arg = self._parse_strict_str(args, "folder", "", allow_empty=True) or ""
             target_path = self._parse_strict_str(args, "target_path", folder_arg or ".", allow_empty=True) or "."
             enable_semgrep = bool(self._parse_strict_bool(args, "enable_semgrep", True))
+            rep_max_duration_sec = self._parse_strict_float(args, "max_duration_sec", 35.0, min_val=1.0, max_val=600.0)
             return self._attach_formal_papers(
                 run_replicator_shield_scan(
                     target_path=target_path,
                     enable_semgrep=enable_semgrep,
+                    max_duration_sec=rep_max_duration_sec,
                 ),
                 target_root=target_path,
                 tool_name="run_replicator_shield_scan",
@@ -8037,7 +8063,18 @@ class TerminatorMCPServer:
             if not os.path.exists(target_path):
                 return {"error": f"Target path does not exist: {target_path}"}
             eff_profile = str(self._parse_strict_str(args, "scan_profile", "general") or "general").strip().lower()
-            res = scan_repository_semantic_boundaries(target_path, scan_profile=eff_profile)
+            max_duration_sec = self._parse_strict_float(
+                args,
+                "max_duration_sec",
+                None,
+                min_val=1.0,
+                max_val=600.0,
+            )
+            res = scan_repository_semantic_boundaries(
+                target_path,
+                scan_profile=eff_profile,
+                max_duration_sec=max_duration_sec,
+            )
             return self._attach_formal_papers(
                 res,
                 target_root=target_path,
