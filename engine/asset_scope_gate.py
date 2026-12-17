@@ -269,8 +269,8 @@ class AssetScopeGate:
 
         if in_scope_repos:
             # If program lists explicit source code scopes, repo must match at least one
-            norm_targets = [r.rstrip("/").lower() for r in in_scope_repos if r]
-            ident_norm = ident.rstrip("/").lower()
+            norm_targets = [r.replace("\\", "/").rstrip("/").lower() for r in in_scope_repos if r]
+            ident_norm = ident.replace("\\", "/").rstrip("/").lower()
             matched = any(
                 ident_norm.endswith(t.split("github.com/")[-1]) or t.endswith(ident_norm) or ident_norm in t
                 for t in norm_targets
@@ -719,7 +719,7 @@ class AssetScopeGate:
         norm_target_repo = str(target_repo or "").strip()
         if not norm_target_repo and repo_path is not None:
             norm_target_repo = Path(repo_path).name
-        target_slug = norm_target_repo.rstrip("/").removesuffix(".git").lower()
+        target_slug = norm_target_repo.replace("\\", "/").rstrip("/").removesuffix(".git").lower()
         if "github.com/" in target_slug:
             target_slug = target_slug.split("github.com/", 1)[-1]
 

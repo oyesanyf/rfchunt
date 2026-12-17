@@ -51,6 +51,28 @@ def test_local_triage_drafter_creates_deduplicated_redacted_drafts_and_excludes_
         + "\n",
         encoding="utf-8",
     )
+    router_file = repo_dir / "src" / "router.ts"
+    router_file.write_text(
+        "\n".join(
+            [
+                "export async function routeRequest(req: any) {",
+                "  // line 2",
+                "  // line 3",
+                "  // line 4",
+                "  // line 5",
+                "  // line 6",
+                "  // line 7",
+                "  // line 8",
+                "  // line 9",
+                "  // line 10",
+                "  const target = req.query.target;",
+                "  return fetch(target);",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     t_out = tmp_path / "cycle_20261213_000001_n1" / "1_aws_vdp_aws__demo-sdk"
     ens_dir = t_out / "ensemble_audit"
@@ -69,7 +91,16 @@ def test_local_triage_drafter_creates_deduplicated_redacted_drafts_and_excludes_
                         "engine_count": 2,
                         "ensemble_confidence": 0.91,
                         "disposition": "ENSEMBLE_CORROBORATED_STATIC",
-                        "summary": "Outbound request forwards credentials without pinning host/scheme.",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "behavioral_sandbox",
+                        "poc_transcript": "HTTP/1.1 200 OK\nReproduced credential forwarding to attacker endpoint",
+                        "taint_path": "req.body.endpoint -> sendExport(endpoint, headers) -> fetch(endpoint, { headers })",
+                        "attacker_entry_point": "HTTP request body req.body.endpoint",
+                        "trust_boundary": "untrusted HTTP input -> opensearch exporter fetch()",
+                        "sink_expression": "fetch(endpoint, { headers })",
+                        "summary": "Outbound request from req.body.endpoint forwards credentials via fetch(endpoint, { headers }) without pinning host/scheme.",
                         "member_findings": [
                             {"engine": "semantic_boundaries", "rule_id": "SEM-PROXY-SECRET-LEAK-009", "title": "Proxy leak"}
                         ],
@@ -84,7 +115,16 @@ def test_local_triage_drafter_creates_deduplicated_redacted_drafts_and_excludes_
                         "engine_count": 1,
                         "ensemble_confidence": 0.88,
                         "disposition": "SINGLE_ENGINE_CORROBORATE",
-                        "summary": "High harmonic potential sneak path bypasses auth boundary.",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "behavioral_sandbox",
+                        "poc_transcript": "HTTP/1.1 200 OK\nReproduced sneak path auth bypass in routeRequest",
+                        "taint_path": "req.query.target -> routeRequest(req) -> fetch(target)",
+                        "attacker_entry_point": "HTTP query parameter req.query.target",
+                        "trust_boundary": "untrusted HTTP client -> routeRequest fetch()",
+                        "sink_expression": "fetch(target)",
+                        "summary": "High harmonic potential sneak path allows req.query.target to bypass auth boundary at fetch(target).",
                         "member_findings": [
                             {"engine": "physics_code_field", "rule_id": "PHYS-KIRCHHOFF-SNEAK-PATH", "title": "Sneak path"}
                         ],
@@ -220,6 +260,15 @@ def test_local_triage_drafter_filters_routine_gha_hygiene_but_keeps_ci_injection
                         "engine_count": 3,
                         "ensemble_confidence": 0.97,
                         "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "gha_sandbox_runner",
+                        "poc_transcript": "exit_code=0 verified workflow supply-chain execution",
+                        "taint_path": "github.event.pull_request.head.ref -> unpinned action -> run: bash -c",
+                        "attacker_entry_point": "github.event.pull_request.head.ref",
+                        "trust_boundary": "untrusted PR workflow -> CI runner",
+                        "sink_expression": "run: bash -c",
                         "member_findings": [
                             {"engine": "zizmor", "rule_id": "ZIZMOR-PY-UNPINNED-USES", "title": "Unpinned"}
                         ],
@@ -234,6 +283,15 @@ def test_local_triage_drafter_filters_routine_gha_hygiene_but_keeps_ci_injection
                         "engine_count": 2,
                         "ensemble_confidence": 0.95,
                         "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "gha_sandbox_runner",
+                        "poc_transcript": "exit_code=0 verified excessive issues:write token abuse",
+                        "taint_path": "github.event.issue.body -> workflow step -> run: bash -c",
+                        "attacker_entry_point": "github.event.issue.body",
+                        "trust_boundary": "untrusted issue event -> CI runner",
+                        "sink_expression": "run: bash -c",
                         "member_findings": [
                             {"engine": "zizmor", "rule_id": "ZIZMOR-PY-EXCESSIVE-PERMS-ISSUES", "title": "Perms"}
                         ],
@@ -248,6 +306,15 @@ def test_local_triage_drafter_filters_routine_gha_hygiene_but_keeps_ci_injection
                         "engine_count": 3,
                         "ensemble_confidence": 0.98,
                         "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "gha_sandbox_runner",
+                        "poc_transcript": "exit_code=0 stdout='PWNED' reproduced PR title shell injection",
+                        "taint_path": "${{ github.event.pull_request.title }} -> run: echo -> sh -c",
+                        "attacker_entry_point": "${{ github.event.pull_request.title }}",
+                        "trust_boundary": "untrusted PR metadata -> GitHub Actions shell runner",
+                        "sink_expression": "run: bash -c",
                         "member_findings": [
                             {"engine": "zizmor", "rule_id": "ZIZMOR-PY-TEMPLATE-INJECTION", "title": "Template injection"}
                         ],
@@ -264,4 +331,145 @@ def test_local_triage_drafter_filters_routine_gha_hygiene_but_keeps_ci_injection
 
     opt_in_cands = extract_local_triage_candidates(t_out, include_workflow_hygiene=True)
     assert len(opt_in_cands) == 3
+
+
+def test_local_triage_drafter_blocks_hardcoded_constants_raw_escalation_and_static_without_poc(
+    tmp_path: Path,
+) -> None:
+    repo_dir = tmp_path / "repos_cache" / "acme__r3"
+    (repo_dir / "src").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "src" / "const_run.ts").write_text(
+        "\n".join(
+            [
+                'const claudeCodeVersion = "2.1.347";',
+                "export function main() { return buildInstallCommand(claudeCodeVersion); }",
+                "function buildInstallCommand(version: string) { return `npm i -g pkg@${version}`; }",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "strip.ts").write_text(
+        "export function stripInvisibleCharacters(s: string) { return s; }\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "real_cmd.py").write_text(
+        "import subprocess\n"
+        "def run_user(req):\n"
+        "    return subprocess.run(req.query['cmd'], shell=True)\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "src" / "static_cmd.py").write_text(
+        "import subprocess\n"
+        "def run_static(req):\n"
+        "    return subprocess.run(req.query['cmd'], shell=True)\n",
+        encoding="utf-8",
+    )
+
+    cyc_dir = tmp_path / "cycle_r3_neg" / "1_acme_acme__r3"
+    ens_dir = cyc_dir / "ensemble_audit"
+    ens_dir.mkdir(parents=True, exist_ok=True)
+    (ens_dir / "ensemble_report.json").write_text(
+        json.dumps(
+            {
+                "clusters": [
+                    {
+                        "title": "Command injection via claudeCodeVersion in buildInstallCommand",
+                        "file_path": "src/const_run.ts",
+                        "line": 2,
+                        "cwe_family": "CWE-78",
+                        "severity": "HIGH",
+                        "engines": ["raptor", "semantic_boundaries"],
+                        "engine_count": 2,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "linux_poc_runner",
+                        "poc_transcript": "synthetic runtime claim",
+                        "taint_path": "req.body.version -> buildInstallCommand(claudeCodeVersion)",
+                        "member_findings": [{"engine": "raptor", "rule_id": "R3-HC-01", "title": "HC"}],
+                    },
+                    {
+                        "title": "LEAD [POE=1]: [3-HOP LOW/MED ESCALATION] Info Disclosure (Module-21-REA) -> MISCONFIG_SURFACE (Module-15-RAPTOR) -> AUTH_SECRET (TruffleHog)",
+                        "file_path": "src/strip.ts",
+                        "line": 1,
+                        "cwe_family": "CWE-200",
+                        "severity": "HIGH",
+                        "engines": ["rea", "raptor"],
+                        "engine_count": 2,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 2,
+                        "has_deep_audit_evidence": True,
+                        "summary": "Raw escalation narrative without exploit path or runtime PoC.",
+                        "member_findings": [{"engine": "rea", "rule_id": "R3-ESC-01", "title": "Esc"}],
+                    },
+                    {
+                        "title": "Static-only command injection without runtime PoC",
+                        "file_path": "src/static_cmd.py",
+                        "line": 3,
+                        "cwe_family": "CWE-78",
+                        "severity": "HIGH",
+                        "engines": ["semgrep", "raptor"],
+                        "engine_count": 2,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 2,
+                        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+                        "poc_verified_runtime": False,
+                        "verification_backend": "static_local_check",
+                        "taint_path": "req.query['cmd'] -> run_static -> subprocess.run(req.query['cmd'], shell=True)",
+                        "attacker_entry_point": "req.query['cmd']",
+                        "trust_boundary": "HTTP query -> subprocess.run",
+                        "sink_expression": "subprocess.run(req.query['cmd'], shell=True)",
+                        "member_findings": [{"engine": "semgrep", "rule_id": "R3-STAT-01", "title": "Static"}],
+                    },
+                    {
+                        "title": "Verified OS command injection via req.query['cmd']",
+                        "file_path": "src/real_cmd.py",
+                        "line": 3,
+                        "cwe_family": "CWE-78",
+                        "severity": "CRITICAL",
+                        "engines": ["semgrep", "semantic_boundaries"],
+                        "engine_count": 2,
+                        "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                        "poe_level": 3,
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poc_verified_runtime": True,
+                        "verification_backend": "linux_poc_runner",
+                        "poc_transcript": "exit_code=0 stdout='RFCHUNT_CMD_INJ_VERIFIED'",
+                        "taint_path": "req.query['cmd'] -> run_user(req) -> subprocess.run(req.query['cmd'], shell=True)",
+                        "attacker_entry_point": "HTTP query req.query['cmd']",
+                        "trust_boundary": "untrusted HTTP request -> subprocess shell=True",
+                        "sink_expression": "subprocess.run(req.query['cmd'], shell=True)",
+                        "member_findings": [{"engine": "semantic_boundaries", "rule_id": "R3-TRUE-01", "title": "Real"}],
+                    },
+                ]
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cands = extract_local_triage_candidates(cyc_dir, target_dir=repo_dir)
+    assert [c["rule_id"] for c in cands] == ["R3-TRUE-01"]
+
+    local_dir = tmp_path / "r3_local_drafts"
+    gen = generate_local_triage_drafts(
+        cyc_dir,
+        local_drafts_dir=local_dir,
+        program="acme",
+        repo_name="acme/r3",
+        target_dir=repo_dir,
+        dry_run=False,
+    )
+    assert gen["created_count"] == 1
+    assert gen["created_drafts"][0]["rule_id"] == "R3-TRUE-01"
+
+    bf_res = backfill_local_triage_drafts_from_cycles(tmp_path)
+    assert bf_res["created_count"] == 1
+    assert bf_res["total_local_drafts"] == 1
+    bf_manifest = json.loads(
+        (Path(bf_res["local_drafts_dir"]) / "local_drafts_manifest.json").read_text(encoding="utf-8")
+    )
+    assert [d["rule_id"] for d in bf_manifest["drafts"].values()] == ["R3-TRUE-01"]
 

@@ -9399,17 +9399,30 @@ def evaluate_and_stage_submission(
     target_os_required: str | None = None,
     report_id: str | None = None,
     finding_id: str = "",
+    repo_path: str | Path | None = None,
+    file_path: str = "",
+    line_number: int = 0,
+    verification_backend: str = "",
+    verification_meta: Mapping[str, Any] | None = None,
+    taint_slice: Any = None,
+    taint_path: str = "",
+    attacker_entry_point: str = "",
+    trust_boundary: str = "",
+    sink_expression: str = "",
+    epistemic_status: str = "",
+    poe_level: int | None = None,
 ) -> dict[str, Any]:
     """
     Loop 4 Fail-Closed Submission Gate:
       1. `ProgramEligibilityDB.is_eligible(program)` must be True (UNLOCKED)
       2. `evaluate_vendor_threat_model(...).passed` must be True
       3. `poc_verified` must be True (supplied or confirmed via `LinuxPocRunner`)
-    Emits `<output_dir>/READY_TO_SUBMIT.json`, builds `/browser` HITL handoff spec,
-    and returns clickable `https://hackerone.com/reports/<id>` URL only when all 3 pass.
+      4. `evaluate_taint_and_runtime_poc_gate(...)` (R3 untrusted-input taint reachability +
+         reproduced runtime PoC) must pass before writing `READY_TO_SUBMIT.json` or `/browser` spec.
     """
     from engine.hackerone_porter import HACKERONE_BASE_URL, _scrub_secrets_and_phi
     from engine.program_eligibility_db import ProgramEligibilityDB
+    from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 
     eff_program = str(program or "").strip().lower()
     if eligibility_db is not None:
@@ -9440,6 +9453,9 @@ def evaluate_and_stage_submission(
     eff_poc_verified = _coerce_strict_bool(poc_verified)
     eff_poc_transcript = str(poc_transcript or "")
     eff_poc_target_os = str(poc_target_os or "")
+    eff_backend = str(verification_backend or (verification_meta or {}).get("backend") or "").strip()
+    eff_epistemic = str(epistemic_status or (verification_meta or {}).get("epistemic_status") or "").strip()
+    eff_poe = int(poe_level) if poe_level is not None else int((verification_meta or {}).get("poe_level") or 0)
     runner = poc_runner or LinuxPocRunner()
 
     if not eff_poc_verified and sandbox_url:
@@ -9451,6 +9467,10 @@ def evaluate_and_stage_submission(
         )
         eff_poc_verified = bool(probe_res.get("verified", False))
         eff_poc_transcript = json.dumps(probe_res)
+        if eff_poc_verified:
+            eff_backend = eff_backend or str(probe_res.get("backend") or "sandbox_http_probe")
+            eff_epistemic = eff_epistemic or "PROVEN_RUNTIME"
+            eff_poe = max(eff_poe, 3)
     elif not eff_poc_verified and poc_lang and poc_cmd:
         repo_hint = str(Path(asset).parent) if asset and Path(asset).exists() else "."
         tr = runner.run_poc(
@@ -9460,6 +9480,10 @@ def evaluate_and_stage_submission(
         )
         eff_poc_verified = bool(tr.verified)
         eff_poc_transcript = json.dumps(tr.to_dict())
+        if eff_poc_verified:
+            eff_backend = eff_backend or str(tr.backend or "linux_poc_runner")
+            eff_epistemic = eff_epistemic or "PROVEN_RUNTIME"
+            eff_poe = max(eff_poe, 3)
         if not eff_poc_target_os and tr.backend:
             eff_poc_target_os = "linux"
 
@@ -9491,6 +9515,54 @@ def evaluate_and_stage_submission(
             "status": "blocked_unverified_poc",
             "program": eff_program,
             "reasons": ["poc_verified is False; static-only findings cannot be staged for submission."],
+            "threat_model": tm_verdict.to_dict(),
+            "report_url": None,
+            "submit_url": None,
+            "ready_to_submit_path": None,
+        }
+
+    eff_file_path = str(file_path or "").strip()
+    if not eff_file_path and asset and (repo_path or "://" not in str(asset)):
+        eff_file_path = str(asset).strip()
+
+    r3_candidate: dict[str, Any] = {
+        "title": title,
+        "summary": summary,
+        "vulnerability_information": summary,
+        "impact": impact,
+        "cwe": weakness_cwe,
+        "severity": severity,
+        "asset": asset,
+        "poc_verified": eff_poc_verified,
+        "poc_verified_runtime": bool(eff_poc_verified and (eff_epistemic.upper() == "PROVEN_RUNTIME" or eff_poe >= 3)),
+        "epistemic_status": eff_epistemic,
+        "poe_level": eff_poe,
+        "verification_backend": eff_backend,
+        "poc_transcript": eff_poc_transcript,
+        "taint_slice": taint_slice,
+        "taint_path": str(taint_path or "").strip(),
+        "attacker_entry_point": str(attacker_entry_point or "").strip(),
+        "trust_boundary": str(trust_boundary or "").strip(),
+        "sink_expression": str(sink_expression or "").strip(),
+        "repo_path": str(repo_path) if repo_path else "",
+        "file_path": eff_file_path,
+        "line_number": int(line_number or 0),
+    }
+    r3_res = evaluate_taint_and_runtime_poc_gate(
+        r3_candidate,
+        repo_path=repo_path,
+        file_path=eff_file_path,
+        line_number=int(line_number or 0),
+        verification_meta=verification_meta,
+        poc_transcript=eff_poc_transcript,
+    )
+    if not r3_res["passed"]:
+        return {
+            "eligible": False,
+            "status": r3_res["rejection_code"],
+            "program": eff_program,
+            "reasons": [r3_res["reason"]],
+            "r3_gate": r3_res,
             "threat_model": tm_verdict.to_dict(),
             "report_url": None,
             "submit_url": None,
@@ -9552,7 +9624,12 @@ def evaluate_and_stage_submission(
         "weakness_cwe": str(weakness_cwe or "CWE-200").upper(),
         "severity": str(severity or "HIGH").upper(),
         "poc_verified": True,
+        "poc_verified_runtime": True,
+        "epistemic_status": eff_epistemic or "PROVEN_RUNTIME",
+        "poe_level": max(eff_poe, 3),
+        "verification_backend": eff_backend,
         "poc_transcript": clean_transcript,
+        "r3_gate": r3_res,
         "report_id": eff_report_id,
         "report_url": report_url,
         "submit_url": report_url,

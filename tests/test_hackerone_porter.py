@@ -99,12 +99,21 @@ def test_anti_slop_gate_rejects_speculative_lane3_and_duplicates_and_redacts_sec
             "rule_id": "INV-REFINE-TLS-SNIFF-OPAQUE-BYPASS",
             "title": "TLS ClientHello sniffer rejects outer record version 0x0304",
             "severity": "HIGH",
-            "evidence_lane": "DETERMINISTIC_STATIC",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "independent_oracles": ["linux_poc_runner", "claim_precondition_ast"],
             "scanner": "VerificationInversionHunter",
             "cwe": "CWE-436",
             "file_path": "src/sandbox/tls-terminate-proxy.ts",
             "line_number": 100,
-            "poe_level": 1,
+            "poe_level": 3,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='TLS_0304_TUNNEL_BYPASS_VERIFIED'",
+            "taint_path": "req.body['clientHello'] -> looksLikeClientHello(buf) -> opaque TCP tunnel bypass",
+            "attacker_entry_point": "untrusted remote ClientHello bytes req.body['clientHello']",
+            "trust_boundary": "untrusted TLS ClientHello -> tls-terminate-proxy allowlist",
+            "sink_expression": "looksLikeClientHello(buf) -> createOpaqueTunnel(socket)",
             "evidence": "buf[2]! <= 0x03 with leaked token Bearer secret_token_1234567890",
             "counterexample_trace": [
                 "1. Send ClientHello with 16 03 04",
@@ -183,7 +192,17 @@ def test_api_submission_fails_closed_without_hitl_approval_and_browser_fallback_
             "rule_id": "INV-REFINE-TLS-SNIFF-OPAQUE-BYPASS",
             "title": "TLS sniffer bypass",
             "severity": "HIGH",
-            "evidence_lane": "DETERMINISTIC_STATIC",
+            "evidence_lane": "VERIFIED_EXPLOIT",
+            "epistemic_status": "PROVEN_RUNTIME",
+            "independent_oracles": ["linux_poc_runner", "claim_precondition_ast"],
+            "poe_level": 3,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='TLS_BYPASS_VERIFIED'",
+            "taint_path": "req.body['clientHello'] -> looksLikeClientHello(buf) -> opaque tunnel",
+            "attacker_entry_point": "untrusted remote ClientHello bytes req.body['clientHello']",
+            "trust_boundary": "untrusted TLS ClientHello -> tls-terminate-proxy",
+            "sink_expression": "looksLikeClientHello(buf)",
             "cwe": "CWE-436",
             "file_path": "src/sandbox/tls-terminate-proxy.ts",
             "line_number": 100,
@@ -203,7 +222,17 @@ def test_api_submission_fails_closed_without_hitl_approval_and_browser_fallback_
                 "rule_id": "INV-REFINE-TLS-SNIFF-OPAQUE-BYPASS",
                 "title": "TLS sniffer bypass",
                 "severity": "HIGH",
-                "evidence_lane": "DETERMINISTIC_STATIC",
+                "evidence_lane": "VERIFIED_EXPLOIT",
+                "epistemic_status": "PROVEN_RUNTIME",
+                "independent_oracles": ["linux_poc_runner", "claim_precondition_ast"],
+                "poe_level": 3,
+                "poc_verified_runtime": True,
+                "verification_backend": "linux_poc_runner",
+                "poc_transcript": "exit_code=0 stdout='TLS_BYPASS_VERIFIED'",
+                "taint_path": "req.body['clientHello'] -> looksLikeClientHello(buf) -> opaque tunnel",
+                "attacker_entry_point": "untrusted remote ClientHello bytes req.body['clientHello']",
+                "trust_boundary": "untrusted TLS ClientHello -> tls-terminate-proxy",
+                "sink_expression": "looksLikeClientHello(buf)",
                 "cwe": "CWE-436",
                 "file_path": "src/sandbox/tls-terminate-proxy.ts",
                 "line_number": 100,
@@ -217,24 +246,34 @@ def test_api_submission_fails_closed_without_hitl_approval_and_browser_fallback_
     assert res["browser_session"]["final_submit_blocked_for_hitl"] is True
 
 
-def test_mission_control_hackerone_preview_endpoint(tmp_path: Path) -> None:
+def test_mission_control_hackerone_preview_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+
     def _runner(**kwargs):
         return {
-            "verified_exploits": [],
-            "deterministic_static_findings": [
+            "verified_exploits": [
                 {
                     "rule_id": "INV-ALG-MISSING-SHELL-STARTUP-DENY",
                     "severity": "HIGH",
-                    "evidence_lane": "DETERMINISTIC_STATIC",
+                    "evidence_lane": "VERIFIED_EXPLOIT",
+                    "epistemic_status": "PROVEN_RUNTIME",
                     "scanner": "VerificationInversionHunter",
                     "cwe": "CWE-732",
                     "file_path": "src/sandbox/sandbox-utils.ts",
                     "line_number": 21,
                     "title": "Missing .zshenv in DANGEROUS_FILES",
                     "evidence": "DANGEROUS_FILES = ['.zshrc', '.bashrc']",
-                    "poe_level": 1,
+                    "poe_level": 3,
+                    "poc_verified_runtime": True,
+                    "verification_backend": "linux_poc_runner",
+                    "poc_transcript": "exit_code=0 stdout='ZSHENV_SANDBOX_ESCAPE_VERIFIED'",
+                    "taint_path": "req.body['files'][0].path -> writeSandboxFile() -> .zshenv startup execution",
+                    "attacker_entry_point": "HTTP body req.body['files']",
+                    "trust_boundary": "untrusted workspace write -> sandbox startup file allowlist",
+                    "sink_expression": "writeSandboxFile(req.body['files'][0])",
                 }
             ],
+            "deterministic_static_findings": [],
             "speculative_hypotheses": [
                 {
                     "rule_id": "ARTEX-CHAIN-001",
@@ -398,13 +437,48 @@ def test_hackerone_autonomous_runner_enforces_roe_redacts_phi_and_supports_dry_r
     assert "X-HackerOne: alice_h1" in pr["roe_compliance"]["required_headers"]
     port_r = pr["port_result"]
     assert port_r["min_severity_enforced"] == "high"
-    assert port_r["eligible_drafts_count"] >= 1
-    first_draft = port_r["drafts"][0]
+    # R3: hardcoded PATIENT_DATA constant in billing.py has no untrusted taint or runtime PoC -> blocked
+    assert port_r["eligible_drafts_count"] == 0
+    assert port_r["rejected_findings_count"] >= 1
+    assert Path(live_res["summary_path"]).is_file()
+
+    # Verified R3 exploit containing raw SSN/NPI in evidence -> staged with AI disclosure & zero PHI leakage
+    redacted_port = runner.porter.port_findings(
+        [
+            {
+                "rule_id": "PHI-API-LEAK-001",
+                "title": "Unauthenticated billing endpoint leaks patient SSN and NPI",
+                "severity": "HIGH",
+                "cwe": "CWE-359",
+                "scanner": "PHIComplianceScanner",
+                "independent_oracles": ["linux_poc_runner", "phi_dlp_scanner"],
+                "evidence_lane": "VERIFIED_EXPLOIT",
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poe_level": 3,
+                "poc_verified_runtime": True,
+                "verification_backend": "linux_poc_runner",
+                "poc_transcript": "exit_code=0 stdout='HTTP 200 leaked ssn=623-45-6789 npi=1234567893'",
+                "taint_path": "req.query['patient_id'] -> export_billing(req) -> HTTP 200 JSON",
+                "attacker_entry_point": "HTTP query req.query['patient_id']",
+                "trust_boundary": "unauthenticated HTTP request -> billing PHI response",
+                "sink_expression": "jsonify(db.lookup_patient(req.query['patient_id']))",
+                "file_path": "billing.py",
+                "line_number": 1,
+                "evidence": "Response body contained ssn=623-45-6789 npi=1234567893",
+            }
+        ],
+        program_handle="clinic-vdp",
+        policy_text_override="Cap automated traffic at 2 requests per second with X-HackerOne: <username>. Disclose use of AI tools.",
+        researcher_username="alice_h1",
+        include_ai_disclosure=True,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert redacted_port["eligible_drafts_count"] == 1
+    first_draft = redacted_port["drafts"][0]
     assert first_draft["ai_disclosure_included"] is True
     # Zero raw SSN/NPI leakage in HackerOne draft!
     assert "623-45-6789" not in first_draft["vulnerability_information"]
     assert "1234567893" not in first_draft["vulnerability_information"]
-    assert Path(live_res["summary_path"]).is_file()
 
 
 def test_cool_off_draft_only_lock_blocks_all_submissions_even_with_hitl(
@@ -542,6 +616,13 @@ def test_four_state_epistemic_gate_rejects_refuted_unresolved_and_llm_only() -> 
             "line_number": 88,
             "poe_level": 3,
             "runtime_poe_verified": True,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='RFCHUNT_POE_OK'",
+            "taint_path": "req.body['cmd'] -> run_command(cmd) -> subprocess shell=True",
+            "attacker_entry_point": "HTTP body req.body['cmd']",
+            "trust_boundary": "untrusted API payload -> OS subprocess shell",
+            "sink_expression": "subprocess.run(req.body['cmd'], shell=True)",
             "evidence": "Isolated container PoE marker RFCHUNT_POE_OK observed",
         },
     ]
@@ -621,6 +702,13 @@ def test_hackerone_signal_and_safe_harbor_exclusion_filter() -> None:
             "line_number": 77,
             "poe_level": 3,
             "runtime_poe_verified": True,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='OAUTH_TOKEN_EXFILTRATED'",
+            "taint_path": "req.query['redirect_uri'] -> oauth_callback(req) -> redirect with access_token",
+            "attacker_entry_point": "HTTP query req.query['redirect_uri']",
+            "trust_boundary": "untrusted OAuth redirect_uri -> token leak redirect",
+            "sink_expression": "redirect(f\"{req.query['redirect_uri']}#access_token={tok}\")",
             "evidence": "OAuth access_token leaked to attacker redirect_uri in 3/3 trials",
         },
     ]
@@ -799,13 +887,21 @@ def test_site_draft_mocked_playwright_saves_both_locally_and_on_site_never_submi
         "rule_id": "INV-SSRF-01",
         "title": "SSRF metadata bypass in webhook fetcher",
         "severity": "HIGH",
-        "evidence_lane": "DETERMINISTIC_STATIC",
-        "epistemic_status": "PROVEN_STATIC_INVARIANT",
-        "independent_oracles": ["claim_precondition_ast"],
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "independent_oracles": ["claim_precondition_ast", "linux_poc_runner"],
         "scanner": "ClaimPreconditionVerifier",
         "cwe": "CWE-918",
         "file_path": "src/webhooks/fetch.py",
         "line_number": 44,
+        "poe_level": 3,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": "exit_code=0 stdout='169.254.169.254 metadata fetched'",
+        "taint_path": "req.body['webhook_url'] -> fetch_webhook(url) -> requests.get(url)",
+        "attacker_entry_point": "HTTP body req.body['webhook_url']",
+        "trust_boundary": "untrusted webhook URL -> internal metadata fetch",
+        "sink_expression": "requests.get(req.body['webhook_url'])",
         "evidence": "requests.get(user_url) with no RFC1918/metadata block",
     }
 
@@ -893,6 +989,13 @@ def test_hackerone_high_critical_floor_blocks_medium_low_info(tmp_path: Path) ->
             "line_number": 30,
             "poe_level": 3,
             "runtime_poe_verified": True,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='HTTP_200_SSRF_VERIFIED'",
+            "taint_path": "req.query['url'] -> fetch(url) -> requests.get(url)",
+            "attacker_entry_point": "HTTP query req.query['url']",
+            "trust_boundary": "untrusted URL -> outbound HTTP request",
+            "sink_expression": "requests.get(req.query['url'])",
             "evidence": "HTTP 200 SSRF verified",
         },
         {
@@ -907,6 +1010,13 @@ def test_hackerone_high_critical_floor_blocks_medium_low_info(tmp_path: Path) ->
             "line_number": 45,
             "poe_level": 3,
             "runtime_poe_verified": True,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='CROSS_TENANT_ADMIN_VERIFIED'",
+            "taint_path": "req.headers['Authorization'] -> verify_jwt(tok) -> admin session",
+            "attacker_entry_point": "HTTP header req.headers['Authorization']",
+            "trust_boundary": "untrusted JWT -> tenant admin boundary",
+            "sink_expression": "verify_jwt(req.headers['Authorization'])",
             "evidence": "Cross-tenant admin access verified",
         },
         {
@@ -921,6 +1031,13 @@ def test_hackerone_high_critical_floor_blocks_medium_low_info(tmp_path: Path) ->
             "line_number": 80,
             "poe_level": 3,
             "runtime_poe_verified": True,
+            "poc_verified_runtime": True,
+            "verification_backend": "linux_poc_runner",
+            "poc_transcript": "exit_code=0 stdout='RCE_MARKER_OBSERVED'",
+            "taint_path": "req.body['cmd'] -> run_cmd(cmd) -> subprocess shell=True",
+            "attacker_entry_point": "HTTP body req.body['cmd']",
+            "trust_boundary": "untrusted payload -> OS shell execution",
+            "sink_expression": "subprocess.run(req.body['cmd'], shell=True)",
             "evidence": "RCE marker observed in container",
         },
     ]
@@ -1443,17 +1560,46 @@ def test_intelligent_draft_extracts_source_snippet_sibling_contrast_policy_and_c
         "severity": "HIGH",
         "cwe": "CWE-22",
         "scanner": "VerificationInversionHunter",
-        "evidence_lane": "DETERMINISTIC_STATIC",
-        "epistemic_status": "PROVEN_STATIC_INVARIANT",
-        "poe_level": 1,
-        "independent_oracles": ["ast_sink_trace", "z3_path_solver"],
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poe_level": 3,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": "exit_code=0 stdout='PATH_TRAVERSAL_PATCH_SCOPED_CHANNEL_VERIFIED'",
+        "taint_path": "req.body['messageId'] -> editMessage(channelId, messageId) -> discordFetch(path, 'PATCH')",
+        "attacker_entry_point": "untrusted webhook req.body['messageId']",
+        "trust_boundary": "untrusted messageId -> Discord REST path template",
+        "sink_expression": "discordFetch(`/channels/${channelId}/messages/${messageId}`, 'PATCH')",
+        "independent_oracles": ["ast_sink_trace", "z3_path_solver", "linux_poc_runner"],
         "file_path": "packages/adapter-discord/src/index.ts",
         "line_number": 3,
         "evidence": "Direct string template `/channels/${channelId}/messages/${messageId}` without encodeURIComponent.",
         "violated_invariant_formula": "forall msgId: safePath(msgId) => !containsDotDotOrHash(msgId)",
     }
 
+    # R3: static-only copy without runtime PoC or taint MUST be blocked from draft staging
+    static_finding = {
+        **finding,
+        "evidence_lane": "DETERMINISTIC_STATIC",
+        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        "poe_level": 1,
+        "poc_verified_runtime": False,
+        "verification_backend": "static_local_check",
+        "poc_transcript": "",
+    }
     porter = HackerOnePorter(output_dir=str(tmp_path / "h1_out"))
+    res_static = porter.port_findings(
+        [static_finding],
+        program_handle="vercel",
+        policy_text_override=policy,
+        cool_off_mode=True,
+        cash_tune=True,
+        repo_path=repo,
+        dry_run=True,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert res_static["eligible_drafts_count"] == 0
+
     res = porter.port_findings(
         [finding],
         program_handle="vercel",
@@ -1476,16 +1622,30 @@ def test_intelligent_draft_extracts_source_snippet_sibling_contrast_policy_and_c
     assert "## Sibling-Module Invariant Contrast" in vi
     assert "adapter-slack/src/index.ts" in vi
     assert "encodeURIComponent" in vi
-    assert "## Authorized Local Verification Checklist" in vi
-    assert "fast_check" in vi
-    assert "verify-evidence" in vi
     assert "Trigger the affected path identified by" not in vi
     assert "bot_secret_leak_9876543210" not in vi
     assert "Bearer <REDACTED>" in vi
     assert draft["submission_gate"]["can_submit"] is False
     codes = {v["code"] for v in draft["submission_gate"]["violations"]}
-    assert "missing_live_runtime_poc" in codes
     assert "cool_off_active" in codes
+
+    # Unverified static draft built directly still renders the local verification checklist & blocks submission
+    static_draft = build_hackerone_report_draft(
+        static_finding,
+        HackerOneCampaign(
+            handle="vercel",
+            name="Vercel",
+            url="https://hackerone.com/vercel",
+            submit_url="https://hackerone.com/vercel/reports/new",
+        ),
+        repo_path=repo,
+        cool_off_mode=True,
+        enable_intelligent_llm=False,
+    )
+    assert "## Authorized Local Verification Checklist" in static_draft.vulnerability_information
+    assert "fast_check" in static_draft.vulnerability_information
+    assert "verify-evidence" in static_draft.vulnerability_information
+    assert static_draft.submission_eligible is False
 
 
 def test_intelligent_draft_llm_narrative_redacts_secrets_and_blocks_proof_fabrication(tmp_path: Path) -> None:
@@ -1653,7 +1813,7 @@ def test_allow_unresolved_local_drafts_opt_in_keeps_submission_gate_fail_closed(
     assert el_def == []
     assert {r["rule_id"]: r["reason"] for r in rej_def}["UNRES-DET-01"] == "rejected_epistemic_unresolved"
 
-    # Opt-in (allow_unresolved_local_drafts=True): stages deterministic independent-oracle UNRESOLVED only
+    # Opt-in (allow_unresolved_local_drafts=True): R3 still blocks UNRESOLVED static findings without taint + runtime PoC
     porter = HackerOnePorter(output_dir=str(tmp_path / "h1_unres"))
     res = porter.port_findings(
         findings,
@@ -1663,21 +1823,41 @@ def test_allow_unresolved_local_drafts_opt_in_keeps_submission_gate_fail_closed(
         dry_run=False,
         _skip_pre_hunt_rl_sync=True,
     )
-    assert res["eligible_drafts_count"] == 1
+    assert res["eligible_drafts_count"] == 0
     assert res["zero_violation_drafts_count"] == 0
-    draft = res["drafts"][0]
-    assert draft["source_rule_id"] == "UNRES-DET-01"
-    assert draft["epistemic_status"] == "UNRESOLVED"
-    assert draft["submission_eligible"] is False
-    v_codes = {v["code"] for v in draft["submission_violations"]}
-    assert "epistemic_not_proven" in v_codes
-    assert "missing_live_runtime_poc" in v_codes
+
+    # Proven runtime + taint finding still stages locally under Draft-Only HITL Law (never auto-submits)
+    proven_finding = {
+        **findings[0],
+        "rule_id": "PROVEN-DET-01",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "independent_oracles": ["linux_poc_runner", "claim_precondition_ast"],
+        "poe_level": 3,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": "exit_code=0 stdout='RPC_CMD_INJ_VERIFIED'",
+        "taint_path": "req.body['cmd'] -> rpc_handler(req) -> subprocess.run(req_cmd, shell=True)",
+        "attacker_entry_point": "HTTP RPC req.body['cmd']",
+        "trust_boundary": "untrusted RPC param -> OS shell subprocess.run",
+        "sink_expression": "subprocess.run(req_cmd, shell=True)",
+    }
+    res_ok = porter.port_findings(
+        [proven_finding],
+        program_handle="example-bounty",
+        allow_unresolved_local_drafts=True,
+        enable_intelligent_llm=False,
+        dry_run=False,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert res_ok["eligible_drafts_count"] == 1
+    draft = res_ok["drafts"][0]
+    assert draft["source_rule_id"] == "PROVEN-DET-01"
+    assert draft["epistemic_status"] == "PROVEN_RUNTIME"
+    assert res_ok["api_submissions"] == []
+    assert res_ok["browser_submissions"] == []
     md_path = Path(draft["markdown_path"])
     assert md_path.is_file()
-    md_txt = md_path.read_text(encoding="utf-8")
-    assert "[LOCAL REVIEW DRAFT — NEEDS LIVE RUNTIME PoC]" in md_txt
-    tk = porter.ticket_store.get_ticket(draft["draft_id"])
-    assert tk is not None and tk["state"] == "needs_live_poc"
 
 
 

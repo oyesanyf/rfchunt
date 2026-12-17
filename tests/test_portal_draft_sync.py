@@ -67,9 +67,18 @@ def _make_staged_json(
         "vulnerability_information": vuln_info,
         "impact": "Cross-tenant authorization bypass.",
         "poc_verified": poc_verified,
-        "epistemic_status": "PROVEN_STATIC_INVARIANT",
-        "evidence_lane": "DETERMINISTIC_STATIC",
-        "poe_level": 1,
+        "poc_verified_runtime": True,
+        "has_independent_runtime_oracle": True,
+        "epistemic_status": "PROVEN_RUNTIME",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "poe_level": 3,
+        "verification_backend": "docker",
+        "poc_transcript": "HTTP/1.1 200 OK\nPASS: runtime exploit reproduced",
+        "taint_path": "req.body.input -> verify_tenant(tenant_id)",
+        "attacker_entry_point": "POST /api/resource req.body.input",
+        "trust_boundary": "HTTP request -> tenant authorization check",
+        "sink_expression": "verify_tenant(tenant_id)",
+        "has_z3_sat_witness": True,
         "detected_by": ["semgrep", "bandit"],
         "structured_scope_id": 101,
         "eligible_for_submission": True,
@@ -402,14 +411,18 @@ def test_hai_redirect_and_full_draft_save_with_immediate_persistence(tmp_path: P
         title="Authorization bypass in `verify_tenant`",
         weakness_cwe="CWE-639",
         severity_rating="high",
-        epistemic_status="PROVEN_STATIC_INVARIANT",
-        evidence_lane="DETERMINISTIC_STATIC",
-        poe_level=1,
+        epistemic_status="PROVEN_RUNTIME",
+        evidence_lane="VERIFIED_EXPLOIT",
+        poe_level=3,
+        poc_verified_runtime=True,
+        verification_backend="docker",
+        poc_transcript="HTTP/1.1 200 OK\nPASS: runtime exploit reproduced",
+        taint_path="req.body.tenant_id -> verify_tenant(tenant_id)",
         asset_identifier="src/auth.py:42",
         scope_match_status="in_scope",
         source_rule_id="ACME-AUTH-01",
         source_scanner="semgrep",
-        vulnerability_information="## Summary\nBypass.",
+        vulnerability_information="## Summary\nUntrusted req.body.tenant_id bypasses verify_tenant.",
         impact="Cross-tenant read.",
         submit_url="https://hackerone.com/acme/reports/new?type=team&report_type=vulnerability",
     )
@@ -562,6 +575,15 @@ def test_noise_unsubstantiated_scope_and_cross_cycle_dedup(tmp_path: Path) -> No
     doc_py.write_text('def f():\n    """\n    /var/run/docker.sock note\n    """\n    return 1\n', encoding="utf-8")
     ts_comment = repo / "src" / "comment_only.ts"
     ts_comment.write_text("// eval(userInput) old comment\nexport const ok = true;\n", encoding="utf-8")
+    webhook_py = repo / "src" / "webhook.py"
+    webhook_py.write_text(
+        "\n" * 84
+        + "def verify_webhook(req):\n"
+        + "    sig = req.headers.get('X-Sig', '')\n"
+        + "    payload = req.body\n"
+        + "    return process_webhook(payload, sig)\n",
+        encoding="utf-8",
+    )
 
     h1_dir = tmp_path / "hackerone"
     # 1. Markdown noise
@@ -580,7 +602,17 @@ def test_noise_unsubstantiated_scope_and_cross_cycle_dedup(tmp_path: Path) -> No
         report_id="U1",
         asset="src/client.py:55",
         vuln_info="RFCHUNT-SEC-001\ndef _graphql(self, query: str):\n  httpx.post(self.graphql_url, json={'query': query})",
-        extra={"detected_by": ["semgrep"]},
+        extra={
+            "detected_by": ["semgrep"],
+            "poc_verified_runtime": False,
+            "has_independent_runtime_oracle": False,
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "poe_level": 1,
+            "verification_backend": "static_local_check",
+            "poc_transcript": "",
+            "taint_path": "",
+        },
     )
     # 6. Cross-cycle duplicate of a live portal draft (rephrased title, same asset+symbol/CWE)
     _make_staged_json(
@@ -657,10 +689,23 @@ def test_api_report_intents_routing_and_fail_closed_scope(tmp_path: Path) -> Non
                     "type": "report-intent",
                     "attributes": {
                         "title": "Command injection in `run_cli`",
-                        "description": "Concrete flaw in https://github.com/acme/in-scope-repo (`CWE-78`).",
+                        "description": (
+                            "Concrete command injection flaw in https://github.com/acme/in-scope-repo (`CWE-78`). "
+                            "Untrusted req.body.cmd flows into subprocess.run(cmd, shell=True)."
+                        ),
                         "severity_rating": "high",
                         "structured_scope_id": 10,
                         "weakness_id": 58,
+                        "metadata": {
+                            "has_deep_audit_evidence": True,
+                            "poc_verified_runtime": True,
+                            "has_independent_runtime_oracle": True,
+                            "epistemic_status": "PROVEN_RUNTIME",
+                            "poe_level": 3,
+                            "verification_backend": "docker",
+                            "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: command injection reproduced",
+                            "taint_path": "req.body.cmd -> subprocess.run(cmd, shell=True)",
+                        },
                     },
                     "relationships": {
                         "program": {"data": {"attributes": {"handle": "acme"}}},
@@ -674,10 +719,23 @@ def test_api_report_intents_routing_and_fail_closed_scope(tmp_path: Path) -> Non
                     "type": "report-intent",
                     "attributes": {
                         "title": "Path traversal in `extract_tar`",
-                        "description": "Concrete flaw in https://github.com/acme/in-scope-repo (`CWE-22`).",
+                        "description": (
+                            "Concrete path traversal flaw in https://github.com/acme/in-scope-repo (`CWE-22`). "
+                            "Untrusted req.query.file flows into fs.readFileSync(path)."
+                        ),
                         "severity_rating": "high",
                         "structured_scope_id": None,
                         "weakness_id": 19,
+                        "metadata": {
+                            "has_deep_audit_evidence": True,
+                            "poc_verified_runtime": True,
+                            "has_independent_runtime_oracle": True,
+                            "epistemic_status": "PROVEN_RUNTIME",
+                            "poe_level": 3,
+                            "verification_backend": "docker",
+                            "poc_transcript": "HTTP/1.1 200 OK\nroot:x:0:0\nPASS: path traversal reproduced",
+                            "taint_path": "req.query.file -> fs.readFileSync(path)",
+                        },
                     },
                     "relationships": {
                         "program": {"data": {"attributes": {"handle": "acme"}}},
@@ -776,7 +834,23 @@ def test_ticket_store_source_and_blocked_states_dedup(tmp_path: Path) -> None:
     # 3. Novel draft_local ticket
     md_ok = h1_dir / "novel003.md"
     md_ok.parent.mkdir(parents=True, exist_ok=True)
-    md_ok.write_text("## Summary\nUnsafe pickle load in https://github.com/acme/webapp.", encoding="utf-8")
+    md_ok.write_text("## Summary\nUnsafe pickle.loads of req.body.payload in https://github.com/acme/webapp.", encoding="utf-8")
+    b_ok = h1_dir / "novel003_bundle.json"
+    b_ok.write_text(
+        json.dumps(
+            {
+                "has_z3_sat_witness": True,
+                "poe_level": 3,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poc_verified_runtime": True,
+                "has_independent_runtime_oracle": True,
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: pickle RCE reproduced",
+                "taint_path": "req.body.payload -> pickle.loads(payload)",
+            }
+        ),
+        encoding="utf-8",
+    )
     d_ok = HackerOneReportDraft(
         draft_id="H1-ACME-NOVEL003",
         fingerprint="eeee5555ffff6666",
@@ -784,19 +858,23 @@ def test_ticket_store_source_and_blocked_states_dedup(tmp_path: Path) -> None:
         title="Deserialization RCE in `load_payload`",
         weakness_cwe="CWE-502",
         severity_rating="critical",
-        epistemic_status="PROVEN_STATIC_INVARIANT",
-        evidence_lane="DETERMINISTIC_STATIC",
-        poe_level=1,
+        epistemic_status="PROVEN_RUNTIME",
+        evidence_lane="VERIFIED_EXPLOIT",
+        poe_level=3,
+        poc_verified_runtime=True,
+        verification_backend="docker",
+        poc_transcript="HTTP/1.1 200 OK\nuid=0(root)\nPASS: pickle RCE reproduced",
+        taint_path="req.body.payload -> pickle.loads(payload)",
         asset_identifier="src/loader.py:77",
         scope_match_status="in_scope",
         source_rule_id="ACME-DESER-01",
         source_scanner="semgrep, bandit",
-        vulnerability_information="## Summary\nUnsafe pickle load in https://github.com/acme/webapp.",
+        vulnerability_information="## Summary\nUnsafe pickle.loads of req.body.payload in https://github.com/acme/webapp.",
         impact="RCE.",
         submit_url="https://hackerone.com/acme/reports/new",
         markdown_path=str(md_ok),
     )
-    store.upsert_draft(d_ok, state="draft_local")
+    store.upsert_draft(d_ok, state="draft_local", bundle_path=str(b_ok))
 
     api = _FakeApiClient(
         scopes_by_program={
@@ -884,7 +962,23 @@ def test_verification_zip_manifest_injected_for_all_three_sources(tmp_path: Path
     db_path = h1_dir / "hackerone_tickets.db"
     store = HackerOneTicketStore(db_path)
     md_zip2 = h1_dir / "zip0002.md"
-    md_zip2.write_text("## Summary\nSSRF without manifest in https://github.com/acme/webapp.", encoding="utf-8")
+    md_zip2.write_text("## Summary\nSSRF via req.body.url without manifest in https://github.com/acme/webapp.", encoding="utf-8")
+    b_zip2 = h1_dir / "zip0002_bundle.json"
+    b_zip2.write_text(
+        json.dumps(
+            {
+                "has_z3_sat_witness": True,
+                "poe_level": 3,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poc_verified_runtime": True,
+                "has_independent_runtime_oracle": True,
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nPASS: SSRF reproduced",
+                "taint_path": "req.body.url -> fetch(url)",
+            }
+        ),
+        encoding="utf-8",
+    )
     store.upsert_draft(
         HackerOneReportDraft(
             draft_id="H1-ACME-ZIP0002",
@@ -893,19 +987,25 @@ def test_verification_zip_manifest_injected_for_all_three_sources(tmp_path: Path
             title="SSRF in `fetch_remote`",
             weakness_cwe="CWE-918",
             severity_rating="high",
-            epistemic_status="PROVEN_STATIC_INVARIANT",
-            evidence_lane="DETERMINISTIC_STATIC",
-            poe_level=1,
+            epistemic_status="PROVEN_RUNTIME",
+            evidence_lane="VERIFIED_EXPLOIT",
+            poe_level=3,
+            poc_verified_runtime=True,
+            verification_backend="docker",
+            poc_transcript="HTTP/1.1 200 OK\nPASS: SSRF reproduced",
+            taint_path="req.body.url -> fetch(url)",
             asset_identifier="src/fetch.py:24",
             scope_match_status="in_scope",
             source_rule_id="ACME-SSRF-9",
             source_scanner="semgrep, bandit",
-            vulnerability_information="## Summary\nSSRF without manifest.",
+            vulnerability_information="## Summary\nSSRF via req.body.url without manifest.",
             impact="Internal read.",
             submit_url="https://hackerone.com/acme/reports/new",
             markdown_path=str(md_zip2),
         ),
         state="ready_to_submit",
+        poc_verified_runtime=True,
+        bundle_path=str(b_zip2),
     )
 
     api = _FakeApiClient(
@@ -926,10 +1026,20 @@ def test_verification_zip_manifest_injected_for_all_three_sources(tmp_path: Path
                     "type": "report-intent",
                     "attributes": {
                         "title": "SQLi in `query_user`",
-                        "description": "Unsanitized SQL query in https://github.com/acme/webapp (`CWE-89`).",
+                        "description": "Unsanitized req.query.user_id reaches cursor.execute in https://github.com/acme/webapp (`CWE-89`).",
                         "severity_rating": "high",
                         "structured_scope_id": 10,
                         "weakness_id": 67,
+                        "metadata": {
+                            "has_deep_audit_evidence": True,
+                            "poc_verified_runtime": True,
+                            "has_independent_runtime_oracle": True,
+                            "epistemic_status": "PROVEN_RUNTIME",
+                            "poe_level": 3,
+                            "verification_backend": "docker",
+                            "poc_transcript": "HTTP/1.1 200 OK\nPASS: SQLi reproduced",
+                            "taint_path": "req.query.user_id -> cursor.execute(sql)",
+                        },
                     },
                     "relationships": {
                         "program": {"data": {"attributes": {"handle": "acme"}}},
@@ -1002,14 +1112,18 @@ def test_unverified_portal_draft_does_not_persist_or_mark_saved(tmp_path: Path) 
             title="Unverified draft in `check_perm`",
             weakness_cwe="CWE-284",
             severity_rating="high",
-            epistemic_status="PROVEN_STATIC_INVARIANT",
-            evidence_lane="DETERMINISTIC_STATIC",
-            poe_level=1,
+            epistemic_status="PROVEN_RUNTIME",
+            evidence_lane="VERIFIED_EXPLOIT",
+            poe_level=3,
+            poc_verified_runtime=True,
+            verification_backend="docker",
+            poc_transcript="HTTP/1.1 200 OK\nPASS: perm bypass reproduced",
+            taint_path="req.body.role -> check_perm(role)",
             asset_identifier="src/perm.py:19",
             scope_match_status="in_scope",
             source_rule_id="ACME-PERM-1",
             source_scanner="semgrep",
-            vulnerability_information="## Summary\nPerm bypass.",
+            vulnerability_information="## Summary\nPerm bypass via req.body.role.",
             impact="Bypass.",
             submit_url="https://hackerone.com/acme/reports/new?type=team&report_type=vulnerability",
         ),
@@ -1135,7 +1249,16 @@ def test_lean4_gate_blocks_legacy_overclaimed_and_unscoped_drafts(tmp_path: Path
             "- **Epistemic Status**: `PROVEN_RUNTIME`\n"
             "- **Verification Tier**: `VERIFIED_EXPLOIT` (`poe_level=3`, draft_intel=`disabled_or_dry_run`)"
         ),
-        extra={"epistemic_status": "PROVEN_RUNTIME", "poe_level": 3},
+        extra={
+            "epistemic_status": "PROVEN_RUNTIME",
+            "poe_level": 3,
+            "has_z3_sat_witness": False,
+            "poc_verified_runtime": False,
+            "has_independent_runtime_oracle": False,
+            "verification_backend": "static_local_check",
+            "poc_transcript": "",
+            "taint_path": "",
+        },
     )
     # 2. Missing structured_scope_id (blocked by Lean 4 DraftQualityGate)
     _make_staged_json(
@@ -1147,7 +1270,7 @@ def test_lean4_gate_blocks_legacy_overclaimed_and_unscoped_drafts(tmp_path: Path
         asset="src/req.py:22",
         extra={"structured_scope_id": None, "eligible_for_submission": False},
     )
-    # 3. Single-detector without Z3/runtime corroboration (blocked by Lean 4 DraftQualityGate)
+    # 3. Single-detector claiming PoE=2 without Z3/runtime corroboration (blocked by unsubstantiated/R3 gate)
     _make_staged_json(
         h1_dir,
         "legacy_uncorroborated.json",
@@ -1155,7 +1278,18 @@ def test_lean4_gate_blocks_legacy_overclaimed_and_unscoped_drafts(tmp_path: Path
         report_id="H1-ACME-SINGLE",
         title="Uncorroborated finding in `check_mac`",
         asset="src/mac.py:33",
-        extra={"detected_by": ["semgrep"], "attacker_entry_point": "HTTP header", "verification_transcript": "ast ok"},
+        extra={
+            "detected_by": ["semgrep"],
+            "has_z3_sat_witness": False,
+            "poe_level": 2,
+            "epistemic_status": "PROVEN_STATIC_INVARIANT",
+            "poc_verified_runtime": False,
+            "has_independent_runtime_oracle": False,
+            "verification_backend": "static_local_check",
+            "poc_transcript": "",
+            "attacker_entry_point": "HTTP header",
+            "verification_transcript": "ast ok",
+        },
     )
     # 4. Valid post-R5/R9 corroborated, in-scope draft
     _make_staged_json(
@@ -1174,7 +1308,8 @@ def test_lean4_gate_blocks_legacy_overclaimed_and_unscoped_drafts(tmp_path: Path
         dry_run=True,
     )
     assert res["skipped_unsubstantiated_count"] >= 1
-    assert res["skipped_lean4_count"] == 2
+    assert res["skipped_lean4_count"] >= 1
+    assert res["skipped_unsubstantiated_count"] + res["skipped_lean4_count"] == 3
     assert [c["candidate_id"] for c in res["candidates"]] == ["H1-ACME-VALID99"]
     assert res["candidates"][0]["lean4_quality_gate"]["passed"] is True
 
@@ -1347,7 +1482,11 @@ def test_umbrella_other_scope_matching_and_fail_closed_invariants() -> None:
     )
 
 
-def test_api_intents_resolve_program_id_deep_audit_and_zero_silent_drops(tmp_path: Path) -> None:
+def test_api_intents_resolve_program_id_deep_audit_and_zero_silent_drops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("engine.portal_draft_sync._find_local_repos_cache_checkout", lambda _u: None)
     deep_ssrf_desc = (
         "## Summary\n"
         "Server-Side Request Forgery (SSRF) in Relevant Products/Components: IBM/mcp-composer (`CWE-918`).\n"
@@ -1370,9 +1509,10 @@ def test_api_intents_resolve_program_id_deep_audit_and_zero_silent_drops(tmp_pat
 
     deep_trav_rt_desc = (
         "## Summary\n"
-        "Arbitrary file read via Path Traversal in `IBM/mcp-composer` at `src/mcp_composer/files.py:41` (`CWE-22`).\n\n"
+        "Arbitrary file read via Path Traversal in `IBM/mcp-composer` at `src/mcp_composer/files.py:41` (`CWE-22`).\n"
+        "Attacker-controlled `req.query.name` reaches `fs.readFileSync(name)` without path canonicalization.\n\n"
         "## Steps to Reproduce\n"
-        "1. Request `/files?name=../../../../etc/passwd`.\n\n"
+        "1. Send HTTP request `GET /files?name=../../../../etc/passwd` (`req.query.name`).\n\n"
         "## Verification Transcript\n"
         "```text\n"
         "HTTP/1.1 200 OK\n"
@@ -1461,6 +1601,14 @@ def test_api_intents_resolve_program_id_deep_audit_and_zero_silent_drops(tmp_pat
                         "state": "ready_to_submit",
                         "weakness_id": None,
                         "structured_scope_id": None,
+                        "metadata": {
+                            "verification_backend": "docker",
+                            "poc_verified_runtime": True,
+                            "has_independent_runtime_oracle": True,
+                            "epistemic_status": "PROVEN_RUNTIME",
+                            "poe_level": 3,
+                            "taint_path": "req.query.name -> fs.readFileSync(name)",
+                        },
                     },
                     "relationships": {
                         "program": {"data": {"id": "2060", "type": "program"}},
@@ -1524,27 +1672,24 @@ def test_api_intents_resolve_program_id_deep_audit_and_zero_silent_drops(tmp_pat
         dry_run=False,
     )
     by_cand = {c["candidate_id"]: c for c in res["candidates"]}
-    assert set(by_cand.keys()) == {"intent:502004", "intent:502005"}
-
-    c_ssrf = by_cand["intent:502004"]
-    assert c_ssrf["program_handle"] == "ibm"
-    assert c_ssrf["structured_scope_id"] == 10735
-    assert c_ssrf["asset_identifier"] == "IBM Products"
-    assert c_ssrf["weakness_id"] == 68
-    assert c_ssrf["epistemic_status"] == "STATIC_VERIFIED"
-    assert c_ssrf["poe_level"] == 2
-    assert c_ssrf["has_independent_runtime_oracle"] is False
-    assert Path(c_ssrf["attachment_zip_path"]).is_file()
-    assert "## Verification Archive Contents" in c_ssrf["vulnerability_information"]
-    assert c_ssrf["lean4_quality_gate"]["passed"] is True
+    # Under R3, 502004 (deep_audit without runtime PoC) is blocked, while 502005 (verified runtime PoC + untrusted taint) passes!
+    assert set(by_cand.keys()) == {"intent:502005"}
+    assert res["skipped_unsubstantiated_count"] >= 1
 
     c_trav = by_cand["intent:502005"]
+    assert c_trav["program_handle"] == "ibm"
+    assert c_trav["structured_scope_id"] == 10735
+    assert c_trav["asset_identifier"] == "IBM Products"
+    assert c_trav["weakness_id"] == 19
     assert c_trav["epistemic_status"] == "PROVEN_RUNTIME"
     assert c_trav["poe_level"] == 3
     assert c_trav["has_independent_runtime_oracle"] is True
+    assert Path(c_trav["attachment_zip_path"]).is_file()
+    assert "## Verification Archive Contents" in c_trav["vulnerability_information"]
     assert c_trav["lean4_quality_gate"]["passed"] is True
 
     skipped_by_id = {s.get("id"): s for s in res["skipped"]}
+    assert skipped_by_id["502004"]["status"] in ("blocked_missing_runtime_poc", "blocked_missing_untrusted_taint")
     assert skipped_by_id["461978"]["status"] == "skipped_already_submitted_report"
     assert skipped_by_id["900001"]["status"] == "skipped_incomplete_intent"
     assert skipped_by_id["900002"]["status"] == "skipped_unresolved_program_handle"
@@ -1776,7 +1921,11 @@ def test_create_draft_button_guard_impact_extraction_and_live_dom_selectors(tmp_
     assert res["results"][0]["portal_draft_url"] == "https://hackerone.com/reports/991122"
 
 
-def test_fetch_live_portal_drafts_text_row_fallback_and_dup_prevention(tmp_path: Path) -> None:
+def test_fetch_live_portal_drafts_text_row_fallback_and_dup_prevention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("engine.portal_draft_sync._find_local_repos_cache_checkout", lambda _u: None)
     from engine.portal_draft_sync import _fetch_live_portal_drafts, _titles_match
 
     inbox_text = (
@@ -1835,8 +1984,8 @@ def test_fetch_live_portal_drafts_text_row_fallback_and_dup_prevention(tmp_path:
 
     # Also verify metadata.bug_class SSRF -> CWE-918 fallback when weakness_cwe isn't explicit in text
     deep_ssrf_no_cwe = (
-        "## Summary\nUnvalidated outbound URL fetch in Relevant Products/Components: IBM/mcp-composer "
-        "at `src/mcp_composer/core/tools/catalog/skill_catalog_mcp.py` (lines 151-171).\n"
+        "## Summary\nUnvalidated outbound URL fetch of req.body.endpoint_url in Relevant Products/Components: IBM/mcp-composer "
+        "at `src/mcp_composer/core/tools/catalog/skill_catalog_mcp.py` (lines 151-171) reaches httpx.get(endpoint_url).\n"
         + ("Detailed SSRF analysis and impact trace. " * 45)
     )
     api = _FakeApiClient(
@@ -1861,7 +2010,16 @@ def test_fetch_live_portal_drafts_text_row_fallback_and_dup_prevention(tmp_path:
                         "description": deep_ssrf_no_cwe,
                         "severity_rating": "high",
                         "state": "ready_to_submit",
-                        "metadata": {"bug_class": "Server-Side Request Forgery (SSRF)"},
+                        "metadata": {
+                            "bug_class": "Server-Side Request Forgery (SSRF)",
+                            "verification_backend": "docker",
+                            "poc_verified_runtime": True,
+                            "has_independent_runtime_oracle": True,
+                            "epistemic_status": "PROVEN_RUNTIME",
+                            "poe_level": 3,
+                            "poc_transcript": "HTTP/1.1 200 OK\nPASS: SSRF reproduced",
+                            "taint_path": "req.body.endpoint_url -> httpx.get(endpoint_url)",
+                        },
                     },
                     "relationships": {"program": {"data": {"attributes": {"handle": "ibm"}}}, "report": {"data": None}},
                 }
@@ -2145,6 +2303,60 @@ def test_goto_hackerone_page_recovers_from_err_aborted_and_reraises_other_errors
     with pytest.raises(RuntimeError, match="ERR_CONNECTION_REFUSED"):
         _goto_hackerone_page(p_err, report_url)
     assert p_err.calls == ["domcontentloaded"]
+
+
+def test_api_intent_with_weakness_id_only_is_not_fabricated_and_is_blocked(tmp_path: Path) -> None:
+    api = _FakeApiClient(
+        scopes_by_program={
+            "acme": [
+                {
+                    "id": 10,
+                    "asset_identifier": "https://github.com/acme/in-scope-repo",
+                    "eligible_for_submission": True,
+                }
+            ]
+        },
+        intents=[{"id": "700001", "program_handle": "acme", "title": "Weakness-only static intent"}],
+        intent_details={
+            "700001": {
+                "data": {
+                    "id": "700001",
+                    "type": "report-intent",
+                    "attributes": {
+                        "title": "Weakness-only static intent without proof",
+                        "description": "Short static mention in https://github.com/acme/in-scope-repo (`CWE-78`).",
+                        "severity_rating": "high",
+                        "structured_scope_id": 10,
+                        "weakness_id": 58,
+                    },
+                    "relationships": {
+                        "program": {"data": {"attributes": {"handle": "acme"}}},
+                        "report": {"data": None},
+                    },
+                }
+            }
+        },
+    )
+    res = collect_eligible_portal_draft_candidates(
+        reports_dir=tmp_path,
+        include_api_intents=True,
+        api_client=api,
+        enforce_lean4_gate=True,
+        dry_run=True,
+    )
+    assert res["candidates"] == []
+    assert res["skipped_unsubstantiated_count"] >= 1
+    assert any(
+        s.get("id") == "700001"
+        and str(s.get("reason") or "") in (
+            "blocked_missing_runtime_poc",
+            "blocked_missing_untrusted_taint",
+            "blocked_raw_escalation_narrative",
+            "blocked_unverified_static_only",
+        )
+        for s in res["skipped"]
+    )
+
 
 
 

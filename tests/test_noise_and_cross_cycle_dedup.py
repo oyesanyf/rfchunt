@@ -242,8 +242,8 @@ def test_r6_epistemic_cap_matrix_and_r9_lean4_metadata_in_zip(
     ]
     weaknesses = [{"id": "78", "name": "OS Command Injection", "external_id": "CWE-78"}]
 
-    # Case A: Static python3 -m ast check only -> capped at poe_level=1, PROVEN_STATIC_INVARIANT, poc_verified_runtime=False
-    res_ast = bb.synthesize_and_stage_drafts(
+    # Case A: Static-only AST check (bandit+semgrep, NO Z3/runtime) is REJECTED by default (allow_static_leads=False)
+    res_static_only = bb.synthesize_and_stage_drafts(
         findings=[
             {
                 "file_path": "src/handler.py",
@@ -254,6 +254,84 @@ def test_r6_epistemic_cap_matrix_and_r9_lean4_metadata_in_zip(
                 "rule_id": "PY-B602",
                 "detected_by": ["bandit", "semgrep"],
                 "description": "Unsanitized user_cmd passed to subprocess.run(..., shell=True).",
+                "github_url": "https://github.com/acme/epi/blob/abc123/src/handler.py#L3",
+            }
+        ],
+        program_handle="acme_epi",
+        repo_path=str(repo),
+        out_dir=str(tmp_path / "out_ast_only"),
+        dry_run=False,
+        eligibility_db_path=str(elig),
+        tickets_db_path=str(tmp_path / "out_ast_only" / "tickets.db"),
+        create_verification_zip=True,
+        structured_scopes=scopes,
+        program_weaknesses=weaknesses,
+        enforce_lean4_gate=True,
+    )
+    assert res_static_only["staged_count"] == 0
+    assert any(
+        "blocked_missing_untrusted_taint" in r
+        or "blocked_missing_runtime_poc" in r
+        or "filtered_unsubstantiated_static_only" in r
+        for r in res_static_only["rejected_reasons"]
+    )
+
+    # Case A2a: Candidate-backed Z3 witness WITHOUT reproduced runtime PoC is now BLOCKED under R3
+    res_z3_only = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "file_path": "src/handler.py",
+                "line_number": 3,
+                "title": "OS command injection via shell=True in run_cmd()",
+                "cwe": "CWE-78",
+                "severity": "high",
+                "rule_id": "PY-B602",
+                "detected_by": ["bandit", "semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "z3_witness": {"user_cmd": ";id"},
+                "taint_path": "req.body.user_cmd -> subprocess.run(user_cmd, shell=True)",
+                "description": "Unsanitized user_cmd passed to subprocess.run(..., shell=True).",
+                "github_url": "https://github.com/acme/epi/blob/abc123/src/handler.py#L3",
+            }
+        ],
+        program_handle="acme_epi",
+        repo_path=str(repo),
+        out_dir=str(tmp_path / "out_z3_only"),
+        dry_run=False,
+        eligibility_db_path=str(elig),
+        tickets_db_path=str(tmp_path / "out_z3_only" / "tickets.db"),
+        create_verification_zip=True,
+        structured_scopes=scopes,
+        program_weaknesses=weaknesses,
+        enforce_lean4_gate=True,
+    )
+    assert res_z3_only["staged_count"] == 0
+    assert any("blocked_missing_runtime_poc" in r for r in res_z3_only["rejected_reasons"])
+
+    # Case A2b: Candidate with untrusted external taint + reproduced runtime PoC passes R3 and Lean 4 at poe_level=3, PROVEN_RUNTIME
+    res_ast = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "file_path": "src/handler.py",
+                "line_number": 3,
+                "title": "OS command injection via shell=True in run_cmd()",
+                "cwe": "CWE-78",
+                "severity": "high",
+                "rule_id": "PY-B602",
+                "detected_by": ["bandit", "semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "z3_witness": {"user_cmd": ";id"},
+                "has_independent_runtime_oracle": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: command injection reproduced in sandbox",
+                "taint_path": "req.body.user_cmd -> subprocess.run(user_cmd, shell=True)",
+                "attacker_entry_point": "POST /run req.body.user_cmd",
+                "trust_boundary": "HTTP request body -> shell command execution",
+                "sink_expression": "subprocess.run(user_cmd, shell=True)",
+                "description": "Unsanitized req.body.user_cmd passed to subprocess.run(..., shell=True).",
                 "github_url": "https://github.com/acme/epi/blob/abc123/src/handler.py#L3",
             }
         ],
@@ -270,25 +348,25 @@ def test_r6_epistemic_cap_matrix_and_r9_lean4_metadata_in_zip(
     )
     assert res_ast["staged_count"] == 1
     draft_item = res_ast["staged_drafts"][0]
-    assert draft_item["epistemic_status"] == "PROVEN_STATIC_INVARIANT"
-    assert draft_item["evidence_lane"] == "DETERMINISTIC_STATIC"
-    assert draft_item["poe_level"] == 1
+    assert draft_item["epistemic_status"] == "PROVEN_RUNTIME"
+    assert draft_item["evidence_lane"] == "VERIFIED_EXPLOIT"
+    assert draft_item["poe_level"] == 3
     assert draft_item["lean4_quality_gate"]["passed"] is True
     assert draft_item["lean4_quality_gate"]["kernel_checked"] is True
 
     staged_payload = json.loads(Path(draft_item["json_path"]).read_text(encoding="utf-8"))
-    assert staged_payload["poc_verified_runtime"] is False
-    assert staged_payload["epistemic_status"] == "PROVEN_STATIC_INVARIANT"
-    assert staged_payload["poe_level"] == 1
+    assert staged_payload["poc_verified_runtime"] is True
+    assert staged_payload["epistemic_status"] == "PROVEN_RUNTIME"
+    assert staged_payload["poe_level"] == 3
     assert staged_payload["lean4_quality_gate"]["passed"] is True
 
     zip_path = Path(staged_payload["attachment_zip_path"])
     assert zip_path.is_file()
     with zipfile.ZipFile(zip_path, "r") as zf:
         meta = json.loads(zf.read("metadata.json").decode("utf-8"))
-    assert meta["epistemic_status"] == "PROVEN_STATIC_INVARIANT"
-    assert meta["poe_level"] == 1
-    assert meta["poc_verified_runtime"] is False
+    assert meta["epistemic_status"] == "PROVEN_RUNTIME"
+    assert meta["poe_level"] == 3
+    assert meta["poc_verified_runtime"] is True
     assert meta["lean4_quality_gate"]["passed"] is True
     assert meta["lean4_quality_gate"]["kernel_checked"] is True
 
@@ -375,7 +453,7 @@ def test_r2_post_ready_drafts_skips_legacy_noise_and_dedups_across_cycles(
         encoding="utf-8",
     )
     (repo_root / "real_bug.py").write_text(
-        "def login(tok):\n    return tok == 'bypass'\n",
+        "import subprocess\ndef run_login_hook(req):\n    user_hook = req.body.get('hook')\n    return subprocess.run(user_hook, shell=True)\n",
         encoding="utf-8",
     )
 
@@ -427,21 +505,31 @@ def test_r2_post_ready_drafts_skips_legacy_noise_and_dedups_across_cycles(
                 "draft_id": "d_real_1",
                 "program_handle": "acme",
                 "asset": "https://github.com/acme/app",
-                "file_location": "real_bug.py:2",
-                "weakness_cwe": "CWE-287",
+                "file_location": "real_bug.py:4",
+                "weakness_cwe": "CWE-78",
                 "severity_rating": "high",
-                "title": "Authentication bypass in login() via static bypass token",
-                "vulnerability_information": "real_bug.py accepts hardcoded 'bypass' token.",
-                "impact": "Full authentication bypass.",
+                "title": "OS Command Injection in run_login_hook() via attacker-controlled req.body.hook",
+                "vulnerability_information": "real_bug.py passes req.body.get('hook') directly into subprocess.run(user_hook, shell=True).",
+                "impact": "Remote code execution.",
                 "poc_verified": True,
+                "poc_verified_runtime": True,
+                "has_independent_runtime_oracle": True,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poe_level": 3,
                 "staged": True,
                 "status": "staged_ready",
-                "source_rule_id": "SEM-AUTH-001",
+                "source_rule_id": "SEM-CMD-001",
                 "detected_by": ["bandit", "semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
                 "structured_scope_id": 7001,
                 "weakness_id": 19,
-                "verification_backend": "static_local_check",
-                "verification_command": ["python3", "-m", "ast", "real_bug.py"],
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: command injection confirmed with req.body.hook",
+                "taint_path": "req.body.hook -> subprocess.run(user_hook, shell=True)",
+                "attacker_entry_point": "POST /login req.body.hook",
+                "trust_boundary": "HTTP request body -> shell command execution",
+                "sink_expression": "subprocess.run(user_hook, shell=True)",
             }
         ),
         encoding="utf-8",
@@ -478,7 +566,7 @@ def test_r2_post_ready_drafts_skips_legacy_noise_and_dedups_across_cycles(
     monkeypatch.setattr(HackerOneApiClient, "list_report_intents", lambda self, **kw: [])
     monkeypatch.setattr(HackerOneApiClient, "list_my_reports", lambda self, **kw: [])
     monkeypatch.setattr(HackerOneApiClient, "get_program_scope", lambda self, h: scopes)
-    monkeypatch.setattr(HackerOneApiClient, "list_program_weaknesses", lambda self, h, **kw: {"cwe-287": 19})
+    monkeypatch.setattr(HackerOneApiClient, "list_program_weaknesses", lambda self, h, **kw: {"cwe-287": 19, "cwe-89": 67})
     monkeypatch.setattr(HackerOneApiClient, "stage_draft_via_api", _fake_stage)
 
     srv = TerminatorMCPServer(db_path=str(tmp_path / "mcp.db"))
@@ -495,10 +583,10 @@ def test_r2_post_ready_drafts_skips_legacy_noise_and_dedups_across_cycles(
     assert res_c1["staged_count"] == 1
     assert res_c1["skipped_noise_count"] == 2
     assert len(staged_calls) == 1
-    # Verify epistemic honesty in Cycle 1 (python3 -m ast -> poe_level=1, PROVEN_STATIC_INVARIANT)
-    assert staged_calls[0].epistemic_status == "PROVEN_STATIC_INVARIANT"
-    assert staged_calls[0].poe_level == 1
-    assert staged_calls[0].poc_verified_runtime is False
+    # Verify R3 runtime-proven epistemic grading in Cycle 1
+    assert staged_calls[0].epistemic_status == "PROVEN_RUNTIME"
+    assert staged_calls[0].poe_level == 3
+    assert staged_calls[0].poc_verified_runtime is True
 
     # Cycle 2: Replace clean_cycle1.json with a completely rephrased title on the SAME file + program + CWE
     draft_c1_path.unlink()
@@ -508,19 +596,28 @@ def test_r2_post_ready_drafts_skips_legacy_noise_and_dedups_across_cycles(
                 "draft_id": "d_real_2_rephrased",
                 "program_handle": "acme",
                 "asset": "https://github.com/acme/app",
-                "file_location": "real_bug.py:2",
-                "weakness_cwe": "CWE-287",
+                "file_location": "real_bug.py:4",
+                "weakness_cwe": "CWE-78",
                 "severity_rating": "high",
-                "title": "Completely Rephrased Duplicate Title for login() Auth Bug",
-                "vulnerability_information": "Different wording describing the exact same bug in real_bug.py.",
-                "impact": "Full authentication bypass.",
+                "title": "Completely Rephrased Duplicate Title for run_login_hook() Shell Bug",
+                "vulnerability_information": "Different wording describing the exact same shell=True bug via req.body.hook in real_bug.py.",
+                "impact": "Remote code execution.",
                 "poc_verified": True,
+                "poc_verified_runtime": True,
+                "has_independent_runtime_oracle": True,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poe_level": 3,
                 "staged": True,
                 "status": "staged_ready",
-                "source_rule_id": "SEM-AUTH-001",
+                "source_rule_id": "SEM-CMD-001",
                 "detected_by": ["bandit", "semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
                 "structured_scope_id": 7001,
                 "weakness_id": 19,
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: shell injection reproduced",
+                "taint_path": "req.body.hook -> subprocess.run(user_hook, shell=True)",
             }
         ),
         encoding="utf-8",
@@ -551,7 +648,7 @@ def test_r6_r9_post_ready_drafts_honest_legacy_ticket_cap_and_lean4_archive_and_
     h1_dir = reports_root / "hackerone"
     h1_dir.mkdir(parents=True)
 
-    # 1. Legacy DB ticket with poc_verified_runtime=True in DB but NO bdata/runtime oracle -> capped at PoE 1
+    # 1. Legacy DB ticket with poc_verified_runtime=True in DB but NO bdata/runtime oracle -> capped at PoE 1 AND blocked!
     md_legacy = h1_dir / "legacy_ticket.md"
     md_legacy.write_text("# Legacy Auth Bug\n\nAuth check missing.\n\n## Impact\nBypass.\n", encoding="utf-8")
     store = HackerOneTicketStore(db_path=h1_dir / "hackerone_tickets.db")
@@ -578,6 +675,62 @@ def test_r6_r9_post_ready_drafts_honest_legacy_ticket_cap_and_lean4_archive_and_
         ),
         state="ready_to_submit",
         poc_verified_runtime=True,
+    )
+
+    # 1b. Runtime-verified DB ticket with untrusted taint + reproduced runtime PoC passes Lean 4 at PoE 3 / PROVEN_RUNTIME
+    md_z3 = h1_dir / "z3_ticket.md"
+    md_z3.write_text("# Runtime Verified SQLi Bug\n\nreq.query.id reaches cursor.execute unsanitized.\n\n## Impact\nSQL Injection.\n", encoding="utf-8")
+    bundle_z3 = h1_dir / "z3_ticket_bundle.json"
+    bundle_z3.write_text(
+        json.dumps(
+            {
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "has_independent_runtime_oracle": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "verification_meta": {"backend": "docker", "status": "runtime_verified"},
+                "poc_transcript": "HTTP/1.1 200 OK\nPASS: SQLi reproduced",
+                "file_path": "src/db_query.py",
+                "line_number": 14,
+                "weakness_id": 67,
+                "taint_path": "req.query.id -> cursor.execute(sql)",
+                "attacker_entry_point": "GET /users req.query.id",
+                "trust_boundary": "HTTP query parameter -> SQL execution",
+                "sink_expression": "cursor.execute(sql)",
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.upsert_draft(
+        HackerOneReportDraft(
+            draft_id="d_z3_pass",
+            fingerprint="fp_z3_pass",
+            program_handle="acme_cap",
+            submit_url="https://hackerone.com/acme_cap/reports/new",
+            title="Runtime Verified DB Ticket SQLi Bug",
+            weakness_cwe="CWE-89",
+            severity_rating="high",
+            asset_identifier="https://github.com/acme/cap",
+            evidence_lane="VERIFIED_EXPLOIT",
+            poe_level=3,
+            epistemic_status="PROVEN_RUNTIME",
+            poc_verified_runtime=True,
+            vulnerability_information=md_z3.read_text(encoding="utf-8"),
+            impact="SQL Injection.",
+            source_rule_id="SEM-SQLI-2",
+            source_scanner="bandit+semgrep",
+            scope_match_status="in_scope",
+            markdown_path=str(md_z3),
+            verification_backend="docker",
+            poc_transcript="HTTP/1.1 200 OK\nPASS: SQLi reproduced",
+            taint_path="req.query.id -> cursor.execute(sql)",
+            file_path="src/db_query.py",
+            line_number=14,
+        ),
+        state="ready_to_submit",
+        poc_verified_runtime=True,
+        bundle_path=str(bundle_z3),
     )
 
     # 2. Staged JSON with existing _verification.zip NOT referenced in body -> Lean 4 MUST block!
@@ -664,7 +817,7 @@ def test_r6_r9_post_ready_drafts_honest_legacy_ticket_cap_and_lean4_archive_and_
     monkeypatch.setattr(HackerOneApiClient, "list_report_intents", lambda self, **kw: [])
     monkeypatch.setattr(HackerOneApiClient, "list_my_reports", lambda self, **kw: [])
     monkeypatch.setattr(HackerOneApiClient, "get_program_scope", lambda self, h: scopes)
-    monkeypatch.setattr(HackerOneApiClient, "list_program_weaknesses", lambda self, h, **kw: {"cwe-287": 19})
+    monkeypatch.setattr(HackerOneApiClient, "list_program_weaknesses", lambda self, h, **kw: {"cwe-287": 19, "cwe-89": 67})
     monkeypatch.setattr(HackerOneApiClient, "stage_draft_via_api", _fake_stage)
 
     srv = TerminatorMCPServer(db_path=str(tmp_path / "cap_srv.db"))
@@ -677,18 +830,23 @@ def test_r6_r9_post_ready_drafts_honest_legacy_ticket_cap_and_lean4_archive_and_
             "enforce_lean4_gate": True,
         },
     )
-    # Only the corroborated legacy ticket passes Lean 4, and it MUST be capped at PoE 1 / PROVEN_STATIC_INVARIANT
+    # Only the runtime-verified ticket passes Lean 4 (PoE 3 / PROVEN_RUNTIME), while d_legacy_cap & d_unref_zip are blocked by Lean 4 and d_fake_poe2 is blocked by unsubstantiated single-detector filter!
     assert res["staged_count"] == 1
     assert res["skipped_lean4_count"] == 2
     assert len(staged_drafts) == 1
-    assert staged_drafts[0].draft_id == "d_legacy_cap"
-    assert staged_drafts[0].epistemic_status == "PROVEN_STATIC_INVARIANT"
-    assert staged_drafts[0].evidence_lane == "DETERMINISTIC_STATIC"
-    assert staged_drafts[0].poe_level == 1
-    assert staged_drafts[0].poc_verified_runtime is False
+    assert staged_drafts[0].draft_id == "d_z3_pass"
+    assert staged_drafts[0].epistemic_status == "PROVEN_RUNTIME"
+    assert staged_drafts[0].evidence_lane == "VERIFIED_EXPLOIT"
+    assert staged_drafts[0].poe_level == 3
+    assert staged_drafts[0].poc_verified_runtime is True
 
     lean4_blocked = [r for r in res["results"] if r.get("status") == "blocked_lean4_quality_gate"]
-    assert {r["draft_id"] for r in lean4_blocked} == {"d_unref_zip", "d_fake_poe2"}
+    assert {r["draft_id"] for r in lean4_blocked} == {"d_legacy_cap", "d_unref_zip"}
+    legacy_block = next(r for r in lean4_blocked if r["draft_id"] == "d_legacy_cap")
+    assert legacy_block["lean4_quality_gate"]["facts"]["claimed_poe_level"] == 1
+    assert legacy_block["lean4_quality_gate"]["facts"]["has_reproduced_runtime_poc"] is False
+    noise_blocked = [r for r in res["results"] if r.get("status") == "skipped_noise_finding"]
+    assert {r["draft_id"] for r in noise_blocked} == {"d_fake_poe2"}
 
 
 def test_run_sandbox_verification_defaults_to_true_and_stays_epistemically_honest(
@@ -710,7 +868,7 @@ def test_run_sandbox_verification_defaults_to_true_and_stays_epistemically_hones
     monkeypatch.setattr(bb, "RFCHUNT_ROOT", tmp_path)
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
-    (repo / "src" / "vuln.py").write_text("def f(x):\n    return eval(x)\n", encoding="utf-8")
+    (repo / "src" / "vuln.py").write_text("def f(req):\n    x = req.body.get('expr')\n    return eval(x)\n", encoding="utf-8")
     elig = _seed_elig(tmp_path, "acme_sbx")
 
     staged_out = tmp_path / "out" / "draft.json"
@@ -721,7 +879,7 @@ def test_run_sandbox_verification_defaults_to_true_and_stays_epistemically_hones
         severity_rating="High",
         title="Code injection via eval() in f()",
         vulnerability_information=(
-            "Passing untrusted user-controlled input directly into Python eval(x) inside src/vuln.py:2 "
+            "Passing untrusted user-controlled input directly into Python eval(x) inside src/vuln.py:3 "
             "allows arbitrary code execution across the untrusted API boundary."
         ),
         impact="Remote code execution.",
@@ -731,14 +889,43 @@ def test_run_sandbox_verification_defaults_to_true_and_stays_epistemically_hones
         tickets_db_path=str(tmp_path / "out" / "tickets.db"),
         repo_path=str(repo),
         file_path="src/vuln.py",
-        line_number=2,
+        line_number=3,
     )
-    assert res["status"] == "staged_ready"
+    # Defensive AST/static verification must NEVER overclaim PROVEN_RUNTIME / poe_level=3, and R3 blocks staging without runtime PoC
+    assert res["status"] == "blocked_quality_gate"
+    assert res["staged"] is False
+    assert res["r3_rejection_code"] == "blocked_missing_runtime_poc"
+    assert res["r3_gate"]["has_reproduced_runtime_poc"] is False
+
+    # With reproduced runtime PoC + untrusted taint, validate_and_stage_hackerone_draft stages cleanly at poe_level=3
+    res_rt = bb.validate_and_stage_hackerone_draft(
+        program_handle="acme_sbx",
+        asset="https://github.com/acme/sbx",
+        weakness_cwe="CWE-94",
+        severity_rating="High",
+        title="Code injection via eval() in f()",
+        vulnerability_information=(
+            "Passing untrusted req.body.expr input directly into Python eval(x) inside src/vuln.py:3 "
+            "allows arbitrary code execution across the untrusted API boundary."
+        ),
+        impact="Remote code execution.",
+        poc_verified=True,
+        poc_verified_runtime=True,
+        verification_backend="docker",
+        poc_transcript="HTTP/1.1 200 OK\nuid=0(root)\nPASS: eval RCE reproduced",
+        taint_path="req.body.expr -> eval(x)",
+        out_path=str(staged_out),
+        eligibility_db_path=str(elig),
+        tickets_db_path=str(tmp_path / "out" / "tickets.db"),
+        repo_path=str(repo),
+        file_path="src/vuln.py",
+        line_number=3,
+    )
+    assert res_rt["status"] == "staged_ready"
     staged_payload = json.loads(staged_out.read_text(encoding="utf-8"))
-    # Defensive AST/static verification must NEVER overclaim PROVEN_RUNTIME / poe_level=3
-    assert staged_payload["epistemic_status"] == "PROVEN_STATIC_INVARIANT"
-    assert staged_payload["poe_level"] == 1
-    assert staged_payload["poc_verified_runtime"] is False
+    assert staged_payload["epistemic_status"] == "PROVEN_RUNTIME"
+    assert staged_payload["poe_level"] == 3
+    assert staged_payload["poc_verified_runtime"] is True
 
 
 def test_rule_field_extraction_and_colocation_corroboration(
@@ -807,8 +994,15 @@ def test_rule_field_extraction_and_colocation_corroboration(
                 "cwe": "CWE-78",
                 "severity": "high",
                 "detected_by": ["semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "has_independent_runtime_oracle": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: subprocess shell injection reproduced",
+                "taint_path": "req.body.cmd -> subprocess.run(user_cmd, shell=True)",
                 "title": "OS Command Injection in run_task via shell=True",
-                "description": "User input reaches subprocess.run with shell=True.",
+                "description": "Untrusted req.body.cmd reaches subprocess.run with shell=True.",
                 "github_url": "https://github.com/acme/coloc",
             },
             {
@@ -818,8 +1012,15 @@ def test_rule_field_extraction_and_colocation_corroboration(
                 "cwe": "CWE-78",
                 "severity": "high",
                 "detected_by": ["bandit"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "has_independent_runtime_oracle": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: subprocess shell injection reproduced",
+                "taint_path": "req.body.cmd -> subprocess.run(user_cmd, shell=True)",
                 "title": "Subprocess call with shell=True in run_task",
-                "description": "Bandit B602 shell=True sink.",
+                "description": "Bandit B602 shell=True sink from req.body.cmd.",
                 "github_url": "https://github.com/acme/coloc",
             },
             # Distant single-engine finding (line 72 -> bucket 14) must NOT be corroborated

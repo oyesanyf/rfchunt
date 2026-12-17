@@ -214,10 +214,35 @@ def test_bounty_audit_pipeline_profile_separation_and_harness2_reflection(tmp_pa
             "file_path": "app.py",
             "line_start": 1,
             "evidence": f"evidence for {sev}",
-            "epistemic_status": EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
-            "independent_oracles": ["ast_invariant"],
-            "evidence_lane": "DETERMINISTIC_STATIC",
-            "poe_level": 2,
+            "epistemic_status": (
+                EpistemicStatus.PROVEN_RUNTIME.value
+                if sev in ("HIGH", "CRITICAL")
+                else EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+            ),
+            "independent_oracles": (
+                ["ast_invariant", "linux_poc_runner"]
+                if sev in ("HIGH", "CRITICAL")
+                else ["ast_invariant"]
+            ),
+            "evidence_lane": (
+                "VERIFIED_EXPLOIT"
+                if sev in ("HIGH", "CRITICAL")
+                else "DETERMINISTIC_STATIC"
+            ),
+            "poe_level": 3 if sev in ("HIGH", "CRITICAL") else 2,
+            **(
+                {
+                    "poc_verified_runtime": True,
+                    "verification_backend": "linux_poc_runner",
+                    "poc_transcript": f"exit_code=0 stdout='RFCHUNT_PROVEN_{sev}_OK'",
+                    "taint_path": "req.query['input'] -> handle(x) -> authz sink",
+                    "attacker_entry_point": "req.query['input']",
+                    "trust_boundary": "untrusted HTTP query -> handle(x)",
+                    "sink_expression": "handle(x)",
+                }
+                if sev in ("HIGH", "CRITICAL")
+                else {}
+            ),
             "program_handle": "vercel",
         }
         for sev in ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")

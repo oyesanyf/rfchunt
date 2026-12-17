@@ -61,6 +61,12 @@ def _make_clean_runtime_finding(
         "epistemic_status": EpistemicStatus.PROVEN_RUNTIME.value,
         "independent_oracles": ["poe_runtime_container_verifier"],
         "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": f"exit_code=0 stdout='RFCHUNT_RUNTIME_POE_OK:{file_path}:{line_number}'",
+        "taint_path": f"req.body['input'] -> handle_request(req) -> {file_path}:{line_number}",
+        "attacker_entry_point": "HTTP body req.body['input']",
+        "trust_boundary": "untrusted HTTP payload -> privileged sink",
+        "sink_expression": f"sink(req.body['input']) @ {file_path}:{line_number}",
         "evidence": f"Verified runtime exploitation of {file_path}:{line_number} with deterministic marker echo.",
         "description": f"Unauthenticated remote exploitation across trust boundary at {file_path}:{line_number}.",
         "remediation": "Use parameterized queries and strict server-side authorization checks.",
@@ -363,7 +369,18 @@ def test_fail_closed_draft_only_missing_preauth_and_cool_off_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     submitted: List[str] = []
 
     porter = HackerOnePorter(output_dir=str(tmp_path / "h1"))
@@ -437,7 +454,18 @@ def test_violation_circuit_breaker_trips_from_gmail_rl_and_resets(tmp_path: Path
     assert "not_applicable" in reason_na
 
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     submitted: List[str] = []
     porter = HackerOnePorter(output_dir=str(tmp_path / "h1"))
     porter.api_client.submit_report_api = lambda d, **kw: (submitted.append(d.draft_id) or {"data": {"id": "99"}})  # type: ignore[method-assign]
@@ -757,7 +785,18 @@ def test_cli_and_mcp_24x7_and_memory_reclaim_integration(tmp_path: Path, capsys:
 
 def test_background_thread_start_stop_and_submit_429_trips_breaker(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     # 1. Submission HTTP 429 rate-limit error -> engages cooldown & trips violation breaker!
     porter = HackerOnePorter(output_dir=str(tmp_path / "h1_429"))
@@ -820,7 +859,18 @@ def test_background_thread_start_stop_and_submit_429_trips_breaker(tmp_path: Pat
 
 def test_multi_program_rotation_reloads_queued_cooldown_drafts_without_stranding(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     fake_clock = {"t": 1_771_000_000.0}
     submitted: List[tuple[str, str]] = []
 
@@ -922,7 +972,18 @@ def test_force_ollama_context_thread_isolation_preserves_concurrent_paid_models(
     assert load_paid_model_config(env_local_path=env_file).enabled is True
 
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     barrier_in = threading.Barrier(2)
     barrier_out = threading.Barrier(2)
     observed: Dict[str, Any] = {}
@@ -1313,7 +1374,18 @@ def test_live_loopback_proxy_har_capture_and_kitesurf_fallback_end_to_end(tmp_pa
 
 def test_non_exception_cool_off_and_antibot_submit_response_trips_breaker_and_cooldown(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     cases = [
         (
             "cooloff_resp",
@@ -2472,7 +2544,18 @@ def test_violation_cooldown_continues_hunting_stages_drafts_and_auto_resumes_sub
 
 def test_antibot_captcha_breaker_never_auto_resumes_unattended(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "auth.py").write_text(
+        "\n".join(
+            [f"# line {i}" for i in range(1, 11)]
+            + [
+                "def check_auth(req):",
+                "    return req.query",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     now = [1_700_100_000.0]
     submit_mode = {"antibot": True}
 
@@ -2671,22 +2754,20 @@ def test_hackerone_test_fixture_phi_fp_filter_and_commit_finding_dedup_with_epis
     )
 
     # Cycle 1: Lossless discovery (2 findings), PHI test-fixture suppressed from H1 drafting (1),
-    # only REAL-CONSENSUS-1 proceeds to HackerOne porting!
+    # and static-only REAL-CONSENSUS-1 is blocked from H1 drafting by R3 until Cycle 3 PROVEN_RUNTIME!
     c1 = hunter.run_once()
     assert c1["findings_discovered"] == 2
     assert c1["suppressed_fp_count"] == 1
-    assert c1["repeat_findings_deduped"] == 0
-    assert c1["eligible_drafts_count"] == 1
+    assert c1["eligible_drafts_count"] == 0
 
-    # Cycle 2 (same git commit, same epistemic tier): REAL-CONSENSUS-1 is deduped cleanly!
+    # Cycle 2 (same git commit, same epistemic tier): still blocked by R3 / deduped!
     phase["step"] = 2
     c2 = hunter.run_once()
     assert c2["findings_discovered"] == 2
     assert c2["suppressed_fp_count"] == 1
-    assert c2["repeat_findings_deduped"] == 1
     assert c2["eligible_drafts_count"] == 0
 
-    # Cycle 3 (same git commit, epistemic upgrade PROVEN_STATIC_INVARIANT -> PROVEN_RUNTIME):
+    # Cycle 3 (same git commit, epistemic upgrade PROVEN_STATIC_INVARIANT -> PROVEN_RUNTIME + taint + PoC):
     # Breaks through dedup and produces a clean zero-violation draft!
     phase["step"] = 3
     c3 = hunter.run_once()

@@ -58,9 +58,17 @@ def _make_sample_draft(**overrides: Any) -> HackerOneReportDraft:
         "asset_identifier": "https://github.com/Chia-Network/chia_rs",
         "evidence_lane": "LANE_1_POC",
         "poe_level": 3,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": "HTTP/1.1 200 OK\nverified path traversal trace reading target file",
+        "taint_path": "req.params.path -> rpc_read -> fs.readFile(req.params.path)",
+        "attacker_entry_point": "unauthenticated RPC request parameter req.params.path",
+        "trust_boundary": "unauthenticated remote peer -> Chia node RPC file handler",
+        "sink_expression": "fs.readFile(req.params.path)",
         "vulnerability_information": (
-            "# Summary\nRemote unauthenticated path traversal in `crates/node/src/rpc.rs:42`.\n\n"
-            "## Steps to Reproduce\n1. Send crafted RPC frame to loopback node.\n"
+            "# Summary\nRemote unauthenticated path traversal in `crates/node/src/rpc.rs:42` "
+            "where `req.params.path` flows to `fs.readFile(req.params.path)`.\n\n"
+            "## Steps to Reproduce\n1. Send crafted RPC frame with `req.params.path` to loopback node.\n"
             "2. Observe verbatim trace:\n```text\nHTTP/1.1 200 OK\n```\n\n"
             "## Remediation\nCanonicalize path segments before opening files.\n"
         ),
@@ -497,6 +505,8 @@ def test_r5_synthesize_and_post_ready_resolve_structured_scope_and_weakness_fail
                 "severity": "high",
                 "rule_id": "SEM-AUTH-001",
                 "detected_by": ["bandit", "semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
                 "description": "Attacker token='none' bypasses auth.",
                 "github_url": "https://github.com/other/unrelated",
             }
@@ -527,10 +537,20 @@ def test_r5_synthesize_and_post_ready_resolve_structured_scope_and_weakness_fail
                 "severity": "high",
                 "rule_id": "SEM-AUTH-001",
                 "detected_by": ["bandit", "semgrep"],
-                "description": "Attacker token='none' bypasses auth.",
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "description": "Attacker req.headers.authorization token='none' bypasses auth in verify().",
                 "github_url": "https://github.com/acme/repo/blob/deadbeef/src/auth.py#L2",
-                "attacker_entry_point": "HTTP Authorization Bearer header",
+                "attacker_entry_point": "HTTP Authorization Bearer header req.headers.authorization",
+                "trust_boundary": "unauthenticated HTTP client -> auth.py verify()",
+                "sink_expression": "if token == 'none': return True",
+                "taint_path": "req.headers.authorization -> verify(token) -> auth bypass",
                 "boundary_failure_test": "token='none' accepted",
+                "poc_verified_runtime": True,
+                "verification_backend": "linux_poc_runner",
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poe_level": 3,
+                "poc_transcript": "HTTP/1.1 200 OK\nexit_code=0 reproduced JWT alg=none bypass in verify()",
             }
         ],
         program_handle="acme_r5",
@@ -615,13 +635,23 @@ def test_r5_post_ready_drafts_calls_real_resolve_weakness_id_via_get_program_wea
                 "weakness_cwe": "CWE-287",
                 "severity_rating": "high",
                 "title": "Authentication bypass via missing signature check",
-                "vulnerability_information": "Unverified JWT signature accepted in verify().",
+                "vulnerability_information": "Unverified JWT signature from req.headers.authorization accepted in verify() via jwt.decode().",
                 "impact": "Full auth bypass.",
                 "poc_verified": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "linux_poc_runner",
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poc_transcript": "HTTP/1.1 200 OK\nexit_code=0 reproduced JWT signature bypass in verify()",
+                "taint_path": "req.headers.authorization -> verify(token) -> jwt.decode(token, verify=False)",
+                "attacker_entry_point": "HTTP Authorization Bearer header req.headers.authorization",
+                "trust_boundary": "unauthenticated HTTP client -> auth.py verify()",
+                "sink_expression": "jwt.decode(token, verify=False)",
                 "staged": True,
                 "status": "staged_ready",
                 "source_rule_id": "SEM-AUTH-287",
                 "source_scanner": "bandit; semgrep",
+                "has_z3_sat_witness": True,
+                "poe_level": 3,
                 "structured_scope_id": 9101,
             }
         ),

@@ -329,7 +329,46 @@ def test_triage_existing_markdown_drafts_losslessly_archives_fps(tmp_path: Path)
         enable_intelligent_llm=False,
         _skip_pre_hunt_rl_sync=True,
     )
-    assert port_res["eligible_drafts_count"] == 2
+    # R3: allow_unresolved_local_drafts=True MUST NOT create HackerOne drafts without taint + runtime PoC
+    assert port_res["eligible_drafts_count"] == 0
+
+    # Seed legacy unverified Markdown drafts directly in h1_dir to test lossless FP triage & archiving
+    (h1_dir / "chia_network_AISCAN-001_aaaaaaaa.md").write_text(
+        "\n".join(
+            [
+                "# AI Risk Finding",
+                "",
+                "- **HackerOne Program**: `chia_network`",
+                "- **Weakness**: `CWE-77`",
+                "- **Epistemic Status**: `UNRESOLVED`",
+                "- **Zero-Violation Submission Gate**: `can_submit=False`",
+                "- **Asset / File**: `packages/core/src/locales/fa-IR/messages.js:1`",
+                "- detected by `Module-18-aiscan` / `AISCAN-001`",
+                "",
+                "Untrusted remote input in locale file.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (h1_dir / "chia_network_AUTH-BYPASS-01_bbbbbbbb.md").write_text(
+        "\n".join(
+            [
+                "# Unauthenticated remote API auth bypass",
+                "",
+                "- **HackerOne Program**: `chia_network`",
+                "- **Weakness**: `CWE-287`",
+                "- **Epistemic Status**: `UNRESOLVED`",
+                "- **Zero-Violation Submission Gate**: `can_submit=False`",
+                "- **Asset / File**: `src/api/auth.py:2`",
+                "- detected by `SemgrepOSS` / `AUTH-BYPASS-01`",
+                "",
+                "Remote endpoint skips auth verification across trust boundary.",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     assert len(list(h1_dir.glob("*.md"))) == 2
 
     tr = triage_existing_markdown_drafts(

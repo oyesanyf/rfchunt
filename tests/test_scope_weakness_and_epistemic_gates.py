@@ -336,12 +336,20 @@ def test_create_report_intent_and_stage_draft_via_api_fail_closed_scope_gate(
             weakness_cwe="CWE-78",
             severity_rating="high",
             asset_identifier="https://github.com/anthropics/claude-code-action",
-            evidence_lane="DETERMINISTIC_STATIC",
-            poe_level=2,
-            epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+            evidence_lane="VERIFIED_EXPLOIT",
+            poe_level=3,
+            epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
+            poc_verified_runtime=True,
+            verification_backend="linux_poc_runner",
+            poc_transcript="Reproduced runtime execution: exit_code=0 stdout='RFCHUNT_RCE_VERIFIED'",
+            taint_path="github.event.pull_request.title -> action runner -> subprocess.run(user_cmd, shell=True)",
+            attacker_entry_point="github.event.pull_request.title",
+            trust_boundary="untrusted PR payload -> GitHub Actions runner process",
+            sink_expression="subprocess.run(user_cmd, shell=True)",
             vulnerability_information=(
-                "## Executive Summary\nUntrusted workflow input reaches shell command execution.\n\n"
-                "## Steps to Reproduce (PoC)\n1. Pass unsanitized input to action runner.\n\n"
+                "## Executive Summary\nUntrusted workflow input `github.event.pull_request.title` reaches `subprocess.run(user_cmd, shell=True)`.\n\n"
+                "## Steps to Reproduce (PoC)\n1. Pass unsanitized `github.event.pull_request.title` to action runner.\n"
+                "2. Observe runtime output:\n```text\nexit_code=0 stdout='RFCHUNT_RCE_VERIFIED'\n```\n\n"
                 "## Impact\nArbitrary command execution in CI runner.\n\n"
                 "## Recommended Fix\nUse parameterized process arguments with shell=False.\n"
             ),
@@ -355,6 +363,23 @@ def test_create_report_intent_and_stage_draft_via_api_fail_closed_scope_gate(
     # 2. Medium severity is blocked BEFORE any API call
     med_res = cli.stage_draft_via_api(_make_draft(severity_rating="medium"), dry_run=False)
     assert med_res["status"] == "blocked_below_hackerone_high_critical_floor"
+    assert calls == []
+
+    # 2b. Static-only poe_level=2 without reproduced runtime PoC fails closed BEFORE any API call
+    static_res = cli.stage_draft_via_api(
+        _make_draft(
+            evidence_lane="DETERMINISTIC_STATIC",
+            poe_level=2,
+            epistemic_status=EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+            poc_verified_runtime=False,
+            verification_backend="static_local_check",
+            poc_transcript="",
+        ),
+        dry_run=False,
+    )
+    assert static_res["status"] == "blocked_missing_runtime_poc"
+    assert static_res["staged"] is False
+    assert static_res["auto_submitted"] is False
     assert calls == []
 
     # 3. Ineligible asset (modelcontextprotocol) fails closed without calling POST /report_intents

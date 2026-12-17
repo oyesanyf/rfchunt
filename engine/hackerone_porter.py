@@ -72,6 +72,7 @@ from engine.epistemic_state import (
     attach_epistemic_metadata,
     has_flaky_reproduction,
 )
+from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 
 HACKERONE_BASE_URL = "https://hackerone.com"
 HACKERONE_API_BASE_URL = "https://api.hackerone.com/v1"
@@ -1431,6 +1432,16 @@ class HackerOneReportDraft:
     duplicate_check_status: str = ""
     ai_disclosure_included: bool = False
     markdown_path: str = ""
+    verification_backend: str = ""
+    poc_transcript: str = ""
+    taint_slice: Optional[Any] = None
+    taint_path: str = ""
+    attacker_entry_point: str = ""
+    trust_boundary: str = ""
+    sink_expression: str = ""
+    repo_path: str = ""
+    file_path: str = ""
+    line_number: int = 0
     created_at: str = field(default_factory=_utc_now_iso)
     submission_eligible: bool = False
     submission_violation_count: int = 0
@@ -1813,6 +1824,8 @@ def filter_eligible_findings(
     strict_epistemic: bool = True,
     enforce_signal_filter: bool = True,
     allow_unresolved_local_drafts: bool = False,
+    repo_path: Optional[Union[str, Path]] = None,
+    require_taint_and_runtime_poc: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Strict HackerOne Code-of-Conduct Anti-Slop, 4-State Epistemic & Signal Protection Gate:
@@ -1969,6 +1982,43 @@ def filter_eligible_findings(
             )
             if excl_reason:
                 rejected.append({"rule_id": raw.get("rule_id"), "reason": excl_reason})
+                continue
+
+        # 4b. R3 End-to-End Untrusted-Input Taint & Reproduced Runtime PoC Gate
+        #     (applies unconditionally, even when allow_unresolved_local_drafts=True)
+        if require_taint_and_runtime_poc:
+            r3_probe = {
+                **raw,
+                "evidence_lane": lane,
+                "epistemic_status": resolved_epistemic,
+            }
+            r3_res = evaluate_taint_and_runtime_poc_gate(
+                r3_probe,
+                repo_path=repo_path if repo_path is not None else raw.get("repo_path"),
+                file_path=file_loc,
+                line_number=int(raw.get("line_number") or raw.get("line") or 0),
+                verification_meta=(
+                    raw.get("verification_meta")
+                    if isinstance(raw.get("verification_meta"), dict)
+                    else None
+                ),
+                poc_transcript=str(
+                    raw.get("poc_transcript")
+                    or raw.get("runtime_transcript")
+                    or raw.get("verification_transcript")
+                    or raw.get("poc_output")
+                    or ""
+                ),
+            )
+            if not r3_res["passed"]:
+                rejected.append(
+                    {
+                        "rule_id": raw.get("rule_id"),
+                        "reason": r3_res["rejection_code"],
+                        "r3_reason": r3_res["reason"],
+                        "r3_gate": r3_res,
+                    }
+                )
                 continue
 
         # 5. Local SHA-256 deduplication ledger
@@ -2312,6 +2362,35 @@ def build_hackerone_report_draft(
     except Exception:
         pass
 
+    verif_meta_f = finding.get("verification_meta") if isinstance(finding.get("verification_meta"), dict) else {}
+    ev_rp = (ev_dict or {}).get("runtime_poc") if isinstance((ev_dict or {}).get("runtime_poc"), dict) else {}
+    eff_verif_backend = str(
+        finding.get("verification_backend")
+        or verif_meta_f.get("backend")
+        or (ev_dict or {}).get("verification_backend")
+        or ""
+    ).strip()
+    eff_poc_tx = _scrub_secrets_and_phi(
+        str(
+            finding.get("poc_transcript")
+            or finding.get("runtime_transcript")
+            or finding.get("verification_transcript")
+            or finding.get("poc_output")
+            or verif_meta_f.get("poc_transcript")
+            or verif_meta_f.get("transcript")
+            or ""
+        )
+    )
+    eff_poc_rt = bool(
+        finding.get("poc_verified_runtime")
+        or ev_rp.get("poc_verified_runtime")
+        or (is_runtime_proven and bool(eff_poc_tx.strip()))
+    )
+    eff_taint_slice = finding.get("taint_slice")
+    eff_taint_path = str(finding.get("taint_path") or "").strip()
+    eff_sink_expr = str(finding.get("sink_expression") or finding.get("sink") or "").strip()
+    eff_repo_path = str(repo_path) if repo_path else str(finding.get("repo_path") or "").strip()
+
     return HackerOneReportDraft(
         draft_id=draft_id,
         fingerprint=fp,
@@ -2329,8 +2408,19 @@ def build_hackerone_report_draft(
         source_scanner=scanner,
         epistemic_status=epistemic_status,
         draft_only_cool_off=bool(cool_off_mode or is_cool_off_env_enabled()),
+        poc_verified_runtime=eff_poc_rt,
         scope_match_status=scope_status,
         ai_disclosure_included=eff_ai_disclosure,
+        verification_backend=eff_verif_backend,
+        poc_transcript=eff_poc_tx,
+        taint_slice=eff_taint_slice,
+        taint_path=eff_taint_path,
+        attacker_entry_point=entry_pt,
+        trust_boundary=trust_bnd,
+        sink_expression=eff_sink_expr,
+        repo_path=eff_repo_path,
+        file_path=file_path,
+        line_number=line_num,
     )
 
 
@@ -4049,6 +4139,18 @@ class HackerOneApiClient:
             raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
         return self._request_json(f"hackers/report_intents/{clean_id}")
 
+    @staticmethod
+    def _is_valid_r3_gate_result(r3_gate_result: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(r3_gate_result, dict):
+            return False
+        return (
+            r3_gate_result.get("passed") is True
+            and r3_gate_result.get("has_untrusted_taint_reachability") is True
+            and r3_gate_result.get("has_reproduced_runtime_poc") is True
+            and not bool(r3_gate_result.get("uses_hardcoded_constant_only"))
+            and not bool(r3_gate_result.get("is_raw_escalation_narrative"))
+        )
+
     def create_report_intent(
         self,
         team_handle: str,
@@ -4059,17 +4161,21 @@ class HackerOneApiClient:
         weakness_id: Optional[int] = None,
         structured_scope_id: Optional[int] = None,
         require_eligible_scope: bool = True,
+        r3_gate_result: Optional[Dict[str, Any]] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
         Creates a new server-side HackerOne Draft (`POST /v1/hackers/report_intents`).
         Includes required `description` (and optional `title`/`severity_rating`/IDs) per
         HackerOne Hacker API v1 schema. Fails closed when `require_eligible_scope` is True
-        and `structured_scope_id` is missing. Never submits a live report to triage.
+        and `structured_scope_id` is missing, and fails closed in live mode (`dry_run=False`)
+        without passing R3 verification metadata. Never submits a live report to triage.
         """
         clean_handle = validate_hackerone_handle(team_handle)
         if require_eligible_scope and not structured_scope_id:
             raise ValueError("fail_closed_missing_structured_scope_id")
+        if not dry_run and not self._is_valid_r3_gate_result(r3_gate_result):
+            raise ValueError("fail_closed_r3_taint_and_poc_required")
         attrs: Dict[str, Any] = {
             "team_handle": clean_handle,
             "description": (
@@ -4113,15 +4219,19 @@ class HackerOneApiClient:
         weakness_id: Optional[int] = None,
         structured_scope_id: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        r3_gate_result: Optional[Dict[str, Any]] = None,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
         Updates an existing server-side HackerOne Draft (`PATCH /v1/hackers/report_intents/{id}`).
+        Fails closed in live mode (`dry_run=False`) without passing R3 verification metadata.
         Never submits a live report to triage.
         """
         clean_id = str(intent_id or "").strip()
         if not clean_id.isdigit():
             raise ValueError(f"Invalid HackerOne report intent ID: {intent_id!r}")
+        if not dry_run and not self._is_valid_r3_gate_result(r3_gate_result):
+            raise ValueError("fail_closed_r3_taint_and_poc_required")
         attrs: Dict[str, Any] = {}
         if title is not None:
             attrs["title"] = str(title)
@@ -4230,6 +4340,24 @@ class HackerOneApiClient:
                 "auto_submitted": False,
                 "program_handle": clean_handle,
                 "draft_id": draft.draft_id,
+            }
+
+        r3_res = evaluate_taint_and_runtime_poc_gate(
+            draft,
+            repo_path=draft.repo_path or None,
+            file_path=draft.file_path,
+            line_number=draft.line_number,
+            poc_transcript=draft.poc_transcript,
+        )
+        if not r3_res["passed"]:
+            return {
+                "status": r3_res["rejection_code"],
+                "staged": False,
+                "auto_submitted": False,
+                "program_handle": clean_handle,
+                "draft_id": draft.draft_id,
+                "reason": r3_res["reason"],
+                "r3_gate": r3_res,
             }
 
         from engine.draft_qa_checker import audit_draft_text
@@ -4365,6 +4493,7 @@ class HackerOneApiClient:
             severity_rating=sev_norm,
             weakness_id=weakness_id,
             structured_scope_id=scope_id,
+            r3_gate_result=r3_res,
             dry_run=False,
         )
         created_data = created.get("data") if isinstance(created.get("data"), dict) else created
@@ -4380,6 +4509,7 @@ class HackerOneApiClient:
                 severity_rating=sev_norm,
                 weakness_id=weakness_id,
                 structured_scope_id=scope_id,
+                r3_gate_result=r3_res,
                 dry_run=False,
             )
         except urllib.error.HTTPError:
@@ -5092,6 +5222,44 @@ class HackerOneComputerUsePorter:
                 "Stage draft and click Submit Report manually in the browser."
             )
 
+        r3_passed_drafts: List[HackerOneReportDraft] = []
+        r3_rejected_drafts: List[Dict[str, Any]] = []
+        for d in drafts:
+            r3_res = evaluate_taint_and_runtime_poc_gate(
+                d,
+                repo_path=d.repo_path or None,
+                file_path=d.file_path,
+                line_number=d.line_number,
+                poc_transcript=d.poc_transcript,
+            )
+            if r3_res["passed"]:
+                r3_passed_drafts.append(d)
+            else:
+                r3_rejected_drafts.append(
+                    {
+                        "draft_id": d.draft_id,
+                        "status": r3_res["rejection_code"],
+                        "reason": r3_res["reason"],
+                    }
+                )
+        if drafts and not r3_passed_drafts:
+            return {
+                "status": r3_rejected_drafts[0]["status"],
+                "dry_run": bool(dry_run),
+                "cool_off_mode": eff_cool_off,
+                "save_draft_on_site": bool(save_draft_on_site),
+                "submit_if_no_violations": bool(submit_if_no_violations),
+                "final_submit_blocked_for_hitl": True,
+                "submission_hard_blocked": True,
+                "auto_submitted": False,
+                "campaign": campaign.to_dict(),
+                "rejected_r3_drafts": r3_rejected_drafts,
+                "drafts_prefilled": 0,
+                "site_drafts_saved": 0,
+                "submitted_via_browser_count": 0,
+            }
+        drafts = r3_passed_drafts
+
         if dry_run:
             dry_gates = {
                 d.draft_id: evaluate_hackerone_submission_violations(
@@ -5473,9 +5641,42 @@ class HackerOneComputerUsePorter:
                 "spec": None,
             }
 
+        r3_passed_cdp: List[HackerOneReportDraft] = []
+        r3_rejected_cdp: List[Dict[str, Any]] = []
+        for d in drafts:
+            r3_res = evaluate_taint_and_runtime_poc_gate(
+                d,
+                repo_path=d.repo_path or None,
+                file_path=d.file_path,
+                line_number=d.line_number,
+                poc_transcript=d.poc_transcript,
+            )
+            if r3_res["passed"]:
+                r3_passed_cdp.append(d)
+            else:
+                r3_rejected_cdp.append(
+                    {
+                        "draft_id": d.draft_id,
+                        "status": r3_res["rejection_code"],
+                        "reason": r3_res["reason"],
+                    }
+                )
+        if not r3_passed_cdp:
+            return {
+                "status": r3_rejected_cdp[0]["status"],
+                "staged": False,
+                "auto_submitted": False,
+                "final_submit_blocked_for_hitl": True,
+                "auto_submit_forbidden": True,
+                "captcha_bypass_forbidden": True,
+                "campaign": campaign.to_dict(),
+                "rejected_r3_drafts": r3_rejected_cdp,
+                "spec": None,
+            }
+
         spec = self.build_hugos_browser_cdp_draft_spec(
             campaign,
-            drafts[0],
+            r3_passed_cdp[0],
             cdp_url=cdp_url,
             modelfusion_cli=modelfusion_cli,
         )
@@ -5541,6 +5742,24 @@ class HackerOneComputerUsePorter:
             "captcha_bypass_forbidden": True,
             "auto_submitted": False,
         }
+
+        r3_res = evaluate_taint_and_runtime_poc_gate(
+            draft,
+            repo_path=draft.repo_path or None,
+            file_path=draft.file_path,
+            line_number=draft.line_number,
+            poc_transcript=draft.poc_transcript,
+        )
+        if not r3_res["passed"]:
+            return {
+                **base_meta,
+                "status": r3_res["rejection_code"],
+                "staged": False,
+                "dry_run": bool(dry_run),
+                "reason": r3_res["reason"],
+                "r3_gate": r3_res,
+                "filled_fields": [],
+            }
 
         if dry_run:
             return {
@@ -7210,6 +7429,8 @@ class HackerOnePorter:
             strict_epistemic=strict_epistemic,
             enforce_signal_filter=enforce_signal_filter,
             allow_unresolved_local_drafts=allow_unresolved_local_drafts,
+            repo_path=repo_path,
+            require_taint_and_runtime_poc=True,
         )
 
         # 4-layer SQLite duplicate-draft guard (exact fp, file+rule, file+CWE, title/code-anchor vs existing H1 drafts)
@@ -7441,7 +7662,7 @@ class HackerOnePorter:
                 draft.stride_category = str(sv.get("stride_category") or "")
                 draft.stride_boundary_verdict = str(sv.get("verdict") or "")
                 draft.required_runtime = str(rp.get("required_runtime") or "")
-                draft.poc_verified_runtime = bool(rp.get("poc_verified_runtime"))
+                draft.poc_verified_runtime = bool(rp.get("poc_verified_runtime")) or bool(draft.poc_verified_runtime)
                 draft.recommended_route = str(ev_dict.get("recommended_route") or "")
                 target_boundary = str(sv.get("target_boundary") or "")
                 dup_status = str(dr.get("status") or "")
@@ -7455,6 +7676,30 @@ class HackerOnePorter:
                     ticket_state = "ready_to_submit"
             elif draft.epistemic_status == EpistemicStatus.UNRESOLVED.value:
                 ticket_state = "needs_live_poc"
+
+            # Defense-in-depth R3 check before creating any local .md, bundle JSON, or ticket
+            r3_draft_res = evaluate_taint_and_runtime_poc_gate(
+                draft,
+                repo_path=repo_path or draft.repo_path or None,
+                file_path=draft.file_path or str(f_item.get("file_path") or f_item.get("file") or ""),
+                line_number=draft.line_number or int(f_item.get("line_number") or f_item.get("line") or 0),
+                verification_meta=(
+                    f_item.get("verification_meta")
+                    if isinstance(f_item.get("verification_meta"), dict)
+                    else None
+                ),
+                poc_transcript=draft.poc_transcript,
+            )
+            if not r3_draft_res["passed"]:
+                rejected.append(
+                    {
+                        "rule_id": f_item.get("rule_id"),
+                        "reason": r3_draft_res["rejection_code"],
+                        "r3_reason": r3_draft_res["reason"],
+                        "r3_gate": r3_draft_res,
+                    }
+                )
+                continue
 
             # Evaluate zero-violation pre-submit gate on every created draft
             raw_ps_verdict = str(
@@ -7721,10 +7966,10 @@ class HackerOnePorter:
             "ticket_state_summary": self.ticket_store.get_state_summary(),
             "report_url": report_urls[0] if report_urls else None,
             "report_urls": report_urls,
-            "bundle_path": f"[dry-run] {bundle_path}" if dry_run else str(bundle_path),
+            "bundle_path": f"[dry-run] {bundle_path}" if dry_run else (str(bundle_path) if drafts else ""),
             "generated_at": _utc_now_iso(),
         }
-        if not dry_run:
+        if not dry_run and drafts:
             bundle_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
         return result
 

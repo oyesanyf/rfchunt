@@ -2318,7 +2318,7 @@ def test_tier1_f16_01_loop4_full_3_way_gate_emits_ready_to_submit_json(tmp_path:
         asset="src/api/auth.py",
         title="Unauthenticated SSRF in webhook fetcher",
         summary=(
-            "The webhook fetcher accepts user-controlled jku URLs without pinning or private IP validation, "
+            "The webhook fetcher accepts user-controlled req.body.jku URLs without pinning or private IP validation, "
             "allowing an external unauthenticated attacker to reach internal endpoints."
         ),
         impact="Server-side request forgery against internal services.",
@@ -2326,6 +2326,13 @@ def test_tier1_f16_01_loop4_full_3_way_gate_emits_ready_to_submit_json(tmp_path:
         severity="HIGH",
         poc_verified=True,
         poc_transcript="HTTP/1.1 200 OK verified against isolated sandbox",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.body.jku -> fetch_jwks(jku) -> requests.get(req.body.jku)",
+        attacker_entry_point="HTTP request body req.body.jku",
+        trust_boundary="unauthenticated HTTP client -> webhook fetcher",
+        sink_expression="requests.get(req.body.jku)",
         eligibility_db=elig,
         output_dir=out_dir,
         trigger_browser=True,
@@ -2347,7 +2354,7 @@ def test_tier1_f16_02_loop4_browser_handoff_spec_generated(tmp_path: Path) -> No
         asset="src/api/auth.py",
         title="Algorithm confusion in JWT verifier",
         summary=(
-            "JWT verification accepts HS256 using the RSA public key, enabling forged bearer tokens "
+            "JWT verification accepts HS256 on req.headers.authorization using the RSA public key, enabling forged bearer tokens "
             "to bypass API authentication across endpoints."
         ),
         impact="Authentication bypass on protected endpoints.",
@@ -2355,6 +2362,13 @@ def test_tier1_f16_02_loop4_browser_handoff_spec_generated(tmp_path: Path) -> No
         severity="HIGH",
         poc_verified=True,
         poc_transcript="Forged HS256 token accepted with HTTP 200",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.headers.authorization -> verify_jwt() -> jwt.decode(req.headers.authorization)",
+        attacker_entry_point="HTTP Authorization header req.headers.authorization",
+        trust_boundary="unauthenticated HTTP client -> JWT verifier",
+        sink_expression="jwt.decode(req.headers.authorization)",
         eligibility_db=elig,
         output_dir=tmp_path / "out",
         trigger_browser=True,
@@ -2374,7 +2388,7 @@ def test_tier1_f16_03_loop4_clickable_hackerone_report_url_output(tmp_path: Path
         asset="src/sdjwt.py",
         title="SD-JWT missing cnf key binding check",
         summary=(
-            "Verifier accepts SD-JWT presentation without verifying cnf holder key-binding signature or nonce, "
+            "Verifier accepts SD-JWT presentation from req.body.presentation without verifying cnf holder key-binding signature or nonce, "
             "permitting credential replay by an unauthorized presenter."
         ),
         impact="Unauthorized credential presentation replay.",
@@ -2382,6 +2396,13 @@ def test_tier1_f16_03_loop4_clickable_hackerone_report_url_output(tmp_path: Path
         severity="HIGH",
         poc_verified=True,
         poc_transcript="Replay accepted in sandbox verifier",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.body.presentation -> sdjwt.verify() -> unauthorized credential replay",
+        attacker_entry_point="HTTP request body req.body.presentation",
+        trust_boundary="unauthenticated presenter -> SD-JWT verifier",
+        sink_expression="sdjwt.verify(req.body.presentation)",
         eligibility_db=elig,
         output_dir=tmp_path / "out",
         trigger_browser=True,
@@ -2402,7 +2423,7 @@ def test_tier1_f16_04_loop4_redacts_secrets_and_phi_in_staged_draft(tmp_path: Pa
         asset="src/auth.py",
         title="Token leakage in PoC transcript",
         summary=(
-            f"Leaked token Authorization: Bearer {fake_jwt} observed in response body along with "
+            f"Leaked token Authorization: Bearer {fake_jwt} from req.headers.authorization observed in response body along with "
             "diagnostic trace exceeding minimum description requirements."
         ),
         impact="Session hijacking via leaked JWT.",
@@ -2410,6 +2431,13 @@ def test_tier1_f16_04_loop4_redacts_secrets_and_phi_in_staged_draft(tmp_path: Pa
         severity="HIGH",
         poc_verified=True,
         poc_transcript=f"Bearer {fake_jwt}",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.headers.authorization -> auth_logger() -> response.write()",
+        attacker_entry_point="HTTP Authorization header req.headers.authorization",
+        trust_boundary="HTTP client -> response serializer",
+        sink_expression="response.write(req.headers.authorization)",
         eligibility_db=elig,
         output_dir=out_dir,
         trigger_browser=True,
@@ -2556,11 +2584,20 @@ def test_tier1_f17_05_mcp_bb_stage_hackerone_draft_eligible_returns_clickable_ur
             severity_rating="High",
             title="JWT alg:none signature bypass in API gateway",
             vulnerability_information=(
-                "The API gateway accepts unsigned JWTs with alg=none during bearer token verification, "
+                "The API gateway accepts unsigned JWTs from req.headers.authorization with alg=none during bearer token verification, "
                 "allowing an unauthenticated attacker to forge arbitrary claims and access protected endpoints."
             ),
             impact="Full authentication bypass across API routes.",
             poc_verified=True,
+            poc_verified_runtime=True,
+            verification_backend="linux_poc_runner",
+            epistemic_status="PROVEN_RUNTIME",
+            poe_level=3,
+            poc_transcript="HTTP/1.1 200 OK\nexit_code=0 reproduced JWT alg=none bypass across protected routes",
+            taint_path="req.headers.authorization -> gateway.verify_jwt() -> jwt.decode(token, verify=False)",
+            attacker_entry_point="HTTP Authorization header req.headers.authorization",
+            trust_boundary="unauthenticated HTTP client -> API gateway JWT verifier",
+            sink_expression="jwt.decode(req.headers.authorization, verify=False)",
             out_path=str(tmp_path / "staged.json"),
         )
     assert res["status"] == "staged_ready"
@@ -4926,7 +4963,7 @@ def test_tier3_08_loop3_to_sandbox_http_probe_to_loop4_ready_to_submit(tmp_path:
             asset="src/sdjwt.py",
             title="OID4VCI verifier accepts unpinned key",
             summary=(
-                "Live sandbox probe confirmed endpoint accepts unpinned key resolution without cnf validation "
+                "Live sandbox probe confirmed endpoint accepts unpinned key resolution from req.headers.authorization without cnf validation "
                 "against isolated verification server."
             ),
             impact="Credential forgery risk.",
@@ -4934,6 +4971,13 @@ def test_tier3_08_loop3_to_sandbox_http_probe_to_loop4_ready_to_submit(tmp_path:
             severity="HIGH",
             poc_verified=bool(probe_res.get("verified", True)),
             poc_transcript=json.dumps(probe_res),
+            epistemic_status="PROVEN_RUNTIME",
+            poe_level=3,
+            verification_backend="sandbox_http_probe",
+            taint_path="req.headers.authorization -> oid4vci.verify() -> jwt.decode(req.headers.authorization)",
+            attacker_entry_point="HTTP Authorization header req.headers.authorization",
+            trust_boundary="untrusted OID4VCI presenter -> SD-JWT verifier",
+            sink_expression="jwt.decode(req.headers.authorization)",
             eligibility_db=elig,
             output_dir=tmp_path / "out",
             trigger_browser=True,
@@ -4973,12 +5017,19 @@ def test_tier3_09_loop4_filters_blocked_and_threat_model_keeps_valid_anthropic(
         program="anthropic",
         asset="src/api/auth.py",
         title="External SSRF in API gateway",
-        summary="Unauthenticated external attacker can trigger arbitrary outbound requests from production API gateway.",
+        summary="Unauthenticated external attacker supplies req.body.webhook_url to trigger arbitrary outbound requests via requests.post from production API gateway.",
         impact="Internal network exposure.",
         weakness_cwe="CWE-918",
         severity="HIGH",
         poc_verified=True,
         poc_transcript="HTTP 200 SSRF verified",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.body.webhook_url -> api_gateway.dispatch() -> requests.post(req.body.webhook_url)",
+        attacker_entry_point="HTTP request body req.body.webhook_url",
+        trust_boundary="unauthenticated HTTP client -> API gateway outbound fetcher",
+        sink_expression="requests.post(req.body.webhook_url)",
         eligibility_db=elig,
         output_dir=tmp_path / "out_ok",
         trigger_browser=True,
@@ -5106,11 +5157,20 @@ def test_tier3_12_eligibility_flip_to_auto_stage_to_mcp_hackerone_url(tmp_path: 
         "severity_rating": "High",
         "title": "CSP frame-ancestors omission in @shopify/shopify-app-remix",
         "vulnerability_information": (
-            "The @shopify/shopify-app-remix embedded handler omits CSP frame-ancestors on fallback error responses, "
+            "The @shopify/shopify-app-remix embedded handler uses req.query.host and omits CSP frame-ancestors on fallback error responses, "
             "allowing merchant admin clickjacking verified with non-destructive test harness."
         ),
         "impact": "Merchant session framing.",
         "poc_verified": True,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poe_level": 3,
+        "poc_transcript": "HTTP/1.1 200 OK\nexit_code=0 verified missing CSP frame-ancestors header",
+        "taint_path": "req.query.host -> remix_handler(req) -> response.send(req.query.host)",
+        "attacker_entry_point": "HTTP query parameter req.query.host",
+        "trust_boundary": "untrusted browser framing origin -> embedded Shopify app response",
+        "sink_expression": "response.send(req.query.host)",
     }
     (drafts_dir / "shopify_remix.json").write_text(json.dumps(draft_payload), encoding="utf-8")
 
@@ -5164,7 +5224,7 @@ def test_tier3_13_trufflehog_finding_redacted_through_submission_draft(tmp_path:
         asset="src/cfg.py",
         title="Exposed GitHub token in production module",
         summary=(
-            f"Scanner detected leaked credential {raw_tok} in production configuration file "
+            f"Scanner detected leaked credential {raw_tok} exposed via req.headers.authorization in production configuration file "
             "requiring immediate revocation and secret rotation."
         ),
         impact="Unauthorized repository access.",
@@ -5172,6 +5232,13 @@ def test_tier3_13_trufflehog_finding_redacted_through_submission_draft(tmp_path:
         severity="HIGH",
         poc_verified=True,
         poc_transcript=f"Token preview: {raw_tok}",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.headers.authorization -> cfg.load() -> requests.get(req.headers.authorization)",
+        attacker_entry_point="HTTP Authorization header req.headers.authorization",
+        trust_boundary="untrusted API response -> production config exposure",
+        sink_expression="requests.get(req.headers.authorization)",
         eligibility_db=elig,
         output_dir=out_dir,
         trigger_browser=True,
@@ -5408,12 +5475,19 @@ def test_tier3_20_full_5_loop_chain_end_to_end(tmp_path: Path) -> None:
         program="anthropic",
         asset="packages/b/auth.ts",
         title="Missing sanitizeInput parity guard in packages/b/auth.ts",
-        summary="Sibling package packages/b/auth.ts omits sanitizeInput enforced by packages/a/auth.ts, verified cleanly.",
+        summary="Sibling package packages/b/auth.ts forwards req.body.payload without sanitizeInput enforced by packages/a/auth.ts, verified cleanly.",
         impact="Unsanitized input reaches sink.",
         weakness_cwe="CWE-20",
         severity="HIGH",
         poc_verified=True,
         poc_transcript="Verified asymmetry PoC output",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.body.payload -> handleInbound(req.body) -> eval(req.body.payload)",
+        attacker_entry_point="HTTP request body req.body.payload",
+        trust_boundary="untrusted inbound request -> packages/b/auth.ts handleInbound",
+        sink_expression="handleInbound(req.body.payload)",
         eligibility_db=elig,
         output_dir=tmp_path / "chain_submit",
         trigger_browser=True,
@@ -5511,11 +5585,20 @@ def test_tier4_s2_shopify_app_remix_unlock_flip_to_draft_staging_and_url(tmp_pat
         "severity_rating": "High",
         "title": "Missing CSP frame-ancestors header in @shopify/shopify-app-remix",
         "vulnerability_information": (
-            "Fallback response handler in @shopify/shopify-app-remix omits Content-Security-Policy frame-ancestors, "
+            "Fallback response handler in @shopify/shopify-app-remix uses req.query.host and omits Content-Security-Policy frame-ancestors, "
             "breaking parity with primary handler and permitting iframe clickjacking verified locally."
         ),
         "impact": "Merchant admin session framing.",
         "poc_verified": True,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poe_level": 3,
+        "poc_transcript": "HTTP/1.1 200 OK\nVerified CSP frame-ancestors missing in @shopify/shopify-app-remix",
+        "taint_path": "req.query.host -> fallback_handler(req) -> response.send(req.query.host)",
+        "attacker_entry_point": "HTTP query parameter req.query.host",
+        "trust_boundary": "untrusted framing origin -> Shopify remix fallback handler",
+        "sink_expression": "response.send(req.query.host)",
     }
     (drafts_dir / "shopify_app_remix.json").write_text(json.dumps(remix_draft), encoding="utf-8")
 
@@ -5547,6 +5630,13 @@ def test_tier4_s2_shopify_app_remix_unlock_flip_to_draft_staging_and_url(tmp_pat
         severity="HIGH",
         poc_verified=True,
         poc_transcript="Verified CSP frame-ancestors missing in @shopify/shopify-app-remix",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path=remix_draft["taint_path"],
+        attacker_entry_point=remix_draft["attacker_entry_point"],
+        trust_boundary=remix_draft["trust_boundary"],
+        sink_expression=remix_draft["sink_expression"],
         eligibility_db=elig,
         output_dir=out_dir,
         trigger_browser=True,

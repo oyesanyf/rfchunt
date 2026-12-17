@@ -46,6 +46,7 @@ from engine.scan_accuracy_gate import (
     resolve_scan_profile,
 )
 from engine.stride_engine import DynamicStrideThreatEngine
+from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 from engine.ts_auth_edge_detectors import scan_repository_ts_auth_edge
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -781,6 +782,7 @@ def run_reusable_bounty_audit(
                 "p_duplicate": 0.0,
                 "scan_profile": SCAN_PROFILE_GENERAL,
             }
+            r3_gate: dict[str, Any] | None = None
             h1_sev_eligible = False
         else:
             assert stride is not None
@@ -854,11 +856,30 @@ def run_reusable_bounty_audit(
             sev_low = str(finding.get("severity") or "medium").strip().lower()
             triage_rejected = bool(triage_dict.get("is_rejected"))
             gh_is_dup = bool(gh_dup.get("is_duplicate"))
+            r3_gate = evaluate_taint_and_runtime_poc_gate(
+                finding,
+                repo_path=root,
+                file_path=str(finding.get("file_path") or ""),
+                line_number=int(finding.get("line_start") or finding.get("line_number") or 0),
+                verification_meta=(
+                    finding.get("verification_meta")
+                    if isinstance(finding.get("verification_meta"), dict)
+                    else None
+                ),
+                poc_transcript=str(
+                    finding.get("poc_transcript")
+                    or finding.get("runtime_transcript")
+                    or finding.get("verification_transcript")
+                    or finding.get("poc_output")
+                    or ""
+                ),
+            )
             h1_sev_eligible = (
                 sev_low in ("high", "critical")
                 and not triage_rejected
                 and not gh_is_dup
                 and not is_refuted
+                and bool(r3_gate["passed"])
             )
 
             if write_drafts and output_dir and h1_sev_eligible:
@@ -913,9 +934,17 @@ def run_reusable_bounty_audit(
                 elif h1_sev_eligible:
                     persist_state = "held_cool_off"
                     persist_reason = "reusable_pipeline_defensive_cool_off_draft"
+                elif r3_gate is not None and not r3_gate["passed"] and sev_low in ("high", "critical"):
+                    persist_state = "hardening_pr_only"
+                    persist_reason = f"r3_blocked:{r3_gate['rejection_code']}"
                 else:
                     persist_state = "hardening_pr_only"
                     persist_reason = "below_hackerone_high_critical_floor"
+                f_verif_meta = (
+                    finding.get("verification_meta")
+                    if isinstance(finding.get("verification_meta"), dict)
+                    else {}
+                )
                 draft = HackerOneReportDraft(
                     draft_id=draft_id,
                     fingerprint=fp,
@@ -944,6 +973,23 @@ def run_reusable_bounty_audit(
                     stride_boundary_verdict=str(st.get("verdict") or ""),
                     required_runtime=str((ev.get("runtime_poc") or {}).get("required_runtime") or "python"),
                     poc_verified_runtime=is_runtime,
+                    verification_backend=str(
+                        finding.get("verification_backend") or f_verif_meta.get("backend") or ""
+                    ),
+                    poc_transcript=str(
+                        finding.get("poc_transcript")
+                        or finding.get("runtime_transcript")
+                        or finding.get("verification_transcript")
+                        or ""
+                    ),
+                    taint_slice=finding.get("taint_slice"),
+                    taint_path=str(finding.get("taint_path") or ""),
+                    attacker_entry_point=str(finding.get("attacker_entry_point") or ""),
+                    trust_boundary=str(finding.get("trust_boundary") or st.get("target_boundary") or ""),
+                    sink_expression=str(finding.get("sink_expression") or finding.get("sink") or ""),
+                    repo_path=str(root),
+                    file_path=str(finding.get("file_path") or ""),
+                    line_number=int(finding.get("line_start") or finding.get("line_number") or 0),
                 )
                 store.upsert_draft(
                     draft,
@@ -970,6 +1016,7 @@ def run_reusable_bounty_audit(
                 "triage": triage_dict,
                 "qa": qa_dict,
                 "ev": ev,
+                "r3_gate": r3_gate,
                 "bundle_path": bundle_path,
             }
         )

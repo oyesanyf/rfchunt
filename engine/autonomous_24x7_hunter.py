@@ -5918,6 +5918,20 @@ class Autonomous24x7Hunter:
                 logger.debug("Eager draft flush skipped on %s (%s): %s", stage_label, repo_path, exc)
                 return []
 
+            r3_rejected_reasons = [
+                str(rj.get("reason") or "")
+                for rj in (port_res.get("rejected") or [])
+                if isinstance(rj, dict) and str(rj.get("reason") or "").startswith("blocked_")
+            ]
+            if r3_rejected_reasons:
+                eager_ctx.setdefault("r3_rejected_reasons", []).extend(r3_rejected_reasons)
+                logger.info(
+                    "Eager draft flush (%s) blocked %d candidate(s) via R3 gate: %s",
+                    stage_label,
+                    len(r3_rejected_reasons),
+                    ", ".join(sorted(set(r3_rejected_reasons))),
+                )
+
             allowed_d = set(HackerOneReportDraft.__dataclass_fields__.keys())
             allowed_c = set(HackerOneCampaign.__dataclass_fields__.keys())
             allowed_r = set(HackerOnePolicyRules.__dataclass_fields__.keys())
@@ -7346,6 +7360,18 @@ class Autonomous24x7Hunter:
                                 rules_obj = None
                         phase4_new_records: List[Dict[str, Any]] = []
                         phase4_new_paths: List[str] = []
+                        p4_r3_rejected = [
+                            str(rj.get("reason") or "")
+                            for rj in (port_res.get("rejected") or [])
+                            if isinstance(rj, dict) and str(rj.get("reason") or "").startswith("blocked_")
+                        ]
+                        if p4_r3_rejected:
+                            logger.info(
+                                "[Phase4] R3 gate blocked %d candidate(s) for %s: %s",
+                                len(p4_r3_rejected),
+                                program_handle,
+                                ", ".join(sorted(set(p4_r3_rejected))),
+                            )
                         for raw_d in port_res.get("drafts") or []:
                             if not isinstance(raw_d, dict):
                                 continue

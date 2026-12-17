@@ -57,6 +57,38 @@ def _valid_static_formal_candidate() -> dict:
     }
 
 
+def _valid_runtime_exploit_candidate() -> dict:
+    return {
+        "matched_structured_scope": True,
+        "eligible_for_submission": True,
+        "explicitly_out_of_scope": False,
+        "verification_kind": "runtimeExploit",
+        "claimed_poe_level": 3,
+        "claims_proven_runtime": True,
+        "epistemic_status": "PROVEN_RUNTIME",
+        "is_doc_or_markdown": False,
+        "is_docstring_or_comment": False,
+        "proof_oracle_refuted": False,
+        "is_hardcoded_url_parameterized_fp": False,
+        "has_multi_engine_corroboration": True,
+        "has_z3_sat_witness": True,
+        "has_runtime_boundary_test": True,
+        "poc_verified_runtime": True,
+        "has_independent_runtime_oracle": True,
+        "verification_backend": "docker",
+        "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: runtime exploit reproduced",
+        "taint_path": "req.body.cmd -> subprocess.run(cmd, shell=True)",
+        "vulnerable_mechanism": "command_injection",
+        "sink_expression": "subprocess.run(cmd, shell=True)",
+        "auto_submit_forbidden": True,
+        "submission_allowed": False,
+        "requires_archive": True,
+        "archive_present": True,
+        "archive_referenced_in_body": True,
+        "is_duplicate_intent": False,
+    }
+
+
 def test_draft_quality_gate_lean_audit_and_lake_build():
     lean_dir = _lean_dir()
     gate_file = lean_dir / "DraftQualityGate.lean"
@@ -71,6 +103,12 @@ def test_draft_quality_gate_lean_audit_and_lake_build():
         "static_ast_cannot_claim_runtime",
         "draft_gate_requires_hitl",
         "draft_gate_blocks_noise_and_oos",
+        "static_ast_multi_engine_alone_rejected",
+        "hardcoded_constant_rejected",
+        "raw_escalation_narrative_rejected",
+        "missing_untrusted_taint_rejected",
+        "missing_reproduced_runtime_poc_rejected",
+        "draft_gate_requires_r3_taint_and_runtime_poc",
     }
 
     lake_bin = _find_lake()
@@ -114,24 +152,33 @@ def test_lean4_kernel_approves_valid_corroborated_drafts():
         pytest.skip("lake binary not installed")
 
     lean_dir = _lean_dir()
-    res = verify_draft_quality_with_lean4(_valid_static_formal_candidate(), lean_dir=lean_dir)
-    assert res["passed"] is True
-    assert res["kernel_checked"] is True
-    assert res["theorem"] == "DraftQualityGate.draft_gate_sound"
-    assert res["reasons"] == []
-    assert res["lake_version"]
-    assert res["elapsed_ms"] >= 0.0
-
-    # Also verify a genuine runtimeExploit draft (poe_level=3 with runtime boundary test)
-    rt_cand = _valid_static_formal_candidate()
-    rt_cand["verification_kind"] = "runtimeExploit"
-    rt_cand["claimed_poe_level"] = 3
-    rt_cand["claims_proven_runtime"] = True
-    rt_cand["has_runtime_boundary_test"] = True
+    rt_cand = _valid_runtime_exploit_candidate()
     res_rt = verify_draft_quality_with_lean4(rt_cand, lean_dir=lean_dir)
     assert res_rt["passed"] is True
     assert res_rt["kernel_checked"] is True
+    assert res_rt["theorem"] == "DraftQualityGate.draft_gate_sound"
     assert res_rt["reasons"] == []
+    assert res_rt["lake_version"]
+    assert res_rt["elapsed_ms"] >= 0.0
+    assert res_rt["facts"]["has_untrusted_taint_reachability"] is True
+    assert res_rt["facts"]["has_reproduced_runtime_poc"] is True
+
+    # Also verify structured attacker_entry_point + trust_boundary + sink_expression taint path
+    struct_cand = _valid_runtime_exploit_candidate()
+    struct_cand.pop("taint_path")
+    struct_cand["attacker_entry_point"] = "core.getInput('target')"
+    struct_cand["trust_boundary"] = "GitHub Actions untrusted workflow input -> shell"
+    struct_cand["sink_expression"] = "exec(target)"
+    res_struct = verify_draft_quality_with_lean4(struct_cand, lean_dir=lean_dir)
+    assert res_struct["passed"] is True
+    assert res_struct["kernel_checked"] is True
+    assert res_struct["reasons"] == []
+
+    # Under R3, staticFormal without reproduced runtime PoC & untrusted taint is rejected
+    res_sf = verify_draft_quality_with_lean4(_valid_static_formal_candidate(), lean_dir=lean_dir)
+    assert res_sf["passed"] is False
+    assert res_sf["kernel_checked"] is True
+    assert "missing_reproduced_runtime_poc" in res_sf["reasons"]
 
 
 @pytest.mark.parametrize(
@@ -223,6 +270,48 @@ def test_lean4_kernel_approves_valid_corroborated_drafts():
             {"auto_submit_forbidden": False},
             "hitl_auto_submit_not_forbidden",
         ),
+        (
+            "hardcoded_constant_sink_rejected",
+            {"uses_hardcoded_constant_only": True},
+            "hardcoded_constant_sink",
+        ),
+        (
+            "raw_escalation_narrative_rejected",
+            {"is_raw_escalation_narrative": True},
+            "raw_escalation_narrative",
+        ),
+        (
+            "missing_untrusted_taint_reachability",
+            {"taint_path": "", "has_untrusted_taint_reachability": False},
+            "missing_untrusted_taint_reachability",
+        ),
+        (
+            "missing_reproduced_runtime_poc",
+            {
+                "poc_verified_runtime": False,
+                "has_independent_runtime_oracle": False,
+                "has_runtime_boundary_test": False,
+                "verification_backend": "static_local_check",
+                "has_reproduced_runtime_poc": False,
+            },
+            "missing_reproduced_runtime_poc",
+        ),
+        (
+            "z3_and_deep_audit_without_runtime_poc",
+            {
+                "verification_kind": "staticFormal",
+                "claimed_poe_level": 2,
+                "claims_proven_runtime": False,
+                "epistemic_status": "PROVEN_STATIC_INVARIANT",
+                "has_runtime_boundary_test": False,
+                "poc_verified_runtime": False,
+                "has_independent_runtime_oracle": False,
+                "has_z3_sat_witness": True,
+                "has_deep_audit_evidence": True,
+                "verification_backend": "z3_static_only",
+            },
+            "missing_reproduced_runtime_poc",
+        ),
     ],
 )
 def test_lean4_kernel_rejects_invalid_and_508128_style_drafts(
@@ -233,7 +322,7 @@ def test_lean4_kernel_rejects_invalid_and_508128_style_drafts(
     if not _find_lake():
         pytest.skip("lake binary not installed")
 
-    cand = _valid_static_formal_candidate()
+    cand = _valid_runtime_exploit_candidate()
     cand.update(overrides)
     res = verify_draft_quality_with_lean4(cand, lean_dir=_lean_dir())
     assert res["passed"] is False, f"{name} unexpectedly passed: {res}"
@@ -251,6 +340,10 @@ def test_build_draft_gate_facts_fail_closed_defaults():
     assert facts["archive_present"] is False
     assert facts["archive_referenced_in_body"] is False
     assert facts["verification_kind"] == "staticAst"
+    assert facts["has_untrusted_taint_reachability"] is False
+    assert facts["uses_hardcoded_constant_only"] is False
+    assert facts["is_raw_escalation_narrative"] is False
+    assert facts["has_reproduced_runtime_poc"] is False
 
 
 def test_draft_only_hitl_enforced_aliasing():
@@ -270,7 +363,7 @@ def test_draft_only_hitl_enforced_aliasing():
     assert explicit_sub["submission_allowed"] is True
 
     if _find_lake():
-        cand = _valid_static_formal_candidate()
+        cand = _valid_runtime_exploit_candidate()
         cand.pop("auto_submit_forbidden")
         cand.pop("submission_allowed")
         cand["draft_only_hitl_enforced"] = True
@@ -282,7 +375,58 @@ def test_draft_only_hitl_enforced_aliasing():
 
 def test_verify_draft_quality_fails_closed_when_lake_missing():
     with patch.object(lfv, "_resolve_lake_binary", return_value=None):
-        res = verify_draft_quality_with_lean4(_valid_static_formal_candidate(), lean_dir=_lean_dir())
+        res = verify_draft_quality_with_lean4(_valid_runtime_exploit_candidate(), lean_dir=_lean_dir())
     assert res["passed"] is False
     assert res["kernel_checked"] is False
     assert "lean4_lake_unavailable" in res["reasons"]
+
+
+def test_lean4_rejects_static_ast_with_multi_engine_only_and_deep_audit_without_runtime_poc():
+    if not _find_lake():
+        pytest.skip("lake binary not installed")
+
+    lean_dir = _lean_dir()
+    static_multi = _valid_runtime_exploit_candidate()
+    static_multi["verification_kind"] = "staticAst"
+    static_multi["claimed_poe_level"] = 1
+    static_multi["claims_proven_runtime"] = False
+    static_multi["epistemic_status"] = "PROVEN_STATIC_INVARIANT"
+    static_multi["has_multi_engine_corroboration"] = True
+    static_multi["has_z3_sat_witness"] = False
+    static_multi["has_runtime_boundary_test"] = False
+    static_multi["has_deep_audit_evidence"] = False
+    static_multi["poc_verified_runtime"] = False
+    static_multi["has_independent_runtime_oracle"] = False
+    static_multi["verification_backend"] = "static_local_check"
+    res_rej = verify_draft_quality_with_lean4(static_multi, lean_dir=lean_dir)
+    assert res_rej["passed"] is False
+    assert res_rej["kernel_checked"] is True
+    assert "static_only_missing_runtime_or_formal_proof" in res_rej["reasons"]
+    assert "missing_reproduced_runtime_poc" in res_rej["reasons"]
+
+    # Deep audit (and even Z3) without reproduced runtime PoC MUST be rejected under R3
+    deep_cand = dict(static_multi)
+    deep_cand["has_deep_audit_evidence"] = True
+    deep_cand["has_z3_sat_witness"] = True
+    res_deep = verify_draft_quality_with_lean4(deep_cand, lean_dir=lean_dir)
+    assert res_deep["passed"] is False
+    assert res_deep["kernel_checked"] is True
+    assert "missing_reproduced_runtime_poc" in res_deep["reasons"]
+
+    # Deep audit WITH untrusted taint + reproduced runtime PoC passes
+    deep_rt_cand = _valid_runtime_exploit_candidate()
+    deep_rt_cand["has_deep_audit_evidence"] = True
+    res_deep_rt = verify_draft_quality_with_lean4(deep_rt_cand, lean_dir=lean_dir)
+    assert res_deep_rt["passed"] is True
+    assert res_deep_rt["kernel_checked"] is True
+    assert res_deep_rt["reasons"] == []
+
+    # Wrapper engines must NOT count toward has_multi_engine_corroboration
+    facts_wrap = build_draft_gate_facts(
+        {"detected_by": ["mantis_scan_all", "run_ensemble_scan", "artex_run_attack_chain"]}
+    )
+    assert facts_wrap["has_multi_engine_corroboration"] is False
+
+    facts_indep = build_draft_gate_facts({"detected_by": ["mantis_scan_all", "bandit", "semgrep"]})
+    assert facts_indep["has_multi_engine_corroboration"] is True
+

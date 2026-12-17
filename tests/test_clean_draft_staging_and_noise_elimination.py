@@ -309,6 +309,10 @@ def test_fast_poe_escalator_behavioral_promotion_and_epistemic_cap_invariant(tmp
             "evidence_lane": "DETERMINISTIC_STATIC",
             "poe_level": 1,
             "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+            "taint_path": "request.query['tenant_id'] -> get_tenant_logs(request) -> restricted tenant log return",
+            "attacker_entry_point": "HTTP query request.query['tenant_id']",
+            "trust_boundary": "untrusted query param -> cross-tenant log lookup",
+            "sink_expression": "return {'tenant_id': target_tenant, 'items': ['secret']}",
             "evidence": "Missing tenant_id check against request.user.tenant_id.",
         }
         cand_proxy: Dict[str, Any] = {
@@ -323,6 +327,10 @@ def test_fast_poe_escalator_behavioral_promotion_and_epistemic_cap_invariant(tmp
             "evidence_lane": "DETERMINISTIC_STATIC",
             "poe_level": 1,
             "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+            "taint_path": "req.query['next'] -> is_allowed_redirect(target_url) -> substring host allowlist bypass",
+            "attacker_entry_point": "HTTP query req.query['next']",
+            "trust_boundary": "untrusted redirect URL -> allowlist host check",
+            "sink_expression": "return 'allowed.example.com' in host",
             "evidence": "Substring host match allows evil.test suffix.",
         }
         cand_hardened: Dict[str, Any] = {

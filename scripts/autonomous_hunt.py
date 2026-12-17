@@ -1533,6 +1533,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     use_browser=False,
                     submit_api=False,
                     dry_run=False,
+                    repo_path=target_dir,
                     enforce_eligibility=(not args.allow_blocked and prog != "generic"),
                 )
                 ported_count = int(port_res.get("eligible_drafts_count") or 0)
@@ -1559,6 +1560,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                         cycle_id=cycle_id,
                         max_drafts_per_target=int(getattr(args, "max_local_drafts_per_target", 8) or 8),
                         dry_run=False,
+                        require_taint_and_runtime_poc=True,
                     )
                     t_res["local_triage_drafts_created"] = int(ld_res.get("created_count") or 0)
                     t_res["local_triage_drafts_total"] = int(ld_res.get("total_local_drafts") or 0)
@@ -2383,8 +2385,22 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                     impact=str(d_item.get("impact") or ""),
                     source_rule_id=str(d_item.get("source_rule_id") or ""),
                     source_scanner=str(d_item.get("source_scanner") or ""),
+                    epistemic_status=str(
+                        d_item.get("epistemic_status") or "PROVEN_STATIC_INVARIANT"
+                    ),
+                    poc_verified_runtime=bool(d_item.get("poc_verified_runtime", False)),
                     scope_match_status=str(d_item.get("scope_match_status") or "in_scope"),
                     markdown_path=md_p,
+                    verification_backend=str(d_item.get("verification_backend") or ""),
+                    poc_transcript=str(d_item.get("poc_transcript") or ""),
+                    taint_slice=d_item.get("taint_slice"),
+                    taint_path=str(d_item.get("taint_path") or ""),
+                    attacker_entry_point=str(d_item.get("attacker_entry_point") or ""),
+                    trust_boundary=str(d_item.get("trust_boundary") or ""),
+                    sink_expression=str(d_item.get("sink_expression") or ""),
+                    repo_path=str(d_item.get("repo_path") or ""),
+                    file_path=str(d_item.get("file_path") or ""),
+                    line_number=int(d_item.get("line_number") or 0),
                 )
                 if want_api_drafts and api_stager_client is not None and (args.dry_run or api_stager_client.has_credentials):
                     try:
@@ -2406,6 +2422,15 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                         entry["draft_url"] = str(api_stage_res["draft_url"])
                     if api_stage_res.get("report_intent_id"):
                         entry["report_intent_id"] = str(api_stage_res["report_intent_id"])
+                    api_blocked = (
+                        entry["stage_status"].startswith("blocked")
+                        or entry["stage_status"].startswith("api_draft_stage_error:")
+                        or entry["stage_status"] == "skipped_duplicate_submitted_report"
+                        or (not args.dry_run and not bool(api_stage_res.get("staged")))
+                    )
+                    if api_blocked:
+                        entry["blocked_reason"] = str(api_stage_res.get("reason") or entry["stage_status"])
+                        continue
                     if not args.dry_run and entry["stage_status"] == "api_draft_staged":
                         porter._save_ledger_record(
                             draft_obj,
@@ -2439,6 +2464,13 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                     staged_browser_drafts.append(stage_res)
                     entry["draft_url"] = str(stage_res.get("draft_url") or entry["submit_url"])
                     entry["stage_status"] = str(stage_res.get("status") or "")
+                    browser_blocked = (
+                        entry["stage_status"].startswith("blocked")
+                        or stage_res.get("staged") is False
+                    )
+                    if browser_blocked:
+                        entry["blocked_reason"] = str(stage_res.get("reason") or entry["stage_status"])
+                        continue
                     if not args.dry_run and entry["stage_status"] in (
                         "draft_saved_ready_for_submit_click",
                         "form_prefilled_ready_for_submit_click",
@@ -2459,6 +2491,19 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                                 draft_url=entry["draft_url"],
                                 markdown_path=md_p,
                             )
+            from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
+
+            r3_ready_chk = evaluate_taint_and_runtime_poc_gate(
+                d_item,
+                repo_path=d_item.get("repo_path") or None,
+                file_path=str(d_item.get("file_path") or ""),
+                line_number=int(d_item.get("line_number") or 0),
+                poc_transcript=str(d_item.get("poc_transcript") or ""),
+            )
+            if not r3_ready_chk["passed"]:
+                entry["stage_status"] = str(r3_ready_chk["rejection_code"])
+                entry["blocked_reason"] = str(r3_ready_chk["reason"])
+                continue
             ready_to_click_submit.append(entry)
 
     # Stage 5C.2: Quant Economics (Bellman/Kelly Signal-Barrier Control + Dual-Track Brief)

@@ -64,6 +64,24 @@ from engine.lean_formal_verifier import (
     build_draft_gate_facts,
     verify_draft_quality_with_lean4,
 )
+from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
+
+_STATIC_ONLY_BACKENDS: frozenset[str] = frozenset(
+    {
+        "",
+        "none",
+        "static_local_check",
+        "ast",
+        "python_ast",
+        "structural_ast",
+        "regex",
+        "semgrep",
+        "bandit",
+        "z3_static_only",
+        "z3",
+        "static_formal",
+    }
+)
 
 PORTAL_DRAFTS_URL = f"{HACKERONE_BASE_URL}/bugs?view=draft&substates[]=editing"
 PORTAL_DRAFTS_FETCH_URL = (
@@ -782,6 +800,14 @@ def _has_verified_runtime_transcript(desc: str, meta: Optional[Dict[str, Any]] =
     verified runtime reproducer/execution transcript (never on AST-only checks).
     """
     m = meta or {}
+    verif_m = m.get("verification_meta") if isinstance(m.get("verification_meta"), dict) else {}
+    backend_raw = str(
+        m.get("verification_backend")
+        or verif_m.get("backend")
+        or ""
+    ).strip().lower()
+    if backend_raw and backend_raw in _STATIC_ONLY_BACKENDS:
+        return False
     if bool(
         m.get("has_independent_runtime_oracle")
         or m.get("runtime_poc_passed")
@@ -926,7 +952,45 @@ def _run_unsubstantiated_filter(candidate: Dict[str, Any], repo_root: Optional[P
         if not (has_entry and has_verif):
             return "filtered_unsubstantiated_single_detector"
 
+    r3_file, r3_line = _extract_file_and_line(candidate)
+    r3_verif_meta = candidate.get("verification_meta") if isinstance(candidate.get("verification_meta"), dict) else None
+    r3_transcript = str(
+        candidate.get("poc_transcript")
+        or candidate.get("runtime_transcript")
+        or candidate.get("verification_transcript")
+        or candidate.get("poc_output")
+        or ""
+    ).strip()
+    r3_res = evaluate_taint_and_runtime_poc_gate(
+        candidate,
+        repo_path=repo_root,
+        file_path=r3_file,
+        line_number=r3_line,
+        verification_meta=r3_verif_meta,
+        poc_transcript=r3_transcript,
+        allow_without_repo_source_ast=bool(candidate.get("allow_without_repo_source_ast", False)),
+    )
+    if not r3_res.get("passed"):
+        return str(r3_res.get("rejection_code") or "blocked_missing_runtime_poc")
+
     return None
+
+
+def _load_zip_metadata(zip_path: Optional[Union[str, Path]]) -> Dict[str, Any]:
+    if not zip_path:
+        return {}
+    valid_zip = _validate_zip_attachment(zip_path)
+    if valid_zip is None:
+        return {}
+    try:
+        with zipfile.ZipFile(valid_zip, "r") as zf:
+            if "metadata.json" in zf.namelist():
+                meta = json.loads(zf.read("metadata.json").decode("utf-8", errors="replace"))
+                if isinstance(meta, dict):
+                    return meta
+    except Exception:
+        pass
+    return {}
 
 
 def _validate_zip_attachment(zip_path: Union[str, Path]) -> Optional[Path]:
@@ -1243,12 +1307,147 @@ def _classify_legacy_epistemic_overclaim(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_WRAPPER_ORCHESTRATOR_ENGINES: frozenset[str] = frozenset(
+    {
+        "mantis_scan_all",
+        "run_all_scans",
+        "run_ensemble_scan",
+        "artex_run_attack_chain",
+        "artex_get_attack_chains",
+        "rfc_hunt_swarm",
+        "bb_run_fast_ooda",
+        "run_fast_ooda",
+        "bb_run_all_scan",
+    }
+)
+
+
+def _has_substantive_draft_proof(
+    raw_data: Optional[Dict[str, Any]] = None,
+    cand_data: Optional[Dict[str, Any]] = None,
+    repo_root: Optional[Path] = None,
+) -> Tuple[bool, int]:
+    """
+    Fail-closed R3 proof check shared across staging, collection, and posting:
+    returns `(has_proof, poe_level)` where `has_proof` is True ONLY when a
+    reproduced non-static runtime PoC AND end-to-end untrusted-input taint
+    reachability pass `evaluate_taint_and_runtime_poc_gate(...)` (`poe_level >= 3`).
+    Formal Z3 witnesses or deep-audit flags alone are never sufficient.
+    """
+    raw = raw_data or {}
+    cand = cand_data or {}
+    verif_meta = raw.get("verification_meta") if isinstance(raw.get("verification_meta"), dict) else {}
+    backend = str(
+        raw.get("verification_backend")
+        or verif_meta.get("backend")
+        or cand.get("verification_backend")
+        or ""
+    ).strip().lower()
+    verif_cmd = str(
+        raw.get("verification_command")
+        or verif_meta.get("command")
+        or ""
+    ).strip().lower()
+    is_ast_cmd = any(
+        tok in verif_cmd
+        for tok in ("python3 -m ast", "python -m ast", "node --check", "cargo check", "cargo metadata", "gofmt")
+    )
+    body_low = str(
+        raw.get("vulnerability_information") or cand.get("vulnerability_information") or ""
+    ).lower()
+    is_static_legacy = (
+        backend in _STATIC_ONLY_BACKENDS
+        or is_ast_cmd
+        or "draft_intel=" in body_low
+    )
+
+    has_rt = bool(
+        (
+            raw.get("has_runtime_boundary_test")
+            or raw.get("has_independent_runtime_oracle")
+            or raw.get("runtime_boundary_test_passed")
+            or raw.get("runtime_poc_passed")
+            or cand.get("has_runtime_boundary_test")
+            or cand.get("has_independent_runtime_oracle")
+            or cand.get("runtime_poc_passed")
+            or raw.get("poc_verified_runtime")
+            or cand.get("poc_verified_runtime")
+        )
+        and not is_static_legacy
+    )
+    po_res = raw.get("proof_oracle_result")
+    ev_res = raw.get("evidence_verifier_result")
+    ev_formal = (
+        isinstance(ev_res, dict)
+        and str(ev_res.get("backend") or "").strip().lower() not in _STATIC_ONLY_BACKENDS
+        and (
+            ev_res.get("formal_proof_verified") is True
+            or str(ev_res.get("epistemic_status") or "").strip().upper() == "PROVEN_RUNTIME"
+        )
+    )
+    has_formal = bool(
+        raw.get("has_lean4_witness")
+        or raw.get("lean4_witness")
+        or cand.get("has_lean4_witness")
+        or raw.get("z3_witness")
+        or raw.get("has_z3_sat_witness")
+        or cand.get("has_z3_sat_witness")
+        or (
+            isinstance(po_res, dict)
+            and bool(po_res.get("from_candidate_params") or raw.get("proof_oracle_from_candidate_params"))
+            and str(po_res.get("verdict") or po_res.get("z3_status") or "").strip().lower() in ("sat", "sat_witness")
+        )
+        or (bool(raw.get("proof_oracle_from_candidate_params")) and str(raw.get("z3_status") or "").strip().lower() == "sat")
+        or ev_formal
+    )
+    has_deep = bool(
+        raw.get("has_deep_audit_evidence")
+        or raw.get("deep_audit_verified")
+        or cand.get("has_deep_audit_evidence")
+        or cand.get("deep_audit_verified")
+    )
+
+    raw_poe = raw.get("poe_level", verif_meta.get("poe_level", cand.get("poe_level")))
+    try:
+        poe_lvl = int(raw_poe) if raw_poe is not None and str(raw_poe).strip() != "" else 1
+    except (TypeError, ValueError):
+        poe_lvl = 1
+    if has_rt and poe_lvl < 3:
+        poe_lvl = 3
+    elif (has_formal or has_deep) and not has_rt:
+        poe_lvl = min(poe_lvl, 2) if poe_lvl >= 2 else 2
+    elif not has_rt:
+        poe_lvl = min(poe_lvl, 1) if raw_poe is not None else 1
+
+    merged_for_r3 = {**cand, **raw}
+    r3_file, r3_line = _extract_file_and_line(merged_for_r3)
+    r3_transcript = str(
+        merged_for_r3.get("poc_transcript")
+        or merged_for_r3.get("runtime_transcript")
+        or merged_for_r3.get("verification_transcript")
+        or merged_for_r3.get("poc_output")
+        or ""
+    ).strip()
+    r3_res = evaluate_taint_and_runtime_poc_gate(
+        merged_for_r3,
+        repo_path=repo_root,
+        file_path=r3_file,
+        line_number=r3_line,
+        verification_meta=verif_meta,
+        poc_transcript=r3_transcript,
+        allow_without_repo_source_ast=bool(merged_for_r3.get("allow_without_repo_source_ast", False)),
+    )
+    has_proof = bool(has_rt and poe_lvl >= 3 and r3_res.get("passed"))
+    return has_proof, poe_lvl
+
+
 def _run_lean4_draft_gate(
     cand: Dict[str, Any],
     *,
     raw_data: Optional[Dict[str, Any]] = None,
     elig_ok: bool = True,
     dry_run: bool = True,
+    repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Normalizes candidate facts via `build_draft_gate_facts` and verifies them against
@@ -1287,70 +1486,191 @@ def _run_lean4_draft_gate(
     else:
         poe_lvl = 1
 
+    verif_meta = raw.get("verification_meta") if isinstance(raw.get("verification_meta"), dict) else {}
+    backend_str = str(
+        raw.get("verification_backend")
+        or verif_meta.get("backend")
+        or cand.get("verification_backend")
+        or ""
+    ).strip().lower()
     has_rt_test = bool(
-        raw.get("has_runtime_boundary_test")
-        or raw.get("has_independent_runtime_oracle")
-        or raw.get("runtime_poc_passed")
-        or cand.get("has_runtime_boundary_test")
-        or cand.get("has_independent_runtime_oracle")
+        (
+            raw.get("has_runtime_boundary_test")
+            or raw.get("has_independent_runtime_oracle")
+            or raw.get("runtime_boundary_test_passed")
+            or raw.get("runtime_poc_passed")
+            or cand.get("has_runtime_boundary_test")
+            or cand.get("has_independent_runtime_oracle")
+            or cand.get("runtime_poc_passed")
+            or raw.get("poc_verified_runtime")
+            or cand.get("poc_verified_runtime")
+        )
+        and backend_str not in _STATIC_ONLY_BACKENDS
+        and "draft_intel=" not in combined_low
     )
     po_res = raw.get("proof_oracle_result")
+    ev_res = raw.get("evidence_verifier_result")
+    ev_formal = (
+        isinstance(ev_res, dict)
+        and str(ev_res.get("backend") or "").strip().lower() != "static_local_check"
+        and (
+            ev_res.get("formal_proof_verified") is True
+            or str(ev_res.get("epistemic_status") or "").strip().upper() == "PROVEN_RUNTIME"
+        )
+    )
     has_z3 = bool(
         raw.get("has_z3_sat_witness")
         or raw.get("z3_witness")
+        or raw.get("has_lean4_witness")
+        or raw.get("lean4_witness")
+        or cand.get("has_z3_sat_witness")
+        or cand.get("has_lean4_witness")
         or (
             isinstance(po_res, dict)
-            and po_res.get("from_candidate_params")
-            and str(po_res.get("verdict") or po_res.get("z3_status") or "").lower() == "sat"
+            and bool(po_res.get("from_candidate_params") or raw.get("proof_oracle_from_candidate_params"))
+            and str(po_res.get("verdict") or po_res.get("z3_status") or "").strip().lower() in ("sat", "sat_witness")
         )
         or (raw.get("proof_oracle_from_candidate_params") and str(raw.get("z3_status") or "").lower() == "sat")
+        or ev_formal
     )
     det_list = raw.get("detected_by") or cand.get("detected_by")
+    if isinstance(det_list, (list, tuple, set)):
+        indep_det = {
+            str(x).strip().lower()
+            for x in det_list
+            if str(x).strip() and str(x).strip().lower() not in _WRAPPER_ORCHESTRATOR_ENGINES
+        }
+    elif isinstance(det_list, str) and det_list.strip():
+        indep_det = {
+            s.strip().lower()
+            for s in re.split(r"[,;+]", det_list)
+            if s.strip() and s.strip().lower() not in _WRAPPER_ORCHESTRATOR_ENGINES
+        }
+    else:
+        raw_scanner_s = str(raw.get("scanner") or raw.get("source_scanner") or "").strip()
+        indep_det = {
+            s.strip().lower()
+            for s in re.split(r"[,;+]", raw_scanner_s)
+            if s.strip() and s.strip().lower() not in _WRAPPER_ORCHESTRATOR_ENGINES
+        }
     has_multi = bool(raw.get("has_multi_engine_corroboration") or cand.get("has_multi_engine_corroboration")) or (
-        isinstance(det_list, (list, tuple, set))
-        and len({str(x).strip().lower() for x in det_list if str(x).strip()}) >= 2
+        len(indep_det) >= 2
     )
-    # Existing API report_intents from HackerOne do not carry internal `detected_by` metadata;
-    # honor explicit metadata if supplied, otherwise recognize corroborated API intent when it has
-    # an eligible structured_scope_id + (resolved weakness_id OR substantiated deep-audit evidence).
-    has_deep_audit = bool(raw.get("has_deep_audit_evidence") or cand.get("has_deep_audit_evidence"))
-    if (
-        cand.get("source") == "api_report_intent"
-        and det_list is None
-        and not has_multi
-        and not has_z3
-        and not has_rt_test
-        and matched_scope
-        and (cand.get("weakness_id") is not None or has_deep_audit)
-    ):
-        has_multi = True
+    has_deep_audit = bool(
+        raw.get("has_deep_audit_evidence")
+        or raw.get("deep_audit_verified")
+        or cand.get("has_deep_audit_evidence")
+        or cand.get("deep_audit_verified")
+    )
 
     if has_rt_test:
         verif_kind = "runtimeExploit"
-    elif has_z3 or bool(raw.get("has_lean4_witness")) or poe_lvl == 2:
+    elif has_z3 or has_deep_audit or poe_lvl == 2:
         verif_kind = "staticFormal"
     else:
         verif_kind = "staticAst"
+
+    probe_for_facts = dict(raw)
+    if not probe_for_facts.get("file_path") and cand.get("file_location"):
+        probe_for_facts["file_path"] = cand.get("file_location")
+    if not probe_for_facts.get("vulnerability_information") and body:
+        probe_for_facts["vulnerability_information"] = body
+    noise_chk = str(raw.get("noise_reason") or cand.get("noise_reason") or _run_noise_filter(probe_for_facts) or "").lower()
+    unsub_chk = str(raw.get("unsubstantiated_reason") or cand.get("unsubstantiated_reason") or "").lower()
+    is_doc_md = bool(raw.get("is_doc_or_markdown") or cand.get("is_doc_or_markdown") or "doc_or_markdown" in noise_chk)
+    is_docstr = bool(raw.get("is_docstring_or_comment") or cand.get("is_docstring_or_comment") or "comment_or_docstring" in noise_chk)
+    is_hc_fp = bool(
+        raw.get("is_hardcoded_url_parameterized_fp")
+        or cand.get("is_hardcoded_url_parameterized_fp")
+        or "hardcoded_url" in unsub_chk
+        or "parameterized_http" in unsub_chk
+    )
+    is_refuted = bool(
+        str(raw.get("proof_oracle_verdict") or "").upper() == "REFUTED"
+        or str(raw.get("z3_status") or "").lower() == "unsat"
+        or "proof_oracle_refuted" in unsub_chk
+    )
 
     zip_str = str(cand.get("attachment_zip_path") or "").strip()
     archive_present = bool(zip_str and Path(zip_str).is_file())
     requires_archive = not (dry_run and cand.get("source") == "api_report_intent" and not zip_str)
 
+    eff_repo_for_facts = repo_root or raw.get("repo_path") or raw.get("repo_root") or cand.get("repo_path") or None
+    eff_file_for_facts, eff_line_for_facts = _extract_file_and_line(
+        {
+            "file_path": raw.get("file_path") or raw.get("file") or cand.get("file_path") or cand.get("file_location") or cand.get("asset_identifier"),
+            "line_number": raw.get("line_number") or raw.get("line") or cand.get("line_number") or 0,
+            "title": cand.get("title") or raw.get("title") or "",
+            "vulnerability_information": body,
+        }
+    )
+    eff_transcript_for_facts = str(
+        transcript
+        or cand.get("poc_transcript")
+        or raw.get("runtime_transcript")
+        or raw.get("verification_transcript")
+        or raw.get("poc_output")
+        or ""
+    ).strip()
+
     facts_input = {
+        "title": str(cand.get("title") or raw.get("title") or ""),
+        "summary": str(raw.get("summary") or cand.get("summary") or ""),
+        "description": str(raw.get("description") or cand.get("description") or ""),
+        "vulnerability_information": body,
+        "impact": str(cand.get("impact") or raw.get("impact") or ""),
+        "evidence": str(raw.get("evidence") or cand.get("evidence") or ""),
+        "cwe": str(cand.get("weakness_cwe") or raw.get("weakness_cwe") or raw.get("cwe") or ""),
+        "repo_path": str(eff_repo_for_facts) if eff_repo_for_facts else None,
+        "file_path": eff_file_for_facts,
+        "line_number": eff_line_for_facts,
+        "verification_meta": verif_meta,
+        "verification_backend": backend_str,
+        "poc_transcript": eff_transcript_for_facts,
+        "poc_verified_runtime": bool(
+            (raw.get("poc_verified_runtime") or cand.get("poc_verified_runtime"))
+            and backend_str not in _STATIC_ONLY_BACKENDS
+        ),
+        "runtime_poc_passed": bool(raw.get("runtime_poc_passed") or cand.get("runtime_poc_passed")),
+        "runtime_boundary_test_passed": bool(
+            raw.get("runtime_boundary_test_passed") or cand.get("runtime_boundary_test_passed")
+        ),
+        "epistemic_status": ep_status,
+        "evidence_lane": ev_lane,
+        "poe_level": poe_lvl,
+        "taint_slice": raw.get("taint_slice") if raw.get("taint_slice") is not None else cand.get("taint_slice"),
+        "taint_path": str(raw.get("taint_path") or cand.get("taint_path") or ""),
+        "attacker_entry_point": str(
+            raw.get("attacker_entry_point")
+            or raw.get("entry_point")
+            or cand.get("attacker_entry_point")
+            or ""
+        ),
+        "trust_boundary": str(raw.get("trust_boundary") or cand.get("trust_boundary") or ""),
+        "sink_expression": str(
+            raw.get("sink_expression") or raw.get("sink") or cand.get("sink_expression") or ""
+        ),
+        "vulnerable_mechanism": str(
+            raw.get("vulnerable_mechanism") or raw.get("mechanism") or cand.get("vulnerable_mechanism") or ""
+        ),
+        "allow_without_repo_source_ast": bool(
+            raw.get("allow_without_repo_source_ast", cand.get("allow_without_repo_source_ast", False))
+        ),
         "matched_structured_scope": matched_scope,
         "eligible_for_submission": eligible_sub,
         "explicitly_out_of_scope": False,
         "verification_kind": verif_kind,
         "claimed_poe_level": poe_lvl,
         "claims_proven_runtime": claims_rt,
-        "is_doc_or_markdown": False,
-        "is_docstring_or_comment": False,
-        "proof_oracle_refuted": str(raw.get("proof_oracle_verdict") or "").upper() == "REFUTED",
-        "is_hardcoded_url_parameterized_fp": False,
+        "is_doc_or_markdown": is_doc_md,
+        "is_docstring_or_comment": is_docstr,
+        "proof_oracle_refuted": is_refuted,
+        "is_hardcoded_url_parameterized_fp": is_hc_fp,
         "has_multi_engine_corroboration": has_multi,
         "has_deep_audit_evidence": has_deep_audit,
         "has_z3_sat_witness": has_z3,
         "has_runtime_boundary_test": has_rt_test,
+        "has_independent_runtime_oracle": has_rt_test,
         "auto_submit_forbidden": True,
         "submission_allowed": False,
         "requires_archive": requires_archive,
@@ -1362,8 +1682,7 @@ def _run_lean4_draft_gate(
         ),
         "is_duplicate_intent": False,
     }
-    facts = build_draft_gate_facts(facts_input)
-    return verify_draft_quality_with_lean4(facts)
+    return verify_draft_quality_with_lean4(facts_input)
 
 
 def _check_structured_scope_for_candidate(
@@ -1775,8 +2094,13 @@ def collect_eligible_portal_draft_candidates(
             )
             continue
 
-        poc_ok = (data.get("poc_verified") is True) or (
-            str(data.get("verification_status") or "").strip().lower() in ("static_verified", "runtime_verified")
+        poc_ok = (
+            (data.get("poc_verified") is True)
+            or (data.get("poc_verified_runtime") is True)
+            or (
+                str(data.get("verification_status") or "").strip().lower()
+                in ("static_verified", "runtime_verified")
+            )
         )
         if not poc_ok or str(data.get("status") or "").strip() != "staged_ready" or data.get("quality_gate_issues"):
             skipped.append(
@@ -1789,8 +2113,32 @@ def collect_eligible_portal_draft_candidates(
             )
             continue
 
+        # Merge linked bundle_path and verification zip metadata.json (non-overwriting)
+        bundle_p_s = str(data.get("bundle_path") or "").strip()
+        if bundle_p_s and Path(bundle_p_s).is_file() and Path(bundle_p_s).suffix.lower() == ".json":
+            try:
+                b_loaded_s = json.loads(Path(bundle_p_s).read_text(encoding="utf-8", errors="replace"))
+                if isinstance(b_loaded_s, dict):
+                    for bk, bv in b_loaded_s.items():
+                        if bv is not None:
+                            data.setdefault(bk, bv)
+            except Exception:
+                pass
+        raw_zip_pre = str(data.get("attachment_zip_path") or "").strip()
+        default_zip_pre = sp.with_name(f"{sp.stem}_verification.zip")
+        zip_meta_s = _load_zip_metadata(raw_zip_pre) or _load_zip_metadata(default_zip_pre)
+        for zk, zv in zip_meta_s.items():
+            if zv is not None:
+                data.setdefault(zk, zv)
+
         title = str(data.get("title") or "").strip()
         vuln_info = str(data.get("vulnerability_information") or "").strip()
+        if not vuln_info:
+            md_cand_s = str(data.get("markdown_path") or "").strip() or str(sp.with_suffix(".md"))
+            if md_cand_s and Path(md_cand_s).is_file():
+                vuln_info = Path(md_cand_s).read_text(encoding="utf-8", errors="replace").strip()
+                if vuln_info:
+                    data["vulnerability_information"] = vuln_info
         if not title or not vuln_info:
             continue
 
@@ -1805,23 +2153,6 @@ def collect_eligible_portal_draft_candidates(
                     "program_handle": prog,
                     "status": "skipped_noise_finding",
                     "reason": noise_reason,
-                }
-            )
-            continue
-
-        unsub_reason = _run_unsubstantiated_filter(data, eff_repo_root)
-        if not unsub_reason:
-            unsub_reason = _classify_legacy_epistemic_overclaim(data)
-        if unsub_reason:
-            skipped_unsubstantiated_count += 1
-            rejected_candidate_ids.add(rep_id)
-            skipped.append(
-                {
-                    "source": "staged_json",
-                    "id": rep_id,
-                    "program_handle": prog,
-                    "status": "skipped_unsubstantiated_finding",
-                    "reason": unsub_reason,
                 }
             )
             continue
@@ -1886,6 +2217,24 @@ def collect_eligible_portal_draft_candidates(
             )
             continue
 
+        unsub_reason = _run_unsubstantiated_filter(data, eff_repo_root)
+        if not unsub_reason:
+            unsub_reason = _classify_legacy_epistemic_overclaim(data)
+        if unsub_reason:
+            skipped_unsubstantiated_count += 1
+            rejected_candidate_ids.add(rep_id)
+            skipped.append(
+                {
+                    "source": "staged_json",
+                    "id": rep_id,
+                    "program_handle": prog,
+                    "status": unsub_reason if unsub_reason.startswith("blocked_") else "skipped_unsubstantiated_finding",
+                    "rejection_code": unsub_reason,
+                    "reason": unsub_reason,
+                }
+            )
+            continue
+
         # Validate or locate _verification.zip
         raw_zip = str(data.get("attachment_zip_path") or "").strip()
         default_zip = sp.with_name(f"{sp.stem}_verification.zip")
@@ -1921,6 +2270,7 @@ def collect_eligible_portal_draft_candidates(
         ).strip()
         linked_ticket_id = rep_id if rep_id in ticket_by_id else ""
         vuln_with_manifest = _ensure_verification_archive_manifest(vuln_info, zip_p)
+        ext_file_s, ext_line_s = _extract_file_and_line(data)
         cand = {
             "source": "staged_json",
             "candidate_id": rep_id,
@@ -1935,15 +2285,63 @@ def collect_eligible_portal_draft_candidates(
             "structured_scope_id": sc_id,
             "asset_identifier": asset_id,
             "file_location": file_loc or asset_id,
+            "file_path": str(data.get("file_path") or ext_file_s or ""),
+            "line_number": int(data.get("line_number") or ext_line_s or 0),
+            "repo_path": str(data.get("repo_path") or (str(eff_repo_root) if eff_repo_root is not None else "")),
             "github_url": github_url,
             "symbol": _extract_symbol_hint(data),
             "attachment_zip_path": str(zip_p) if zip_p is not None else "",
             "staged_json_path": str(sp),
             "ticket_draft_id": linked_ticket_id,
             "report_intent_id": str(data.get("report_intent_id") or ""),
+            "verification_backend": str(
+                data.get("verification_backend")
+                or (data.get("verification_meta") or {}).get("backend")
+                or ""
+            ),
+            "verification_meta": data.get("verification_meta") if isinstance(data.get("verification_meta"), dict) else {},
+            "poc_transcript": str(
+                data.get("poc_transcript")
+                or data.get("runtime_transcript")
+                or data.get("verification_transcript")
+                or data.get("poc_output")
+                or ""
+            ),
+            "taint_slice": data.get("taint_slice"),
+            "taint_path": str(data.get("taint_path") or ""),
+            "attacker_entry_point": str(data.get("attacker_entry_point") or data.get("entry_point") or ""),
+            "trust_boundary": str(data.get("trust_boundary") or ""),
+            "sink_expression": str(data.get("sink_expression") or data.get("sink") or ""),
+            "epistemic_status": str(data.get("epistemic_status") or ""),
+            "evidence_lane": str(data.get("evidence_lane") or ""),
+            "poe_level": data.get("poe_level"),
+            "poc_verified_runtime": bool(data.get("poc_verified_runtime")),
+            "has_independent_runtime_oracle": bool(data.get("has_independent_runtime_oracle")),
+            "runtime_poc_passed": bool(data.get("runtime_poc_passed")),
+            "runtime_boundary_test_passed": bool(data.get("runtime_boundary_test_passed")),
         }
+        has_proof_s, eff_poe_s = _has_substantive_draft_proof(data, cand, repo_root=eff_repo_root)
+        if not has_proof_s or eff_poe_s < 3:
+            skipped_unsubstantiated_count += 1
+            rejected_candidate_ids.add(rep_id)
+            skipped.append(
+                {
+                    "source": "staged_json",
+                    "id": rep_id,
+                    "program_handle": prog,
+                    "status": "blocked_missing_runtime_poc",
+                    "reason": "blocked_missing_runtime_poc",
+                }
+            )
+            continue
         if enforce_lean4_gate:
-            lean4_res = _run_lean4_draft_gate(cand, raw_data=data, elig_ok=True, dry_run=dry_run)
+            lean4_res = _run_lean4_draft_gate(
+                cand,
+                raw_data=data,
+                elig_ok=True,
+                dry_run=dry_run,
+                repo_root=eff_repo_root,
+            )
             if not lean4_res.get("passed"):
                 skipped_lean4_count += 1
                 rejected_candidate_ids.add(rep_id)
@@ -1997,35 +2395,64 @@ def collect_eligible_portal_draft_candidates(
                 continue
 
             md_path_raw = str(row.get("local_markdown_path") or "").strip()
+            bundle_raw_t = str(row.get("bundle_path") or "").strip()
+            bdata_t: Dict[str, Any] = {}
+            if bundle_raw_t and Path(bundle_raw_t).is_file() and Path(bundle_raw_t).suffix.lower() == ".json":
+                try:
+                    loaded_bt = json.loads(Path(bundle_raw_t).read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded_bt, dict):
+                        bdata_t = loaded_bt
+                except Exception:
+                    bdata_t = {}
+            zip_cand_t = (
+                bundle_raw_t if bundle_raw_t.lower().endswith(".zip")
+                else (
+                    str(Path(md_path_raw).with_name(f"{Path(md_path_raw).stem}_verification.zip"))
+                    if md_path_raw
+                    else str(h1_dir / f"{did}_verification.zip")
+                )
+            )
+            for zk, zv in _load_zip_metadata(zip_cand_t).items():
+                if zv is not None:
+                    bdata_t.setdefault(zk, zv)
             vuln_info = ""
             if md_path_raw and Path(md_path_raw).is_file():
                 vuln_info = Path(md_path_raw).read_text(encoding="utf-8", errors="replace").strip()
+            if not vuln_info:
+                vuln_info = str(bdata_t.get("vulnerability_information") or "").strip()
             if not vuln_info:
                 vuln_info = (
                     f"## Summary\n\n`{row.get('asset_identifier') or prog}` exhibits `{row.get('weakness_cwe') or 'CWE-20'}`: "
                     f"{row.get('title')}.\n\n{row.get('notes') or ''}".strip()
                 )
 
+            eff_lane_t = str(bdata_t.get("evidence_lane") or row.get("evidence_lane") or "").strip()
+            eff_ep_t = str(bdata_t.get("epistemic_status") or row.get("epistemic_status") or "").strip()
+            eff_poe_t_raw = bdata_t.get("poe_level") if bdata_t.get("poe_level") is not None else row.get("poe_level")
             is_legacy_static = (
                 "draft_intel=" in vuln_info.lower()
                 or "rfchunt-sec-001" in vuln_info.lower()
-                or str(row.get("evidence_lane") or "").upper() in ("DETERMINISTIC_STATIC", "")
+                or eff_lane_t.upper() in ("DETERMINISTIC_STATIC", "")
             )
             raw_scanner = str(row.get("source_scanner") or "").strip()
             det_list_t = [s.strip() for s in raw_scanner.split(",") if s.strip()] if raw_scanner else []
             probe_dict = {
-                "file_path": str(row.get("asset_identifier") or ""),
+                **bdata_t,
+                "file_path": str(bdata_t.get("file_path") or row.get("asset_identifier") or ""),
                 "asset": str(row.get("asset_identifier") or ""),
                 "title": str(row.get("title") or ""),
                 "rule_id": str(row.get("source_rule_id") or ""),
                 "scanner": raw_scanner,
-                "detected_by": det_list_t,
+                "detected_by": bdata_t.get("detected_by") or det_list_t,
                 "vulnerability_information": vuln_info,
-                "evidence": str(row.get("notes") or ""),
-                "epistemic_status": str(row.get("epistemic_status") or ""),
-                "evidence_lane": str(row.get("evidence_lane") or ""),
-                "poe_level": row.get("poe_level"),
-                "poc_verified_runtime": bool(int(row.get("poc_verified_runtime") or 0) == 1) and not is_legacy_static,
+                "evidence": str(bdata_t.get("evidence") or row.get("notes") or ""),
+                "epistemic_status": eff_ep_t,
+                "evidence_lane": eff_lane_t,
+                "poe_level": eff_poe_t_raw,
+                "poc_verified_runtime": (
+                    bool(bdata_t.get("poc_verified_runtime") or int(row.get("poc_verified_runtime") or 0) == 1)
+                    and not is_legacy_static
+                ),
             }
             noise_reason = _run_noise_filter(probe_dict, eff_repo_root)
             if noise_reason:
@@ -2037,22 +2464,6 @@ def collect_eligible_portal_draft_candidates(
                         "program_handle": prog,
                         "status": "skipped_noise_finding",
                         "reason": noise_reason,
-                    }
-                )
-                continue
-
-            unsub_reason = _run_unsubstantiated_filter(probe_dict, eff_repo_root)
-            if not unsub_reason:
-                unsub_reason = _classify_legacy_epistemic_overclaim(probe_dict)
-            if unsub_reason:
-                skipped_unsubstantiated_count += 1
-                skipped.append(
-                    {
-                        "source": "ticket_store",
-                        "id": did,
-                        "program_handle": prog,
-                        "status": "skipped_unsubstantiated_finding",
-                        "reason": unsub_reason,
                     }
                 )
                 continue
@@ -2112,6 +2523,23 @@ def collect_eligible_portal_draft_candidates(
                 )
                 continue
 
+            unsub_reason = _run_unsubstantiated_filter(probe_dict, eff_repo_root)
+            if not unsub_reason:
+                unsub_reason = _classify_legacy_epistemic_overclaim(probe_dict)
+            if unsub_reason:
+                skipped_unsubstantiated_count += 1
+                skipped.append(
+                    {
+                        "source": "ticket_store",
+                        "id": did,
+                        "program_handle": prog,
+                        "status": unsub_reason if unsub_reason.startswith("blocked_") else "skipped_unsubstantiated_finding",
+                        "rejection_code": unsub_reason,
+                        "reason": unsub_reason,
+                    }
+                )
+                continue
+
             bundle_raw = str(row.get("bundle_path") or "").strip()
             zip_p = _validate_zip_attachment(bundle_raw) if bundle_raw else None
             if zip_p is None and md_path_raw:
@@ -2130,6 +2558,7 @@ def collect_eligible_portal_draft_candidates(
                 )
 
             vuln_with_manifest = _ensure_verification_archive_manifest(vuln_info, zip_p)
+            ext_file_t, ext_line_t = _extract_file_and_line(probe_dict)
             cand = {
                 "source": "ticket_store",
                 "candidate_id": did,
@@ -2142,19 +2571,67 @@ def collect_eligible_portal_draft_candidates(
                 "impact": str(row.get("notes") or f"Security defect on {asset_id or prog} ({cwe or 'CWE-20'}).").strip(),
                 "severity_rating": str(row.get("severity_rating") or "High").strip().capitalize(),
                 "weakness_cwe": cwe,
-                "weakness_id": None,
+                "weakness_id": bdata_t.get("weakness_id"),
                 "structured_scope_id": sc_id_t,
                 "asset_identifier": asset_id,
                 "file_location": file_loc_t or asset_id,
+                "file_path": str(probe_dict.get("file_path") or ext_file_t or ""),
+                "line_number": int(probe_dict.get("line_number") or ext_line_t or 0),
+                "repo_path": str(probe_dict.get("repo_path") or (str(eff_repo_root) if eff_repo_root is not None else "")),
                 "github_url": github_url,
-                "symbol": "",
+                "symbol": str(probe_dict.get("symbol") or ""),
                 "attachment_zip_path": str(zip_p) if zip_p is not None else "",
                 "staged_json_path": "",
                 "ticket_draft_id": did,
                 "report_intent_id": "",
+                "verification_backend": str(
+                    probe_dict.get("verification_backend")
+                    or (probe_dict.get("verification_meta") or {}).get("backend")
+                    or ""
+                ),
+                "verification_meta": probe_dict.get("verification_meta") if isinstance(probe_dict.get("verification_meta"), dict) else {},
+                "poc_transcript": str(
+                    probe_dict.get("poc_transcript")
+                    or probe_dict.get("runtime_transcript")
+                    or probe_dict.get("verification_transcript")
+                    or probe_dict.get("poc_output")
+                    or ""
+                ),
+                "taint_slice": probe_dict.get("taint_slice"),
+                "taint_path": str(probe_dict.get("taint_path") or ""),
+                "attacker_entry_point": str(probe_dict.get("attacker_entry_point") or probe_dict.get("entry_point") or ""),
+                "trust_boundary": str(probe_dict.get("trust_boundary") or ""),
+                "sink_expression": str(probe_dict.get("sink_expression") or probe_dict.get("sink") or ""),
+                "epistemic_status": str(probe_dict.get("epistemic_status") or ""),
+                "evidence_lane": str(probe_dict.get("evidence_lane") or ""),
+                "poe_level": probe_dict.get("poe_level"),
+                "poc_verified_runtime": bool(probe_dict.get("poc_verified_runtime")),
+                "has_independent_runtime_oracle": bool(probe_dict.get("has_independent_runtime_oracle")),
+                "runtime_poc_passed": bool(probe_dict.get("runtime_poc_passed")),
+                "runtime_boundary_test_passed": bool(probe_dict.get("runtime_boundary_test_passed")),
             }
+            has_proof_t, eff_poe_t = _has_substantive_draft_proof(probe_dict, cand, repo_root=eff_repo_root)
+            if not has_proof_t or eff_poe_t < 3:
+                skipped_unsubstantiated_count += 1
+                rejected_candidate_ids.add(did)
+                skipped.append(
+                    {
+                        "source": "ticket_store",
+                        "id": did,
+                        "program_handle": prog,
+                        "status": "blocked_missing_runtime_poc",
+                        "reason": "blocked_missing_runtime_poc",
+                    }
+                )
+                continue
             if enforce_lean4_gate:
-                lean4_res = _run_lean4_draft_gate(cand, raw_data=probe_dict, elig_ok=True, dry_run=dry_run)
+                lean4_res = _run_lean4_draft_gate(
+                    cand,
+                    raw_data=probe_dict,
+                    elig_ok=True,
+                    dry_run=dry_run,
+                    repo_root=eff_repo_root,
+                )
                 if not lean4_res.get("passed"):
                     skipped_lean4_count += 1
                     rejected_candidate_ids.add(did)
@@ -2413,37 +2890,12 @@ def collect_eligible_portal_draft_candidates(
                 )
                 continue
 
-            if _is_substantiated_deep_audit_intent(intent_state=intent_state, title=title, desc=desc):
-                has_rt_oracle = _has_verified_runtime_transcript(desc, intent_meta)
-                probe_dict["has_deep_audit_evidence"] = True
-                if "has_independent_runtime_oracle" not in probe_dict:
-                    probe_dict["has_independent_runtime_oracle"] = has_rt_oracle
-                if has_rt_oracle:
-                    probe_dict.setdefault("epistemic_status", "PROVEN_RUNTIME")
-                    probe_dict.setdefault("poe_level", 3)
-                    probe_dict.setdefault("verification_status", "runtime_verified")
-                else:
-                    probe_dict.setdefault("epistemic_status", "STATIC_VERIFIED")
-                    probe_dict.setdefault("poe_level", 2)
-                    probe_dict.setdefault("verification_status", "static_verified")
+            file_loc, line_loc_i = _extract_file_and_line(probe_dict)
+            if file_loc and not probe_dict.get("file_path"):
+                probe_dict["file_path"] = file_loc
+            if line_loc_i > 0 and not probe_dict.get("line_number"):
+                probe_dict["line_number"] = line_loc_i
 
-            unsub_reason = _run_unsubstantiated_filter(probe_dict, intent_repo_root)
-            if not unsub_reason:
-                unsub_reason = _classify_legacy_epistemic_overclaim(probe_dict)
-            if unsub_reason:
-                skipped_unsubstantiated_count += 1
-                skipped.append(
-                    {
-                        "source": "api_report_intent",
-                        "id": intent_id,
-                        "program_handle": prog,
-                        "status": "skipped_unsubstantiated_finding",
-                        "reason": unsub_reason,
-                    }
-                )
-                continue
-
-            file_loc, _ = _extract_file_and_line(probe_dict)
             if _is_duplicate_candidate(
                 prog=prog,
                 asset_or_file=file_loc or scope_asset_ident,
@@ -2460,6 +2912,32 @@ def collect_eligible_portal_draft_candidates(
                         "id": intent_id,
                         "program_handle": prog,
                         "status": "skipped_duplicate_finding",
+                    }
+                )
+                continue
+
+            if _is_substantiated_deep_audit_intent(intent_state=intent_state, title=title, desc=desc):
+                if _has_verified_runtime_transcript(desc, intent_meta):
+                    probe_dict.setdefault("has_independent_runtime_oracle", True)
+                    probe_dict.setdefault("poc_verified_runtime", True)
+                    probe_dict.setdefault("epistemic_status", "PROVEN_RUNTIME")
+                    probe_dict.setdefault("poe_level", 3)
+                    probe_dict.setdefault("verification_status", "runtime_verified")
+                # Never promote intents lacking a verified runtime transcript to poe_level=2 / has_deep_audit_evidence=True
+
+            unsub_reason = _run_unsubstantiated_filter(probe_dict, intent_repo_root)
+            if not unsub_reason:
+                unsub_reason = _classify_legacy_epistemic_overclaim(probe_dict)
+            if unsub_reason:
+                skipped_unsubstantiated_count += 1
+                skipped.append(
+                    {
+                        "source": "api_report_intent",
+                        "id": intent_id,
+                        "program_handle": prog,
+                        "status": unsub_reason if unsub_reason.startswith("blocked_") else "skipped_unsubstantiated_finding",
+                        "rejection_code": unsub_reason,
+                        "reason": unsub_reason,
                     }
                 )
                 continue
@@ -2510,6 +2988,12 @@ def collect_eligible_portal_draft_candidates(
                 "structured_scope_id": scope_id,
                 "asset_identifier": scope_asset_ident,
                 "file_location": file_loc or scope_asset_ident,
+                "file_path": str(probe_dict.get("file_path") or file_loc or ""),
+                "line_number": int(probe_dict.get("line_number") or line_loc_i or 0),
+                "repo_path": str(
+                    probe_dict.get("repo_path")
+                    or (str(intent_repo_root) if intent_repo_root is not None else "")
+                ),
                 "github_url": github_url,
                 "symbol": _extract_symbol_hint(probe_dict),
                 "attachment_zip_path": str(zip_p) if zip_p is not None else "",
@@ -2518,13 +3002,55 @@ def collect_eligible_portal_draft_candidates(
                 "report_intent_id": intent_id,
                 "has_deep_audit_evidence": bool(probe_dict.get("has_deep_audit_evidence", False)),
                 "has_independent_runtime_oracle": bool(probe_dict.get("has_independent_runtime_oracle", False)),
+                "runtime_poc_passed": bool(probe_dict.get("runtime_poc_passed", False)),
+                "runtime_boundary_test_passed": bool(probe_dict.get("runtime_boundary_test_passed", False)),
+                "poc_verified_runtime": bool(probe_dict.get("poc_verified_runtime", False)),
                 "epistemic_status": str(probe_dict.get("epistemic_status") or ""),
+                "evidence_lane": str(probe_dict.get("evidence_lane") or ""),
                 "poe_level": probe_dict.get("poe_level"),
                 "verification_status": str(probe_dict.get("verification_status") or ""),
+                "verification_backend": str(
+                    probe_dict.get("verification_backend")
+                    or (probe_dict.get("verification_meta") or {}).get("backend")
+                    or ""
+                ),
+                "verification_meta": probe_dict.get("verification_meta") if isinstance(probe_dict.get("verification_meta"), dict) else {},
+                "poc_transcript": str(
+                    probe_dict.get("poc_transcript")
+                    or probe_dict.get("runtime_transcript")
+                    or probe_dict.get("verification_transcript")
+                    or probe_dict.get("poc_output")
+                    or ""
+                ),
+                "taint_slice": probe_dict.get("taint_slice"),
+                "taint_path": str(probe_dict.get("taint_path") or ""),
+                "attacker_entry_point": str(probe_dict.get("attacker_entry_point") or probe_dict.get("entry_point") or ""),
+                "trust_boundary": str(probe_dict.get("trust_boundary") or ""),
+                "sink_expression": str(probe_dict.get("sink_expression") or probe_dict.get("sink") or ""),
                 "_has_local_repos_cache": local_cache_checkout is not None,
             }
+            has_proof_i, eff_poe_i = _has_substantive_draft_proof(probe_dict, cand, repo_root=intent_repo_root)
+            if not has_proof_i or eff_poe_i < 3:
+                skipped_unsubstantiated_count += 1
+                rejected_candidate_ids.add(intent_id)
+                skipped.append(
+                    {
+                        "source": "api_report_intent",
+                        "id": intent_id,
+                        "program_handle": prog,
+                        "status": "blocked_missing_runtime_poc",
+                        "reason": "blocked_missing_runtime_poc",
+                    }
+                )
+                continue
             if enforce_lean4_gate:
-                lean4_res = _run_lean4_draft_gate(cand, raw_data=probe_dict, elig_ok=elig_ok, dry_run=dry_run)
+                lean4_res = _run_lean4_draft_gate(
+                    cand,
+                    raw_data=probe_dict,
+                    elig_ok=elig_ok,
+                    dry_run=dry_run,
+                    repo_root=intent_repo_root,
+                )
                 if not lean4_res.get("passed"):
                     skipped_lean4_count += 1
                     skipped.append(
@@ -3735,6 +4261,32 @@ def save_portal_drafts_via_cdp(
                         "program_handle": cand["program_handle"],
                         "status": "skipped_duplicate_finding",
                         "existing_portal_report_id": str(dup_live.get("id") or ""),
+                    }
+                )
+                continue
+            r3_cand_gate = evaluate_taint_and_runtime_poc_gate(
+                cand,
+                repo_path=cand.get("repo_path") or repo_root,
+                file_path=str(cand.get("file_path") or cand.get("file_location") or ""),
+                line_number=int(cand.get("line_number") or 0),
+                verification_meta=cand.get("verification_meta") if isinstance(cand.get("verification_meta"), dict) else None,
+                poc_transcript=str(cand.get("poc_transcript") or ""),
+                allow_without_repo_source_ast=bool(cand.get("allow_without_repo_source_ast", False)),
+            )
+            if not r3_cand_gate.get("passed"):
+                rej_code = str(r3_cand_gate.get("rejection_code") or "blocked_missing_runtime_poc")
+                results.append(
+                    {
+                        "source": cand["source"],
+                        "candidate_id": cand["candidate_id"],
+                        "program_handle": cand["program_handle"],
+                        "status": rej_code,
+                        "rejection_code": rej_code,
+                        "reason": str(r3_cand_gate.get("reason") or rej_code),
+                        "saved": False,
+                        "auto_submitted": False,
+                        "submission_allowed": False,
+                        "auto_submit_forbidden": True,
                     }
                 )
                 continue

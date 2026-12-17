@@ -540,7 +540,7 @@ def test_loop4_sandbox_http_probe_headers_and_fail_closed_3way_gate(tmp_path: Pa
         asset="src/sdjwt.py",
         title="SD-JWT missing cnf holder binding check",
         summary=(
-            "Verifier accepts SD-JWT presentations without validating cnf holder key binding against nonce, "
+            "Verifier accepts SD-JWT presentations from req.body.presentation without validating cnf holder key binding against nonce, "
             "allowing unauthorized credential replay."
         ),
         impact="Unauthorized credential presentation replay.",
@@ -548,6 +548,13 @@ def test_loop4_sandbox_http_probe_headers_and_fail_closed_3way_gate(tmp_path: Pa
         severity="HIGH",
         poc_verified=True,
         poc_transcript=f"Verified replay transcript token={raw_secret}",
+        epistemic_status="PROVEN_RUNTIME",
+        poe_level=3,
+        verification_backend="linux_poc_runner",
+        taint_path="req.body.presentation -> sdjwt.verify() -> unauthorized credential replay",
+        attacker_entry_point="HTTP request body req.body.presentation",
+        trust_boundary="unauthenticated presenter -> SD-JWT verifier",
+        sink_expression="sdjwt.verify(req.body.presentation)",
         eligibility_db=elig,
         output_dir=out_ok,
         trigger_browser=True,
@@ -713,6 +720,15 @@ def test_bugbounty_mcp_server_fast_ooda_stage_draft_and_toolchain_14_keys(tmp_pa
                         ),
                         "impact": "Authentication bypass.",
                         "poc_verified": True,
+                        "poc_verified_runtime": True,
+                        "verification_backend": "linux_poc_runner",
+                        "epistemic_status": "PROVEN_RUNTIME",
+                        "poe_level": 3,
+                        "poc_transcript": "HTTP/1.1 200 OK\nexit_code=0 reproduced JWT verification bypass",
+                        "taint_path": "req.headers.authorization -> gateway.verify_jwt() -> jwt.decode(token, verify=False)",
+                        "attacker_entry_point": "HTTP Authorization header req.headers.authorization",
+                        "trust_boundary": "unauthenticated HTTP client -> API gateway JWT verifier",
+                        "sink_expression": "jwt.decode(req.headers.authorization, verify=False)",
                         "out_path": str(staged_path),
                         "eligibility_db_path": str(elig.db_path),
                     },

@@ -31,6 +31,8 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
+
 DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET = 8
 DEFAULT_EXCERPT_RADIUS = 6
 
@@ -347,6 +349,7 @@ def extract_local_triage_candidates(
     target_dir: Path | None = None,
     max_candidates: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
     include_workflow_hygiene: bool = False,
+    require_taint_and_runtime_poc: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Extracts top production-code HIGH/CRITICAL multi-engine corroborated (or
@@ -409,6 +412,43 @@ def extract_local_triage_candidates(
             rule_id = _extract_primary_rule_id(item)
             if not include_workflow_hygiene and is_low_signal_workflow_hygiene_rule(rule_id):
                 continue
+
+            cand_title = _sanitize_text(str(item.get("title") or f"{rule_id} in {rel_fp}:{line_num}"))[:180]
+            cand_summary = _sanitize_text(str(item.get("summary") or ""))[:1200]
+            r3_probe = dict(item)
+            r3_probe.update(
+                {
+                    "file_path": rel_fp,
+                    "line_number": line_num,
+                    "cwe": cwe,
+                    "rule_id": rule_id,
+                    "title": cand_title,
+                    "summary": cand_summary,
+                }
+            )
+            r3_res = evaluate_taint_and_runtime_poc_gate(
+                r3_probe,
+                repo_path=target_dir,
+                file_path=rel_fp,
+                line_number=line_num,
+                verification_meta=(
+                    item.get("verification_meta")
+                    if isinstance(item.get("verification_meta"), Mapping)
+                    else None
+                ),
+                poc_transcript=str(
+                    item.get("poc_transcript")
+                    or item.get("runtime_transcript")
+                    or item.get("verification_transcript")
+                    or item.get("poc_output")
+                    or ""
+                ),
+            )
+            if r3_res["uses_hardcoded_constant_only"] or r3_res["is_raw_escalation_narrative"]:
+                continue
+            if require_taint_and_runtime_poc and not r3_res["passed"]:
+                continue
+
             dedup_k = f"{rel_fp.lower()}|{line_num}|{cwe}|{rule_id.lower()}"
             if dedup_k in seen_local:
                 continue
@@ -434,10 +474,15 @@ def extract_local_triage_candidates(
                     "confidence": round(float(item.get("ensemble_confidence") or item.get("confidence") or 0.75), 4),
                     "priority_score": priority,
                     "disposition": disp or "CORROBORATED_STATIC",
-                    "title": _sanitize_text(str(item.get("title") or f"{rule_id} in {rel_fp}:{line_num}"))[:180],
-                    "summary": _sanitize_text(str(item.get("summary") or ""))[:1200],
+                    "title": cand_title,
+                    "summary": cand_summary,
                     "member_notes": member_notes,
                     "source_report": str(json_path),
+                    "taint_source": r3_res["taint_source"],
+                    "vulnerable_mechanism": r3_res["vulnerable_mechanism"],
+                    "sink_expression": r3_res["sink_expression"],
+                    "has_reproduced_runtime_poc": r3_res["has_reproduced_runtime_poc"],
+                    "r3_gate": r3_res,
                 }
             )
 
@@ -591,6 +636,7 @@ def generate_local_triage_drafts(
     cycle_id: str = "",
     max_drafts_per_target: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
     dry_run: bool = False,
+    require_taint_and_runtime_poc: bool = True,
 ) -> dict[str, Any]:
     """
     Extracts top production-code corroborated findings for one target and writes
@@ -600,6 +646,7 @@ def generate_local_triage_drafts(
         target_out_dir,
         target_dir=target_dir,
         max_candidates=max_drafts_per_target,
+        require_taint_and_runtime_poc=require_taint_and_runtime_poc,
     )
     manifest_path = local_drafts_dir / "local_drafts_manifest.json"
     manifest = _load_manifest(manifest_path) if manifest_path.is_file() else {
@@ -691,6 +738,7 @@ def backfill_local_triage_drafts_from_cycles(
     *,
     max_drafts_per_target: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
     dry_run: bool = False,
+    require_taint_and_runtime_poc: bool = True,
 ) -> dict[str, Any]:
     """
     Scans existing `cycle_*` directories inside `out_root` and generates deduplicated
@@ -761,6 +809,7 @@ def backfill_local_triage_drafts_from_cycles(
                 cycle_id=cyc_dir.name,
                 max_drafts_per_target=max_drafts_per_target,
                 dry_run=dry_run,
+                require_taint_and_runtime_poc=require_taint_and_runtime_poc,
             )
             targets_scanned += 1
             total_new += int(res.get("created_count") or 0)

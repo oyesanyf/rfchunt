@@ -67,7 +67,15 @@ def _make_sample_draft(tmp_path: Path) -> Any:
         evidence_lane="LANE_1_PROVEN",
         poe_level=3,
         epistemic_status=EpistemicStatus.PROVEN_RUNTIME.value,
-        poc_verified_runtime=1,
+        poc_verified_runtime=True,
+        verification_backend="docker",
+        poc_transcript="HTTP/1.1 200 OK\nPASS: verified auth bypass reproduced",
+        taint_path="req.headers.authorization -> verify_token(token)",
+        attacker_entry_point="HTTP Authorization header (req.headers.authorization)",
+        trust_boundary="API gateway authentication boundary",
+        sink_expression="verify_token(token)",
+        file_path="src/api/auth.py",
+        line_number=42,
         vulnerability_information="Detailed verified PoC output " * 10,
         impact="Unauthorized administrative access.",
         source_rule_id="AUTH-001",
@@ -765,11 +773,17 @@ def test_validate_and_stage_hackerone_draft_writes_markdown_and_registers_ticket
         severity_rating="High",
         title="JWT alg:none signature bypass in API gateway",
         vulnerability_information=(
-            "The API gateway accepts unsigned JWTs with alg=none during bearer token verification, "
+            "The API gateway accepts unsigned JWTs with alg=none during bearer token verification of req.headers.authorization, "
             "allowing an unauthenticated attacker to forge arbitrary claims and access protected endpoints."
         ),
         impact="Full authentication bypass across protected API routes.",
         poc_verified=True,
+        poc_verified_runtime=True,
+        verification_backend="docker",
+        taint_path="req.headers.authorization -> jwt_verify(token)",
+        attacker_entry_point="HTTP Authorization header (req.headers.authorization)",
+        trust_boundary="API gateway JWT verification",
+        sink_expression="jwt.decode(token, verify=False)",
         out_path=str(staged_out),
         eligibility_db=elig,
         poc_transcript=f"HTTP/1.1 200 OK\nAuthorization: Bearer {raw_secret}\nPASS: bypass confirmed",
@@ -819,6 +833,10 @@ def test_validate_and_stage_hackerone_draft_writes_markdown_and_registers_ticket
             vulnerability_information="Detailed verified vulnerability description exceeding 100 characters cleanly." * 2,
             impact="Auth bypass impact.",
             poc_verified=True,
+            poc_verified_runtime=True,
+            verification_backend="docker",
+            poc_transcript="HTTP/1.1 200 OK\nPASS: JWT alg=none bypass confirmed",
+            taint_path="req.headers.authorization -> jwt_verify(token)",
             out_path=str(tmp_path / "resilient.json"),
             eligibility_db=elig,
             tickets_db_path=str(custom_db),
@@ -846,6 +864,23 @@ def test_mcp_post_ready_drafts_scans_tickets_and_staged_json_drafts(tmp_path: Pa
         "# Ticket Store Verified Finding\n\nDetailed verified runtime finding from HackerOneTicketStore.\n\n## Impact\n\nHigh impact.\n",
         encoding="utf-8",
     )
+    ticket_bundle = tmp_path / "ticket_only_bundle.json"
+    ticket_bundle.write_text(
+        json.dumps(
+            {
+                "has_independent_runtime_oracle": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "verification_meta": {"backend": "docker", "status": "runtime_verified"},
+                "poc_transcript": "HTTP/1.1 200 OK\nPASS: auth bypass reproduced",
+                "taint_path": "req.headers.authorization -> auth_check(token)",
+                "attacker_entry_point": "HTTP Authorization header (req.headers.authorization)",
+                "trust_boundary": "API auth check",
+                "sink_expression": "auth_check(token)",
+            }
+        ),
+        encoding="utf-8",
+    )
     store = HackerOneTicketStore(db_path=h1_dir / "hackerone_tickets.db")
     store.upsert_draft(
         HackerOneReportDraft(
@@ -867,9 +902,13 @@ def test_mcp_post_ready_drafts_scans_tickets_and_staged_json_drafts(tmp_path: Pa
             source_scanner="deep_audit",
             scope_match_status="in_scope",
             markdown_path=str(ticket_md),
+            verification_backend="docker",
+            poc_transcript="HTTP/1.1 200 OK\nPASS: auth bypass reproduced",
+            taint_path="req.headers.authorization -> auth_check(token)",
         ),
         state="ready_to_submit",
         poc_verified_runtime=True,
+        bundle_path=str(ticket_bundle),
     )
 
     # 2. Staged JSON draft in reports/hackerone/*.json (NOT in SQLite store)
@@ -879,15 +918,22 @@ def test_mcp_post_ready_drafts_scans_tickets_and_staged_json_drafts(tmp_path: Pa
                 "status": "staged_ready",
                 "staged": True,
                 "poc_verified": True,
+                "poc_verified_runtime": True,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "poe_level": 3,
                 "program_handle": "anthropic",
                 "report_id": "draft-json-002",
+                "source_rule_id": "SSRF-01",
+                "has_independent_runtime_oracle": True,
+                "verification_backend": "docker",
                 "asset": "src/router.py",
                 "weakness_cwe": "CWE-918",
                 "severity_rating": "High",
                 "title": "SSRF via unvalidated webhook URL",
-                "vulnerability_information": "Verified SSRF allowing internal metadata access with full runtime trace.",
+                "vulnerability_information": "Verified SSRF via req.body.webhook_url allowing internal metadata access with full runtime trace.",
                 "impact": "Server-side request forgery against internal services.",
                 "poc_transcript": "PASS: 169.254.169.254 reachable via webhook callback",
+                "taint_path": "req.body.webhook_url -> requests.post(webhook_url)",
             }
         ),
         encoding="utf-8",
@@ -1087,6 +1133,20 @@ def test_mcp_post_ready_drafts_caches_dedup_fetches_and_caps_max_drafts(
     for idx, t_str in enumerate(titles):
         md_p = h1_dir / f"t_{idx}.md"
         md_p.write_text(f"# {t_str}\n\nVerified PoC output {idx}.\n\n## Impact\n\nHigh impact.\n", encoding="utf-8")
+        bp = h1_dir / f"t_{idx}_bundle.json"
+        bp.write_text(
+            json.dumps(
+                {
+                    "has_independent_runtime_oracle": True,
+                    "poc_verified_runtime": True,
+                    "verification_backend": "docker",
+                    "verification_meta": {"backend": "docker", "status": "runtime_verified"},
+                    "poc_transcript": f"HTTP/1.1 200 OK\nPASS: Verified PoC output {idx}.",
+                    "taint_path": f"req.body.input_{idx} -> sink_fn_{idx}(val)",
+                }
+            ),
+            encoding="utf-8",
+        )
         store.upsert_draft(
             HackerOneReportDraft(
                 draft_id=f"draft-cap-{idx}",
@@ -1107,9 +1167,13 @@ def test_mcp_post_ready_drafts_caches_dedup_fetches_and_caps_max_drafts(
                 source_scanner="deep_audit",
                 scope_match_status="in_scope",
                 markdown_path=str(md_p),
+                verification_backend="docker",
+                poc_transcript=f"HTTP/1.1 200 OK\nPASS: Verified PoC output {idx}.",
+                taint_path=f"req.body.input_{idx} -> sink_fn_{idx}(val)",
             ),
             state="ready_to_submit",
             poc_verified_runtime=True,
+            bundle_path=str(bp),
         )
 
     monkeypatch.setenv("HACKERONE_API_USERNAME", "researcher")
@@ -1397,8 +1461,19 @@ def test_bb_synthesize_and_stage_drafts_filters_noise_verifies_git_url_passes_qa
             "file": "pkg/server/handler.py",
             "line": 8,
             "detected_by": ["bandit", "semgrep"],
+            "z3_status": "sat",
+            "proof_oracle_from_candidate_params": True,
+            "z3_witness": {"device_id": ";id"},
+            "has_independent_runtime_oracle": True,
+            "poc_verified_runtime": True,
+            "verification_backend": "docker",
+            "poc_transcript": "HTTP/1.1 200 OK\nuid=0(root)\nPASS: command injection reproduced",
+            "taint_path": "req.body.device_id -> subprocess.check_output(cmd, shell=True)",
+            "attacker_entry_point": "POST /device req.body.device_id",
+            "trust_boundary": "HTTP request -> shell execution",
+            "sink_expression": "subprocess.check_output(cmd, shell=True)",
             "title": "OS command injection via unsanitized device_id in handle_device_request",
-            "evidence": "subprocess.check_output(cmd, shell=True) interpolates device_id directly",
+            "evidence": "subprocess.check_output(cmd, shell=True) interpolates req.body.device_id directly",
         },
         {
             "rule_id": "PY-MISSING-01",
@@ -1515,6 +1590,20 @@ def test_mcp_post_ready_drafts_skips_cool_off_by_default_and_reports_portal_inte
     for idx, state in enumerate(("held_cool_off", "queued_cooldown", "ready_to_submit")):
         md_p = h1_dir / f"cool_{idx}.md"
         md_p.write_text(f"# Finding {state}\n\nVerified PoC.\n\n## Impact\n\nHigh impact.\n", encoding="utf-8")
+        bp_cool = h1_dir / f"cool_{idx}_bundle.json"
+        bp_cool.write_text(
+            json.dumps(
+                {
+                    "has_independent_runtime_oracle": True,
+                    "poc_verified_runtime": True,
+                    "verification_backend": "docker",
+                    "verification_meta": {"backend": "docker", "status": "runtime_verified"},
+                    "poc_transcript": f"HTTP/1.1 200 OK\nPASS: Verified PoC {idx}.",
+                    "taint_path": f"req.body.param_{idx} -> sink_fn_{idx}(param)",
+                }
+            ),
+            encoding="utf-8",
+        )
         store.upsert_draft(
             HackerOneReportDraft(
                 draft_id=f"draft-cool-{idx}",
@@ -1535,9 +1624,13 @@ def test_mcp_post_ready_drafts_skips_cool_off_by_default_and_reports_portal_inte
                 source_scanner="deep_audit",
                 scope_match_status="in_scope",
                 markdown_path=str(md_p),
+                verification_backend="docker",
+                poc_transcript=f"HTTP/1.1 200 OK\nPASS: Verified PoC {idx}.",
+                taint_path=f"req.body.param_{idx} -> sink_fn_{idx}(param)",
             ),
             state=state,
             poc_verified_runtime=True,
+            bundle_path=str(bp_cool),
         )
 
     monkeypatch.setenv("HACKERONE_API_USERNAME", "researcher")
@@ -1808,8 +1901,9 @@ def test_synthesize_and_stage_creates_redacted_verification_zip(tmp_path: Path) 
         "\n".join(
             [
                 f"# leaked_token = '{raw_secret}'",
-                "def verify_session(token: str) -> bool:",
-                "    return token == 'admin'",
+                "def verify_session(req) -> bool:",
+                "    token = req.headers.get('X-Session-Token', '')",
+                "    return compare_token(token, 'admin')",
                 "",
             ]
         ),
@@ -1839,10 +1933,21 @@ def test_synthesize_and_stage_creates_redacted_verification_zip(tmp_path: Path) 
                 "cwe_id": "CWE-287",
                 "severity": "high",
                 "file": "src/auth.py",
-                "line": 3,
+                "line": 4,
                 "detected_by": ["bandit", "semgrep"],
+                "z3_status": "sat",
+                "proof_oracle_from_candidate_params": True,
+                "z3_witness": {"token": "admin"},
+                "has_independent_runtime_oracle": True,
+                "poc_verified_runtime": True,
+                "verification_backend": "docker",
+                "poc_transcript": f"HTTP/1.1 200 OK\nAuthorization: Bearer {raw_secret}\nPASS: auth bypass reproduced",
+                "taint_path": "req.headers['X-Session-Token'] -> compare_token(token, 'admin')",
+                "attacker_entry_point": "HTTP Header X-Session-Token (req.headers)",
+                "trust_boundary": "Session verification boundary",
+                "sink_expression": "compare_token(token, 'admin')",
                 "title": "Hardcoded session token check in verify_session",
-                "evidence": f"verify_session compares against literal; token={raw_secret}",
+                "evidence": f"verify_session accepts attacker req.headers token={raw_secret}",
             }
         ],
         program_handle="vercel",
@@ -1863,8 +1968,9 @@ def test_synthesize_and_stage_creates_redacted_verification_zip(tmp_path: Path) 
     zip_path = Path(sd["attachment_zip_path"])
     assert zip_path.is_file()
     assert sd["attachment_zip_sha256"]
-    assert sd["verification_backend"] == "static_local_check"
-    assert sd["verification_status"] == "static_verified"
+    assert sd["verification_backend"] == "docker"
+    assert sd["epistemic_status"] == "PROVEN_RUNTIME"
+    assert sd["poe_level"] == 3
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         assert zf.testzip() is None
@@ -1995,8 +2101,16 @@ def test_post_ready_drafts_attaches_verification_zip(tmp_path: Path) -> None:
                 "status": "staged_ready",
                 "staged": True,
                 "poc_verified": True,
+                "poc_verified_runtime": True,
+                "has_independent_runtime_oracle": True,
+                "epistemic_status": "PROVEN_RUNTIME",
+                "verification_backend": "docker",
+                "poc_transcript": "HTTP/1.1 200 OK\nPASS: auth bypass reproduced",
+                "taint_path": "req.headers.authorization -> router_auth(req)",
                 "program_handle": "vercel",
                 "report_id": "draft-zip-01",
+                "has_z3_sat_witness": True,
+                "poe_level": 3,
                 "title": "Verified OSS Auth Issue in Router",
                 "weakness_cwe": "CWE-287",
                 "severity_rating": "High",
@@ -2616,6 +2730,122 @@ def test_director_rejects_synthetic_artex_poe1_and_first_party_installer_fps(tmp
     ]
     assert "src/entrypoints/run.ts" not in ai03_files
     assert "SKILL.md" in ai03_files
+
+
+def test_five_loophole_proof_floor_blocks_wrapper_multi_static_local_and_poe1_post(tmp_path: Path) -> None:
+    import bugbounty_mcp_server as bb
+    from engine.hackerone_porter import HackerOneApiClient
+    from engine.program_eligibility_db import ProgramEligibilityDB
+    from mcp_server import TerminatorMCPServer
+
+    # 1. Wrapper engines alone must NOT satisfy multi-engine corroboration in _classify_unsubstantiated_finding
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "app.py").write_text(
+        "def f(x):\n    return eval(x)\n",
+        encoding="utf-8",
+    )
+    wrapper_only = {
+        "file_path": "src/app.py",
+        "line_number": 2,
+        "rule_id": "HEUR-1",
+        "detected_by": ["mantis_scan_all", "run_ensemble_scan", "artex_run_attack_chain"],
+    }
+    assert bb._classify_unsubstantiated_finding(wrapper_only, repo_dir) is None
+    # Note: rule_id is HEUR-1, so wrapper-only with 0 independent detectors drops into rule check only if empty or single,
+    # while generic RFCHUNT-SEC-001 MUST NOT be rescued by 3 wrapper names:
+    wrapper_generic = dict(wrapper_only, rule_id="RFCHUNT-SEC-001")
+    assert bb._classify_unsubstantiated_finding(wrapper_generic, repo_dir) == "filtered_unsubstantiated_generic_rule:RFCHUNT-SEC-001"
+    assert bb._count_independent_detectors(["mantis_scan_all", "run_ensemble_scan", "artex_run_attack_chain"]) == 0
+    assert bb._count_independent_detectors(["mantis_scan_all", "bandit", "semgrep"]) == 2
+
+    # 2. evidence_verifier_result on static_local_check or bare verified=True must NOT count as real formal witness
+    assert bb._has_real_formal_oracle_witness(
+        {"evidence_verifier_result": {"epistemic_status": "PROVEN_STATIC_INVARIANT", "verified": True, "backend": "static_local_check"}}
+    ) is False
+    assert bb._has_real_formal_oracle_witness(
+        {"evidence_verifier_result": {"verified": True}}
+    ) is False
+    assert bb._has_real_formal_oracle_witness(
+        {"evidence_verifier_result": {"formal_proof_verified": True, "backend": "z3"}}
+    ) is True
+
+    # 3. synthesize_and_stage_drafts skips poe_level=1 static-only candidates by default (allow_static_leads=False)
+    elig = ProgramEligibilityDB(tmp_path / "elig.sqlite3")
+    elig.upsert("acme", "UNLOCKED", offers_bounties=True, signal_required=0.0)
+    h1_out = tmp_path / "reports" / "hackerone"
+    res_syn = bb.synthesize_and_stage_drafts(
+        findings=[
+            {
+                "rule_id": "PY-EVAL-1",
+                "cwe_id": "CWE-94",
+                "severity": "high",
+                "file_path": "src/app.py",
+                "line_number": 2,
+                "detected_by": ["bandit", "semgrep"],
+                "title": "Code injection via eval()",
+                "evidence": "eval(x)",
+            }
+        ],
+        program_handle="acme",
+        repo_path=str(repo_dir),
+        out_dir=str(h1_out),
+        dry_run=False,
+        eligibility_db=elig,
+        tickets_db_path=h1_out / "tickets.db",
+        enforce_lean4_gate=False,
+    )
+    assert res_syn["staged_count"] == 0
+    assert res_syn["filtered_unsubstantiated_count"] >= 1
+    assert any(
+        "blocked_missing_untrusted_taint" in r
+        or "blocked_missing_runtime_poc" in r
+        or "filtered_unsubstantiated_static_only" in r
+        for r in res_syn["rejected_reasons"]
+    )
+
+    # 4. post_ready_drafts blocks poe_level=1 staged_ready JSON (with poc_verified=True & static_local_check)
+    h1_out.mkdir(parents=True, exist_ok=True)
+    (h1_out / "poe1_static.json").write_text(
+        json.dumps(
+            {
+                "status": "staged_ready",
+                "staged": True,
+                "poc_verified": True,
+                "verification_backend": "static_local_check",
+                "program_handle": "acme",
+                "report_id": "draft-poe1-block",
+                "rule_id": "PY-EVAL-1",
+                "detected_by": ["bandit", "semgrep"],
+                "asset": "src/app.py:2",
+                "weakness_cwe": "CWE-94",
+                "severity_rating": "High",
+                "title": "Static-only PoE=1 draft",
+                "vulnerability_information": "Static AST regex match only.",
+                "impact": "Code execution.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "srv.db"))
+    stage_calls: list[Any] = []
+    with patch.object(HackerOneApiClient, "stage_draft_via_api", lambda self, d, **kw: stage_calls.append(d) or {"staged": True}):
+        post_res = srv._execute_tool(
+            "post_ready_drafts",
+            {
+                "delivery_mode": "api_draft",
+                "dry_run": False,
+                "output_dir": str(tmp_path / "reports"),
+            },
+        )
+    assert post_res["staged_count"] == 0
+    assert post_res["skipped_unsubstantiated_count"] >= 1
+    assert stage_calls == []
+    assert any(
+        str(r.get("status") or "").startswith("blocked_")
+        for r in post_res["results"]
+    )
+
 
 
 

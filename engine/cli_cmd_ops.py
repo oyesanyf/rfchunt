@@ -1350,8 +1350,22 @@ def cmd_hackerone(
                     impact=str(d_dict.get("impact") or ""),
                     source_rule_id=str(d_dict.get("source_rule_id") or ""),
                     source_scanner=str(d_dict.get("source_scanner") or ""),
+                    epistemic_status=str(
+                        d_dict.get("epistemic_status") or "PROVEN_STATIC_INVARIANT"
+                    ),
+                    poc_verified_runtime=bool(d_dict.get("poc_verified_runtime", False)),
                     scope_match_status=str(d_dict.get("scope_match_status") or "in_scope"),
                     markdown_path=str(d_dict.get("markdown_path") or ""),
+                    verification_backend=str(d_dict.get("verification_backend") or ""),
+                    poc_transcript=str(d_dict.get("poc_transcript") or ""),
+                    taint_slice=d_dict.get("taint_slice"),
+                    taint_path=str(d_dict.get("taint_path") or ""),
+                    attacker_entry_point=str(d_dict.get("attacker_entry_point") or ""),
+                    trust_boundary=str(d_dict.get("trust_boundary") or ""),
+                    sink_expression=str(d_dict.get("sink_expression") or ""),
+                    repo_path=str(d_dict.get("repo_path") or cli_repo_path or ""),
+                    file_path=str(d_dict.get("file_path") or ""),
+                    line_number=int(d_dict.get("line_number") or 0),
                 )
                 api_staged.append(api_cli.stage_draft_via_api(d_obj, dry_run=dry_run))
         result["api_drafts_staged"] = api_staged

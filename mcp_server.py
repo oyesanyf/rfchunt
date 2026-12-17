@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
 
@@ -2274,6 +2274,11 @@ class TerminatorMCPServer:
                             "type": "boolean",
                             "description": "Force Lean 4 DraftQualityGate kernel evaluation on every staged draft candidate",
                         },
+                        "allow_static_only": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Explicitly opt in to posting poe_level <= 1 static-only drafts without runtime/formal/deep-audit proof (default False).",
+                        },
                     },
                 },
             },
@@ -2425,6 +2430,11 @@ class TerminatorMCPServer:
                         "enforce_lean4_gate": {
                             "type": "boolean",
                             "description": "Force Lean 4 DraftQualityGate kernel evaluation on every staged draft candidate",
+                        },
+                        "allow_static_only": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Explicitly opt in to posting poe_level <= 1 static-only drafts without runtime/formal/deep-audit proof (default False).",
                         },
                     },
                 },
@@ -5973,6 +5983,7 @@ class TerminatorMCPServer:
         elif name == "post_ready_drafts":
             self._reject_shell_execution(args)
             import hashlib
+            import zipfile
             from bugbounty_mcp_server import (
                 _classify_noise_finding,
                 _classify_unsubstantiated_finding,
@@ -5994,6 +6005,7 @@ class TerminatorMCPServer:
                 build_draft_gate_facts,
                 verify_draft_quality_with_lean4,
             )
+            from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 
             programs = self._parse_str_list(args, "programs", None) or []
             requested_delivery_mode = (self._parse_strict_str(args, "delivery_mode", "api_draft") or "api_draft").strip().lower()
@@ -6006,6 +6018,7 @@ class TerminatorMCPServer:
             delivery_mode = "api_draft"
             dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
             include_cool_off = bool(self._parse_strict_bool(args, "include_cool_off", False))
+            allow_static_only = bool(self._parse_strict_bool(args, "allow_static_only", False))
             raw_max_drafts = args.get("max_drafts", 5)
             if isinstance(raw_max_drafts, bool):
                 raise TypeError("max_drafts must be an integer, not bool.")
@@ -6035,6 +6048,7 @@ class TerminatorMCPServer:
             existing_reports_list: List[Dict[str, Any]] = []
             existing_reports_by_title: Dict[str, Dict[str, Any]] = {}
             seen_finding_keys: Set[Tuple[str, str, str]] = set()
+            skipped_unsubstantiated_count = 0
 
             def _add_seen_keys(
                 prog_h: str,
@@ -6190,6 +6204,94 @@ class TerminatorMCPServer:
                 scope_cache[prog_h] = None
                 return None
 
+            def _load_linked_bundle_and_zip_metadata(
+                bundle_json_path: Optional[Path] = None,
+                attachments: Sequence[str] = (),
+            ) -> Dict[str, Any]:
+                recovered: Dict[str, Any] = {}
+                if (
+                    bundle_json_path is not None
+                    and bundle_json_path.suffix.lower() == ".json"
+                    and bundle_json_path.is_file()
+                    and not bundle_json_path.is_symlink()
+                ):
+                    try:
+                        b_loaded = json.loads(bundle_json_path.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(b_loaded, dict):
+                            for k, v in b_loaded.items():
+                                if v is not None:
+                                    recovered.setdefault(k, v)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                for att in attachments:
+                    try:
+                        zp = Path(str(att))
+                        if ".." in zp.parts or zp.is_symlink() or not zp.is_file():
+                            continue
+                        if zp.suffix.lower() != ".zip" or zp.stat().st_size > 10 * 1024 * 1024:
+                            continue
+                        with zipfile.ZipFile(zp, "r") as zf:
+                            names = set(zf.namelist())
+                            if "metadata.json" in names:
+                                z_meta = json.loads(zf.read("metadata.json").decode("utf-8", errors="replace"))
+                                if isinstance(z_meta, dict):
+                                    for k, v in z_meta.items():
+                                        if v is not None:
+                                            recovered.setdefault(k, v)
+                    except Exception:  # noqa: BLE001, S110
+                        continue
+                return recovered
+
+            def _build_h1_draft_with_r3(
+                *,
+                meta: Optional[Mapping[str, Any]] = None,
+                file_path: str = "",
+                line_number: int = 0,
+                poc_transcript: str = "",
+                verification_backend: str = "",
+                repo_path_val: str = "",
+                **base_kwargs: Any,
+            ) -> HackerOneReportDraft:
+                m = dict(meta or {})
+                verif_m = m.get("verification_meta") if isinstance(m.get("verification_meta"), dict) else {}
+                r3_vals: Dict[str, Any] = {
+                    "verification_backend": str(
+                        verification_backend
+                        or m.get("verification_backend")
+                        or verif_m.get("backend")
+                        or ""
+                    ).strip(),
+                    "poc_transcript": str(
+                        poc_transcript
+                        or m.get("poc_transcript")
+                        or m.get("runtime_transcript")
+                        or m.get("verification_transcript")
+                        or m.get("poc_output")
+                        or ""
+                    ).strip(),
+                    "taint_slice": m.get("taint_slice"),
+                    "taint_path": str(m.get("taint_path") or "").strip(),
+                    "attacker_entry_point": str(
+                        m.get("attacker_entry_point") or m.get("entry_point") or ""
+                    ).strip(),
+                    "trust_boundary": str(m.get("trust_boundary") or "").strip(),
+                    "sink_expression": str(m.get("sink_expression") or m.get("sink") or "").strip(),
+                    "repo_path": str(
+                        repo_path_val or m.get("repo_path") or m.get("repo_root") or ""
+                    ).strip(),
+                    "file_path": str(
+                        file_path or m.get("file_path") or m.get("file") or ""
+                    ).strip(),
+                    "line_number": int(line_number or m.get("line_number") or m.get("line") or 0),
+                }
+                dc_fields = getattr(HackerOneReportDraft, "__dataclass_fields__", {})
+                init_r3 = {k: v for k, v in r3_vals.items() if k in dc_fields}
+                draft_inst = HackerOneReportDraft(**base_kwargs, **init_r3)
+                for k, v in r3_vals.items():
+                    if k not in dc_fields:
+                        setattr(draft_inst, k, v)
+                return draft_inst
+
             def _resolve_draft_attachments(
                 bundle_json_path: Optional[Path],
                 md_path: Optional[Path],
@@ -6233,7 +6335,7 @@ class TerminatorMCPServer:
                 raw_meta: Optional[Dict[str, Any]] = None,
                 noise_reason: Optional[str] = None,
             ) -> Optional[Dict[str, Any]]:
-                nonlocal posted_count, skipped_duplicate_count, skipped_scope_count, skipped_lean4_count
+                nonlocal posted_count, skipped_duplicate_count, skipped_scope_count, skipped_lean4_count, skipped_unsubstantiated_count
                 att_list = [str(a) for a in attachments if str(a).strip()]
                 norm_title = re.sub(r"\s+", " ", str(draft_obj.title or "").strip().lower())
                 cand_keys = build_finding_dedup_keys(
@@ -6409,8 +6511,74 @@ class TerminatorMCPServer:
                             "reason": "unresolved_program_weakness_id",
                         }
 
-                # R9 Lean 4 + lake Quality Gate
-                pre_lean = raw_meta.get("lean4_quality_gate") if isinstance(raw_meta, dict) else None
+                # R3 / R9 Unified Gate Precedence (Lean 4 when enabled; fail-closed R3 Python guard always)
+                meta_dict = dict(raw_meta or {})
+                if att_list:
+                    zip_recovered = _load_linked_bundle_and_zip_metadata(None, att_list)
+                    for zk, zv in zip_recovered.items():
+                        meta_dict.setdefault(zk, zv)
+                verif_meta_proof = (
+                    meta_dict.get("verification_meta")
+                    if isinstance(meta_dict.get("verification_meta"), dict)
+                    else {}
+                )
+                proof_backend = str(
+                    meta_dict.get("verification_backend")
+                    or verif_meta_proof.get("backend")
+                    or getattr(draft_obj, "verification_backend", "")
+                    or ""
+                ).strip().lower()
+                _static_only_backends = {
+                    "",
+                    "none",
+                    "static_local_check",
+                    "ast",
+                    "python_ast",
+                    "structural_ast",
+                    "regex",
+                    "semgrep",
+                    "bandit",
+                    "z3_static_only",
+                    "z3",
+                    "static_formal",
+                }
+                explicit_rt_false = meta_dict.get("poc_verified_runtime") is False
+                has_rt_proof = (
+                    not explicit_rt_false
+                    and proof_backend not in _static_only_backends
+                    and bool(
+                        draft_obj.poc_verified_runtime
+                        or meta_dict.get("has_independent_runtime_oracle")
+                        or meta_dict.get("runtime_boundary_test_passed")
+                        or meta_dict.get("runtime_poc_passed")
+                    )
+                )
+                has_formal_proof = _has_real_formal_oracle_witness(meta_dict) or _has_real_formal_oracle_witness(verif_meta_proof)
+                has_deep_audit = bool(
+                    meta_dict.get("has_deep_audit_evidence")
+                    or meta_dict.get("deep_audit_verified")
+                )
+                poc_transcript_val = str(
+                    meta_dict.get("poc_transcript")
+                    or meta_dict.get("runtime_transcript")
+                    or meta_dict.get("verification_transcript")
+                    or meta_dict.get("poc_output")
+                    or getattr(draft_obj, "poc_transcript", "")
+                    or ""
+                ).strip()
+                eff_file_only, eff_line_num = _split_file_and_line(
+                    file_location or getattr(draft_obj, "file_path", "") or draft_obj.asset_identifier,
+                    int(meta_dict.get("line_number") or getattr(draft_obj, "line_number", 0) or 0),
+                )
+                eff_repo_raw = str(
+                    meta_dict.get("repo_path")
+                    or meta_dict.get("repo_root")
+                    or getattr(draft_obj, "repo_path", "")
+                    or (str(repo_hint_path) if repo_hint_path is not None else "")
+                ).strip()
+                eff_repo_path: Optional[str] = eff_repo_raw or None
+
+                pre_lean = meta_dict.get("lean4_quality_gate")
                 if isinstance(pre_lean, dict) and pre_lean.get("passed") is False:
                     skipped_lean4_count += 1
                     return {
@@ -6431,7 +6599,6 @@ class TerminatorMCPServer:
                     )
                 )
                 if should_run_lean4:
-                    meta_dict = dict(raw_meta or {})
                     if prog_scopes is not None:
                         eff_matched_scope = bool(matched_scope_obj is not None)
                         eff_eligible = bool(
@@ -6470,9 +6637,10 @@ class TerminatorMCPServer:
                         "_verification.zip" in body_for_archive_ref
                         or "Verification Archive Contents" in body_for_archive_ref
                     )
-                    gate_facts = build_draft_gate_facts(
-                        {
-                            "file_path": file_location or draft_obj.asset_identifier,
+                    gate_input = {
+                            "file_path": eff_file_only or draft_obj.asset_identifier,
+                            "line_number": eff_line_num,
+                            "repo_path": eff_repo_path,
                             "noise_reason": noise_reason or "",
                             "structured_scope_id": cur_scope_id,
                             "scope_matched": eff_matched_scope,
@@ -6484,15 +6652,44 @@ class TerminatorMCPServer:
                             "evidence_lane": draft_obj.evidence_lane,
                             "poe_level": draft_obj.poe_level,
                             "poc_verified_runtime": draft_obj.poc_verified_runtime,
-                            "has_independent_runtime_oracle": bool(
-                                meta_dict.get("has_independent_runtime_oracle")
-                                or meta_dict.get("runtime_boundary_test_passed")
-                                or meta_dict.get("runtime_poc_passed")
-                                or draft_obj.poc_verified_runtime
-                            ),
-                            "has_z3_sat_witness": _has_real_formal_oracle_witness(meta_dict),
+                            "verification_backend": proof_backend,
+                            "verification_meta": verif_meta_proof,
+                            "poc_transcript": poc_transcript_val,
+                            "runtime_poc_passed": bool(meta_dict.get("runtime_poc_passed")),
+                            "runtime_boundary_test_passed": bool(meta_dict.get("runtime_boundary_test_passed")),
+                            "has_independent_runtime_oracle": has_rt_proof,
+                            "has_z3_sat_witness": has_formal_proof,
                             "has_lean4_witness": bool(
                                 meta_dict.get("has_lean4_witness") or meta_dict.get("lean4_witness")
+                            ),
+                            "has_deep_audit_evidence": has_deep_audit,
+                            "taint_slice": meta_dict.get("taint_slice"),
+                            "taint_path": str(meta_dict.get("taint_path") or getattr(draft_obj, "taint_path", "") or ""),
+                            "attacker_entry_point": str(
+                                meta_dict.get("attacker_entry_point")
+                                or meta_dict.get("entry_point")
+                                or getattr(draft_obj, "attacker_entry_point", "")
+                                or ""
+                            ),
+                            "trust_boundary": str(
+                                meta_dict.get("trust_boundary") or getattr(draft_obj, "trust_boundary", "") or ""
+                            ),
+                            "sink_expression": str(
+                                meta_dict.get("sink_expression")
+                                or meta_dict.get("sink")
+                                or getattr(draft_obj, "sink_expression", "")
+                                or ""
+                            ),
+                            "vulnerable_mechanism": str(
+                                meta_dict.get("vulnerable_mechanism") or meta_dict.get("mechanism") or ""
+                            ),
+                            "summary": str(meta_dict.get("summary") or ""),
+                            "description": str(meta_dict.get("description") or ""),
+                            "evidence": str(meta_dict.get("evidence") or ""),
+                            "impact": draft_obj.impact,
+                            "cwe": draft_obj.weakness_cwe,
+                            "allow_without_repo_source_ast": bool(
+                                meta_dict.get("allow_without_repo_source_ast", False)
                             ),
                             "auto_submit_forbidden": True,
                             "submission_allowed": False,
@@ -6522,17 +6719,17 @@ class TerminatorMCPServer:
                                 meta_dict.get("attacker_entry_point")
                                 or meta_dict.get("entry_point")
                                 or meta_dict.get("trust_boundary")
+                                or getattr(draft_obj, "attacker_entry_point", "")
+                                or getattr(draft_obj, "trust_boundary", "")
                             ),
                             "has_verification_check": bool(
                                 att_list
                                 or draft_obj.poc_verified_runtime
-                                or meta_dict.get("verification_transcript")
+                                or poc_transcript_val
                                 or meta_dict.get("boundary_failure_test")
-                                or meta_dict.get("poc_transcript")
                             ),
-                        }
-                    )
-                    lean4_res = verify_draft_quality_with_lean4(gate_facts, lean_dir=lean_dir_path)
+                    }
+                    lean4_res = verify_draft_quality_with_lean4(gate_input, lean_dir=lean_dir_path)
                     if not lean4_res.get("passed"):
                         skipped_lean4_count += 1
                         return {
@@ -6544,6 +6741,53 @@ class TerminatorMCPServer:
                             "draft_id": draft_obj.draft_id,
                             "lean4_quality_gate": lean4_res,
                             "reason": "lean4_quality_gate_rejected",
+                        }
+                else:
+                    r3_cand = {
+                        **meta_dict,
+                        "title": draft_obj.title,
+                        "vulnerability_information": draft_obj.vulnerability_information,
+                        "impact": draft_obj.impact,
+                        "cwe": draft_obj.weakness_cwe,
+                        "poe_level": draft_obj.poe_level,
+                        "epistemic_status": draft_obj.epistemic_status,
+                        "poc_verified_runtime": draft_obj.poc_verified_runtime,
+                        "verification_backend": proof_backend,
+                        "poc_transcript": poc_transcript_val,
+                        "file_path": eff_file_only or draft_obj.asset_identifier,
+                        "line_number": eff_line_num,
+                    }
+                    r3_res = evaluate_taint_and_runtime_poc_gate(
+                        r3_cand,
+                        repo_path=eff_repo_path,
+                        file_path=eff_file_only or draft_obj.asset_identifier,
+                        line_number=eff_line_num,
+                        verification_meta=verif_meta_proof,
+                        poc_transcript=poc_transcript_val,
+                        allow_without_repo_source_ast=bool(
+                            meta_dict.get("allow_without_repo_source_ast", False)
+                        ),
+                    )
+                    if (
+                        (not r3_res.get("passed"))
+                        or int(getattr(draft_obj, "poe_level", 1) or 1) < 3
+                        or (not has_rt_proof)
+                    ):
+                        skipped_unsubstantiated_count += 1
+                        rej_code = str(r3_res.get("rejection_code") or "blocked_missing_runtime_poc")
+                        return {
+                            "status": rej_code,
+                            "staged": False,
+                            "skipped_unsubstantiated": True,
+                            "rejection_code": rej_code,
+                            "taint_and_poc_gate": r3_res,
+                            "auto_submitted": False,
+                            "program_handle": draft_obj.program_handle,
+                            "draft_id": draft_obj.draft_id,
+                            "reason": str(
+                                r3_res.get("reason")
+                                or "poe_level_below_3_requires_reproduced_runtime_poc_and_untrusted_taint"
+                            ),
                         }
 
                 res_one = api_cli.stage_draft_via_api(
@@ -6671,6 +6915,18 @@ class TerminatorMCPServer:
                         }
                     )
                     continue
+                ticket_attachments = _resolve_draft_attachments(bp, md_path, explicit_zip=explicit_ticket_zip)
+                zip_meta_t = _load_linked_bundle_and_zip_metadata(None, ticket_attachments)
+                for zk, zv in zip_meta_t.items():
+                    bdata.setdefault(zk, zv)
+                if not body_text:
+                    body_text = str(bdata.get("vulnerability_information") or "").strip()
+                    impact_text = impact_text or str(bdata.get("impact") or "").strip()
+                    b_tx = str(bdata.get("poc_transcript") or "").strip()
+                    if b_tx and b_tx not in body_text:
+                        body_text = f"{body_text}\n\n## Proof of Concept Transcript\n\n{b_tx}"
+                if not body_text:
+                    continue
                 merged_ticket_meta = {
                     **t,
                     **bdata,
@@ -6695,20 +6951,94 @@ class TerminatorMCPServer:
                     )
                     continue
 
-                ep_grade = _resolve_honest_epistemic_grade(
-                    finding=merged_ticket_meta,
-                    verification_meta=bdata.get("verification_meta") if isinstance(bdata.get("verification_meta"), dict) else None,
-                    poc_verified=bool(t.get("poc_verified_runtime") or bdata.get("poc_verified")),
-                    poc_transcript=str(bdata.get("poc_transcript") or ""),
+                def _resolve_post_epistemic_grade(
+                    finding_meta: Dict[str, Any],
+                    *,
+                    verif_meta: Optional[Dict[str, Any]],
+                    poc_verified_flag: bool,
+                    poc_tx: str,
+                    explicit_false_rt: bool,
+                ) -> Dict[str, Any]:
+                    _static_backends = {
+                        "",
+                        "none",
+                        "static_local_check",
+                        "ast",
+                        "python_ast",
+                        "structural_ast",
+                        "regex",
+                        "semgrep",
+                        "bandit",
+                        "z3_static_only",
+                        "z3",
+                        "static_formal",
+                    }
+                    vm = verif_meta if isinstance(verif_meta, dict) else {}
+                    raw_backend = str(
+                        vm.get("backend")
+                        or finding_meta.get("verification_backend")
+                        or ""
+                    ).strip()
+                    has_nonstatic_backend = bool(raw_backend) and raw_backend.lower() not in _static_backends
+                    eff_poc_verified = bool(poc_verified_flag) and (not explicit_false_rt) and has_nonstatic_backend
+                    grade = _resolve_honest_epistemic_grade(
+                        finding=finding_meta,
+                        verification_meta=verif_meta if verif_meta is not None else {"backend": raw_backend},
+                        poc_verified=eff_poc_verified,
+                        poc_transcript=poc_tx,
+                    )
+                    if explicit_false_rt or (not has_nonstatic_backend):
+                        has_formal = _has_real_formal_oracle_witness(finding_meta) or _has_real_formal_oracle_witness(vm)
+                        raw_ep = str(finding_meta.get("epistemic_status") or "").strip()
+                        try:
+                            raw_poe = int(finding_meta.get("poe_level") or 1)
+                        except (TypeError, ValueError):
+                            raw_poe = 1
+                        grade = {
+                            **grade,
+                            "epistemic_status": (
+                                "PROVEN_STATIC_INVARIANT"
+                                if (has_formal or raw_ep.upper() == "PROVEN_RUNTIME" or not raw_ep)
+                                else raw_ep
+                            ),
+                            "evidence_lane": "DETERMINISTIC_STATIC",
+                            "poe_level": 2 if has_formal else min(max(1, raw_poe), 1 if explicit_false_rt or not raw_backend else 2),
+                            "poc_verified_runtime": False,
+                            "verification_kind": "staticFormal" if has_formal else "staticAst",
+                            "verification_backend": raw_backend,
+                        }
+                    return grade
+
+                explicit_ticket_rt_false = (
+                    (bdata.get("poc_verified_runtime") is False)
+                    or ("poc_verified_runtime" not in bdata and t.get("poc_verified_runtime") in (False, 0))
+                )
+                ticket_verif_meta = bdata.get("verification_meta") if isinstance(bdata.get("verification_meta"), dict) else None
+                ep_grade = _resolve_post_epistemic_grade(
+                    merged_ticket_meta,
+                    verif_meta=ticket_verif_meta,
+                    poc_verified_flag=bool(t.get("poc_verified_runtime") or bdata.get("poc_verified")),
+                    poc_tx=str(bdata.get("poc_transcript") or ""),
+                    explicit_false_rt=explicit_ticket_rt_false,
                 )
                 eff_ep_status = str(ep_grade["epistemic_status"])
                 eff_ep_lane = str(ep_grade["evidence_lane"])
                 eff_poe = int(ep_grade["poe_level"])
                 eff_runtime = bool(ep_grade["poc_verified_runtime"])
+                if explicit_ticket_rt_false:
+                    merged_ticket_meta["poc_verified_runtime"] = False
+                if not str((ticket_verif_meta or {}).get("backend") or bdata.get("verification_backend") or "").strip():
+                    merged_ticket_meta["verification_backend"] = ""
 
                 raw_wk_id = bdata.get("weakness_id") or t.get("weakness_id")
                 raw_sc_id = bdata.get("structured_scope_id") or t.get("structured_scope_id")
-                draft_obj = HackerOneReportDraft(
+                draft_obj = _build_h1_draft_with_r3(
+                    meta=merged_ticket_meta,
+                    file_path=file_only,
+                    line_number=line_num,
+                    poc_transcript=str(bdata.get("poc_transcript") or ""),
+                    verification_backend=str(ep_grade.get("verification_backend") or ""),
+                    repo_path_val=str(bdata.get("repo_path") or t.get("repo_path") or (str(repo_hint_path) if repo_hint_path is not None else "")),
                     draft_id=t_draft_id,
                     fingerprint=str(t.get("fingerprint") or ""),
                     program_handle=p_handle,
@@ -6732,7 +7062,6 @@ class TerminatorMCPServer:
                     draft_obj.structured_scope_id = int(raw_sc_id)
                 if raw_wk_id is not None:
                     draft_obj.weakness_id = int(raw_wk_id)
-                ticket_attachments = _resolve_draft_attachments(bp, md_path, explicit_zip=explicit_ticket_zip)
                 res_one = _dispatch_cached_stage(
                     draft_obj,
                     attachments=ticket_attachments,
@@ -6756,7 +7085,7 @@ class TerminatorMCPServer:
                         continue
                     if not isinstance(raw, dict):
                         continue
-                    if raw.get("poc_verified") is not True:
+                    if raw.get("poc_verified") is not True and raw.get("poc_verified_runtime") is not True:
                         continue
                     status_val = str(raw.get("status") or "").strip().lower()
                     if status_val.startswith("blocked") or raw.get("staged") is False:
@@ -6811,7 +7140,23 @@ class TerminatorMCPServer:
                             }
                         )
                         continue
+                    md_file = str(raw.get("markdown_path") or "").strip()
+                    if not md_file and jp.with_suffix(".md").is_file():
+                        md_file = str(jp.with_suffix(".md"))
+                    explicit_json_zip = str(raw.get("attachment_zip_path") or "").strip()
+                    json_attachments = _resolve_draft_attachments(
+                        jp,
+                        Path(md_file) if md_file else None,
+                        explicit_zip=explicit_json_zip,
+                    )
+                    raw_bundle_p = str(raw.get("bundle_path") or "").strip()
+                    linked_json_meta = _load_linked_bundle_and_zip_metadata(
+                        Path(raw_bundle_p) if raw_bundle_p else None,
+                        json_attachments,
+                    )
                     raw_for_unsub = dict(raw)
+                    for lk, lv in linked_json_meta.items():
+                        raw_for_unsub.setdefault(lk, lv)
                     if file_only and not raw_for_unsub.get("file_path"):
                         raw_for_unsub["file_path"] = file_only
                     if line_num and not raw_for_unsub.get("line_number"):
@@ -6832,33 +7177,87 @@ class TerminatorMCPServer:
                         )
                         continue
 
-                    impact_str = str(raw.get("impact") or "").strip()
-                    tx_str = str(raw.get("poc_transcript") or "").strip()
+                    impact_str = str(raw_for_unsub.get("impact") or "").strip()
+                    tx_str = str(raw_for_unsub.get("poc_transcript") or "").strip()
                     full_vuln = vuln_str
                     if tx_str and tx_str not in full_vuln:
                         full_vuln = f"{full_vuln.rstrip()}\n\n## Proof of Concept Transcript\n\n{tx_str}"
-                    sev_norm = str(raw.get("severity_rating") or raw.get("severity") or "high").strip().lower()
-                    weakness_cwe = str(raw.get("weakness_cwe") or "CWE-20").strip() or "CWE-20"
-                    md_file = str(raw.get("markdown_path") or "").strip()
-                    if not md_file and jp.with_suffix(".md").is_file():
-                        md_file = str(jp.with_suffix(".md"))
+                    sev_norm = str(raw_for_unsub.get("severity_rating") or raw_for_unsub.get("severity") or "high").strip().lower()
+                    weakness_cwe = str(raw_for_unsub.get("weakness_cwe") or "CWE-20").strip() or "CWE-20"
 
+                    _static_backends_j = {
+                        "",
+                        "none",
+                        "static_local_check",
+                        "ast",
+                        "python_ast",
+                        "structural_ast",
+                        "regex",
+                        "semgrep",
+                        "bandit",
+                        "z3_static_only",
+                        "z3",
+                        "static_formal",
+                    }
+                    json_verif_meta = (
+                        raw_for_unsub.get("verification_meta")
+                        if isinstance(raw_for_unsub.get("verification_meta"), dict)
+                        else None
+                    )
+                    json_raw_backend = str(
+                        (json_verif_meta or {}).get("backend")
+                        or raw_for_unsub.get("verification_backend")
+                        or ""
+                    ).strip()
+                    json_has_nonstatic_backend = bool(json_raw_backend) and json_raw_backend.lower() not in _static_backends_j
+                    json_explicit_false_rt = raw_for_unsub.get("poc_verified_runtime") is False
+                    json_eff_poc_verified = (
+                        bool(raw_for_unsub.get("poc_verified") or raw_for_unsub.get("poc_verified_runtime"))
+                        and (not json_explicit_false_rt)
+                        and json_has_nonstatic_backend
+                    )
                     ep_grade = _resolve_honest_epistemic_grade(
                         finding=raw_for_unsub,
-                        verification_meta=raw.get("verification_meta") if isinstance(raw.get("verification_meta"), dict) else None,
-                        poc_verified=bool(raw.get("poc_verified")),
+                        verification_meta=json_verif_meta if json_verif_meta is not None else {"backend": json_raw_backend},
+                        poc_verified=json_eff_poc_verified,
                         poc_transcript=tx_str,
                     )
-                    raw_wk_id = raw.get("weakness_id")
-                    raw_sc_id = raw.get("structured_scope_id")
-                    draft_obj = HackerOneReportDraft(
+                    if json_explicit_false_rt or (not json_has_nonstatic_backend):
+                        has_formal_j = _has_real_formal_oracle_witness(raw_for_unsub) or _has_real_formal_oracle_witness(json_verif_meta or {})
+                        raw_ep_j = str(raw_for_unsub.get("epistemic_status") or "").strip()
+                        try:
+                            raw_poe_j = int(raw_for_unsub.get("poe_level") or 1)
+                        except (TypeError, ValueError):
+                            raw_poe_j = 1
+                        ep_grade = {
+                            **ep_grade,
+                            "epistemic_status": (
+                                "PROVEN_STATIC_INVARIANT"
+                                if (has_formal_j or raw_ep_j.upper() == "PROVEN_RUNTIME" or not raw_ep_j)
+                                else raw_ep_j
+                            ),
+                            "evidence_lane": "DETERMINISTIC_STATIC",
+                            "poe_level": 2 if has_formal_j else min(max(1, raw_poe_j), 1 if json_explicit_false_rt or not json_raw_backend else 2),
+                            "poc_verified_runtime": False,
+                            "verification_kind": "staticFormal" if has_formal_j else "staticAst",
+                            "verification_backend": json_raw_backend,
+                        }
+                    raw_wk_id = raw_for_unsub.get("weakness_id")
+                    raw_sc_id = raw_for_unsub.get("structured_scope_id")
+                    draft_obj = _build_h1_draft_with_r3(
+                        meta=raw_for_unsub,
+                        file_path=file_only,
+                        line_number=line_num,
+                        poc_transcript=tx_str,
+                        verification_backend=str(ep_grade.get("verification_backend") or ""),
+                        repo_path_val=str(raw_for_unsub.get("repo_path") or (str(repo_hint_path) if repo_hint_path is not None else "")),
                         draft_id=draft_id,
                         fingerprint=str(
-                            raw.get("fingerprint")
+                            raw_for_unsub.get("fingerprint")
                             or hashlib.sha256(f"{p_handle}|{asset_id}|{title_str}".encode("utf-8")).hexdigest()[:24]
                         ),
                         program_handle=p_handle,
-                        submit_url=str(raw.get("submit_url") or f"https://hackerone.com/{p_handle}/reports/new"),
+                        submit_url=str(raw_for_unsub.get("submit_url") or f"https://hackerone.com/{p_handle}/reports/new"),
                         title=title_str,
                         weakness_cwe=weakness_cwe,
                         severity_rating=sev_norm,
@@ -6869,26 +7268,20 @@ class TerminatorMCPServer:
                         poc_verified_runtime=bool(ep_grade["poc_verified_runtime"]),
                         vulnerability_information=full_vuln,
                         impact=impact_str,
-                        source_rule_id=str(raw.get("source_rule_id") or raw.get("rule_id") or weakness_cwe),
-                        source_scanner=str(raw.get("source_scanner") or "bb_stage_hackerone_draft"),
-                        scope_match_status=str(raw.get("scope_match_status") or "in_scope"),
+                        source_rule_id=str(raw_for_unsub.get("source_rule_id") or raw_for_unsub.get("rule_id") or weakness_cwe),
+                        source_scanner=str(raw_for_unsub.get("source_scanner") or "bb_stage_hackerone_draft"),
+                        scope_match_status=str(raw_for_unsub.get("scope_match_status") or "in_scope"),
                         markdown_path=md_file,
                     )
                     if raw_sc_id is not None:
                         draft_obj.structured_scope_id = int(raw_sc_id)
                     if raw_wk_id is not None:
                         draft_obj.weakness_id = int(raw_wk_id)
-                    explicit_json_zip = str(raw.get("attachment_zip_path") or "").strip()
-                    json_attachments = _resolve_draft_attachments(
-                        jp,
-                        Path(md_file) if md_file else None,
-                        explicit_zip=explicit_json_zip,
-                    )
                     res_one = _dispatch_cached_stage(
                         draft_obj,
                         attachments=json_attachments,
                         file_location=loc_raw or asset_id,
-                        symbol=str(raw.get("symbol") or ""),
+                        symbol=str(raw_for_unsub.get("symbol") or ""),
                         raw_meta=raw_for_unsub,
                     )
                     if res_one is not None:
@@ -6926,6 +7319,7 @@ class TerminatorMCPServer:
                     "skipped_duplicate_count": skipped_duplicate_count,
                     "skipped_scope_count": skipped_scope_count,
                     "skipped_lean4_count": skipped_lean4_count,
+                    "skipped_unsubstantiated_count": skipped_unsubstantiated_count,
                     "staged_json_drafts_scanned": staged_json_drafts_scanned,
                     "existing_portal_intents_count": len(existing_intents_list),
                     "include_cool_off": include_cool_off,

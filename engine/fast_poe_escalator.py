@@ -127,6 +127,7 @@ def _apply_runtime_promotion(
 ) -> None:
     """Mutates `finding` in-place to a Lean-4-consistent PROVEN_RUNTIME record."""
     eff_poe = max(3, int(poe_level or 3))
+    eff_mode = str(verification_mode or "local_isolated_sandbox")
     existing_oracles = list(finding.get("independent_oracles") or [])
     if oracle_id and oracle_id not in existing_oracles:
         existing_oracles.append(oracle_id)
@@ -134,10 +135,13 @@ def _apply_runtime_promotion(
     finding["poc_verified_runtime"] = True
     finding["runtime_poe_verified"] = True
     finding["poe_verification_status"] = "verified"
-    finding["verification_mode"] = str(verification_mode or "local_isolated_sandbox")
+    finding["verification_mode"] = eff_mode
+    cur_backend = str(finding.get("verification_backend") or "").strip().lower()
+    if cur_backend in {"", "static_local_check", "ast", "regex", "semgrep", "bandit", "z3_static_only", "none"}:
+        finding["verification_backend"] = eff_mode
     finding["reproduction_tier"] = (
         "TIER_3_CONTAINER_POE"
-        if "docker" in str(verification_mode or "").lower()
+        if "docker" in eff_mode.lower()
         else "TIER_3_RUNTIME_REPLAY"
     )
     finding["evidence_lane"] = "VERIFIED_EXPLOIT"
@@ -146,6 +150,11 @@ def _apply_runtime_promotion(
         prev_ev = str(finding.get("evidence") or "").strip()
         tag = f"[PoE Verified ({oracle_id})]: {evidence_note[:500]}"
         finding["evidence"] = f"{prev_ev}\n{tag}".strip() if prev_ev else tag
+        if not str(finding.get("poc_transcript") or "").strip():
+            finding["poc_transcript"] = str(evidence_note or finding.get("evidence") or "").strip()
+    elif not str(finding.get("poc_transcript") or "").strip() and str(finding.get("evidence") or "").strip():
+        finding["poc_transcript"] = str(finding.get("evidence") or "").strip()
+    finding["epistemic_status"] = EpistemicStatus.PROVEN_RUNTIME.value
     attach_epistemic_metadata(
         finding,
         runtime_poe_verified=True,

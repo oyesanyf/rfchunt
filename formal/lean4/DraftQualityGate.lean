@@ -32,10 +32,12 @@ and machine-checked soundness theorems:
    `runtimeExploit` requires an executed runtime boundary test and `poeLevel ≤ 3`).
 3. `nonNoiseSource`: Rejects Markdown/documentation files and docstring/comment-only
    findings.
-4. `substantiatedBoundary`: Rejects proof-oracle-refuted findings and hardcoded
-   URL / parameterized JSON false positives, and requires independent
-   corroboration (multi-engine, candidate-backed Z3 SAT witness, or runtime
-   boundary test).
+4. `substantiatedBoundary`: Rejects proof-oracle-refuted findings, hardcoded
+   URL / parameterized JSON false positives, hardcoded-constant sink
+   arguments, and raw scanner/escalation narratives, and requires verified
+   untrusted-input taint reachability plus a reproduced runtime boundary PoC
+   (`hasMultiEngineCorroboration`, `hasZ3SatWitness`, and `hasDeepAuditEvidence`
+   without reproduced runtime execution are never sufficient).
 5. `attachmentAndHitlCompliant`: Enforces strict Draft-Only HITL
    (`autoSubmitForbidden = true`, `submissionAllowed = false`), verification
    archive presence & body enumeration when required, and non-duplication.
@@ -68,6 +70,11 @@ structure DraftCandidate where
   hasMultiEngineCorroboration : Bool
   hasZ3SatWitness : Bool
   hasRuntimeBoundaryTest : Bool
+  hasDeepAuditEvidence : Bool := false
+  hasUntrustedTaintReachability : Bool := false
+  usesHardcodedConstantOnly : Bool := false
+  isRawEscalationNarrative : Bool := false
+  hasReproducedRuntimePoc : Bool := false
   autoSubmitForbidden : Bool
   submissionAllowed : Bool
   requiresArchive : Bool
@@ -91,11 +98,15 @@ def epistemicHonest (d : DraftCandidate) : Bool :=
 def nonNoiseSource (d : DraftCandidate) : Bool :=
   !d.isDocOrMarkdown && !d.isDocstringOrComment
 
-/-- Gate 4: Rejects refuted or hardcoded-URL parameterized FPs and requires independent corroboration. -/
+/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, and raw escalation FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
 def substantiatedBoundary (d : DraftCandidate) : Bool :=
   !d.proofOracleRefuted &&
   !d.isHardcodedUrlParameterizedFp &&
-  (d.hasMultiEngineCorroboration || d.hasZ3SatWitness || d.hasRuntimeBoundaryTest)
+  !d.usesHardcodedConstantOnly &&
+  !d.isRawEscalationNarrative &&
+  d.hasUntrustedTaintReachability &&
+  d.hasRuntimeBoundaryTest &&
+  d.hasReproducedRuntimePoc
 
 /-- Gate 5: Enforces Draft-Only HITL, verification archive completeness, and cross-cycle deduplication. -/
 def attachmentAndHitlCompliant (d : DraftCandidate) : Bool :=
@@ -129,9 +140,16 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
   let r6 := if d.isDocstringOrComment then ["noise_docstring_or_comment"] else []
   let r7 := if d.proofOracleRefuted then ["proof_oracle_refuted"] else []
   let r8 := if d.isHardcodedUrlParameterizedFp then ["hardcoded_url_parameterized_fp"] else []
+  let r8a := if d.usesHardcodedConstantOnly then ["hardcoded_constant_sink"] else []
+  let r8b := if d.isRawEscalationNarrative then ["raw_escalation_narrative"] else []
+  let r8c := if !d.hasUntrustedTaintReachability then ["missing_untrusted_taint_reachability"] else []
   let r9 :=
-    if !(d.hasMultiEngineCorroboration || d.hasZ3SatWitness || d.hasRuntimeBoundaryTest)
-    then ["missing_substantiation_corroboration"]
+    if !(d.hasRuntimeBoundaryTest || d.hasZ3SatWitness || d.hasDeepAuditEvidence)
+    then ["static_only_missing_runtime_or_formal_proof"]
+    else []
+  let r9b :=
+    if !(d.hasRuntimeBoundaryTest && d.hasReproducedRuntimePoc)
+    then ["missing_reproduced_runtime_poc"]
     else []
   let r10 := if !d.autoSubmitForbidden then ["hitl_auto_submit_not_forbidden"] else []
   let r11 := if d.submissionAllowed then ["hitl_submission_allowed_forbidden"] else []
@@ -141,7 +159,7 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     then ["verification_archive_not_referenced_in_body"]
     else []
   let r14 := if d.isDuplicateIntent then ["duplicate_intent"] else []
-  r1 ++ r2 ++ r3 ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r9 ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
+  r1 ++ r2 ++ r3 ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
 
 /-- Master soundness theorem: passing `evaluateDraftGate` entails all five gate predicates. -/
 theorem draft_gate_sound (d : DraftCandidate)
@@ -191,5 +209,57 @@ theorem draft_gate_blocks_noise_and_oos (d : DraftCandidate)
   unfold nonNoiseSource at hNoise
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hScope hNoise
   exact ⟨hScope.1.1, hScope.1.2, hScope.2, hNoise.1, hNoise.2⟩
+
+/-- Static AST multi-engine agreement alone cannot pass without runtime PoC and untrusted taint reachability. -/
+theorem static_ast_multi_engine_alone_rejected (d : DraftCandidate)
+    (_hKind : d.verificationKind = .staticAst)
+    (_hMulti : d.hasMultiEngineCorroboration = true)
+    (_hNoZ3 : d.hasZ3SatWitness = false)
+    (hNoRt : d.hasRuntimeBoundaryTest = false)
+    (_hNoDeep : d.hasDeepAuditEvidence = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hNoRt]
+
+/-- Hardcoded-constant sink arguments are always rejected by the draft gate. -/
+theorem hardcoded_constant_rejected (d : DraftCandidate)
+    (hConst : d.usesHardcodedConstantOnly = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hConst]
+
+/-- Raw scanner/escalation narratives are always rejected by the draft gate. -/
+theorem raw_escalation_narrative_rejected (d : DraftCandidate)
+    (hRaw : d.isRawEscalationNarrative = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hRaw]
+
+/-- Candidates lacking untrusted external taint reachability are always rejected. -/
+theorem missing_untrusted_taint_rejected (d : DraftCandidate)
+    (hNoTaint : d.hasUntrustedTaintReachability = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hNoTaint]
+
+/-- Static formal Z3 SAT or deep-audit evidence without a reproduced runtime PoC is rejected. -/
+theorem missing_reproduced_runtime_poc_rejected (d : DraftCandidate)
+    (hNoPoc : d.hasReproducedRuntimePoc = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hNoPoc]
+
+/-- Every approved draft enforces R3 untrusted taint reachability, non-constant/non-narrative provenance, and reproduced runtime PoC. -/
+theorem draft_gate_requires_r3_taint_and_runtime_poc (d : DraftCandidate)
+    (h : evaluateDraftGate d = true) :
+    d.usesHardcodedConstantOnly = false ∧
+    d.isRawEscalationNarrative = false ∧
+    d.hasUntrustedTaintReachability = true ∧
+    d.hasRuntimeBoundaryTest = true ∧
+    d.hasReproducedRuntimePoc = true := by
+  have hSub : substantiatedBoundary d = true := (draft_gate_sound d h).2.2.2.1
+  unfold substantiatedBoundary at hSub
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hSub
+  exact ⟨hSub.1.1.1.1.2, hSub.1.1.1.2, hSub.1.1.2, hSub.1.2, hSub.2⟩
 
 end DraftQualityGate

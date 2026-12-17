@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
 from engine.host_containment import CREATE_NO_WINDOW, silent_subprocess_run
+from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 
 
 _THEOREM_RE = re.compile(
@@ -2367,13 +2368,107 @@ def _is_doc_or_markdown_path(raw_path: str) -> bool:
     return False
 
 
+_WRAPPER_ORCHESTRATOR_ENGINES: frozenset[str] = frozenset(
+    {
+        "mantis_scan_all",
+        "run_all_scans",
+        "run_ensemble_scan",
+        "artex_run_attack_chain",
+        "artex_get_attack_chains",
+        "rfc_hunt_swarm",
+        "bb_run_fast_ooda",
+        "run_fast_ooda",
+        "bb_run_all_scan",
+    }
+)
+
+
 def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     """
-    Normalizes any candidate/draft/finding mapping into the exact 19 decidable
-    fields expected by `DraftQualityGate.DraftCandidate`, using fail-closed defaults.
+    Normalizes any candidate/draft/finding mapping into the exact 24 decidable
+    fields expected by `DraftQualityGate.DraftCandidate`, using fail-closed defaults
+    and authoritative R3 taint/runtime-PoC evaluation.
     """
     if not isinstance(candidate, Mapping):
         raise TypeError(f"candidate must be a mapping, got {type(candidate).__name__}")
+
+    r3_repo_path = _pick_first_present(candidate, "repo_path", "repo_root")
+    r3_file_path = str(
+        _pick_first_present(candidate, "file_path", "file", "asset", "source_file", "path") or ""
+    )
+    r3_line_number = _safe_nonneg_int(
+        _pick_first_present(candidate, "line_number", "line", "start_line"),
+        default=0,
+    )
+    r3_verif_meta = (
+        candidate.get("verification_meta")
+        if isinstance(candidate.get("verification_meta"), Mapping)
+        else None
+    )
+    r3_transcript = str(
+        _pick_first_present(
+            candidate,
+            "poc_transcript",
+            "runtime_transcript",
+            "verification_transcript",
+            "poc_output",
+            "reproduction_output",
+        )
+        or ""
+    )
+    r3_allow_without_ast = _safe_bool_flag(
+        candidate.get("allow_without_repo_source_ast"), False
+    )
+    r3_res = evaluate_taint_and_runtime_poc_gate(
+        candidate,
+        repo_path=r3_repo_path,
+        file_path=r3_file_path,
+        line_number=r3_line_number,
+        verification_meta=r3_verif_meta,
+        poc_transcript=r3_transcript,
+        allow_without_repo_source_ast=r3_allow_without_ast,
+    )
+
+    uses_hardcoded_constant_only = bool(
+        r3_res["uses_hardcoded_constant_only"]
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "uses_hardcoded_constant_only",
+                "usesHardcodedConstantOnly",
+                "hardcoded_constant_only",
+            ),
+            False,
+        )
+    )
+    is_raw_escalation_narrative = bool(
+        r3_res["is_raw_escalation_narrative"]
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "is_raw_escalation_narrative",
+                "isRawEscalationNarrative",
+            ),
+            False,
+        )
+    )
+    has_reproduced_runtime_poc = bool(r3_res["has_reproduced_runtime_poc"])
+    raw_r3_poc = _pick_first_present(
+        candidate, "has_reproduced_runtime_poc", "hasReproducedRuntimePoc"
+    )
+    if raw_r3_poc is not None and not _safe_bool_flag(raw_r3_poc, False):
+        has_reproduced_runtime_poc = False
+
+    has_untrusted_taint_reachability = bool(
+        r3_res["has_untrusted_taint_reachability"]
+        and not uses_hardcoded_constant_only
+        and not is_raw_escalation_narrative
+    )
+    raw_r3_taint = _pick_first_present(
+        candidate, "has_untrusted_taint_reachability", "hasUntrustedTaintReachability"
+    )
+    if raw_r3_taint is not None and not _safe_bool_flag(raw_r3_taint, False):
+        has_untrusted_taint_reachability = False
 
     raw_matched = _pick_first_present(candidate, "matched_structured_scope", "matchedStructuredScope")
     if raw_matched is not None:
@@ -2404,17 +2499,24 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         False,
     )
 
-    has_runtime_boundary_test = _safe_bool_flag(
-        _pick_first_present(
-            candidate,
-            "has_runtime_boundary_test",
-            "hasRuntimeBoundaryTest",
-            "has_independent_runtime_oracle",
-            "runtime_boundary_test_passed",
-            "runtime_poc_passed",
-        ),
-        False,
+    raw_rt_boundary = _pick_first_present(
+        candidate, "has_runtime_boundary_test", "hasRuntimeBoundaryTest"
     )
+    if raw_rt_boundary is not None:
+        has_runtime_boundary_test = _safe_bool_flag(raw_rt_boundary, False)
+    else:
+        has_runtime_boundary_test = bool(
+            _safe_bool_flag(
+                _pick_first_present(
+                    candidate,
+                    "has_independent_runtime_oracle",
+                    "runtime_boundary_test_passed",
+                    "runtime_poc_passed",
+                ),
+                False,
+            )
+            or has_reproduced_runtime_poc
+        )
 
     raw_z3 = _pick_first_present(candidate, "has_z3_sat_witness", "hasZ3SatWitness")
     if raw_z3 is not None:
@@ -2428,7 +2530,30 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
             and _safe_bool_flag(po_res.get("from_candidate_params"), False)
             and str(po_res.get("verdict") or po_res.get("z3_status") or "").strip().lower() == "sat"
         )
-        has_z3_sat_witness = (z3_from_params and z3_status == "sat") or po_res_sat
+        ev_res = candidate.get("evidence_verifier_result")
+        ev_formal = (
+            isinstance(ev_res, Mapping)
+            and str(ev_res.get("backend") or "").strip().lower() != "static_local_check"
+            and (
+                ev_res.get("formal_proof_verified") is True
+                or str(ev_res.get("epistemic_status") or "").strip().upper() == "PROVEN_RUNTIME"
+            )
+        )
+        has_z3_sat_witness = (
+            (z3_from_params and z3_status == "sat")
+            or po_res_sat
+            or _safe_bool_flag(candidate.get("has_lean4_witness"), False)
+            or _safe_bool_flag(candidate.get("lean4_witness"), False)
+            or _safe_bool_flag(candidate.get("z3_witness"), False)
+            or ev_formal
+        )
+
+    has_deep_audit_evidence = _safe_bool_flag(
+        _pick_first_present(
+            candidate, "has_deep_audit_evidence", "hasDeepAuditEvidence", "deep_audit_verified"
+        ),
+        False,
+    )
 
     raw_multi = _pick_first_present(
         candidate, "has_multi_engine_corroboration", "hasMultiEngineCorroboration"
@@ -2440,16 +2565,20 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
             candidate, "detected_by", "_detected_by_list", "corroborating_engines"
         )
         if isinstance(det_list, (list, tuple, set)):
-            has_multi_engine_corroboration = len({str(x).strip().lower() for x in det_list if str(x).strip()}) >= 2
+            independent = {
+                str(x).strip().lower()
+                for x in det_list
+                if str(x).strip() and str(x).strip().lower() not in _WRAPPER_ORCHESTRATOR_ENGINES
+            }
+            has_multi_engine_corroboration = len(independent) >= 2
         else:
             scanner_str = str(candidate.get("scanner") or "").strip()
-            parts = [p.strip().lower() for p in scanner_str.split(",") if p.strip()]
+            parts = [
+                p.strip().lower()
+                for p in re.split(r"[,;+]", scanner_str)
+                if p.strip() and p.strip().lower() not in _WRAPPER_ORCHESTRATOR_ENGINES
+            ]
             has_multi_engine_corroboration = len(set(parts)) >= 2
-        if not has_multi_engine_corroboration and _safe_bool_flag(
-            _pick_first_present(candidate, "has_deep_audit_evidence", "hasDeepAuditEvidence"),
-            False,
-        ):
-            has_multi_engine_corroboration = True
 
     verif_kind = _normalize_verification_kind(
         _pick_first_present(candidate, "verification_kind", "verificationKind")
@@ -2492,22 +2621,28 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
             ev_lane in ("VERIFIED_EXPLOIT", "LANE_1_PROVEN")
         )
 
+    noise_reason_str = str(candidate.get("noise_reason") or "").strip().lower()
+    unsub_reason_str = str(candidate.get("unsubstantiated_reason") or "").strip().lower()
+
     raw_doc = _pick_first_present(candidate, "is_doc_or_markdown", "isDocOrMarkdown")
     if raw_doc is not None:
         is_doc_or_markdown = _safe_bool_flag(raw_doc, False)
     else:
         raw_file = str(_pick_first_present(candidate, "file_path", "file", "asset") or "")
-        is_doc_or_markdown = _is_doc_or_markdown_path(raw_file)
+        is_doc_or_markdown = _is_doc_or_markdown_path(raw_file) or ("doc_or_markdown" in noise_reason_str)
 
-    is_docstring_or_comment = _safe_bool_flag(
-        _pick_first_present(
-            candidate,
-            "is_docstring_or_comment",
-            "isDocstringOrComment",
-            "docstring_or_comment_only",
-        ),
-        False,
+    raw_docstr = _pick_first_present(
+        candidate,
+        "is_docstring_or_comment",
+        "isDocstringOrComment",
+        "docstring_or_comment_only",
     )
+    if raw_docstr is not None:
+        is_docstring_or_comment = _safe_bool_flag(raw_docstr, False)
+    else:
+        is_docstring_or_comment = ("comment_or_docstring" in noise_reason_str) or (
+            "docstring" in noise_reason_str
+        )
 
     raw_refuted = _pick_first_present(candidate, "proof_oracle_refuted", "proofOracleRefuted")
     if raw_refuted is not None:
@@ -2520,17 +2655,26 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
             isinstance(po_res, Mapping)
             and str(po_res.get("verdict") or "").strip().upper() == "REFUTED"
         )
-        proof_oracle_refuted = (po_verdict == "REFUTED") or (z3_status == "unsat") or po_res_ref
+        proof_oracle_refuted = (
+            (po_verdict == "REFUTED")
+            or (z3_status == "unsat")
+            or po_res_ref
+            or ("proof_oracle_refuted" in unsub_reason_str)
+        )
 
-    is_hardcoded_url_parameterized_fp = _safe_bool_flag(
-        _pick_first_present(
-            candidate,
-            "is_hardcoded_url_parameterized_fp",
-            "isHardcodedUrlParameterizedFp",
-            "hardcoded_url_fp",
-        ),
-        False,
+    raw_hc_fp = _pick_first_present(
+        candidate,
+        "is_hardcoded_url_parameterized_fp",
+        "isHardcodedUrlParameterizedFp",
+        "hardcoded_url_fp",
     )
+    if raw_hc_fp is not None:
+        is_hardcoded_url_parameterized_fp = _safe_bool_flag(raw_hc_fp, False)
+    else:
+        is_hardcoded_url_parameterized_fp = (
+            ("hardcoded_url" in unsub_reason_str)
+            or ("parameterized_http" in unsub_reason_str)
+        )
 
     auto_submit_forbidden = _safe_bool_flag(
         _pick_first_present(
@@ -2601,6 +2745,11 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         "has_multi_engine_corroboration": has_multi_engine_corroboration,
         "has_z3_sat_witness": has_z3_sat_witness,
         "has_runtime_boundary_test": has_runtime_boundary_test,
+        "has_deep_audit_evidence": has_deep_audit_evidence,
+        "has_untrusted_taint_reachability": has_untrusted_taint_reachability,
+        "uses_hardcoded_constant_only": uses_hardcoded_constant_only,
+        "is_raw_escalation_narrative": is_raw_escalation_narrative,
+        "has_reproduced_runtime_poc": has_reproduced_runtime_poc,
         "auto_submit_forbidden": auto_submit_forbidden,
         "submission_allowed": submission_allowed,
         "requires_archive": requires_archive,
@@ -2641,12 +2790,23 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         reasons.append("proof_oracle_refuted")
     if facts["is_hardcoded_url_parameterized_fp"]:
         reasons.append("hardcoded_url_parameterized_fp")
+    if facts.get("uses_hardcoded_constant_only", False):
+        reasons.append("hardcoded_constant_sink")
+    if facts.get("is_raw_escalation_narrative", False):
+        reasons.append("raw_escalation_narrative")
+    if not facts.get("has_untrusted_taint_reachability", False):
+        reasons.append("missing_untrusted_taint_reachability")
     if not (
-        facts["has_multi_engine_corroboration"]
+        facts["has_runtime_boundary_test"]
         or facts["has_z3_sat_witness"]
-        or facts["has_runtime_boundary_test"]
+        or facts.get("has_deep_audit_evidence", False)
     ):
-        reasons.append("missing_substantiation_corroboration")
+        reasons.append("static_only_missing_runtime_or_formal_proof")
+    if not (
+        facts["has_runtime_boundary_test"]
+        and facts.get("has_reproduced_runtime_poc", False)
+    ):
+        reasons.append("missing_reproduced_runtime_poc")
 
     if not facts["auto_submit_forbidden"]:
         reasons.append("hitl_auto_submit_not_forbidden")
@@ -2690,6 +2850,11 @@ def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
             f"  hasMultiEngineCorroboration := {_b('has_multi_engine_corroboration')}",
             f"  hasZ3SatWitness := {_b('has_z3_sat_witness')}",
             f"  hasRuntimeBoundaryTest := {_b('has_runtime_boundary_test')}",
+            f"  hasDeepAuditEvidence := {_b('has_deep_audit_evidence')}",
+            f"  hasUntrustedTaintReachability := {_b('has_untrusted_taint_reachability')}",
+            f"  usesHardcodedConstantOnly := {_b('uses_hardcoded_constant_only')}",
+            f"  isRawEscalationNarrative := {_b('is_raw_escalation_narrative')}",
+            f"  hasReproducedRuntimePoc := {_b('has_reproduced_runtime_poc')}",
             f"  autoSubmitForbidden := {_b('auto_submit_forbidden')}",
             f"  submissionAllowed := {_b('submission_allowed')}",
             f"  requiresArchive := {_b('requires_archive')}",
