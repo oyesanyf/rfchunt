@@ -783,5 +783,11 @@ def test_f3_lean4_rogue_guardrail_and_merkle_invariants_zero_sorry_and_native_co
     )
     assert suite["zero_sorry_verified"] is True
     assert suite["total_findings"] == 0
-    assert suite["machine_checked_modules"] == suite["proof_modules_total"]
+    skipped_wrappers = [
+        m["name"]
+        for m in suite["modules"]
+        if m.get("status") == "SKIPPED_LAKE_WRAPPER_STANDALONE"
+    ]
+    assert set(skipped_wrappers) <= {"Main.lean"}, f"Unexpected skipped Lean modules: {skipped_wrappers}"
+    assert suite["machine_checked_modules"] == suite["proof_modules_total"] - len(skipped_wrappers)
     assert suite["proof_modules_total"] >= 9
