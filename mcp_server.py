@@ -279,6 +279,7 @@ class TerminatorMCPServer:
             else (os.environ.get("RFCHUNT_MCP_WORKSPACE_ROOT") or os.environ.get("RFCHUNT_WORKSPACE_ROOT"))
         )
         self.workspace_root: Optional[Path] = self._normalize_mcp_workspace_root(raw_ws)
+        self.base_dir: Path = Path(__file__).resolve().parent
         self.db_path = db_path
         self.db = Database(db_path)
         self.fetcher = RFCFetcher(db=self.db)
@@ -2978,6 +2979,31 @@ class TerminatorMCPServer:
                         "domain": {"type": "string", "default": "auto"},
                         "runs_dir": {"type": "string", "default": "reports/harness2_security"},
                         "dry_run": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+            {
+                "name": "plan_dynamic_tool_routing",
+                "description": (
+                    "Read-only, fail-closed dynamic tool routing planner for heavy local scanners "
+                    "(CodeQL, Strix, Codex review, Claude diff review) and policy-aware live active scan "
+                    "allowlist gating. Strictly enforces Draft-Only HITL (submission_allowed=False)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target_path": {"type": "string", "default": ""},
+                        "program_handle": {"type": "string", "default": ""},
+                        "structured_scopes": {"type": "array", "items": {"type": "object"}},
+                        "policy_text": {"type": "string", "default": ""},
+                        "scope_exclusions": {"type": "array"},
+                        "gateway_required": {"type": "boolean", "default": False},
+                        "latest_policy_version_at": {"type": "string", "default": ""},
+                        "free_ram_gb": {"type": "number"},
+                        "cpu_busy_pct": {"type": "number"},
+                        "docker_running": {"type": "boolean"},
+                        "allowlist_path": {"type": "string"},
+                        "workspace_root": {"type": "string"},
                     },
                 },
             },
@@ -8506,6 +8532,64 @@ class TerminatorMCPServer:
                 reports_dir=None if dry_run else str(runs_base),
                 scan_profile=eff_profile,
                 tool_name="run_harness2_security_audit",
+            )
+
+        elif name == "plan_dynamic_tool_routing":
+            self._reject_shell_execution(args)
+            from engine.dynamic_tool_router import plan_dynamic_tool_routing
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            raw_target = self._parse_strict_str(args, "target_path", "", allow_empty=True) or ""
+            resolved_target = ""
+            if raw_target.strip():
+                resolved_target = self._validate_mcp_scan_path(
+                    raw_target,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=True,
+                )
+
+            program_handle = self._parse_strict_str(args, "program_handle", "", allow_empty=True) or ""
+            policy_text = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
+            latest_policy_version_at = (
+                self._parse_strict_str(args, "latest_policy_version_at", "", allow_empty=True) or ""
+            )
+            gateway_required = bool(self._parse_strict_bool(args, "gateway_required", False))
+            free_ram_gb = self._parse_strict_float(args, "free_ram_gb", None, min_val=0.0)
+            cpu_busy_pct = self._parse_strict_float(args, "cpu_busy_pct", None, min_val=0.0, max_val=100.0)
+            docker_running = self._parse_strict_bool(args, "docker_running", None)
+
+            raw_scopes = args.get("structured_scopes")
+            if raw_scopes is not None:
+                if not isinstance(raw_scopes, list) or not all(isinstance(s, dict) for s in raw_scopes):
+                    raise ValueError("Parameter 'structured_scopes' must be a list of objects.")
+
+            raw_exclusions = args.get("scope_exclusions")
+            if raw_exclusions is not None and not isinstance(raw_exclusions, list):
+                raise ValueError("Parameter 'scope_exclusions' must be a list.")
+
+            raw_allowlist = self._parse_strict_str(args, "allowlist_path", None, allow_empty=False)
+            if raw_allowlist is not None:
+                resolved_allowlist: Union[str, Path] = self._validate_mcp_scan_path(
+                    raw_allowlist,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                    allow_nonexistent=True,
+                )
+            else:
+                resolved_allowlist = self.base_dir / "config" / "approved_live_hosts.json"
+
+            return plan_dynamic_tool_routing(
+                target_path=resolved_target,
+                program_handle=program_handle,
+                structured_scopes=raw_scopes,
+                policy_text=policy_text,
+                scope_exclusions=raw_exclusions,
+                gateway_required=gateway_required,
+                latest_policy_version_at=latest_policy_version_at,
+                free_ram_gb=free_ram_gb,
+                cpu_busy_pct=cpu_busy_pct,
+                docker_running=docker_running,
+                allowlist_path=resolved_allowlist,
             )
 
         elif name == "save_portal_drafts":

@@ -4584,6 +4584,7 @@ def run_unified_all_scans(
     enable_strix: bool = False,
     strix_mode: str = "quick",
     max_duration_sec: Optional[float] = None,
+    auto_route_heavy_local: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute ALL integrated RFCHunt security scanners against `--repo`, `--path`, or remote `--host` in one pass,
@@ -5348,6 +5349,20 @@ def run_unified_all_scans(
                     "error": str(exc),
                 }
 
+        heavy_local_routing: Optional[Dict[str, Any]] = None
+        eff_enable_diff_review = bool(enable_diff_review)
+        eff_enable_codeql: Optional[bool] = None
+        eff_enable_strix = bool(enable_strix)
+        eff_enable_codex_review = bool(enable_codex_review)
+        if auto_route_heavy_local and has_local and local_target_path:
+            from engine.dynamic_tool_router import route_heavy_local_tools
+
+            heavy_local_routing = route_heavy_local_tools(local_target_path)
+            eff_enable_diff_review = eff_enable_diff_review or bool(heavy_local_routing.get("enable_diff_review"))
+            eff_enable_codeql = bool(heavy_local_routing.get("enable_codeql"))
+            eff_enable_strix = eff_enable_strix or bool(heavy_local_routing.get("enable_strix"))
+            eff_enable_codex_review = eff_enable_codex_review or bool(heavy_local_routing.get("enable_codex_review"))
+
         def _run_ensemble_local_task(scan_root: str) -> Dict[str, Any]:
             if not enable_ensemble:
                 return {"status": "disabled", "runtime_capabilities": {}, "planner": {}, "scanners": {}, "total_findings": 0, "findings": []}
@@ -5368,10 +5383,11 @@ def run_unified_all_scans(
                     scan_root,
                     requested_tools=ensemble_tools,
                     disabled_tools=eff_disabled,
-                    enable_diff_review=bool(enable_diff_review),
+                    enable_diff_review=eff_enable_diff_review,
                     enable_pyrit_eval=bool(enable_pyrit_eval),
-                    enable_codex_review=bool(enable_codex_review),
-                    enable_strix=bool(enable_strix),
+                    enable_codex_review=eff_enable_codex_review,
+                    enable_codeql=(True if eff_enable_codeql is None else eff_enable_codeql),
+                    enable_strix=eff_enable_strix,
                     strix_mode=str(strix_mode or "quick"),
                     enable_droid_llm_hunter=enable_droid_llm_hunter,
                     apk_path=apk_path,
@@ -8688,6 +8704,8 @@ def run_unified_all_scans(
             result_payload["engines"]["protocol_ruler"] = ruler_res
             result_payload["engines"]["deterministic_harness"] = harness_res
             result_payload["engines"]["differential_oracle"] = oracle_res
+        if heavy_local_routing is not None:
+            result_payload["heavy_local_routing"] = heavy_local_routing
 
         with open(combined_json_path, "w", encoding="utf-8") as f:
             json.dump(result_payload, f, indent=2)

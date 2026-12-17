@@ -1,0 +1,21 @@
+{
+  "_comment": "Template for config/approved_live_hosts.json (gitignored). Copy to config/approved_live_hosts.json and add ONLY explicitly HITL-approved, non-private hosts whose program policy permits automated scanning.",
+  "_schema_example": {
+    "program_handle": "example-program",
+    "host": "api.example.com",
+    "approved_by": "human-operator",
+    "approved_at_utc": "2026-12-17T00:00:00Z",
+    "expires_at_utc": "2026-12-24T00:00:00Z",
+    "max_rps": 2.0,
+    "required_headers": {
+      "X-HackerOne-Research": "handle"
+    },
+    "allowed_tools": [
+      "httpx",
+      "katana",
+      "nuclei"
+    ],
+    "notes": "Explicit HITL approval after verifying policy permits low-rate scanning."
+  },
+  "entries": []
+}

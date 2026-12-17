@@ -64,3 +64,6 @@ Desktop.ini
 
 # Temporary Git CLI bypass binary
 git_cli.exe
+
+# HITL-approved live active scan allowlist (never committed)
+config/approved_live_hosts.json
