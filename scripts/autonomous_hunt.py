@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import signal
 import subprocess
@@ -45,7 +46,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,7 @@ from engine.hackerone_porter import (
     validate_bug_hunt_url,
     validate_hackerone_url,
 )
+from engine.host_containment import silent_subprocess_run
 from engine.hunt_dedup_db import HuntDedupDB
 from engine.program_eligibility_db import ProgramEligibilityDB
 
@@ -632,6 +634,563 @@ def _build_isolated_worker_argv(raw_argv: Sequence[str], cycle_num: int) -> list
     return out
 
 
+def classify_hunt_step_failure(
+    rc: int,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+) -> str:
+    """
+    Classifies a hunt step outcome for intelligent retry routing:
+      - 'ok'
+      - 'timeout'
+      - 'oom_or_memory'
+      - 'ollama_busy'
+      - 'transient'
+      - 'fatal_cli_or_roe'
+    """
+    if int(rc) == 0 and not timed_out:
+        return "ok"
+    if timed_out or int(rc) == 124:
+        return "timeout"
+
+    combined = f"{stdout or ''}\n{stderr or ''}".lower()
+
+    fatal_markers = (
+        "usage:",
+        "unrecognized arguments",
+        "invalid choice",
+        "safety_violation",
+        "blocked_by_eligibility",
+        "repository not found",
+        "404",
+        "authentication failed",
+        "could not read username",
+        "permission denied (publickey)",
+        "not possible to fast-forward",
+        "diverging branches",
+        "target path does not exist",
+        "does not exist",
+    )
+    if any(tok in combined for tok in fatal_markers) or int(rc) == 2:
+        return "fatal_cli_or_roe"
+
+    oom_markers = (
+        "memoryerror",
+        "out of memory",
+        "cannot allocate memory",
+        "winerror 1455",
+        "paging file",
+        "std::bad_alloc",
+    )
+    if any(tok in combined for tok in oom_markers):
+        return "oom_or_memory"
+
+    ollama_markers = (
+        "ollamalocktimeouterror",
+        "ollama lock",
+        "timed out acquiring ollama",
+        "model is loading",
+        "11434",
+    )
+    if any(tok in combined for tok in ollama_markers):
+        return "ollama_busy"
+
+    transient_markers = (
+        "could not resolve",
+        "timed out",
+        "connection reset",
+        "unable to access",
+        "index.lock",
+        "temporary failure",
+        "remote end hung up",
+        "connection refused",
+        "database is locked",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "502 bad gateway",
+        "503 service",
+        "504 gateway",
+        "5xx",
+        "tls handshake",
+        "ssl",
+    )
+    if any(tok in combined for tok in transient_markers):
+        return "transient"
+
+    if "not found" in combined:
+        return "fatal_cli_or_roe"
+
+    return "fatal_cli_or_roe"
+
+
+def _set_or_replace_cli_flag(argv: list[str], flag: str, value: str) -> list[str]:
+    """Replaces `--flag <val>` or `--flag=<val>` in `argv`, or appends `[flag, value]` if absent."""
+    out: list[str] = []
+    replaced = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == flag and i + 1 < len(argv):
+            if not replaced:
+                out.extend([flag, value])
+                replaced = True
+            i += 2
+            continue
+        if tok.startswith(f"{flag}="):
+            if not replaced:
+                out.extend([flag, value])
+                replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend([flag, value])
+    return out
+
+
+def _get_cli_flag_value(argv: Sequence[str], flag: str) -> str | None:
+    i = 0
+    while i < len(argv):
+        tok = str(argv[i])
+        if tok == flag and i + 1 < len(argv):
+            return str(argv[i + 1])
+        if tok.startswith(f"{flag}="):
+            return tok.split("=", 1)[1]
+        i += 1
+    return None
+
+
+def _inspect_completed_ensemble_tools(ens_out_dir: Path) -> list[str]:
+    """Inspects an `ensemble_audit` output directory for tool IDs whose output artifacts already succeeded."""
+    completed: list[str] = []
+    if not ens_out_dir.is_dir():
+        return completed
+
+    fv_path = ens_out_dir / "formal_verification_report.json"
+    if fv_path.is_file():
+        try:
+            fv = json.loads(fv_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(fv, dict):
+                l4 = fv.get("lean4") or {}
+                if isinstance(l4, dict) and str(l4.get("status") or "").startswith("executed_"):
+                    completed.append("formal_lean4")
+                z3_st = fv.get("z3_smt") or {}
+                if isinstance(z3_st, dict) and str(z3_st.get("status") or "").startswith("executed_"):
+                    completed.append("formal_z3")
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    for ledger_name in ("coverage_ledger.json", "ensemble_all_findings.json"):
+        lp = ens_out_dir / ledger_name
+        if not lp.is_file():
+            continue
+        try:
+            doc = json.loads(lp.read_text(encoding="utf-8", errors="ignore"))
+            scanners = doc.get("scanners") if isinstance(doc, dict) else None
+            if isinstance(scanners, dict):
+                for tid, st in scanners.items():
+                    st_str = str((st or {}).get("status") or "")
+                    if st_str.startswith(("executed_", "completed")) and tid not in completed:
+                        completed.append(str(tid))
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    return completed
+
+
+def compute_adaptive_retry_plan(
+    attempt: int,
+    kind: str,
+    current_timeout: float,
+    argv: Sequence[str],
+    free_ram_gb: float | None = None,
+    *,
+    completed_tools: Sequence[str] = (),
+    max_attempts: int = 2,
+    is_git_sync: bool = False,
+) -> dict[str, Any]:
+    """
+    Computes the next intelligent retry plan for a failed hunt step.
+    Never blindly repeats the exact same failing call, never strips `--model`,
+    and never injects `--no-llm`.
+    """
+    next_argv = [str(a) for a in argv]
+    cur_t = max(5.0, float(current_timeout))
+
+    if attempt >= max_attempts or kind in ("ok", "fatal_cli_or_roe"):
+        return {
+            "should_retry": False,
+            "next_attempt": attempt,
+            "backoff_sec": 0.0,
+            "next_timeout_sec": cur_t,
+            "next_argv": next_argv,
+            "env_overrides": {},
+            "reason": f"no_retry:{kind}",
+        }
+
+    if is_git_sync:
+        if kind not in ("transient", "timeout"):
+            return {
+                "should_retry": False,
+                "next_attempt": attempt,
+                "backoff_sec": 0.0,
+                "next_timeout_sec": cur_t,
+                "next_argv": next_argv,
+                "env_overrides": {},
+                "reason": f"no_retry_git:{kind}",
+            }
+        base_backoff = 1.5 * (2 ** max(0, int(attempt) - 1))
+        jitter = round(random.uniform(0.0, 0.35), 2)
+        next_timeout = min(300.0, float(int(cur_t * 1.25))) if kind == "timeout" else cur_t
+        return {
+            "should_retry": True,
+            "next_attempt": attempt + 1,
+            "backoff_sec": round(base_backoff + jitter, 2),
+            "next_timeout_sec": next_timeout,
+            "next_argv": next_argv,
+            "env_overrides": {},
+            "reason": f"git_retry:{kind}",
+        }
+
+    # stage3_ensemble_audit retry plan (LLM / --model ALWAYS preserved!)
+    if "--resume" not in next_argv:
+        next_argv.append("--resume")
+
+    cur_sw = _get_cli_flag_value(next_argv, "--swarm-workers")
+    if cur_sw is not None:
+        try:
+            if int(cur_sw) > 1:
+                next_argv = _set_or_replace_cli_flag(next_argv, "--swarm-workers", "1")
+        except ValueError:
+            pass
+
+    env_overrides: dict[str, str] = {}
+    if kind in ("oom_or_memory", "ollama_busy", "transient") or (free_ram_gb is not None and float(free_ram_gb) < 12.0):
+        env_overrides["RFCHUNT_SCANNER_INNER_WORKERS"] = "1"
+
+    if kind == "timeout":
+        next_timeout = float(min(3600, max(60, int(cur_t * 1.5))))
+        next_max_dur = max(60, int(next_timeout * 0.85))
+        next_argv = _set_or_replace_cli_flag(next_argv, "--max-duration", str(next_max_dur))
+
+        merged_disabled: list[str] = []
+        existing_disabled = _get_cli_flag_value(next_argv, "--disabled-tools") or ""
+        for tok in existing_disabled.split(","):
+            clean_tok = tok.strip().lower()
+            if clean_tok and clean_tok not in merged_disabled:
+                merged_disabled.append(clean_tok)
+        for tid in completed_tools:
+            clean_tid = str(tid or "").strip().lower()
+            if clean_tid and clean_tid not in merged_disabled:
+                merged_disabled.append(clean_tid)
+        if merged_disabled:
+            next_argv = _set_or_replace_cli_flag(next_argv, "--disabled-tools", ",".join(merged_disabled))
+
+        return {
+            "should_retry": True,
+            "next_attempt": attempt + 1,
+            "backoff_sec": 2.0,
+            "next_timeout_sec": next_timeout,
+            "next_argv": next_argv,
+            "env_overrides": env_overrides,
+            "reason": "adaptive_timeout_scale_and_resume",
+        }
+
+    if kind in ("oom_or_memory", "ollama_busy", "transient"):
+        next_timeout = float(min(3600, max(60, int(cur_t))))
+        backoff_sec = round(1.5 * attempt + random.uniform(0.0, 0.5), 2)
+        return {
+            "should_retry": True,
+            "next_attempt": attempt + 1,
+            "backoff_sec": backoff_sec,
+            "next_timeout_sec": next_timeout,
+            "next_argv": next_argv,
+            "env_overrides": env_overrides,
+            "reason": f"adaptive_{kind}_inner_workers_1",
+        }
+
+    return {
+        "should_retry": False,
+        "next_attempt": attempt,
+        "backoff_sec": 0.0,
+        "next_timeout_sec": cur_t,
+        "next_argv": next_argv,
+        "env_overrides": {},
+        "reason": f"no_retry:{kind}",
+    }
+
+
+def compute_stage3_ensemble_timeout(
+    explicit_timeout_sec: float | None = None,
+    *,
+    base_step_timeout_sec: float = 600.0,
+    model: str | None = None,
+    no_llm: bool = False,
+    embedded: bool = False,
+    free_vram_mb: float | None = None,
+    free_ram_gb: float | None = None,
+    cpu_busy_pct: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[float, int]:
+    """
+    Computes an adaptive `(hard_timeout_sec, soft_max_duration_sec)` pair for
+    `stage3_ensemble_audit`, scaling generously on CPU-only hosts when local LLM
+    reasoning is enabled while keeping `--model` active and flushing cleanly at ~85%.
+    """
+    env_map = env if env is not None else os.environ
+    env_raw = str(env_map.get("RFCHUNT_STAGE3_ENSEMBLE_TIMEOUT_SEC") or "").strip()
+    env_override: float | None = None
+    if env_raw:
+        try:
+            parsed_env = float(env_raw)
+            if parsed_env > 0:
+                env_override = parsed_env
+        except ValueError:
+            env_override = None
+
+    if explicit_timeout_sec is not None and float(explicit_timeout_sec) > 0:
+        eff = max(60.0, min(3600.0, float(explicit_timeout_sec)))
+        return eff, max(50, int(eff * 0.85))
+    if env_override is not None:
+        eff = max(60.0, min(3600.0, float(env_override)))
+        return eff, max(50, int(eff * 0.85))
+
+    eff_ram = free_ram_gb
+    eff_cpu = cpu_busy_pct
+    if eff_ram is None or eff_cpu is None:
+        try:
+            from engine.concurrency_budget import get_host_pressure
+
+            pressure = get_host_pressure()
+            if eff_ram is None:
+                eff_ram = float(pressure.free_ram_gb)
+            if eff_cpu is None:
+                eff_cpu = float(pressure.cpu_busy_pct)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            eff_ram = 16.0 if eff_ram is None else eff_ram
+            eff_cpu = 0.0 if eff_cpu is None else eff_cpu
+
+    eff_vram = free_vram_mb
+    if eff_vram is None:
+        try:
+            from ollama_manager import get_runtime_system_resources
+
+            res = get_runtime_system_resources()
+            eff_vram = float(getattr(res, "free_vram_mb", 0.0) or 0.0)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            eff_vram = 0.0
+
+    llm_enabled = (not bool(no_llm)) and (not bool(embedded))
+    if llm_enabled:
+        if float(eff_vram) <= 0.0:
+            # CPU-only host running local Ollama + ensemble tools needs >= 1800s
+            recommended = 1800.0
+            if float(eff_cpu or 0.0) >= 85.0 or float(eff_ram or 0.0) < 12.0:
+                recommended = 2100.0
+        else:
+            recommended = 1200.0
+    else:
+        recommended = 900.0
+
+    eff_timeout = max(recommended, float(base_step_timeout_sec or 600.0))
+    eff_timeout = max(600.0, min(3600.0, eff_timeout))
+    soft_max_dur = max(60, int(eff_timeout * 0.85))
+    return eff_timeout, soft_max_dur
+
+
+def sync_cached_git_repo(
+    repo_dir: Path,
+    repos_cache_dir: Path,
+    *,
+    label: str,
+    env: dict[str, str],
+    timeout_sec: float = 120.0,
+    max_attempts: int = 3,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Updates an existing shallow git clone safely without console popups (`silent_subprocess_run`).
+    - Strictly checks that `repo_dir.resolve()` is inside `repos_cache_dir.resolve()` before
+      running `git fetch --depth 1 --no-tags origin` + `git reset --hard FETCH_HEAD`.
+    - If `repo_dir` is outside `repos_cache_dir`, NEVER runs `reset --hard` (falls back to
+      `git pull --ff-only --depth 1`).
+    - Retries transient network/lock errors up to `max_attempts` with jittered backoff.
+    """
+    resolved_cache = repos_cache_dir.resolve()
+    resolved_repo = repo_dir.resolve()
+    inside_cache = resolved_repo != resolved_cache and resolved_repo.is_relative_to(resolved_cache)
+
+    lp_args = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    git_env = dict(os.environ)
+    git_env.update(env)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GIT_ASKPASS"] = ""
+
+    if inside_cache:
+        fetch_cmd = ["git", *lp_args, "-C", str(resolved_repo), "fetch", "--depth", "1", "--no-tags", "origin"]
+        reset_cmd = ["git", *lp_args, "-C", str(resolved_repo), "reset", "--hard", "FETCH_HEAD"]
+        sync_mode = "fetch_reset_cached"
+    else:
+        fetch_cmd = ["git", *lp_args, "-C", str(resolved_repo), "pull", "--ff-only", "--depth", "1"]
+        reset_cmd = None
+        sync_mode = "pull_ff_only_external"
+
+    if dry_run:
+        return {
+            "label": label,
+            "status": "dry_run_planned",
+            "sync_mode": sync_mode,
+            "inside_repos_cache": inside_cache,
+            "exit_code": 0,
+            "duration_sec": 0.0,
+            "command": fetch_cmd,
+            "attempts": 0,
+            "retry_history": [],
+            "stdout_tail": "",
+            "stderr_tail": "",
+        }
+
+    retry_history: list[dict[str, Any]] = []
+    cur_timeout = float(timeout_sec)
+    started_all = time.monotonic()
+
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        t_att = time.monotonic()
+        timed_out = False
+        rc = 1
+        out_txt = ""
+        err_txt = ""
+        try:
+            proc = silent_subprocess_run(
+                fetch_cmd,
+                cwd=str(RFCHUNT_ROOT),
+                env=git_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(5.0, cur_timeout),
+                check=False,
+            )
+            rc = int(proc.returncode or 0)
+            out_txt = proc.stdout or ""
+            err_txt = proc.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            rc = 124
+            err_txt = f"Timed out after {cur_timeout}s: {exc}"
+        except OSError as exc:
+            rc = 127
+            err_txt = str(exc)
+
+        if rc == 0 and not timed_out and reset_cmd is not None:
+            try:
+                p_rst = silent_subprocess_run(
+                    reset_cmd,
+                    cwd=str(RFCHUNT_ROOT),
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30.0,
+                    check=False,
+                )
+                rc = int(p_rst.returncode or 0)
+                if p_rst.stdout:
+                    out_txt = (out_txt + "\n" + p_rst.stdout).strip()
+                if p_rst.stderr:
+                    err_txt = (err_txt + "\n" + p_rst.stderr).strip()
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                rc = 124
+                err_txt = f"git reset timed out: {exc}"
+            except OSError as exc:
+                rc = 127
+                err_txt = str(exc)
+
+        att_dur = round(time.monotonic() - t_att, 2)
+        if rc == 0 and not timed_out:
+            retry_history.append(
+                {
+                    "attempt": attempt,
+                    "kind": "ok",
+                    "exit_code": 0,
+                    "duration_sec": att_dur,
+                    "timeout_sec": cur_timeout,
+                    "reason": "succeeded",
+                }
+            )
+            return {
+                "label": label,
+                "status": "ok",
+                "sync_mode": sync_mode,
+                "inside_repos_cache": inside_cache,
+                "exit_code": 0,
+                "duration_sec": round(time.monotonic() - started_all, 2),
+                "command": fetch_cmd,
+                "attempts": attempt,
+                "retry_history": retry_history,
+                "stdout_tail": out_txt[-2000:],
+                "stderr_tail": err_txt[-2000:],
+            }
+
+        kind = classify_hunt_step_failure(rc, out_txt, err_txt, timed_out)
+        plan = compute_adaptive_retry_plan(
+            attempt,
+            kind,
+            cur_timeout,
+            fetch_cmd,
+            max_attempts=max_attempts,
+            is_git_sync=True,
+        )
+        retry_history.append(
+            {
+                "attempt": attempt,
+                "kind": kind,
+                "exit_code": rc,
+                "duration_sec": att_dur,
+                "timeout_sec": cur_timeout,
+                "reason": plan["reason"],
+            }
+        )
+        if not plan["should_retry"]:
+            return {
+                "label": label,
+                "status": "timeout" if timed_out else ("exec_error" if rc == 127 else "failed"),
+                "sync_mode": sync_mode,
+                "inside_repos_cache": inside_cache,
+                "exit_code": rc,
+                "duration_sec": round(time.monotonic() - started_all, 2),
+                "command": fetch_cmd,
+                "attempts": attempt,
+                "retry_history": retry_history,
+                "stdout_tail": out_txt[-2000:],
+                "stderr_tail": err_txt[-2000:],
+            }
+        if plan["backoff_sec"] > 0:
+            time.sleep(float(plan["backoff_sec"]))
+        cur_timeout = float(plan["next_timeout_sec"])
+
+    return {
+        "label": label,
+        "status": "failed",
+        "sync_mode": sync_mode,
+        "inside_repos_cache": inside_cache,
+        "exit_code": 1,
+        "duration_sec": round(time.monotonic() - started_all, 2),
+        "command": fetch_cmd,
+        "attempts": max(1, int(max_attempts)),
+        "retry_history": retry_history,
+        "stdout_tail": "",
+        "stderr_tail": "Exhausted git sync retries.",
+    }
+
+
 def sync_watchlist_repo(
     repo_slug: str,
     repos_cache_dir: Path,
@@ -639,7 +1198,7 @@ def sync_watchlist_repo(
     env: dict[str, str],
     dry_run: bool = False,
 ) -> tuple[Path | None, dict[str, Any]]:
-    """Shallow-clones or fast-forward-pulls an in-scope GitHub repo using `shell=False`."""
+    """Shallow-clones or resets/updates an in-scope cached GitHub repo using `shell=False`."""
     clean_slug = validate_repo_slug(repo_slug)
     safe_dir = repos_cache_dir / clean_slug.replace("/", "__")
     clone_url = f"https://github.com/{clean_slug}.git"
@@ -655,21 +1214,102 @@ def sync_watchlist_repo(
     repos_cache_dir.mkdir(parents=True, exist_ok=True)
     lp_args = ["-c", "core.longpaths=true"] if os.name == "nt" else []
     if (safe_dir / ".git").is_dir():
-        res = run_step(
-            f"git_pull:{clean_slug}",
-            ["git", *lp_args, "-C", str(safe_dir), "pull", "--ff-only", "--depth", "1"],
-            cwd=RFCHUNT_ROOT,
+        res = sync_cached_git_repo(
+            safe_dir,
+            repos_cache_dir,
+            label=f"git_pull:{clean_slug}",
             env=env,
             timeout_sec=120.0,
+            max_attempts=3,
+            dry_run=dry_run,
         )
     else:
+        clone_cmd = ["git", *lp_args, "clone", "--depth", "1", clone_url, str(safe_dir)]
+        git_env = dict(env)
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+        git_env["GIT_ASKPASS"] = ""
         res = run_step(
             f"git_clone:{clean_slug}",
-            ["git", *lp_args, "clone", "--depth", "1", clone_url, str(safe_dir)],
+            clone_cmd,
             cwd=RFCHUNT_ROOT,
-            env=env,
+            env=git_env,
             timeout_sec=180.0,
         )
+        if res.get("status") != "ok":
+            kind = classify_hunt_step_failure(
+                int(res.get("exit_code") or 1),
+                str(res.get("stdout_tail") or ""),
+                str(res.get("stderr_tail") or ""),
+                res.get("status") == "timeout",
+            )
+            plan = compute_adaptive_retry_plan(
+                1,
+                kind,
+                180.0,
+                clone_cmd,
+                max_attempts=3,
+                is_git_sync=True,
+            )
+            retry_hist: list[dict[str, Any]] = [
+                {
+                    "attempt": 1,
+                    "kind": kind,
+                    "exit_code": int(res.get("exit_code") or 1),
+                    "duration_sec": res.get("duration_sec", 0.0),
+                    "timeout_sec": 180.0,
+                    "reason": plan["reason"],
+                }
+            ]
+            att = 1
+            while plan["should_retry"]:
+                att += 1
+                if plan["backoff_sec"] > 0:
+                    time.sleep(float(plan["backoff_sec"]))
+                res = run_step(
+                    f"git_clone:{clean_slug}",
+                    plan["next_argv"],
+                    cwd=RFCHUNT_ROOT,
+                    env=git_env,
+                    timeout_sec=float(plan["next_timeout_sec"]),
+                )
+                if res.get("status") == "ok":
+                    retry_hist.append(
+                        {
+                            "attempt": att,
+                            "kind": "ok",
+                            "exit_code": 0,
+                            "duration_sec": res.get("duration_sec", 0.0),
+                            "timeout_sec": float(plan["next_timeout_sec"]),
+                            "reason": "succeeded",
+                        }
+                    )
+                    break
+                kind = classify_hunt_step_failure(
+                    int(res.get("exit_code") or 1),
+                    str(res.get("stdout_tail") or ""),
+                    str(res.get("stderr_tail") or ""),
+                    res.get("status") == "timeout",
+                )
+                plan = compute_adaptive_retry_plan(
+                    att,
+                    kind,
+                    float(plan["next_timeout_sec"]),
+                    plan["next_argv"],
+                    max_attempts=3,
+                    is_git_sync=True,
+                )
+                retry_hist.append(
+                    {
+                        "attempt": att,
+                        "kind": kind,
+                        "exit_code": int(res.get("exit_code") or 1),
+                        "duration_sec": res.get("duration_sec", 0.0),
+                        "timeout_sec": float(plan["next_timeout_sec"]),
+                        "reason": plan["reason"],
+                    }
+                )
+            res["attempts"] = att
+            res["retry_history"] = retry_hist
     return (safe_dir if safe_dir.is_dir() else None), res
 
 
@@ -1456,7 +2096,16 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         # Stage 3: Exhaustive Multi-Engine Violation & Security Audit (`--all --ensemble` + SARIF)
         ens_res: dict[str, Any] | None = None
         if not args.skip_ensemble:
-            sarif_path = t_out / "ensemble_audit" / "results.sarif"
+            ens_out_dir = t_out / "ensemble_audit"
+            sarif_path = ens_out_dir / "results.sarif"
+            ens_timeout_sec, ens_max_dur_sec = compute_stage3_ensemble_timeout(
+                getattr(args, "ensemble_timeout_sec", None),
+                base_step_timeout_sec=float(getattr(args, "step_timeout_sec", 600.0) or 600.0),
+                model=args.model,
+                no_llm=bool(args.no_llm),
+                embedded=bool(args.embedded),
+                env=env,
+            )
             ens_cmd = [
                 sys.executable,
                 str(RFCHUNT_ROOT / "rfc_hunt_swarm.py"),
@@ -1475,9 +2124,11 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 blackboard_db,
                 "--resume",
                 "--out",
-                str(t_out / "ensemble_audit"),
+                str(ens_out_dir),
                 "--sarif-out",
                 str(sarif_path),
+                "--max-duration",
+                str(ens_max_dur_sec),
                 "--json",
             ]
             if args.cpu_workers:
@@ -1491,14 +2142,90 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             if args.model:
                 ens_cmd.extend(["--model", args.model])
 
-            ens_res = run_step(
-                f"stage3_ensemble_audit:{t_slug}",
-                ens_cmd,
-                cwd=RFCHUNT_ROOT,
-                env=env,
-                timeout_sec=args.step_timeout_sec,
-                dry_run=args.dry_run,
-            )
+            env_retries_raw = str(env.get("RFCHUNT_STAGE3_ENSEMBLE_RETRIES") or "").strip()
+            raw_ens_retries = getattr(args, "ensemble_retries", None)
+            if raw_ens_retries is not None:
+                max_ens_attempts = max(1, int(raw_ens_retries))
+            elif env_retries_raw.isdigit():
+                max_ens_attempts = max(1, int(env_retries_raw))
+            else:
+                max_ens_attempts = 2
+
+            ens_step_label = f"stage3_ensemble_audit:{t_slug}"
+            cur_ens_cmd = list(ens_cmd)
+            cur_ens_timeout = float(ens_timeout_sec)
+            cur_ens_env = dict(env)
+            ens_retry_history: list[dict[str, Any]] = []
+            cur_free_ram: float | None = None
+            try:
+                from engine.concurrency_budget import get_host_pressure
+
+                cur_free_ram = float(get_host_pressure().free_ram_gb)
+            except (ImportError, OSError, RuntimeError, ValueError):
+                cur_free_ram = None
+
+            for attempt_num in range(1, max_ens_attempts + 1):
+                ens_res = run_step(
+                    ens_step_label,
+                    cur_ens_cmd,
+                    cwd=RFCHUNT_ROOT,
+                    env=cur_ens_env,
+                    timeout_sec=cur_ens_timeout,
+                    dry_run=args.dry_run,
+                )
+                if args.dry_run or ens_res.get("status") == "ok":
+                    if not args.dry_run:
+                        ens_retry_history.append(
+                            {
+                                "attempt": attempt_num,
+                                "kind": "ok",
+                                "exit_code": 0,
+                                "duration_sec": ens_res.get("duration_sec", 0.0),
+                                "timeout_sec": cur_ens_timeout,
+                                "reason": "succeeded",
+                            }
+                        )
+                    break
+
+                fail_kind = classify_hunt_step_failure(
+                    int(ens_res.get("exit_code") or 1),
+                    str(ens_res.get("stdout_tail") or ""),
+                    str(ens_res.get("stderr_tail") or ""),
+                    ens_res.get("status") == "timeout",
+                )
+                completed_tools = _inspect_completed_ensemble_tools(ens_out_dir)
+                plan = compute_adaptive_retry_plan(
+                    attempt_num,
+                    fail_kind,
+                    cur_ens_timeout,
+                    cur_ens_cmd,
+                    free_ram_gb=cur_free_ram,
+                    completed_tools=completed_tools,
+                    max_attempts=max_ens_attempts,
+                    is_git_sync=False,
+                )
+                ens_retry_history.append(
+                    {
+                        "attempt": attempt_num,
+                        "kind": fail_kind,
+                        "exit_code": int(ens_res.get("exit_code") or 1),
+                        "duration_sec": ens_res.get("duration_sec", 0.0),
+                        "timeout_sec": cur_ens_timeout,
+                        "reason": plan["reason"],
+                    }
+                )
+                if not plan["should_retry"]:
+                    break
+                if plan["backoff_sec"] > 0:
+                    time.sleep(float(plan["backoff_sec"]))
+                cur_ens_cmd = list(plan["next_argv"])
+                cur_ens_timeout = float(plan["next_timeout_sec"])
+                if plan["env_overrides"]:
+                    cur_ens_env.update(plan["env_overrides"])
+
+            if ens_res is not None:
+                ens_res["attempts"] = len(ens_retry_history) if ens_retry_history else 1
+                ens_res["retry_history"] = ens_retry_history
             local_steps.append(ens_res)
 
         t_res: dict[str, Any] = {
@@ -3386,6 +4113,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically open every verified ready-to-submit HackerOne URL in Google Chrome for your manual Submit click.",
     )
     p.add_argument("--step-timeout-sec", type=float, default=600.0, help="Per-stage timeout in seconds (default: 600).")
+    p.add_argument(
+        "--ensemble-timeout-sec",
+        type=float,
+        default=None,
+        help="Optional explicit timeout override in seconds for stage3_ensemble_audit (default: adaptive 1800s on CPU hosts with LLM enabled, >=900s without LLM).",
+    )
+    p.add_argument(
+        "--ensemble-retries",
+        type=int,
+        default=None,
+        help="Maximum adaptive retry attempts for stage3_ensemble_audit (default: 2).",
+    )
     p.add_argument("--dry-run", action="store_true", default=False, help="Print full execution plan with zero disk/network side effects.")
     p.add_argument("--watch", action="store_true", default=False, help="Run continuously on a repeating schedule.")
     p.add_argument("--interval-minutes", type=float, default=60.0, help="Minutes between scheduled cycles in --watch mode (default: 60).")
@@ -3449,7 +4188,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if use_isolated_supervisor:
             worker_argv = _build_isolated_worker_argv(raw_argv, cycle_num)
             worker_cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *worker_argv]
-            worker_timeout = max(1800.0, float(getattr(args, "step_timeout_sec", 600.0) or 600.0) * 4.0)
+            worker_timeout = max(
+                3600.0,
+                float(getattr(args, "ensemble_timeout_sec", None) or 1800.0) * 2.5,
+                float(getattr(args, "step_timeout_sec", 600.0) or 600.0) * 4.0,
+            )
             win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
             worker_proc: subprocess.Popen[bytes] | None = None
             try:

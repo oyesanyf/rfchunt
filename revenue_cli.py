@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--no-llm", dest="no_llm", action="store_true", default=False, help="Disable optional LLM semantic verification layer.")
     p_ens.add_argument("--gha-only", dest="gha_only", action="store_true", default=False, help="Run only GitHub Actions engines (zizmor, actionlint, gha_agent, gha_llm).")
     p_ens.add_argument("--no-external-scanners", dest="no_external_scanners", action="store_true", default=False, help="Skip external scanner binaries (e.g., semgrep) and run local in-process engines only.")
+    p_ens.add_argument("--disabled-tools", dest="disabled_tools", default="", help="Comma-separated scanner/engine IDs to skip during ensemble-audit.")
+    p_ens.add_argument("--max-duration", dest="max_duration", type=float, default=None, help="Optional soft wall-clock duration budget in seconds so ensemble-audit flushes completed findings cleanly before an outer timeout.")
     p_ens.add_argument("--out", default="out/ensemble_audit", help="Output directory for JSON/MD/SARIF.")
     p_ens.add_argument("--sarif-out", default=None, help="Optional explicit file path for SARIF 2.1.0 output.")
     p_ens.add_argument("--json", dest="json_out", action="store_true", default=False, help="Print full JSON report summary to stdout.")
@@ -672,6 +675,17 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
         )
 
         target_path = Path(args.target)
+        raw_max_dur = getattr(args, "max_duration", None)
+        _ens_deadline: float | None = (
+            (time.monotonic() + float(raw_max_dur))
+            if (raw_max_dur is not None and float(raw_max_dur) > 0)
+            else None
+        )
+        _disabled_tools_set: set[str] = {
+            tok.strip().lower()
+            for tok in str(getattr(args, "disabled_tools", "") or "").split(",")
+            if tok.strip()
+        }
         if (
             bool(getattr(args, "all", False))
             and findings is None
@@ -692,6 +706,11 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                         contextlib.redirect_stdout(sys.stderr) if args.json_out else contextlib.nullcontext(),
                     ):
                         is_hyb = bool(getattr(args, "enable_hybrid", False))
+                        _unified_budget = (
+                            max(10.0, (_ens_deadline - time.monotonic()) * 0.85)
+                            if _ens_deadline is not None
+                            else None
+                        )
                         all_res = run_unified_all_scans(
                             repo=str(target_path),
                             host=getattr(args, "remote_host", None),
@@ -699,6 +718,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                             use_tls=True if bool(getattr(args, "remote_tls", False)) else None,
                             authorized=bool(getattr(args, "authorized", False)),
                             use_fusion=(not bool(args.no_llm) and not bool(args.embedded)),
+                            preferred_model=args.model,
                             hybrid=is_hyb,
                             export_advisory=bool(getattr(args, "export_advisory", False)) or is_hyb,
                             export_csv=bool(getattr(args, "export_csv", False)) or is_hyb,
@@ -711,6 +731,8 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                             preflight_live=False,
                             enable_h2_desync=is_hyb,
                             confine_reports_to_workspace_root=False,
+                            ensemble_disabled_tools=sorted(_disabled_tools_set) or None,
+                            max_duration_sec=_unified_budget,
                         )
                     all_scan_summary = {
                         "status": "completed",
@@ -731,6 +753,34 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                         target_root=str(target_path),
                         exclude_speculative_and_preflight=True,
                     )
+                    skip_exhaustive: set[str] = set(_disabled_tools_set)
+                    exh_info = all_res.get("exhaustive_local") if isinstance(all_res, dict) else None
+                    if isinstance(exh_info, dict):
+                        for eng_ran in exh_info.get("engines_executed") or []:
+                            if str(eng_ran or "").strip():
+                                skip_exhaustive.add(str(eng_ran).strip().lower())
+                    ens_info = all_res.get("ensemble_run") if isinstance(all_res, dict) else None
+                    if isinstance(ens_info, dict):
+                        sc_map = ens_info.get("scanners") or {}
+                        _sc_to_exh = {
+                            "semgrep_oss": "raptor_semgrep",
+                            "formal_lean4": "lean4",
+                            "formal_z3": "z3_formal",
+                            "trufflehog": "trufflehog",
+                            "rea": "rea",
+                            "semantic_boundaries": "semantic_boundaries",
+                            "graphql_openapi_authz": "graphql_openapi_authz",
+                            "phi_three_engine": "phi_three_engine",
+                        }
+                        for sc_id, sc_payload in sc_map.items():
+                            st_val = str((sc_payload or {}).get("status") or "")
+                            if st_val.startswith(("executed_", "completed")):
+                                skip_exhaustive.add(_sc_to_exh.get(str(sc_id).lower(), str(sc_id).lower()))
+                    if isinstance(all_res.get("raptor"), dict) and int(all_res["raptor"].get("total_findings", -1)) >= 0:
+                        skip_exhaustive.add("raptor_semgrep")
+                    if isinstance(all_res.get("rea"), dict) and str(all_res["rea"].get("status") or "") not in ("", "disabled", "pending"):
+                        skip_exhaustive.add("rea")
+
                     auto_findings, tele = orch.run_exhaustive_local_engines(
                         target_path,
                         refresh_stix=not offline_mode,
@@ -741,6 +791,8 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                         no_external_scanners=bool(getattr(args, "no_external_scanners", False)),
                         lean_dir=orch.lean_dir,
                         program=args.program,
+                        deadline=_ens_deadline,
+                        skip_engines=skip_exhaustive,
                     )
                     orch.last_telemetry = tele
                     findings = [*converted, *auto_findings]
@@ -757,6 +809,11 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                     "target": str(args.target),
                 }
 
+        _run_budget = (
+            max(5.0, _ens_deadline - time.monotonic())
+            if _ens_deadline is not None
+            else None
+        )
         rep = orch.run(
             args.target,
             findings,
@@ -764,6 +821,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             out_dir=args.out,
             package_client_name=args.package_client,
             refresh_stix=not offline_mode,
+            max_duration_sec=_run_budget,
         )
         if bb_recovery is not None:
             orch.last_telemetry["blackboard_recovery"] = bb_recovery
@@ -1373,6 +1431,8 @@ def _translate_swarm_argv_to_ensemble(argv: Sequence[str]) -> tuple[list[str], b
     export_archive = False
     export_advisory = False
     export_csv = False
+    max_duration: str | None = None
+    disabled_tools: str | None = None
 
     i = 0
     while i < len(tokens):
@@ -1446,6 +1506,18 @@ def _translate_swarm_argv_to_ensemble(argv: Sequence[str]) -> tuple[list[str], b
             i += 1
         elif tok == "--no-external-scanners":
             no_external_scanners = True
+            i += 1
+        elif tok == "--max-duration" and i + 1 < len(tokens):
+            max_duration = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--max-duration="):
+            max_duration = tok.split("=", 1)[1].strip() or None
+            i += 1
+        elif tok in ("--disabled-tools", "--skip-engines") and i + 1 < len(tokens):
+            disabled_tools = tokens[i + 1]
+            i += 2
+        elif tok.startswith(("--disabled-tools=", "--skip-engines=")):
+            disabled_tools = tok.split("=", 1)[1].strip() or None
             i += 1
         elif tok in ("--no-preflight-live", "--no-include-models", "--no-auto-install"):
             i += 1
@@ -1599,6 +1671,10 @@ def _translate_swarm_argv_to_ensemble(argv: Sequence[str]) -> tuple[list[str], b
         mapped.append("--export-advisory")
     if export_csv:
         mapped.append("--export-csv")
+    if max_duration:
+        mapped.extend(["--max-duration", max_duration])
+    if disabled_tools:
+        mapped.extend(["--disabled-tools", disabled_tools])
     return mapped, dry_run
 
 

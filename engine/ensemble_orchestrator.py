@@ -7527,11 +7527,12 @@ class EnsembleOrchestrator:
                     "elapsed_sec": 0.0,
                 }
             else:
+                lean_use_native = allow_native and (deadline is None or (deadline - time.monotonic()) >= 45.0)
                 lean_res = Lean4FormalVerifierAdapter.run(
                     target_path,
                     reports_dir=self.reports_dir,
                     findings_count=len(all_findings),
-                    use_native_binary=allow_native,
+                    use_native_binary=lean_use_native,
                 )
                 scanner_results["formal_lean4"] = lean_res
                 for f in (lean_res.get("findings") or []):
@@ -9203,11 +9204,17 @@ class EnsembleOrchestrator:
         out_dir: str | Path | None = None,
         package_client_name: str | None = None,
         refresh_stix: bool = True,
+        max_duration_sec: float | None = None,
     ) -> EnsembleReport:
         if all_scan_summary is not None and not isinstance(all_scan_summary, Mapping):
             raise TypeError(
                 f"all_scan_summary must be a Mapping or None, got {type(all_scan_summary).__name__}"
             )
+        _run_deadline: float | None = (
+            (time.monotonic() + float(max_duration_sec))
+            if (max_duration_sec is not None and float(max_duration_sec) > 0)
+            else None
+        )
         target_str = str(target)
         target_p = Path(target_str)
         eff_poc_lang = poc_language if poc_language is not None else poc_lang
@@ -9356,6 +9363,13 @@ class EnsembleOrchestrator:
         # Planner-Worker-Verifier Loop
         if self.enable_whiteboard and self.max_whiteboard_rounds > 0:
             for round_idx in range(1, self.max_whiteboard_rounds + 1):
+                if _run_deadline is not None and (_run_deadline - time.monotonic()) < 10.0:
+                    whiteboard.add_fact(
+                        "whiteboard_budget_guard",
+                        "Stopped whiteboard verification rounds early to flush artifacts before soft deadline.",
+                        source="orchestrator",
+                    )
+                    break
                 open_hyps = whiteboard.list_hypotheses(status="OPEN")
                 if not open_hyps:
                     break
@@ -9590,7 +9604,7 @@ class EnsembleOrchestrator:
             )
 
         # Authoritative Lean 4 domain & workspace report
-        if self.embedded:
+        if self.embedded or (_run_deadline is not None and (_run_deadline - time.monotonic()) < 15.0):
             lean_dict = _evaluate_lean_domains_embedded(
                 active_findings,
                 repo_path=target_p if target_p.is_dir() else None,
@@ -9821,51 +9835,60 @@ class EnsembleOrchestrator:
 
         stride_tm: dict[str, Any] = {"status": "disabled"}
         if self.enable_stride is not False and target_p.is_dir():
-            try:
-                from engine.stride_threat_modeler import StrideThreatModeler
+            _stride_rem = (_run_deadline - time.monotonic()) if _run_deadline is not None else None
+            if _stride_rem is not None and _stride_rem < 10.0:
+                stride_tm = {"status": "budget_exhausted_partial"}
+            else:
+                try:
+                    from engine.stride_threat_modeler import StrideThreatModeler
 
-                stride_out = (
-                    Path(self.stride_out)
-                    if self.stride_out
-                    else (
-                        Path(out_dir) / "stride_threat_model"
-                        if out_dir is not None
-                        else Path("reports/stride_threat_model")
+                    stride_out = (
+                        Path(self.stride_out)
+                        if self.stride_out
+                        else (
+                            Path(out_dir) / "stride_threat_model"
+                            if out_dir is not None
+                            else Path("reports/stride_threat_model")
+                        )
                     )
-                )
-                modeler = StrideThreatModeler(
-                    use_fusion=(not self.embedded and self.enable_llm_verify),
-                    embedded=self.embedded,
-                    model=self.model,
-                )
-                stride_tm = modeler.analyze_codebase(
-                    target_p,
-                    out_dir=stride_out,
-                    diagram_paths=self.stride_diagrams,
-                    existing_findings=[c.to_dict() for c in clusters],
-                    force_generate=(self.enable_stride is True) or bool(self.stride_diagrams),
-                    write_to_repo=self.stride_write_repo,
-                    dry_run=False,
-                )
-                whiteboard.add_fact(
-                    "stride_threat_model",
-                    (
-                        f"STRIDE Threat Model ({stride_tm.get('status')}): "
-                        f"components={stride_tm.get('components_count', 0)}, "
-                        f"threats={stride_tm.get('threat_scenarios_count', 0)}, "
-                        f"requirements={stride_tm.get('security_requirements_count', 0)}, "
-                        f"attack_trees={stride_tm.get('attack_trees_count', 0)}"
-                    ),
-                    payload={
-                        "status": stride_tm.get("status"),
-                        "missing_threat_model": stride_tm.get("missing_threat_model", False),
-                        "auto_generated": stride_tm.get("auto_generated", False),
-                        "report_files": stride_tm.get("report_files") or {},
-                    },
-                    source="stride_threat_modeler",
-                )
-            except Exception as stride_exc:  # noqa: BLE001
-                stride_tm = {"status": "error", "error": str(stride_exc)}
+                    _stride_use_fusion = (
+                        not self.embedded
+                        and self.enable_llm_verify
+                        and (_stride_rem is None or _stride_rem >= 45.0)
+                    )
+                    modeler = StrideThreatModeler(
+                        use_fusion=_stride_use_fusion,
+                        embedded=self.embedded,
+                        model=self.model,
+                    )
+                    stride_tm = modeler.analyze_codebase(
+                        target_p,
+                        out_dir=stride_out,
+                        diagram_paths=self.stride_diagrams,
+                        existing_findings=[c.to_dict() for c in clusters],
+                        force_generate=(self.enable_stride is True) or bool(self.stride_diagrams),
+                        write_to_repo=self.stride_write_repo,
+                        dry_run=False,
+                    )
+                    whiteboard.add_fact(
+                        "stride_threat_model",
+                        (
+                            f"STRIDE Threat Model ({stride_tm.get('status')}): "
+                            f"components={stride_tm.get('components_count', 0)}, "
+                            f"threats={stride_tm.get('threat_scenarios_count', 0)}, "
+                            f"requirements={stride_tm.get('security_requirements_count', 0)}, "
+                            f"attack_trees={stride_tm.get('attack_trees_count', 0)}"
+                        ),
+                        payload={
+                            "status": stride_tm.get("status"),
+                            "missing_threat_model": stride_tm.get("missing_threat_model", False),
+                            "auto_generated": stride_tm.get("auto_generated", False),
+                            "report_files": stride_tm.get("report_files") or {},
+                        },
+                        source="stride_threat_modeler",
+                    )
+                except Exception as stride_exc:  # noqa: BLE001
+                    stride_tm = {"status": "error", "error": str(stride_exc)}
 
         wb_snapshot = whiteboard.to_dict()
         self.last_telemetry = _redact_payload(

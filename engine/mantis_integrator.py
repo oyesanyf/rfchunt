@@ -5558,7 +5558,15 @@ def run_unified_all_scans(
                 docker_ok = bool(status.get("docker_image_present") or status.get("docker_ready"))
                 if repo_ok:
                     raptor_mode_eff = "all" if docker_ok else "scan"
-                    res = raptor.run_scan(target_path=scan_root, mode=raptor_mode_eff, model=enforced_model)
+                    raptor_timeout = 1800
+                    if _unified_deadline is not None:
+                        raptor_timeout = max(30, min(1800, int(_unified_deadline - time.monotonic())))
+                    res = raptor.run_scan(
+                        target_path=scan_root,
+                        mode=raptor_mode_eff,
+                        model=enforced_model,
+                        timeout_sec=raptor_timeout,
+                    )
                     res["mode"] = "raptor_docker" if docker_ok else "raptor_native"
                     if fallback_res.get("findings"):
                         res.setdefault("findings", []).extend(fallback_res["findings"])
@@ -5976,9 +5984,26 @@ def run_unified_all_scans(
         from engine.concurrency_budget import resolve_inner_workers
 
         _orchestration_workers = max(1, resolve_inner_workers(default=6, workload="io"))
-        with ThreadPoolExecutor(max_workers=_orchestration_workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=_orchestration_workers)
+        all_futs_finished = False
+        try:
             def _submit_ctx(fn: Callable[..., Any], *a: Any, **kw: Any) -> Any:
                 return pool.submit(contextvars.copy_context().run, fn, *a, **kw)
+
+            def _await_unified_future(fut: Any, default_res: Dict[str, Any], lane_name: str) -> Dict[str, Any]:
+                if fut is None:
+                    return default_res
+                if _unified_deadline is None:
+                    return fut.result()
+                rem_sec = _unified_deadline - time.monotonic()
+                if rem_sec <= 0:
+                    fut.cancel()
+                    return {**default_res, "status": "budget_exhausted_partial", "lane": lane_name}
+                try:
+                    return fut.result(timeout=max(1.0, rem_sec))
+                except TimeoutError:
+                    fut.cancel()
+                    return {**default_res, "status": "budget_exhausted_partial", "lane": lane_name}
 
             if has_local and local_target_path:
                 fut_mantis = _submit_ctx(_run_mantis_task, local_target_path)
@@ -6012,32 +6037,24 @@ def run_unified_all_scans(
                 if len(resolved_targets) >= 2:
                     fut_oracle = _submit_ctx(_run_oracle_task, remote_probe_corpus)
 
-            if fut_mantis is not None:
-                mantis_res = fut_mantis.result()
-            if fut_aiscan is not None:
-                aiscan_res = fut_aiscan.result()
-            if fut_raptor_local is not None:
-                raptor_res = fut_raptor_local.result()
-            if fut_verif_inv is not None:
-                verification_inversion_res = fut_verif_inv.result()
-            if fut_arxiv_detect is not None:
-                arxiv_research_res = fut_arxiv_detect.result()
-            if fut_last30days is not None:
-                last30days_skills_res = fut_last30days.result()
-            if fut_phi is not None:
-                phi_res = fut_phi.result()
-            if fut_pe_dotnet is not None:
-                pe_dotnet_res = fut_pe_dotnet.result()
-            if fut_ensemble is not None:
-                ensemble_run_res = fut_ensemble.result()
-            if fut_dlh is not None:
-                droid_llm_hunter_res = fut_dlh.result()
-            if fut_pqc_cbom is not None:
-                pqc_cbom_res = fut_pqc_cbom.result()
-            if fut_rea is not None:
-                rea_res = fut_rea.result()
+            mantis_res = _await_unified_future(fut_mantis, mantis_res, "mantis")
+            aiscan_res = _await_unified_future(fut_aiscan, aiscan_res, "aiscan")
+            raptor_res = _await_unified_future(fut_raptor_local, raptor_res, "raptor_local")
+            verification_inversion_res = _await_unified_future(fut_verif_inv, verification_inversion_res, "verification_inversion")
+            arxiv_research_res = _await_unified_future(fut_arxiv_detect, arxiv_research_res, "arxiv_detect")
+            last30days_skills_res = _await_unified_future(fut_last30days, last30days_skills_res, "last30days_skills")
+            phi_res = _await_unified_future(fut_phi, phi_res, "phi")
+            pe_dotnet_res = _await_unified_future(fut_pe_dotnet, pe_dotnet_res, "pe_dotnet")
+            ensemble_run_res = _await_unified_future(fut_ensemble, ensemble_run_res, "ensemble")
+            droid_llm_hunter_res = _await_unified_future(fut_dlh, droid_llm_hunter_res, "droid_llm_hunter")
+            pqc_cbom_res = _await_unified_future(fut_pqc_cbom, pqc_cbom_res, "pqc_cbom")
+            rea_res = _await_unified_future(fut_rea, rea_res, "rea")
             if fut_raptor_remote is not None:
-                remote_raptor_res = fut_raptor_remote.result()
+                remote_raptor_res = _await_unified_future(
+                    fut_raptor_remote,
+                    {"mode": "web", "total_findings": 0, "findings": []},
+                    "raptor_remote",
+                )
                 if has_local:
                     rem_findings = remote_raptor_res.get("findings") or []
                     raptor_res.setdefault("findings", []).extend(rem_findings)
@@ -6045,16 +6062,21 @@ def run_unified_all_scans(
                     raptor_res["mode"] = f"{raptor_res.get('mode', 'static')}+web"
                 else:
                     raptor_res = remote_raptor_res
-            if fut_prober is not None:
-                prober_res = fut_prober.result()
-            if fut_ruler is not None:
-                ruler_res = fut_ruler.result()
-            if fut_harness is not None:
-                harness_res = fut_harness.result()
-            if fut_h2_desync is not None:
-                h2_desync_res = fut_h2_desync.result()
-            if fut_oracle is not None:
-                oracle_res = fut_oracle.result()
+            prober_res = _await_unified_future(fut_prober, prober_res, "prober")
+            ruler_res = _await_unified_future(fut_ruler, ruler_res, "ruler")
+            harness_res = _await_unified_future(fut_harness, harness_res, "harness")
+            h2_desync_res = _await_unified_future(fut_h2_desync, h2_desync_res, "h2_desync")
+            oracle_res = _await_unified_future(fut_oracle, oracle_res, "oracle")
+            all_futs_finished = all(
+                f is None or f.done()
+                for f in (
+                    fut_mantis, fut_aiscan, fut_raptor_local, fut_verif_inv, fut_arxiv_detect,
+                    fut_last30days, fut_phi, fut_pe_dotnet, fut_ensemble, fut_dlh, fut_pqc_cbom,
+                    fut_rea, fut_raptor_remote, fut_prober, fut_ruler, fut_harness, fut_h2_desync, fut_oracle,
+                )
+            )
+        finally:
+            pool.shutdown(wait=(_unified_deadline is None or all_futs_finished), cancel_futures=True)
 
         # 1b. Exhaustive passive/offline local engines (Zizmor, Actionlint, GHA Agent, WebLLM+ATLAS,
         #     Mobile/MobSF, API/JWT/SD-JWT, AI Infra Guard, Parity Auditor, Physics Code Field, JS Bundle)
