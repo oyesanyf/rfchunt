@@ -9251,6 +9251,22 @@ class EnsembleOrchestrator:
         elif not isinstance(self.last_telemetry, dict):
             self.last_telemetry = {}
 
+        if target_p.is_dir() and active_findings:
+            try:
+                _resolved_target_root = target_p.resolve()
+                for _af in active_findings:
+                    _raw_fp = str(getattr(_af, "file_path", "") or "").strip()
+                    if not _raw_fp:
+                        continue
+                    _cand_p = Path(_raw_fp)
+                    if _cand_p.is_absolute():
+                        try:
+                            _af.file_path = _cand_p.resolve().relative_to(_resolved_target_root).as_posix()
+                        except (OSError, ValueError):
+                            pass
+            except OSError:
+                pass
+
         if self.embedded:
             toolchain_status = _embedded_toolchain_status()
         else:

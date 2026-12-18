@@ -71,6 +71,34 @@ _NAMED_SIZE_BILLIONS: dict[str, float] = {
 }
 
 
+_VISION_ONLY_MODEL_MARKERS: tuple[str, ...] = (
+    "moondream",
+    "llava",
+    "bakllava",
+    "minicpm-v",
+    "internvl",
+    "qwen-vl",
+    "qwen2-vl",
+    "qwen2.5vl",
+)
+
+
+def is_vision_only_model(model_tag: str) -> bool:
+    """Returns True for small/dedicated vision-captioning models unsuitable as text-JSON fallbacks."""
+    tl = (model_tag or "").strip().lower()
+    if not tl:
+        return False
+    return any(marker in tl for marker in _VISION_ONLY_MODEL_MARKERS)
+
+
+def should_disable_thinking_for_json(model_tag: str) -> bool:
+    """Returns True for thinking-capable non-R1 models whose Ollama `/api/chat` needs `think: false` for fast JSON."""
+    tl = (model_tag or "").strip().lower()
+    if not tl or "deepseek-r1" in tl:
+        return False
+    return any(marker in tl for marker in ("glm-4.7", "glm4.7", "glm-4", "gemma-4", "gemma4", "qwen3"))
+
+
 def parse_model_param_billions(model_tag: str) -> float | None:
     tl = (model_tag or "").strip().lower()
     if not tl:
@@ -246,7 +274,7 @@ class OllamaConcurrencyGuard:
             if not tag:
                 continue
             tag_l = tag.lower()
-            if tag_l == failed_norm or tag_l in seen or is_embedding_model(tag):
+            if tag_l == failed_norm or tag_l in seen or is_embedding_model(tag) or is_vision_only_model(tag):
                 continue
             seen.add(tag_l)
             tier, params_b = model_size_tier(tag, default_unknown_tier=2)

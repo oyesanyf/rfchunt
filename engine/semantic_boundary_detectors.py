@@ -2783,7 +2783,19 @@ def _scan_structural_taint_and_oauth(
             m_sw = _PATH_UNSAFE_STARTSWITH_RE.search(b_ln)
             if m_sw and ("path" in blk.lower() or "file" in blk.lower() or "dir" in blk.lower()):
                 base_var = m_sw.group(1)
-                if not re.search(rf"{re.escape(base_var)}\s*\+\s*(?:path\.sep|['\"][/\\]['\"]|MAIN_SEPARATOR)", blk):
+                _bv = re.escape(base_var)
+                _has_sep_concat = bool(
+                    re.search(rf"{_bv}\s*\+\s*(?:path\.sep|['\"][/\\]['\"]|MAIN_SEPARATOR)", blk)
+                )
+                _has_next_char_sep = bool(
+                    re.search(
+                        rf"(?:[/\\].*\.test\([^)]*(?:slice|substring)\(\s*{_bv}\.length\s*\)"
+                        rf"|(?:charAt|at)\(\s*{_bv}\.length\s*\)\s*===?\s*['\"][/\\]['\"]"
+                        rf"|\[\s*{_bv}\.length\s*\]\s*===?\s*['\"][/\\]['\"])",
+                        blk,
+                    )
+                )
+                if not (_has_sep_concat or _has_next_char_sep):
                     z3_w = _synthesize_z3_witness("path_prefix_bypass", {"base_dir": "/app/data"})
                     findings.append(
                         _build_finding(

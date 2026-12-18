@@ -485,6 +485,8 @@ def _call_ollama_chat(
     timeout_sec: float = 25.0,
     guard: OllamaConcurrencyGuard | None = None,
 ) -> str:
+    from engine.ollama_concurrency_guard import should_disable_thinking_for_json
+
     url = f"{endpoint.rstrip('/')}/api/chat"
     payload = {
         "model": model_name,
@@ -496,6 +498,8 @@ def _call_ollama_chat(
             {"role": "user", "content": user_prompt},
         ],
     }
+    if should_disable_thinking_for_json(model_name):
+        payload["think"] = False
     eff_guard = guard or get_shared_ollama_guard()
     if eff_guard.is_circuit_open():
         raise OllamaCircuitOpenError("Ollama circuit breaker is open")
@@ -541,10 +545,17 @@ def _call_modelfusion_orchestrate(
     """Invokes local ModelFusion HTTP server (:5000) under the shared OllamaConcurrencyGuard."""
     base = endpoint.rstrip("/")
     combined_prompt = f"{system_prompt}\n\n{user_prompt}".strip()
+    disable_fusion = os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1"
+    if os.environ.get("USE_MODEL_FUSION") is not None:
+        want_fusion = os.environ.get("USE_MODEL_FUSION", "0").strip() == "1"
+    else:
+        want_fusion = not disable_fusion
     payload_orch = {
         "prompt": combined_prompt,
         "task": "code-vulnerability-detection",
-        "fusion": True,
+        "fusion": want_fusion,
+        "fusion_models": 1 if not want_fusion else 2,
+        "ollama": True,
         "model": model_name,
         "temperature": 0.1,
         "max_tokens": 1024,
@@ -568,8 +579,8 @@ def _call_modelfusion_orchestrate(
         if eff_guard.is_circuit_open():
             raise OllamaCircuitOpenError("Ollama circuit breaker is open")
         for path, body in (
-            ("/api/orchestrate", payload_orch),
             ("/orchestrate", payload_orch),
+            ("/api/orchestrate", payload_orch),
             ("/v1/chat/completions", payload_openai),
         ):
             try:

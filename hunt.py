@@ -278,11 +278,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if not ns.json_out:
-        print("=" * 72)
-        print(" RFCHunt + ModelFusion Autonomous Hunter (Pure Python, Draft-Only HITL)")
-        print(" -> Auto-Submit: FORBIDDEN | CAPTCHA Bypass: FORBIDDEN")
-        print(f" -> Ready URLs: {RFCHUNT_ROOT / ns.out / 'READY_TO_CLICK_SUBMIT.md'}")
-        print("=" * 72)
+        print("=" * 72, flush=True)
+        print(" RFCHunt + ModelFusion Autonomous Hunter (Pure Python, Draft-Only HITL)", flush=True)
+        print(" -> Auto-Submit: FORBIDDEN | CAPTCHA Bypass: FORBIDDEN", flush=True)
+        print(f" -> Ready URLs: {RFCHUNT_ROOT / ns.out / 'READY_TO_CLICK_SUBMIT.md'}", flush=True)
+        print("=" * 72, flush=True)
 
     forwarded = build_hunt_argv(ns)
     return int(autonomous_hunt_main(forwarded))

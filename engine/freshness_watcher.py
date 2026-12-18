@@ -563,6 +563,8 @@ class FreshnessWatcher:
         self.store = FreshnessStateStore(state_db or Path("out/freshness_state.db"))
         self._sha_lock = threading.Lock()
         self._full_shas: dict[tuple[str, str], str] = {}
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limited_until: float = 0.0
 
     def _now(self) -> datetime:
         return self._now_override or datetime.now(UTC)
@@ -579,6 +581,13 @@ class FreshnessWatcher:
         Returns `(payload, was_304_cache_hit, error_message)`.
         """
         url = f"{self.api_base}{path}"
+        with self._rate_limit_lock:
+            rl_until = self._rate_limited_until
+        if rl_until > 0.0 and time.monotonic() < rl_until:
+            _, cached_payload = self.store.get_cached_response(url)
+            if cached_payload is not None:
+                return cached_payload, True, None
+            return None, False, f"skipped:rate_limited on {path}"
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "RFCHunt-FreshnessWatcher/1.0",
@@ -619,6 +628,25 @@ class FreshnessWatcher:
                     wait_s = max(0.01, min(float(max_retry_wait_sec), wait_s))
                     time.sleep(wait_s)
                     continue
+                if is_rate_limit:
+                    cooldown_s = 60.0
+                    reset_raw = exc.headers.get("X-RateLimit-Reset") if exc.headers else None
+                    ra_raw = exc.headers.get("Retry-After") if exc.headers else None
+                    if ra_raw is not None:
+                        try:
+                            cooldown_s = max(15.0, min(300.0, float(ra_raw)))
+                        except (TypeError, ValueError):
+                            pass
+                    elif reset_raw is not None:
+                        try:
+                            cooldown_s = max(15.0, min(300.0, float(reset_raw) - time.time()))
+                        except (TypeError, ValueError):
+                            pass
+                    with self._rate_limit_lock:
+                        self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + cooldown_s)
+                    _, cached_payload = self.store.get_cached_response(url)
+                    if cached_payload is not None:
+                        return cached_payload, True, None
                 return None, False, f"HTTP {exc.code} on {path}"
             except Exception as exc:  # noqa: BLE001
                 return None, False, f"Request failed on {path}: {exc}"

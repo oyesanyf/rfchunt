@@ -61,6 +61,9 @@ def get_silent_subprocess_kwargs(**overrides) -> Dict[str, Any]:
         "shell": False,
     }
     kwargs.update(overrides)
+    if kwargs.get("text") or kwargs.get("universal_newlines"):
+        kwargs.setdefault("encoding", "utf-8")
+        kwargs.setdefault("errors", "replace")
     if sys.platform == "win32" or os.name == "nt":
         cf = int(kwargs.get("creationflags") or 0)
         cf &= ~CREATE_NEW_CONSOLE

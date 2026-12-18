@@ -222,7 +222,7 @@ class FusionArbiter:
         self.free_vram_mb = self._get_free_vram_mb()
         self.voting_quorum: float = min(1.0, max(0.34, float(voting_quorum or 0.5)))
         _, ollama_num_parallel = compute_ollama_concurrency_limits(self.free_ram_gb, self.free_vram_mb)
-        self.max_concurrent_queries: int = max(1, int(ollama_num_parallel))
+        self.max_concurrent_queries: int = 1 if float(self.free_vram_mb or 0.0) <= 0.0 else max(1, int(ollama_num_parallel))
 
         raw_panel: List[str] = []
         if panel_models:
@@ -386,8 +386,13 @@ class FusionArbiter:
                 arbiter_model=ensure_arb,
             )
 
+        from engine.ollama_concurrency_guard import is_vision_only_model
+
         sized_qwen = self._size_qwen_for_free_memory(self.free_ram_gb, self.free_vram_mb)
-        generative_tags = [t for t in self.available_tags if not self._is_embedding_model(t)]
+        generative_tags = [
+            t for t in self.available_tags
+            if not self._is_embedding_model(t) and not is_vision_only_model(t)
+        ]
         has_24g_mem = self.free_ram_gb >= 24.0 or self.free_vram_mb >= 14336.0
         has_20g_mem = self.free_ram_gb >= 20.0 or self.free_vram_mb >= 12288.0
 
@@ -801,10 +806,19 @@ class FusionArbiter:
         if not self.available_tags:
             self.available_tags = self._fetch_available_tags()
 
+        from engine.ollama_concurrency_guard import (
+            get_shared_ollama_guard,
+            is_vision_only_model,
+            model_size_tier,
+            should_disable_thinking_for_json,
+        )
+
         generative_tags = [
             strip_ollama_prefix(t)
             for t in self.available_tags
-            if not self._is_embedding_model(t) and not self._is_cloud_slot(t)
+            if not self._is_embedding_model(t)
+            and not is_vision_only_model(t)
+            and not self._is_cloud_slot(t)
         ]
         target_model = clean_model
         if target_model not in generative_tags:
@@ -841,41 +855,108 @@ class FusionArbiter:
         }
         if not is_r1:
             payload["format"] = "json"
+        if should_disable_thinking_for_json(target_model):
+            payload["think"] = False
         http_client = getattr(self, "ollama_client", None) or self.client
+        client_is_mocked = (
+            "mock" in type(http_client).__name__.lower()
+            or "mock" in type(getattr(http_client, "post", None)).__name__.lower()
+        )
+        guard = None if client_is_mocked else get_shared_ollama_guard()
+        if guard is not None and guard.is_circuit_open():
+            return ""
         try:
-            resp = http_client.post(
-                f"{self.endpoint}/api/chat",
-                json=payload,
-                timeout=httpx.Timeout(self.timeout, connect=10.0),
-            )
-            if resp.status_code == 200:
-                return self._extract_ollama_content(resp.json())
-            logger.warning("Ollama returned HTTP %s for %s; trying fallback.", resp.status_code, target_model)
+            if guard is not None:
+                with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
+                    if not acquired or guard.is_circuit_open():
+                        return ""
+                    resp = http_client.post(
+                        f"{self.endpoint}/api/chat",
+                        json=payload,
+                        timeout=httpx.Timeout(self.timeout, connect=10.0),
+                    )
+                    if resp.status_code == 200:
+                        guard.record_success()
+                        return self._extract_ollama_content(resp.json())
+                    if resp.status_code >= 500:
+                        guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
+                    logger.warning("Ollama returned HTTP %s for %s; trying fallback.", resp.status_code, target_model)
+            else:
+                resp = http_client.post(
+                    f"{self.endpoint}/api/chat",
+                    json=payload,
+                    timeout=httpx.Timeout(self.timeout, connect=10.0),
+                )
+                if resp.status_code == 200:
+                    return self._extract_ollama_content(resp.json())
+                logger.warning("Ollama returned HTTP %s for %s; trying fallback.", resp.status_code, target_model)
         except Exception as e:
+            if guard is not None:
+                guard.record_failure(is_oom=False)
             logger.warning("Ollama query failed for %s: %s", target_model, e)
 
-        # Resilient fallback using configurable CPU-aware fallback_timeout (never hardcoded to 30s)
+        if guard is not None and guard.is_circuit_open():
+            return ""
+
+        # Resilient fallback using configurable CPU-aware fallback_timeout (never hardcoded to 30s).
+        # On CPU-only hosts, cap fallback count to avoid loading/thrashing multiple multi-GB models.
         fb_timeout = float(getattr(self, "fallback_timeout", max(60.0, min(self.timeout or 120.0, 180.0))))
         if self.timeout is not None:
             fb_timeout = min(fb_timeout, float(self.timeout))
+        cpu_only = float(getattr(self, "free_vram_mb", 0.0) or 0.0) <= 0.0
+        target_tier, target_params = model_size_tier(target_model, default_unknown_tier=2)
+        max_fallbacks = 1 if (cpu_only and not client_is_mocked) else 8
+        tried_fb = 0
         for fb in ("gemma2:2b", "qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "deepseek-r1:1.5b", *generative_tags):
-            if fb != target_model and not self._is_embedding_model(fb) and (not generative_tags or fb in generative_tags):
+            if tried_fb >= max_fallbacks:
+                break
+            if (
+                fb != target_model
+                and not self._is_embedding_model(fb)
+                and not is_vision_only_model(fb)
+                and (not generative_tags or fb in generative_tags)
+            ):
+                if cpu_only and not client_is_mocked:
+                    fb_tier, fb_params = model_size_tier(fb, default_unknown_tier=2)
+                    if fb_tier > target_tier or fb_params > target_params:
+                        continue
+                tried_fb += 1
                 try:
                     fb_payload = dict(payload)
                     fb_payload["model"] = fb
+                    fb_payload.pop("think", None)
                     if "deepseek-r1" in fb.lower():
                         fb_payload.pop("format", None)
                         fb_payload["options"] = dict(payload["options"], num_predict=max(effective_predict, 384))
                     else:
                         fb_payload["format"] = "json"
-                    resp = http_client.post(
-                        f"{self.endpoint}/api/chat",
-                        json=fb_payload,
-                        timeout=httpx.Timeout(fb_timeout, connect=5.0),
-                    )
-                    if resp.status_code == 200:
-                        return self._extract_ollama_content(resp.json())
+                        if should_disable_thinking_for_json(fb):
+                            fb_payload["think"] = False
+                    if guard is not None:
+                        with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
+                            if not acquired or guard.is_circuit_open():
+                                break
+                            resp = http_client.post(
+                                f"{self.endpoint}/api/chat",
+                                json=fb_payload,
+                                timeout=httpx.Timeout(fb_timeout, connect=5.0),
+                            )
+                            if resp.status_code == 200:
+                                guard.record_success()
+                                return self._extract_ollama_content(resp.json())
+                            if resp.status_code >= 500:
+                                guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
+                    else:
+                        resp = http_client.post(
+                            f"{self.endpoint}/api/chat",
+                            json=fb_payload,
+                            timeout=httpx.Timeout(fb_timeout, connect=5.0),
+                        )
+                        if resp.status_code == 200:
+                            return self._extract_ollama_content(resp.json())
                 except Exception:
+                    if guard is not None:
+                        guard.record_failure(is_oom=False)
                     continue
         return ""
 

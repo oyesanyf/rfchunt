@@ -43,11 +43,13 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -443,6 +445,22 @@ def infer_har_program_handle(
     return (default_program or "generic").strip().lower() or "generic"
 
 
+_PROGRESS_LOG_LOCK = threading.Lock()
+_CHILD_PROGRESS_PREFIXES = ("[*]", "[preflight]", "[+]", "[!]", "[RFCHunt]", "[stage", "[STAGE")
+
+
+def _emit_progress(msg: str, *, enabled: bool = True) -> None:
+    if not enabled:
+        return
+    with _PROGRESS_LOG_LOCK:
+        print(f"[RFCHunt] {msg}", flush=True)
+
+
+def _tail_join(chunks: deque[str], limit: int = 2000) -> str:
+    joined = "".join(chunks)
+    return joined[-limit:] if len(joined) > limit else joined
+
+
 def build_process_env(
     *,
     modelfusion_endpoint: str,
@@ -454,6 +472,7 @@ def build_process_env(
     """Process-scoped environment only — never touches Windows Registry or user/system PATH."""
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
     env["MODELFUSION_ENDPOINT"] = modelfusion_endpoint.rstrip("/")
     env["RFCHUNT_USE_MODELFUSION"] = "1" if use_modelfusion else "0"
     env["OLLAMA_ENDPOINT"] = ollama_endpoint.rstrip("/")
@@ -462,8 +481,20 @@ def build_process_env(
     if offline:
         env["RFCHUNT_OFFLINE"] = "1"
     if model_override and model_override.strip():
-        env["RFCHUNT_LLM_MODEL"] = model_override.strip()
-        env["LOCAL_MODEL"] = model_override.strip()
+        clean_model = model_override.strip()
+        env["RFCHUNT_LLM_MODEL"] = clean_model
+        env["LOCAL_MODEL"] = clean_model
+        env["RFCHUNT_OLLAMA_MODEL"] = clean_model
+        free_vram_mb = 0.0
+        try:
+            from ollama_manager import get_runtime_system_resources
+
+            free_vram_mb = float(getattr(get_runtime_system_resources(), "free_vram_mb", 0.0) or 0.0)
+        except Exception:  # noqa: BLE001
+            free_vram_mb = 0.0
+        if free_vram_mb <= 0.0:
+            env.setdefault("RFCHUNT_DISABLE_FUSION", "1")
+            env.setdefault("USE_MODEL_FUSION", "0")
     return env
 
 
@@ -492,8 +523,17 @@ def run_step(
             "stdout_tail": "",
             "stderr_tail": "",
         }
+    eff_timeout = max(5.0, float(timeout_sec))
+    emit_progress = str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1"
+    try:
+        heartbeat_sec = max(1.0, float(env.get("RFCHUNT_HEARTBEAT_SEC") or "30.0"))
+    except ValueError:
+        heartbeat_sec = 30.0
+
     proc: subprocess.Popen[str] | None = None
     try:
+        if emit_progress:
+            _emit_progress(f"-> starting {label} (timeout={int(eff_timeout)}s)")
         win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
         proc = subprocess.Popen(
             list(cmd),
@@ -507,16 +547,73 @@ def run_step(
             errors="replace",
             creationflags=win_flags,
         )
-        out_txt, err_txt = proc.communicate(timeout=max(5.0, float(timeout_sec)))
+        if emit_progress:
+            out_buf: deque[str] = deque()
+            err_buf: deque[str] = deque()
+            buf_lock = threading.Lock()
+            out_len = [0]
+            err_len = [0]
+            last_child_log = [0.0]
+
+            def _drain(stream: Any, buf: deque[str], total_ref: list[int], is_err: bool) -> None:
+                if stream is None:
+                    return
+                try:
+                    for line in iter(stream.readline, ""):
+                        with buf_lock:
+                            buf.append(line)
+                            total_ref[0] += len(line)
+                            while total_ref[0] > 8192 and len(buf) > 1:
+                                dropped = buf.popleft()
+                                total_ref[0] -= len(dropped)
+                        if is_err:
+                            stripped = line.strip()
+                            if stripped and (
+                                stripped.startswith(_CHILD_PROGRESS_PREFIXES)
+                                or "timed out" in stripped.lower()
+                            ):
+                                now_t = time.monotonic()
+                                if now_t - last_child_log[0] >= 2.0:
+                                    last_child_log[0] = now_t
+                                    _emit_progress(f"   [{label}] {stripped[:200]}")
+                except (OSError, ValueError):
+                    pass
+
+            t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf, out_len, False), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf, err_len, True), daemon=True)
+            t_out.start()
+            t_err.start()
+            deadline = started + eff_timeout
+            last_hb = started
+            while proc.poll() is None:
+                now_t = time.monotonic()
+                if now_t >= deadline:
+                    raise subprocess.TimeoutExpired(list(cmd), eff_timeout)
+                if now_t - last_hb >= heartbeat_sec:
+                    last_hb = now_t
+                    _emit_progress(f"... {label} still running ({int(now_t - started)}s / {int(eff_timeout)}s)")
+                time.sleep(min(0.25, max(0.02, deadline - now_t)))
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            with buf_lock:
+                out_txt = _tail_join(out_buf, 2000)
+                err_txt = _tail_join(err_buf, 2000)
+        else:
+            out_raw, err_raw = proc.communicate(timeout=eff_timeout)
+            out_txt = (out_raw or "")[-2000:]
+            err_txt = (err_raw or "")[-2000:]
         rc = int(proc.returncode or 0)
+        dur = round(time.monotonic() - started, 2)
+        status = "ok" if rc == 0 else "failed"
+        _emit_progress(f"<- {label} {status} (rc={rc}, {dur}s)", enabled=emit_progress)
         return {
             "label": label,
-            "status": "ok" if rc == 0 else "failed",
+            "status": status,
             "exit_code": rc,
-            "duration_sec": round(time.monotonic() - started, 2),
+            "duration_sec": dur,
             "command": list(cmd),
-            "stdout_tail": (out_txt or "")[-2000:],
-            "stderr_tail": (err_txt or "")[-2000:],
+            "stdout_tail": out_txt,
+            "stderr_tail": err_txt,
         }
     except subprocess.TimeoutExpired as exc:
         killed_tree = 0
@@ -530,25 +627,35 @@ def run_step(
                     proc.kill()
                 except Exception:  # noqa: BLE001
                     pass
-            try:
-                proc.communicate(timeout=2.0)
-            except Exception:  # noqa: BLE001
-                pass
+            if emit_progress:
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                try:
+                    proc.communicate(timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        dur = round(time.monotonic() - started, 2)
+        _emit_progress(f"<- {label} timeout (rc=124, {dur}s, tree_killed={killed_tree})", enabled=emit_progress)
         return {
             "label": label,
             "status": "timeout",
             "exit_code": 124,
-            "duration_sec": round(time.monotonic() - started, 2),
+            "duration_sec": dur,
             "command": list(cmd),
             "stdout_tail": "",
             "stderr_tail": f"Timed out after {timeout_sec}s (tree_killed={killed_tree}): {exc}",
         }
     except OSError as exc:
+        dur = round(time.monotonic() - started, 2)
+        _emit_progress(f"<- {label} exec_error ({dur}s): {exc}", enabled=emit_progress)
         return {
             "label": label,
             "status": "exec_error",
             "exit_code": 127,
-            "duration_sec": round(time.monotonic() - started, 2),
+            "duration_sec": dur,
             "command": list(cmd),
             "stdout_tail": "",
             "stderr_tail": str(exc),
@@ -1105,6 +1212,19 @@ def sync_cached_git_repo(
                     out_txt = (out_txt + "\n" + p_rst.stdout).strip()
                 if p_rst.stderr:
                     err_txt = (err_txt + "\n" + p_rst.stderr).strip()
+                if rc == 0 and inside_cache and (resolved_repo / "reports").exists():
+                    # Remove stale untracked scan artifacts written inside repos_cache (never outside)
+                    silent_subprocess_run(
+                        ["git", *lp_args, "-C", str(resolved_repo), "clean", "-fd", "--", "reports"],
+                        cwd=str(RFCHUNT_ROOT),
+                        env=git_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15.0,
+                        check=False,
+                    )
             except subprocess.TimeoutExpired as exc:
                 timed_out = True
                 rc = 124
@@ -1870,6 +1990,80 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             else:
                 wl_items = load_watchlist_targets(watchlist_path)
 
+        # Reorder unlocked watchlist items by freshness-watch score while demoting
+        # already-processed revisions (at cached HEAD) and targets in timeout cooldown
+        # so fresh, unscanned, highest-scoring repos are picked before truncating to max_repos.
+        if wl_items and not args.dry_run:
+            fresh_scores: dict[str, float] = {}
+            fq_path = cycle_dir / "fresh_hunt_queue.json"
+            if fq_path.is_file():
+                try:
+                    fq_doc = json.loads(fq_path.read_text(encoding="utf-8", errors="replace"))
+                    fq_cands = fq_doc.get("candidates") if isinstance(fq_doc, dict) else (fq_doc if isinstance(fq_doc, list) else [])
+                    for fc in fq_cands or []:
+                        if not isinstance(fc, dict):
+                            continue
+                        fc_repo = str(fc.get("repo") or fc.get("repository") or "").strip().lower()
+                        if not fc_repo:
+                            continue
+                        try:
+                            fc_score = float(
+                                fc.get("surface_score")
+                                if fc.get("surface_score") is not None
+                                else (fc.get("ml_score") if fc.get("ml_score") is not None else (fc.get("score") or 0.0))
+                            )
+                        except (TypeError, ValueError):
+                            fc_score = 0.0
+                        if fc_score > fresh_scores.get(fc_repo, -1.0):
+                            fresh_scores[fc_repo] = fc_score
+                except (OSError, json.JSONDecodeError, ValueError):
+                    fresh_scores = {}
+
+            timeout_map: dict[str, Any] = {}
+            rep_state_path = out_root / "replenished_targets.json"
+            if rep_state_path.is_file():
+                try:
+                    rep_doc = json.loads(rep_state_path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(rep_doc, dict) and isinstance(rep_doc.get("timed_out_targets"), dict):
+                        timeout_map = rep_doc["timed_out_targets"]
+                except (OSError, json.JSONDecodeError, ValueError):
+                    timeout_map = {}
+
+            dedup_db_obj = ctx.get("dedup_db")
+            force_rescan_flag = bool(getattr(args, "force_rescan", False))
+            now_dt = datetime.now(UTC)
+
+            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, float, int]:
+                orig_idx, item = pair
+                slug = str(item.get("repo") or "").strip()
+                slug_low = slug.lower()
+                in_cd = 0
+                if timeout_map:
+                    try:
+                        from engine.queue_replenisher import _is_in_timeout_cooldown
+
+                        if _is_in_timeout_cooldown(slug_low, timeout_map, now=now_dt):
+                            in_cd = 1
+                    except Exception:  # noqa: BLE001
+                        in_cd = 0
+                already_done = 0
+                if dedup_db_obj is not None and not force_rescan_flag and slug:
+                    cached_dir = repos_cache / slug.replace("/", "__")
+                    if cached_dir.is_dir():
+                        try:
+                            done_flag, _, _, _ = dedup_db_obj.is_target_processed(
+                                str(item.get("program") or "generic"),
+                                cached_dir,
+                                repo_slug=slug,
+                            )
+                            if done_flag:
+                                already_done = 1
+                        except Exception:  # noqa: BLE001
+                            already_done = 0
+                return (in_cd, already_done, -fresh_scores.get(slug_low, 0.0), orig_idx)
+
+            wl_items = [it for _, it in sorted(enumerate(wl_items), key=_wl_sort_key)]
+
         # Prioritize explicit `--repo owner/repo` slugs first so they are never truncated by max_repos
         seen_slugs: set[str] = set()
         combined_clone_items: list[dict[str, str]] = []
@@ -1970,6 +2164,14 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
     ctx["email_sync_summary"] = email_sync_summary
     ctx["ml_program_selection"] = ml_program_selection
     ctx["watchlist_path"] = watchlist_path
+    _prog_on = str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1"
+    if _prog_on:
+        selected_labels = [f"{p}:{target_repo_slug_by_path.get(str(tp.resolve()), tp.name)}" for p, tp in targets_to_audit]
+        _emit_progress(
+            f"Discovery complete | queued={len(targets_to_audit)} | targets={', '.join(selected_labels) or 'none'} "
+            f"| invites={int(email_sync_summary.get('private_invitations_count', 0) or 0)} "
+            f"| browser={browser_hunt_session.get('status', 'disabled')}"
+        )
     return {"targets_audited_count": len(targets_to_audit)}
 
 
@@ -2216,6 +2418,12 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 )
                 if not plan["should_retry"]:
                     break
+                _emit_progress(
+                    f"retrying {ens_step_label} attempt {plan['next_attempt']}/{max_ens_attempts} "
+                    f"(reason={plan['reason']}, timeout={int(plan['next_timeout_sec'])}s, "
+                    f"skipped_tools={len(completed_tools)})",
+                    enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
+                )
                 if plan["backoff_sec"] > 0:
                     time.sleep(float(plan["backoff_sec"]))
                 cur_ens_cmd = list(plan["next_argv"])
@@ -3766,6 +3974,13 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         model_override=args.model,
         offline=args.embedded,
     )
+    env["RFCHUNT_PROGRESS_LOG"] = "0" if (args.json_out or args.dry_run) else "1"
+    _emit_progress(
+        f"=== Cycle #{cycle_num} started | modelfusion={'UP' if mf_reachable else 'OLLAMA_DIRECT'} "
+        f"| model={args.model or 'auto'} | max_repos={args.max_repos} "
+        f"| fusion={'off' if env.get('RFCHUNT_DISABLE_FUSION') == '1' else 'on'} ===",
+        enabled=env["RFCHUNT_PROGRESS_LOG"] == "1",
+    )
 
     dedup_db_path = (
         Path(str(args.dedup_db)).resolve()
@@ -4282,7 +4497,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{starv_tag}"
                 f"{ld_tag}"
                 f"{rc_tag}"
-                f"{mem_tag}"
+                f"{mem_tag}",
+                flush=True,
             )
             for inv in summary["email_sync"].get("new_private_invitations") or []:
                 print(
@@ -4322,6 +4538,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             break
 
         sleep_sec = max(5.0, float(args.interval_minutes) * 60.0)
+        if not args.json_out:
+            next_utc = (datetime.now(UTC) + timedelta(seconds=sleep_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _emit_progress(f"Sleeping {sleep_sec / 60.0:.1f}m until Cycle #{cycle_num + 1} (next ~{next_utc})...")
         deadline = time.monotonic() + sleep_sec
         while time.monotonic() < deadline and not stop_requested:
             time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))

@@ -597,29 +597,68 @@ _NON_REPO_GITHUB_OWNERS = frozenset(
 
 _NON_PROGRAM_H1_PATHS = frozenset(
     {
+        "about",
+        "account",
+        "activity",
+        "analytics",
+        "api",
+        "apps",
+        "assets",
         "auth",
+        "billing",
+        "blog",
+        "bounty",
         "bugs",
+        "campaigns",
         "careers",
+        "challenges",
+        "contact",
         "customers",
+        "dashboard",
         "directory",
         "disclosure-guidelines",
+        "docs",
+        "engagements",
+        "events",
+        "explore",
         "graphql",
+        "hacker_dashboard",
         "hacktivity",
+        "help",
+        "home",
         "inbox",
+        "integrations",
+        "invitations",
         "leaderboard",
         "login",
+        "logout",
         "notifications",
         "opportunities",
         "organizations",
+        "payments",
+        "payouts",
+        "platform",
+        "press",
+        "pricing",
         "privacy",
         "product",
+        "profile",
+        "programs",
         "reports",
+        "research",
         "resources",
+        "search",
         "security",
         "settings",
         "sign_in",
+        "sign_out",
         "sign_up",
+        "solutions",
+        "status",
+        "submit",
+        "support",
         "terms",
+        "triage",
         "users",
     }
 )
@@ -6369,7 +6408,13 @@ class HackerOneComputerUsePorter:
                 if (page.url or "").rstrip("/") != validated_url.rstrip("/"):
                     try:
                         page.goto(validated_url, wait_until="domcontentloaded", timeout=30_000)
-                        page.wait_for_timeout(1500)
+                        try:
+                            page.wait_for_selector(
+                                "a[href*='/reports/new'], a[data-testid*='opportunity'], a[href*='/opportunities/']",
+                                timeout=6000,
+                            )
+                        except Exception:
+                            page.wait_for_timeout(1500)
                     except Exception:
                         pass
 

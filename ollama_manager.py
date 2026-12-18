@@ -99,6 +99,8 @@ def get_total_memory_gb() -> float:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC,
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,

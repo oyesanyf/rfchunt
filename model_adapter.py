@@ -15,7 +15,11 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence
 import httpx
 
-from engine.ollama_concurrency_guard import get_shared_ollama_guard
+from engine.ollama_concurrency_guard import (
+    get_shared_ollama_guard,
+    is_vision_only_model,
+    should_disable_thinking_for_json,
+)
 from engine.paid_model_provider import (
     PaidModelClient,
     PaidModelConfig,
@@ -270,18 +274,12 @@ class ModelFusionAdapter:
             self.use_modelfusion_server = bool(use_modelfusion_server)
         self.modelfusion_server_ready = False
         self.enable_anti_junk_guard = os.environ.get("RFCHUNT_ENABLE_ANTI_JUNK_GUARD", "1").strip() != "0"
-        self.modelfusion_endpoint = (
-            modelfusion_endpoint
-            or os.environ.get("MODELFUSION_ENDPOINT")
-            or self.DEFAULT_MODELFUSION_ENDPOINT
-        ).rstrip("/")
-        if use_modelfusion_server is None:
-            self.use_modelfusion_server = os.environ.get("RFCHUNT_USE_MODELFUSION", "0").strip() == "1"
+        if os.environ.get("USE_MODEL_FUSION") is not None:
+            self.use_fusion = os.environ.get("USE_MODEL_FUSION") == "1"
+        elif os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1":
+            self.use_fusion = False
         else:
-            self.use_modelfusion_server = bool(use_modelfusion_server)
-        self.modelfusion_server_ready = False
-        self.enable_anti_junk_guard = os.environ.get("RFCHUNT_ENABLE_ANTI_JUNK_GUARD", "1").strip() != "0"
-        self.use_fusion = use_fusion if os.environ.get("USE_MODEL_FUSION") is None else (os.environ.get("USE_MODEL_FUSION") == "1")
+            self.use_fusion = use_fusion
         self.free_ram_gb = self._get_free_memory_gb()
         self.sized_qwen = self._size_qwen_for_free_memory(self.free_ram_gb)
         self.custom_panel_models: List[str] = [str(m).strip() for m in (panel_models or []) if str(m).strip()]
@@ -396,10 +394,6 @@ class ModelFusionAdapter:
             self.modelfusion_server_ready = self._probe_modelfusion_server()
             if self.modelfusion_server_ready:
                 self.backend_mode = "modelfusion_http"
-        if self.use_modelfusion_server and not force_ollama:
-            self.modelfusion_server_ready = self._probe_modelfusion_server()
-            if self.modelfusion_server_ready:
-                self.backend_mode = "modelfusion_http"
                 logger.info(
                     "[ModelFusion] Local ModelFusion server active at %s (direct Ollama fallback ready)",
                     self.modelfusion_endpoint,
@@ -446,6 +440,8 @@ class ModelFusionAdapter:
             "prompt": combined_prompt,
             "task": "code-vulnerability-detection",
             "fusion": bool(self.use_fusion),
+            "fusion_models": 2 if self.use_fusion else 1,
+            "ollama": True,
             "model": self.active_model,
             "temperature": 0.15,
             "max_tokens": max(int(num_predict), 256),
@@ -469,8 +465,8 @@ class ModelFusionAdapter:
             if not acquired:
                 return []
             for path, body in (
-                ("/api/orchestrate", payload_orchestrate),
                 ("/orchestrate", payload_orchestrate),
+                ("/api/orchestrate", payload_orchestrate),
                 ("/v1/chat/completions", payload_openai),
             ):
                 try:
@@ -481,10 +477,17 @@ class ModelFusionAdapter:
                     )
                 except Exception as exc:
                     logger.debug("[ModelFusion] HTTP %s failed: %s", path, exc)
+                    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                        guard.record_failure(is_oom=False)
+                        break
                     continue
                 if resp.status_code == 404:
                     continue
+                if resp.status_code >= 500:
+                    guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
+                    continue
                 if resp.status_code == 200:
+                    guard.record_success()
                     try:
                         data = resp.json()
                     except Exception:
@@ -998,12 +1001,18 @@ class ModelFusionAdapter:
         if not self.available_tags and "PYTEST_CURRENT_TEST" in os.environ and not client_is_mocked:
             return []
 
-        generative_tags = [t for t in self.available_tags if not self._is_embedding_model(t)]
+        generative_tags = [
+            t for t in self.available_tags
+            if not self._is_embedding_model(t) and not is_vision_only_model(t)
+        ]
         target_model = model
         if not client_is_mocked and target_model not in generative_tags:
             if OllamaLifecycleManager.ensure_model_installed(target_model, endpoint=self.endpoint):
                 self.available_tags = self._fetch_available_tags()
-                generative_tags = [t for t in self.available_tags if not self._is_embedding_model(t)]
+                generative_tags = [
+                    t for t in self.available_tags
+                    if not self._is_embedding_model(t) and not is_vision_only_model(t)
+                ]
             else:
                 OllamaLifecycleManager.trigger_background_pull(target_model, endpoint=self.endpoint)
             if generative_tags and target_model not in generative_tags:
@@ -1034,14 +1043,33 @@ class ModelFusionAdapter:
         }
         if not is_r1:
             payload["format"] = "json"
+        if should_disable_thinking_for_json(target_model):
+            payload["think"] = False
 
         allowed_files = extract_file_paths(user_prompt)
+        guard = None if client_is_mocked else get_shared_ollama_guard()
+        if guard is not None and guard.is_circuit_open():
+            return []
         try:
-            resp = self.client.post(
-                f"{self.endpoint}/api/chat",
-                json=payload,
-                timeout=httpx.Timeout(self.timeout, connect=10.0),
-            )
+            if guard is not None:
+                with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
+                    if not acquired or guard.is_circuit_open():
+                        return []
+                    resp = self.client.post(
+                        f"{self.endpoint}/api/chat",
+                        json=payload,
+                        timeout=httpx.Timeout(self.timeout, connect=10.0),
+                    )
+                    if resp.status_code >= 500:
+                        guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
+                    elif resp.status_code == 200:
+                        guard.record_success()
+            else:
+                resp = self.client.post(
+                    f"{self.endpoint}/api/chat",
+                    json=payload,
+                    timeout=httpx.Timeout(self.timeout, connect=10.0),
+                )
             if resp.status_code == 200:
                 data = resp.json()
                 msg = data.get("message") if isinstance(data, dict) else None
@@ -1069,6 +1097,8 @@ class ModelFusionAdapter:
                     if isinstance(it, dict) and not self._is_refusal(json.dumps(it, sort_keys=True))
                 ]
         except Exception as e:
+            if guard is not None:
+                guard.record_failure(is_oom=False)
             logger.warning("Ollama query failed on %s: %s", target_model, e)
         return []
 
@@ -1085,7 +1115,10 @@ class ModelFusionAdapter:
         """
         if not self.available_tags:
             self.available_tags = self._fetch_available_tags()
-        generative_tags = [t for t in self.available_tags if not self._is_embedding_model(t)]
+        generative_tags = [
+            t for t in self.available_tags
+            if not self._is_embedding_model(t) and not is_vision_only_model(t)
+        ]
         if not generative_tags or os.environ.get("RFCHUNT_OFFLINE") == "1":
             return []
 
