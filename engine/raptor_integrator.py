@@ -39,6 +39,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +55,61 @@ RAPTOR_AUTHORS = "Gadi Evron, Daniel Cuthbert, Thomas Dullien (Halvar Flake)"
 RAPTOR_REPO_URL = "https://github.com/gadievron/raptor"
 RAPTOR_DOCKER_IMAGE = "danielcuthbert/raptor:latest"
 RAPTOR_DEFAULT_MODEL = "fenkohq/foundation-sec-8b:latest"
+
+_SAFE_RAPTOR_OPTION_RE = re.compile(r"\A[A-Za-z0-9_.,:/@+\- ]{0,200}\Z")
+_VALID_SCAN_MODES = frozenset({"scan", "all", "agentic", "codeql", "sca", "crypto", "openant"})
+
+
+def _safe_slug(name: str) -> str:
+    """Sanitize a path or host stem into a safe identifier for paths and Docker bash scripts."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "")).strip("._-")[:80]
+    return cleaned or "target"
+
+
+def _validate_raptor_option(value: Any, name: str) -> str:
+    """Validate string options (policy_groups, languages, model) against shell metacharacters."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Parameter '{name}' must be a string.")
+    if "\n" in value or "\r" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Parameter '{name}' contains forbidden control characters.")
+    if not _SAFE_RAPTOR_OPTION_RE.fullmatch(value):
+        raise ValueError(f"Parameter '{name}' contains forbidden characters or exceeds 200 characters.")
+    return value
+
+
+def _validate_http_url(url: Any) -> str:
+    """Validate an http:// or https:// URL, rejecting non-HTTP schemes, control chars, and embedded credentials."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty string.")
+    if url != url.strip() or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError("URL contains forbidden whitespace or control characters.")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme '{parsed.scheme}': only http:// and https:// are permitted.")
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("URL must include a valid hostname.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("URLs containing embedded credentials (@) are forbidden.")
+    return url
+
+
+def _validate_host_input(host: Any) -> str:
+    """Validate a host or host:port input, rejecting control chars, embedded credentials, and non-HTTP schemes."""
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("Host must be a non-empty string.")
+    if host != host.strip() or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in host):
+        raise ValueError("Host contains forbidden whitespace or control characters.")
+    if "://" in host:
+        parsed = urllib.parse.urlparse(host)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"Unsupported scheme '{parsed.scheme}': only http:// and https:// are permitted.")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("Host containing embedded credentials (@) is forbidden.")
+    elif "@" in host:
+        raise ValueError("Host containing embedded credentials (@) is forbidden.")
+    return host
 
 
 class RaptorIntegrator:
@@ -173,6 +229,58 @@ class RaptorIntegrator:
             return self.REPO_INVOKE_SCRIPT
         return self.INVOKE_SCRIPT
 
+    def _build_run_env(self) -> Dict[str, str]:
+        run_env = os.environ.copy()
+        run_env["PYTHONUTF8"] = "1"
+        run_env["SEMGREP_SEND_METRICS"] = "off"
+        py_scripts = str(Path(sys.executable).resolve().parent / ("Scripts" if os.name == "nt" else "bin"))
+        if os.path.isdir(py_scripts) and py_scripts.lower() not in run_env.get("PATH", "").lower():
+            run_env["PATH"] = py_scripts + os.pathsep + run_env.get("PATH", "")
+        return run_env
+
+    def _is_docker_ready(self, is_mocked: bool) -> bool:
+        if is_mocked:
+            return False
+        try:
+            return bool(self.check_status().get("docker_ready", False))
+        except Exception:
+            return False
+
+    def _resolve_cli_model(self, model: str, *, need_llm: bool) -> str:
+        is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
+        available_tags: List[str] = []
+        paid_active = False
+        try:
+            from engine.paid_model_provider import is_paid_model_active
+
+            paid_active = is_paid_model_active()
+        except Exception:
+            paid_active = False
+
+        if need_llm:
+            if not paid_active:
+                from engine.tool_provisioner import is_automated_or_offline_env
+                from ollama_manager import OllamaLifecycleManager
+
+                if not is_mocked and not is_automated_or_offline_env():
+                    auto_install = os.environ.get("RFCHUNT_AUTO_INSTALL_TOOLS", "1") != "0"
+                    available_tags = OllamaLifecycleManager.ensure_ollama_ready(auto_install=auto_install)
+            effective_model = self.resolve_runtime_model(model, available_tags=available_tags)
+        else:
+            effective_model = model
+
+        if (
+            effective_model
+            and not re.match(
+                r"^(ollama|anthropic|openai|gemini|google|mistral|cohere|bedrock|openrouter|together|groq|fireworks|deepinfra)/",
+                effective_model,
+                re.IGNORECASE,
+            )
+            and not re.match(r"^(claude-|gpt-|o1-|o3-|o4-|gemini-)", effective_model, re.IGNORECASE)
+        ):
+            return f"ollama/{effective_model}"
+        return effective_model
+
     def _run_raptor_docker(
         self,
         *,
@@ -182,6 +290,10 @@ class RaptorIntegrator:
         cli_model: str = RAPTOR_DEFAULT_MODEL,
         policy_groups: str = "",
         include_codeql: bool = False,
+        languages: str = "",
+        extended: bool = False,
+        sarif_path: Optional[Path] = None,
+        binary_path: Optional[Path] = None,
         timeout_sec: int = 1800,
         env: Optional[Dict[str, str]] = None,
     ) -> subprocess.CompletedProcess:
@@ -190,13 +302,17 @@ class RaptorIntegrator:
         using `silent_subprocess_run` (zero PowerShell, zero console popups), preserving
         exact mounts, staging exclusions, environment variables, and output sync.
         """
+        cli_model = _validate_raptor_option(cli_model or RAPTOR_DEFAULT_MODEL, "model") or RAPTOR_DEFAULT_MODEL
+        policy_groups = _validate_raptor_option(policy_groups, "policy_groups")
+        languages = _validate_raptor_option(languages, "languages")
+
+        extra_mounts: List[str] = []
+        mount_target: Optional[Path] = None
         if target_url or mode == "web":
             raw_url = target_url or ""
-            from urllib.parse import urlparse
-
-            parsed = urlparse(raw_url)
+            parsed = urllib.parse.urlparse(raw_url)
             host_part = parsed.hostname or "target"
-            slug = "web_" + re.sub(r"[\.:]", "_", host_part)
+            slug = "web_" + _safe_slug(re.sub(r"[\.:]", "_", host_part))
             resolved_mode = "web"
             mount_target = Path.cwd().resolve()
             container_url = re.sub(
@@ -205,70 +321,139 @@ class RaptorIntegrator:
                 raw_url,
                 flags=re.IGNORECASE,
             )
+        elif mode == "doctor":
+            slug = "raptor"
+            resolved_mode = "doctor"
+            container_url = ""
+        elif mode == "binary":
+            if binary_path is None:
+                raise ValueError("binary_path is required for mode='binary'.")
+            bin_resolved = Path(binary_path).resolve()
+            slug = _safe_slug(bin_resolved.stem)
+            resolved_mode = "binary"
+            container_url = ""
+            extra_mounts.extend(["-v", f"{bin_resolved.parent}:/workspaces/binary:ro"])
+        elif mode == "analyze":
+            if sarif_path is None:
+                raise ValueError("sarif_path is required for mode='analyze'.")
+            sarif_resolved = Path(sarif_path).resolve()
+            if target_path is not None:
+                mount_target = Path(target_path).resolve()
+            slug = _safe_slug(mount_target.name if mount_target is not None else sarif_resolved.stem)
+            resolved_mode = "analyze"
+            container_url = ""
+            sarif_mount_host = sarif_resolved if sarif_resolved.is_dir() else sarif_resolved.parent
+            extra_mounts.extend(["-v", f"{sarif_mount_host}:/workspaces/sarif:ro"])
         else:
-            assert target_path is not None
-            mount_target = target_path.resolve()
-            slug = re.sub(r"\s+", "_", mount_target.name)
+            if target_path is None:
+                raise ValueError(f"target_path is required for mode={mode!r}.")
+            mount_target = Path(target_path).resolve()
+            slug = _safe_slug(mount_target.name)
             resolved_mode = mode
             container_url = ""
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        host_out_dir_name = f"{slug}_{resolved_mode}_{ts}"
-        host_out_dir = self.out_root / host_out_dir_name
-        host_out_dir.mkdir(parents=True, exist_ok=True)
+        safe_mode = _safe_slug(resolved_mode)
+        host_out_dir_name = f"{slug}_{safe_mode}_{ts}"
 
         container_tmp_out = f"/tmp/raptor_{slug}_{ts}"
         container_repo = f"/tmp/raptor_repo_{ts}"
+        q_tmp_out = shlex.quote(container_tmp_out)
+        q_repo = shlex.quote(container_repo)
+        q_host_out = shlex.quote(f"/workspaces/raptor/out/{host_out_dir_name}/")
+
         stage_cmd = (
-            f"mkdir -p '{container_repo}' && tar -C /workspaces/target "
+            f"mkdir -p {q_repo} && tar -C /workspaces/target "
             "--exclude='./target' --exclude='./target_alt' --exclude='./target_ci_check' "
             "--exclude='./.git' --exclude='./sigma' --exclude='./rules' --exclude='./yara' "
             "--exclude='./tmp_stix' --exclude='./backups' --exclude='./cache' "
             "--exclude='./quarantine' --exclude='./models' --exclude='./database' "
             "--exclude='./logs' --exclude='./runs' --exclude='./bin' "
             "--exclude='./deploy' --exclude='./node_modules' -cf - . "
-            f"| tar -C '{container_repo}' -xf -"
+            f"| tar -C {q_repo} -xf -"
         )
-        sync_out = f"cp -r {container_tmp_out}/* /workspaces/raptor/out/{host_out_dir_name}/ 2>/dev/null || true"
+        sync_out = f"cp -r {q_tmp_out}/* {q_host_out} 2>/dev/null || true"
         codeql_flag = "--codeql" if include_codeql else "--no-codeql"
         pg_flag = f"--policy-groups {shlex.quote(policy_groups)}" if policy_groups else ""
         q_model = shlex.quote(cli_model)
 
-        if resolved_mode == "all":
-            inner_cmd = (
-                f"{stage_cmd} ; python3 raptor.py doctor | tee {container_tmp_out}/doctor.txt || true ; {sync_out} ; "
-                f"python3 raptor.py describe --target {container_repo} | tee {container_tmp_out}/describe.txt || true ; {sync_out} ; "
-                f"python3 raptor.py scan --repo {container_repo} --out {container_tmp_out}/scan ; {sync_out} ; "
-                f"python3 raptor.py scan --repo {container_repo} --policy-groups crypto --out {container_tmp_out}/crypto ; {sync_out} ; "
-                f"python3 raptor.py sca --repo {container_repo} --out {container_tmp_out}/sca || true ; {sync_out} ; "
-                f"python3 raptor.py openant --repo {container_repo} --forecast --out {container_tmp_out}/openant || true ; {sync_out} ; "
-                f"python3 raptor.py agentic --repo {container_repo} --sarif {container_tmp_out}/scan/combined.sarif "
-                f"--model {q_model} --accept-weakened-defenses --max-findings 10 --no-exploits --phase-timeout 0 "
-                f"{codeql_flag} --out {container_tmp_out}/agentic || true ; {sync_out}"
-            )
-        elif resolved_mode == "web":
-            inner_cmd = f"python3 raptor.py web --url {shlex.quote(container_url)} --out {container_tmp_out}"
-        elif resolved_mode == "describe":
-            inner_cmd = f"{stage_cmd} ; python3 raptor.py describe --target {container_repo}"
-        elif resolved_mode == "crypto":
-            inner_cmd = f"{stage_cmd} ; python3 raptor.py scan --repo {container_repo} --policy-groups crypto --out {container_tmp_out}"
-        elif resolved_mode == "sca":
-            inner_cmd = f"{stage_cmd} ; python3 raptor.py sca --repo {container_repo} --out {container_tmp_out}"
-        elif resolved_mode == "openant":
-            inner_cmd = f"{stage_cmd} ; python3 raptor.py openant --repo {container_repo} --forecast --out {container_tmp_out}"
-        elif resolved_mode == "agentic":
-            inner_cmd = (
-                f"{stage_cmd} ; python3 raptor.py agentic --repo {container_repo} --model {q_model} "
-                f"--accept-weakened-defenses --max-findings 10 --no-exploits --phase-timeout 0 "
-                f"{codeql_flag} {pg_flag} --out {container_tmp_out}"
-            )
+        if resolved_mode == "doctor":
+            bash_script = "python3 raptor.py doctor"
         else:
-            inner_cmd = f"{stage_cmd} ; python3 raptor.py scan --repo {container_repo} {pg_flag} --out {container_tmp_out}"
+            host_out_dir = self.out_root / host_out_dir_name
+            host_out_dir.mkdir(parents=True, exist_ok=True)
+            if resolved_mode == "all":
+                inner_cmd = (
+                    f"{stage_cmd} ; python3 raptor.py doctor | tee {q_tmp_out}/doctor.txt || true ; {sync_out} ; "
+                    f"python3 raptor.py describe --target {q_repo} | tee {q_tmp_out}/describe.txt || true ; {sync_out} ; "
+                    f"python3 raptor.py scan --repo {q_repo} --out {q_tmp_out}/scan ; {sync_out} ; "
+                    f"python3 raptor.py scan --repo {q_repo} --policy-groups crypto --out {q_tmp_out}/crypto ; {sync_out} ; "
+                    f"python3 raptor.py sca --repo {q_repo} --out {q_tmp_out}/sca || true ; {sync_out} ; "
+                    f"python3 raptor.py openant --repo {q_repo} --forecast --out {q_tmp_out}/openant || true ; {sync_out} ; "
+                    f"python3 raptor.py agentic --repo {q_repo} --sarif {q_tmp_out}/scan/combined.sarif "
+                    f"--model {q_model} --accept-weakened-defenses --max-findings 10 --no-exploits --phase-timeout 0 "
+                    f"{codeql_flag} --out {q_tmp_out}/agentic || true ; {sync_out}"
+                )
+            elif resolved_mode == "web":
+                inner_cmd = f"python3 raptor.py web --url {shlex.quote(container_url)} --out {q_tmp_out}"
+            elif resolved_mode == "describe":
+                inner_cmd = f"{stage_cmd} ; python3 raptor.py describe --target {q_repo}"
+            elif resolved_mode == "crypto":
+                inner_cmd = f"{stage_cmd} ; python3 raptor.py scan --repo {q_repo} --policy-groups crypto --out {q_tmp_out}"
+            elif resolved_mode == "sca":
+                inner_cmd = f"{stage_cmd} ; python3 raptor.py sca --repo {q_repo} --out {q_tmp_out}"
+            elif resolved_mode == "openant":
+                inner_cmd = f"{stage_cmd} ; python3 raptor.py openant --repo {q_repo} --forecast --out {q_tmp_out}"
+            elif resolved_mode == "codeql":
+                lang_flag = f"--languages {shlex.quote(languages)}" if languages else ""
+                ext_flag = "--extended" if extended else ""
+                codeql_parts = ["python3 raptor.py codeql --repo", q_repo, lang_flag, ext_flag, "--out", q_tmp_out]
+                inner_cmd = f"{stage_cmd} ; " + " ".join(p for p in codeql_parts if p)
+            elif resolved_mode == "analyze":
+                sarif_resolved = Path(sarif_path).resolve()
+                container_sarif = (
+                    shlex.quote("/workspaces/sarif")
+                    if sarif_resolved.is_dir()
+                    else shlex.quote(f"/workspaces/sarif/{sarif_resolved.name}")
+                )
+                repo_flag = f"--repo {q_repo}" if mount_target is not None else ""
+                analyze_parts = [
+                    "python3 raptor.py analyze --sarif",
+                    container_sarif,
+                    repo_flag,
+                    "--model",
+                    q_model,
+                    "--no-exploits --out",
+                    q_tmp_out,
+                ]
+                analyze_cmd = " ".join(p for p in analyze_parts if p)
+                inner_cmd = f"{stage_cmd} ; {analyze_cmd}" if mount_target is not None else analyze_cmd
+            elif resolved_mode == "binary":
+                bin_resolved = Path(binary_path).resolve()
+                container_bin = shlex.quote(f"/workspaces/binary/{bin_resolved.name}")
+                inner_cmd = f"python3 raptor.py binary investigate {container_bin} --out {q_tmp_out}"
+            elif resolved_mode == "agentic":
+                agentic_parts = [
+                    "python3 raptor.py agentic --repo",
+                    q_repo,
+                    "--model",
+                    q_model,
+                    "--accept-weakened-defenses --max-findings 10 --no-exploits --phase-timeout 0",
+                    codeql_flag,
+                    pg_flag,
+                    "--out",
+                    q_tmp_out,
+                ]
+                inner_cmd = f"{stage_cmd} ; " + " ".join(p for p in agentic_parts if p)
+            else:
+                scan_parts = ["python3 raptor.py scan --repo", q_repo, pg_flag, "--out", q_tmp_out]
+                inner_cmd = f"{stage_cmd} ; " + " ".join(p for p in scan_parts if p)
 
-        bash_script = (
-            f"mkdir -p '{container_tmp_out}' ; {inner_cmd} ; "
-            f"EXIT_CODE=$? ; if [ -d '{container_tmp_out}' ]; then {sync_out} ; fi ; exit $EXIT_CODE"
-        )
+            bash_script = (
+                f"mkdir -p {q_tmp_out} ; {inner_cmd} ; "
+                f"EXIT_CODE=$? ; if [ -d {q_tmp_out} ]; then {sync_out} ; fi ; exit $EXIT_CODE"
+            )
+
         cmd = [
             "docker",
             "run",
@@ -276,8 +461,11 @@ class RaptorIntegrator:
             "--add-host=host.docker.internal:host-gateway",
             "-v",
             f"{self.raptor_root}:/workspaces/raptor",
-            "-v",
-            f"{mount_target}:/workspaces/target",
+        ]
+        if mount_target is not None:
+            cmd.extend(["-v", f"{mount_target}:/workspaces/target"])
+        cmd.extend(extra_mounts)
+        cmd.extend([
             "-e",
             "OLLAMA_HOST=http://host.docker.internal:11434",
             "-e",
@@ -286,7 +474,7 @@ class RaptorIntegrator:
             "bash",
             "-c",
             bash_script,
-        ]
+        ])
         return silent_subprocess_run(
             cmd,
             env=env,
@@ -531,93 +719,17 @@ class RaptorIntegrator:
         except Exception as exc:
             return {"error": f"Failed to execute RAPTOR target description: {exc}"}
 
-    def run_scan(
-        self,
-        target_path: Union[str, Path],
-        mode: str = "scan",
-        model: str = RAPTOR_DEFAULT_MODEL,
-        policy_groups: str = "",
-        include_codeql: bool = False,
-        timeout_sec: int = 1800,
-    ) -> Dict[str, Any]:
-        """
-        Executes a security scan using RAPTOR (modes: 'scan', 'agentic', 'crypto', 'sca').
-        Automatically locates and parses the resulting SARIF reports.
-        """
-        target = Path(target_path).resolve()
-        if not target.exists():
-            return {"error": f"Target path {target} does not exist."}
-
-        if mode == "full":
-            mode = "all"
-        self._ensure_docker_host_loopback_bypass()
-
+    def run_doctor(self, timeout_sec: int = 60) -> Dict[str, Any]:
+        """Runs `raptor.py doctor` via Docker (when ready) or local Python fallback."""
         is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
-        available_tags: List[str] = []
-        paid_active = False
-        try:
-            from engine.paid_model_provider import is_paid_model_active
-
-            paid_active = is_paid_model_active()
-        except Exception:
-            paid_active = False
-
-        if mode in ("agentic", "all"):
-            if not paid_active:
-                from engine.tool_provisioner import is_automated_or_offline_env
-                from ollama_manager import OllamaLifecycleManager
-
-                if not is_mocked and not is_automated_or_offline_env():
-                    auto_install = os.environ.get("RFCHUNT_AUTO_INSTALL_TOOLS", "1") != "0"
-                    available_tags = OllamaLifecycleManager.ensure_ollama_ready(auto_install=auto_install)
-            effective_model = self.resolve_runtime_model(model, available_tags=available_tags)
-        else:
-            effective_model = model
-
-        if effective_model and not re.match(
-            r"^(ollama|anthropic|openai|gemini|google|mistral|cohere|bedrock|openrouter|together|groq|fireworks|deepinfra)/",
-            effective_model,
-            re.IGNORECASE,
-        ) and not re.match(r"^(claude-|gpt-|o1-|o3-|o4-|gemini-)", effective_model, re.IGNORECASE):
-            cli_model = f"ollama/{effective_model}"
-        else:
-            cli_model = effective_model
-
-        self.on_trace(f"\n{'='*75}")
-        self.on_trace(f"[*] LAUNCHING RAPTOR SECURITY SCAN")
-        self.on_trace(f"    Target Project : {target}")
-        self.on_trace(f"    Scan Mode      : {mode}")
-        if mode in ("agentic", "all"):
-            self.on_trace(f"    Ollama Model   : {cli_model}")
-        self.on_trace(f"    Framework      : {RAPTOR_PROJECT_TITLE} (Authors: {RAPTOR_AUTHORS})")
-        self.on_trace(f"{'='*75}\n")
-
-        docker_ok = False
-        if not is_mocked:
-            try:
-                docker_ok = bool(self.check_status().get("docker_ready", False))
-            except Exception:
-                docker_ok = False
-
-        run_env = os.environ.copy()
-        run_env["PYTHONUTF8"] = "1"
-        run_env["SEMGREP_SEND_METRICS"] = "off"
-        py_scripts = str(Path(sys.executable).resolve().parent / ("Scripts" if os.name == "nt" else "bin"))
-        if os.path.isdir(py_scripts) and py_scripts.lower() not in run_env.get("PATH", "").lower():
-            run_env["PATH"] = py_scripts + os.pathsep + run_env.get("PATH", "")
-
-        slug = re.sub(r"\s+", "_", target.name)
+        docker_ok = self._is_docker_ready(is_mocked)
+        run_env = self._build_run_env()
         t_start = time.time()
         try:
             if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
-                direct_out = self.out_root / f"{slug}_{mode}_{int(time.time())}"
-                direct_out.mkdir(parents=True, exist_ok=True)
-                raptor_sub = "scan" if mode == "all" else mode
-                cmd = [sys.executable, str(self.raptor_root / "raptor.py"), raptor_sub, "--repo", str(target), "--out", str(direct_out)]
-                if policy_groups and raptor_sub == "scan":
-                    cmd.extend(["--policy-groups", policy_groups])
+                backend = "python"
                 proc = silent_subprocess_run(
-                    cmd,
+                    [sys.executable, str(self.raptor_root / "raptor.py"), "doctor"],
                     cwd=str(self.raptor_root),
                     env=run_env,
                     capture_output=True,
@@ -628,12 +740,168 @@ class RaptorIntegrator:
                     check=False,
                 )
             else:
+                backend = "docker"
+                proc = self._run_raptor_docker(
+                    mode="doctor",
+                    timeout_sec=timeout_sec,
+                    env=run_env,
+                )
+            duration = time.time() - t_start
+            return {
+                "status": "ok" if proc.returncode == 0 else "error",
+                "returncode": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "duration_sec": round(duration, 2),
+                "backend": backend,
+                "credit": {
+                    "framework": RAPTOR_PROJECT_TITLE,
+                    "authors": RAPTOR_AUTHORS,
+                    "url": RAPTOR_REPO_URL,
+                },
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "error",
+                "error": f"RAPTOR doctor timed out after {timeout_sec}s.",
+                "returncode": -1,
+                "stdout": "",
+                "stderr": "",
+                "duration_sec": round(float(timeout_sec), 2),
+                "backend": "docker" if (docker_ok or is_mocked) else "python",
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "error": f"Failed to execute RAPTOR doctor: {exc}",
+                "returncode": -1,
+                "stdout": "",
+                "stderr": str(exc),
+                "duration_sec": round(time.time() - t_start, 2),
+                "backend": "docker" if (docker_ok or is_mocked) else "python",
+            }
+
+    def run_scan(
+        self,
+        target_path: Union[str, Path],
+        mode: str = "scan",
+        model: str = RAPTOR_DEFAULT_MODEL,
+        policy_groups: str = "",
+        include_codeql: bool = False,
+        timeout_sec: int = 1800,
+        *,
+        languages: str = "",
+        extended: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Executes a security scan using RAPTOR (modes: 'scan', 'all', 'agentic', 'codeql', 'crypto', 'sca', 'openant').
+        Automatically locates and parses the resulting SARIF reports.
+        """
+        model = _validate_raptor_option(model, "model") or RAPTOR_DEFAULT_MODEL
+        policy_groups = _validate_raptor_option(policy_groups, "policy_groups")
+        languages = _validate_raptor_option(languages, "languages")
+
+        target = Path(target_path).resolve()
+        if not target.exists():
+            return {"error": f"Target path {target} does not exist."}
+
+        if mode == "full":
+            mode = "all"
+        if mode not in _VALID_SCAN_MODES:
+            raise ValueError(f"Invalid RAPTOR scan mode '{mode}'. Expected one of: {sorted(_VALID_SCAN_MODES)}")
+        self._ensure_docker_host_loopback_bypass()
+
+        is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
+        cli_model = self._resolve_cli_model(model, need_llm=mode in ("agentic", "all"))
+
+        self.on_trace(f"\n{'='*75}")
+        self.on_trace(f"[*] LAUNCHING RAPTOR SECURITY SCAN")
+        self.on_trace(f"    Target Project : {target}")
+        self.on_trace(f"    Scan Mode      : {mode}")
+        if mode in ("agentic", "all"):
+            self.on_trace(f"    Ollama Model   : {cli_model}")
+        self.on_trace(f"    Framework      : {RAPTOR_PROJECT_TITLE} (Authors: {RAPTOR_AUTHORS})")
+        self.on_trace(f"{'='*75}\n")
+
+        docker_ok = self._is_docker_ready(is_mocked)
+        run_env = self._build_run_env()
+        slug = _safe_slug(target.name)
+        t_start = time.time()
+        try:
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                direct_out = self.out_root / f"{slug}_{mode}_{int(time.time())}"
+                direct_out.mkdir(parents=True, exist_ok=True)
+                raptor_py = str(self.raptor_root / "raptor.py")
+
+                def _run_py(sub_args: List[str], step_timeout: int) -> subprocess.CompletedProcess:
+                    return silent_subprocess_run(
+                        [sys.executable, raptor_py, *sub_args],
+                        cwd=str(self.raptor_root),
+                        env=run_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=step_timeout,
+                        check=False,
+                    )
+
+                codeql_flag = "--codeql" if include_codeql else "--no-codeql"
+                if mode == "crypto":
+                    proc = _run_py(["scan", "--repo", str(target), "--policy-groups", "crypto", "--out", str(direct_out)], timeout_sec)
+                elif mode == "sca":
+                    proc = _run_py(["sca", "--repo", str(target), "--out", str(direct_out)], timeout_sec)
+                elif mode == "openant":
+                    proc = _run_py(["openant", "--repo", str(target), "--forecast", "--out", str(direct_out)], timeout_sec)
+                elif mode == "codeql":
+                    cql_args = ["codeql", "--repo", str(target)]
+                    if languages:
+                        cql_args.extend(["--languages", languages])
+                    if extended:
+                        cql_args.append("--extended")
+                    cql_args.extend(["--out", str(direct_out)])
+                    proc = _run_py(cql_args, timeout_sec)
+                elif mode == "agentic":
+                    ag_args = [
+                        "agentic", "--repo", str(target), "--model", cli_model,
+                        "--accept-weakened-defenses", "--max-findings", "10",
+                        "--no-exploits", "--phase-timeout", "0", codeql_flag,
+                    ]
+                    if policy_groups:
+                        ag_args.extend(["--policy-groups", policy_groups])
+                    ag_args.extend(["--out", str(direct_out)])
+                    proc = _run_py(ag_args, timeout_sec)
+                elif mode == "all":
+                    per_step = max(30, int(timeout_sec // 5))
+                    proc = _run_py(["scan", "--repo", str(target), "--out", str(direct_out / "scan")], per_step)
+                    _run_py(["scan", "--repo", str(target), "--policy-groups", "crypto", "--out", str(direct_out / "crypto")], per_step)
+                    _run_py(["sca", "--repo", str(target), "--out", str(direct_out / "sca")], per_step)
+                    _run_py(["openant", "--repo", str(target), "--forecast", "--out", str(direct_out / "openant")], per_step)
+                    ag_all_args = [
+                        "agentic", "--repo", str(target),
+                        "--sarif", str(direct_out / "scan" / "combined.sarif"),
+                        "--model", cli_model, "--accept-weakened-defenses",
+                        "--max-findings", "10", "--no-exploits", "--phase-timeout", "0",
+                        codeql_flag, "--out", str(direct_out / "agentic"),
+                    ]
+                    proc_ag = _run_py(ag_all_args, per_step)
+                    if proc.returncode == 0 and proc_ag.returncode != 0:
+                        proc = proc_ag
+                else:
+                    scan_args = ["scan", "--repo", str(target)]
+                    if policy_groups:
+                        scan_args.extend(["--policy-groups", policy_groups])
+                    scan_args.extend(["--out", str(direct_out)])
+                    proc = _run_py(scan_args, timeout_sec)
+            else:
                 proc = self._run_raptor_docker(
                     mode=mode,
                     target_path=target,
                     cli_model=cli_model,
                     policy_groups=policy_groups,
                     include_codeql=include_codeql,
+                    languages=languages,
+                    extended=extended,
                     timeout_sec=timeout_sec,
                     env=run_env,
                 )
@@ -644,7 +912,6 @@ class RaptorIntegrator:
             return {"error": f"Failed to execute RAPTOR: {exc}"}
 
         # Locate latest output directory for this target
-        slug = re.sub(r"\s+", "_", target.name)
         candidate_dirs = sorted(
             [d for d in self.out_root.glob(f"{slug}_{mode}_*") if d.is_dir()],
             key=lambda p: p.stat().st_mtime,
@@ -689,6 +956,331 @@ class RaptorIntegrator:
             pass
         return res
 
+    def run_codeql(
+        self,
+        target_path: Union[str, Path],
+        *,
+        languages: str = "",
+        extended: bool = False,
+        timeout_sec: int = 1800,
+    ) -> Dict[str, Any]:
+        """Executes RAPTOR CodeQL static analysis on a local repository."""
+        languages = _validate_raptor_option(languages, "languages")
+        return self.run_scan(
+            target_path,
+            mode="codeql",
+            languages=languages,
+            extended=bool(extended),
+            timeout_sec=timeout_sec,
+        )
+
+    def run_analyze_sarif(
+        self,
+        sarif_path: Union[str, Path],
+        *,
+        target_path: Optional[Union[str, Path]] = None,
+        model: str = RAPTOR_DEFAULT_MODEL,
+        timeout_sec: int = 900,
+    ) -> Dict[str, Any]:
+        """Runs RAPTOR LLM SARIF triage (`analyze --no-exploits`) on an existing SARIF file or directory."""
+        model = _validate_raptor_option(model, "model") or RAPTOR_DEFAULT_MODEL
+        sarif = Path(sarif_path).resolve()
+        if not sarif.exists():
+            return {"error": f"SARIF path {sarif} does not exist."}
+
+        target: Optional[Path] = None
+        if target_path is not None and str(target_path).strip():
+            target = Path(target_path).resolve()
+            if not target.exists():
+                return {"error": f"Target path {target} does not exist."}
+
+        self._ensure_docker_host_loopback_bypass()
+        is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
+        cli_model = self._resolve_cli_model(model, need_llm=True)
+        docker_ok = self._is_docker_ready(is_mocked)
+        run_env = self._build_run_env()
+
+        slug = _safe_slug(target.name if target is not None else sarif.stem)
+        t_start = time.time()
+        try:
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                direct_out = self.out_root / f"{slug}_analyze_{int(time.time())}"
+                direct_out.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    sys.executable,
+                    str(self.raptor_root / "raptor.py"),
+                    "analyze",
+                    "--sarif",
+                    str(sarif),
+                ]
+                if target is not None:
+                    cmd.extend(["--repo", str(target)])
+                cmd.extend(["--model", cli_model, "--no-exploits", "--out", str(direct_out)])
+                proc = silent_subprocess_run(
+                    cmd,
+                    cwd=str(self.raptor_root),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            else:
+                proc = self._run_raptor_docker(
+                    mode="analyze",
+                    target_path=target,
+                    sarif_path=sarif,
+                    cli_model=cli_model,
+                    timeout_sec=timeout_sec,
+                    env=run_env,
+                )
+            duration = time.time() - t_start
+        except subprocess.TimeoutExpired:
+            return {"error": f"RAPTOR SARIF analysis timed out after {timeout_sec}s.", "duration_sec": timeout_sec}
+        except Exception as exc:
+            return {"error": f"Failed to execute RAPTOR SARIF analysis: {exc}"}
+
+        candidate_dirs = sorted(
+            [d for d in self.out_root.glob(f"{slug}_analyze_*") if d.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        out_dir = candidate_dirs[0] if candidate_dirs else None
+        findings = self.collect_sarif_findings_from_dir(out_dir) if out_dir else []
+        ingested_count = 0
+        if self.db and findings:
+            ingested_count = self.ingest_findings_to_db(findings, target_engine=f"sarif:{sarif.name}")
+
+        res: Dict[str, Any] = {
+            "sarif_path": str(sarif),
+            "target": str(target) if target is not None else None,
+            "mode": "analyze",
+            "model": cli_model,
+            "returncode": proc.returncode,
+            "duration_sec": round(duration, 2),
+            "output_directory": str(out_dir) if out_dir else None,
+            "total_findings": len(findings),
+            "ingested_to_db": ingested_count,
+            "findings": findings,
+            "credit": {
+                "framework": RAPTOR_PROJECT_TITLE,
+                "authors": RAPTOR_AUTHORS,
+                "url": RAPTOR_REPO_URL,
+            },
+        }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                target_root=str(target) if target is not None else None,
+                reports_dir=self.out_root,
+                tool_name="raptor_analyze",
+            )
+        except Exception:
+            pass
+        return res
+
+    def run_binary_investigate(
+        self,
+        binary_path: Union[str, Path],
+        *,
+        timeout_sec: int = 600,
+    ) -> Dict[str, Any]:
+        """Runs RAPTOR binary investigation (`raptor.py binary investigate`) on a compiled artifact."""
+        bin_path = Path(binary_path).resolve()
+        if not bin_path.is_file():
+            return {"error": f"Binary path {bin_path} does not exist or is not a file."}
+
+        is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
+        docker_ok = self._is_docker_ready(is_mocked)
+        run_env = self._build_run_env()
+        slug = _safe_slug(bin_path.stem)
+        t_start = time.time()
+        try:
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                direct_out = self.out_root / f"{slug}_binary_{int(time.time())}"
+                direct_out.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    sys.executable,
+                    str(self.raptor_root / "raptor.py"),
+                    "binary",
+                    "investigate",
+                    str(bin_path),
+                    "--out",
+                    str(direct_out),
+                ]
+                proc = silent_subprocess_run(
+                    cmd,
+                    cwd=str(self.raptor_root),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            else:
+                proc = self._run_raptor_docker(
+                    mode="binary",
+                    binary_path=bin_path,
+                    timeout_sec=timeout_sec,
+                    env=run_env,
+                )
+            duration = time.time() - t_start
+        except subprocess.TimeoutExpired:
+            return {"error": f"RAPTOR binary investigation timed out after {timeout_sec}s.", "duration_sec": timeout_sec}
+        except Exception as exc:
+            return {"error": f"Failed to execute RAPTOR binary investigation: {exc}"}
+
+        candidate_dirs = sorted(
+            [d for d in self.out_root.glob(f"{slug}_binary_*") if d.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        out_dir = candidate_dirs[0] if candidate_dirs else None
+        findings = self.collect_sarif_findings_from_dir(out_dir) if out_dir else []
+        ingested_count = 0
+        if self.db and findings:
+            ingested_count = self.ingest_findings_to_db(findings, target_engine=f"binary:{bin_path.name}")
+
+        res: Dict[str, Any] = {
+            "binary_path": str(bin_path),
+            "mode": "binary",
+            "returncode": proc.returncode,
+            "duration_sec": round(duration, 2),
+            "output_directory": str(out_dir) if out_dir else None,
+            "total_findings": len(findings),
+            "ingested_to_db": ingested_count,
+            "findings": findings,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "credit": {
+                "framework": RAPTOR_PROJECT_TITLE,
+                "authors": RAPTOR_AUTHORS,
+                "url": RAPTOR_REPO_URL,
+            },
+        }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                reports_dir=self.out_root,
+                tool_name="raptor_binary",
+            )
+        except Exception:
+            pass
+        return res
+
+    def run_url_scan(
+        self,
+        url: str,
+        *,
+        authorized: bool = False,
+        timeout_sec: int = 600,
+    ) -> Dict[str, Any]:
+        """
+        Executes RAPTOR Web Application Security Testing against a full http(s):// URL
+        (preserving path & query). Enforces strict scheme/credential checks, fail-closed SSRF
+        validation, and TargetAuthorizationGate before launching RAPTOR.
+        """
+        from engine.safe_network_validator import parse_host_and_port, validate_and_authorize_target
+
+        clean_url = _validate_http_url(url)
+        is_authorized = authorized is True
+        clean_host, resolved_port, resolved_tls = parse_host_and_port(clean_url, use_tls=None)
+        ok, reason = validate_and_authorize_target(clean_host, authorized=is_authorized)
+        if not ok:
+            raise PermissionError(reason)
+
+        self.on_trace(f"\n{'='*75}")
+        self.on_trace("[*] LAUNCHING RAPTOR WEB APPLICATION URL SCAN")
+        self.on_trace(f"    Target URL     : {clean_url}")
+        self.on_trace(f"    Resolved Host  : {clean_host}:{resolved_port} (tls={resolved_tls})")
+        self.on_trace(f"    Framework      : {RAPTOR_PROJECT_TITLE}")
+        self.on_trace(f"{'='*75}\n")
+
+        is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
+        host_clean = _safe_slug(re.sub(r"[\.:]", "_", clean_host))
+        docker_ok = self._is_docker_ready(is_mocked)
+        run_env = self._build_run_env()
+
+        t_start = time.time()
+        try:
+            if not is_mocked and not docker_ok and (self.raptor_root / "raptor.py").is_file():
+                direct_out = self.out_root / f"web_{host_clean}_web_{int(time.time())}"
+                direct_out.mkdir(parents=True, exist_ok=True)
+                cmd = [sys.executable, str(self.raptor_root / "raptor.py"), "web", "--url", clean_url, "--out", str(direct_out)]
+                proc = silent_subprocess_run(
+                    cmd,
+                    cwd=str(self.raptor_root),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            else:
+                proc = self._run_raptor_docker(
+                    mode="web",
+                    target_url=clean_url,
+                    timeout_sec=timeout_sec,
+                    env=run_env,
+                )
+            duration = time.time() - t_start
+        except subprocess.TimeoutExpired:
+            return {"error": f"RAPTOR URL scan timed out after {timeout_sec}s.", "duration_sec": timeout_sec}
+        except Exception as exc:
+            return {"error": f"Failed to execute RAPTOR URL scan: {exc}"}
+
+        candidate_dirs = sorted(
+            [d for d in self.out_root.glob(f"web_{host_clean}_web_*") if d.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        out_dir = candidate_dirs[0] if candidate_dirs else None
+        findings = self.collect_sarif_findings_from_dir(out_dir) if out_dir else []
+        ingested_count = 0
+        if self.db and findings:
+            ingested_count = self.ingest_findings_to_db(findings, target_engine=clean_url)
+
+        res: Dict[str, Any] = {
+            "url": clean_url,
+            "target_url": clean_url,
+            "host": clean_host,
+            "port": resolved_port,
+            "use_tls": resolved_tls,
+            "mode": "web",
+            "returncode": proc.returncode,
+            "duration_sec": round(duration, 2),
+            "output_directory": str(out_dir) if out_dir else None,
+            "total_findings": len(findings),
+            "ingested_to_db": ingested_count,
+            "findings": findings,
+            "credit": {
+                "framework": RAPTOR_PROJECT_TITLE,
+                "authors": RAPTOR_AUTHORS,
+                "url": RAPTOR_REPO_URL,
+            },
+        }
+        try:
+            from engine.scan_accuracy_gate import validate_tool_output_with_formal_papers
+
+            res = validate_tool_output_with_formal_papers(
+                res,
+                reports_dir=self.out_root,
+                tool_name="raptor_web",
+            )
+        except Exception:
+            pass
+        return res
+
     def run_host_scan(
         self,
         host: str,
@@ -705,12 +1297,14 @@ class RaptorIntegrator:
         """
         from engine.safe_network_validator import parse_host_and_port, validate_and_authorize_target
 
+        validated_host = _validate_host_input(host)
+        is_authorized = authorized is True
         clean_host, resolved_port, resolved_tls = parse_host_and_port(
-            host,
+            validated_host,
             default_port=port,
             use_tls=True if use_tls else None,
         )
-        ok, reason = validate_and_authorize_target(clean_host, authorized=authorized)
+        ok, reason = validate_and_authorize_target(clean_host, authorized=is_authorized)
         if not ok:
             raise PermissionError(reason)
 
