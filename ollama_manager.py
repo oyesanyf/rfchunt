@@ -477,8 +477,10 @@ class OllamaLifecycleManager:
 
     @staticmethod
     def filter_generative_tags(tags: Iterable[str]) -> List[str]:
-        """Filters out embedding-only tags so text generation never selects an embedding model."""
-        return [t for t in tags if t and not is_embedding_model(t)]
+        """Filters out embedding-only and vision-only tags so text generation never selects them."""
+        from engine.ollama_concurrency_guard import is_vision_only_model
+
+        return [t for t in tags if t and not is_embedding_model(t) and not is_vision_only_model(t)]
 
     @classmethod
     def _is_automated_or_offline_env(cls, allow_in_tests: bool = False) -> bool:

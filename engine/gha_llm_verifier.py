@@ -550,16 +550,23 @@ def _call_modelfusion_orchestrate(
         want_fusion = os.environ.get("USE_MODEL_FUSION", "0").strip() == "1"
     else:
         want_fusion = not disable_fusion
+    from engine.ollama_concurrency_guard import should_disable_thinking_for_json
+
     payload_orch = {
         "prompt": combined_prompt,
+        "system": system_prompt,
         "task": "code-vulnerability-detection",
         "fusion": want_fusion,
         "fusion_models": 1 if not want_fusion else 2,
         "ollama": True,
+        "slash_commands": False,
+        "format": "json",
         "model": model_name,
         "temperature": 0.1,
         "max_tokens": 1024,
     }
+    if should_disable_thinking_for_json(model_name):
+        payload_orch["think"] = False
     payload_openai = {
         "model": model_name,
         "temperature": 0.1,
@@ -585,7 +592,10 @@ def _call_modelfusion_orchestrate(
         ):
             try:
                 resp = httpx.post(f"{base}{path}", json=body, timeout=timeout_sec)
-            except (httpx.HTTPError, OSError):
+            except (httpx.HTTPError, OSError) as exc:
+                if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                    eff_guard.record_failure(is_oom=False)
+                    break
                 continue
             if resp.status_code == 404:
                 continue

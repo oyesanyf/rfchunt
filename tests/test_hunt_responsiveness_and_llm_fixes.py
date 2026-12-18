@@ -354,3 +354,390 @@ def test_fusion_arbiter_sets_think_false_and_skips_moondream_fallback(
     out2 = arb._query_model("huihui_ai/glm-4.7-flash-abliterated:latest", "hi", "sys", num_predict=16)
     assert out2 == ""
     assert all("moondream" not in str(p.get("model", "")).lower() for p in posted)
+
+
+def test_semantic_boundary_detector_not_suppressed_by_unrelated_regex_and_accepts_startswith(tmp_path: Path) -> None:
+    from engine.semantic_boundary_detectors import scan_repository_semantic_boundaries
+
+    # Unrelated regexes MUST NOT suppress SEM-TAINT-PATH-017 (previously `/` delimiter matched)
+    for idx, expr in enumerate((
+        "folder.startsWith(top) && /^foo/.test(folder.slice(top.length))",
+        "folder.startsWith(top) && /\\.txt$/.test(folder.slice(top.length))",
+    )):
+        d = tmp_path / f"bad_{idx}"
+        d.mkdir()
+        (d / "unsafe.ts").write_text(
+            f"export function checkPath(top: string, folder: string): boolean {{\n  return {expr};\n}}\n",
+            encoding="utf-8",
+        )
+        res = scan_repository_semantic_boundaries(d, scan_profile="hackerone")
+        assert any(f.get("rule_id") == "SEM-TAINT-PATH-017" for f in (res.get("findings") or [])), expr
+
+    # Explicit slice(...).startsWith("/") IS a valid trailing-separator check
+    good_dir = tmp_path / "good_sw"
+    good_dir.mkdir()
+    (good_dir / "safe.ts").write_text(
+        'export function checkPath(top: string, folder: string): boolean {\n  return folder.startsWith(top) && folder.slice(top.length).startsWith("/");\n}\n',
+        encoding="utf-8",
+    )
+    good_res = scan_repository_semantic_boundaries(good_dir, scan_profile="hackerone")
+    assert not any(f.get("rule_id") == "SEM-TAINT-PATH-017" for f in (good_res.get("findings") or []))
+
+
+def test_map_scanner_to_ensemble_engine_prevents_semantic_boundary_double_count(tmp_path: Path) -> None:
+    from engine.ensemble_orchestrator import EngineFinding, EnsembleOrchestrator
+    from revenue_cli import _map_scanner_to_ensemble_engine
+
+    assert _map_scanner_to_ensemble_engine("RFCHunt-SemanticBoundaryDetector") == "semantic_boundaries"
+    assert _map_scanner_to_ensemble_engine("Trivy") == "trivy"
+    assert _map_scanner_to_ensemble_engine("TruffleHog") == "trufflehog"
+    assert _map_scanner_to_ensemble_engine("replicator_shield") == "replicator_shield"
+
+    src = tmp_path / "app.ts"
+    src.write_text("export const x = 1;\n", encoding="utf-8")
+    orch = EnsembleOrchestrator(embedded=True, enable_whiteboard=False, enable_stride=False)
+    f1 = EngineFinding(
+        engine=_map_scanner_to_ensemble_engine("RFCHunt-SemanticBoundaryDetector"),
+        title="Path check",
+        file_path="app.ts",
+        line=1,
+        cwe="CWE-22",
+        severity="HIGH",
+        confidence=0.68,
+        summary="from unified",
+        rule_id="SEM-TAINT-PATH-017",
+    )
+    f2 = EngineFinding(
+        engine="semantic_boundaries",
+        title="Path check",
+        file_path="app.ts",
+        line=1,
+        cwe="CWE-22",
+        severity="HIGH",
+        confidence=0.65,
+        summary="from adapter",
+        rule_id="SEM-TAINT-PATH-017",
+    )
+    rep = orch.run(str(tmp_path), [f1, f2], out_dir=tmp_path / "out", refresh_stix=False)
+    assert len(rep.clusters) == 1
+    assert rep.clusters[0].engine_count == 1
+    assert rep.clusters[0].engines == ["semantic_boundaries"]
+
+
+def test_run_step_timeout_preserves_tails_and_build_env_without_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import autonomous_hunt as ah
+
+    monkeypatch.delenv("RFCHUNT_DISABLE_FUSION", raising=False)
+    monkeypatch.delenv("USE_MODEL_FUSION", raising=False)
+    import ollama_manager
+
+    monkeypatch.setattr(
+        ollama_manager,
+        "get_runtime_system_resources",
+        lambda: SimpleNamespace(free_vram_mb=0.0, free_ram_gb=32.0),
+    )
+    env = ah.build_process_env(
+        modelfusion_endpoint="http://127.0.0.1:5000",
+        ollama_endpoint="http://127.0.0.1:11434",
+        use_modelfusion=False,
+        model_override=None,
+    )
+    assert env["RFCHUNT_DISABLE_FUSION"] == "1"
+    assert env["USE_MODEL_FUSION"] == "0"
+    env["RFCHUNT_PROGRESS_LOG"] = "1"
+    env["RFCHUNT_HEARTBEAT_SEC"] = "60.0"
+
+    script = (
+        "import sys, time; "
+        "sys.stdout.write('before-timeout-stdout\\n'); sys.stdout.flush(); "
+        "sys.stderr.write('[*] before-timeout-stderr\\n'); sys.stderr.flush(); "
+        "time.sleep(30)"
+    )
+    res = ah.run_step(
+        "unit_timeout_step",
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        timeout_sec=5.0,
+    )
+    assert res["status"] == "timeout"
+    assert "before-timeout-stdout" in res["stdout_tail"]
+    assert "before-timeout-stderr" in res["stderr_tail"]
+    assert "Timed out after" in res["stderr_tail"]
+
+
+def test_blackboard_recoverable_and_budget_exhausted_empty_helpers(tmp_path: Path) -> None:
+    import sqlite3
+    from scripts import autonomous_hunt as ah
+
+    bb = tmp_path / "dir with space" / "bb.sqlite3"
+    bb.parent.mkdir(parents=True)
+    assert ah._blackboard_has_recoverable_intents(bb) is False
+
+    conn = sqlite3.connect(str(bb))
+    conn.execute("CREATE TABLE intents (id TEXT, status TEXT)")
+    conn.execute("INSERT INTO intents VALUES ('1', 'DONE')")
+    conn.commit()
+    conn.close()
+    assert ah._blackboard_has_recoverable_intents(bb) is False
+
+    conn = sqlite3.connect(str(bb))
+    conn.execute("INSERT INTO intents VALUES ('2', 'PENDING')")
+    conn.commit()
+    conn.close()
+    assert ah._blackboard_has_recoverable_intents(bb) is True
+
+    empty_partial = tmp_path / "ep.json"
+    empty_partial.write_text(
+        json.dumps({"total_clusters": 0, "clusters": [], "stride_threat_model": {"status": "budget_exhausted_partial"}}),
+        encoding="utf-8",
+    )
+    assert ah._is_budget_exhausted_empty_ensemble(empty_partial) is True
+
+    empty_clean = tmp_path / "ec.json"
+    empty_clean.write_text(json.dumps({"total_clusters": 0, "clusters": []}), encoding="utf-8")
+    assert ah._is_budget_exhausted_empty_ensemble(empty_clean) is False
+
+    nonempty_partial = tmp_path / "np.json"
+    nonempty_partial.write_text(
+        json.dumps({"total_clusters": 1, "clusters": [{"id": "1"}], "stride_threat_model": {"status": "budget_exhausted_partial"}}),
+        encoding="utf-8",
+    )
+    assert ah._is_budget_exhausted_empty_ensemble(nonempty_partial) is False
+
+
+def test_stage3_poe_escalation_persists_promoted_and_extract_prefers_runtime_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import engine.fast_poe_escalator as fpe
+    from scripts import autonomous_hunt as ah
+
+    t_out = tmp_path / "target_out"
+    ens_dir = t_out / "ensemble_audit"
+    ens_dir.mkdir(parents=True)
+    (ens_dir / "ensemble_report.json").write_text(
+        json.dumps({
+            "clusters": [
+                {
+                    "cluster_id": "ENS-1",
+                    "severity": "HIGH",
+                    "file_path": "src/auth.py",
+                    "line": 42,
+                    "cwe_family": "CWE-287",
+                    "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                    "poc_verified": False,
+                    "member_findings": [{"rule_id": "AUTH-001"}],
+                },
+                {
+                    "cluster_id": "ENS-2",
+                    "severity": "HIGH",
+                    "file_path": "src/refuted.py",
+                    "line": 10,
+                    "cwe_family": "CWE-79",
+                    "disposition": "ENSEMBLE_CORROBORATED_STATIC",
+                    "poc_verified": False,
+                    "member_findings": [{"rule_id": "XSS-001"}],
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    def _fake_escalate(candidates, **kwargs):
+        for c in candidates:
+            if c.get("file_path") == "src/auth.py":
+                c["epistemic_status"] = "PROVEN_RUNTIME"
+                c["poc_verified_runtime"] = True
+                c["poe_level"] = 3
+                c["evidence_lane"] = "VERIFIED_EXPLOIT"
+                c["poc_transcript"] = "EXIT=0"
+            elif c.get("file_path") == "src/refuted.py":
+                c["epistemic_status"] = "REFUTED"
+                c["false_positive"] = True
+        return SimpleNamespace(to_dict=lambda: {"status": "completed", "evaluated_count": 2, "promoted_runtime_count": 1, "refuted_fp_count": 1})
+
+    monkeypatch.setattr(fpe, "escalate_candidates_fast", _fake_escalate)
+    rep = ah._run_stage3_poe_escalation(t_out, target_dir=tmp_path, env={"RFCHUNT_PROGRESS_LOG": "0"})
+    assert rep["promoted_runtime_count"] == 1
+    assert rep["persisted_promoted_count"] == 1
+    out_file = t_out / "poe_escalated_findings.json"
+    assert out_file.is_file()
+
+    # Add an already-refuted finding file and confirm extract_verified_findings_from_cycle excludes it
+    (t_out / "extra_refuted.json").write_text(
+        json.dumps({"findings": [{"file_path": "src/fp.py", "line": 5, "rule_id": "FP-1", "confirmed": True, "epistemic_status": "REFUTED"}]}),
+        encoding="utf-8",
+    )
+    extracted = ah.extract_verified_findings_from_cycle(t_out)
+    assert len(extracted) == 1
+    assert extracted[0]["file_path"] == "src/auth.py"
+    assert extracted[0]["poc_verified"] is True
+    assert extracted[0]["poc_verified_runtime"] is True
+
+
+def test_async_freshness_poller_short_circuits_after_rate_limit(tmp_path: Path) -> None:
+    import asyncio
+    from engine.freshness_watcher import AsyncFreshnessPoller
+
+    poller = AsyncFreshnessPoller(token="", state_db=tmp_path / "afw.sqlite3")
+    url_cached = f"{poller.api_base}/repos/org/cached/commits"
+    poller.store.set_cached_response(url_cached, 'W/"e1"', [{"sha": "abc"}])
+    calls = [0]
+
+    async def _fake_get(url: str, headers: dict):
+        calls[0] += 1
+        return 429, {"Retry-After": "120", "X-RateLimit-Remaining": "0"}, "{}"
+
+    async def _run():
+        p1, h1, e1 = await poller._get_json_async("/repos/org/a/commits", http_get=_fake_get)
+        assert p1 is None and h1 is False and "429" in (e1 or "")
+        assert calls[0] == 1
+        p2, h2, e2 = await poller._get_json_async("/repos/org/cached/commits", http_get=_fake_get)
+        assert calls[0] == 1 and h2 is True and e2 is None and p2 == [{"sha": "abc"}]
+        p3, h3, e3 = await poller._get_json_async("/repos/org/b/commits", http_get=_fake_get)
+        assert calls[0] == 1 and p3 is None and h3 is False and "skipped:rate_limited" in (e3 or "")
+
+    try:
+        asyncio.run(_run())
+    finally:
+        poller.close()
+
+
+def test_resolve_model_and_filter_generative_exclude_vision_and_orchestrate_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from model_adapter import ModelFusionAdapter
+    from ollama_manager import OllamaLifecycleManager
+
+    tags = ["moondream:latest", "llava:7b", "nomic-embed-text:latest", "huihui_ai/glm-4.7-flash-abliterated:latest"]
+    assert OllamaLifecycleManager.filter_generative_tags(tags) == ["huihui_ai/glm-4.7-flash-abliterated:latest"]
+
+    monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "1")
+    monkeypatch.delenv("USE_MODEL_FUSION", raising=False)
+    monkeypatch.setattr(ModelFusionAdapter, "_fetch_available_tags", lambda self: list(tags))
+    monkeypatch.setattr(ModelFusionAdapter, "_probe_modelfusion_server", lambda self, timeout_sec=0.4: True)
+    adapter = ModelFusionAdapter(preferred_model="nonexistent:latest", use_modelfusion_server=True)
+    assert adapter.active_model == "huihui_ai/glm-4.7-flash-abliterated:latest"
+
+    seen: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = '{"content":"[{\\"id\\":\\"1\\"}]"}'
+
+        def json(self):
+            return {"content": '[{"id":"1"}]'}
+
+    adapter.modelfusion_server_ready = True
+    adapter.client = SimpleNamespace(post=lambda url, json=None, timeout=None: (seen.append(dict(json or {})), _FakeResp())[1])
+    out = adapter._query_modelfusion_server("sys-inst", "user-body", schema_hint="[{id}]", num_predict=64)
+    assert len(out) == 1 and out[0]["id"] == "1"
+    assert seen[0]["system"] == "sys-inst"
+    assert seen[0]["format"] == "json"
+    assert seen[0]["slash_commands"] is False
+    assert seen[0]["think"] is False
+
+
+def test_gha_llm_verifier_orchestrate_payload_and_timeout_break(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from engine import gha_llm_verifier as glv
+    from engine.ollama_concurrency_guard import OllamaConcurrencyGuard
+
+    monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "1")
+    monkeypatch.delenv("USE_MODEL_FUSION", raising=False)
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_post(url: str, json=None, timeout=None):  # noqa: A002
+        calls.append((url, dict(json or {})))
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    guard = OllamaConcurrencyGuard()
+    res = glv._call_modelfusion_orchestrate(
+        "http://127.0.0.1:5000",
+        "huihui_ai/glm-4.7-flash-abliterated:latest",
+        "sys-gha",
+        "user-gha",
+        timeout_sec=5.0,
+        guard=guard,
+    )
+    assert res == ""
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/orchestrate")
+    assert calls[0][1]["system"] == "sys-gha"
+    assert calls[0][1]["format"] == "json"
+    assert calls[0][1]["slash_commands"] is False
+    assert calls[0][1]["think"] is False
+
+
+def test_mantis_hypothesis_generator_applies_generate_json_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from engine import mantis_integrator as mi
+
+    sample_py = tmp_path / "app.py"
+    sample_py.write_text("x = 1\n", encoding="utf-8")
+    h1 = mi.MantisHypothesis(
+        hypothesis_id="HYP-LOW",
+        rule_id="R1",
+        title="First",
+        cwe="CWE-20",
+        category="input",
+        file_path=str(sample_py),
+        line_number=1,
+        function_name="f",
+        sink="eval",
+        source_hint="req",
+        code_snippet="x = 1",
+        raw_severity="HIGH",
+        confidence=0.9,
+        description="d1",
+        remediation="r1",
+    )
+    h2 = mi.MantisHypothesis(
+        hypothesis_id="HYP-PROMOTED",
+        rule_id="R2",
+        title="Second",
+        cwe="CWE-78",
+        category="cmd",
+        file_path=str(sample_py),
+        line_number=1,
+        function_name="g",
+        sink="system",
+        source_hint="req",
+        code_snippet="x = 1",
+        raw_severity="MEDIUM",
+        confidence=0.5,
+        description="d2",
+        remediation="r2",
+    )
+
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "0")
+    monkeypatch.setattr(
+        mi,
+        "compute_depth_profile",
+        lambda _d: {"coverage_ratio": 1.0, "allowed_tiers": {"T1"}, "passes": 1, "use_fusion_confirmation": True},
+    )
+    monkeypatch.setattr(mi.MantisHypothesisGenerator, "_scan_file_ast_and_rules", lambda *a, **kw: [h1, h2])
+    fake_adapter = SimpleNamespace(generate_json=lambda **kw: [{"id": "HYP-PROMOTED", "priority_note": "first"}])
+    gen = mi.MantisHypothesisGenerator(model_adapter=fake_adapter)
+    tm = SimpleNamespace(risk_ranked_files=[{"file_path": str(sample_py)}])
+    ordered = gen.generate_hypotheses([str(sample_py)], tm, depth=80)
+    assert [h.hypothesis_id for h in ordered] == ["HYP-PROMOTED", "HYP-LOW"]
+
+
+def test_freshness_watcher_handles_403_without_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine.freshness_watcher import FreshnessWatcher
+
+    watcher = FreshnessWatcher(token="", state_db=tmp_path / "fw403.sqlite3")
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=None: (_ for _ in ()).throw(urllib.error.HTTPError(req.full_url, 403, "Forbidden", None, None)),
+    )
+    try:
+        payload, hit, err = watcher._get_json("/repos/org/priv/commits", max_retries=0)
+        assert payload is None and hit is False and "HTTP 403" in (err or "")
+    finally:
+        watcher.close()

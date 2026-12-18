@@ -286,6 +286,24 @@ def _map_scanner_to_ensemble_engine(scanner: str) -> str:
         return "mantis"
     if "aiscan" in s:
         return "aiscan"
+    if "semanticboundary" in s or "semantic_boundar" in s:
+        return "semantic_boundaries"
+    if "physics_code_field" in s or "physicscodefield" in s:
+        return "physics_code_field"
+    if "graphql_openapi" in s:
+        return "graphql_openapi_authz"
+    if "phi_three" in s:
+        return "phi_three_engine"
+    if "trufflehog" in s:
+        return "trufflehog"
+    if "gitleaks" in s:
+        return "gitleaks"
+    if "trivy" in s:
+        return "trivy"
+    if "replicator" in s:
+        return "replicator_shield"
+    if "z3" in s:
+        return "formal_z3"
     if "raptor" in s or "semgrep" in s:
         return "raptor"
     if "artex" in s:

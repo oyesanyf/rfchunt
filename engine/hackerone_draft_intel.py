@@ -787,17 +787,22 @@ def ollama_triage_and_qa(
                 "'triage_verdict' ('LIKELY_FP'|'ACTIONABLE_NEEDS_POC'|'UNRESOLVED'), "
                 "'ai_slop_detected' (bool), 'qa_issues' (list of short strings), 'rationale' (string)."
             )
+            from engine.ollama_concurrency_guard import should_disable_thinking_for_json
+
+            draft_payload = {
+                "model": selected_model,
+                "stream": False,
+                "format": "json",
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": fenced_prompt[:5000]},
+                ],
+            }
+            if should_disable_thinking_for_json(selected_model):
+                draft_payload["think"] = False
             resp = httpx.post(
                 f"{eff_ep}/api/chat",
-                json={
-                    "model": selected_model,
-                    "stream": False,
-                    "format": "json",
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": fenced_prompt[:5000]},
-                    ],
-                },
+                json=draft_payload,
                 timeout=8.0,
             )
             if resp.status_code != 200:

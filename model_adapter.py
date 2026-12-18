@@ -438,14 +438,19 @@ class ModelFusionAdapter:
 
         payload_orchestrate = {
             "prompt": combined_prompt,
+            "system": system_instruction,
             "task": "code-vulnerability-detection",
             "fusion": bool(self.use_fusion),
             "fusion_models": 2 if self.use_fusion else 1,
             "ollama": True,
+            "slash_commands": False,
+            "format": "json",
             "model": self.active_model,
             "temperature": 0.15,
             "max_tokens": max(int(num_predict), 256),
         }
+        if should_disable_thinking_for_json(self.active_model):
+            payload_orchestrate["think"] = False
         payload_openai = {
             "model": self.active_model,
             "temperature": 0.15,
@@ -695,7 +700,9 @@ class ModelFusionAdapter:
         Dynamically resolves a valid generative model tag to avoid 404 aborts, OOMs, and embedding-model mismatches.
         """
         raw_tags = getattr(self, "available_tags", None) or []
-        generative_tags = [t for t in raw_tags if not self._is_embedding_model(t)]
+        generative_tags = [
+            t for t in raw_tags if not self._is_embedding_model(t) and not is_vision_only_model(t)
+        ]
         if not generative_tags:
             return preferred
 

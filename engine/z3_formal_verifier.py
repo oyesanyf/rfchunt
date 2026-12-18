@@ -1439,21 +1439,30 @@ def translate_target_to_formal_model(
                 expect_json=True,
             )
         elif resolution.backend == "ollama":
-            candidates = list(dict.fromkeys([resolution.model, *resolution.available_models]))
+            from engine.ollama_concurrency_guard import is_vision_only_model, should_disable_thinking_for_json
+
+            candidates = [
+                m
+                for m in dict.fromkeys([resolution.model, *resolution.available_models])
+                if m and not is_vision_only_model(m)
+            ]
             for cand_model in candidates[:3]:
                 try:
+                    z3_payload: dict[str, Any] = {
+                        "model": cand_model,
+                        "stream": False,
+                        "format": "json",
+                        "options": {"temperature": 0.1},
+                        "messages": [
+                            {"role": "system", "content": _F4_SYSTEM_PROMPT},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    }
+                    if should_disable_thinking_for_json(cand_model):
+                        z3_payload["think"] = False
                     resp = httpx.post(
                         f"{resolution.endpoint.rstrip('/')}/api/chat",
-                        json={
-                            "model": cand_model,
-                            "stream": False,
-                            "format": "json",
-                            "options": {"temperature": 0.1},
-                            "messages": [
-                                {"role": "system", "content": _F4_SYSTEM_PROMPT},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                        },
+                        json=z3_payload,
                         timeout=request_timeout_sec,
                     )
                     resp.raise_for_status()

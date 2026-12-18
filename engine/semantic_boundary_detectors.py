@@ -2789,9 +2789,10 @@ def _scan_structural_taint_and_oauth(
                 )
                 _has_next_char_sep = bool(
                     re.search(
-                        rf"(?:[/\\].*\.test\([^)]*(?:slice|substring)\(\s*{_bv}\.length\s*\)"
-                        rf"|(?:charAt|at)\(\s*{_bv}\.length\s*\)\s*===?\s*['\"][/\\]['\"]"
-                        rf"|\[\s*{_bv}\.length\s*\]\s*===?\s*['\"][/\\]['\"])",
+                        rf"(?:/\^(?:\\/|\\\\|\[(?:\\/|\\\\|/){{1,4}}\])[^/]*/[a-z]*\.test\([^)]*(?:slice|substring)\(\s*{_bv}\.length\s*\)"
+                        rf"|(?:slice|substring)\(\s*{_bv}\.length\s*\)\.startsWith\(\s*(?:['\"][/\\]['\"]|path\.(?:posix\.|win32\.)?sep)\s*\)"
+                        rf"|(?:charAt|at)\(\s*{_bv}\.length\s*\)\s*===?\s*(?:['\"][/\\]['\"]|path\.(?:posix\.|win32\.)?sep)"
+                        rf"|\[\s*{_bv}\.length\s*\]\s*===?\s*(?:['\"][/\\]['\"]|path\.(?:posix\.|win32\.)?sep))",
                         blk,
                     )
                 )

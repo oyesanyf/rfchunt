@@ -612,11 +612,12 @@ class FreshnessWatcher:
                 if exc.code == 304:
                     _, cached_payload = self.store.get_cached_response(url)
                     return cached_payload, True, None
+                exc_hdrs = exc.headers or {}
                 is_rate_limit = exc.code == 429 or (
                     exc.code == 403
                     and (
-                        exc.headers.get("Retry-After") is not None
-                        or str(exc.headers.get("X-RateLimit-Remaining") or "").strip() == "0"
+                        exc_hdrs.get("Retry-After") is not None
+                        or str(exc_hdrs.get("X-RateLimit-Remaining") or "").strip() == "0"
                     )
                 )
                 if is_rate_limit and attempt + 1 < attempts:
@@ -1211,6 +1212,8 @@ class AsyncFreshnessPoller:
         self.max_concurrency = max(1, int(max_concurrency))
         self._now_override = now_utc
         self.store = FreshnessStateStore(state_db)
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limited_until: float = 0.0
 
     def _now(self) -> datetime:
         return self._now_override or datetime.now(UTC)
@@ -1235,6 +1238,36 @@ class AsyncFreshnessPoller:
         except Exception:  # noqa: BLE001, S110
             pass
 
+    def _record_async_rate_limit(self, status_code: int, resp_headers: Any) -> bool:
+        code = int(status_code)
+        hdrs = resp_headers if hasattr(resp_headers, "get") else {}
+        is_rl = code == 429 or (
+            code == 403
+            and (
+                hdrs.get("Retry-After") is not None
+                or hdrs.get("retry-after") is not None
+                or str(hdrs.get("X-RateLimit-Remaining") or hdrs.get("x-ratelimit-remaining") or "").strip() == "0"
+            )
+        )
+        if not is_rl:
+            return False
+        cooldown_s = 60.0
+        ra_raw = hdrs.get("Retry-After") if hdrs.get("Retry-After") is not None else hdrs.get("retry-after")
+        reset_raw = hdrs.get("X-RateLimit-Reset") if hdrs.get("X-RateLimit-Reset") is not None else hdrs.get("x-ratelimit-reset")
+        if ra_raw is not None:
+            try:
+                cooldown_s = max(15.0, min(300.0, float(ra_raw)))
+            except (TypeError, ValueError):
+                pass
+        elif reset_raw is not None:
+            try:
+                cooldown_s = max(15.0, min(300.0, float(reset_raw) - time.time()))
+            except (TypeError, ValueError):
+                pass
+        with self._rate_limit_lock:
+            self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + cooldown_s)
+        return True
+
     async def _get_json_async(
         self,
         path: str,
@@ -1243,6 +1276,13 @@ class AsyncFreshnessPoller:
         http_get: Callable[..., Any] | None = None,
     ) -> tuple[Any | None, bool, str | None]:
         url = f"{self.api_base}{path}"
+        with self._rate_limit_lock:
+            rl_until = self._rate_limited_until
+        if rl_until > 0.0 and time.monotonic() < rl_until:
+            _, cached_payload = await asyncio.to_thread(self.store.get_cached_response, url)
+            if cached_payload is not None:
+                return cached_payload, True, None
+            return None, False, f"skipped:rate_limited on {path}"
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "RFCHunt-AsyncFreshnessPoller/1.0",
@@ -1265,6 +1305,10 @@ class AsyncFreshnessPoller:
                 if int(status_code) == 304:
                     return None, True, None
                 if int(status_code) >= 400:
+                    if self._record_async_rate_limit(status_code, resp_headers):
+                        _, cached_payload = await asyncio.to_thread(self.store.get_cached_response, url)
+                        if cached_payload is not None:
+                            return cached_payload, True, None
                     return None, False, f"HTTP {status_code} on {path}"
                 resp_etag = None
                 if isinstance(resp_headers, dict):
@@ -1283,6 +1327,10 @@ class AsyncFreshnessPoller:
             if resp.status_code == 304:
                 return None, True, None
             if resp.status_code >= 400:
+                if self._record_async_rate_limit(resp.status_code, resp.headers):
+                    _, cached_payload = await asyncio.to_thread(self.store.get_cached_response, url)
+                    if cached_payload is not None:
+                        return cached_payload, True, None
                 return None, False, f"HTTP {resp.status_code} on {path}"
             etag = resp.headers.get("ETag")
             if etag:

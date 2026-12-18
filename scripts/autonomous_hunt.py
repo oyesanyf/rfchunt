@@ -485,6 +485,7 @@ def build_process_env(
         env["RFCHUNT_LLM_MODEL"] = clean_model
         env["LOCAL_MODEL"] = clean_model
         env["RFCHUNT_OLLAMA_MODEL"] = clean_model
+    if "RFCHUNT_DISABLE_FUSION" not in env or "USE_MODEL_FUSION" not in env:
         free_vram_mb = 0.0
         try:
             from ollama_manager import get_runtime_system_resources
@@ -531,6 +532,12 @@ def run_step(
         heartbeat_sec = 30.0
 
     proc: subprocess.Popen[str] | None = None
+    out_buf: deque[str] = deque()
+    err_buf: deque[str] = deque()
+    buf_lock = threading.Lock()
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
+    cmd_is_json = "--json" in cmd
     try:
         if emit_progress:
             _emit_progress(f"-> starting {label} (timeout={int(eff_timeout)}s)")
@@ -548,9 +555,6 @@ def run_step(
             creationflags=win_flags,
         )
         if emit_progress:
-            out_buf: deque[str] = deque()
-            err_buf: deque[str] = deque()
-            buf_lock = threading.Lock()
             out_len = [0]
             err_len = [0]
             last_child_log = [0.0]
@@ -566,7 +570,7 @@ def run_step(
                             while total_ref[0] > 8192 and len(buf) > 1:
                                 dropped = buf.popleft()
                                 total_ref[0] -= len(dropped)
-                        if is_err:
+                        if is_err or not cmd_is_json:
                             stripped = line.strip()
                             if stripped and (
                                 stripped.startswith(_CHILD_PROGRESS_PREFIXES)
@@ -632,11 +636,26 @@ def run_step(
                     proc.wait(timeout=2.0)
                 except Exception:  # noqa: BLE001
                     pass
+                for _pipe in (proc.stdout, proc.stderr):
+                    if _pipe is not None:
+                        try:
+                            _pipe.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                if t_out is not None:
+                    t_out.join(timeout=0.5)
+                if t_err is not None:
+                    t_err.join(timeout=0.5)
             else:
                 try:
                     proc.communicate(timeout=2.0)
                 except Exception:  # noqa: BLE001
                     pass
+        with buf_lock:
+            cap_out = _tail_join(out_buf, 2000)
+            cap_err = _tail_join(err_buf, 1600)
+        to_note = f"Timed out after {timeout_sec}s (tree_killed={killed_tree}): {exc}"
+        merged_err = f"{cap_err}\n{to_note}".strip() if cap_err else to_note
         dur = round(time.monotonic() - started, 2)
         _emit_progress(f"<- {label} timeout (rc=124, {dur}s, tree_killed={killed_tree})", enabled=emit_progress)
         return {
@@ -645,8 +664,8 @@ def run_step(
             "exit_code": 124,
             "duration_sec": dur,
             "command": list(cmd),
-            "stdout_tail": "",
-            "stderr_tail": f"Timed out after {timeout_sec}s (tree_killed={killed_tree}): {exc}",
+            "stdout_tail": cap_out,
+            "stderr_tail": merged_err[-2000:],
         }
     except OSError as exc:
         dur = round(time.monotonic() - started, 2)
@@ -1485,6 +1504,168 @@ def check_program_eligibility(
         return True, f"eligibility_db_unavailable:{exc}"
 
 
+def _blackboard_has_recoverable_intents(bb_path: str | Path) -> bool:
+    """Returns True only if `bb_path` exists and holds PENDING/IN_PROGRESS intents."""
+    import sqlite3
+
+    p = Path(str(bb_path))
+    if not p.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM intents WHERE status IN ('PENDING', 'IN_PROGRESS') LIMIT 1"
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def _is_budget_exhausted_empty_ensemble(report_path: Path) -> bool:
+    """Returns True when an ensemble report produced 0 clusters due to budget exhaustion."""
+    if not report_path.is_file():
+        return False
+    try:
+        raw = report_path.read_text(encoding="utf-8", errors="replace")
+        if "budget_exhausted_partial" not in raw:
+            return False
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return False
+        total_clusters = int(doc.get("total_clusters") if doc.get("total_clusters") is not None else len(doc.get("clusters") or []))
+        return total_clusters == 0
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+
+def _run_stage3_poe_escalation(
+    target_out_dir: Path,
+    *,
+    target_dir: Path,
+    env: Mapping[str, str],
+    max_candidates: int = 6,
+    time_budget_sec: float = 30.0,
+) -> dict[str, Any]:
+    """Bounded offline-safe PoE escalation for HIGH/CRITICAL corroborated static leads."""
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    try:
+        from engine.local_triage_drafter import (
+            is_low_signal_workflow_hygiene_rule,
+            is_production_code_path,
+        )
+    except Exception:  # noqa: BLE001
+        is_low_signal_workflow_hygiene_rule = lambda _r: False  # noqa: E731
+        is_production_code_path = lambda _p: True  # noqa: E731
+
+    for src_path in (
+        target_out_dir / "ensemble_audit" / "ensemble_report.json",
+        target_out_dir / "fast_ooda" / "fast_ooda_report.json",
+    ):
+        if not src_path.is_file():
+            continue
+        try:
+            doc = json.loads(src_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        for key in ("clusters", "findings", "facts"):
+            arr = doc.get(key)
+            if not isinstance(arr, list):
+                continue
+            for item in arr:
+                if not isinstance(item, dict):
+                    continue
+                sev = str(item.get("severity") or "").strip().upper()
+                if sev not in ("HIGH", "CRITICAL"):
+                    continue
+                if bool(item.get("non_production_noise", False)) or bool(item.get("false_positive", False)):
+                    continue
+                ep = str(item.get("epistemic_status") or "").strip().upper()
+                if ep in ("PROVEN_RUNTIME", "REFUTED") or bool(item.get("poc_verified_runtime", False)):
+                    continue
+                tm = item.get("threat_model")
+                if isinstance(tm, Mapping) and tm.get("passed") is False:
+                    continue
+                fp = str(item.get("file_path") or item.get("file") or "").strip().replace("\\", "/")
+                if not fp or not is_production_code_path(fp):
+                    continue
+                members = item.get("member_findings") if isinstance(item.get("member_findings"), list) else []
+                first_rule = next(
+                    (str(m.get("rule_id") or "").strip() for m in members if isinstance(m, dict) and m.get("rule_id")),
+                    "",
+                )
+                rid = str(item.get("rule_id") or first_rule or "").strip()
+                if rid and is_low_signal_workflow_hygiene_rule(rid):
+                    continue
+                ln = int(item.get("line") or item.get("line_number") or 1)
+                cwe = str(item.get("cwe") or item.get("cwe_family") or "").strip().upper()
+                dedup_k = f"{fp.lower()}|{ln}|{rid.lower() or cwe}"
+                if dedup_k in seen:
+                    continue
+                seen.add(dedup_k)
+                cand = dict(item)
+                cand["file_path"] = fp
+                cand["line"] = ln
+                cand.setdefault("line_number", ln)
+                if rid:
+                    cand["rule_id"] = rid
+                if cwe:
+                    cand.setdefault("cwe", cwe)
+                candidates.append(cand)
+                if len(candidates) >= max_candidates * 2:
+                    break
+
+    if not candidates:
+        return {"status": "no_candidates", "evaluated_count": 0, "promoted_runtime_count": 0, "refuted_fp_count": 0}
+
+    _emit_progress(
+        f"-> stage3.25 PoE escalation on {min(len(candidates), max_candidates)}/{len(candidates)} candidate(s) (budget={int(time_budget_sec)}s)",
+        enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
+    )
+    try:
+        from engine.fast_poe_escalator import escalate_candidates_fast
+
+        poe_rep = escalate_candidates_fast(
+            candidates,
+            repo_path=str(target_dir),
+            scan_profile="hackerone",
+            max_candidates=max_candidates,
+            max_workers=1,
+            time_budget_sec=time_budget_sec,
+            min_free_ram_gb=1.5,
+        )
+        promoted: list[dict[str, Any]] = []
+        for cand in candidates:
+            ep = str(cand.get("epistemic_status") or "").strip().upper()
+            if ep == "PROVEN_RUNTIME" and bool(cand.get("poc_verified_runtime", False)):
+                rec = dict(cand)
+                rec["poc_verified"] = True
+                promoted.append(rec)
+        if promoted:
+            out_file = target_out_dir / "poe_escalated_findings.json"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(
+                json.dumps({"verified_findings": promoted}, indent=2, default=str),
+                encoding="utf-8",
+            )
+        rep_dict = poe_rep.to_dict() if hasattr(poe_rep, "to_dict") else dict(poe_rep)
+        rep_dict.setdefault("persisted_promoted_count", len(promoted))
+        return rep_dict
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "warning",
+            "warning": str(exc)[:300],
+            "evaluated_count": 0,
+            "promoted_runtime_count": 0,
+            "refuted_fp_count": 0,
+        }
+
+
 def extract_verified_findings_from_cycle(target_out_dir: Path) -> list[dict[str, Any]]:
     """
     Collects verified, PoC-backed or corroborated findings from `fast_ooda_report.json`,
@@ -1497,16 +1678,27 @@ def extract_verified_findings_from_cycle(target_out_dir: Path) -> list[dict[str,
     def _add_candidate(item: dict[str, Any]) -> None:
         if not isinstance(item, dict):
             return
+        ep_status = str(item.get("epistemic_status") or "").strip().upper()
+        if ep_status == "REFUTED" or bool(item.get("false_positive", False)):
+            return
         disp = str(item.get("disposition") or "").upper()
         lane = str(item.get("evidence_lane") or "").upper()
-        poc_ok = bool(item.get("poc_verified", False))
+        rt_ok = bool(item.get("poc_verified_runtime", False) or item.get("runtime_poe_verified", False))
+        poc_ok = bool(item.get("poc_verified", False) or rt_ok)
         confirmed = bool(item.get("confirmed", False))
         poe_lvl = int(item.get("poe_level", 0) or 0)
-        if not (poc_ok or confirmed or disp in ("CONFIRMED", "LIKELY_VALID") or lane in ("LANE_1_POC", "LANE_2_CORROBORATED") or poe_lvl >= 2):
+        if not (
+            poc_ok
+            or confirmed
+            or ep_status == "PROVEN_RUNTIME"
+            or disp in ("CONFIRMED", "LIKELY_VALID")
+            or lane in ("LANE_1_POC", "LANE_2_CORROBORATED", "VERIFIED_EXPLOIT")
+            or poe_lvl >= 2
+        ):
             return
         fp = str(item.get("file_path") or item.get("file") or "")
-        ln = int(item.get("line") or 1)
-        rid = str(item.get("rule_id") or item.get("cwe") or item.get("title") or "finding")
+        ln = int(item.get("line") or item.get("line_number") or 1)
+        rid = str(item.get("rule_id") or item.get("cwe") or item.get("cwe_family") or item.get("title") or "finding")
         dedup_k = f"{fp}:{ln}:{rid}".lower()
         if dedup_k in seen_keys:
             return
@@ -1517,9 +1709,13 @@ def extract_verified_findings_from_cycle(target_out_dir: Path) -> list[dict[str,
         norm.setdefault("line", ln)
         norm.setdefault("rule_id", rid)
         norm.setdefault("severity", str(item.get("severity") or "MEDIUM").upper())
-        if poc_ok and not norm.get("evidence_lane"):
-            norm["evidence_lane"] = "LANE_1_POC"
+        if poc_ok:
+            norm["poc_verified"] = True
+            if rt_ok:
+                norm["poc_verified_runtime"] = True
             norm["poe_level"] = max(poe_lvl, 3)
+            if not norm.get("evidence_lane"):
+                norm["evidence_lane"] = "LANE_1_POC"
         elif not norm.get("evidence_lane"):
             norm["evidence_lane"] = "LANE_2_CORROBORATED"
             norm["poe_level"] = max(poe_lvl, 2)
@@ -1528,7 +1724,11 @@ def extract_verified_findings_from_cycle(target_out_dir: Path) -> list[dict[str,
     if not target_out_dir.is_dir():
         return collected
 
-    for json_path in sorted(target_out_dir.rglob("*.json")):
+    json_paths = sorted(
+        target_out_dir.rglob("*.json"),
+        key=lambda p: (0 if p.name == "poe_escalated_findings.json" else 1, str(p)),
+    )
+    for json_path in json_paths:
         if json_path.name in ("summary.json", "latest_summary.json", "submission_ledger.json"):
             continue
         try:
@@ -2101,6 +2301,10 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
                 continue
+            _emit_progress(
+                f"-> syncing {item['repo']} ({item['program']})",
+                enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
+            )
             repo_dir, sync_res = sync_watchlist_repo(item["repo"], repos_cache, env=env, dry_run=args.dry_run)
             steps.append(sync_res)
             if repo_dir is not None and repo_dir.resolve() not in seen_target_paths:
@@ -2255,6 +2459,8 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
 
         t_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{idx}_{prog}_{target_dir.name}")[:64]
         t_out = cycle_dir / t_slug
+        target_bb = blackboard_db if getattr(args, "blackboard_db", None) else str(t_out / "blackboard.sqlite3")
+        ooda_should_resume = (not args.dry_run) and _blackboard_has_recoverable_intents(target_bb)
 
         # Stage 2: Fast 3-Stage OODA Funnel (Loop 3 + Loop 4 Auto-PoC Gate)
         ooda_cmd = [
@@ -2266,14 +2472,15 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "--program",
             prog,
             "--blackboard-db",
-            blackboard_db,
-            "--resume",
+            target_bb,
             "--signal-score",
             str(args.signal_score),
             "--out",
             str(t_out / "fast_ooda"),
             "--json",
         ]
+        if ooda_should_resume:
+            ooda_cmd.append("--resume")
         if args.cpu_workers:
             ooda_cmd.extend(["--cpu-workers", str(args.cpu_workers)])
         if args.eligibility_db:
@@ -2323,7 +2530,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 "--freshness-hours",
                 str(args.freshness_hours),
                 "--blackboard-db",
-                blackboard_db,
+                target_bb,
                 "--resume",
                 "--out",
                 str(ens_out_dir),
@@ -2446,6 +2653,16 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "swarm_parallel": swarm_enabled,
         }
 
+        # Stage 3.25: Bounded Fast Behavioral PoE Escalation (offline-safe, non-destructive)
+        # Promotes corroborated static HIGH/CRITICAL production-code leads to PROVEN_RUNTIME
+        # when genuinely reproducible so Stage 3.5 / 3.6 can draft them under strict R3 HITL gates.
+        if not args.dry_run and not args.embedded and not bool(getattr(args, "no_poe_escalation", False)):
+            t_res["poe_escalation"] = _run_stage3_poe_escalation(
+                t_out,
+                target_dir=target_dir,
+                env=env,
+            )
+
         # Stage 3.5: Auto-Port verified findings into QA-checked, secret/PHI-redacted HackerOne drafts
         # Uses shared persistent `submission_ledger.json` + SQLite `HuntDedupDB` to prevent duplicate drafts!
         ported_count = 0
@@ -2527,13 +2744,15 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     for st in local_steps
                 )
                 if not step_failed:
+                    ens_report_path = t_out / "ensemble_audit" / "ensemble_report.json"
+                    rec_status = "partial" if _is_budget_exhausted_empty_ensemble(ens_report_path) else "completed"
                     dedup_db.record_processed_target(
                         prog,
                         target_dir,
                         repo_slug=repo_slug_hint,
                         commit_sha=(cur_sha or None),
                         content_digest=(cur_digest or None),
-                        status="completed",
+                        status=rec_status,
                         findings_count=verified_count,
                         drafts_created=ported_count,
                         cycle_id=cycle_id,

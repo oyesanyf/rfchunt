@@ -381,6 +381,8 @@ def extract_local_triage_candidates(
                 continue
             if bool(item.get("non_production_noise", False)):
                 continue
+            if bool(item.get("false_positive", False)) or str(item.get("epistemic_status") or "").strip().upper() == "REFUTED":
+                continue
             tm = item.get("threat_model")
             if isinstance(tm, Mapping) and tm.get("passed") is False:
                 continue
