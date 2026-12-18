@@ -6043,6 +6043,114 @@ class HackerOneComputerUsePorter:
         page_links: List[str] = []
         logged_in = False
 
+        target_host = (urllib.parse.urlparse(validated_url).hostname or "").lower()
+
+        def _is_page_closed(p_obj: Any) -> bool:
+            if p_obj is None:
+                return True
+            is_closed_fn = getattr(p_obj, "is_closed", None)
+            if callable(is_closed_fn):
+                try:
+                    return bool(is_closed_fn())
+                except Exception:
+                    return True
+            return False
+
+        def _page_matches_target_host(p_obj: Any) -> bool:
+            try:
+                raw_u = str(getattr(p_obj, "url", "") or "")
+                parsed = urllib.parse.urlparse(raw_u)
+            except Exception:
+                return False
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or not host:
+                return False
+            if platform == "hackerone":
+                return host in HACKERONE_ALLOWED_HOSTS
+            return host == target_host
+
+        def _check_auth_state(target_page: Any) -> Tuple[bool, Dict[str, Any]]:
+            if _is_page_closed(target_page):
+                return False, {}
+            try:
+                cur_url = (getattr(target_page, "url", "") or "").lower()
+            except Exception:
+                return False, {}
+            body_low = ""
+            try:
+                body_low = (target_page.inner_text("body") or "")[:3000].lower()
+            except Exception:
+                body_low = ""
+            if any(
+                gate in cur_url
+                for gate in ("/users/sign_in", "/login", "/signin", "/auth/login")
+            ) or any(
+                gate in body_low
+                for gate in (
+                    "verify you are human",
+                    "just a moment",
+                    "two-factor authentication",
+                    "sign in to hackerone",
+                )
+            ):
+                return False, {}
+            if platform == "hackerone":
+                try:
+                    cu = target_page.evaluate(
+                        """async () => {
+                            const csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+                            try {
+                                const gr = await fetch('/graphql', {
+                                    method: 'POST',
+                                    credentials: 'same-origin',
+                                    headers: {
+                                        'content-type': 'application/json',
+                                        ...(csrf ? {'x-csrf-token': csrf} : {}),
+                                    },
+                                    body: JSON.stringify({query: '{ me { id username signal impact reputation } }'}),
+                                });
+                                if (gr.ok) {
+                                    const gj = await gr.json();
+                                    const me = gj?.data?.me;
+                                    if (me && (me.username || me.id)) return me;
+                                }
+                            } catch (e) {}
+                            try {
+                                const br = await fetch('/bugs.json?subject=user&limit=1', {credentials: 'same-origin'});
+                                if (br.ok) {
+                                    const bj = await br.json();
+                                    if (bj && typeof bj === 'object' && ('reports' in bj || 'count' in bj)) {
+                                        return {username: 'authenticated_hackerone_session'};
+                                    }
+                                }
+                            } catch (e) {}
+                            try {
+                                const r = await fetch('/current_user.json', {credentials: 'same-origin'});
+                                if (r.ok) {
+                                    const d = await r.json();
+                                    if (d && (d.username || d.id)) return d;
+                                }
+                            } catch (e) {}
+                            const hasInbox = !!document.querySelector('a[href="/bugs"], a[href="/inbox"], [data-testid="topbar-inbox"]');
+                            const hasSignIn = !!document.querySelector('a[href="/users/sign_in"], a[href*="/users/sign_in"]');
+                            if (hasInbox && !hasSignIn) {
+                                return {username: 'authenticated_hackerone_session'};
+                            }
+                            return null;
+                        }"""
+                    )
+                    if isinstance(cu, dict) and (cu.get("username") or cu.get("id")):
+                        return True, cu
+                except Exception:
+                    pass
+                return False, {}
+            # Non-HackerOne official bounty portals (Bugcrowd / Immunefi / Intigriti)
+            return True, {"username": "authenticated_session"}
+
+        reused_existing_session = False
+        created_page = False
+        auth_page = None
+
         with sync_playwright() as p:
             browser = None
             context = None
@@ -6051,7 +6159,6 @@ class HackerOneComputerUsePorter:
                 if cdp_reachable:
                     browser = p.chromium.connect_over_cdp(eff_cdp)
                     context = browser.contexts[0] if browser.contexts else browser.new_context()
-                    page = context.new_page()
                 else:
                     p_dir = Path(eff_profile)
                     p_dir.mkdir(parents=True, exist_ok=True)
@@ -6077,104 +6184,78 @@ class HackerOneComputerUsePorter:
                             )
                         else:
                             raise
-                    page = context.new_page()
 
-                page.goto(validated_url, wait_until="domcontentloaded", timeout=45_000)
-                page.wait_for_timeout(1200)
-
-                print(
-                    f"\n[RFCHunt --hunt] Browser opened at: {validated_url}\n"
-                    f"  -> Please complete sign-in, 2FA, and any human verification directly in the browser.\n"
-                    f"  -> Auto-Submit: FORBIDDEN | CAPTCHA Bypass: FORBIDDEN | Timeout: {int(eff_timeout)}s\n",
-                    flush=True,
-                )
-
-                if wait_for_human_fn is not None:
-                    wait_for_human_fn(
-                        f"Complete login on {validated_url} in the browser window, then press ENTER to begin hunting: "
-                    )
-
-                def _check_auth_state() -> Tuple[bool, Dict[str, Any]]:
-                    cur_url = (page.url or "").lower()
-                    body_low = ""
-                    try:
-                        body_low = (page.inner_text("body") or "")[:3000].lower()
-                    except Exception:
-                        body_low = ""
-                    if any(
-                        gate in cur_url
-                        for gate in ("/users/sign_in", "/login", "/signin", "/auth/login")
-                    ) or any(
-                        gate in body_low
-                        for gate in (
-                            "verify you are human",
-                            "just a moment",
-                            "two-factor authentication",
-                            "sign in to hackerone",
-                        )
-                    ):
-                        return False, {}
-                    if platform == "hackerone":
-                        try:
-                            cu = page.evaluate(
-                                """async () => {
-                                    const csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
-                                    try {
-                                        const gr = await fetch('/graphql', {
-                                            method: 'POST',
-                                            credentials: 'same-origin',
-                                            headers: {
-                                                'content-type': 'application/json',
-                                                ...(csrf ? {'x-csrf-token': csrf} : {}),
-                                            },
-                                            body: JSON.stringify({query: '{ me { id username signal impact reputation } }'}),
-                                        });
-                                        if (gr.ok) {
-                                            const gj = await gr.json();
-                                            const me = gj?.data?.me;
-                                            if (me && (me.username || me.id)) return me;
-                                        }
-                                    } catch (e) {}
-                                    try {
-                                        const br = await fetch('/bugs.json?subject=user&limit=1', {credentials: 'same-origin'});
-                                        if (br.ok) {
-                                            const bj = await br.json();
-                                            if (bj && typeof bj === 'object' && ('reports' in bj || 'count' in bj)) {
-                                                return {username: 'authenticated_hackerone_session'};
-                                            }
-                                        }
-                                    } catch (e) {}
-                                    try {
-                                        const r = await fetch('/current_user.json', {credentials: 'same-origin'});
-                                        if (r.ok) {
-                                            const d = await r.json();
-                                            if (d && (d.username || d.id)) return d;
-                                        }
-                                    } catch (e) {}
-                                    const hasInbox = !!document.querySelector('a[href="/bugs"], a[href="/inbox"], [data-testid="topbar-inbox"]');
-                                    const hasSignIn = !!document.querySelector('a[href="/users/sign_in"], a[href*="/users/sign_in"]');
-                                    if (hasInbox && !hasSignIn) {
-                                        return {username: 'authenticated_hackerone_session'};
-                                    }
-                                    return null;
-                                }"""
+                # Step A: Check existing CDP tabs for an authenticated session before opening a tab or prompting
+                if cdp_reachable and context is not None:
+                    existing_pages = list(getattr(context, "pages", None) or [])
+                    matching_pages = [cp for cp in existing_pages if _page_matches_target_host(cp)]
+                    ordered_pages = [
+                        cp
+                        for cp in matching_pages
+                        if (getattr(cp, "url", "") or "").rstrip("/") == validated_url.rstrip("/")
+                    ] + [
+                        cp
+                        for cp in matching_pages
+                        if (getattr(cp, "url", "") or "").rstrip("/") != validated_url.rstrip("/")
+                    ]
+                    for cand_page in ordered_pages:
+                        if _is_page_closed(cand_page):
+                            continue
+                        ok, cu = _check_auth_state(cand_page)
+                        if ok:
+                            logged_in = True
+                            current_user = cu
+                            reused_existing_session = True
+                            auth_page = cand_page
+                            print(
+                                f"\n[RFCHunt --hunt] Reusing existing authenticated {platform} session "
+                                f"(user={cu.get('username') or cu.get('id') or 'authenticated'}) "
+                                f"via {connection_mode} — skipping login prompt.\n",
+                                flush=True,
                             )
-                            if isinstance(cu, dict) and (cu.get("username") or cu.get("id")):
-                                return True, cu
-                        except Exception:
-                            pass
-                        return False, {}
-                    # Non-HackerOne official bounty portals (Bugcrowd / Immunefi / Intigriti)
-                    return True, {"username": "authenticated_session"}
+                            break
 
-                deadline = time.monotonic() + eff_timeout
-                while time.monotonic() < deadline:
-                    logged_in, current_user = _check_auth_state()
+                # Step B: If not yet logged in, open a tab & check session BEFORE printing login prompt
+                if not logged_in:
+                    page = context.new_page()
+                    created_page = True
+                    page.goto(validated_url, wait_until="domcontentloaded", timeout=45_000)
+                    page.wait_for_timeout(1200)
+
+                    logged_in, current_user = _check_auth_state(page)
                     if logged_in:
-                        break
-                    if wait_for_human_fn is not None:
-                        break
-                    time.sleep(2.0)
+                        reused_existing_session = True
+                        auth_page = page
+                        print(
+                            f"\n[RFCHunt --hunt] Reusing existing authenticated {platform} session "
+                            f"(user={current_user.get('username') or current_user.get('id') or 'authenticated'}) "
+                            f"at {validated_url} ({connection_mode}) — skipping login prompt.\n",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"\n[RFCHunt --hunt] Browser opened at: {validated_url}\n"
+                            f"  -> Please complete sign-in, 2FA, and any human verification directly in the browser.\n"
+                            f"  -> Auto-Submit: FORBIDDEN | CAPTCHA Bypass: FORBIDDEN | Timeout: {int(eff_timeout)}s\n",
+                            flush=True,
+                        )
+
+                        if wait_for_human_fn is not None:
+                            wait_for_human_fn(
+                                f"Complete login on {validated_url} in the browser window, then press ENTER to begin hunting: "
+                            )
+
+                        deadline = time.monotonic() + eff_timeout
+                        while time.monotonic() < deadline:
+                            logged_in, current_user = _check_auth_state(page)
+                            if logged_in:
+                                break
+                            if wait_for_human_fn is not None:
+                                break
+                            time.sleep(2.0)
+
+                        if logged_in:
+                            auth_page = page
 
                 if not logged_in:
                     return {
@@ -6183,6 +6264,7 @@ class HackerOneComputerUsePorter:
                         "dry_run": False,
                         "browser_launched": True,
                         "connection_mode": connection_mode,
+                        "session_reused": False,
                         "authenticated_user": "",
                         "signal_score": None,
                         "cooldown_status": "AUTH_REQUIRED",
@@ -6200,9 +6282,10 @@ class HackerOneComputerUsePorter:
                     }
 
                 # Phase 2: Read-only authenticated inbox, cooldown (`can_submit_draft?`) & Signal sync
+                api_page = auth_page if (auth_page is not None and not _is_page_closed(auth_page)) else page
                 if platform == "hackerone":
                     try:
-                        pr_data = page.evaluate(
+                        pr_data = api_page.evaluate(
                             f"""async () => {{
                                 try {{
                                     const r = await fetch('/reports/{int(probe_report_id)}.json', {{credentials: 'same-origin'}});
@@ -6217,7 +6300,7 @@ class HackerOneComputerUsePorter:
                         probe_report = {}
 
                     try:
-                        bugs_data = page.evaluate(
+                        bugs_data = api_page.evaluate(
                             """async () => {
                                 const all = [];
                                 const seen = new Set();
@@ -6272,6 +6355,17 @@ class HackerOneComputerUsePorter:
                         live_reports = []
 
                 # Phase 3: Discover unlocked programs, scopes, and in-scope GitHub repositories
+                if page is None:
+                    if (
+                        auth_page is not None
+                        and not _is_page_closed(auth_page)
+                        and (getattr(auth_page, "url", "") or "").rstrip("/") == validated_url.rstrip("/")
+                    ):
+                        page = auth_page
+                        created_page = False
+                    else:
+                        page = context.new_page()
+                        created_page = True
                 if (page.url or "").rstrip("/") != validated_url.rstrip("/"):
                     try:
                         page.goto(validated_url, wait_until="domcontentloaded", timeout=30_000)
@@ -6375,6 +6469,12 @@ class HackerOneComputerUsePorter:
                         }
                     )
             finally:
+                # Close temporary scrape tab if we created one over CDP without replacing the user's auth tab
+                if cdp_reachable and created_page and logged_in and page is not None and page is not auth_page:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
                 # Close temporary context cleanly when done? Keep persistent profile flushed on disk.
                 if not cdp_reachable and context is not None:
                     try:
@@ -6407,6 +6507,7 @@ class HackerOneComputerUsePorter:
             "dry_run": False,
             "browser_launched": True,
             "connection_mode": connection_mode,
+            "session_reused": reused_existing_session,
         }
 
 
