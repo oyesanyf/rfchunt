@@ -134,11 +134,31 @@ def _apply_runtime_promotion(
     finding["poe_level"] = eff_poe
     finding["poc_verified_runtime"] = True
     finding["runtime_poe_verified"] = True
+    finding["has_independent_runtime_oracle"] = True
     finding["poe_verification_status"] = "verified"
     finding["verification_mode"] = eff_mode
+    _static_backends = {
+        "",
+        "none",
+        "static_local_check",
+        "ast",
+        "python_ast",
+        "structural_ast",
+        "regex",
+        "semgrep",
+        "bandit",
+        "z3_static_only",
+        "z3",
+        "static_formal",
+    }
     cur_backend = str(finding.get("verification_backend") or "").strip().lower()
-    if cur_backend in {"", "static_local_check", "ast", "regex", "semgrep", "bandit", "z3_static_only", "none"}:
-        finding["verification_backend"] = eff_mode
+    eff_backend = (
+        eff_mode
+        if eff_mode.strip().lower() not in _static_backends
+        else (oracle_id if oracle_id and oracle_id.strip().lower() not in _static_backends else eff_mode)
+    )
+    if cur_backend in _static_backends and eff_backend and eff_backend.strip().lower() not in _static_backends:
+        finding["verification_backend"] = eff_backend
     finding["reproduction_tier"] = (
         "TIER_3_CONTAINER_POE"
         if "docker" in eff_mode.lower()
@@ -1042,7 +1062,12 @@ def escalate_candidates_fast(
                 p_fp = bool(getattr(p_res, "false_positive", False))
                 p_status = str(getattr(p_res, "status", "") or "").strip().lower()
                 p_mode = str(getattr(p_res, "verification_mode", "") or "local_isolated_sandbox")
-                p_ev = str(getattr(p_res, "evidence", "") or "")
+                p_ev = str(
+                    getattr(p_res, "transcript", "")
+                    or getattr(p_res, "stdout", "")
+                    or getattr(p_res, "evidence", "")
+                    or ""
+                )
                 oracle_id = (
                     "runtime_poe_local_sandbox"
                     if p_mode.lower() == "local_isolated_sandbox"
@@ -1097,7 +1122,12 @@ def escalate_candidates_fast(
                         cand,
                         oracle_id=str(b_res.get("oracle_id") or "runtime_poe_local_sandbox"),
                         verification_mode=str(b_res.get("verification_mode") or "local_isolated_sandbox"),
-                        evidence_note=str(b_res.get("evidence") or ""),
+                        evidence_note=str(
+                            b_res.get("transcript")
+                            or b_res.get("stdout")
+                            or b_res.get("evidence")
+                            or ""
+                        ),
                         poe_level=3,
                     )
                     report.promoted_runtime_count += 1
@@ -1180,7 +1210,13 @@ def escalate_candidates_fast(
                             target_cand,
                             oracle_id=l_oracle,
                             verification_mode=f"evidence_ladder:{l_oracle}",
-                            evidence_note=str(l_dict.get("evidence") or l_dict.get("counterexample") or ""),
+                            evidence_note=str(
+                                l_dict.get("transcript")
+                                or l_dict.get("stdout")
+                                or l_dict.get("evidence")
+                                or l_dict.get("counterexample")
+                                or ""
+                            ),
                             poe_level=3,
                         )
                         report.promoted_runtime_count += 1

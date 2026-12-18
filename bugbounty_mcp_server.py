@@ -87,6 +87,19 @@ from engine.taint_and_poc_gate import (
 )
 
 
+def _default_per_target_blackboard_db(target: str) -> str:
+    raw_t = str(target or "").strip()
+    p = Path(raw_t) if raw_t else Path("target")
+    raw_name = p.name or raw_t or "target"
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name).strip("_")[:40] or "target"
+    try:
+        norm_target = str(p.resolve() if (raw_t and p.exists()) else raw_t)
+    except OSError:
+        norm_target = raw_t
+    sha8 = hashlib.sha256(norm_target.lower().encode("utf-8")).hexdigest()[:8]
+    return f"reports/ensemble_hunt/blackboards/{slug}_{sha8}.sqlite3"
+
+
 def build_rfchunt_all_argv(
     *,
     target: str,
@@ -1715,6 +1728,26 @@ def _is_cstyle_comment_only_line(source_text: str, line_num: int, ext: str) -> b
 
 
 def _classify_noise_finding(finding: dict[str, Any], repo_root: Path) -> str | None:
+    has_file = bool(str(finding.get("file_path") or finding.get("file") or "").strip())
+    has_title_or_rule = bool(
+        str(
+            finding.get("title")
+            or finding.get("rule_id")
+            or finding.get("source_rule_id")
+            or finding.get("rule")
+            or finding.get("check_id")
+            or ""
+        ).strip()
+    )
+    status_low = str(finding.get("status") or "").strip().lower()
+    if (not has_file and not has_title_or_rule) and (
+        status_low.startswith("skipped_")
+        or ("candidate" in finding and "findings" in finding)
+        or "telemetry" in finding
+    ):
+        cand_lbl = str(finding.get("candidate") or status_low or "telemetry")[:60]
+        return f"filtered_noise_telemetry:{cand_lbl}"
+
     raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
     norm_p = "/" + raw_file.replace("\\", "/").lstrip("./").lstrip("/").lower()
     p_obj = Path(raw_file) if raw_file else Path("")
@@ -2132,6 +2165,29 @@ def _is_syntax_or_ast_command(cmd: Any) -> bool:
     return any(marker in cmd_str for marker in _SYNTAX_AST_CMD_MARKERS)
 
 
+_DYNAMIC_CONFIRMED_EV_STATUSES: frozenset[str] = frozenset(
+    {
+        "reproduced_counterexample",
+        "confirmed_runtime",
+        "verified_runtime",
+    }
+)
+
+
+def _extract_ev_result_transcript(ev_res: Any) -> str:
+    if not isinstance(ev_res, dict):
+        return ""
+    raw = (
+        ev_res.get("transcript")
+        or ev_res.get("stdout")
+        or ev_res.get("counterexample")
+        or ev_res.get("evidence")
+    )
+    if isinstance(raw, dict):
+        return json.dumps(raw, sort_keys=True, ensure_ascii=True) if raw else ""
+    return str(raw or "").strip()
+
+
 def _resolve_honest_epistemic_grade(
     *,
     finding: dict[str, Any] | None = None,
@@ -2141,6 +2197,15 @@ def _resolve_honest_epistemic_grade(
 ) -> dict[str, Any]:
     f_item = dict(finding or {})
     meta = dict(verification_meta or {})
+    ev_res = (
+        f_item.get("evidence_verifier_result")
+        if isinstance(f_item.get("evidence_verifier_result"), dict)
+        else (
+            meta.get("evidence_verifier_result")
+            if isinstance(meta.get("evidence_verifier_result"), dict)
+            else None
+        )
+    )
     meta_backend = str(
         meta.get("backend") or meta.get("verification_backend") or meta.get("verification_method") or ""
     ).strip()
@@ -2158,6 +2223,7 @@ def _resolve_honest_epistemic_grade(
     explicit_rt_false = (
         f_item.get("poc_verified_runtime") is False
         or meta.get("poc_verified_runtime") is False
+        or (isinstance(ev_res, dict) and ev_res.get("poc_verified_runtime") is False)
     )
     meta_has_non_static_backend = bool(
         meta_backend and meta_backend.lower() not in _STATIC_ONLY_BACKENDS
@@ -2169,7 +2235,17 @@ def _resolve_honest_epistemic_grade(
     if meta_has_non_static_backend:
         eff_rt_backend = meta_backend
     elif finding_has_non_static_backend and (
-        not meta_backend or (meta_backend.lower() == "static_local_check" and not meta.get("sandbox_attempted"))
+        not meta_backend
+        or (
+            meta_backend.lower() == "static_local_check"
+            and (
+                not meta.get("sandbox_attempted")
+                or f_item.get("has_independent_runtime_oracle") is True
+                or f_item.get("runtime_poe_verified") is True
+                or f_item.get("runtime_poc_passed") is True
+                or f_item.get("runtime_boundary_test_passed") is True
+            )
+        )
     ):
         eff_rt_backend = finding_backend
 
@@ -2189,6 +2265,32 @@ def _resolve_honest_epistemic_grade(
             and not _is_syntax_or_ast_command(cmd)
         )
     )
+
+    if isinstance(ev_res, dict):
+        ev_status = str(ev_res.get("status") or "").strip().lower()
+        ev_backend = str(
+            ev_res.get("independent_oracle_id")
+            or ev_res.get("oracle_id")
+            or ev_res.get("backend")
+            or ev_res.get("verifier")
+            or ""
+        ).strip()
+        ev_tx = _extract_ev_result_transcript(ev_res)
+        ev_verifier_cls = str(ev_res.get("verifier_class") or "").strip().lower()
+        if (
+            ev_status in _DYNAMIC_CONFIRMED_EV_STATUSES
+            and not ev_res.get("flaky")
+            and not explicit_rt_false
+            and ev_backend
+            and ev_backend.lower() not in _STATIC_ONLY_BACKENDS
+            and ev_verifier_cls not in ("static_triage", "bounded_model_checker")
+            and bool(ev_tx)
+            and not _is_syntax_or_ast_command(ev_res.get("command"))
+        ):
+            if not eff_rt_backend:
+                eff_rt_backend = ev_backend
+            has_rt_attestation = True
+            tx_non_empty = True
 
     has_runtime_oracle = bool(
         not explicit_rt_false
@@ -2373,6 +2475,7 @@ def synthesize_and_stage_drafts(
     program_weaknesses: list[dict[str, Any]] | None = None,
     enforce_lean4_gate: bool | None = None,
     allow_static_leads: bool = False,
+    enable_fast_poe_escalation: bool | None = None,
 ) -> dict[str, Any]:
     """
     Triages raw Stage 6 findings against anti-false-positive/noise rules, verifies real
@@ -2526,6 +2629,72 @@ def synthesize_and_stage_drafts(
     triaged_list.sort(key=_rank_key, reverse=True)
     triaged_count = len(triaged_list)
 
+    resolved_snippets: list[tuple[str, int, int, int, str, str, str | None]] = []
+    eligible_for_escalation: list[dict[str, Any]] = []
+    for f_item in triaged_list:
+        raw_file = str(f_item.get("file_path") or f_item.get("file") or "").strip()
+        raw_line = f_item.get("line_number") or f_item.get("line") or 1
+        snip = _resolve_repo_file_snippet(repo_root, raw_file, raw_line)
+        resolved_snippets.append(snip)
+        if snip[6] is None and snip[4]:
+            sev_up = str(f_item.get("calibrated_severity") or f_item.get("severity") or "").strip().upper()
+            ep_up = str(f_item.get("epistemic_status") or "").strip().upper()
+            if (
+                sev_up in ("HIGH", "CRITICAL")
+                and ep_up not in ("PROVEN_RUNTIME", "REFUTED")
+                and f_item.get("false_positive") is not True
+                and not bool(f_item.get("poc_verified_runtime"))
+            ):
+                eligible_for_escalation.append(f_item)
+
+    if enable_fast_poe_escalation is None:
+        eff_fast_poe = (
+            not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+            and repo_root.is_dir()
+            and not dry_run
+        )
+    else:
+        eff_fast_poe = bool(enable_fast_poe_escalation) and repo_root.is_dir()
+
+    poe_escalation_info: dict[str, Any] = {
+        "status": "skipped_disabled" if enable_fast_poe_escalation is False else "skipped",
+        "evaluated_count": 0,
+        "promoted_runtime_count": 0,
+        "refuted_fp_count": 0,
+    }
+    if eff_fast_poe:
+        if not eligible_for_escalation:
+            poe_escalation_info = {
+                "status": "no_candidates",
+                "evaluated_count": 0,
+                "promoted_runtime_count": 0,
+                "refuted_fp_count": 0,
+            }
+        else:
+            try:
+                from engine.fast_poe_escalator import escalate_candidates_fast
+
+                poe_rep = escalate_candidates_fast(
+                    eligible_for_escalation,
+                    repo_path=repo_root,
+                    scan_profile="hackerone",
+                    max_candidates=6,
+                    max_workers=1,
+                    time_budget_sec=45.0,
+                    min_free_ram_gb=1.5,
+                )
+                poe_escalation_info = (
+                    poe_rep.to_dict() if hasattr(poe_rep, "to_dict") else dict(poe_rep)
+                )
+            except Exception as exc:  # noqa: BLE001
+                poe_escalation_info = {
+                    "status": "warning",
+                    "warning": str(exc)[:300],
+                    "evaluated_count": 0,
+                    "promoted_runtime_count": 0,
+                    "refuted_fp_count": 0,
+                }
+
     commit_sha, gh_owner_repo = _resolve_git_head_and_origin(repo_root)
     campaign = HackerOneCampaign(
         handle=handle_clean.lower(),
@@ -2574,12 +2743,17 @@ def synthesize_and_stage_drafts(
             break
 
         raw_file = str(f_item.get("file_path") or f_item.get("file") or "").strip()
-        raw_line = f_item.get("line_number") or f_item.get("line") or 1
-        rel_posix, line_num, start_ln, end_ln, numbered_snippet, fence, err_reason = _resolve_repo_file_snippet(
-            repo_root, raw_file, raw_line
-        )
+        rel_posix, line_num, start_ln, end_ln, numbered_snippet, fence, err_reason = resolved_snippets[idx]
         if err_reason is not None or not numbered_snippet:
             rejected_reasons.append(err_reason or f"unverified_source:{raw_file}")
+            continue
+
+        if (
+            str(f_item.get("epistemic_status") or "").strip().upper() == "REFUTED"
+            or f_item.get("false_positive") is True
+        ):
+            filtered_unsubstantiated_count += 1
+            rejected_reasons.append(f"filtered_refuted_by_verifier:{rel_posix}:{line_num}")
             continue
 
         det_list = f_item.get("_detected_by_list") or ["RFCHunt"]
@@ -2692,8 +2866,9 @@ def synthesize_and_stage_drafts(
             or f_item.get("poc_output")
             or ""
         ).strip()
+        ev_rt_tx = _extract_ev_result_transcript(f_item.get("evidence_verifier_result"))
         offline_tx = str(verif_res.get("transcript") or "")
-        prelim_tx = existing_rt_tx or offline_tx
+        prelim_tx = existing_rt_tx or ev_rt_tx or offline_tx
 
         # R6: Enforce Epistemic Cap Matrix (AST/syntax never claims PROVEN_RUNTIME / poe_level=3)
         ep_grade = _resolve_honest_epistemic_grade(
@@ -2717,18 +2892,19 @@ def synthesize_and_stage_drafts(
             f"Snippet Lines {start_ln}-{end_ln}:",
             numbered_snippet,
         ]
-        if ep_grade["poc_verified_runtime"] and existing_rt_tx:
+        rt_tx_display = existing_rt_tx or ev_rt_tx
+        if ep_grade["poc_verified_runtime"] and rt_tx_display:
             tx_parts.extend(
                 [
                     "",
                     f"--- Reproduced Runtime PoC Transcript ({ep_grade['verification_backend']}) ---",
-                    existing_rt_tx,
+                    rt_tx_display,
                 ]
             )
         else:
             tx_parts.extend(["", "--- Non-Destructive Offline Verification ---", offline_tx])
-            if existing_rt_tx:
-                tx_parts.extend(["", "--- Additional Transcript ---", existing_rt_tx])
+            if rt_tx_display:
+                tx_parts.extend(["", "--- Additional Transcript ---", rt_tx_display])
         poc_transcript = _redact_draft_text("\n".join(tx_parts))
 
         verif_res["epistemic_status"] = ep_grade["epistemic_status"]
@@ -3177,6 +3353,7 @@ def synthesize_and_stage_drafts(
         "verification_zip_paths": verification_zip_paths,
         "verification_zip_count": len(verification_zip_paths),
         "sandbox_verifications_run": sandbox_verifications_run,
+        "poe_escalation": poe_escalation_info,
         "rejected_reasons": rejected_reasons,
         "submission_allowed": False,
         "auto_submit_forbidden": True,
@@ -4113,6 +4290,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "program_weaknesses": {"type": "array", "items": {"type": "object"}},
                 "enforce_lean4_gate": {"type": "boolean"},
                 "allow_static_leads": {"type": "boolean", "default": False},
+                "enable_fast_poe_escalation": {"type": "boolean"},
             },
         },
     },
@@ -4430,6 +4608,14 @@ class BugBountyMCPServer:
                     args.get("allow_static_leads", False),
                     field_name="allow_static_leads",
                 ),
+                enable_fast_poe_escalation=(
+                    _parse_strict_bool_arg(
+                        args.get("enable_fast_poe_escalation"),
+                        field_name="enable_fast_poe_escalation",
+                    )
+                    if args.get("enable_fast_poe_escalation") is not None
+                    else None
+                ),
             )
 
         if name == "bb_package_poc_archive":
@@ -4635,10 +4821,12 @@ class BugBountyMCPServer:
                 else None
             )
             eff_out_dir = str(args.get("out_dir") or "out/fast_ooda").strip() or "out/fast_ooda"
+            explicit_bb_db = str(args.get("blackboard_db") or "").strip()
+            eff_bb_db = explicit_bb_db if explicit_bb_db else _default_per_target_blackboard_db(target)
             ooda_res = orch.run_fast_parallel_ooda(
                 target,
                 program=program,
-                blackboard_db=str(args.get("blackboard_db") or "reports/ensemble_hunt/blackboard.sqlite3"),
+                blackboard_db=eff_bb_db,
                 max_cpu_workers=cpu_workers_int,
                 resume=_coerce_strict_bool(args.get("resume", False)),
                 signal_score=float(args.get("signal_score", 0.0) or 0.0),

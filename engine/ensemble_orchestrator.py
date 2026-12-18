@@ -9994,6 +9994,9 @@ class EnsembleOrchestrator:
         """
         from engine.acdso_bridge import rank_stage2_candidates
         from engine.async_blackboard_runtime import (
+            _extract_fact_repo_path,
+            _filter_facts_for_run,
+            _normalize_target_repo_path,
             default_cpu_workers,
             run_local_rfchunt_async,
         )
@@ -10087,7 +10090,12 @@ class EnsembleOrchestrator:
                 return _loop_pool.submit(asyncio.run, coro).result()
 
         async_res = _run_async()
-        all_facts = list(async_res.get("facts") or [])
+        norm_target_repo = _normalize_target_repo_path(repo_p)
+        all_facts = _filter_facts_for_run(
+            list(async_res.get("facts") or []),
+            repo_path=repo_p,
+            resume=True,
+        )
 
         try:
             from engine.parity_invariant_auditor import (
@@ -10101,6 +10109,9 @@ class EnsembleOrchestrator:
         extra_noise = 0
         for fact in all_facts:
             if not isinstance(fact, dict):
+                continue
+            fact_repo = _extract_fact_repo_path(fact)
+            if norm_target_repo and fact_repo and _normalize_target_repo_path(fact_repo) != norm_target_repo:
                 continue
             payload = fact.get("payload") if isinstance(fact.get("payload"), dict) else {}
             if payload and (payload.get("engine") or payload.get("rule_id") or payload.get("title")):
@@ -10120,6 +10131,9 @@ class EnsembleOrchestrator:
                     "confirmed": True,
                     "metadata": {},
                 }
+            cand_repo = _extract_fact_repo_path(cand)
+            if norm_target_repo and cand_repo and _normalize_target_repo_path(cand_repo) != norm_target_repo:
+                continue
             meta = cand.get("metadata") if isinstance(cand.get("metadata"), dict) else {}
             fp_raw = str(cand.get("file_path") or fact.get("file_path") or "")
             rid_raw = str(cand.get("rule_id") or "")

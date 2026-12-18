@@ -149,6 +149,65 @@ def _utc_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _normalize_target_repo_path(raw_path: Any) -> str:
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolved = str(Path(raw).resolve())
+    except (OSError, ValueError):
+        resolved = raw
+    return resolved.replace("\\", "/").rstrip("/").lower()
+
+
+def _extract_fact_repo_path(fact: dict[str, Any]) -> str:
+    payload = fact.get("payload") if isinstance(fact.get("payload"), dict) else {}
+    p_meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    f_meta = fact.get("metadata") if isinstance(fact.get("metadata"), dict) else {}
+    for src in (payload, p_meta, fact, f_meta):
+        for key in ("repo_path", "target_path", "repo_root", "target"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _extract_fact_run_nonce(fact: dict[str, Any]) -> str:
+    payload = fact.get("payload") if isinstance(fact.get("payload"), dict) else {}
+    p_meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    f_meta = fact.get("metadata") if isinstance(fact.get("metadata"), dict) else {}
+    for src in (payload, p_meta, fact, f_meta):
+        val = src.get("run_nonce")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _filter_facts_for_run(
+    facts: Sequence[dict[str, Any]],
+    *,
+    repo_path: str | Path | None = None,
+    run_nonce: str | None = None,
+    resume: bool = True,
+) -> list[dict[str, Any]]:
+    norm_target = _normalize_target_repo_path(repo_path) if repo_path is not None else ""
+    eff_nonce = str(run_nonce or "").strip()
+    filtered: list[dict[str, Any]] = []
+    for fact in facts:
+        if not isinstance(fact, dict):
+            continue
+        fact_repo = _extract_fact_repo_path(fact)
+        if norm_target and fact_repo:
+            if _normalize_target_repo_path(fact_repo) != norm_target:
+                continue
+        if not resume and eff_nonce:
+            fact_nonce = _extract_fact_run_nonce(fact)
+            if fact_nonce != eff_nonce:
+                continue
+        filtered.append(fact)
+    return filtered
+
+
 def _coerce_strict_bool(val: Any) -> bool:
     """Fail-closed boolean coercion rejecting `"false"`, `"0"`, `"no"`, `"off"`, `""`, and `None`."""
     if val is True:
@@ -579,6 +638,9 @@ class SqliteBlackboard:
         program: str | None = None,
         domain: str | None = None,
         limit: int = 200,
+        repo_path: str | Path | None = None,
+        run_nonce: str | None = None,
+        resume: bool = True,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -592,13 +654,18 @@ class SqliteBlackboard:
             clauses.append("domain = ?")
             params.append(domain)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, int(limit)))
+        eff_limit = max(1, int(limit))
+        needs_py_filter = (repo_path is not None) or (not resume and bool(str(run_nonce or "").strip()))
+        if not needs_py_filter:
+            params.append(eff_limit)
 
         def _query() -> list[dict[str, Any]]:
-            rows = self._conn.execute(
-                f"SELECT * FROM facts {where} ORDER BY rowid ASC LIMIT ?",
-                params,
-            ).fetchall()
+            sql = (
+                f"SELECT * FROM facts {where} ORDER BY rowid ASC"
+                if needs_py_filter
+                else f"SELECT * FROM facts {where} ORDER BY rowid ASC LIMIT ?"
+            )
+            rows = self._conn.execute(sql, params).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
                 d = dict(r)
@@ -608,6 +675,13 @@ class SqliteBlackboard:
                 except (json.JSONDecodeError, TypeError, ValueError):
                     d["payload"] = {}
                 out.append(d)
+            if needs_py_filter:
+                out = _filter_facts_for_run(
+                    out,
+                    repo_path=repo_path,
+                    run_nonce=run_nonce,
+                    resume=resume,
+                )[:eff_limit]
             return out
 
         return list(self._run_with_retry(_query))
@@ -2418,6 +2492,11 @@ async def run_local_rfchunt_async(
     Stage 2 ACDSO Pareto/anomaly ranking, and single-slot Stage 3 evaluation.
     """
     t0 = time.monotonic()
+    run_nonce = uuid.uuid4().hex
+    try:
+        resolved_repo_str = str(Path(repo_path).resolve())
+    except (OSError, ValueError):
+        resolved_repo_str = str(repo_path)
     eff_workers = default_cpu_workers(max_cpu_workers)
     eff_net = max(1, int(max_net_concurrency))
     net_sem = asyncio.Semaphore(eff_net)
@@ -2571,6 +2650,13 @@ async def run_local_rfchunt_async(
                                 async with state_lock:
                                     stage1_production_findings.extend(remote_findings)
                                 for item in remote_findings:
+                                    fact_payload = dict(item)
+                                    raw_item_repo = str(fact_payload.get("repo_path") or payload.get("repo_path") or resolved_repo_str).strip()
+                                    try:
+                                        fact_payload["repo_path"] = str(Path(raw_item_repo).resolve()) if raw_item_repo else resolved_repo_str
+                                    except (OSError, ValueError):
+                                        fact_payload["repo_path"] = raw_item_repo or resolved_repo_str
+                                    fact_payload["run_nonce"] = run_nonce
                                     await blackboard.aadd_fact(
                                         str(item.get("title") or "Remote dispatched finding"),
                                         task_id=task_id,
@@ -2583,7 +2669,7 @@ async def run_local_rfchunt_async(
                                         confidence=float(item.get("confidence", 0.7)),
                                         poc_verified=_coerce_strict_bool(item.get("poc_verified", False)),
                                         source_engine=str(item.get("engine") or itype),
-                                        payload=item,
+                                        payload=fact_payload,
                                         parent_intent_id=iid,
                                     )
                             res = {
@@ -2632,6 +2718,13 @@ async def run_local_rfchunt_async(
                         # Persist facts onto Blackboard
                         landed_fact = False
                         for item in prod_items:
+                            fact_payload = dict(item)
+                            raw_item_repo = str(fact_payload.get("repo_path") or payload.get("repo_path") or resolved_repo_str).strip()
+                            try:
+                                fact_payload["repo_path"] = str(Path(raw_item_repo).resolve()) if raw_item_repo else resolved_repo_str
+                            except (OSError, ValueError):
+                                fact_payload["repo_path"] = raw_item_repo or resolved_repo_str
+                            fact_payload["run_nonce"] = run_nonce
                             await blackboard.aadd_fact(
                                 str(item.get("title") or "Verified finding"),
                                 task_id=task_id,
@@ -2644,7 +2737,7 @@ async def run_local_rfchunt_async(
                                 confidence=float(item.get("confidence", 0.7)),
                                 poc_verified=_coerce_strict_bool(item.get("poc_verified", False)),
                                 source_engine=str(item.get("engine") or itype),
-                                payload=item,
+                                payload=fact_payload,
                                 parent_intent_id=iid,
                             )
                             landed_fact = True
@@ -2741,7 +2834,18 @@ async def run_local_rfchunt_async(
                 await asyncio.gather(*[_eval_one(c) for c in stage2_selected])
             )
 
-        all_facts = await blackboard.alist_facts(limit=500)
+        all_facts = await blackboard.alist_facts(
+            limit=500,
+            repo_path=resolved_repo_str,
+            run_nonce=None if resume else run_nonce,
+            resume=bool(resume),
+        )
+        all_facts = _filter_facts_for_run(
+            all_facts,
+            repo_path=resolved_repo_str,
+            run_nonce=None if resume else run_nonce,
+            resume=bool(resume),
+        )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
         return {
             "status": "completed",
