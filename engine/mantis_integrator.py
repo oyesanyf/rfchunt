@@ -2213,14 +2213,13 @@ class MantisZeroDaySynthesizer:
             hid_seed = f"{rule_id}:{fpath}:{lineno}:{sink}"
             hid = "HYP-0DAY-" + hashlib.sha256(hid_seed.encode("utf-8")).hexdigest()[:8].upper()
 
+            from engine.ensemble_orchestrator import coerce_confidence_float
+
             raw_conf = item.get("confidence", 0.85)
-            try:
-                conf = float(raw_conf)
-                if conf == float("inf") or conf > 1.0:
-                    conf = 1.0
-                elif conf == float("-inf") or conf < 0.0 or math.isnan(conf):
-                    conf = 0.85
-            except (ValueError, TypeError, OverflowError):
+            conf = coerce_confidence_float(raw_conf, default=0.85)
+            if conf > 1.0:
+                conf = 1.0
+            elif conf < 0.0:
                 conf = 0.85
 
             hyp = MantisHypothesis(
@@ -7729,6 +7728,12 @@ def run_unified_all_scans(
                     "evidence_lane": ex_f.get("evidence_lane") or "DETERMINISTIC_STATIC",
                     "poe_level": int(ex_f.get("poe_level") or 2),
                 })
+
+        from engine.ensemble_orchestrator import coerce_confidence_float
+
+        for _raw_agg_item in raw_aggregated_findings:
+            if isinstance(_raw_agg_item, dict) and "confidence" in _raw_agg_item and _raw_agg_item["confidence"] is not None:
+                _raw_agg_item["confidence"] = coerce_confidence_float(_raw_agg_item["confidence"], default=0.68)
 
         # Lossless Zero-Skip Intelligent Ensemble Consensus across EVERY raw finding (dropped_count == 0)
         ensemble_finalized: Dict[str, Any] = {

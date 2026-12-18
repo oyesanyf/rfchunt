@@ -269,7 +269,12 @@ def _compute_priority_score(cluster: Mapping[str, Any], rel_path: str) -> float:
     if "raptor" in engines:
         score += 10.0
 
-    conf = float(cluster.get("ensemble_confidence") or cluster.get("confidence") or 0.5)
+    from engine.ensemble_orchestrator import coerce_confidence_float
+
+    raw_conf = cluster.get("ensemble_confidence")
+    if raw_conf is None:
+        raw_conf = cluster.get("confidence")
+    conf = coerce_confidence_float(raw_conf, default=0.5)
     score += 15.0 * max(0.0, min(1.0, conf))
 
     cwe = str(cluster.get("cwe_family") or cluster.get("cwe") or "").strip().upper()
@@ -473,7 +478,15 @@ def extract_local_triage_candidates(
                     "cwe": cwe,
                     "rule_id": rule_id,
                     "engines": tuple(sorted(set(engines))),
-                    "confidence": round(float(item.get("ensemble_confidence") or item.get("confidence") or 0.75), 4),
+                    "confidence": round(
+                        coerce_confidence_float(
+                            item.get("ensemble_confidence")
+                            if item.get("ensemble_confidence") is not None
+                            else item.get("confidence"),
+                            default=0.75,
+                        ),
+                        4,
+                    ),
                     "priority_score": priority,
                     "disposition": disp or "CORROBORATED_STATIC",
                     "title": cand_title,

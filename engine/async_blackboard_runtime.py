@@ -568,6 +568,8 @@ class SqliteBlackboard:
         parent_intent_id: str = "",
         fact_id: str | None = None,
     ) -> str:
+        from engine.ensemble_orchestrator import coerce_confidence_float
+
         if isinstance(title, dict):
             raw = dict(title)
             title_str = str(raw.get("title", "untitled_fact"))
@@ -578,7 +580,7 @@ class SqliteBlackboard:
             file_path = str(raw.get("file_path", file_path))
             line = int(raw.get("line", line) or 0)
             severity = str(raw.get("severity", severity))
-            confidence = float(raw.get("confidence", confidence))
+            confidence = coerce_confidence_float(raw.get("confidence"), default=confidence)
             poc_verified = _coerce_strict_bool(raw.get("poc_verified", poc_verified))
             merkle_leaf_hash = str(raw.get("merkle_leaf_hash", merkle_leaf_hash))
             source_engine = str(raw.get("source_engine", source_engine))
@@ -2657,6 +2659,8 @@ async def run_local_rfchunt_async(
                                     except (OSError, ValueError):
                                         fact_payload["repo_path"] = raw_item_repo or resolved_repo_str
                                     fact_payload["run_nonce"] = run_nonce
+                                    from engine.ensemble_orchestrator import coerce_confidence_float
+
                                     await blackboard.aadd_fact(
                                         str(item.get("title") or "Remote dispatched finding"),
                                         task_id=task_id,
@@ -2666,7 +2670,7 @@ async def run_local_rfchunt_async(
                                         file_path=str(item.get("file_path") or ""),
                                         line=int(item.get("line") or 0),
                                         severity=str(item.get("severity") or "MEDIUM"),
-                                        confidence=float(item.get("confidence", 0.7)),
+                                        confidence=coerce_confidence_float(item.get("confidence"), default=0.7),
                                         poc_verified=_coerce_strict_bool(item.get("poc_verified", False)),
                                         source_engine=str(item.get("engine") or itype),
                                         payload=fact_payload,
@@ -2725,6 +2729,8 @@ async def run_local_rfchunt_async(
                             except (OSError, ValueError):
                                 fact_payload["repo_path"] = raw_item_repo or resolved_repo_str
                             fact_payload["run_nonce"] = run_nonce
+                            from engine.ensemble_orchestrator import coerce_confidence_float
+
                             await blackboard.aadd_fact(
                                 str(item.get("title") or "Verified finding"),
                                 task_id=task_id,
@@ -2734,7 +2740,7 @@ async def run_local_rfchunt_async(
                                 file_path=str(item.get("file_path") or ""),
                                 line=int(item.get("line") or 0),
                                 severity=str(item.get("severity") or "MEDIUM"),
-                                confidence=float(item.get("confidence", 0.7)),
+                                confidence=coerce_confidence_float(item.get("confidence"), default=0.7),
                                 poc_verified=_coerce_strict_bool(item.get("poc_verified", False)),
                                 source_engine=str(item.get("engine") or itype),
                                 payload=fact_payload,

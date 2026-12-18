@@ -670,7 +670,7 @@ def verify_gha_findings_with_llm(
     Returns `(engine_findings, telemetry)` where all emitted findings have
     `engine="gha_llm"` and `deterministic=False`.
     """
-    from engine.ensemble_orchestrator import EngineFinding
+    from engine.ensemble_orchestrator import EngineFinding, coerce_confidence_float
     from engine.gha_workflow_scanners import discover_workflow_files
 
     eff_guard = guard or get_shared_ollama_guard()
@@ -907,7 +907,7 @@ def verify_gha_findings_with_llm(
         sev = str(v.get("severity") or v.get("severity_assessment") or "HIGH").upper()
         if sev not in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
             sev = "HIGH"
-        conf = float(v.get("confidence", 0.80 if confirmed else 0.35))
+        conf = coerce_confidence_float(v.get("confidence"), default=(0.80 if confirmed else 0.35))
         conf = max(0.05, min(0.98, conf))
         fp_reason = str(v.get("false_positive_reason") or "").strip()
         chain_steps = [str(s) for s in (v.get("attack_chain_steps") or []) if s]

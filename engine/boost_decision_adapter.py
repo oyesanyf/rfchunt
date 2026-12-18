@@ -381,7 +381,9 @@ class BoostDecisionAdapter:
             title = str(cand.get("title") or "")
             summary = str(cand.get("summary") or cand.get("description") or "")
             blob = f"{title} {summary}".lower()
-            conf = float(cand.get("confidence", 0.5) or 0.5)
+            from engine.ensemble_orchestrator import coerce_confidence_float
+
+            conf = coerce_confidence_float(cand.get("confidence"), default=0.5)
             sev = str(cand.get("severity") or "MEDIUM").strip().upper()
             line_no = int(cand.get("line") or cand.get("line_number") or 0)
 

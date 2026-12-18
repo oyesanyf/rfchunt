@@ -342,7 +342,7 @@ def unified_findings_to_engine_findings(
     exclude_speculative_and_preflight: bool = False,
 ) -> list[Any]:
     """Convert `run_unified_all_scans` finding dicts into `EngineFinding` instances."""
-    from engine.ensemble_orchestrator import EngineFinding
+    from engine.ensemble_orchestrator import EngineFinding, coerce_confidence_float
 
     resolved_root: Path | None = None
     if target_root:
@@ -393,15 +393,15 @@ def unified_findings_to_engine_findings(
         if lane == "VERIFIED_EXPLOIT":
             is_det = True
             is_conf = True
-            conf = float(item.get("confidence", 0.85) or 0.85)
+            conf = coerce_confidence_float(item.get("confidence"), default=0.85)
         elif lane == "SPECULATIVE_HYPOTHESIS":
             is_det = False
             is_conf = False
-            conf = float(item.get("confidence", 0.35) or 0.35)
+            conf = coerce_confidence_float(item.get("confidence"), default=0.35)
         else:
             is_det = (lane == "DETERMINISTIC_STATIC")
             is_conf = True
-            conf = float(item.get("confidence", 0.68) or 0.68)
+            conf = coerce_confidence_float(item.get("confidence"), default=0.68)
 
         try:
             line_num = int(item.get("line_number") or item.get("line") or 0)
@@ -815,9 +815,17 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                     orch.last_telemetry = tele
                     findings = [*converted, *auto_findings]
                 except Exception as exc:  # noqa: BLE001
+                    err_loc = ""
+                    tb = exc.__traceback__
+                    while tb is not None and tb.tb_next is not None:
+                        tb = tb.tb_next
+                    if tb is not None:
+                        err_loc = f"{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}"
                     all_scan_summary = {
                         "status": "degraded_unavailable",
-                        "reason": str(exc),
+                        "reason": f"{type(exc).__name__}: {exc}" + (f" ({err_loc})" if err_loc else ""),
+                        "error_type": type(exc).__name__,
+                        "error_location": err_loc,
                         "target": str(args.target),
                     }
                     findings = None

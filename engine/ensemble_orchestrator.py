@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -4357,6 +4358,8 @@ class EnsembleConsensusEngine:
             item["line_number"] = line_no
             item["scanner"] = scanner
             item["evidence_lane"] = lane
+            if "confidence" in item and item["confidence"] is not None:
+                item["confidence"] = coerce_confidence_float(item["confidence"], default=0.68)
 
             rel_fp = cls._normalize_path(fpath, target_root)
             pos = len(preserved)
@@ -4591,7 +4594,7 @@ def _normalize_external_finding(
     default_remediation: str,
 ) -> dict[str, Any]:
     item = raw if isinstance(raw, dict) else {"description": str(raw)}
-    return {
+    out = {
         **item,
         "rule_id": str(item.get("rule_id") or item.get("id") or item.get("check_id") or default_rule),
         "title": str(item.get("title") or item.get("name") or default_title),
@@ -4605,6 +4608,9 @@ def _normalize_external_finding(
         "evidence_lane": str(item.get("evidence_lane") or "DETERMINISTIC_STATIC"),
         "poe_level": int(item.get("poe_level") or 2),
     }
+    if "confidence" in out and out["confidence"] is not None:
+        out["confidence"] = coerce_confidence_float(out["confidence"], default=0.72)
+    return out
 
 
 class CiscoMcpScannerAdapter:
@@ -5444,6 +5450,64 @@ def _coerce_strict_bool(val: Any) -> bool:
     return False
 
 
+_QUALITATIVE_CONFIDENCE_MAP: dict[str, float] = {
+    "CRITICAL": 0.95,
+    "VERY_HIGH": 0.95,
+    "VERY HIGH": 0.95,
+    "CERTAIN": 0.95,
+    "HIGH": 0.85,
+    "MEDIUM": 0.60,
+    "MODERATE": 0.60,
+    "MED": 0.60,
+    "LOW": 0.30,
+    "INFO": 0.10,
+    "INFORMATIONAL": 0.10,
+    "NONE": 0.0,
+    "UNKNOWN": 0.0,
+    "UNSPECIFIED": 0.0,
+    "N/A": 0.0,
+    "NA": 0.0,
+}
+
+
+def coerce_confidence_float(val: Any, default: float = 0.5) -> float:
+    """Coerce numeric or qualitative confidence/score values into a finite float."""
+    if val is None or isinstance(val, bool):
+        return float(default)
+    if isinstance(val, (int, float)):
+        f_val = float(val)
+        return f_val if math.isfinite(f_val) else float(default)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return float(default)
+        mapped = _QUALITATIVE_CONFIDENCE_MAP.get(s.upper())
+        if mapped is not None:
+            return mapped
+        if s.endswith("%"):
+            inner = s[:-1].strip()
+            if not inner:
+                return float(default)
+            try:
+                pct = float(inner)
+                return (pct / 100.0) if math.isfinite(pct) else float(default)
+            except (ValueError, TypeError, OverflowError):
+                return float(default)
+        try:
+            f_val = float(s)
+            return f_val if math.isfinite(f_val) else float(default)
+        except (ValueError, TypeError, OverflowError):
+            return float(default)
+    try:
+        f_val = float(val)
+        return f_val if math.isfinite(f_val) else float(default)
+    except (ValueError, TypeError, OverflowError):
+        return float(default)
+
+
+_coerce_confidence_float = coerce_confidence_float
+
+
 def _redact_payload(obj: Any) -> Any:
     """Recursively redact inline credentials/tokens from serialized report structures."""
     from engine.advisory_exporter import _redact_inline_tokens
@@ -5482,10 +5546,7 @@ def _finding_from_dict(d: Any, default_engine: str = "") -> EngineFinding:
         line_num = int(d.get("line") if d.get("line") is not None else (d.get("line_number") or 0))
     except (TypeError, ValueError):
         line_num = 0
-    try:
-        conf_val = float(d.get("confidence", 0.65) if d.get("confidence") is not None else 0.65)
-    except (TypeError, ValueError):
-        conf_val = 0.65
+    conf_val = coerce_confidence_float(d.get("confidence"), default=0.65)
     return EngineFinding(
         engine=str(d.get("engine") or default_engine or "unknown"),
         title=str(d.get("title") or d.get("rule_id") or "Finding"),
@@ -6110,7 +6171,7 @@ def _compute_ensemble_confidence(findings: Sequence[EngineFinding]) -> float:
             continue
         eng = f.engine.strip().lower()
         base_w = ENGINE_WEIGHTS.get(eng, 0.55)
-        eff = max(0.05, min(0.98, base_w * max(0.2, min(1.0, float(f.confidence)))))
+        eff = max(0.05, min(0.98, base_w * max(0.2, min(1.0, coerce_confidence_float(f.confidence, default=0.65)))))
         by_engine[eng] = max(by_engine.get(eng, 0.0), eff)
     if not by_engine:
         return 0.0
@@ -6273,7 +6334,7 @@ class EnsembleConsensusVoter:
             primary = min(members, key=lambda m: (
                     0 if (m.deterministic and m.confirmed) else (1 if m.confirmed else 2),
                     SEVERITY_RANK.get((m.severity or "MEDIUM").upper(), 2),
-                    -float(m.confidence),
+                    -coerce_confidence_float(m.confidence, default=0.65),
                 ))
 
             norm_file = _norm_path(primary.file_path)
@@ -9306,7 +9367,7 @@ class EnsembleOrchestrator:
                 line=int(f.line or 0),
                 cwe=f.cwe,
                 severity=f.severity,
-                confidence=float(f.confidence),
+                confidence=coerce_confidence_float(f.confidence, default=0.65),
                 status="OPEN",
                 source_engine=f.engine,
                 metadata={
@@ -10164,7 +10225,7 @@ class EnsembleOrchestrator:
                     "file_path": fact.get("file_path") or "",
                     "line": int(fact.get("line") or 0),
                     "severity": fact.get("severity") or "MEDIUM",
-                    "confidence": float(fact.get("confidence") or 0.7),
+                    "confidence": coerce_confidence_float(fact.get("confidence"), default=0.7),
                     "poc_verified": _coerce_strict_bool(fact.get("poc_verified", False)),
                     "deterministic": True,
                     "confirmed": True,
