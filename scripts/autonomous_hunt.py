@@ -802,11 +802,21 @@ def diff_code_fingerprints(
 
 
 def compute_isolated_worker_timeout_sec(args: argparse.Namespace) -> float:
-    """Computes bounded per-cycle worker watchdog timeout scaled by max_repos."""
+    """Computes bounded per-cycle worker watchdog timeout scaled by max_repos and ensemble retries."""
     max_repos_n = max(1, int(getattr(args, "max_repos", 2) or 2))
     ens_t = float(getattr(args, "ensemble_timeout_sec", None) or 1800.0)
     step_t = max(float(getattr(args, "step_timeout_sec", 600.0) or 600.0), 1200.0)
-    return max(3600.0, min(21600.0, (ens_t + step_t) * max_repos_n + 600.0))
+    raw_retries = getattr(args, "ensemble_retries", None)
+    if raw_retries is None:
+        env_r = str(os.environ.get("RFCHUNT_STAGE3_ENSEMBLE_RETRIES") or "").strip()
+        try:
+            raw_retries = int(env_r) if env_r else 1
+        except ValueError:
+            raw_retries = 1
+    retries_n = max(0, min(3, int(raw_retries)))
+    ens_total = ens_t + (min(3600.0, ens_t * 1.5) if retries_n >= 1 else 0.0)
+    per_repo = ens_total + step_t
+    return max(3600.0, min(21600.0, per_repo * max_repos_n + 900.0))
 
 
 def should_use_isolated_supervisor(
@@ -1720,24 +1730,120 @@ def _is_budget_exhausted_empty_ensemble(report_path: Path) -> bool:
         return False
 
 
+_POE_LOCKFILE_NAMES = frozenset(
+    {
+        "go.mod",
+        "go.sum",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "cargo.lock",
+        "poetry.lock",
+        "uv.lock",
+        "gemfile.lock",
+        "composer.lock",
+    }
+)
+
+
+def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> bool:
+    """Filters low-signal workflow hygiene and lockfile Lean framing witnesses from Stage 3.25."""
+    try:
+        from engine.local_triage_drafter import is_low_signal_workflow_hygiene_rule
+    except Exception:  # noqa: BLE001
+        is_low_signal_workflow_hygiene_rule = lambda _r: False  # noqa: E731
+
+    if rid and is_low_signal_workflow_hygiene_rule(rid):
+        return True
+
+    fp_low = str(fp or "").strip().lower()
+    rid_low = str(rid or "").strip().lower()
+    title_low = str(item.get("title") or "").strip().lower()
+
+    basename = fp_low.rsplit("/", 1)[-1]
+    is_lockfile = basename in _POE_LOCKFILE_NAMES or basename.endswith((".lock", ".sum"))
+    if is_lockfile and (
+        "http_framing" in title_low
+        or "differential_witness" in title_low
+        or "http_framing" in rid_low
+        or "differential_witness" in rid_low
+    ):
+        return True
+
+    if (fp_low.startswith(".github/workflows/") or "/.github/workflows/" in fp_low) and any(
+        tok in title_low
+        for tok in ("missing @ref pin", "unpinned", "broad github_token write scope")
+    ):
+        return True
+
+    return False
+
+
+def _extract_candidate_engines(item: Mapping[str, Any]) -> list[str]:
+    """Extracts normalized distinct engine names from a cluster or finding dict."""
+    engines: list[str] = []
+    seen_e: set[str] = set()
+    raw_engines = item.get("engines")
+    if isinstance(raw_engines, (list, tuple, set)):
+        for eng in raw_engines:
+            e_low = str(eng or "").strip().lower()
+            if e_low and e_low not in seen_e:
+                seen_e.add(e_low)
+                engines.append(e_low)
+    if not engines and isinstance(item.get("corroborating_scanners"), (list, tuple, set)):
+        for eng in item.get("corroborating_scanners") or ():
+            e_low = str(eng or "").strip().lower()
+            if e_low and e_low not in seen_e:
+                seen_e.add(e_low)
+                engines.append(e_low)
+    if not engines and isinstance(item.get("member_findings"), list):
+        for m in item.get("member_findings") or ():
+            if isinstance(m, Mapping):
+                e_low = str(m.get("engine") or m.get("scanner") or "").strip().lower()
+                if e_low and e_low not in seen_e:
+                    seen_e.add(e_low)
+                    engines.append(e_low)
+    if not engines:
+        e_low = str(item.get("engine") or item.get("scanner") or "").strip().lower()
+        if e_low:
+            engines.append(e_low)
+    return engines
+
+
 def _run_stage3_poe_escalation(
     target_out_dir: Path,
     *,
     target_dir: Path,
     env: Mapping[str, str],
-    max_candidates: int = 6,
-    time_budget_sec: float = 30.0,
+    max_candidates: int | None = None,
+    time_budget_sec: float | None = None,
 ) -> dict[str, Any]:
     """Bounded offline-safe PoE escalation for HIGH/CRITICAL corroborated static leads."""
-    candidates: list[dict[str, Any]] = []
+    if max_candidates is not None:
+        eff_max_candidates = max(1, int(max_candidates))
+    else:
+        raw_mc = str(env.get("RFCHUNT_STAGE3_POE_MAX_CANDIDATES") or "").strip()
+        try:
+            parsed_mc = int(raw_mc) if raw_mc else 10
+        except ValueError:
+            parsed_mc = 10
+        eff_max_candidates = max(1, min(25, parsed_mc))
+
+    if time_budget_sec is not None:
+        eff_time_budget_sec = max(1.0, float(time_budget_sec))
+    else:
+        raw_tb = str(env.get("RFCHUNT_STAGE3_POE_BUDGET_SEC") or "").strip()
+        try:
+            parsed_tb = float(raw_tb) if raw_tb else 90.0
+        except ValueError:
+            parsed_tb = 90.0
+        eff_time_budget_sec = max(10.0, min(300.0, parsed_tb))
+
+    indexed_candidates: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
     seen: set[str] = set()
     try:
-        from engine.local_triage_drafter import (
-            is_low_signal_workflow_hygiene_rule,
-            is_production_code_path,
-        )
+        from engine.local_triage_drafter import is_production_code_path
     except Exception:  # noqa: BLE001
-        is_low_signal_workflow_hygiene_rule = lambda _r: False  # noqa: E731
         is_production_code_path = lambda _p: True  # noqa: E731
 
     for src_path in (
@@ -1779,7 +1885,7 @@ def _run_stage3_poe_escalation(
                     "",
                 )
                 rid = str(item.get("rule_id") or first_rule or "").strip()
-                if rid and is_low_signal_workflow_hygiene_rule(rid):
+                if _is_low_signal_poe_candidate(item, fp, rid):
                     continue
                 ln = int(item.get("line") or item.get("line_number") or 1)
                 cwe = str(item.get("cwe") or item.get("cwe_family") or "").strip().upper()
@@ -1795,15 +1901,40 @@ def _run_stage3_poe_escalation(
                     cand["rule_id"] = rid
                 if cwe:
                     cand.setdefault("cwe", cwe)
-                candidates.append(cand)
-                if len(candidates) >= max_candidates * 2:
-                    break
 
-    if not candidates:
+                engines = _extract_candidate_engines(item)
+                title_low = str(item.get("title") or "").strip().lower()
+                is_abstract_lean_only = (
+                    1
+                    if ((engines and set(engines) <= {"lean4"}) or title_low.startswith("lean 4 http_framing"))
+                    else 0
+                )
+                is_workflow = 1 if fp.lower().startswith(".github/workflows/") else 0
+                disposition_up = str(item.get("disposition") or "").strip().upper()
+                corroborated_tier = (
+                    0
+                    if (disposition_up == "ENSEMBLE_CORROBORATED_STATIC" or len(engines) >= 2)
+                    else 1
+                )
+                sev_tier = 0 if sev == "CRITICAL" else 1
+                prio_key = (
+                    is_abstract_lean_only,
+                    is_workflow,
+                    corroborated_tier,
+                    sev_tier,
+                    -len(engines),
+                    len(indexed_candidates),
+                )
+                indexed_candidates.append((prio_key, cand))
+
+    if not indexed_candidates:
         return {"status": "no_candidates", "evaluated_count": 0, "promoted_runtime_count": 0, "refuted_fp_count": 0}
 
+    indexed_candidates.sort(key=lambda pair: pair[0])
+    candidates = [cand for _, cand in indexed_candidates[: eff_max_candidates * 2]]
+
     _emit_progress(
-        f"-> stage3.25 PoE escalation on {min(len(candidates), max_candidates)}/{len(candidates)} candidate(s) (budget={int(time_budget_sec)}s)",
+        f"-> stage3.25 PoE escalation on {min(len(candidates), eff_max_candidates)}/{len(candidates)} candidate(s) (budget={int(eff_time_budget_sec)}s)",
         enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
     )
     try:
@@ -1813,9 +1944,9 @@ def _run_stage3_poe_escalation(
             candidates,
             repo_path=str(target_dir),
             scan_profile="hackerone",
-            max_candidates=max_candidates,
+            max_candidates=eff_max_candidates,
             max_workers=1,
-            time_budget_sec=time_budget_sec,
+            time_budget_sec=eff_time_budget_sec,
             min_free_ram_gb=1.5,
         )
         promoted: list[dict[str, Any]] = []

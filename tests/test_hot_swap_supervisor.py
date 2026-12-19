@@ -90,9 +90,18 @@ def test_should_use_isolated_supervisor_matrix(monkeypatch: pytest.MonkeyPatch) 
     )
 
 
-def test_compute_isolated_worker_timeout_sec_scales_and_clamps() -> None:
+def test_compute_isolated_worker_timeout_sec_scales_and_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RFCHUNT_STAGE3_ENSEMBLE_RETRIES", raising=False)
+
+    # Default (1 retry): (1800 + min(3600, 1800 * 1.5) + 1200) * 2 + 900 = 12300.0
     ns_default = SimpleNamespace(max_repos=2, ensemble_timeout_sec=None, step_timeout_sec=600.0)
-    assert autonomous_hunt.compute_isolated_worker_timeout_sec(ns_default) == 6600.0
+    assert autonomous_hunt.compute_isolated_worker_timeout_sec(ns_default) == 12300.0
+
+    # Explicit 0 retries: (1800 + 1200) * 2 + 900 = 6900.0
+    ns_no_retry = SimpleNamespace(
+        max_repos=2, ensemble_timeout_sec=None, step_timeout_sec=600.0, ensemble_retries=0
+    )
+    assert autonomous_hunt.compute_isolated_worker_timeout_sec(ns_no_retry) == 6900.0
 
     # Lower clamp (3600.0)
     ns_small = SimpleNamespace(max_repos=1, ensemble_timeout_sec=100.0, step_timeout_sec=100.0)

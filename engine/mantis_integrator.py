@@ -4620,6 +4620,9 @@ def run_unified_all_scans(
         if (max_duration_sec is not None and float(max_duration_sec) > 0)
         else None
     )
+
+    def _unified_remaining() -> Optional[float]:
+        return (_unified_deadline - time.monotonic()) if _unified_deadline is not None else None
     from engine.scan_accuracy_gate import SCAN_PROFILE_HACKERONE, resolve_scan_profile
 
     effective_scan_profile = resolve_scan_profile(
@@ -6193,43 +6196,46 @@ def run_unified_all_scans(
         smuggle_res: Dict[str, Any] = {"probes_generated": 0, "probes": []}
         all_smuggle_probes = []
         has_real_ai_endpoints = False
-        try:
-            from engine.prompt_smuggling_synthesizer import PromptSmugglingSynthesizer
-            synth = PromptSmugglingSynthesizer(db=db, reports_dir=str(out_dir))
-            raw_endpoints = aiscan_res.get("endpoints")
-            ai_endpoints: List[str] = []
-            for ep in (raw_endpoints if isinstance(raw_endpoints, list) else []):
-                if isinstance(ep, dict):
-                    ai_endpoints.append(str(ep.get("route") or ep.get("route_path") or "/api/chat"))
-                elif hasattr(ep, "route_path"):
-                    ai_endpoints.append(str(ep.route_path))
-                elif ep:
-                    ai_endpoints.append(str(ep))
-            for rea_sink in (rea_res.get("ai_sinks") or []):
-                if isinstance(rea_sink, dict) and rea_sink.get("route"):
-                    r_str = str(rea_sink["route"])
-                    if r_str not in ai_endpoints:
-                        ai_endpoints.append(r_str)
-            has_real_ai_endpoints = len(ai_endpoints) > 0
-            if not ai_endpoints:
-                ai_endpoints = ["/api/chat"]
+        if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+            smuggle_res = {"status": "skipped_budget_exhausted", "probes_generated": 0, "probes": []}
+        else:
+            try:
+                from engine.prompt_smuggling_synthesizer import PromptSmugglingSynthesizer
+                synth = PromptSmugglingSynthesizer(db=db, reports_dir=str(out_dir))
+                raw_endpoints = aiscan_res.get("endpoints")
+                ai_endpoints: List[str] = []
+                for ep in (raw_endpoints if isinstance(raw_endpoints, list) else []):
+                    if isinstance(ep, dict):
+                        ai_endpoints.append(str(ep.get("route") or ep.get("route_path") or "/api/chat"))
+                    elif hasattr(ep, "route_path"):
+                        ai_endpoints.append(str(ep.route_path))
+                    elif ep:
+                        ai_endpoints.append(str(ep))
+                for rea_sink in (rea_res.get("ai_sinks") or []):
+                    if isinstance(rea_sink, dict) and rea_sink.get("route"):
+                        r_str = str(rea_sink["route"])
+                        if r_str not in ai_endpoints:
+                            ai_endpoints.append(r_str)
+                has_real_ai_endpoints = len(ai_endpoints) > 0
+                if not ai_endpoints:
+                    ai_endpoints = ["/api/chat"]
 
-            for ai_endpoint in ai_endpoints:
-                probes = synth.synthesize_probes_for_endpoint(
-                    target_host=clean_host or "localhost",
-                    target_port=resolved_port if has_remote else 8080,
-                    ai_endpoint=ai_endpoint,
-                    http_method="POST",
-                )
-                all_smuggle_probes.extend(probes)
+                for ai_endpoint in ai_endpoints:
+                    probes = synth.synthesize_probes_for_endpoint(
+                        target_host=clean_host or "localhost",
+                        target_port=resolved_port if has_remote else 8080,
+                        ai_endpoint=ai_endpoint,
+                        http_method="POST",
+                    )
+                    all_smuggle_probes.extend(probes)
 
-            smuggle_res = {
-                "probes_generated": len(all_smuggle_probes),
-                "ai_endpoints": ai_endpoints,
-                "techniques": [getattr(p, "wire_anomaly_technique", "CL.TE") for p in all_smuggle_probes],
-            }
-        except Exception as exc:
-            smuggle_res = {"error": str(exc), "probes_generated": 0}
+                smuggle_res = {
+                    "probes_generated": len(all_smuggle_probes),
+                    "ai_endpoints": ai_endpoints,
+                    "techniques": [getattr(p, "wire_anomaly_technique", "CL.TE") for p in all_smuggle_probes],
+                }
+            except Exception as exc:
+                smuggle_res = {"error": str(exc), "probes_generated": 0}
 
         # 3. Seed & Execute ARTEX Dual-Graph + Durable Attack Chaining Engine (Module 17)
         ext_discovery_res: Dict[str, Any] = {
@@ -6373,7 +6379,7 @@ def run_unified_all_scans(
             if effective_embedded_proxy and not embedded_proxy:
                 auto_switched_mitm = True
             try:
-                if effective_embedded_proxy:
+                if effective_embedded_proxy and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline):
                     from engine.local_mitm_proxy import LocalRecordingMITMProxy
                     embedded_mitm = LocalRecordingMITMProxy(
                         host="127.0.0.1",
@@ -6433,7 +6439,7 @@ def run_unified_all_scans(
                         except OSError:
                             _enable_live = False
 
-                if _enable_live and has_remote and not _approval_deny:
+                if _enable_live and has_remote and not _approval_deny and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline):
                     from engine.live_executors import LiveWorkerExecutorRegistry
                     live_registry = LiveWorkerExecutorRegistry(
                         host=clean_host,
@@ -6469,7 +6475,13 @@ def run_unified_all_scans(
                     strict_poe=eff_strict_poe,
                     approval_gate=approval_gate,
                     default_executor_fn=live_executor_fn,
-                    formal_use_native_binary=not (offline_or_ci or _approval_deny or in_test_env or (enable_external_scanners is False)),
+                    formal_use_native_binary=not (
+                        offline_or_ci
+                        or _approval_deny
+                        or in_test_env
+                        or (enable_external_scanners is False)
+                        or (_unified_deadline is not None and time.monotonic() >= _unified_deadline)
+                    ),
                 )
                 artex_instance = artex
                 artex.noise_governor = shared_noise_governor
@@ -6533,28 +6545,31 @@ def run_unified_all_scans(
                         fmt_ks_h = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
                         ks_target_url = f"{'https' if resolved_tls else 'http'}://{fmt_ks_h}:{resolved_port}/"
                     if resolved_kitesurf_cdp and ks_target_url:
-                        ks_out = crawl_with_kitesurf(
-                            ks_target_url,
-                            cdp_url=resolved_kitesurf_cdp,
-                            auth_token=kitesurf_token,
-                            authorized=bool(authorized or _is_loopback_target),
-                            capture_har=True,
-                            har_output_path=har_output_path,
-                        )
-                        kitesurf_res = ks_out.to_dict()
-                        if ks_out.har_dict is not None:
-                            kitesurf_har_doc = ks_out.har_dict
-                        if ks_out.har_path:
-                            captured_har_file = ks_out.har_path
-                        if ks_out.status == "completed":
-                            for ks_ep in list(ks_out.discovered_links) + list(ks_out.script_srcs):
-                                if isinstance(ks_ep, str) and ks_ep.strip():
-                                    artex.asset_graph.add_asset(
-                                        f"KITESURF:{ks_ep.strip()[:120]}",
-                                        "ENDPOINT",
-                                        ks_ep.strip(),
-                                        {"route": ks_ep.strip(), "host": locals().get("primary_artex_host") or (clean_host or "localhost"), "port": resolved_port if has_remote else 443, "method": "GET"},
-                                    )
+                        if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+                            kitesurf_res = {"status": "skipped_budget_exhausted", "local_browser_launched": False}
+                        else:
+                            ks_out = crawl_with_kitesurf(
+                                ks_target_url,
+                                cdp_url=resolved_kitesurf_cdp,
+                                auth_token=kitesurf_token,
+                                authorized=bool(authorized or _is_loopback_target),
+                                capture_har=True,
+                                har_output_path=har_output_path,
+                            )
+                            kitesurf_res = ks_out.to_dict()
+                            if ks_out.har_dict is not None:
+                                kitesurf_har_doc = ks_out.har_dict
+                            if ks_out.har_path:
+                                captured_har_file = ks_out.har_path
+                            if ks_out.status == "completed":
+                                for ks_ep in list(ks_out.discovered_links) + list(ks_out.script_srcs):
+                                    if isinstance(ks_ep, str) and ks_ep.strip():
+                                        artex.asset_graph.add_asset(
+                                            f"KITESURF:{ks_ep.strip()[:120]}",
+                                            "ENDPOINT",
+                                            ks_ep.strip(),
+                                            {"route": ks_ep.strip(), "host": locals().get("primary_artex_host") or (clean_host or "localhost"), "port": resolved_port if has_remote else 443, "method": "GET"},
+                                        )
                 except (PermissionError, ValueError):
                     kitesurf_auth_rejected = True
                     raise
@@ -6578,6 +6593,7 @@ def run_unified_all_scans(
                     and (allow_live_sockets or _proxy_har_loopback_ok)
                     and (embedded_mitm is not None or (proxy_cfg.enabled and proxy_cfg.proxy_url))
                     and not kitesurf_har_doc
+                    and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline)
                 ):
                     fmt_p_h = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
                     base_p_url = f"{'https' if resolved_tls else 'http'}://{fmt_p_h}:{resolved_port}"
@@ -6667,7 +6683,7 @@ def run_unified_all_scans(
                         ai_sinks.append(str(f))
 
                 # Optional Module 21 live same-origin JS bundle mining on authorized/loopback remote hosts
-                if enable_rea and has_remote and _allow_hybrid_loopback_live:
+                if enable_rea and has_remote and _allow_hybrid_loopback_live and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline):
                     try:
                         from engine.rea_integrator import ReaIntegrator
                         live_rea_scanner = ReaIntegrator(
@@ -6773,6 +6789,10 @@ def run_unified_all_scans(
                 if ext_scanner_cfg is not None and resolved_targets and (run_httpx or run_katana):
                     from engine.external_scanners import run_opt_in_external_discovery
                     for t_host, t_port, t_tls in resolved_targets:
+                        if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+                            if ext_discovery_res["status"] == "disabled":
+                                ext_discovery_res["status"] = "skipped_budget_exhausted"
+                            break
                         fmt_h = f"[{t_host}]" if ":" in t_host and not t_host.startswith("[") else t_host
                         t_url = f"{'https' if t_tls else 'http'}://{fmt_h}:{t_port}"
                         d_res = run_opt_in_external_discovery(
@@ -6830,6 +6850,10 @@ def run_unified_all_scans(
                 if ext_scanner_cfg is not None and resolved_targets and run_nuclei:
                     from engine.external_scanners import run_opt_in_nuclei_scan
                     for t_host, t_port, t_tls in resolved_targets:
+                        if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+                            if ext_nuclei_res["status"] == "disabled":
+                                ext_nuclei_res["status"] = "skipped_budget_exhausted"
+                            break
                         fmt_h = f"[{t_host}]" if ":" in t_host and not t_host.startswith("[") else t_host
                         t_url = f"{'https' if t_tls else 'http'}://{fmt_h}:{t_port}"
                         n_res = run_opt_in_nuclei_scan(
@@ -6848,7 +6872,7 @@ def run_unified_all_scans(
                         ext_nuclei_res["total_findings"] = len(ext_nuclei_res["findings"])
                         ext_nuclei_res["findings_ingested"] += int(n_res.get("findings_ingested", 0) or 0)
 
-                if len(loaded_auth_profiles) >= 2 and has_remote and clean_host and allow_live_sockets:
+                if len(loaded_auth_profiles) >= 2 and has_remote and clean_host and allow_live_sockets and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline):
                     try:
                         from engine.h2_live_authz import TwoAccountAuthzDiffer
                         differ = TwoAccountAuthzDiffer(
@@ -6989,8 +7013,10 @@ def run_unified_all_scans(
                                         response_body=str(f_item.get("description") or f_item.get("title") or ""),
                                     )
 
-                if int(artex_rounds) <= 0:
+                _artex_budget_skipped = bool(_unified_deadline is not None and time.monotonic() >= _unified_deadline)
+                if int(artex_rounds) <= 0 or _artex_budget_skipped:
                     cycle_res = {
+                        **({"status": "skipped_budget_exhausted"} if _artex_budget_skipped else {}),
                         "round": 0,
                         "rounds_executed": 0,
                         "task_id": shared_task_id,
@@ -7018,16 +7044,18 @@ def run_unified_all_scans(
 
                 # Optional retest loop after chaining
                 retests_done: List[Any] = []
-                if eff_artex_retest and hasattr(artex, "retester"):
+                if eff_artex_retest and hasattr(artex, "retester") and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline):
                     stored_chains = db.get_attack_chains(limit=25, task_id=artex.task_id) if (db and hasattr(db, "get_attack_chains")) else []
-                    retests_done = [
-                        artex.retester.retest_chain(
-                            ch,
-                            live=bool(_enable_live and has_remote),
-                            authorized=bool(authorized or _is_loopback_target),
+                    for ch in stored_chains:
+                        if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+                            break
+                        retests_done.append(
+                            artex.retester.retest_chain(
+                                ch,
+                                live=bool(_enable_live and has_remote),
+                                authorized=bool(authorized or _is_loopback_target),
+                            )
                         )
-                        for ch in stored_chains
-                    ]
                     if isinstance(cycle_res, dict):
                         cycle_res["retest_results"] = retests_done
 
@@ -7038,7 +7066,13 @@ def run_unified_all_scans(
                     from urllib.parse import urlparse as _urlparse
                     _artex_host = (_urlparse(resolved_artex_url if "://" in resolved_artex_url else f"http://{resolved_artex_url}").hostname or "").lower()
                     _is_local_artex = is_explicit_loopback_host(_artex_host)
-                    if strict_offline and not _is_local_artex:
+                    if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+                        remote_artex_summary = {
+                            "configured": True,
+                            "base_url": resolved_artex_url,
+                            "status": "skipped_budget_exhausted",
+                        }
+                    elif strict_offline and not _is_local_artex:
                         remote_artex_summary = {
                             "configured": True,
                             "base_url": resolved_artex_url,
@@ -7054,7 +7088,10 @@ def run_unified_all_scans(
                             wait_sse=bool(artex_wait_sse),
                         )
                         # If remote ARTEX returned new findings, run a follow-up wake-up round locally
-                        if remote_artex_summary.get("remote_findings_ingested", 0) > 0:
+                        if (
+                            remote_artex_summary.get("remote_findings_ingested", 0) > 0
+                            and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline)
+                        ):
                             cycle_res = artex.run_attack_chain_cycle(round_num=max(1, int(artex_rounds)) + 1)
 
                 chains = artex.export_attack_chains_to_sarif_findings() if hasattr(artex, "export_attack_chains_to_sarif_findings") else []
@@ -7129,51 +7166,54 @@ def run_unified_all_scans(
 
         # Optional HAR Threat Hunting (before lossless aggregation & ScanAccuracyGate)
         if enable_har_hunt and (har_path or captured_har_file or kitesurf_har_doc is not None):
-            try:
-                from engine.har_threat_hunter import HarThreatHunter
+            if _unified_deadline is not None and time.monotonic() >= _unified_deadline:
+                har_hunt_res = {"status": "skipped_budget_exhausted", "total_findings": 0, "findings": []}
+            else:
+                try:
+                    from engine.har_threat_hunter import HarThreatHunter
 
-                hunter = HarThreatHunter(
-                    db=db,
-                    reports_dir=str(out_dir),
-                    scan_profile=effective_scan_profile,
-                    program_meta=program_meta,
-                    policy_text=policy_text,
-                    enable_rea=bool(enable_rea),
-                    enable_llm=bool(har_enable_llm),
-                )
-                har_runs: List[Dict[str, Any]] = []
-                if har_path:
-                    har_runs.append(hunter.analyze_har(har_path, write_reports=True))
-                if captured_har_file and captured_har_file != har_path and Path(captured_har_file).is_file():
-                    har_runs.append(hunter.analyze_har(captured_har_file, write_reports=True))
-                elif kitesurf_har_doc is not None and not captured_har_file:
-                    har_runs.append(
-                        hunter.analyze_har_dict(
-                            kitesurf_har_doc,
-                            source_label=str(kitesurf_res.get("target_url") or "kitesurf.har"),
-                            write_reports=True,
-                        )
+                    hunter = HarThreatHunter(
+                        db=db,
+                        reports_dir=str(out_dir),
+                        scan_profile=effective_scan_profile,
+                        program_meta=program_meta,
+                        policy_text=policy_text,
+                        enable_rea=bool(enable_rea),
+                        enable_llm=bool(har_enable_llm),
                     )
-                if len(har_runs) == 1:
-                    har_hunt_res = har_runs[0]
-                elif len(har_runs) > 1:
-                    merged_f: List[Dict[str, Any]] = []
-                    merged_reports: Dict[str, Any] = {}
-                    for hr in har_runs:
-                        merged_f.extend(hr.get("findings") or [])
-                        merged_reports.update(hr.get("report_files") or {})
-                    har_hunt_res = {
-                        "status": "completed",
-                        "entries_analyzed": sum(int(hr.get("entries_analyzed", 0) or 0) for hr in har_runs),
-                        "total_findings": len(merged_f),
-                        "findings": merged_f,
-                        "report_files": merged_reports,
-                        "runs": [{k: v for k, v in hr.items() if k != "findings"} for hr in har_runs],
-                    }
-            except (PermissionError, ValueError):
-                raise
-            except Exception as har_exc:
-                har_hunt_res = {"status": "error", "error": str(har_exc), "total_findings": 0, "findings": []}
+                    har_runs: List[Dict[str, Any]] = []
+                    if har_path:
+                        har_runs.append(hunter.analyze_har(har_path, write_reports=True))
+                    if captured_har_file and captured_har_file != har_path and Path(captured_har_file).is_file():
+                        har_runs.append(hunter.analyze_har(captured_har_file, write_reports=True))
+                    elif kitesurf_har_doc is not None and not captured_har_file:
+                        har_runs.append(
+                            hunter.analyze_har_dict(
+                                kitesurf_har_doc,
+                                source_label=str(kitesurf_res.get("target_url") or "kitesurf.har"),
+                                write_reports=True,
+                            )
+                        )
+                    if len(har_runs) == 1:
+                        har_hunt_res = har_runs[0]
+                    elif len(har_runs) > 1:
+                        merged_f: List[Dict[str, Any]] = []
+                        merged_reports: Dict[str, Any] = {}
+                        for hr in har_runs:
+                            merged_f.extend(hr.get("findings") or [])
+                            merged_reports.update(hr.get("report_files") or {})
+                        har_hunt_res = {
+                            "status": "completed",
+                            "entries_analyzed": sum(int(hr.get("entries_analyzed", 0) or 0) for hr in har_runs),
+                            "total_findings": len(merged_f),
+                            "findings": merged_f,
+                            "report_files": merged_reports,
+                            "runs": [{k: v for k, v in hr.items() if k != "findings"} for hr in har_runs],
+                        }
+                except (PermissionError, ValueError):
+                    raise
+                except Exception as har_exc:
+                    har_hunt_res = {"status": "error", "error": str(har_exc), "total_findings": 0, "findings": []}
 
         # Post-HAR ARTEX chaining pass: ingest HAR Threat Hunter findings (including LOW/MEDIUM cookie,
         # CORS, header, source-map, and token findings) into ARTEX so they chain with SAST/DAST findings.
@@ -7181,6 +7221,7 @@ def run_unified_all_scans(
             artex_instance is not None
             and isinstance(har_hunt_res, dict)
             and (har_hunt_res.get("findings") or [])
+            and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline)
         ):
             try:
                 har_ingester = getattr(artex_instance, "ingest_finding", None)
@@ -8134,7 +8175,13 @@ def run_unified_all_scans(
                     local_target_path,
                     reports_dir=out_dir,
                     findings_count=len(raw_aggregated_findings),
-                    use_native_binary=not (offline_or_ci or _approval_deny or in_test_env or (enable_external_scanners is False)),
+                    use_native_binary=not (
+                        offline_or_ci
+                        or _approval_deny
+                        or in_test_env
+                        or (enable_external_scanners is False)
+                        or (_unified_deadline is not None and time.monotonic() >= _unified_deadline)
+                    ),
                 )
             except Exception as _lean_exc:
                 formal_lean4_res = {"status": "error", "error": str(_lean_exc)}
@@ -8211,7 +8258,8 @@ def run_unified_all_scans(
         det_unified_summary = fusion_summary
         unified_override_blocked = False
         unified_advisory_summary = ""
-        if arbiter is not None and hasattr(arbiter, "arbitrate_structured_json"):
+        _rem_arbiter = _unified_remaining()
+        if arbiter is not None and hasattr(arbiter, "arbitrate_structured_json") and (_rem_arbiter is None or _rem_arbiter >= 10.0):
             from engine.execution_policy import sanitize_for_llm_prompt
 
             fenced_unified_payload = sanitize_for_llm_prompt(
@@ -8301,7 +8349,7 @@ def run_unified_all_scans(
 
         extra_report_files: Dict[str, Any] = {}
         encrypted_archive_summary: Dict[str, Any] = {"status": "disabled", "encrypted": False}
-        if eff_export_csv or eff_export_advisory or eff_export_archive:
+        if (eff_export_csv or eff_export_advisory or eff_export_archive) and not (_unified_deadline is not None and time.monotonic() >= _unified_deadline):
             from engine.advisory_exporter import AdvisoryExporter, _safe_filename
             exporter = AdvisoryExporter(reports_dir=out_dir)
             if eff_export_csv:

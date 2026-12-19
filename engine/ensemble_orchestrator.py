@@ -8830,7 +8830,7 @@ class EnsembleOrchestrator:
                 finally:
                     pool.shutdown(wait=(deadline is None or all_finished), cancel_futures=True)
 
-        if eff_llm_verify and (deadline is None or (deadline - time.monotonic()) > 2.0):
+        if eff_llm_verify and (deadline is None or (deadline - time.monotonic()) >= 15.0):
             from engine.gha_llm_verifier import verify_gha_findings_with_llm
 
             llm_candidates = [
@@ -8846,9 +8846,16 @@ class EnsembleOrchestrator:
             telemetry["gha_llm"] = llm_tele
             collected.extend(llm_findings)
         else:
+            if embedded:
+                _gha_llm_status = "skipped_embedded"
+            elif eff_llm_verify:
+                _gha_llm_status = "skipped_budget_exhausted"
+                telemetry["llm_status"] = "skipped_budget_exhausted"
+            else:
+                _gha_llm_status = "skipped_disabled"
             telemetry["gha_llm"] = {
                 "backend": "disabled",
-                "status": "skipped_embedded" if embedded else ("budget_exhausted_partial" if eff_llm_verify else "skipped_disabled"),
+                "status": _gha_llm_status,
             }
 
         return collected, telemetry
@@ -9306,6 +9313,7 @@ class EnsembleOrchestrator:
                 no_external_scanners=self.no_external_scanners,
                 lean_dir=self.lean_dir,
                 program=self.program,
+                deadline=_run_deadline,
             )
             self.last_telemetry = tele
             active_findings.extend(auto_findings)
@@ -9712,12 +9720,19 @@ class EnsembleOrchestrator:
                     }
                     for f in active_findings
                 ]
-                dom_rep = evaluate_lean_domains(
-                    findings=lean_findings_payload,
-                    repo_path=target_p if target_p.is_dir() else None,
-                    lean_dir=self.lean_dir,
-                )
-                lean_dict = dom_rep.to_dict()
+                if _run_deadline is not None and time.monotonic() >= _run_deadline:
+                    lean_dict = _evaluate_lean_domains_embedded(
+                        active_findings,
+                        repo_path=target_p if target_p.is_dir() else None,
+                        lean_dir=self.lean_dir,
+                    )
+                else:
+                    dom_rep = evaluate_lean_domains(
+                        findings=lean_findings_payload,
+                        repo_path=target_p if target_p.is_dir() else None,
+                        lean_dir=self.lean_dir,
+                    )
+                    lean_dict = dom_rep.to_dict()
                 ws_rep = lean_dict.get("workspace_report") or {}
                 if ws_rep.get("status") in ("proof_integrity_violation", "kernel_failed"):
                     for d in lean_dict.get("diagnostics") or []:

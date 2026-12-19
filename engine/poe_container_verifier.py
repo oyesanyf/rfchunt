@@ -1977,3 +1977,7 @@ class ContainerPOEVerifier:
                         attach_epistemic_metadata(copy)
             updated.append(copy)
         return updated
+
+
+PoEContainerVerifier = ContainerPOEVerifier
+

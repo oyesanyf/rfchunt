@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,8 @@ from urllib import request as urllib_request
 from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
 from engine.host_containment import silent_subprocess_run
 from engine.safe_network_validator import is_explicit_loopback_host
+
+logger = logging.getLogger(__name__)
 
 
 _DYNAMIC_RUNTIME_PROMOTING_ORACLES = frozenset(
@@ -1027,8 +1030,8 @@ def escalate_candidates_fast(
                         witness=dict(getattr(p_res, "witness", None) or {}),
                         rationale=str(getattr(p_res, "rationale", "") or ""),
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("ProofOracleSuite stage failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Stage 2: PoEContainerVerifier (Docker or local isolated sandbox) WITH WRITE-BACK
@@ -1044,9 +1047,12 @@ def escalate_candidates_fast(
             if poe_verifier is not None:
                 verifier = poe_verifier
             else:
-                from engine.poe_container_verifier import PoEContainerVerifier
+                from engine.poe_container_verifier import ContainerPOEVerifier
 
-                verifier = PoEContainerVerifier(allow_local_sandbox_fallback=True)
+                verifier = ContainerPOEVerifier(
+                    allow_local_sandbox_fallback=True,
+                    execution_timeout=min(20.0, max(5.0, (budget - (time.monotonic() - t0)) * 0.5)),
+                )
             poe_rep = verifier.verify_findings(
                 still_pending,
                 repo_path=str(repo_path),
@@ -1091,8 +1097,8 @@ def escalate_candidates_fast(
                     )
                     report.refuted_fp_count += 1
                     report.refuted_rule_ids.append(str(cand.get("rule_id") or ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("ContainerPOEVerifier stage failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Stage 2.5: Sandboxed Behavioral / Unit-Reproducer Harness Execution
@@ -1140,8 +1146,8 @@ def escalate_candidates_fast(
                     )
                     report.refuted_fp_count += 1
                     report.refuted_rule_ids.append(str(cand.get("rule_id") or ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("BehavioralSandboxReproducer stage failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Stage 3: Multi-Language Evidence Verifier Ladder (RAM-gated, bounded)
@@ -1229,8 +1235,8 @@ def escalate_candidates_fast(
                         )
                         report.refuted_fp_count += 1
                         report.refuted_rule_ids.append(str(target_cand.get("rule_id") or ""))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("EvidenceVerifiers ladder stage failed: %s", exc)
 
     report.unconfirmed_count = max(
         0,

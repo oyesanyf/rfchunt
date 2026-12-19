@@ -838,7 +838,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                 }
 
         _run_budget = (
-            max(5.0, _ens_deadline - time.monotonic())
+            max(0.001, _ens_deadline - time.monotonic())
             if _ens_deadline is not None
             else None
         )
