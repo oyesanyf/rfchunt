@@ -1344,6 +1344,12 @@ def rank_hackerone_programs(
         )
         expected_val = round(0.55 * ltr_score + 0.30 * surv_72h + 0.15 * ts_bonus, 6)
 
+        from engine.program_eligibility_db import get_program_policy_weight
+
+        policy_w = get_program_policy_weight(rec.handle)
+        raw_rank_score = ev_info["rank_score"]
+        adj_rank_score = round(float(raw_rank_score) * policy_w, 6) if policy_w != 1.0 else raw_rank_score
+
         launch_staleness_log = math.log1p(max(0.0, ef.launch_age_days))
         sat_log = ef.feature_map["saturation_log"]
         triage_lat_log = math.log1p(float(rec.first_response_hours if rec.first_response_hours is not None else 48.0))
@@ -1363,7 +1369,9 @@ def rank_hackerone_programs(
             directions=_PROGRAM_OBJ_DIRECTIONS,
             raw_metrics={
                 "expected_value": expected_val,
-                "rank_score": ev_info["rank_score"],
+                "rank_score": adj_rank_score,
+                "raw_rank_score": raw_rank_score,
+                "policy_weight": policy_w,
                 "launch_age_days": ef.launch_age_days,
                 "resolved_count": rec.resolved_count,
                 "first_response_hours": rec.first_response_hours,
@@ -1394,7 +1402,9 @@ def rank_hackerone_programs(
             "survival_72h": round(surv_72h, 5),
             "thompson_bonus": ts_bonus,
             "expected_value": expected_val,
-            "rank_score": ev_info["rank_score"],
+            "rank_score": adj_rank_score,
+            "raw_rank_score": raw_rank_score,
+            "policy_weight": policy_w,
             "expected_cash_ev_usd": ev_info["expected_cash_ev_usd"],
             "signal_option_value_usd": ev_info["signal_option_value_usd"],
             "p_dup": ev_info["p_dup"],

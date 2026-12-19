@@ -1291,6 +1291,8 @@ def run_rea_hook(
     *,
     query: str = "",
     timeout_sec: float = 30.0,
+    exclude_noise: bool = False,
+    max_files: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Auto-loaded, bounded, offline-first Module 21 (`morluto/rea`) surface & client-bundle
@@ -1326,7 +1328,12 @@ def run_rea_hook(
         from engine.rea_integrator import ReaIntegrator
 
         integrator = ReaIntegrator()
-        res = integrator.analyze(target_path=target_info, write_reports=False)
+        res = integrator.analyze(
+            target_path=target_info,
+            write_reports=False,
+            exclude_noise=exclude_noise,
+            max_files=max_files,
+        )
         findings_dicts = [f.to_dict() for f in (res.findings or [])]
         endpoints = list(res.discovered_endpoints or [])
         ai_sinks = list(res.ai_sinks or [])

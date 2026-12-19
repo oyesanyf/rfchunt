@@ -1050,6 +1050,102 @@ def compute_adaptive_retry_plan(
     }
 
 
+def count_repo_files_bounded(repo_dir: Path, *, limit: int = 15_001) -> int:
+    """Bounded `os.walk` file counter stopping early once `limit` non-skipped files are seen."""
+    if not repo_dir.is_dir() or limit <= 0:
+        return 0
+    skip_dirs = {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        "coverage",
+    }
+    count = 0
+    for _root, dirs, files in os.walk(repo_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        count += len(files)
+        if count >= limit:
+            return limit
+    return count
+
+
+def compute_stage2_fast_ooda_timeout(
+    explicit_timeout_sec: float | None = None,
+    *,
+    base_step_timeout_sec: float = 600.0,
+    repo_dir: Path | None = None,
+    file_count: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[float, int]:
+    """
+    Computes an adaptive `(hard_timeout_sec, soft_max_duration_sec)` pair for
+    `stage2_fast_ooda`, scaling up on mega-repositories so the OODA funnel flushes
+    cleanly at ~85% before the hard step timeout expires.
+    """
+    env_map = env if env is not None else os.environ
+    if explicit_timeout_sec is not None and float(explicit_timeout_sec) > 0:
+        eff = max(60.0, min(3600.0, float(explicit_timeout_sec)))
+        return eff, max(50, int(eff * 0.85))
+    env_raw = str(env_map.get("RFCHUNT_STAGE2_FAST_OODA_TIMEOUT_SEC") or "").strip()
+    if env_raw:
+        try:
+            parsed_env = float(env_raw)
+            if parsed_env > 0:
+                eff = max(60.0, min(3600.0, parsed_env))
+                return eff, max(50, int(eff * 0.85))
+        except ValueError:
+            pass
+
+    if file_count is not None:
+        fc = max(0, int(file_count))
+    elif repo_dir is not None and Path(repo_dir).is_dir():
+        fc = count_repo_files_bounded(Path(repo_dir), limit=15_001)
+    else:
+        fc = 0
+
+    if fc > 15_000:
+        recommended = 1200.0
+    elif fc > 5_000:
+        recommended = 900.0
+    else:
+        recommended = 600.0
+
+    eff = max(60.0, min(3600.0, max(recommended, float(base_step_timeout_sec or 600.0))))
+    soft = max(50, int(eff * 0.85))
+    return eff, soft
+
+
+def compute_watchlist_sort_key(
+    program: str,
+    fresh_score: float,
+    *,
+    in_cooldown: bool,
+    already_done: bool,
+    orig_idx: int,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, int, int, float, int]:
+    """Ranks non-deprioritized fresh targets ahead of policy-deprioritized OSS programs."""
+    from engine.program_eligibility_db import get_program_policy_weight
+
+    weight = get_program_policy_weight(program, env=env)
+    is_dep = 1 if weight < 1.0 else 0
+    return (
+        1 if in_cooldown else 0,
+        1 if already_done else 0,
+        is_dep,
+        -(float(fresh_score) * weight),
+        orig_idx,
+    )
+
+
 def compute_stage3_ensemble_timeout(
     explicit_timeout_sec: float | None = None,
     *,
@@ -2233,7 +2329,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             force_rescan_flag = bool(getattr(args, "force_rescan", False))
             now_dt = datetime.now(UTC)
 
-            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, float, int]:
+            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, float, int]:
                 orig_idx, item = pair
                 slug = str(item.get("repo") or "").strip()
                 slug_low = slug.lower()
@@ -2260,7 +2356,14 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                                 already_done = 1
                         except Exception:  # noqa: BLE001
                             already_done = 0
-                return (in_cd, already_done, -fresh_scores.get(slug_low, 0.0), orig_idx)
+                return compute_watchlist_sort_key(
+                    str(item.get("program") or ""),
+                    fresh_scores.get(slug_low, 0.0),
+                    in_cooldown=bool(in_cd),
+                    already_done=bool(already_done),
+                    orig_idx=orig_idx,
+                    env=env,
+                )
 
             wl_items = [it for _, it in sorted(enumerate(wl_items), key=_wl_sort_key)]
 
@@ -2463,6 +2566,12 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         ooda_should_resume = (not args.dry_run) and _blackboard_has_recoverable_intents(target_bb)
 
         # Stage 2: Fast 3-Stage OODA Funnel (Loop 3 + Loop 4 Auto-PoC Gate)
+        ooda_timeout_sec, ooda_max_dur_sec = compute_stage2_fast_ooda_timeout(
+            None,
+            base_step_timeout_sec=float(getattr(args, "step_timeout_sec", 600.0) or 600.0),
+            repo_dir=target_dir,
+            env=env,
+        )
         ooda_cmd = [
             sys.executable,
             str(RFCHUNT_ROOT / "rfc_hunt_swarm.py"),
@@ -2475,6 +2584,8 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             target_bb,
             "--signal-score",
             str(args.signal_score),
+            "--max-duration",
+            str(ooda_max_dur_sec),
             "--out",
             str(t_out / "fast_ooda"),
             "--json",
@@ -2497,7 +2608,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             ooda_cmd,
             cwd=RFCHUNT_ROOT,
             env=env,
-            timeout_sec=args.step_timeout_sec,
+            timeout_sec=ooda_timeout_sec,
             dry_run=args.dry_run,
         )
         local_steps.append(ooda_res)

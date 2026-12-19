@@ -898,6 +898,8 @@ class FreshnessWatcher:
                     t = futures[fut]
                     all_errors.append(f"{t.repo}: unhandled error: {exc}")
 
+        from engine.program_eligibility_db import get_program_policy_weight
+
         if ml_rank and all_candidates:
             try:
                 from engine.ml_diff_and_recon_ranker import CommitDiffRanker
@@ -906,13 +908,33 @@ class FreshnessWatcher:
                 scored_pairs = []
                 for cand in all_candidates:
                     s_res = ranker.score_candidate(cand.to_dict())
-                    scored_pairs.append((float(s_res.get("ml_priority_score", 0.0)), cand))
-                scored_pairs.sort(key=lambda pair: (-pair[0], -pair[1].surface_score, pair[1].age_hours))
-                all_candidates = [pair[1] for pair in scored_pairs]
+                    policy_w = get_program_policy_weight(cand.program)
+                    scored_pairs.append((float(s_res.get("ml_priority_score", 0.0)), policy_w, cand))
+                scored_pairs.sort(
+                    key=lambda pair: (
+                        1 if pair[1] < 1.0 else 0,
+                        -(pair[0] * pair[1]),
+                        -(pair[2].surface_score * pair[1]),
+                        pair[2].age_hours,
+                    )
+                )
+                all_candidates = [pair[2] for pair in scored_pairs]
             except Exception:  # noqa: BLE001
-                all_candidates.sort(key=lambda c: (-c.surface_score, c.age_hours))
+                all_candidates.sort(
+                    key=lambda c: (
+                        1 if get_program_policy_weight(c.program) < 1.0 else 0,
+                        -(c.surface_score * get_program_policy_weight(c.program)),
+                        c.age_hours,
+                    )
+                )
         else:
-            all_candidates.sort(key=lambda c: (-c.surface_score, c.age_hours))
+            all_candidates.sort(
+                key=lambda c: (
+                    1 if get_program_policy_weight(c.program) < 1.0 else 0,
+                    -(c.surface_score * get_program_policy_weight(c.program)),
+                    c.age_hours,
+                )
+            )
 
         if mark_returned_seen:
             for cand in all_candidates:

@@ -758,6 +758,127 @@ class PythonAIScanner:
 DEFAULT_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
+_AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC: float = 90.0
+_AISCAN_DEFAULT_NATIVE_MAX_FILES: int = 10_000
+_AISCAN_WALK_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    "target",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "coverage",
+    "out",
+    "reports",
+    "runs",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".agents",
+    ".cargo",
+    ".swarm_workspaces",
+    "vendor",
+    "storybook-static",
+})
+_AISCAN_NOISE_TOP_DIRS: frozenset[str] = frozenset({
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "fixtures",
+    "fixture",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "docs",
+    "doc",
+    "benchmark",
+    "benchmarks",
+    "bench",
+    "evals",
+    "testdata",
+    "spec",
+    "specs",
+    "stories",
+    "errors",
+    "__snapshots__",
+})
+_AISCAN_PRIORITY_TOP_DIRS: Tuple[str, ...] = (
+    "src",
+    "packages",
+    "crates",
+    "lib",
+    "app",
+    "apps",
+    "server",
+    "api",
+    "core",
+    "pkg",
+    "internal",
+    "cmd",
+    "services",
+    "turbopack",
+)
+
+
+def _select_aiscan_native_targets(tp: Path, *, max_files: int) -> Tuple[List[Path], bool]:
+    """
+    Returns `([tp], False)` when `tp` has `<= max_files` non-skipped files.
+    For mega-repos exceeding `max_files`, returns prioritized non-noise top-level
+    child directories and `True` so native `aiscan` avoids timing out on monorepo noise.
+    """
+    if not tp.is_dir():
+        return ([tp], False)
+
+    count = 0
+    for walk_root, dirs, files in os.walk(tp, followlinks=False):
+        walk_p = Path(walk_root)
+        kept: List[str] = []
+        for d in dirs:
+            if d.lower() in _AISCAN_WALK_SKIP_DIRS:
+                continue
+            if _is_symlink_or_reparse(walk_p / d):
+                continue
+            kept.append(d)
+        dirs[:] = kept
+        count += len(files)
+        if count > max_files:
+            break
+
+    if count <= max_files:
+        return ([tp], False)
+
+    priority_index = {name: idx for idx, name in enumerate(_AISCAN_PRIORITY_TOP_DIRS)}
+    skip_or_noise = _AISCAN_WALK_SKIP_DIRS | _AISCAN_NOISE_TOP_DIRS
+    selected: List[Path] = []
+    try:
+        for child in tp.iterdir():
+            if not child.is_dir():
+                continue
+            if child.name.startswith("."):
+                continue
+            if _is_symlink_or_reparse(child):
+                continue
+            if child.name.lower() in skip_or_noise:
+                continue
+            selected.append(child)
+    except OSError:
+        return ([], True)
+
+    selected.sort(
+        key=lambda c: (priority_index.get(c.name.lower(), len(_AISCAN_PRIORITY_TOP_DIRS)), c.name.lower())
+    )
+    return (selected, True)
+
 
 def _is_offline_or_test_env() -> bool:
     """Returns True in offline, CI, or pytest runs so host binaries are not accidentally spawned."""
@@ -886,53 +1007,121 @@ class AiscanIntegrator:
 
         # Attempt native Rust binary if installed (or explicitly assigned on the instance)
         if self.binary_path:
-            try:
-                cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
-                proc = subprocess.run(
-                    [str(self.binary_path), "audit", "--json", str(tp)],
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=90,
-                    check=False,
-                    creationflags=cf,
-                )
-                raw_out = (proc.stdout or "").strip()
-                if raw_out:
-                    # Handle optional leading non-JSON log lines safely
-                    json_start = raw_out.find("{")
-                    if json_start >= 0:
-                        data = json.loads(raw_out[json_start:])
+            base_t = _AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC
+            raw_t = os.environ.get("RFCHUNT_AISCAN_NATIVE_TIMEOUT_SEC", "").strip()
+            if raw_t:
+                try:
+                    base_t = max(5.0, float(raw_t))
+                except ValueError:
+                    base_t = _AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC
+
+            native_max_files = _AISCAN_DEFAULT_NATIVE_MAX_FILES
+            raw_mf = os.environ.get("RFCHUNT_AISCAN_NATIVE_MAX_FILES", "").strip()
+            if raw_mf:
+                try:
+                    native_max_files = max(100, int(raw_mf))
+                except ValueError:
+                    native_max_files = _AISCAN_DEFAULT_NATIVE_MAX_FILES
+
+            native_budget: Optional[float] = base_t
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem < 5.0:
+                    logger.info(
+                        "Skipping native aiscan binary: remaining budget %.2fs < 5.0s; using Python fallback",
+                        rem,
+                    )
+                    native_budget = None
+                else:
+                    native_budget = min(base_t, max(5.0, rem * 0.6))
+
+            if native_budget is not None:
+                native_targets, is_mega = _select_aiscan_native_targets(tp, max_files=native_max_files)
+                if is_mega:
+                    if native_targets:
+                        logger.info(
+                            "Mega-repo detected (>%d files); scoping native aiscan to %d non-noise top-level directories",
+                            native_max_files,
+                            len(native_targets),
+                        )
                     else:
-                        data = {}
-                    if isinstance(data, dict) and ("findings" in data or "security_summary" in data or "inventory_summary" in data):
-                        engine_used = "haasonsaas/aiscan"
-                        if isinstance(data.get("inventory_summary"), dict):
-                            native_inventory_summary = dict(data["inventory_summary"])
-                        if isinstance(data.get("recommendations"), list):
-                            native_recommendations = [str(r) for r in data["recommendations"] if r]
-                        for item in data.get("findings") or []:
-                            if not isinstance(item, dict):
-                                continue
-                            issue_type = str(item.get("issue_type") or item.get("type") or item.get("id") or "ai_vulnerability")
-                            desc_text = str(item.get("description") or item.get("message") or issue_type)
-                            fix_text = str(item.get("fix") or item.get("recommendation") or item.get("remediation") or "")
-                            if fix_text and fix_text not in desc_text:
-                                desc_text = f"{desc_text} | Fix: {fix_text}"
-                            findings.append(AIFinding(
-                                finding_type=issue_type,
-                                severity=str(item.get("severity") or "MEDIUM").upper(),
-                                file_path=str(item.get("file") or item.get("file_path") or str(tp)),
-                                line_number=max(1, int(item.get("line") or item.get("line_number") or 1)),
-                                model_or_api=str(item.get("model") or item.get("wrapper") or item.get("id") or "haasonsaas/aiscan"),
-                                description=desc_text,
-                                snippet=str(item.get("snippet") or item.get("context") or ""),
-                            ))
-            except Exception as e:
-                logger.warning("aiscan binary execution failed, using Python fallback: %s", e)
+                        logger.info(
+                            "Mega-repo detected (>%d files) with no non-noise top-level directories; skipping native aiscan",
+                            native_max_files,
+                        )
+                if native_targets:
+                    native_deadline = time.monotonic() + native_budget
+                    cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
+                    for idx, nt in enumerate(native_targets):
+                        rem_native = native_deadline - time.monotonic()
+                        if rem_native < (1.0 if idx == 0 else 5.0):
+                            logger.info(
+                                "Native aiscan budget exhausted (%.2fs remaining); switching to Python fallback",
+                                rem_native,
+                            )
+                            break
+                        per_timeout = (
+                            min(rem_native, max(15.0, native_budget * 0.6))
+                            if len(native_targets) > 1
+                            else rem_native
+                        )
+                        try:
+                            proc = subprocess.run(
+                                [str(self.binary_path), "audit", "--json", str(nt)],
+                                shell=False,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=per_timeout,
+                                check=False,
+                                creationflags=cf,
+                            )
+                            raw_out = (proc.stdout or "").strip()
+                            if raw_out:
+                                # Handle optional leading non-JSON log lines safely
+                                json_start = raw_out.find("{")
+                                if json_start >= 0:
+                                    data = json.loads(raw_out[json_start:])
+                                else:
+                                    data = {}
+                                if isinstance(data, dict) and ("findings" in data or "security_summary" in data or "inventory_summary" in data):
+                                    engine_used = "haasonsaas/aiscan"
+                                    if isinstance(data.get("inventory_summary"), dict):
+                                        native_inventory_summary.update(data["inventory_summary"])
+                                    if isinstance(data.get("recommendations"), list):
+                                        for r in data["recommendations"]:
+                                            if r and str(r) not in native_recommendations:
+                                                native_recommendations.append(str(r))
+                                    for item in data.get("findings") or []:
+                                        if not isinstance(item, dict):
+                                            continue
+                                        issue_type = str(item.get("issue_type") or item.get("type") or item.get("id") or "ai_vulnerability")
+                                        desc_text = str(item.get("description") or item.get("message") or issue_type)
+                                        fix_text = str(item.get("fix") or item.get("recommendation") or item.get("remediation") or "")
+                                        if fix_text and fix_text not in desc_text:
+                                            desc_text = f"{desc_text} | Fix: {fix_text}"
+                                        findings.append(AIFinding(
+                                            finding_type=issue_type,
+                                            severity=str(item.get("severity") or "MEDIUM").upper(),
+                                            file_path=str(item.get("file") or item.get("file_path") or str(nt)),
+                                            line_number=max(1, int(item.get("line") or item.get("line_number") or 1)),
+                                            model_or_api=str(item.get("model") or item.get("wrapper") or item.get("id") or "haasonsaas/aiscan"),
+                                            description=desc_text,
+                                            snippet=str(item.get("snippet") or item.get("context") or ""),
+                                        ))
+                        except subprocess.TimeoutExpired:
+                            logger.warning(
+                                "aiscan binary timed out after %.1fs on %s; switching to Python fallback",
+                                per_timeout,
+                                nt,
+                            )
+                            if native_deadline - time.monotonic() < 5.0:
+                                break
+                            continue
+                        except Exception as e:
+                            logger.warning("aiscan binary execution failed, using Python fallback: %s", e)
 
         # Always run embedded scanner to discover web AI endpoints and AST sinks so endpoints are never dropped
         if tp.is_file():

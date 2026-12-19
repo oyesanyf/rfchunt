@@ -39,9 +39,13 @@ NOISE_DIR_SEGMENTS: frozenset[str] = frozenset(
         "doc",
         "benchmark",
         "benchmarks",
+        "bench",
+        "evals",
         "testdata",
         "spec",
         "specs",
+        "stories",
+        "__snapshots__",
     }
 )
 

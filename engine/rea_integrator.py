@@ -153,6 +153,49 @@ SKIP_WALK_DIRS: Set[str] = {
     ".swarm_workspaces",
 }
 
+_REA_NOISE_WALK_DIRS: frozenset[str] = frozenset({
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "fixtures",
+    "fixture",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "docs",
+    "doc",
+    "benchmark",
+    "benchmarks",
+    "bench",
+    "evals",
+    "testdata",
+    "spec",
+    "specs",
+    "stories",
+    "__snapshots__",
+})
+_REA_PRIORITY_DIRS: Tuple[str, ...] = (
+    "src",
+    "packages",
+    "crates",
+    "lib",
+    "app",
+    "apps",
+    "server",
+    "api",
+    "core",
+    "pkg",
+    "internal",
+    "cmd",
+    "services",
+    "turbopack",
+)
+
 MAX_ASAR_HEADER_BYTES = 16 * 1024 * 1024  # 16 MiB cap against malformed ASAR pickle headers
 MAX_ASAR_ENTRY_BYTES = 8 * 1024 * 1024    # 8 MiB per inner file
 MAX_STATIC_BUNDLE_BYTES = 10 * 1024 * 1024  # 10 MiB per on-disk bundle
@@ -644,6 +687,8 @@ class ReaIntegrator:
         target_path: Path,
         *,
         containment_root: Optional[Path] = None,
+        exclude_noise: bool = False,
+        max_files: Optional[int] = None,
     ) -> Tuple[List[Path], List[str]]:
         """Scans target path for JS/TS/Electron/HTML/sourcemap artifacts; rejects native binaries and symlink escapes fail-closed."""
         limitations: List[str] = []
@@ -735,15 +780,21 @@ class ReaIntegrator:
             return [], limitations
 
         matched: List[Path] = []
+        priority_idx = {name: i for i, name in enumerate(_REA_PRIORITY_DIRS)}
         for root, dirs, files in os.walk(target_path, followlinks=False):
-            dirs[:] = [
+            kept_dirs = [
                 d
                 for d in dirs
                 if d not in SKIP_WALK_DIRS
                 and not d.startswith(".")
+                and (not exclude_noise or d.lower() not in _REA_NOISE_WALK_DIRS)
                 and _within_boundary(Path(root) / d)
             ]
-            for fname in files:
+            if max_files is not None and max_files > 0:
+                kept_dirs.sort(key=lambda d: (priority_idx.get(d.lower(), len(_REA_PRIORITY_DIRS)), d.lower()))
+            dirs[:] = kept_dirs
+            file_iter = sorted(files) if (max_files is not None and max_files > 0) else files
+            for fname in file_iter:
                 ext = Path(fname).suffix.lower()
                 if ext in JS_ARTIFACT_EXTENSIONS:
                     cand = Path(root) / fname
@@ -751,6 +802,11 @@ class ReaIntegrator:
                         limitations.append(f"Skipped out-of-workspace symlink artifact: {cand}")
                         continue
                     matched.append(cand)
+                    if max_files is not None and max_files > 0 and len(matched) >= max_files:
+                        dirs[:] = []
+                        break
+            if max_files is not None and max_files > 0 and len(matched) >= max_files:
+                break
         return matched, limitations
 
     def _inspect_text_artifact(
@@ -1301,6 +1357,8 @@ class ReaIntegrator:
         traffic_session: Optional[TrafficCaptureSession] = None,
         write_reports: bool = True,
         workspace_root: Optional[Union[str, Path]] = None,
+        exclude_noise: bool = False,
+        max_files: Optional[int] = None,
     ) -> ReaAnalysisResult:
         """
         Executes Module 21 surface & bundle analysis across local JS/Electron/.asar/.map/HTML artifacts
@@ -1424,6 +1482,8 @@ class ReaIntegrator:
             local_artifacts, collect_lims = self._collect_js_artifacts(
                 resolved_tp,
                 containment_root=eff_ws,
+                exclude_noise=exclude_noise,
+                max_files=max_files,
             )
             limitations.extend(collect_lims)
 

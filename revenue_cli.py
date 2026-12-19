@@ -153,6 +153,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ooda.add_argument("--embedded", action="store_true", default=False, help="Run purely in-process offline (zero external binaries, zero Ollama calls).")
     p_ooda.add_argument("--model", default=None, help="Optional Ollama model override for Stage 3 verification.")
     p_ooda.add_argument("--no-llm", dest="no_llm", action="store_true", default=False, help="Disable Stage 3 LLM verification layer.")
+    p_ooda.add_argument("--max-duration", type=float, default=None, help="Optional soft wall-clock budget in seconds for fast-ooda before flushing report.")
+    p_ooda.add_argument("--max-files", type=int, default=None, help="Optional max production files cap for Stage 1 mega-repo scans (default: 5000).")
     p_ooda.add_argument("--trigger-browser", dest="trigger_browser", action="store_true", default=False, help="Emit /browser stage-draft handoff spec for Loop 4 verified findings.")
     p_ooda.add_argument("--json", dest="json_out", action="store_true", default=False, help="Print full JSON OODA report to stdout.")
 
@@ -911,6 +913,8 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             eligibility_db=elig_db,
             out_dir=args.out,
             trigger_browser=bool(args.trigger_browser),
+            max_duration_sec=getattr(args, "max_duration", None),
+            max_files=getattr(args, "max_files", None),
         )
         if args.out:
             out_dir = Path(args.out)

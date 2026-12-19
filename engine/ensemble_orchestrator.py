@@ -10085,6 +10085,8 @@ class EnsembleOrchestrator:
         poc_runner: LinuxPocRunner | None = None,
         out_dir: Path | str | None = None,
         trigger_browser: bool = False,
+        max_duration_sec: float | None = None,
+        max_files: int | None = None,
     ) -> dict[str, Any]:
         """
         Loop 3 Strict 3-Stage Parallel OODA Funnel:
@@ -10103,6 +10105,11 @@ class EnsembleOrchestrator:
         from engine.ollama_concurrency_guard import get_shared_ollama_guard
 
         t0 = time.monotonic()
+        ooda_deadline: float | None = (
+            (t0 + float(max_duration_sec))
+            if (max_duration_sec is not None and float(max_duration_sec) > 0)
+            else None
+        )
         repo_p = Path(repo_path)
         eff_program = (program or self.program or "generic").strip().lower()
         eff_workers = default_cpu_workers(max_cpu_workers)
@@ -10181,6 +10188,8 @@ class EnsembleOrchestrator:
                 signal_score=float(signal_score),
                 eligibility_db_path=elig_db_path,
                 ollama_evaluator=None,
+                max_duration_sec=max_duration_sec,
+                max_files=max_files,
             )
             try:
                 asyncio.get_running_loop()
@@ -10278,53 +10287,60 @@ class EnsembleOrchestrator:
         }
 
         if not self.embedded and self.enable_llm_verify and stage2_selected:
-            from engine.gha_llm_verifier import verify_gha_findings_with_llm
+            if ooda_deadline is not None and time.monotonic() >= ooda_deadline:
+                stage3_telemetry["status"] = "skipped_budget_exhausted"
+            else:
+                from engine.gha_llm_verifier import verify_gha_findings_with_llm
 
-            guard = get_shared_ollama_guard()
-            _reset_guard_on_endpoint_change(guard)
-            active_model = self.model
-            for cand in stage2_selected[:5]:
-                cand_label = str(cand.get("id") or cand.get("rule_id") or cand.get("file_path") or "candidate")
-                if guard.is_circuit_open():
+                guard = get_shared_ollama_guard()
+                _reset_guard_on_endpoint_change(guard)
+                active_model = self.model
+                stage3_budget_hit = False
+                for cand in stage2_selected[:5]:
+                    if ooda_deadline is not None and time.monotonic() >= ooda_deadline:
+                        stage3_budget_hit = True
+                        break
+                    cand_label = str(cand.get("id") or cand.get("rule_id") or cand.get("file_path") or "candidate")
+                    if guard.is_circuit_open():
+                        stage3_results.append(
+                            {
+                                "candidate": cand_label,
+                                "status": "skipped_circuit_open",
+                                "findings": 0,
+                            }
+                        )
+                        continue
+                    cand_ef = _finding_from_dict(cand, default_engine=str(cand.get("engine") or "stage1"))
+                    llm_f, llm_tele = verify_gha_findings_with_llm(
+                        repo_p,
+                        [cand_ef],
+                        model=active_model,
+                        embedded=False,
+                        force_ollama=True,
+                        guard=guard,
+                    )
+                    if (
+                        llm_tele.get("status") == "completed"
+                        and llm_tele.get("downshifted_from")
+                        and llm_tele.get("model")
+                    ):
+                        active_model = str(llm_tele["model"])
+                    stage3_findings.extend(llm_f)
                     stage3_results.append(
                         {
                             "candidate": cand_label,
-                            "status": "skipped_circuit_open",
-                            "findings": 0,
+                            "status": llm_tele.get("status"),
+                            "model": llm_tele.get("model"),
+                            "findings": len(llm_f),
+                            "telemetry": llm_tele,
                         }
                     )
-                    continue
-                cand_ef = _finding_from_dict(cand, default_engine=str(cand.get("engine") or "stage1"))
-                llm_f, llm_tele = verify_gha_findings_with_llm(
-                    repo_p,
-                    [cand_ef],
-                    model=active_model,
-                    embedded=False,
-                    force_ollama=True,
-                    guard=guard,
-                )
-                if (
-                    llm_tele.get("status") == "completed"
-                    and llm_tele.get("downshifted_from")
-                    and llm_tele.get("model")
-                ):
-                    active_model = str(llm_tele["model"])
-                stage3_findings.extend(llm_f)
-                stage3_results.append(
-                    {
-                        "candidate": cand_label,
-                        "status": llm_tele.get("status"),
-                        "model": llm_tele.get("model"),
-                        "findings": len(llm_f),
-                        "telemetry": llm_tele,
-                    }
-                )
-            stage3_telemetry = {
-                "status": "completed",
-                "candidates_evaluated": len(stage3_results),
-                "findings_emitted": len(stage3_findings),
-                "results": stage3_results,
-            }
+                stage3_telemetry = {
+                    "status": "partial_timeout" if stage3_budget_hit else "completed",
+                    "candidates_evaluated": len(stage3_results),
+                    "findings_emitted": len(stage3_findings),
+                    "results": stage3_results,
+                }
         else:
             stage3_telemetry["status"] = (
                 "skipped_embedded"

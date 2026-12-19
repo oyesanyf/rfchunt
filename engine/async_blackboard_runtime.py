@@ -125,6 +125,10 @@ _NOISE_PATH_PARTS: tuple[str, ...] = (
     "/docs/",
     "/doc/",
     "/benchmarks/",
+    "/bench/",
+    "/evals/",
+    "/stories/",
+    "/__snapshots__/",
 )
 
 _NOISE_FILE_SUFFIXES: tuple[str, ...] = (
@@ -285,6 +289,10 @@ _REPO_WALK_SKIP_DIRS: frozenset[str] = frozenset({
     "target",
     "dist",
     "build",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    "coverage",
     ".agents",
     ".cargo",
     "out",
@@ -293,6 +301,94 @@ _REPO_WALK_SKIP_DIRS: frozenset[str] = frozenset({
     "logs",
     ".ruff_cache",
 })
+_REPO_WALK_NOISE_DIRS: frozenset[str] = frozenset({
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "fixtures",
+    "fixture",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "docs",
+    "doc",
+    "benchmark",
+    "benchmarks",
+    "bench",
+    "evals",
+    "testdata",
+    "spec",
+    "specs",
+    "stories",
+    "__snapshots__",
+})
+DEFAULT_FAST_OODA_MAX_FILES = 5000
+_PROD_PRIORITY_TOP_DIRS: frozenset[str] = frozenset({
+    "src",
+    "packages",
+    "crates",
+    "lib",
+    "app",
+    "apps",
+    "server",
+    "api",
+    "core",
+    "pkg",
+    "internal",
+    "cmd",
+    "services",
+    "turbopack",
+    ".github",
+})
+_CODE_PRIORITY_EXTS: frozenset[str] = frozenset({
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs",
+    ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".rb", ".php", ".cs",
+    ".swift", ".scala", ".sh", ".sql", ".graphql", ".rego", ".cedar",
+})
+_CONFIG_PRIORITY_EXTS: frozenset[str] = frozenset({
+    ".yml", ".yaml", ".json", ".toml", ".xml", ".env", ".tf", ".hcl",
+})
+
+
+def _prioritize_and_cap_repo_files(rel_files: Sequence[str], *, max_files: int) -> tuple[list[str], bool]:
+    """
+    Filters non-production noise dirs and deterministically prioritizes production
+    source files up to `max_files` for mega-repositories.
+    """
+    if max_files <= 0 or len(rel_files) <= max_files:
+        return (list(rel_files), False)
+
+    filtered: list[str] = []
+    for rf in rel_files:
+        parent_parts = rf.replace("\\", "/").lower().split("/")[:-1]
+        if any(seg in _REPO_WALK_NOISE_DIRS for seg in parent_parts):
+            continue
+        filtered.append(rf)
+
+    candidates = filtered if filtered else list(rel_files)
+
+    def _sort_key(rf: str) -> tuple[int, int, int, str]:
+        norm = rf.replace("\\", "/").lstrip("./")
+        parts = norm.lower().split("/")
+        top_seg = parts[0] if len(parts) > 1 else ""
+        dir_tier = 0 if top_seg in _PROD_PRIORITY_TOP_DIRS else 1
+        suffix = Path(norm).suffix.lower()
+        if suffix in _CODE_PRIORITY_EXTS:
+            ext_tier = 0
+        elif suffix in _CONFIG_PRIORITY_EXTS:
+            ext_tier = 1
+        else:
+            ext_tier = 2
+        depth = norm.count("/")
+        return (dir_tier, ext_tier, depth, rf)
+
+    candidates.sort(key=_sort_key)
+    return (candidates[:max_files], True)
 _REPO_WALK_CACHE: dict[str, tuple[float, list[str]]] = {}
 _REPO_WALK_CACHE_LOCK = threading.Lock()
 _REPO_WALK_CACHE_MAX = 16
@@ -1482,14 +1578,57 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
     repo_root = Path(repo_path_str) if repo_path_str else None
     repo_exists = bool(repo_root is not None and repo_root.is_dir())
 
+    raw_max_files = payload.get("max_files")
+    if raw_max_files is not None:
+        try:
+            eff_max_files = max(100, int(raw_max_files)) if int(raw_max_files) > 0 else 0
+        except (TypeError, ValueError):
+            eff_max_files = DEFAULT_FAST_OODA_MAX_FILES
+    else:
+        env_mf = os.environ.get("RFCHUNT_FAST_OODA_MAX_FILES", "").strip()
+        if env_mf:
+            try:
+                eff_max_files = max(100, int(env_mf))
+            except ValueError:
+                eff_max_files = DEFAULT_FAST_OODA_MAX_FILES
+        else:
+            eff_max_files = DEFAULT_FAST_OODA_MAX_FILES
+
+    stage_deadline: float | None = None
+    stage_max_dur = payload.get("max_duration_sec")
+    if stage_max_dur is not None:
+        try:
+            dur_f = float(stage_max_dur)
+            if dur_f > 0:
+                stage_deadline = t0 + dur_f
+        except (TypeError, ValueError):
+            stage_deadline = None
+
+    mega_repo_capped = False
+    repo_files_total = 0
+    cached_walk: list[str] = []
+    stage_budget_exhausted = False
+
+    def _stage_budget_ok() -> bool:
+        nonlocal stage_budget_exhausted
+        if stage_deadline is not None and time.monotonic() >= stage_deadline:
+            stage_budget_exhausted = True
+            return False
+        return True
+
     if repo_exists and repo_root is not None:
         parity_targets = active_target_files if has_explicit_targets else None
         raw_cached_files = payload.get("cached_repo_files")
-        cached_walk: list[str] = (
+        raw_cached_walk: list[str] = (
             [str(f) for f in raw_cached_files]
             if isinstance(raw_cached_files, (list, tuple)) and raw_cached_files
             else _get_cached_repo_walk(repo_root)
         )
+        repo_files_total = len(raw_cached_walk)
+        if not has_explicit_targets and eff_max_files > 0 and repo_files_total > eff_max_files:
+            cached_walk, mega_repo_capped = _prioritize_and_cap_repo_files(raw_cached_walk, max_files=eff_max_files)
+        else:
+            cached_walk = raw_cached_walk
         raw_allowed = payload.get("allowed_scanners")
         allowed_set: set[str] | None = (
             {str(s).strip().lower() for s in raw_allowed if str(s).strip()}
@@ -1536,7 +1675,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
 
         if not skip_repo_wide_walkers:
             # 3. M1 TruffleHog Secret Scanner (diff-scoped when parity_targets provided)
-            if _scanner_enabled("trufflehog"):
+            if _stage_budget_ok() and _scanner_enabled("trufflehog"):
                 try:
                     from engine.trufflehog_scanner import scan_secrets_with_trufflehog  # type: ignore
 
@@ -1556,7 +1695,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                     errors.append(f"trufflehog: {exc}")
 
             # 4. M1 Mobile App Auditor (diff-scoped when parity_targets provided)
-            if _scanner_enabled("mobile_mobsf"):
+            if _stage_budget_ok() and _scanner_enabled("mobile_mobsf"):
                 try:
                     from engine.mobile_app_auditor import audit_mobile_app  # type: ignore
 
@@ -1576,7 +1715,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                     errors.append(f"mobile_mobsf: {exc}")
 
             # 5. M1 API Surface & JWT/SD-JWT Auditor (always allow_live=False in Stage 1, diff-scoped)
-            if _scanner_enabled("api_jwt_sdjwt"):
+            if _stage_budget_ok() and _scanner_enabled("api_jwt_sdjwt"):
                 try:
                     from engine.api_jwt_sdjwt_auditor import audit_api_and_jwt  # type: ignore
 
@@ -1598,7 +1737,7 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                     errors.append(f"api_jwt_sdjwt: {exc}")
 
             # 6. M1 AI-Infra-Guard & DeepAudit Auditor (diff-scoped when parity_targets provided)
-            if _scanner_enabled("ai_infra_guard"):
+            if _stage_budget_ok() and _scanner_enabled("ai_infra_guard"):
                 try:
                     from engine.ai_infra_guard_auditor import audit_ai_infra  # type: ignore
 
@@ -1612,34 +1751,40 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
                     errors.append(f"ai_infra_guard: {exc}")
 
             # 7. Existing deterministic REA hook (only when JS/TS assets exist, write_reports=False)
-            try:
-                has_js_ts = _has_js_ts_assets(repo_root, active_target_files, max_files=80, cached_files=cached_walk)
-                if has_js_ts:
-                    from engine.linux_poc_runner import run_rea_hook
+            if _stage_budget_ok():
+                try:
+                    has_js_ts = _has_js_ts_assets(repo_root, active_target_files, max_files=80, cached_files=cached_walk)
+                    if has_js_ts:
+                        from engine.linux_poc_runner import run_rea_hook
 
-                    scanners_run.append("rea")
-                    rea_res = run_rea_hook(repo_root)
-                    for item in rea_res.get("findings") or ():
-                        raw_findings.append(_normalize_finding_dict(item, default_engine="rea"))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"rea: {exc}")
+                        scanners_run.append("rea")
+                        rea_res = (
+                            run_rea_hook(repo_root, exclude_noise=True, max_files=eff_max_files)
+                            if mega_repo_capped
+                            else run_rea_hook(repo_root)
+                        )
+                        for item in rea_res.get("findings") or ():
+                            raw_findings.append(_normalize_finding_dict(item, default_engine="rea"))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"rea: {exc}")
 
             # 8. Bounded Formal spec check if OpenAPI/IAM/StateMachine files exist in repo_root
-            try:
-                specs = _discover_formal_spec_files(repo_root, max_files=2, cached_files=cached_walk)
-                if specs["openapi"] or specs["iam"] or specs["state_machine"]:
-                    scanners_run.append("z3_formal")
-                    formal_sub = run_formal_and_differential_check(
-                        {
-                            "openapi_spec": str(specs["openapi"][0]) if specs["openapi"] else None,
-                            "iam_policy": str(specs["iam"][0]) if specs["iam"] else None,
-                            "state_machine": str(specs["state_machine"][0]) if specs["state_machine"] else None,
-                            "target_name": program or repo_root.name,
-                        }
-                    )
-                    raw_findings.extend(formal_sub.get("findings") or [])
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"z3_formal: {exc}")
+            if _stage_budget_ok():
+                try:
+                    specs = _discover_formal_spec_files(repo_root, max_files=2, cached_files=cached_walk)
+                    if specs["openapi"] or specs["iam"] or specs["state_machine"]:
+                        scanners_run.append("z3_formal")
+                        formal_sub = run_formal_and_differential_check(
+                            {
+                                "openapi_spec": str(specs["openapi"][0]) if specs["openapi"] else None,
+                                "iam_policy": str(specs["iam"][0]) if specs["iam"] else None,
+                                "state_machine": str(specs["state_machine"][0]) if specs["state_machine"] else None,
+                                "target_name": program or repo_root.name,
+                            }
+                        )
+                        raw_findings.extend(formal_sub.get("findings") or [])
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"z3_formal: {exc}")
 
     # 9. Also run formal/differential subcheck if explicit formal inputs were supplied
     if any(
@@ -1690,6 +1835,10 @@ def run_stage1_cpu_check(intent_payload: dict[str, Any]) -> dict[str, Any]:
         "scanners_run": scanners_run,
         "scanners_unavailable": scanners_unavailable,
         "errors": errors,
+        "mega_repo_capped": mega_repo_capped,
+        "repo_files_total": repo_files_total,
+        "repo_files_scanned": len(cached_walk),
+        "stage1_budget_exhausted": stage_budget_exhausted,
         "elapsed_ms": elapsed_ms,
     }
 
@@ -2487,6 +2636,8 @@ async def run_local_rfchunt_async(
     eligibility_db_path: str | Path | None = None,
     ollama_evaluator: Callable[..., Any] | None = None,
     remote_dispatcher: Callable[..., Any] | None = None,
+    max_duration_sec: float | None = None,
+    max_files: int | None = None,
 ) -> dict[str, Any]:
     """
     Crash-recoverable Async SQLite WAL Blackboard + Windows-spawn-safe
@@ -2494,6 +2645,11 @@ async def run_local_rfchunt_async(
     Stage 2 ACDSO Pareto/anomaly ranking, and single-slot Stage 3 evaluation.
     """
     t0 = time.monotonic()
+    deadline: float | None = (
+        (t0 + float(max_duration_sec))
+        if (max_duration_sec is not None and float(max_duration_sec) > 0)
+        else None
+    )
     run_nonce = uuid.uuid4().hex
     try:
         resolved_repo_str = str(Path(repo_path).resolve())
@@ -2522,6 +2678,10 @@ async def run_local_rfchunt_async(
                 itype = str(s.get("intent_type") or "stage1_cpu")
                 payload = dict(s.get("payload") if isinstance(s.get("payload"), dict) else s)
                 payload.setdefault("repo_path", str(repo_path))
+                if max_files is not None and int(max_files) > 0:
+                    payload.setdefault("max_files", int(max_files))
+                if itype == "stage1_cpu" and max_duration_sec is not None and float(max_duration_sec) > 0:
+                    payload.setdefault("max_duration_sec", float(max_duration_sec) * 0.65)
                 await blackboard.aenqueue_intent(
                     itype,
                     payload,
@@ -2534,9 +2694,14 @@ async def run_local_rfchunt_async(
                     dedup_key=s.get("dedup_key"),
                 )
         elif not resume and not blackboard.list_intents(status="PENDING", limit=1):
+            default_payload: dict[str, Any] = {"repo_path": str(repo_path)}
+            if max_files is not None and int(max_files) > 0:
+                default_payload["max_files"] = int(max_files)
+            if max_duration_sec is not None and float(max_duration_sec) > 0:
+                default_payload["max_duration_sec"] = float(max_duration_sec) * 0.65
             await blackboard.aenqueue_intent(
                 "stage1_cpu",
-                {"repo_path": str(repo_path)},
+                default_payload,
                 lane=2,
                 priority=0.5,
                 dedup_key=f"seed_repo:{Path(repo_path).resolve()}",
@@ -2583,6 +2748,7 @@ async def run_local_rfchunt_async(
         state_lock = asyncio.Lock()
         work_cond = asyncio.Condition()
         in_flight_workers = 0
+        budget_exhausted = False
         loop = asyncio.get_running_loop()
         repo_path_obj = Path(repo_path)
         if eff_workers <= 1 and repo_path_obj.is_dir():
@@ -2590,12 +2756,16 @@ async def run_local_rfchunt_async(
         mp_ctx = multiprocessing.get_context("spawn") if eff_workers > 1 else None
 
         async def _worker_loop(worker_idx: int, pool: ProcessPoolExecutor | None) -> None:
-            nonlocal stage1_noise_count, intents_completed, intents_failed, in_flight_workers
+            nonlocal stage1_noise_count, intents_completed, intents_failed, in_flight_workers, budget_exhausted
             worker_id = f"spawn_worker_{worker_idx}"
             while True:
                 # Honor Lane 1 priority when signal_score < 1.0, otherwise pick highest priority across lanes
                 preferred_lane = 1 if float(signal_score) < 1.0 else None
                 async with work_cond:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        budget_exhausted = True
+                        work_cond.notify_all()
+                        break
                     intent = await blackboard.aclaim_intent(worker_id, lane=preferred_lane)
                     if intent is None and preferred_lane is not None:
                         intent = await blackboard.aclaim_intent(worker_id, lane=None)
@@ -2717,6 +2887,8 @@ async def run_local_rfchunt_async(
                             if pid > 0:
                                 worker_pids.add(pid)
                             stage1_noise_count += int(res.get("dropped_noise_count", 0) or 0)
+                            if res.get("stage1_budget_exhausted"):
+                                budget_exhausted = True
                             stage1_production_findings.extend(prod_items)
 
                         # Persist facts onto Blackboard
@@ -2772,6 +2944,7 @@ async def run_local_rfchunt_async(
                         if (
                             enable_loop2
                             and cur_depth < max_depth
+                            and (deadline is None or time.monotonic() < deadline)
                             and (sig_kws or (landed_fact and not is_sibling_intent and unseen_changed_from_facts))
                         ):
                             eff_repo = str(payload.get("repo_path") or repo_path)
@@ -2826,19 +2999,22 @@ async def run_local_rfchunt_async(
         # Stage 3 Single-Slot LLM evaluation (bounded by both max_net_concurrency and stage3_sem=1)
         stage3_results: list[dict[str, Any]] = []
         if ollama_evaluator is not None and stage2_selected:
-            async def _eval_one(cand: dict[str, Any]) -> dict[str, Any]:
-                async with net_sem, stage3_sem:
-                    if inspect.iscoroutinefunction(ollama_evaluator):
-                        out = await ollama_evaluator(cand)
-                    else:
-                        out = await asyncio.to_thread(ollama_evaluator, cand)
-                        if inspect.isawaitable(out):
-                            out = await out
-                    return out if isinstance(out, dict) else {"result": out}
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exhausted = True
+            else:
+                async def _eval_one(cand: dict[str, Any]) -> dict[str, Any]:
+                    async with net_sem, stage3_sem:
+                        if inspect.iscoroutinefunction(ollama_evaluator):
+                            out = await ollama_evaluator(cand)
+                        else:
+                            out = await asyncio.to_thread(ollama_evaluator, cand)
+                            if inspect.isawaitable(out):
+                                out = await out
+                        return out if isinstance(out, dict) else {"result": out}
 
-            stage3_results = list(
-                await asyncio.gather(*[_eval_one(c) for c in stage2_selected])
-            )
+                stage3_results = list(
+                    await asyncio.gather(*[_eval_one(c) for c in stage2_selected])
+                )
 
         all_facts = await blackboard.alist_facts(
             limit=500,
@@ -2854,7 +3030,8 @@ async def run_local_rfchunt_async(
         )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
         return {
-            "status": "completed",
+            "status": "partial_timeout" if budget_exhausted else "completed",
+            "budget_exhausted": budget_exhausted,
             "db_path": str(db_path),
             "cpu_workers": eff_workers,
             "max_net_concurrency": eff_net,

@@ -15,7 +15,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,6 +44,72 @@ def resolve_eligibility_db_path(db_path: str | Path | None = None) -> Path:
 
 VALID_STATUSES = frozenset({"UNLOCKED", "BLOCKED_SIGNAL", "PAUSED", "NOT_FOUND"})
 VALID_OUTCOMES = frozenset({"TRIAGED", "RESOLVED", "BOUNTY", "DUPLICATE", "INFORMATIVE", "NA", "NO_FINDING"})
+
+# Effective 2026-12-17, Vercel tightened its HackerOne bug bounty rewards for
+# open-source repositories to focus on critical/React2Shell-level findings due
+# to 100x AI report volume. Deprioritize Vercel OSS repos below other unlocked
+# paid BBP targets while keeping them eligible when no higher-ROI targets remain.
+# Override via RFCHUNT_PROGRAM_POLICY_WEIGHTS="vercel=1.0" (or JSON object).
+DEFAULT_OSS_PROGRAM_POLICY_WEIGHTS: dict[str, float] = {
+    "vercel": 0.25,
+}
+
+
+def get_program_policy_weights(env: Mapping[str, str] | None = None) -> dict[str, float]:
+    """Returns normalized per-program policy priority weights (default `1.0` when unlisted)."""
+    weights = dict(DEFAULT_OSS_PROGRAM_POLICY_WEIGHTS)
+    env_map = env if env is not None else os.environ
+    raw = str(env_map.get("RFCHUNT_PROGRAM_POLICY_WEIGHTS") or "").strip()
+    if not raw:
+        return weights
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    key = str(k or "").strip().lower()
+                    if not key:
+                        continue
+                    try:
+                        w = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if w != w:
+                        continue
+                    weights[key] = max(0.0, min(2.0, w))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        return weights
+
+    for item in raw.split(","):
+        part = item.strip()
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip().lower()
+        if not key:
+            continue
+        try:
+            w = float(v.strip())
+        except ValueError:
+            continue
+        if w != w:
+            continue
+        weights[key] = max(0.0, min(2.0, w))
+    return weights
+
+
+def get_program_policy_weight(program: str, *, env: Mapping[str, str] | None = None) -> float:
+    """Returns the priority multiplier for `program` (`1.0` = normal, `< 1.0` = deprioritized)."""
+    key = str(program or "").strip().lower()
+    if not key:
+        return 1.0
+    return float(get_program_policy_weights(env=env).get(key, 1.0))
+
+
+def is_program_deprioritized(program: str, *, env: Mapping[str, str] | None = None) -> bool:
+    """Returns True when `program` has a policy weight strictly below `1.0`."""
+    return get_program_policy_weight(program, env=env) < 1.0
 
 DEFAULT_RECHECK_HOURS: dict[str, int] = {
     "UNLOCKED": 24,
