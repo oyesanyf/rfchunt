@@ -1757,10 +1757,26 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
         return True
 
     fp_low = str(fp or "").strip().lower()
+    fp_norm = fp_low.replace("\\", "/")
+    while fp_norm.startswith("./"):
+        fp_norm = fp_norm[2:]
     rid_low = str(rid or "").strip().lower()
     title_low = str(item.get("title") or "").strip().lower()
 
-    basename = fp_low.rsplit("/", 1)[-1]
+    if (
+        fp_norm.startswith(("vendor/", "_vendor/", "docs/", "src/compiled/", ".git/"))
+        or fp_norm == ".git"
+        or "/vendor/" in fp_norm
+        or "/_vendor/" in fp_norm
+        or "/.git/" in fp_norm
+        or "/docs/" in fp_norm
+        or "/src/compiled/" in fp_norm
+    ):
+        return True
+
+    basename = fp_norm.rsplit("/", 1)[-1]
+    if basename in ("packed-refs", "fetch_head") and ".git" in fp_norm:
+        return True
     is_lockfile = basename in _POE_LOCKFILE_NAMES or basename.endswith((".lock", ".sum"))
     if is_lockfile and (
         "http_framing" in title_low
@@ -1817,6 +1833,7 @@ def _run_stage3_poe_escalation(
     env: Mapping[str, str],
     max_candidates: int | None = None,
     time_budget_sec: float | None = None,
+    fresh_changed_files: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Bounded offline-safe PoE escalation for HIGH/CRITICAL corroborated static leads."""
     if max_candidates is not None:
@@ -1839,7 +1856,15 @@ def _run_stage3_poe_escalation(
             parsed_tb = 90.0
         eff_time_budget_sec = max(10.0, min(300.0, parsed_tb))
 
-    indexed_candidates: list[tuple[tuple[int, int, int, int, int, int], dict[str, Any]]] = []
+    fresh_changed_set: set[str] = set()
+    for raw_cf in fresh_changed_files or ():
+        cf_norm = str(raw_cf or "").strip().replace("\\", "/")
+        while cf_norm.startswith("./"):
+            cf_norm = cf_norm[2:]
+        if cf_norm:
+            fresh_changed_set.add(cf_norm.lower())
+
+    indexed_candidates: list[tuple[tuple[int, int, int, int, int, int, int], dict[str, Any]]] = []
     seen: set[str] = set()
     try:
         from engine.local_triage_drafter import is_production_code_path
@@ -1880,15 +1905,29 @@ def _run_stage3_poe_escalation(
                 if not fp or not is_production_code_path(fp):
                     continue
                 members = item.get("member_findings") if isinstance(item.get("member_findings"), list) else []
-                first_rule = next(
-                    (str(m.get("rule_id") or "").strip() for m in members if isinstance(m, dict) and m.get("rule_id")),
-                    "",
-                )
-                rid = str(item.get("rule_id") or first_rule or "").strip()
+
+                def _hydrate_member_field(*keys: str) -> str:
+                    for k in keys:
+                        val = str(item.get(k) or "").strip()
+                        if val:
+                            return val
+                    for m in members:
+                        if not isinstance(m, Mapping):
+                            continue
+                        meta = m.get("metadata") if isinstance(m.get("metadata"), Mapping) else {}
+                        for k in keys:
+                            val = str(m.get(k) or meta.get(k) or "").strip()
+                            if val:
+                                return val
+                    return ""
+
+                rid = _hydrate_member_field("rule_id")
                 if _is_low_signal_poe_candidate(item, fp, rid):
                     continue
                 ln = int(item.get("line") or item.get("line_number") or 1)
-                cwe = str(item.get("cwe") or item.get("cwe_family") or "").strip().upper()
+                cwe = _hydrate_member_field("cwe", "cwe_family", "cwe_id").upper()
+                func_name = _hydrate_member_field("function_name", "func_name", "symbol")
+                snippet_val = _hydrate_member_field("snippet", "code_snippet", "sink_expression")
                 dedup_k = f"{fp.lower()}|{ln}|{rid.lower() or cwe}"
                 if dedup_k in seen:
                     continue
@@ -1901,6 +1940,10 @@ def _run_stage3_poe_escalation(
                     cand["rule_id"] = rid
                 if cwe:
                     cand.setdefault("cwe", cwe)
+                if func_name:
+                    cand.setdefault("function_name", func_name)
+                if snippet_val:
+                    cand.setdefault("snippet", snippet_val)
 
                 engines = _extract_candidate_engines(item)
                 title_low = str(item.get("title") or "").strip().lower()
@@ -1910,6 +1953,22 @@ def _run_stage3_poe_escalation(
                     else 0
                 )
                 is_workflow = 1 if fp.lower().startswith(".github/workflows/") else 0
+                fp_norm_low = fp.strip().replace("\\", "/")
+                while fp_norm_low.startswith("./"):
+                    fp_norm_low = fp_norm_low[2:]
+                fp_norm_low = fp_norm_low.lower()
+                fresh_diff_tier = (
+                    0
+                    if (
+                        bool(item.get("changed_in_fresh_diff"))
+                        or fp_norm_low in fresh_changed_set
+                        or any(
+                            fp_norm_low.endswith("/" + cf) or cf.endswith("/" + fp_norm_low)
+                            for cf in fresh_changed_set
+                        )
+                    )
+                    else 1
+                )
                 disposition_up = str(item.get("disposition") or "").strip().upper()
                 corroborated_tier = (
                     0
@@ -1920,6 +1979,7 @@ def _run_stage3_poe_escalation(
                 prio_key = (
                     is_abstract_lean_only,
                     is_workflow,
+                    fresh_diff_tier,
                     corroborated_tier,
                     sev_tier,
                     -len(engines),
@@ -2169,6 +2229,139 @@ def maybe_start_modelfusion_server(
     return {"started": True, "reachable": False, "endpoint": endpoint, "note": "spawned_warming_up"}
 
 
+def _has_h1_api_credentials(env: Mapping[str, str]) -> bool:
+    """Checks process `env` and `RFCHUNT_ROOT / '.env.local'` for HackerOne API credentials."""
+    user = str(
+        env.get("H1_USERNAME")
+        or env.get("HACKERONE_API_USERNAME")
+        or env.get("HACKERONE_USERNAME")
+        or ""
+    ).strip()
+    token = str(
+        env.get("H1_API_TOKEN")
+        or env.get("HACKERONE_API_TOKEN")
+        or env.get("HACKERONE_API_KEY")
+        or ""
+    ).strip()
+    if user and token:
+        return True
+
+    env_local = RFCHUNT_ROOT / ".env.local"
+    if not env_local.is_file():
+        return False
+    try:
+        for raw_line in env_local.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if not v:
+                continue
+            if k in ("H1_USERNAME", "HACKERONE_API_USERNAME", "HACKERONE_USERNAME") and not user:
+                user = v
+            elif k in ("H1_API_TOKEN", "HACKERONE_API_TOKEN", "HACKERONE_API_KEY") and not token:
+                token = v
+            if user and token:
+                return True
+    except OSError:
+        return False
+    return bool(user and token)
+
+
+def _find_expiring_private_invites(
+    invites: Sequence[Mapping[str, Any]],
+    *,
+    within_days: int = 7,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Returns pending private invites whose `expires_at` falls within `0..within_days` days."""
+    from email.utils import parsedate_to_datetime
+
+    ref_now = now if now is not None else datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    max_secs = max(1, int(within_days)) * 86400.0
+    expiring: list[dict[str, Any]] = []
+
+    for inv in invites or ():
+        if not isinstance(inv, Mapping):
+            continue
+        status_low = str(inv.get("status") or "pending_review").strip().lower()
+        if status_low not in ("", "pending", "pending_review", "unread"):
+            continue
+        raw_exp = str(inv.get("expires_at") or "").strip()
+        if not raw_exp:
+            continue
+        exp_dt: datetime | None = None
+        try:
+            exp_dt = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+        except ValueError:
+            exp_dt = None
+        if exp_dt is None:
+            try:
+                exp_dt = parsedate_to_datetime(raw_exp)
+            except (TypeError, ValueError):
+                exp_dt = None
+        if exp_dt is None:
+            for fmt in ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%Y-%m-%d %H:%M:%S", "%m/%d/%Y"):
+                try:
+                    exp_dt = datetime.strptime(raw_exp, fmt)
+                    break
+                except ValueError:
+                    continue
+        if exp_dt is None:
+            continue
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=UTC)
+        delta_sec = (exp_dt.astimezone(UTC) - ref_now).total_seconds()
+        if 0.0 <= delta_sec <= max_secs:
+            expiring.append(dict(inv))
+    return expiring
+
+
+def _extract_scope_hosts_for_har(rec: Any) -> list[str]:
+    """Extracts deduplicated hostname/wildcard scope patterns from a `ProgramEligibilityRecord`."""
+    if rec is None:
+        return []
+    hosts: list[str] = []
+    seen: set[str] = set()
+
+    def _add_host(raw_val: str) -> None:
+        tok = str(raw_val or "").strip()
+        if not tok:
+            return
+        if "://" in tok:
+            try:
+                parsed = urllib.parse.urlparse(tok)
+                tok = (parsed.hostname or "").strip()
+            except ValueError:
+                tok = ""
+        else:
+            tok = tok.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+            if ":" in tok and not tok.startswith("["):
+                tok = tok.split(":", 1)[0].strip()
+        tok_low = tok.strip(".").lower()
+        if not tok_low or tok_low in ("github.com", "gitlab.com", "bitbucket.org", "hackerone.com"):
+            return
+        if tok_low not in seen:
+            seen.add(tok_low)
+            hosts.append(tok_low)
+
+    for attr_name in ("in_scope_assets", "in_scope_domains"):
+        vals = getattr(rec, attr_name, None)
+        if isinstance(vals, (list, tuple, set)):
+            for item in vals:
+                _add_host(str(item))
+
+    summary_txt = str(getattr(rec, "scope_summary", "") or "").strip()
+    if summary_txt:
+        for m in re.finditer(r"(?:https?://)?((?:\*\.)?(?:[a-z0-9-]+\.)+[a-z]{2,})", summary_txt, re.IGNORECASE):
+            _add_host(m.group(1))
+    return hosts
+
+
 def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
     args = ctx["args"]
     out_root: Path = ctx["out_root"]
@@ -2298,6 +2491,8 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
         ]
         if args.eligibility_db:
             sync_cmd.extend(["--db", args.eligibility_db])
+        if _has_h1_api_credentials(env):
+            sync_cmd.append("--sync-api-programs")
         steps.append(
             run_step(
                 "stage0_sync_public_directory",
@@ -2477,6 +2672,50 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                         targets_to_audit.append((spec.program_handle, c_path))
                         target_repo_slug_by_path[str(c_path)] = spec.slug
 
+    fresh_scores: dict[str, float] = {}
+    fresh_changed_files_by_repo: dict[str, list[str]] = {}
+    fq_path = cycle_dir / "fresh_hunt_queue.json"
+    if not args.dry_run and fq_path.is_file():
+        try:
+            fq_doc = json.loads(fq_path.read_text(encoding="utf-8", errors="replace"))
+            fq_cands = fq_doc.get("candidates") if isinstance(fq_doc, dict) else (fq_doc if isinstance(fq_doc, list) else [])
+            for fc in fq_cands or []:
+                if not isinstance(fc, dict):
+                    continue
+                fc_repo = str(fc.get("repo") or fc.get("repository") or "").strip().lower()
+                if not fc_repo:
+                    continue
+                try:
+                    fc_score = float(
+                        fc.get("surface_score")
+                        if fc.get("surface_score") is not None
+                        else (fc.get("ml_score") if fc.get("ml_score") is not None else (fc.get("score") or 0.0))
+                    )
+                except (TypeError, ValueError):
+                    fc_score = 0.0
+                if fc_score > fresh_scores.get(fc_repo, -1.0):
+                    fresh_scores[fc_repo] = fc_score
+                raw_cf = fc.get("changed_files")
+                if isinstance(raw_cf, list):
+                    bucket = fresh_changed_files_by_repo.setdefault(fc_repo, [])
+                    seen_cf = set(bucket)
+                    for rel_cf in raw_cf:
+                        if len(bucket) >= 80:
+                            break
+                        cf_norm = str(rel_cf or "").strip().replace("\\", "/")
+                        while cf_norm.startswith("./"):
+                            cf_norm = cf_norm[2:]
+                        if cf_norm and not os.path.isabs(cf_norm) and not Path(cf_norm).is_absolute() and cf_norm not in seen_cf:
+                            seen_cf.add(cf_norm)
+                            bucket.append(cf_norm)
+        except (OSError, json.JSONDecodeError, ValueError):
+            fresh_scores = {}
+            fresh_changed_files_by_repo = {}
+    ctx["fresh_changed_files_by_repo"] = fresh_changed_files_by_repo
+
+    non_deprioritized_remaining_watchlist = 0
+    wl_items_for_remaining: list[dict[str, str]] = []
+
     if (args.clone_unlocked or explicit_repo_items) and not args.embedded:
         repos_cache = out_root / "repos_cache"
         wl_items: list[dict[str, str]] = []
@@ -2504,31 +2743,6 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
         # already-processed revisions (at cached HEAD) and targets in timeout cooldown
         # so fresh, unscanned, highest-scoring repos are picked before truncating to max_repos.
         if wl_items and not args.dry_run:
-            fresh_scores: dict[str, float] = {}
-            fq_path = cycle_dir / "fresh_hunt_queue.json"
-            if fq_path.is_file():
-                try:
-                    fq_doc = json.loads(fq_path.read_text(encoding="utf-8", errors="replace"))
-                    fq_cands = fq_doc.get("candidates") if isinstance(fq_doc, dict) else (fq_doc if isinstance(fq_doc, list) else [])
-                    for fc in fq_cands or []:
-                        if not isinstance(fc, dict):
-                            continue
-                        fc_repo = str(fc.get("repo") or fc.get("repository") or "").strip().lower()
-                        if not fc_repo:
-                            continue
-                        try:
-                            fc_score = float(
-                                fc.get("surface_score")
-                                if fc.get("surface_score") is not None
-                                else (fc.get("ml_score") if fc.get("ml_score") is not None else (fc.get("score") or 0.0))
-                            )
-                        except (TypeError, ValueError):
-                            fc_score = 0.0
-                        if fc_score > fresh_scores.get(fc_repo, -1.0):
-                            fresh_scores[fc_repo] = fc_score
-                except (OSError, json.JSONDecodeError, ValueError):
-                    fresh_scores = {}
-
             timeout_map: dict[str, Any] = {}
             rep_state_path = out_root / "replenished_targets.json"
             if rep_state_path.is_file():
@@ -2628,6 +2842,49 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 seen_target_paths.add(repo_dir.resolve())
                 target_repo_slug_by_path[str(repo_dir.resolve())] = item["repo"]
                 targets_to_audit.append((item["program"], repo_dir))
+        wl_items_for_remaining = list(wl_items)
+
+    if wl_items_for_remaining:
+        try:
+            from engine.program_eligibility_db import is_program_deprioritized
+
+            queued_slugs_low = {str(s or "").strip().lower() for s in target_repo_slug_by_path.values() if s}
+            dedup_db_rem = ctx.get("dedup_db")
+            force_rescan_rem = bool(getattr(args, "force_rescan", False))
+            repos_cache_rem = out_root / "repos_cache"
+            for rem_item in wl_items_for_remaining:
+                rem_slug = str(rem_item.get("repo") or "").strip()
+                rem_slug_low = rem_slug.lower()
+                rem_prog = str(rem_item.get("program") or "").strip().lower()
+                if not rem_slug_low or rem_slug_low in queued_slugs_low:
+                    continue
+                if is_program_deprioritized(rem_prog, env=env):
+                    continue
+                elig_ok, _ = check_program_eligibility(
+                    rem_prog,
+                    eligibility_db_path=args.eligibility_db,
+                    allow_blocked=args.allow_blocked,
+                    signal_score=getattr(args, "signal_score", None),
+                )
+                if not elig_ok:
+                    continue
+                if dedup_db_rem is not None and not force_rescan_rem:
+                    cached_rem_dir = repos_cache_rem / rem_slug.replace("/", "__")
+                    if cached_rem_dir.is_dir():
+                        try:
+                            done_rem, _, _, _ = dedup_db_rem.is_target_processed(
+                                rem_prog,
+                                cached_rem_dir,
+                                repo_slug=rem_slug,
+                            )
+                            if done_rem:
+                                continue
+                        except Exception:  # noqa: BLE001
+                            pass
+                non_deprioritized_remaining_watchlist += 1
+        except Exception:  # noqa: BLE001
+            non_deprioritized_remaining_watchlist = 0
+    ctx["non_deprioritized_remaining_watchlist"] = non_deprioritized_remaining_watchlist
 
     # Fallback: auto-discover local unlocked target repos under `--targets-dir` (or sibling `targets/`)
     # when no explicit `--target`/`--repo`/`--clone-unlocked` targets were provided so scheduled or
@@ -2779,6 +3036,25 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         target_bb = blackboard_db if getattr(args, "blackboard_db", None) else str(t_out / "blackboard.sqlite3")
         ooda_should_resume = (not args.dry_run) and _blackboard_has_recoverable_intents(target_bb)
 
+        fresh_cf_map: dict[str, list[str]] = ctx.get("fresh_changed_files_by_repo") or {}
+        slug_low = (repo_slug_hint or target_dir.name.replace("__", "/")).strip().lower()
+        target_changed_files: list[str] = []
+        seen_tcf: set[str] = set()
+        target_dir_resolved = target_dir.resolve()
+        for rel_cf in fresh_cf_map.get(slug_low, []):
+            cf_norm = str(rel_cf or "").strip().replace("\\", "/")
+            while cf_norm.startswith("./"):
+                cf_norm = cf_norm[2:]
+            if not cf_norm or cf_norm in seen_tcf:
+                continue
+            try:
+                cand_p = (target_dir_resolved / cf_norm).resolve()
+                if cand_p.is_relative_to(target_dir_resolved) and cand_p.is_file():
+                    seen_tcf.add(cf_norm)
+                    target_changed_files.append(cf_norm)
+            except (OSError, ValueError):
+                continue
+
         # Stage 2: Fast 3-Stage OODA Funnel (Loop 3 + Loop 4 Auto-PoC Gate)
         ooda_timeout_sec, ooda_max_dur_sec = compute_stage2_fast_ooda_timeout(
             None,
@@ -2804,6 +3080,14 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             str(t_out / "fast_ooda"),
             "--json",
         ]
+        if target_changed_files and not args.dry_run:
+            changed_files_path = t_out / "fresh_changed_files.json"
+            changed_files_path.parent.mkdir(parents=True, exist_ok=True)
+            changed_files_path.write_text(
+                json.dumps({"repo": slug_low, "changed_files": target_changed_files}, indent=2),
+                encoding="utf-8",
+            )
+            ooda_cmd.extend(["--changed-files-file", str(changed_files_path)])
         if ooda_should_resume:
             ooda_cmd.append("--resume")
         if args.cpu_workers:
@@ -2986,6 +3270,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 t_out,
                 target_dir=target_dir,
                 env=env,
+                fresh_changed_files=target_changed_files,
             )
 
         # Stage 3.5: Auto-Port verified findings into QA-checked, secret/PHI-redacted HackerOne drafts
@@ -3044,6 +3329,23 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     t_res["local_triage_drafts"] = list(ld_res.get("created_drafts") or [])
                 except Exception as exc:  # noqa: BLE001
                     t_res["local_triage_drafts_error"] = str(exc)[:200]
+
+            # Stage 3.7: Strictly Local-Only High-Signal Researcher Leads (never auto-staged to H1)
+            try:
+                from engine.local_leads_brief import extract_high_signal_local_leads
+
+                t_res["local_high_signal_leads"] = extract_high_signal_local_leads(
+                    t_out / "ensemble_audit" / "ensemble_report.json",
+                    fast_ooda_report_path=t_out / "fast_ooda" / "fast_ooda_report.json",
+                    repo_path=target_dir,
+                    program=prog,
+                    repo_slug=repo_slug_hint or target_dir.name.replace("__", "/"),
+                    fresh_changed_files=target_changed_files,
+                    max_leads=3,
+                )
+            except Exception as exc:  # noqa: BLE001
+                t_res["local_high_signal_leads"] = []
+                t_res["local_high_signal_leads_error"] = str(exc)[:200]
 
             timed_out_steps = [st for st in local_steps if st.get("status") == "timeout"]
             if timed_out_steps:
@@ -3240,6 +3542,13 @@ def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
 
                 har_out_dir = cycle_dir / f"har_{h_idx:02d}_{re.sub(r'[^A-Za-z0-9._-]+', '_', har_path.stem)[:40]}"
                 har_out_dir.mkdir(parents=True, exist_ok=True)
+                har_in_scope_hosts: list[str] = []
+                if har_elig_db is not None and har_prog and har_prog != "generic":
+                    try:
+                        har_rec_db = har_elig_db.get(har_prog)
+                        har_in_scope_hosts = _extract_scope_hosts_for_har(har_rec_db)
+                    except Exception:  # noqa: BLE001
+                        har_in_scope_hosts = []
                 har_hunter = HarThreatHunter(
                     reports_dir=str(har_out_dir),
                     scan_profile="hackerone",
@@ -3247,7 +3556,12 @@ def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
                     enable_rea=True,
                     enable_llm=not bool(getattr(args, "no_llm", False)) and not bool(getattr(args, "embedded", False)),
                 )
-                har_res = har_hunter.analyze_har(har_path, write_reports=True)
+                har_res = har_hunter.analyze_har(
+                    har_path,
+                    write_reports=True,
+                    program=har_prog,
+                    in_scope_hosts=har_in_scope_hosts or None,
+                )
                 har_findings = list(har_res.get("findings") or [])
                 har_rec["findings_count"] = len(har_findings)
                 har_rec["entries_analyzed"] = int(har_res.get("entries_analyzed") or 0)
@@ -3341,9 +3655,18 @@ def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
     try:
         from engine.queue_replenisher import assess_queue_starvation
 
+        audited_targets = [
+            t
+            for t in per_target_results
+            if str(t.get("status") or "").strip().lower()
+            not in ("skipped_ineligible", "skipped_already_processed")
+        ]
+        non_deprioritized_remaining = int(ctx.get("non_deprioritized_remaining_watchlist", 0) or 0)
         starv = assess_queue_starvation(
             per_target_results,
             har_hunted_count=int(har_hunt_summary.get("hunted_count") or 0),
+            target_programs=[str(t.get("program") or "") for t in audited_targets],
+            non_deprioritized_remaining=non_deprioritized_remaining,
         )
         auto_rep_enabled = (
             bool(getattr(args, "auto_replenish", False)) or bool(getattr(args, "watch", False))
@@ -3351,6 +3674,7 @@ def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
         queue_starvation_summary.update(
             {
                 "starvation_detected": starv.starvation_detected,
+                "low_roi_starvation": starv.low_roi_starvation,
                 "reason": starv.reason,
                 "auto_replenish_enabled": auto_rep_enabled,
                 "fresh_audited_before_replenish": starv.fresh_audited_count,
@@ -3403,7 +3727,7 @@ def _stage_starvation_replenish(ctx: dict[str, Any]) -> dict[str, Any]:
             rep_res = replenisher.replenish(
                 out_root=out_root,
                 max_replenish=max_rep,
-                signal_score=float(getattr(args, "signal_score", 0.0) or 0.0),
+                signal_score=(float(args.signal_score) if getattr(args, "signal_score", None) is not None else None),
                 allow_blocked=bool(getattr(args, "allow_blocked", False)),
                 existing_targets=targets_to_audit,
                 offline=bool(args.embedded),
@@ -4184,6 +4508,56 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         "new_drafts": local_drafts_created_list,
     }
 
+    all_cycle_leads: list[dict[str, Any]] = []
+    for tr in per_target_results:
+        for lead_item in tr.get("local_high_signal_leads") or []:
+            if isinstance(lead_item, dict):
+                all_cycle_leads.append(lead_item)
+
+    local_leads_summary: dict[str, Any] = {
+        "count": len(all_cycle_leads),
+        "markdown_path": str(out_root / "local_leads" / "HIGH_SIGNAL_LEADS.md"),
+        "json_path": str(out_root / "local_leads" / "high_signal_leads.json"),
+        "hackerone_staged": False,
+        "auto_submitted": False,
+    }
+    if not args.dry_run:
+        try:
+            from engine.local_leads_brief import write_local_high_signal_leads
+
+            w_leads = write_local_high_signal_leads(
+                out_root,
+                all_cycle_leads,
+                cycle_label=cycle_dir.name,
+            )
+            local_leads_summary["count"] = int(w_leads.get("lead_count", len(all_cycle_leads)) or 0)
+            local_leads_summary["markdown_path"] = str(
+                w_leads.get("markdown_path") or local_leads_summary["markdown_path"]
+            )
+            local_leads_summary["json_path"] = str(
+                w_leads.get("json_path") or local_leads_summary["json_path"]
+            )
+        except Exception as exc:  # noqa: BLE001
+            local_leads_summary["error"] = str(exc)[:200]
+
+    all_priv_invites_for_summary = list(email_sync_summary.get("private_invitations") or [])
+    if (
+        not all_priv_invites_for_summary
+        and str(email_sync_summary.get("status") or "") == "skipped"
+        and (out_root / "private_invitations_inbox.json").is_file()
+    ):
+        try:
+            _existing_inbox = json.loads(
+                (out_root / "private_invitations_inbox.json").read_text(encoding="utf-8", errors="replace")
+            )
+            if isinstance(_existing_inbox, dict) and isinstance(_existing_inbox.get("private_invitations"), list):
+                all_priv_invites_for_summary = [
+                    x for x in _existing_inbox["private_invitations"] if isinstance(x, dict)
+                ]
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    expiring_priv_invites = _find_expiring_private_invites(all_priv_invites_for_summary, within_days=7)
+
     summary: dict[str, Any] = {
         "schema": "rfchunt.autonomous_hunt_cycle.v1",
         "cycle_number": cycle_num,
@@ -4227,6 +4601,7 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         "ready_to_click_submit_count": len(ready_to_click_submit),
         "ready_to_click_submit": ready_to_click_submit,
         "local_triage_drafts": local_triage_drafts_summary,
+        "local_high_signal_leads": local_leads_summary,
         "held_signal_recovery_drafts": held_signal_recovery_drafts,
         "signal_recovery_plan": signal_recovery_plan_dict,
         "ready_urls": urls_to_submit,
@@ -4246,6 +4621,8 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
             "new_private_invitations_count": int(email_sync_summary.get("new_private_invitations_count", 0) or 0),
             "new_private_invitations": list(email_sync_summary.get("new_private_invitations") or []),
             "private_invitations": list(email_sync_summary.get("private_invitations") or []),
+            "expiring_soon_count": len(expiring_priv_invites),
+            "expiring_soon_invites": expiring_priv_invites,
         },
         "failed_steps": failed_steps,
         "steps": steps,
@@ -4277,7 +4654,7 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         (cycle_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         (out_root / "latest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-        all_priv_invites = list(email_sync_summary.get("private_invitations") or [])
+        all_priv_invites = list(all_priv_invites_for_summary)
         new_priv_invites = list(email_sync_summary.get("new_private_invitations") or [])
         (out_root / "private_invitations_inbox.json").write_text(
             json.dumps(
@@ -4351,6 +4728,7 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
             f"- **HAR Files Hunted**: discovered=`{har_hunt_summary.get('discovered_count', 0)}`, hunted=`{har_hunt_summary.get('hunted_count', 0)}`, skipped=`{har_hunt_summary.get('skipped_count', 0)}`, findings=`{har_hunt_summary.get('findings_count', 0)}`, drafts=`{har_hunt_summary.get('ported_drafts_count', 0)}`",
             f"- **Queue Starvation & Auto-Replenish**: starved=`{queue_starvation_summary.get('starvation_detected')}`, reason=`{queue_starvation_summary.get('reason')}`, status=`{queue_starvation_summary.get('replenish_status')}`, replenished=`{queue_starvation_summary.get('replenished_count', 0)}`",
             f"- **Local Triage Drafts (`local_drafts/`, zero H1 staging)**: new=`{local_triage_drafts_summary.get('new_count', 0)}`, total=`{local_triage_drafts_summary.get('total_count', 0)}`, index=`{local_triage_drafts_summary.get('index_path')}`",
+            f"- **Local High-Signal Leads (`local_leads/`, never H1-staged)**: count=`{local_leads_summary.get('count', 0)}`, path=`{local_leads_summary.get('markdown_path')}`",
             f"- **Quant Economics Brief**: status=`{quant_economics_summary.get('status')}`, oss_top=`{', '.join(quant_economics_summary.get('track_a_top_programs') or []) or 'none'}`, private_har=`{', '.join(quant_economics_summary.get('track_b_private_har_programs') or []) or 'none'}`",
             f"- **Auto Memory Clean**: status=`{memory_reclaim_summary.get('status')}`, graph=`{(summary.get('langgraph') or {}).get('engine', 'linear')}`, rss_reclaimed=`{memory_reclaim_summary.get('reclaimed_rss_mb', 0.0)}MB`, free_ram=`{(memory_reclaim_summary.get('after') or {}).get('free_ram_gb', 'n/a')}GB`, cycle_dirs_pruned=`{memory_reclaim_summary.get('cycle_dirs_pruned', 0)}`, repos_cache_pruned=`{memory_reclaim_summary.get('repos_cache_pruned', 0)}` (`{memory_reclaim_summary.get('repos_cache_mb_freed', 0.0)}MB`), qa_cache_hits=`{qa_cache_summary.get('cache_hits', 0)}`",
             f"- **Failed Steps**: `{', '.join(failed_steps) or 'none'}`",
@@ -4395,6 +4773,14 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
                 )
         else:
             md_lines.append("- *(None detected in this sync.)*")
+        if expiring_priv_invites:
+            exp_handles = ", ".join(
+                f"`/{inv.get('program_handle') or inv.get('program_name')}` (expires `{inv.get('expires_at')}`)"
+                for inv in expiring_priv_invites[:5]
+            )
+            md_lines.append(
+                f"- **Expiring Private Invites (<=7d, manual review only)**: {len(expiring_priv_invites)} invite(s) — {exp_handles}"
+            )
         (out_root / "latest_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     ctx["summary"] = summary
@@ -4606,6 +4992,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "targets_to_audit": [],
         "target_repo_slug_by_path": {},
         "per_target_results": [],
+        "fresh_changed_files_by_repo": {},
+        "non_deprioritized_remaining_watchlist": 0,
     }
 
     def _preflight_memory_node(_state: dict[str, Any]) -> dict[str, Any]:

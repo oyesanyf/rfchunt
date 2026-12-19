@@ -10102,6 +10102,7 @@ class EnsembleOrchestrator:
         trigger_browser: bool = False,
         max_duration_sec: float | None = None,
         max_files: int | None = None,
+        changed_files: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """
         Loop 3 Strict 3-Stage Parallel OODA Funnel:
@@ -10128,6 +10129,14 @@ class EnsembleOrchestrator:
         repo_p = Path(repo_path)
         eff_program = (program or self.program or "generic").strip().lower()
         eff_workers = default_cpu_workers(max_cpu_workers)
+        clean_changed_files: list[str] = [
+            item.strip()
+            for item in (changed_files or ())
+            if isinstance(item, str)
+            and item.strip()
+            and not os.path.isabs(item.strip())
+            and not Path(item.strip()).is_absolute()
+        ]
 
         bb_str = str(blackboard_db)
         if bb_str != ":memory:":
@@ -10146,7 +10155,28 @@ class EnsembleOrchestrator:
                     discovered_specs = _discover_formal_spec_files(repo_p, max_files=2)
                 except Exception:  # noqa: BLE001, S110
                     pass
-            seed_intents = [
+            seed_intents = []
+            if clean_changed_files:
+                seed_intents.append(
+                    {
+                        "intent_type": "stage1_cpu",
+                        "payload": {
+                            "repo_path": str(repo_p),
+                            "program": eff_program,
+                            "embedded": self.embedded,
+                            "no_external_scanners": self.no_external_scanners,
+                            "cpu_work_iters": 0,
+                            "target_files": list(clean_changed_files),
+                            "propagate_siblings": True,
+                            "is_fresh_diff": True,
+                        },
+                        "program": eff_program,
+                        "lane": 2,
+                        "priority": 0.98,
+                        "dedup_key": f"fast_ooda:{run_nonce}:diff_stage1",
+                    }
+                )
+            seed_intents.append(
                 {
                     "intent_type": "stage1_cpu",
                     "payload": {
@@ -10159,10 +10189,10 @@ class EnsembleOrchestrator:
                     },
                     "program": eff_program,
                     "lane": 2,
-                    "priority": 0.9,
+                    "priority": 0.88 if clean_changed_files else 0.9,
                     "dedup_key": f"fast_ooda:{run_nonce}:stage1",
                 }
-            ]
+            )
             if eff_workers >= 2:
                 has_specs = bool(
                     discovered_specs.get("openapi")

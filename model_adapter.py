@@ -237,6 +237,41 @@ def validate_abliterated_output(
     }
 
 
+def _resolve_default_ollama_timeout() -> float:
+    """Resolves default Ollama HTTP timeout (300s CPU-only, 120s GPU) honoring `OLLAMA_TIMEOUT`."""
+    raw = os.environ.get("OLLAMA_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0.0:
+                return val
+        except ValueError:
+            pass
+    try:
+        import ollama_manager
+
+        res = ollama_manager.get_runtime_system_resources()
+        free_vram = (
+            res.get("free_vram_mb", 0.0)
+            if isinstance(res, dict)
+            else getattr(res, "free_vram_mb", 0.0)
+        )
+        return 120.0 if float(free_vram or 0.0) > 0.0 else 300.0
+    except Exception:
+        return 300.0
+
+
+def _resolve_ollama_num_ctx() -> int:
+    """Resolves clamped `num_ctx` window (`2048..16384`, default `4096`) via `RFCHUNT_OLLAMA_NUM_CTX`."""
+    raw = os.environ.get("RFCHUNT_OLLAMA_NUM_CTX", "").strip()
+    if raw:
+        try:
+            return max(2048, min(16384, int(raw)))
+        except ValueError:
+            pass
+    return 4096
+
+
 class ModelFusionAdapter:
     """
     Manages LLM inference and panel fusion across models.
@@ -284,8 +319,15 @@ class ModelFusionAdapter:
         self.sized_qwen = self._size_qwen_for_free_memory(self.free_ram_gb)
         self.custom_panel_models: List[str] = [str(m).strip() for m in (panel_models or []) if str(m).strip()]
 
-        timeout_env = os.environ.get("OLLAMA_TIMEOUT", "120.0")
-        self.timeout = float(timeout_env) if float(timeout_env) > 0 else None
+        timeout_env_raw = os.environ.get("OLLAMA_TIMEOUT", "").strip()
+        if timeout_env_raw:
+            try:
+                parsed_to = float(timeout_env_raw)
+                self.timeout: Optional[float] = parsed_to if parsed_to > 0.0 else None
+            except ValueError:
+                self.timeout = _resolve_default_ollama_timeout()
+        else:
+            self.timeout = _resolve_default_ollama_timeout()
 
         self.paid_config: PaidModelConfig = load_paid_model_config(
             env_local_path=env_local_path,
@@ -1046,6 +1088,7 @@ class ModelFusionAdapter:
                 "temperature": 0.15 if schema_hint is not None else 0.4,
                 "repeat_penalty": 1.15,
                 "num_predict": effective_predict,
+                "num_ctx": _resolve_ollama_num_ctx(),
             },
         }
         if not is_r1:

@@ -363,6 +363,8 @@ def extract_local_triage_candidates(
     if not target_out_dir.is_dir():
         return []
 
+    from engine.ensemble_orchestrator import coerce_confidence_float
+
     raw_candidates: list[dict[str, Any]] = []
     seen_local: set[str] = set()
 

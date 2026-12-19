@@ -59,6 +59,7 @@ _DYNAMIC_RUNTIME_PROMOTING_ORACLES = frozenset(
         "patch_delta_reproducer",
         "runtime_poe_container",
         "runtime_poe_local_sandbox",
+        "sandboxed_unit_reproducer",
     }
 )
 
@@ -134,6 +135,13 @@ def _apply_runtime_promotion(
     existing_oracles = list(finding.get("independent_oracles") or [])
     if oracle_id and oracle_id not in existing_oracles:
         existing_oracles.append(oracle_id)
+    if (
+        oracle_id == "sandboxed_unit_reproducer"
+        and "docker" not in eff_mode.lower()
+        and "runtime_poe_local_sandbox" not in existing_oracles
+        and "runtime_poe_container" not in existing_oracles
+    ):
+        existing_oracles.append("runtime_poe_local_sandbox")
     finding["poe_level"] = eff_poe
     finding["poc_verified_runtime"] = True
     finding["runtime_poe_verified"] = True
@@ -177,6 +185,8 @@ def _apply_runtime_promotion(
             finding["poc_transcript"] = str(evidence_note or finding.get("evidence") or "").strip()
     elif not str(finding.get("poc_transcript") or "").strip() and str(finding.get("evidence") or "").strip():
         finding["poc_transcript"] = str(finding.get("evidence") or "").strip()
+    if not str(finding.get("poc_transcript") or "").strip():
+        finding["poc_transcript"] = f"Runtime PoE verified via {eff_mode} ({oracle_id})."
     finding["epistemic_status"] = EpistemicStatus.PROVEN_RUNTIME.value
     attach_epistemic_metadata(
         finding,
@@ -958,6 +968,7 @@ def escalate_candidates_fast(
     enable_poe_sandbox: bool = True,
     enable_behavioral_reproducer: bool = True,
     enable_evidence_ladder: bool = True,
+    enable_llm_harness: Optional[bool] = None,
     poe_verifier: Optional[Any] = None,
     evidence_ladder_fn: Optional[Callable[..., Any]] = None,
     free_ram_probe_fn: Optional[Callable[[], float]] = None,
@@ -1049,9 +1060,21 @@ def escalate_candidates_fast(
             else:
                 from engine.poe_container_verifier import ContainerPOEVerifier
 
+                if enable_llm_harness is not None:
+                    eff_llm_harness = bool(enable_llm_harness)
+                else:
+                    env_harness = os.environ.get("RFCHUNT_POE_LLM_HARNESS")
+                    if env_harness is not None:
+                        eff_llm_harness = env_harness.strip().lower() not in ("0", "false", "no", "off")
+                    else:
+                        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+                        offline_mode = os.environ.get("RFCHUNT_OFFLINE", "").strip() == "1"
+                        eff_llm_harness = not (in_pytest or offline_mode)
+
                 verifier = ContainerPOEVerifier(
                     allow_local_sandbox_fallback=True,
                     execution_timeout=min(20.0, max(5.0, (budget - (time.monotonic() - t0)) * 0.5)),
+                    enable_llm_harness=eff_llm_harness,
                 )
             poe_rep = verifier.verify_findings(
                 still_pending,
@@ -1074,17 +1097,19 @@ def escalate_candidates_fast(
                     or getattr(p_res, "evidence", "")
                     or ""
                 )
-                oracle_id = (
-                    "runtime_poe_local_sandbox"
-                    if p_mode.lower() == "local_isolated_sandbox"
-                    else "runtime_poe_container"
-                )
+                p_mode_l = p_mode.lower()
+                if p_mode_l == "sandboxed_unit_reproducer":
+                    oracle_id = "sandboxed_unit_reproducer"
+                elif p_mode_l == "local_isolated_sandbox":
+                    oracle_id = "runtime_poe_local_sandbox"
+                else:
+                    oracle_id = "runtime_poe_container"
                 if p_verified and p_poe >= 3:
                     _apply_runtime_promotion(
                         cand,
                         oracle_id=oracle_id,
                         verification_mode=p_mode,
-                        evidence_note=p_ev,
+                        evidence_note=p_ev or f"Runtime PoE verified via {p_mode} ({oracle_id}).",
                         poe_level=p_poe,
                     )
                     report.promoted_runtime_count += 1

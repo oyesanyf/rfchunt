@@ -155,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ooda.add_argument("--no-llm", dest="no_llm", action="store_true", default=False, help="Disable Stage 3 LLM verification layer.")
     p_ooda.add_argument("--max-duration", type=float, default=None, help="Optional soft wall-clock budget in seconds for fast-ooda before flushing report.")
     p_ooda.add_argument("--max-files", type=int, default=None, help="Optional max production files cap for Stage 1 mega-repo scans (default: 5000).")
+    p_ooda.add_argument("--changed-files-file", default=None, help="Optional JSON file listing repo-relative <72h changed files for diff-prioritized Stage 1 analysis.")
     p_ooda.add_argument("--trigger-browser", dest="trigger_browser", action="store_true", default=False, help="Emit /browser stage-draft handoff spec for Loop 4 verified findings.")
     p_ooda.add_argument("--json", dest="json_out", action="store_true", default=False, help="Print full JSON OODA report to stdout.")
 
@@ -234,6 +235,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--limit", type=int, default=25, help="Max programs to fetch (default: 25).")
     p_sync.add_argument("--bounties-only", action="store_true", help="Filter directory sync to bounty-paying programs only.")
     p_sync.add_argument("--vdp-only", action="store_true", help="Filter directory sync to non-monetary VDPs only (fast Signal building).")
+    p_sync.add_argument(
+        "--sync-api-programs",
+        action="store_true",
+        default=False,
+        help="Also sync authenticated HackerOne Hacker API v1 programs & structured_scopes into ProgramEligibilityDB when credentials exist.",
+    )
+    p_sync.add_argument("--api-limit", type=int, default=100, help="Max programs to sync from authenticated HackerOne Hacker API v1 (default: 100).")
     p_sync.add_argument("--json", dest="json_out", action="store_true", help="Print structured JSON output.")
 
     p_recon = sub.add_parser(
@@ -903,6 +911,22 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             if elig_db_raw and str(elig_db_raw).strip()
             else None
         )
+        changed_files: list[str] | None = None
+        cf_arg = getattr(args, "changed_files_file", None)
+        if cf_arg and str(cf_arg).strip():
+            cf_path = Path(str(cf_arg).strip())
+            raw_cf = json.loads(cf_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cf, dict):
+                raw_cf = raw_cf.get("changed_files") or raw_cf.get("files") or []
+            if isinstance(raw_cf, list):
+                changed_files = [
+                    item.strip()
+                    for item in raw_cf
+                    if isinstance(item, str)
+                    and item.strip()
+                    and not os.path.isabs(item.strip())
+                    and not Path(item.strip()).is_absolute()
+                ]
         res = orch.run_fast_parallel_ooda(
             args.target,
             program=args.program,
@@ -915,6 +939,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             trigger_browser=bool(args.trigger_browser),
             max_duration_sec=getattr(args, "max_duration", None),
             max_files=getattr(args, "max_files", None),
+            changed_files=changed_files,
         )
         if args.out:
             out_dir = Path(args.out)
@@ -1278,13 +1303,28 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                 except Exception as exc:  # noqa: BLE001
                     errors_list.append(f"{camp.handle}: {exc}")
 
-        out_payload = {
+        api_res: dict[str, Any] | None = None
+        if bool(getattr(args, "sync_api_programs", False)):
+            try:
+                from engine.hackerone_porter import sync_authenticated_h1_programs_to_db
+
+                api_res = sync_authenticated_h1_programs_to_db(
+                    db_path=db.db_path,
+                    limit=max(1, int(getattr(args, "api_limit", 100) or 100)),
+                )
+            except Exception as exc:  # noqa: BLE001
+                api_res = {"status": "error", "error": str(exc)}
+                errors_list.append(f"api_program_sync: {exc}")
+
+        out_payload: dict[str, Any] = {
             "status": "completed",
             "upserted_count": len(upserted),
             "upserted": upserted,
             "summary_counts": db.summary_counts(),
             "errors": errors_list,
         }
+        if api_res is not None:
+            out_payload["api_program_sync"] = api_res
         if args.json_out:
             print(json.dumps(out_payload, indent=2))
         else:

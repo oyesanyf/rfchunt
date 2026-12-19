@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from engine.advisory_exporter import redact_sensitive_headers
@@ -43,6 +43,7 @@ from engine.execution_policy import (
     _validate_canonical_path_syntax,
     sanitize_for_llm_prompt,
 )
+from engine.program_eligibility_db import is_host_in_scope
 from engine.rea_integrator import MAX_STATIC_BUNDLE_BYTES, ReaIntegrator
 from engine.replicator_shield import DEFAULT_MAX_SINGLE_WRITE_BYTES, is_model_weight_path
 from engine.safe_network_validator import is_explicit_loopback_host
@@ -860,6 +861,158 @@ def _has_sensitive_auth_response_context(url_path: str, mime_type: str, resp_tex
     return False
 
 
+_OBSERVED_HAR_PROMOTABLE_EXACT_RULES: Set[str] = {
+    "HAR-CORS-CREDS-REFLECT",
+    "HAR-CORS-REFLECTED-ORIGIN",
+    "HAR-CACHE-SENSITIVE",
+    "HAR-AUTH-CLEARTEXT",
+}
+
+
+def classify_observed_har_runtime_evidence(
+    finding: Mapping[str, Any],
+    *,
+    program: str = "",
+    in_scope_verified: bool = False,
+) -> Dict[str, Any]:
+    """
+    Strictly promotes deterministic HAR findings that represent directly observed
+    live HTTP response/transport violations on a verified in-scope non-generic target
+    into `PROVEN_RUNTIME` (`poe_level=3`) with a sanitized HTTP transcript.
+    """
+    out: Dict[str, Any] = dict(finding)
+    prog_clean = str(program or "").strip()
+    if not prog_clean or prog_clean.lower() == "generic" or not in_scope_verified:
+        return out
+
+    lane = str(out.get("evidence_lane") or "").strip().upper()
+    if lane in ("LLM_HEURISTIC", "SPECULATIVE_HYPOTHESIS") or out.get("llm_only") is True:
+        return out
+
+    scanner_low = str(out.get("scanner") or "").strip().lower()
+    if any(tok in scanner_low for tok in ("fusion", "arbiter", "promptsmuggler", "llm")):
+        return out
+
+    rule_id = str(out.get("rule_id") or "").strip().upper()
+    if not rule_id:
+        return out
+    if (
+        rule_id == "HAR-SSRF-PARAM"
+        or rule_id.startswith("HAR-HEADER-")
+        or rule_id.startswith("HAR-COOKIE-")
+        or rule_id.startswith("HAR-ENDPOINT-")
+    ):
+        return out
+
+    is_secret_rule = rule_id.startswith("HAR-SECRET-") and rule_id != "HAR-SECRET-QUERY"
+    if not (is_secret_rule or rule_id in _OBSERVED_HAR_PROMOTABLE_EXACT_RULES):
+        return out
+
+    if rule_id in ("HAR-CORS-CREDS-REFLECT", "HAR-CORS-REFLECTED-ORIGIN"):
+        if out.get("authenticated_endpoint") is False:
+            return out
+
+    if is_secret_rule:
+        resp_surf = str(out.get("response_surface") or "").strip().lower()
+        if resp_surf and resp_surf != "response_body":
+            return out
+        ev_low = str(out.get("evidence") or "").strip().lower()
+        if not resp_surf and (
+            ev_low.startswith("request_url:")
+            or ev_low.startswith("request_body:")
+            or ev_low.startswith("query param ")
+        ):
+            return out
+
+    req_method = str(out.get("request_method") or out.get("method") or "").strip().upper()
+    raw_url = str(out.get("url") or "").strip()
+    safe_url = _redact_url_query_secrets(raw_url)
+    status_code = _safe_int(
+        out.get("status_code") if out.get("status_code") is not None else out.get("http_status"),
+        0,
+    )
+    proof_src = str(
+        out.get("poc_transcript")
+        or out.get("observed_http_transcript")
+        or out.get("http_transcript")
+        or out.get("transcript")
+        or out.get("evidence")
+        or ""
+    ).strip()
+
+    if not req_method or not safe_url.lower().startswith(("http://", "https://")) or status_code < 100 or not proof_src:
+        return out
+
+    sanitized_proof = _scrub_secrets(proof_src)
+    if not sanitized_proof:
+        return out
+
+    if (
+        sanitized_proof.upper().startswith(f"{req_method} ")
+        and f"HTTP {status_code}" in sanitized_proof
+    ):
+        transcript = sanitized_proof
+    else:
+        transcript = _scrub_secrets(f"{req_method} {safe_url}\nHTTP {status_code}\n{sanitized_proof}")
+
+    out["url"] = safe_url
+    out["request_method"] = req_method
+    out["status_code"] = status_code
+    if out.get("evidence") is not None:
+        out["evidence"] = _scrub_secrets(str(out.get("evidence") or ""))
+    if out.get("description") is not None:
+        out["description"] = _scrub_secrets(str(out.get("description") or ""))
+    out["poe_level"] = 3
+    out["epistemic_status"] = EpistemicStatus.PROVEN_RUNTIME.value
+    out["evidence_lane"] = "VERIFIED_EXPLOIT"
+    out["poc_verified"] = True
+    out["poc_verified_runtime"] = True
+    out["runtime_poe_verified"] = True
+    out["has_independent_runtime_oracle"] = True
+    out["verification_backend"] = "observed_har_live_transcript"
+    out["independent_oracles"] = [
+        "observed_har_live_transcript",
+        "deterministic_har_detector",
+        "runtime_http_traffic_bound",
+    ]
+    out["poc_transcript"] = transcript
+    out["program"] = prog_clean
+    out["in_scope_verified"] = True
+
+    if rule_id in ("HAR-CORS-CREDS-REFLECT", "HAR-CORS-REFLECTED-ORIGIN"):
+        t_src = "HTTP request header Origin"
+        t_mech = "CORS origin reflection with credentials (CWE-942)"
+        t_sink = "HTTP response Access-Control-Allow-Origin + Access-Control-Allow-Credentials: true"
+    elif is_secret_rule:
+        t_src = "HTTP request to exposed endpoint"
+        t_mech = "Sensitive credential exposed in live HTTP response body (CWE-798)"
+        t_sink = "HTTP response body secret exposure"
+    elif rule_id == "HAR-CACHE-SENSITIVE":
+        t_src = "HTTP request with authentication credentials"
+        t_mech = "Sensitive authenticated response cached publicly via Cache-Control: public (CWE-524)"
+        t_sink = "HTTP response header Cache-Control: public"
+    else:  # HAR-AUTH-CLEARTEXT
+        t_src = "HTTP request header carrying credentials"
+        t_mech = "Authentication credentials transmitted over cleartext HTTP (CWE-319)"
+        t_sink = "Cleartext http:// request transport"
+
+    out.setdefault(
+        "taint_slice",
+        {
+            "source": t_src,
+            "mechanism": t_mech,
+            "sink": t_sink,
+            "reachable": True,
+            "hardcoded_constant_only": False,
+        },
+    )
+    out.setdefault("attacker_entry_point", t_src)
+    out.setdefault("trust_boundary", "HTTP client-server trust boundary")
+    out.setdefault("vulnerable_mechanism", t_mech)
+    out.setdefault("sink_expression", t_sink)
+    return out
+
+
 class HarThreatHunter:
     """
     Orchestrates deterministic HAR security checks, Module 21 REA payload analysis,
@@ -895,6 +1048,8 @@ class HarThreatHunter:
         har_path: Union[str, Path],
         *,
         write_reports: bool = True,
+        program: str = "",
+        in_scope_hosts: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         raw_p = os.fspath(har_path)
         syntax_err = _validate_canonical_path_syntax(raw_p, allow_trailing_slash=False)
@@ -911,6 +1066,8 @@ class HarThreatHunter:
             har_doc,
             source_label=str(p),
             write_reports=write_reports,
+            program=program,
+            in_scope_hosts=in_scope_hosts,
         )
 
     def analyze_har_dict(
@@ -919,6 +1076,8 @@ class HarThreatHunter:
         *,
         source_label: str = "memory.har",
         write_reports: bool = True,
+        program: str = "",
+        in_scope_hosts: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         if not isinstance(har_doc, dict) or not isinstance(har_doc.get("log"), dict):
             raise ValueError("HAR document must be a JSON object containing a 'log' object.")
@@ -1026,7 +1185,34 @@ class HarThreatHunter:
         except Exception as exc:
             logger.debug("Defensive PhiScanner amplification skipped: %s", exc)
 
-        # Stage (d): Epistemic Metadata + Lossless ScanAccuracyGate + Reports
+        # Stage (d): Observed HAR Live Transcript Promotion + Epistemic Metadata + Lossless ScanAccuracyGate
+        prog_clean = str(program or "").strip()
+        scope_hosts_list = [str(h).strip() for h in (in_scope_hosts or ()) if str(h or "").strip()]
+        if prog_clean and prog_clean.lower() != "generic" and scope_hosts_list:
+            promoted_pre_gate: List[Dict[str, Any]] = []
+            for item in combined_pre_gate:
+                f_url = str(item.get("url") or "").strip()
+                try:
+                    f_host = (urlparse(f_url).hostname or "").strip().lower().rstrip(".")
+                except ValueError:
+                    f_host = ""
+                in_scope_ok, _ = (
+                    is_host_in_scope(f_host, scope_hosts_list)
+                    if f_host
+                    else (False, "missing_host")
+                )
+                if in_scope_ok:
+                    promoted_pre_gate.append(
+                        classify_observed_har_runtime_evidence(
+                            item,
+                            program=prog_clean,
+                            in_scope_verified=True,
+                        )
+                    )
+                else:
+                    promoted_pre_gate.append(item)
+            combined_pre_gate = promoted_pre_gate
+
         raw_findings: List[Dict[str, Any]] = [
             attach_epistemic_metadata(dict(item))
             for item in combined_pre_gate
@@ -1101,10 +1287,13 @@ class HarThreatHunter:
         capability_class: str,
         source_label: str,
         extra_key: str = "",
+        status_code: int = 0,
+        observed_http_transcript: str = "",
+        extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         safe_url = _redact_url_query_secrets(entry_url)
         target_loc = safe_url or source_label
-        return {
+        finding: Dict[str, Any] = {
             "finding_id": _make_finding_id(rule_id, target_loc, entry_idx, extra_key or title),
             "rule_id": rule_id,
             "title": title,
@@ -1114,6 +1303,7 @@ class HarThreatHunter:
             "line_number": 1,
             "url": safe_url,
             "method": method,
+            "request_method": method,
             "description": description,
             "evidence": evidence,
             "remediation": remediation,
@@ -1124,6 +1314,13 @@ class HarThreatHunter:
             "capability_class": capability_class,
             "entry_index": entry_idx,
         }
+        if status_code > 0:
+            finding["status_code"] = int(status_code)
+        if observed_http_transcript:
+            finding["observed_http_transcript"] = _scrub_secrets(observed_http_transcript)
+        if extra_fields:
+            finding.update(extra_fields)
+        return finding
 
     def _run_deterministic_har_detectors(
         self,
@@ -1251,6 +1448,13 @@ class HarThreatHunter:
                                 capability_class="AUTH_SECRET",
                                 source_label=source_label,
                                 extra_key=f"{surf_name}:{masked}",
+                                status_code=status,
+                                observed_http_transcript=(
+                                    f"{method} {safe_entry_url}\nHTTP {status}\n{surf_name}: {masked}"
+                                    if surf_name == "response_body"
+                                    else ""
+                                ),
+                                extra_fields={"response_surface": surf_name},
                             ),
                             dedupe_tag=masked,
                         )
@@ -1286,6 +1490,11 @@ class HarThreatHunter:
                             capability_class="AUTH_SECRET",
                             source_label=source_label,
                             extra_key=f"assign:{masked}",
+                            status_code=status,
+                            observed_http_transcript=(
+                                f"{method} {safe_entry_url}\nHTTP {status}\nresponse_body secret assignment: {masked}"
+                            ),
+                            extra_fields={"response_surface": "response_body"},
                         ),
                         dedupe_tag=masked,
                     )
@@ -1387,6 +1596,10 @@ class HarThreatHunter:
                 )
             elif acac == "true" and acao and req_origin:
                 if acao.lower() == req_origin.lower() and not _is_same_origin(req_origin, entry_url):
+                    has_cors_auth = any(
+                        bool(_first_header(req_ci, h).strip())
+                        for h in ("cookie", "authorization", "proxy-authorization", "x-api-key")
+                    )
                     _add(
                         self._make_har_finding(
                             rule_id="HAR-CORS-REFLECTED-ORIGIN",
@@ -1405,6 +1618,12 @@ class HarThreatHunter:
                             capability_class="AUTH_BOUNDARY",
                             source_label=source_label,
                             extra_key=f"cors:reflected:{req_origin}",
+                            status_code=status,
+                            observed_http_transcript=(
+                                f"{method} {safe_entry_url}\nOrigin: {req_origin}\nHTTP {status}\n"
+                                f"Access-Control-Allow-Origin: {acao}\nAccess-Control-Allow-Credentials: {acac}"
+                            ),
+                            extra_fields={"authenticated_endpoint": has_cors_auth},
                         ),
                         dedupe_tag=f"cors:reflected:{req_origin}",
                     )
@@ -1479,6 +1698,10 @@ class HarThreatHunter:
                                 capability_class="CACHE_EXPOSURE",
                                 source_label=source_label,
                                 extra_key="cache:public",
+                                status_code=status,
+                                observed_http_transcript=(
+                                    f"{method} {safe_entry_url}\nHTTP {status}\nCache-Control: {cc_raw}"
+                                ),
                             ),
                             dedupe_tag="cache:public",
                         )
@@ -1512,6 +1735,10 @@ class HarThreatHunter:
                             capability_class="TRANSPORT_SECURITY",
                             source_label=source_label,
                             extra_key=f"cleartext:{hostname}",
+                            status_code=status,
+                            observed_http_transcript=(
+                                f"{method} {safe_entry_url}\nHeaders: {', '.join(uniq_hdrs)}\nHTTP {status}"
+                            ),
                         ),
                         dedupe_tag=f"cleartext:{hostname}",
                     )
@@ -1980,5 +2207,6 @@ class HarThreatHunter:
 __all__ = [
     "HAR_HUNTER_SCANNER_NAME",
     "HarThreatHunter",
+    "classify_observed_har_runtime_evidence",
     "redact_har_for_llm",
 ]

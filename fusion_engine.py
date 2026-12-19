@@ -177,6 +177,41 @@ def _repair_json_string(raw: str) -> str:
     return "".join(final_chars)
 
 
+def _resolve_default_ollama_timeout() -> float:
+    """Resolves default Ollama HTTP timeout (300s CPU-only, 120s GPU) honoring `OLLAMA_TIMEOUT`."""
+    raw = os.environ.get("OLLAMA_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0.0:
+                return val
+        except ValueError:
+            pass
+    try:
+        import ollama_manager
+
+        res = ollama_manager.get_runtime_system_resources()
+        free_vram = (
+            res.get("free_vram_mb", 0.0)
+            if isinstance(res, dict)
+            else getattr(res, "free_vram_mb", 0.0)
+        )
+        return 120.0 if float(free_vram or 0.0) > 0.0 else 300.0
+    except Exception:
+        return 300.0
+
+
+def _resolve_ollama_num_ctx() -> int:
+    """Resolves clamped `num_ctx` window (`2048..16384`, default `4096`) via `RFCHUNT_OLLAMA_NUM_CTX`."""
+    raw = os.environ.get("RFCHUNT_OLLAMA_NUM_CTX", "").strip()
+    if raw:
+        try:
+            return max(2048, min(16384, int(raw)))
+        except ValueError:
+            pass
+    return 4096
+
+
 class FusionArbiter:
     """
     Orchestrates arbitrary N-model ensemble generation, single-model low-RAM collapse,
@@ -204,8 +239,15 @@ class FusionArbiter:
         self.art_trajectory_store = art_trajectory_store
         self.endpoint = endpoint or os.environ.get("OLLAMA_ENDPOINT", self.DEFAULT_OLLAMA_ENDPOINT)
         self.db = db
-        timeout_env = os.environ.get("OLLAMA_TIMEOUT", "120.0")
-        self.timeout = float(timeout_env) if float(timeout_env) > 0 else None
+        timeout_env_raw = os.environ.get("OLLAMA_TIMEOUT", "").strip()
+        if timeout_env_raw:
+            try:
+                parsed_to = float(timeout_env_raw)
+                self.timeout: Optional[float] = parsed_to if parsed_to > 0.0 else None
+            except ValueError:
+                self.timeout = _resolve_default_ollama_timeout()
+        else:
+            self.timeout = _resolve_default_ollama_timeout()
         if fallback_timeout is not None and float(fallback_timeout) > 0:
             self.fallback_timeout: float = float(fallback_timeout)
         else:
@@ -214,9 +256,9 @@ class FusionArbiter:
                 try:
                     self.fallback_timeout = max(10.0, float(fb_env))
                 except ValueError:
-                    self.fallback_timeout = max(60.0, min(self.timeout or 120.0, 180.0))
+                    self.fallback_timeout = max(90.0, min(self.timeout or 300.0, 180.0))
             else:
-                self.fallback_timeout = max(60.0, min(self.timeout or 120.0, 180.0))
+                self.fallback_timeout = max(90.0, min(self.timeout or 300.0, 180.0))
 
         self.free_ram_gb = self._get_free_memory_gb()
         self.free_vram_mb = self._get_free_vram_mb()
@@ -810,6 +852,7 @@ class FusionArbiter:
             get_shared_ollama_guard,
             is_vision_only_model,
             model_size_tier,
+            parse_model_param_billions,
             should_disable_thinking_for_json,
         )
 
@@ -851,7 +894,12 @@ class FusionArbiter:
             "messages": messages,
             "stream": False,
             "keep_alive": "60m",
-            "options": {"temperature": 0.7, "num_predict": effective_predict, "stop": stop_tokens},
+            "options": {
+                "temperature": 0.7,
+                "num_predict": effective_predict,
+                "num_ctx": _resolve_ollama_num_ctx(),
+                "stop": stop_tokens,
+            },
         }
         if not is_r1:
             payload["format"] = "json"
@@ -865,6 +913,7 @@ class FusionArbiter:
         guard = None if client_is_mocked else get_shared_ollama_guard()
         if guard is not None and guard.is_circuit_open():
             return ""
+        primary_timed_out = False
         try:
             if guard is not None:
                 with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
@@ -890,6 +939,11 @@ class FusionArbiter:
                 if resp.status_code == 200:
                     return self._extract_ollama_content(resp.json())
                 logger.warning("Ollama returned HTTP %s for %s; trying fallback.", resp.status_code, target_model)
+        except (httpx.TimeoutException, TimeoutError) as e:
+            primary_timed_out = True
+            if guard is not None:
+                guard.record_failure(is_oom=False)
+            logger.warning("Ollama query timed out for %s: %s", target_model, e)
         except Exception as e:
             if guard is not None:
                 guard.record_failure(is_oom=False)
@@ -900,14 +954,37 @@ class FusionArbiter:
 
         # Resilient fallback using configurable CPU-aware fallback_timeout (never hardcoded to 30s).
         # On CPU-only hosts, cap fallback count to avoid loading/thrashing multiple multi-GB models.
-        fb_timeout = float(getattr(self, "fallback_timeout", max(60.0, min(self.timeout or 120.0, 180.0))))
+        fb_timeout = float(getattr(self, "fallback_timeout", max(90.0, min(self.timeout or 300.0, 180.0))))
         if self.timeout is not None:
             fb_timeout = min(fb_timeout, float(self.timeout))
         cpu_only = float(getattr(self, "free_vram_mb", 0.0) or 0.0) <= 0.0
         target_tier, target_params = model_size_tier(target_model, default_unknown_tier=2)
         max_fallbacks = 1 if (cpu_only and not client_is_mocked) else 8
+
+        default_small_cands = ("gemma2:2b", "qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "deepseek-r1:1.5b")
+        if cpu_only and primary_timed_out:
+            sec_8b_cands = [
+                t for t in generative_tags
+                if any(k in t.lower() for k in ("foundation-sec", "cisco"))
+                and (parse_model_param_billions(t) or 8.0) <= 8.5
+            ]
+            installed_le_8b = [
+                t for t in generative_tags
+                if (parse_model_param_billions(t) is not None and float(parse_model_param_billions(t) or 0.0) <= 8.5)
+            ]
+            raw_fb_cands = [
+                "huihui_ai/foundation-sec-abliterated:8b",
+                *sec_8b_cands,
+                *installed_le_8b,
+                *default_small_cands,
+                *generative_tags,
+            ]
+        else:
+            raw_fb_cands = [*default_small_cands, *generative_tags]
+        fb_candidates = list(dict.fromkeys(raw_fb_cands))
+
         tried_fb = 0
-        for fb in ("gemma2:2b", "qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "deepseek-r1:1.5b", *generative_tags):
+        for fb in fb_candidates:
             if tried_fb >= max_fallbacks:
                 break
             if (
@@ -918,7 +995,10 @@ class FusionArbiter:
             ):
                 if cpu_only and not client_is_mocked:
                     fb_tier, fb_params = model_size_tier(fb, default_unknown_tier=2)
-                    if fb_tier > target_tier or fb_params > target_params:
+                    if primary_timed_out:
+                        if fb_params > 8.5:
+                            continue
+                    elif fb_tier > target_tier or fb_params > target_params:
                         continue
                 tried_fb += 1
                 try:

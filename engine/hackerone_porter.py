@@ -3386,6 +3386,351 @@ class HackerOneApiClient:
             )
         return camp
 
+    def _request_json_with_backoff(
+        self,
+        path: str,
+        *,
+        max_retries: int = 2,
+    ) -> Dict[str, Any]:
+        """Executes a read-only GET request with polite HTTP 429 Retry-After backoff."""
+        attempt = 0
+        while True:
+            try:
+                return self._request_json(path, method="GET")
+            except urllib.error.HTTPError as exc:
+                if int(getattr(exc, "code", 0) or 0) != 429 or attempt >= max_retries:
+                    raise
+                retry_after_raw = ""
+                if getattr(exc, "headers", None) is not None:
+                    retry_after_raw = str(exc.headers.get("Retry-After") or "").strip()
+                delay = 1.5 * (2 ** attempt)
+                if retry_after_raw:
+                    try:
+                        delay = float(retry_after_raw)
+                    except ValueError:
+                        pass
+                time.sleep(max(0.5, min(30.0, delay)))
+                attempt += 1
+
+    def sync_api_programs_to_eligibility_db(
+        self,
+        eligibility_db: Any,
+        *,
+        limit: int = 100,
+        min_efficiency_pct: float = 0.0,
+        scope_ttl_hours: float = 24.0,
+        max_scope_fetches: int = 40,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Read-only sync of HackerOne Hacker API v1 programs (`GET /v1/hackers/programs`)
+        and eligible structured source-code scopes into `ProgramEligibilityDB`.
+        """
+        if not self.has_credentials:
+            return {
+                "status": "unconfigured",
+                "programs_fetched": 0,
+                "unlocked_paid_count": 0,
+                "scopes_fetched": 0,
+                "repos_discovered": 0,
+                "handles_with_repos": [],
+                "errors": ["HackerOne API credentials not configured."],
+            }
+
+        eff_db = eligibility_db
+        if eff_db is None:
+            from engine.program_eligibility_db import ProgramEligibilityDB, resolve_eligibility_db_path
+
+            eff_db = ProgramEligibilityDB(db_path=resolve_eligibility_db_path())
+
+        ref_now = now if now is not None else datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+        try:
+            acct_state = eff_db.get_account_state()
+            signal_score = float(getattr(acct_state, "signal_score", 0.0) or 0.0)
+        except Exception:
+            signal_score = 0.0
+
+        cap = max(1, int(limit))
+        page_size = min(100, max(25, cap))
+        max_pages = max(1, (cap + page_size - 1) // page_size + 1)
+        min_eff = float(min_efficiency_pct or 0.0)
+        ttl_hours = max(0.0, float(scope_ttl_hours))
+        scope_cap = max(0, int(max_scope_fetches))
+
+        raw_programs: List[Dict[str, Any]] = []
+        errors: List[str] = []
+
+        for page_num in range(1, max_pages + 1):
+            try:
+                data = self._request_json_with_backoff(
+                    f"hackers/programs?page[size]={page_size}&page[number]={page_num}"
+                )
+            except Exception as exc:
+                if page_num == 1 and not raw_programs:
+                    return {
+                        "status": "error",
+                        "programs_fetched": 0,
+                        "unlocked_paid_count": 0,
+                        "scopes_fetched": 0,
+                        "repos_discovered": 0,
+                        "handles_with_repos": [],
+                        "errors": [str(exc)],
+                    }
+                errors.append(f"programs_page_{page_num}:{exc}")
+                break
+            items = data.get("data") or []
+            if not items:
+                break
+            for item in items:
+                if isinstance(item, dict):
+                    raw_programs.append(item)
+                    if len(raw_programs) >= cap:
+                        break
+            if len(raw_programs) >= cap:
+                break
+            next_link = (data.get("links") or {}).get("next") if isinstance(data.get("links"), dict) else None
+            if not next_link:
+                break
+
+        programs_fetched = 0
+        unlocked_paid_count = 0
+        scopes_fetched = 0
+        repos_discovered = 0
+        handles_with_repos: List[str] = []
+
+        for item in raw_programs:
+            attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else item
+            if not isinstance(attrs, dict):
+                continue
+            handle = str(attrs.get("handle") or "").strip().lower()
+            if not handle or not _HANDLE_RE.match(handle) or handle in _NON_PROGRAM_H1_PATHS:
+                continue
+
+            sub_state = str(attrs.get("submission_state") or "open").strip().lower()
+            offers_bounties = bool(attrs.get("offers_bounties", False))
+            raw_eff = (
+                attrs.get("response_efficiency_percentage")
+                if attrs.get("response_efficiency_percentage") is not None
+                else attrs.get("response_efficiency_pct")
+            )
+            resp_eff_pct: Optional[float] = None
+            if raw_eff is not None and not isinstance(raw_eff, bool):
+                try:
+                    resp_eff_pct = float(raw_eff)
+                except (TypeError, ValueError):
+                    resp_eff_pct = None
+            if min_eff > 0.0 and resp_eff_pct is not None and resp_eff_pct < min_eff:
+                continue
+
+            raw_bmax = (
+                attrs.get("bounty_max_usd")
+                if attrs.get("bounty_max_usd") is not None
+                else attrs.get("maximum_bounty")
+            )
+            bounty_max_usd: Optional[int] = None
+            if raw_bmax is not None and not isinstance(raw_bmax, bool):
+                try:
+                    bmax_val = int(float(raw_bmax))
+                    if bmax_val > 0:
+                        bounty_max_usd = bmax_val
+                except (TypeError, ValueError):
+                    bounty_max_usd = None
+
+            raw_min_sig = (
+                attrs.get("minimum_signal")
+                if attrs.get("minimum_signal") is not None
+                else attrs.get("signal_requirement")
+            )
+            signal_required: Optional[float] = None
+            if raw_min_sig is not None and not isinstance(raw_min_sig, bool):
+                try:
+                    signal_required = float(raw_min_sig)
+                except (TypeError, ValueError):
+                    signal_required = None
+
+            prog_state = str(
+                attrs.get("state") or ("private_mode" if attrs.get("private") else "public_mode")
+            ).strip()
+
+            if sub_state in ("paused", "disabled", "closed", "soft_launched_paused") or (
+                sub_state != "open" and any(k in sub_state for k in ("pause", "disabl", "close"))
+            ):
+                status = "PAUSED"
+            elif signal_required is not None and signal_required > signal_score:
+                status = "BLOCKED_SIGNAL"
+            else:
+                status = "UNLOCKED"
+
+            programs_fetched += 1
+            if status == "UNLOCKED" and offers_bounties:
+                unlocked_paid_count += 1
+
+            existing = None
+            try:
+                existing = eff_db.get(handle)
+            except Exception:
+                existing = None
+
+            needs_scope_fetch = False
+            if status == "UNLOCKED" and offers_bounties and scopes_fetched < scope_cap:
+                if (
+                    existing is None
+                    or not getattr(existing, "last_checked_utc", "")
+                    or (
+                        "Synced from HackerOne API v1" not in str(getattr(existing, "notes", "") or "")
+                        and not getattr(existing, "in_scope_repos", ())
+                    )
+                ):
+                    needs_scope_fetch = True
+                else:
+                    try:
+                        last_dt = datetime.fromisoformat(
+                            str(existing.last_checked_utc).replace("Z", "+00:00")
+                        )
+                        if last_dt.tzinfo is None:
+                            last_dt = last_dt.replace(tzinfo=timezone.utc)
+                        if (ref_now - last_dt).total_seconds() / 3600.0 >= ttl_hours:
+                            needs_scope_fetch = True
+                    except ValueError:
+                        needs_scope_fetch = True
+
+            discovered_repos: List[str] = []
+            in_scope_assets: Optional[List[str]] = None
+            out_of_scope_assets: Optional[List[str]] = None
+            asset_type_counts: Optional[Dict[str, int]] = None
+            bounty_eligible_cnt: Optional[int] = None
+
+            if needs_scope_fetch:
+                try:
+                    clean_handle = validate_hackerone_handle(handle)
+                    scope_items: List[Dict[str, Any]] = []
+                    for sc_page in range(1, 6):
+                        sc_resp = self._request_json_with_backoff(
+                            f"hackers/programs/{clean_handle}/structured_scopes?page[size]=100&page[number]={sc_page}"
+                        )
+                        page_items = list(sc_resp.get("data") or [])
+                        if not page_items:
+                            break
+                        scope_items.extend(x for x in page_items if isinstance(x, dict))
+                        sc_next = (sc_resp.get("links") or {}).get("next") if isinstance(sc_resp.get("links"), dict) else None
+                        if not sc_next:
+                            break
+                    scopes_fetched += 1
+
+                    in_scope_assets = []
+                    out_of_scope_assets = []
+                    asset_type_counts = {}
+                    bounty_eligible_cnt = 0
+
+                    for sc in scope_items:
+                        s_attrs = sc.get("attributes") if isinstance(sc.get("attributes"), dict) else sc
+                        if not isinstance(s_attrs, dict):
+                            continue
+                        ident = str(s_attrs.get("asset_identifier") or "").strip()
+                        atype = str(s_attrs.get("asset_type") or "OTHER").strip().upper()
+                        if not ident:
+                            continue
+                        elig_sub = s_attrs.get("eligible_for_submission") is not False
+                        elig_bounty = s_attrs.get("eligible_for_bounty") is not False
+                        if not elig_sub:
+                            out_of_scope_assets.append(ident)
+                            continue
+                        in_scope_assets.append(ident)
+                        asset_type_counts[atype] = asset_type_counts.get(atype, 0) + 1
+                        if elig_bounty:
+                            bounty_eligible_cnt += 1
+
+                        if elig_bounty and (
+                            atype == "SOURCE_CODE"
+                            or _GIT_REPO_URL_RX.search(ident)
+                            or any(h in ident.lower() for h in ("github.com/", "gitlab.com/", "bitbucket.org/"))
+                        ):
+                            cand_url = ident
+                            m_repo = _GIT_REPO_URL_RX.search(ident)
+                            if m_repo:
+                                cand_url = m_repo.group(0)
+                            elif not cand_url.lower().startswith("https://") and any(
+                                cand_url.lower().startswith(h) for h in ("github.com/", "gitlab.com/", "bitbucket.org/")
+                            ):
+                                cand_url = f"https://{cand_url}"
+                            try:
+                                norm_repo = validate_source_repo_url(cand_url)
+                                if norm_repo not in discovered_repos:
+                                    discovered_repos.append(norm_repo)
+                            except (PermissionError, ValueError):
+                                pass
+
+                    repos_discovered += len(discovered_repos)
+                except Exception as exc:
+                    errors.append(f"scope:{handle}:{exc}")
+
+            eff_repos_arg: Optional[Sequence[str]]
+            if needs_scope_fetch and in_scope_assets is not None:
+                eff_repos_arg = discovered_repos
+            elif existing is not None and getattr(existing, "in_scope_repos", ()):
+                eff_repos_arg = existing.in_scope_repos
+            else:
+                eff_repos_arg = None
+
+            upsert_kwargs: Dict[str, Any] = {
+                "signal_required": signal_required,
+                "bounty_max_usd": bounty_max_usd,
+                "submit_url": f"{HACKERONE_BASE_URL}/{handle}/reports/new",
+                "notes": f"Synced from HackerOne API v1 (state={prog_state}, submission_state={sub_state}).",
+                "now": ref_now,
+                "launched_at_utc": str(attrs.get("started_accepting_at") or ""),
+                "response_efficiency_pct": resp_eff_pct,
+                "resolved_count": int(attrs.get("resolved_report_count") or 0),
+                "offers_bounties": offers_bounties,
+                "is_vdp": not offers_bounties,
+                "gold_standard": bool(attrs.get("gold_standard_safe_harbor", False)),
+                "fast_payments": bool(attrs.get("fast_payments", False)),
+                "submission_state": sub_state,
+                "in_scope_repos": eff_repos_arg,
+            }
+            if asset_type_counts is not None and in_scope_assets is not None:
+                upsert_kwargs.update(
+                    {
+                        "scope_summary": ", ".join(in_scope_assets[:10]),
+                        "wildcard_count": int(asset_type_counts.get("WILDCARD", 0)),
+                        "domain_count": int(asset_type_counts.get("URL", 0) + asset_type_counts.get("DOMAIN", 0)),
+                        "api_asset_count": int(asset_type_counts.get("API", 0)),
+                        "mobile_asset_count": int(
+                            asset_type_counts.get("GOOGLE_PLAY_APP_ID", 0)
+                            + asset_type_counts.get("APPLE_STORE_APP_ID", 0)
+                            + asset_type_counts.get("OTHER_APK", 0)
+                            + asset_type_counts.get("OTHER_IPA", 0)
+                            + asset_type_counts.get("MOBILE", 0)
+                        ),
+                        "source_repo_count": len(discovered_repos) or int(asset_type_counts.get("SOURCE_CODE", 0)),
+                        "ai_asset_count": int(asset_type_counts.get("AI_MODEL", 0)),
+                        "bounty_eligible_asset_count": bounty_eligible_cnt,
+                        "in_scope_assets": in_scope_assets,
+                        "out_of_scope_assets": out_of_scope_assets,
+                        "scope_asset_types": asset_type_counts,
+                    }
+                )
+
+            try:
+                rec = eff_db.upsert(handle, status, **upsert_kwargs)
+                if getattr(rec, "in_scope_repos", ()) and handle not in handles_with_repos:
+                    handles_with_repos.append(handle)
+            except Exception as exc:
+                errors.append(f"upsert:{handle}:{exc}")
+
+        return {
+            "status": "ok",
+            "programs_fetched": programs_fetched,
+            "unlocked_paid_count": unlocked_paid_count,
+            "scopes_fetched": scopes_fetched,
+            "repos_discovered": repos_discovered,
+            "handles_with_repos": handles_with_repos,
+            "errors": errors,
+        }
+
     def list_my_reports(self, *, limit: int = 50, max_pages: int = 3) -> List[Dict[str, Any]]:
         """Fetches the authenticated researcher's existing HackerOne reports for exact API-backed dedup."""
         out: List[Dict[str, Any]] = []
@@ -5083,6 +5428,33 @@ class HackerOnePublicDirectoryClient:
             "upserted": upserted,
             "programs": collected,
         }
+
+
+def sync_authenticated_h1_programs_to_db(
+    eligibility_db: Optional[Any] = None,
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+    limit: int = 100,
+    scope_ttl_hours: float = 24.0,
+    max_scope_fetches: int = 40,
+    client: Optional[HackerOneApiClient] = None,
+) -> Dict[str, Any]:
+    """
+    Convenience wrapper that syncs authenticated HackerOne Hacker API v1 programs
+    and eligible structured source-code scopes into `ProgramEligibilityDB`.
+    """
+    eff_db = eligibility_db
+    if eff_db is None:
+        from engine.program_eligibility_db import ProgramEligibilityDB, resolve_eligibility_db_path
+
+        eff_db = ProgramEligibilityDB(db_path=resolve_eligibility_db_path(db_path))
+    api_client = client if client is not None else HackerOneApiClient()
+    return api_client.sync_api_programs_to_eligibility_db(
+        eff_db,
+        limit=limit,
+        scope_ttl_hours=scope_ttl_hours,
+        max_scope_fetches=max_scope_fetches,
+    )
 
 
 class HackerOneComputerUsePorter:

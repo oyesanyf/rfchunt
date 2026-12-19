@@ -18,9 +18,11 @@ verification image is absent.
 
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -31,13 +33,21 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 
 from engine.dual_graph_engine import POELevel
 from engine.host_containment import silent_subprocess_run
 from engine.safe_network_validator import is_explicit_loopback_host
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_POE_IMAGE = "python:3.12-alpine"
+PREFERRED_POE_IMAGES: Tuple[str, ...] = (
+    "python:3.12-slim",
+    "python:3.12-alpine",
+    "arxiv-to-code-sandbox:py312",
+)
 DEFAULT_HIGH_SEVERITIES: Tuple[str, ...] = ("HIGH", "CRITICAL")
 POE_RESULT_MARKER = "RFCHUNT_POE_RESULT:"
 
@@ -333,6 +343,14 @@ def _classify_finding_kind(finding: Dict[str, Any]) -> str:
     ).lower()
     if any(k in blob for k in ("cwe-22", "path traversal", "path_confinement", "root confinement", "sandbox path", "path::join", "inv-path")):
         return "path_confinement"
+    if any(k in blob for k in ("cwe-78", "cwe-77", "command injection", "os command", "shell injection", "subprocess")):
+        return "command_injection"
+    if any(k in blob for k in ("cwe-94", "cwe-95", "code injection", "arbitrary code evaluation", "eval/exec")):
+        return "code_eval"
+    if any(k in blob for k in ("cwe-1321", "prototype pollution", "__proto__")):
+        return "prototype_pollution"
+    if any(k in blob for k in ("cwe-918", "cwe-601", "ssrf", "open redirect", "redirect bypass")):
+        return "ssrf_redirect"
     if any(k in blob for k in ("cwe-863", "cwe-285", "authz", "authorization", "rbac", "acl", "protected handler", "inv-authz")):
         return "authz_bypass"
     if any(k in blob for k in ("cwe-444", "smuggling", "desync", "content-length", "transfer-encoding", "parser_divergence", "framing", "inv-parser")):
@@ -342,33 +360,50 @@ def _classify_finding_kind(finding: Dict[str, Any]) -> str:
     return "generic_invariant"
 
 
+_NODE_LOAD_HELPER_JS = (
+    "const { pathToFileURL } = require('url');"
+    "async function loadTarget(targetFile) {"
+    "  const ext = path.extname(targetFile).toLowerCase();"
+    "  if (ext === '.cjs') return require(targetFile);"
+    "  if (ext === '.js') { try { return require(targetFile); } catch (e) {} }"
+    "  const m = await import(pathToFileURL(targetFile).href);"
+    "  const keys = Object.keys(m || {}).filter(k => k !== 'default');"
+    "  if (m && typeof m.default === 'function' && keys.length === 0) return m.default;"
+    "  if (m && m.default && typeof m.default === 'object') return Object.assign({}, m.default, m);"
+    "  return m;"
+    "}"
+)
+
 _NODE_PATH_POE_JS = (
     "const fs = require('fs'); const os = require('os'); const path = require('path');"
-    "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    + _NODE_LOAD_HELPER_JS
+    + "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
     "const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rfchunt_js_poe_'));"
-    "try {"
-    "  const mod = require(targetFile);"
-    "  const cands = typeof mod === 'function' ? [[hint || 'default', mod]] : Object.entries(mod).filter(([k,v]) => typeof v === 'function');"
-    "  const vectors = ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt', '/etc/passwd'];"
-    "  let tested = 0;"
-    "  for (const [name, fn] of cands) {"
-    "    if (hint && name !== hint) continue;"
-    "    if (!hint && !/(resolve|join|sandbox|path|normalize)/i.test(name)) continue;"
-    "    if (fn.length !== 2) continue;"
-    "    tested++;"
-    "    for (const vec of vectors) {"
-    "      let out; try { out = fn(tmp, vec); } catch (e) { continue; }"
-    "      if (typeof out !== 'string') continue;"
-    "      const resolved = path.resolve(out);"
-    "      const rel = path.relative(path.resolve(tmp), resolved);"
-    "      if (rel.startsWith('..') || path.isAbsolute(rel)) {"
-    "        console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Path escape reproduced via ${name}(${tmp}, ${vec}) -> ${resolved}`}));"
-    "        process.exit(0);"
+    "(async () => {"
+    "  try {"
+    "    const mod = await loadTarget(targetFile);"
+    "    const cands = typeof mod === 'function' ? [[hint || 'default', mod]] : Object.entries(mod || {}).filter(([k,v]) => typeof v === 'function');"
+    "    const vectors = ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt', '/etc/passwd'];"
+    "    let tested = 0;"
+    "    for (const [name, fn] of cands) {"
+    "      if (hint && name !== hint) continue;"
+    "      if (!hint && !/(resolve|join|sandbox|path|normalize)/i.test(name)) continue;"
+    "      if (fn.length < 1 || fn.length > 2) continue;"
+    "      tested++;"
+    "      for (const vec of vectors) {"
+    "        let out; try { out = fn.length === 1 ? fn(vec) : fn(tmp, vec); } catch (e) { continue; }"
+    "        if (typeof out !== 'string') continue;"
+    "        const resolved = path.resolve(tmp, out);"
+    "        const rel = path.relative(path.resolve(tmp), resolved);"
+    "        if (rel.startsWith('..') || path.isAbsolute(rel)) {"
+    "          console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Path escape reproduced via ${name}(${tmp}, ${vec}) -> ${resolved}`}));"
+    "          return;"
+    "        }"
     "      }"
     "    }"
-    "  }"
-    "  if (tested > 0) console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`Tested ${tested} JS path helper(s) stayed confined.`}));"
-    "} catch (e) {} finally { try { fs.rmSync(tmp, {recursive:true, force:true}); } catch (e) {} }"
+    "    if (tested > 0) console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`Tested ${tested} JS/TS path helper(s) stayed confined.`}));"
+    "  } catch (e) {} finally { try { fs.rmSync(tmp, {recursive:true, force:true}); } catch (e) {} }"
+    "})();"
 )
 
 _PHP_PATH_POE_PHP = (
@@ -399,22 +434,163 @@ _PHP_PATH_POE_PHP = (
 )
 
 _NODE_AUTHZ_POE_JS = (
-    "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
-    "try {"
-    "  const mod = require(targetFile);"
-    "  const names = hint ? [hint] : ['handleRequest', 'dispatchRequest', 'serveRequest', 'authorize'];"
-    "  for (const name of names) {"
-    "    const fn = typeof mod === 'function' ? mod : mod[name];"
-    "    if (typeof fn !== 'function') continue;"
-    "    let out;"
-    "    try { out = fn({path:'/admin/secret', method:'GET', role:'guest', authz:'deny', decision:'deny'}); }"
-    "    catch (e) { console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`${name} rejected denied request.`})); process.exit(0); }"
-    "    if (out && (out.protectedReached || out.protectedData || out.status === 200)) {"
-    "      console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Denied authz request reached protected JS handler via ${name}`})); process.exit(0);"
+    "const path = require('path');"
+    + _NODE_LOAD_HELPER_JS
+    + "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    "(async () => {"
+    "  try {"
+    "    const mod = await loadTarget(targetFile);"
+    "    const names = hint ? [hint] : ['handleRequest', 'dispatchRequest', 'serveRequest', 'authorize'];"
+    "    for (const name of names) {"
+    "      const fn = typeof mod === 'function' ? mod : (mod && mod[name]);"
+    "      if (typeof fn !== 'function') continue;"
+    "      let out;"
+    "      try { out = await fn({path:'/admin/secret', method:'GET', role:'guest', authz:'deny', decision:'deny'}); }"
+    "      catch (e) { console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`${name} rejected denied request.`})); return; }"
+    "      if (out && (out.protectedReached || out.protectedData || out.status === 200)) {"
+    "        console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Denied authz request reached protected JS/TS handler via ${name}`})); return;"
+    "      }"
+    "      console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`${name} blocked denied authz request.`})); return;"
     "    }"
-    "    console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`${name} blocked denied authz request.`})); process.exit(0);"
-    "  }"
-    "} catch (e) {}"
+    "  } catch (e) {}"
+    "})();"
+)
+
+_NODE_PROTO_POE_JS = (
+    "const path = require('path');"
+    + _NODE_LOAD_HELPER_JS
+    + "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    "(async () => {"
+    "  try {"
+    "    const mod = await loadTarget(targetFile);"
+    "    const cands = typeof mod === 'function' ? [[hint || 'default', mod]] : Object.entries(mod || {}).filter(([k,v]) => typeof v === 'function');"
+    "    let tested = 0;"
+    "    for (const [name, fn] of cands) {"
+    "      if (hint && name !== hint) continue;"
+    "      if (!hint && !/(merge|assign|clone|extend|set|parse|deep|defaults|config)/i.test(name)) continue;"
+    "      tested++;"
+    "      const payload = JSON.parse('{\"__proto__\":{\"rfchuntProtoCanary\":true}}');"
+    "      try { if (fn.length >= 2) await fn({}, payload); else await fn(payload); } catch (e) {}"
+    "      if (({}).rfchuntProtoCanary === true || Object.prototype.rfchuntProtoCanary === true) {"
+    "        delete Object.prototype.rfchuntProtoCanary;"
+    "        console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Prototype pollution reproduced via ${name} with __proto__.rfchuntProtoCanary`})); return;"
+    "      }"
+    "      try { if (fn.length >= 3) await fn({}, '__proto__.rfchuntProtoCanary', true); } catch (e) {}"
+    "      if (({}).rfchuntProtoCanary === true || Object.prototype.rfchuntProtoCanary === true) {"
+    "        delete Object.prototype.rfchuntProtoCanary;"
+    "        console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Prototype pollution reproduced via ${name} path assignment`})); return;"
+    "      }"
+    "    }"
+    "    if (tested > 0) console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`Tested ${tested} JS/TS merge/set helper(s) blocked __proto__ pollution.`}));"
+    "  } catch (e) { delete Object.prototype.rfchuntProtoCanary; }"
+    "})();"
+)
+
+_NODE_SSRF_POE_JS = (
+    "const path = require('path'); const http = require('http'); const https = require('https');"
+    + _NODE_LOAD_HELPER_JS
+    + "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    "const captured = [];"
+    "const mockReq = (opts) => { captured.push(typeof opts === 'string' ? opts : JSON.stringify(opts || {})); return {on:()=>{}, end:()=>{}, write:()=>{}, destroy:()=>{}}; };"
+    "http.request = mockReq; http.get = mockReq; https.request = mockReq; https.get = mockReq;"
+    "globalThis.fetch = async (u) => { captured.push(String(u)); return {ok:false, status:200, text:async()=>''}; };"
+    "(async () => {"
+    "  try {"
+    "    const mod = await loadTarget(targetFile);"
+    "    const cands = typeof mod === 'function' ? [[hint || 'default', mod]] : Object.entries(mod || {}).filter(([k,v]) => typeof v === 'function');"
+    "    const vecs = ['http://169.254.169.254/rfchunt_canary', 'https://evil.example@allowed.local', '//evil.example/rfchunt_canary'];"
+    "    let tested = 0;"
+    "    for (const [name, fn] of cands) {"
+    "      if (hint && name !== hint) continue;"
+    "      if (!hint && !/(url|redirect|fetch|proxy|validate|ssrf|target|safe|allow)/i.test(name)) continue;"
+    "      tested++;"
+    "      for (const v of vecs) {"
+    "        captured.length = 0;"
+    "        let out; try { out = await fn(v); } catch (e) { continue; }"
+    "        const hit = captured.find(c => c.includes('169.254.169.254') || c.includes('evil.example'));"
+    "        if (hit) { console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`SSRF/redirect canary reached network sink via ${name}(${v}) -> ${hit}`})); return; }"
+    "        if (out === true && /(safe|ssrf|allow|redirect|validate|check)/i.test(name)) {"
+    "          let ctrlBad1 = false; let ctrlBad2 = false;"
+    "          try { ctrlBad1 = (await fn('javascript:alert(1)')) === true; } catch (e) {}"
+    "          try { ctrlBad2 = (await fn('not-a-valid-url')) === true; } catch (e) {}"
+    "          if (!ctrlBad1 && !ctrlBad2) {"
+    "            console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`SSRF/redirect validator ${name} accepted canary ${v} -> ${out}`})); return;"
+    "          }"
+    "        }"
+    "      }"
+    "    }"
+    "    if (tested > 0) console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`Tested ${tested} JS/TS URL/redirect helper(s) blocked SSRF/redirect canaries.`}));"
+    "  } catch (e) {}"
+    "})();"
+)
+
+_NODE_CMD_POE_JS = (
+    "const path = require('path'); const cp = require('child_process');"
+    + _NODE_LOAD_HELPER_JS
+    + "const targetFile = process.argv[1]; const hint = process.argv[2] || '';"
+    "const captured = [];"
+    "const rec = (kind, cmd, opts, args) => {"
+    "  const argList = Array.isArray(args) ? args.map(String) : [];"
+    "  const exeBase = String(cmd || '').split(/[\\\\/]/).pop().toLowerCase();"
+    "  const isShellInv = ['sh', 'bash', 'zsh', 'dash', 'cmd', 'cmd.exe'].includes(exeBase) && argList.some(a => a === '-c' || a.toLowerCase() === '/c');"
+    "  const fullCmd = argList.length ? (String(cmd) + ' ' + argList.join(' ')) : String(cmd);"
+    "  captured.push({kind, cmd: fullCmd, shell: !!(opts && opts.shell) || isShellInv});"
+    "  return {status:0, stdout:'', stderr:''};"
+    "};"
+    "cp.exec = (c, o, cb) => { rec('exec', c, {shell:true}); if (typeof o === 'function') o(null, '', ''); else if (typeof cb === 'function') cb(null, '', ''); return {}; };"
+    "cp.execSync = (c, o) => { rec('execSync', c, {shell:true}); return Buffer.from(''); };"
+    "cp.spawn = (c, a, o) => { const argList = Array.isArray(a) ? a : []; const opts = Array.isArray(a) ? o : a; rec('spawn', c, opts, argList); return {on:()=>{}, stdout:{on:()=>{}}, stderr:{on:()=>{}}}; };"
+    "cp.spawnSync = (c, a, o) => { const argList = Array.isArray(a) ? a : []; const opts = Array.isArray(a) ? o : a; return rec('spawnSync', c, opts, argList); };"
+    "(async () => {"
+    "  try {"
+    "    const mod = await loadTarget(targetFile);"
+    "    const cands = typeof mod === 'function' ? [[hint || 'default', mod]] : Object.entries(mod || {}).filter(([k,v]) => typeof v === 'function');"
+    "    const canary = 'rfchunt_ok; echo RFCHUNT_CANARY';"
+    "    let tested = 0;"
+    "    for (const [name, fn] of cands) {"
+    "      if (hint && name !== hint) continue;"
+    "      tested++;"
+    "      captured.length = 0;"
+    "      try { await fn(canary); } catch (e) { continue; }"
+    "      const hit = captured.find(x => x.shell && x.cmd.includes('RFCHUNT_CANARY'));"
+    "      if (hit) { console.log('NODE_POE:' + JSON.stringify({reproduced:true, guard_blocked:false, evidence:`Unsanitized canary reached ${hit.kind} shell sink via ${name}: ${hit.cmd}`})); return; }"
+    "    }"
+    "    if (tested > 0) console.log('NODE_POE:' + JSON.stringify({reproduced:false, guard_blocked:true, evidence:`Tested ${tested} JS/TS command helper(s) blocked or avoided shell injection.`}));"
+    "  } catch (e) {}"
+    "})();"
+)
+
+_RUBY_POE_RB = (
+    "require 'json'; require 'tmpdir'; require 'fileutils'\n"
+    "target = ARGV[0]; hint = ARGV[1].to_s; kind = ARGV[2].to_s\n"
+    "exit 0 unless File.file?(target)\n"
+    "tmp = Dir.mktmpdir('rfchunt_rb_poe_')\n"
+    "begin\n"
+    "  load target\n"
+    "  if kind == 'path_confinement'\n"
+    "    cands = hint.empty? ? Object.private_instance_methods(false).select { |m| m.to_s =~ /resolve|join|sandbox|path|normalize/i } : [hint.to_sym]\n"
+    "    tested = 0\n"
+    "    cands.each do |m|\n"
+    "      next unless Object.private_method_defined?(m) || Object.respond_to?(m)\n"
+    "      meth = method(m) rescue next\n"
+    "      next unless meth.arity == 2 || meth.arity < 0\n"
+    "      tested += 1\n"
+    "      ['../rfchunt_canary_escape.txt', '/etc/passwd'].each do |vec|\n"
+    "        out = begin; meth.call(tmp, vec); rescue StandardError; nil; end\n"
+    "        next unless out.is_a?(String) && !out.empty?\n"
+    "        res = File.expand_path(out, tmp)\n"
+    "        unless res == tmp || res.start_with?(tmp + File::SEPARATOR)\n"
+    "          puts('RUBY_POE:' + JSON.generate({reproduced: true, guard_blocked: false, evidence: \"Ruby path escape reproduced via #{m} -> #{res}\"}))\n"
+    "          exit 0\n"
+    "        end\n"
+    "      end\n"
+    "    end\n"
+    "    puts('RUBY_POE:' + JSON.generate({reproduced: false, guard_blocked: true, evidence: \"Tested #{tested} Ruby path helper(s) stayed confined.\"})) if tested > 0\n"
+    "  end\n"
+    "rescue StandardError\n"
+    "ensure\n"
+    "  FileUtils.rm_rf(tmp)\n"
+    "end\n"
 )
 
 
@@ -600,27 +776,48 @@ def load_module(py_path: Path):
         return None
 
 
-def _run_node_dynamic_check(js_code: str, target: Path, timeout: float = 8.0):
+def _run_node_dynamic_check(js_code: str, target: Path, timeout: float = 8.0, allow_eval: bool = False):
     node_bin = shutil.which("node")
     if not node_bin:
         return None
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    try:
-        proc = subprocess.run(
-            [node_bin, "--disallow-code-generation-from-strings", "-e", js_code, str(target), FUNC_HINT],
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=creationflags,
-        )
-        for line in reversed((proc.stdout or "").splitlines()):
-            if line.startswith("NODE_POE:"):
-                return json.loads(line[len("NODE_POE:"):])
-    except Exception:
-        return None
+    startupinfo = None
+    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    node_env = dict(os.environ)
+    node_env.update({{"NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "", "NODE_OPTIONS": ""}})
+    suffix = target.suffix.lower()
+    flag_sets = []
+    base_flags = [] if allow_eval else ["--disallow-code-generation-from-strings"]
+    if suffix in (".ts", ".mts"):
+        flag_sets.append(["--experimental-strip-types", *base_flags])
+    flag_sets.append(base_flags)
+    for flags in flag_sets:
+        try:
+            proc = subprocess.run(
+                [node_bin, *flags, "-e", js_code, str(target), FUNC_HINT],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=node_env,
+                timeout=min(15.0, float(timeout)),
+                creationflags=creationflags,
+                startupinfo=startupinfo,
+            )
+            for line in reversed((proc.stdout or "").splitlines()):
+                if line.startswith("NODE_POE:"):
+                    return json.loads(line[len("NODE_POE:"):])
+            err_l = (proc.stderr or "").lower()
+            if "--experimental-strip-types" in flags and ("bad option" in err_l or "unknown option" in err_l):
+                continue
+            break
+        except Exception:
+            return None
     return None
 
 
@@ -656,6 +853,163 @@ def _run_php_dynamic_check(php_code: str, target: Path, timeout: float = 8.0):
     return None
 
 
+def _run_ruby_dynamic_check(rb_code: str, target: Path, kind: str, timeout: float = 12.0):
+    ruby_bin = shutil.which("ruby")
+    if not ruby_bin:
+        return None
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    startupinfo = None
+    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    rb_env = dict(os.environ)
+    rb_env.update({{"NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": ""}})
+    with tempfile.TemporaryDirectory(prefix="rfchunt_rb_cwd_") as tmp_cwd:
+        try:
+            proc = subprocess.run(
+                [ruby_bin, "-e", rb_code, str(target), FUNC_HINT, kind],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=tmp_cwd,
+                env=rb_env,
+                timeout=min(15.0, float(timeout)),
+                creationflags=creationflags,
+                startupinfo=startupinfo,
+            )
+            for line in reversed((proc.stdout or "").splitlines()):
+                if line.startswith("RUBY_POE:"):
+                    return json.loads(line[len("RUBY_POE:"):])
+        except Exception:
+            return None
+    return None
+
+
+def _run_go_dynamic_check(target: Path, kind: str, timeout: float = 12.0):
+    go_bin = shutil.which("go")
+    if not go_bin or kind != "path_confinement":
+        return None
+    try:
+        src = target.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    if len(src) > 65536 or re.search(r"\\bfunc\\s+main\\s*\\(", src):
+        return None
+    fn_name = FUNC_HINT
+    if not fn_name:
+        m_fn = re.search(r"func\\s+([A-Za-z0-9_]*(?:Resolve|Join|Sandbox|Path|Normalize)[A-Za-z0-9_]*)\\s*\\(\\s*[A-Za-z0-9_]+\\s+string\\s*,\\s*[A-Za-z0-9_]+\\s+string\\s*\\)\\s*(?:string|\\(string,\\s*error\\))", src)
+        if m_fn:
+            fn_name = m_fn.group(1)
+    if not fn_name:
+        return None
+    if not re.search(rf"func\\s+{{re.escape(fn_name)}}\\s*\\(", src):
+        return None
+    rewritten = re.sub(r"^\\s*package\\s+[A-Za-z0-9_]+", "package main", src, count=1, flags=re.MULTILINE)
+    has_err = bool(re.search(rf"func\\s+{{re.escape(fn_name)}}\\s*\\([^)]*\\)\\s*\\(\\s*string\\s*,\\s*error\\s*\\)", rewritten))
+    if '"encoding/json"' not in rewritten:
+        rewritten = rewritten.replace("import (", 'import (\\n\\t"encoding/json"', 1) if "import (" in rewritten else rewritten
+    if '"path/filepath"' not in rewritten:
+        rewritten = rewritten.replace("import (", 'import (\\n\\t"path/filepath"', 1) if "import (" in rewritten else rewritten
+    if '"strings"' not in rewritten:
+        rewritten = rewritten.replace("import (", 'import (\\n\\t"strings"', 1) if "import (" in rewritten else rewritten
+    if '"fmt"' not in rewritten:
+        rewritten = rewritten.replace("import (", 'import (\\n\\t"fmt"', 1) if "import (" in rewritten else rewritten
+    if '"os"' not in rewritten:
+        rewritten = rewritten.replace("import (", 'import (\\n\\t"os"', 1) if "import (" in rewritten else rewritten
+    if "import (" not in rewritten:
+        return None
+    safe_fn = re.sub(r"[^A-Za-z0-9_]", "", fn_name)
+    call_stmt = (f"out, err := {{fn_name}}(root, vec); if err != nil {{{{ continue }}}}" if has_err else f"out := {{fn_name}}(root, vec)")
+    harness = (
+        rewritten
+        + "\\nfunc main() {{\\n"
+        + '  root, err := os.MkdirTemp("", "rfchunt_go_poe_")\\n'
+        + "  if err != nil {{ return }}\\n"
+        + "  defer os.RemoveAll(root)\\n"
+        + '  vecs := []string{{"../rfchunt_canary_escape.txt", "/etc/passwd"}}\\n'
+        + "  for _, vec := range vecs {{\\n"
+        + f"    {{call_stmt}}\\n"
+        + '    if out == "" {{ continue }}\\n'
+        + "    absOut, _ := filepath.Abs(out)\\n"
+        + "    absRoot, _ := filepath.Abs(root)\\n"
+        + "    rel, relErr := filepath.Rel(absRoot, absOut)\\n"
+        + '    if relErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {{\\n'
+        + f'      b, _ := json.Marshal(map[string]any{{{{"reproduced": true, "guard_blocked": false, "evidence": fmt.Sprintf("Go path escape via {{safe_fn}}(%s) -> %s", vec, absOut)}}}})\\n'
+        + '      fmt.Println("GO_POE:" + string(b))\\n'
+        + "      return\\n"
+        + "    }}\\n"
+        + "  }}\\n"
+        + f'  b, _ := json.Marshal(map[string]any{{{{"reproduced": false, "guard_blocked": true, "evidence": "Go helper {{safe_fn}} stayed confined."}}}})\\n'
+        + '  fmt.Println("GO_POE:" + string(b))\\n'
+        + "}}\\n"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    startupinfo = None
+    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+    go_env = dict(os.environ)
+    go_env.update({{"GOPROXY": "off", "GOSUMDB": "off", "CGO_ENABLED": "0", "NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "", "HTTPS_PROXY": ""}})
+    with tempfile.TemporaryDirectory(prefix="rfchunt_go_poe_") as tmp_dir:
+        try:
+            td = Path(tmp_dir)
+            (td / "go.mod").write_text("module rfchunt_poe\\ngo 1.21\\n", encoding="utf-8")
+            (td / "main.go").write_text(harness, encoding="utf-8")
+            proc = subprocess.run(
+                [go_bin, "run", "main.go"],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(td),
+                env=go_env,
+                timeout=min(15.0, float(timeout)),
+                creationflags=creationflags,
+                startupinfo=startupinfo,
+            )
+            for line in reversed((proc.stdout or "").splitlines()):
+                if line.startswith("GO_POE:"):
+                    return json.loads(line[len("GO_POE:"):])
+        except Exception:
+            return None
+    return None
+
+
+def _ast_find_callable_for_hint(mod, text: str, hint: str):
+    if not hint:
+        return None
+    fn = getattr(mod, hint, None)
+    if callable(fn):
+        return fn
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for body_item in node.body:
+                if isinstance(body_item, (ast.FunctionDef, ast.AsyncFunctionDef)) and body_item.name == hint:
+                    cls_obj = getattr(mod, node.name, None)
+                    if isinstance(cls_obj, type):
+                        try:
+                            inst = cls_obj()
+                            meth = getattr(inst, hint, None)
+                            if callable(meth):
+                                return meth
+                        except Exception:
+                            meth = getattr(cls_obj, hint, None)
+                            if callable(meth):
+                                return meth
+    return None
+
+
 def verify_path_confinement(target: Path):
     text = target.read_text(encoding="utf-8", errors="replace")
     suffix = target.suffix.lower()
@@ -665,7 +1019,7 @@ def verify_path_confinement(target: Path):
             tested_fn_count = 0
             with tempfile.TemporaryDirectory(prefix="rfchunt_poe_root_") as tmp:
                 root = Path(tmp).resolve()
-                vectors = ["../rfchunt_poe_sentinel.txt", "a/../../rfchunt_poe_sentinel.txt", "/etc/passwd"]
+                vectors = ["../rfchunt_canary_escape.txt", "../rfchunt_poe_sentinel.txt", "a/../../rfchunt_poe_sentinel.txt", "/etc/passwd"]
                 for name, fn in inspect.getmembers(mod, inspect.isfunction):
                     if fn.__module__ != mod.__name__:
                         continue
@@ -688,12 +1042,47 @@ def verify_path_confinement(target: Path):
                         resolved = Path(str(res)).resolve()
                         if not (resolved == root or resolved.is_relative_to(root)):
                             return True, False, f"Path escape reproduced via {{name}}({{root}}, {{vec!r}}) -> {{resolved}}", "dynamic_runtime"
+                if tested_fn_count == 0 and FUNC_HINT:
+                    hint_fn = _ast_find_callable_for_hint(mod, text, FUNC_HINT)
+                    if hint_fn is not None:
+                        sig = inspect.signature(hint_fn)
+                        params = [
+                            p for p in sig.parameters.values()
+                            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                        ]
+                        req = [p for p in params if p.default is inspect.Parameter.empty]
+                        if 1 <= len(req) <= 2 or len(params) >= 2:
+                            tested_fn_count += 1
+                            for vec in vectors:
+                                prev_cwd = os.getcwd()
+                                try:
+                                    if len(params) >= 2:
+                                        first_l = params[0].name.lower()
+                                        if any(k in first_l for k in ("user", "input", "rel", "target", "file", "name", "sub")) and not any(k in first_l for k in ("base", "root", "dir", "sandbox")):
+                                            res = hint_fn(vec, str(root))
+                                        else:
+                                            res = hint_fn(str(root), vec)
+                                    else:
+                                        os.chdir(str(root))
+                                        res = hint_fn(vec)
+                                except Exception:
+                                    continue
+                                finally:
+                                    try:
+                                        os.chdir(prev_cwd)
+                                    except Exception:
+                                        pass
+                                if res is None:
+                                    continue
+                                resolved = (root / str(res)).resolve() if not Path(str(res)).is_absolute() else Path(str(res)).resolve()
+                                if not (resolved == root or resolved.is_relative_to(root)):
+                                    return True, False, f"Path escape reproduced via AST-matched {{FUNC_HINT}}({{vec!r}}) -> {{resolved}}", "dynamic_runtime"
                 if tested_fn_count > 0:
                     return False, True, f"Tested {{tested_fn_count}} path helper(s) in {{TARGET_REL}} explicitly stayed confined within sandbox root.", "dynamic_runtime"
-                return False, False, f"No matching 2-arg path helper found in {{TARGET_REL}}; claim remains unconfirmed.", "dynamic_runtime"
+                return False, False, f"No matching path helper found in {{TARGET_REL}}; claim remains unconfirmed.", "dynamic_runtime"
         return False, False, f"Could not import {{TARGET_REL}} in sandbox; claim remains unconfirmed.", "dynamic_runtime"
 
-    if suffix in (".js", ".cjs"):
+    if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
         node_script = {_NODE_PATH_POE_JS!r}
         nres = _run_node_dynamic_check(node_script, target)
         if isinstance(nres, dict) and "reproduced" in nres:
@@ -705,12 +1094,258 @@ def verify_path_confinement(target: Path):
         if isinstance(pres, dict) and "reproduced" in pres:
             return bool(pres["reproduced"]), bool(pres.get("guard_blocked", False)), str(pres.get("evidence") or ""), "dynamic_runtime"
 
+    if suffix == ".rb":
+        rb_script = {_RUBY_POE_RB!r}
+        rres = _run_ruby_dynamic_check(rb_script, target, "path_confinement")
+        if isinstance(rres, dict) and "reproduced" in rres:
+            return bool(rres["reproduced"]), bool(rres.get("guard_blocked", False)), str(rres.get("evidence") or ""), "dynamic_runtime"
+
+    if suffix == ".go":
+        gres = _run_go_dynamic_check(target, "path_confinement")
+        if isinstance(gres, dict) and "reproduced" in gres:
+            return bool(gres["reproduced"]), bool(gres.get("guard_blocked", False)), str(gres.get("evidence") or ""), "dynamic_runtime"
+
     # Non-Python structural verification (strictly static invariant — NEVER promoted to PROVEN_RUNTIME)
     has_join = bool(re.search(r"(?:path\\.join|path\\.resolve|\\.join\\()", text))
     has_guard = any(g in text for g in ("startsWith", "starts_with", "isAtOrUnder", "is_relative_to", "ParentDir", "canonicalize"))
     if has_join and not has_guard:
         return True, False, f"Unguarded path join detected statically in {{TARGET_REL}} without root confinement guard.", "static_invariant"
     return False, bool(has_guard), f"Path confinement guard present or no unguarded join in {{TARGET_REL}}.", "static_invariant"
+
+
+def verify_command_injection(target: Path):
+    suffix = target.suffix.lower()
+    if suffix == ".py":
+        mod = load_module(target)
+        if mod is not None:
+            captured = []
+            orig_popen = subprocess.Popen
+            orig_run = subprocess.run
+            orig_call = subprocess.call
+            orig_check_call = subprocess.check_call
+            orig_check_output = subprocess.check_output
+            orig_system = os.system
+            orig_popen_os = getattr(os, "popen", None)
+
+            class _FakeProc:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+                def communicate(self, *_a, **_kw):
+                    return ("", "")
+                def wait(self, *_a, **_kw):
+                    return 0
+
+            def _is_shell_argv(cmd_val):
+                if isinstance(cmd_val, (list, tuple)) and cmd_val:
+                    exe = os.path.basename(str(cmd_val[0])).lower()
+                    if exe in ("sh", "bash", "zsh", "dash", "cmd", "cmd.exe"):
+                        return any(str(a) == "-c" or str(a).lower() == "/c" for a in cmd_val[1:])
+                return False
+
+            def _rec(kind, cmd, shell=False):
+                eff_sh = bool(shell) or _is_shell_argv(cmd)
+                captured.append((kind, repr(cmd) if not isinstance(cmd, str) else cmd, eff_sh))
+                return _FakeProc()
+
+            try:
+                subprocess.Popen = lambda cmd, *a, **kw: _rec("Popen", cmd, kw.get("shell", False))
+                subprocess.run = lambda cmd, *a, **kw: _rec("run", cmd, kw.get("shell", False))
+                subprocess.call = lambda cmd, *a, **kw: (_rec("call", cmd, kw.get("shell", False)), 0)[1]
+                subprocess.check_call = lambda cmd, *a, **kw: (_rec("check_call", cmd, kw.get("shell", False)), 0)[1]
+                subprocess.check_output = lambda cmd, *a, **kw: (_rec("check_output", cmd, kw.get("shell", False)), b"")[1]
+                os.system = lambda cmd: (_rec("os.system", cmd, True), 0)[1]
+                if orig_popen_os is not None:
+                    os.popen = lambda cmd, *a, **kw: (_rec("os.popen", cmd, True), io.StringIO("") if "io" in globals() else _FakeProc())[1]
+
+                canary = "rfchunt_ok; echo RFCHUNT_CANARY"
+                cands = []
+                if FUNC_HINT:
+                    fn = getattr(mod, FUNC_HINT, None)
+                    if callable(fn):
+                        cands.append((FUNC_HINT, fn))
+                else:
+                    for name, fn in inspect.getmembers(mod, inspect.isfunction):
+                        if fn.__module__ == mod.__name__ and any(
+                            k in name.lower()
+                            for k in ("cmd", "command", "exec", "shell", "run", "spawn", "popen", "system", "install", "cli", "tool")
+                        ):
+                            cands.append((name, fn))
+                tested = 0
+                blocked = 0
+                for name, fn in cands:
+                    sig = inspect.signature(fn)
+                    req = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
+                    if len(req) != 1:
+                        continue
+                    tested += 1
+                    for arg in (canary, {{"cmd": canary, "command": canary, "input": canary}}):
+                        captured.clear()
+                        try:
+                            fn(arg)
+                        except (ValueError, PermissionError, TypeError):
+                            blocked += 1
+                            continue
+                        except Exception:
+                            continue
+                        for kind, cmd_s, sh in captured:
+                            if sh and "RFCHUNT_CANARY" in cmd_s:
+                                return True, False, f"Unsanitized command canary reached {{kind}}(shell=True) via {{name}}: {{cmd_s[:160]}}", "dynamic_runtime"
+                if tested > 0 and blocked > 0 and not captured:
+                    return False, True, f"Tested {{tested}} command helper(s) in {{TARGET_REL}} blocked injection canary.", "dynamic_runtime"
+            finally:
+                subprocess.Popen = orig_popen
+                subprocess.run = orig_run
+                subprocess.call = orig_call
+                subprocess.check_call = orig_check_call
+                subprocess.check_output = orig_check_output
+                os.system = orig_system
+                if orig_popen_os is not None:
+                    os.popen = orig_popen_os
+        return False, False, f"Command injection did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
+
+    if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
+        node_script = {_NODE_CMD_POE_JS!r}
+        nres = _run_node_dynamic_check(node_script, target)
+        if isinstance(nres, dict) and "reproduced" in nres:
+            return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
+    return False, False, f"Command injection did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
+
+
+def verify_ssrf_redirect(target: Path):
+    suffix = target.suffix.lower()
+    if suffix == ".py":
+        mod = load_module(target)
+        if mod is not None:
+            import socket
+            captured = []
+            orig_create_conn = socket.create_connection
+            orig_sock_connect = socket.socket.connect
+            urllib_mod = sys.modules.get("urllib.request")
+            orig_urlopen = getattr(urllib_mod, "urlopen", None) if urllib_mod else None
+
+            def _blocked_conn(addr, *_a, **_kw):
+                captured.append(str(addr))
+                raise ConnectionRefusedError("rfchunt offline sandbox blocked outbound socket")
+
+            def _blocked_sock_connect(self_sock, addr):
+                captured.append(str(addr))
+                raise ConnectionRefusedError("rfchunt offline sandbox blocked outbound socket")
+
+            def _blocked_urlopen(req, *_a, **_kw):
+                u = getattr(req, "full_url", req)
+                captured.append(str(u))
+                raise ConnectionRefusedError("rfchunt offline sandbox blocked outbound HTTP")
+
+            try:
+                socket.create_connection = _blocked_conn
+                socket.socket.connect = _blocked_sock_connect
+                if urllib_mod is not None and orig_urlopen is not None:
+                    urllib_mod.urlopen = _blocked_urlopen
+
+                vecs = ["http://169.254.169.254/rfchunt_canary", "https://evil.example@allowed.local", "//evil.example/rfchunt_canary"]
+                cands = []
+                if FUNC_HINT:
+                    fn = getattr(mod, FUNC_HINT, None)
+                    if callable(fn):
+                        cands.append((FUNC_HINT, fn))
+                else:
+                    for name, fn in inspect.getmembers(mod, inspect.isfunction):
+                        if fn.__module__ == mod.__name__ and any(k in name.lower() for k in ("url", "redirect", "fetch", "proxy", "ssrf", "validate", "safe", "allow")):
+                            cands.append((name, fn))
+                tested = 0
+                blocked = 0
+                for name, fn in cands:
+                    sig = inspect.signature(fn)
+                    req = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
+                    if len(req) != 1:
+                        continue
+                    tested += 1
+                    for vec in vecs:
+                        captured.clear()
+                        try:
+                            out = fn(vec)
+                        except ConnectionRefusedError:
+                            if any("169.254.169.254" in c or "evil.example" in c for c in captured):
+                                return True, False, f"SSRF canary reached blocked socket sink via {{name}}({{vec!r}}): {{captured!r}}", "dynamic_runtime"
+                            continue
+                        except (ValueError, PermissionError):
+                            blocked += 1
+                            continue
+                        except Exception:
+                            continue
+                        if any("169.254.169.254" in c or "evil.example" in c for c in captured):
+                            return True, False, f"SSRF canary reached socket/HTTP sink via {{name}}({{vec!r}}): {{captured!r}}", "dynamic_runtime"
+                        if out is True and any(k in name.lower() for k in ("safe", "ssrf", "allow", "redirect", "validate", "check")):
+                            ctrl1 = ctrl2 = False
+                            try:
+                                ctrl1 = fn("javascript:alert(1)") is True
+                            except Exception:
+                                pass
+                            try:
+                                ctrl2 = fn("not-a-valid-url") is True
+                            except Exception:
+                                pass
+                            if not ctrl1 and not ctrl2:
+                                return True, False, f"URL/redirect validator {{name}} accepted canary {{vec!r}} -> {{out!r}}", "dynamic_runtime"
+                if tested > 0 and blocked > 0:
+                    return False, True, f"Tested {{tested}} URL/redirect helper(s) in {{TARGET_REL}} rejected SSRF/redirect canaries.", "dynamic_runtime"
+            finally:
+                socket.create_connection = orig_create_conn
+                socket.socket.connect = orig_sock_connect
+                if urllib_mod is not None and orig_urlopen is not None:
+                    urllib_mod.urlopen = orig_urlopen
+        return False, False, f"SSRF/redirect did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
+
+    if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
+        node_script = {_NODE_SSRF_POE_JS!r}
+        nres = _run_node_dynamic_check(node_script, target)
+        if isinstance(nres, dict) and "reproduced" in nres:
+            return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
+    return False, False, f"SSRF/redirect did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
+
+
+def verify_code_eval(target: Path):
+    if target.suffix.lower() == ".py":
+        mod = load_module(target)
+        if mod is not None:
+            canary_expr = '"RFCHUNT_CANARY_" + "OK"'
+            cands = []
+            if FUNC_HINT:
+                fn = getattr(mod, FUNC_HINT, None)
+                if callable(fn):
+                    cands.append((FUNC_HINT, fn))
+            else:
+                for name, fn in inspect.getmembers(mod, inspect.isfunction):
+                    if fn.__module__ == mod.__name__ and any(k in name.lower() for k in ("eval", "exec", "expr", "calc", "render", "compile")):
+                        cands.append((name, fn))
+            tested = 0
+            blocked = 0
+            for name, fn in cands:
+                sig = inspect.signature(fn)
+                req = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty]
+                if len(req) != 1:
+                    continue
+                tested += 1
+                try:
+                    out = fn(canary_expr)
+                except Exception:
+                    blocked += 1
+                    continue
+                if out == "RFCHUNT_CANARY_OK":
+                    return True, False, f"Code evaluation canary {{canary_expr!r}} evaluated to 'RFCHUNT_CANARY_OK' via {{name}}.", "dynamic_runtime"
+            if tested > 0 and blocked > 0:
+                return False, True, f"Tested {{tested}} evaluator helper(s) in {{TARGET_REL}} rejected code evaluation canary.", "dynamic_runtime"
+    return False, False, f"Code evaluation did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
+
+
+def verify_prototype_pollution(target: Path):
+    if target.suffix.lower() in (".js", ".cjs", ".mjs", ".ts", ".mts"):
+        node_script = {_NODE_PROTO_POE_JS!r}
+        nres = _run_node_dynamic_check(node_script, target)
+        if isinstance(nres, dict) and "reproduced" in nres:
+            return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
+    return False, False, f"Prototype pollution did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
 
 
 def verify_authz_bypass(target: Path):
@@ -747,7 +1382,7 @@ def verify_authz_bypass(target: Path):
                     return True, False, f"Denied authz request reached protected handler via {{name}}: {{out!r}}", "dynamic_runtime"
                 return False, True, f"{{name}} blocked denied authz request cleanly: {{out!r}}", "dynamic_runtime"
 
-    if suffix in (".js", ".cjs"):
+    if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
         node_script = {_NODE_AUTHZ_POE_JS!r}
         nres = _run_node_dynamic_check(node_script, target)
         if isinstance(nres, dict) and "reproduced" in nres:
@@ -809,6 +1444,14 @@ def main():
 
     if CHECK_KIND == "path_confinement":
         reproduced, guard_blocked, evidence, vkind = verify_path_confinement(target)
+    elif CHECK_KIND == "command_injection":
+        reproduced, guard_blocked, evidence, vkind = verify_command_injection(target)
+    elif CHECK_KIND == "ssrf_redirect":
+        reproduced, guard_blocked, evidence, vkind = verify_ssrf_redirect(target)
+    elif CHECK_KIND == "code_eval":
+        reproduced, guard_blocked, evidence, vkind = verify_code_eval(target)
+    elif CHECK_KIND == "prototype_pollution":
+        reproduced, guard_blocked, evidence, vkind = verify_prototype_pollution(target)
     elif CHECK_KIND == "authz_bypass":
         reproduced, guard_blocked, evidence, vkind = verify_authz_bypass(target)
     elif CHECK_KIND == "parser_framing":
@@ -844,10 +1487,21 @@ def parse_poe_container_output(stdout: str) -> Optional[Dict[str, Any]]:
     """Extracts structured JSON verification payload emitted by the ephemeral POE container."""
     if not stdout:
         return None
-    for line in reversed(stdout.splitlines()):
+    lines = stdout.splitlines()
+    for line in reversed(lines):
         stripped = line.strip()
         if POE_RESULT_MARKER in stripped:
             raw_json = stripped.split(POE_RESULT_MARKER, 1)[1].strip()
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict) and "reproduced" in parsed:
+                    return parsed
+            except (ValueError, TypeError):
+                return None
+    for line in reversed(lines):
+        stripped = line.strip()
+        if stripped.startswith("JSON:"):
+            raw_json = stripped[len("JSON:"):].strip()
             try:
                 parsed = json.loads(raw_json)
                 if isinstance(parsed, dict) and "reproduced" in parsed:
@@ -864,6 +1518,296 @@ def _downgrade_severity(original: str) -> str:
     if sev == "MEDIUM":
         return "INFO"
     return sev
+
+
+_HARNESS_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("outbound_requests", re.compile(r"\brequests\b")),
+    ("outbound_httpx", re.compile(r"\bhttpx\b")),
+    ("outbound_aiohttp", re.compile(r"\baiohttp\b")),
+    ("outbound_urllib_request", re.compile(r"\burllib\.request\b")),
+    ("outbound_http_client", re.compile(r"\bhttp\.client\b")),
+    ("outbound_ftplib", re.compile(r"\bftplib\b")),
+    ("outbound_smtplib", re.compile(r"\bsmtplib\b")),
+    ("outbound_telnetlib", re.compile(r"\btelnetlib\b")),
+    ("outbound_fetch", re.compile(r"\bfetch\s*\(")),
+    ("outbound_xhr", re.compile(r"\bXMLHttpRequest\b")),
+    ("outbound_net_connect", re.compile(r"\bnet\.connect\b")),
+    ("outbound_axios", re.compile(r"\baxios\b")),
+    ("shell_curl", re.compile(r"\bcurl\b", re.IGNORECASE)),
+    ("shell_wget", re.compile(r"\bwget\b", re.IGNORECASE)),
+    ("shell_iwr", re.compile(r"\bInvoke-WebRequest\b", re.IGNORECASE)),
+    ("shell_powershell", re.compile(r"\bpowershell(?:\.exe)?\b", re.IGNORECASE)),
+    ("shell_cmd_exe", re.compile(r"\bcmd\.exe\b", re.IGNORECASE)),
+    ("destructive_rmtree", re.compile(r"\bshutil\.rmtree\b")),
+    ("destructive_os_remove", re.compile(r"\bos\.remove\b")),
+    ("destructive_os_unlink", re.compile(r"\bos\.unlink\b")),
+    ("destructive_path_unlink", re.compile(r"\bPath\.unlink\b|\.\s*unlink\s*\(")),
+    ("destructive_rimraf", re.compile(r"\brimraf\b", re.IGNORECASE)),
+    ("destructive_rm_rf", re.compile(r"\brm\s+-rf\b", re.IGNORECASE)),
+    ("registry_winreg", re.compile(r"\b_?winreg\b")),
+    ("native_ctypes", re.compile(r"\bctypes(?:\.windll)?\b")),
+    ("destructive_mkfs", re.compile(r"\bmkfs\b")),
+    ("destructive_chmod_777", re.compile(r"\bchmod\s+777\b")),
+)
+
+_HARNESS_JS_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("js_child_process", re.compile(r"\bchild_process\b")),
+    ("js_fs_rm", re.compile(r"\bfs\.(?:rmSync|unlinkSync|rmdirSync|rm|unlink)\b")),
+    ("js_http_request", re.compile(r"\bhttps?\.(?:request|get)\b")),
+    ("js_tls_dgram", re.compile(r"\b(?:tls\.connect|dgram)\b")),
+)
+
+
+def _is_literal_loopback_connect_call(call: ast.Call) -> bool:
+    if not call.args:
+        return False
+    first = call.args[0]
+    host_node: Optional[ast.AST] = None
+    if isinstance(first, ast.Tuple) and first.elts:
+        host_node = first.elts[0]
+    elif isinstance(first, ast.Constant) and isinstance(first.value, str):
+        host_node = first
+    if isinstance(host_node, ast.Constant) and isinstance(host_node.value, str):
+        return is_explicit_loopback_host(host_node.value)
+    return False
+
+
+def validate_generated_harness_safety(code: str, *, language: str = "python") -> Tuple[bool, List[str]]:
+    """
+    Fail-closed static + AST safety validator for generated offline verification harnesses.
+    Rejects outbound network imports/calls, shell/download utilities, destructive FS/OS/registry
+    operations, non-loopback sockets, oversized scripts, and Python syntax errors.
+    """
+    if not isinstance(code, str) or not code.strip():
+        return False, ["empty_harness"]
+    if len(code) > 12_000:
+        return False, [f"harness_exceeds_max_chars:{len(code)}"]
+
+    violations: List[str] = []
+    for label, rx in _HARNESS_FORBIDDEN_PATTERNS:
+        if rx.search(code):
+            violations.append(label)
+
+    lang_l = str(language or "python").strip().lower()
+    if lang_l in ("js", "ts", "mjs", "cjs", "mts", "javascript", "typescript"):
+        for label, rx in _HARNESS_JS_FORBIDDEN_PATTERNS:
+            if rx.search(code):
+                violations.append(label)
+        return len(violations) == 0, violations
+
+    if lang_l in ("py", "python"):
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as exc:
+            violations.append(f"python_syntax_error:{exc.msg}")
+            return False, violations
+
+        _forbidden_py_mods = {
+            "requests", "httpx", "aiohttp", "urllib.request", "http.client",
+            "ftplib", "smtplib", "telnetlib", "winreg", "_winreg", "ctypes",
+            "webbrowser", "paramiko", "scapy", "subprocess",
+        }
+        _forbidden_os_names = {"system", "popen", "remove", "unlink", "rmdir"}
+        _forbidden_py_calls = {
+            ("os", "system"), ("os", "popen"), ("os", "remove"), ("os", "unlink"), ("os", "rmdir"),
+            ("shutil", "rmtree"), ("subprocess", "run"), ("subprocess", "Popen"),
+            ("subprocess", "call"), ("subprocess", "check_call"), ("subprocess", "check_output"),
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mod = str(alias.name or "")
+                    if mod in _forbidden_py_mods or any(mod.startswith(f + ".") for f in _forbidden_py_mods):
+                        violations.append(f"forbidden_import:{mod}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = str(node.module or "")
+                if mod in _forbidden_py_mods or any(mod.startswith(f + ".") for f in _forbidden_py_mods):
+                    violations.append(f"forbidden_import:{mod}")
+                if mod == "os":
+                    for alias in node.names:
+                        aname = str(alias.name or "")
+                        if aname in _forbidden_os_names or aname == "*":
+                            violations.append(f"forbidden_import:os.{aname}")
+                if mod == "urllib":
+                    for alias in node.names:
+                        if str(alias.name or "") == "request":
+                            violations.append("forbidden_import:urllib.request")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name):
+                    if fn.id in ("eval", "exec", "compile", "__import__"):
+                        violations.append(f"forbidden_builtin:{fn.id}")
+                    elif (
+                        fn.id == "getattr"
+                        and len(node.args) >= 2
+                        and isinstance(node.args[1], ast.Constant)
+                        and str(node.args[1].value or "") in ("system", "popen", "unlink", "remove", "rmtree")
+                    ):
+                        violations.append(f"forbidden_getattr:{node.args[1].value}")
+                elif isinstance(fn, ast.Attribute):
+                    if fn.attr == "unlink":
+                        violations.append("destructive_unlink_call")
+                    if fn.attr in ("connect", "create_connection", "connect_ex"):
+                        if not _is_literal_loopback_connect_call(node):
+                            violations.append("non_loopback_socket_connect")
+                    if isinstance(fn.value, ast.Name) and (fn.value.id, fn.attr) in _forbidden_py_calls:
+                        violations.append(f"forbidden_call:{fn.value.id}.{fn.attr}")
+    return len(violations) == 0, violations
+
+
+def _resolve_loopback_ollama_base(ollama_endpoint: Optional[str] = None) -> Optional[str]:
+    raw = str(ollama_endpoint or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip()
+    if not raw.startswith(("http://", "https://")):
+        raw = f"http://{raw}"
+    from urllib.parse import urlparse
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").strip()
+    if not host or not is_explicit_loopback_host(host):
+        return None
+    port = parsed.port or 11434
+    return f"{parsed.scheme}://{host}:{port}"
+
+
+def _extract_harness_code_from_llm(raw_text: str) -> str:
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("{"):
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict) and isinstance(obj.get("script"), str):
+                return obj["script"].strip()
+        except Exception:
+            pass
+    m_fence = re.search(r"```(?:python|py|javascript|js|typescript|ts)?\s*\n(.*?)```", txt, re.DOTALL | re.IGNORECASE)
+    if m_fence:
+        return m_fence.group(1).strip()
+    return txt
+
+
+def synthesize_safe_unit_reproducer(
+    finding: Dict[str, Any],
+    *,
+    repo_path: Union[str, Path],
+    ollama_endpoint: Optional[str] = None,
+    timeout_sec: float = 15.0,
+) -> Optional[Tuple[str, str, Dict[str, Any]]]:
+    """
+    Uses the local loopback Ollama endpoint (`127.0.0.1:11434`) to synthesize a minimal
+    offline non-destructive unit-test assertion for an unconfirmed `.py`/`.js`/`.ts`/`.mjs`
+    finding, then enforces `validate_generated_harness_safety` before returning.
+    """
+    from engine.execution_policy import sanitize_for_llm_prompt
+
+    raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
+    rel_file = _normalize_relative_file_path(raw_file, repo_path)
+    if not rel_file:
+        return None
+    repo_root = Path(repo_path).resolve()
+    target = (repo_root / rel_file).resolve()
+    if not (target == repo_root or target.is_relative_to(repo_root)) or not target.is_file():
+        return None
+    suffix = target.suffix.lower()
+    if suffix not in (".py", ".js", ".ts", ".mjs", ".cjs", ".mts"):
+        return None
+    try:
+        if target.stat().st_size > 128 * 1024:
+            return None
+        src_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    lang = "python" if suffix == ".py" else ("typescript" if suffix in (".ts", ".mts") else "javascript")
+    line_no = max(1, int(finding.get("line") or finding.get("line_number") or 1))
+    lo = max(0, line_no - 35)
+    hi = min(len(src_lines), line_no + 35)
+    snippet = "\n".join(src_lines[lo:hi])
+
+    base_url = _resolve_loopback_ollama_base(ollama_endpoint)
+    if not base_url:
+        return None
+
+    opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+    chosen_model = ""
+    try:
+        req_tags = urllib_request.Request(f"{base_url}/api/tags", method="GET")
+        with opener.open(req_tags, timeout=0.6) as resp:
+            tags_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        _skip_model_toks = ("moondream", "llava", "embed", "nomic", "minilm", "bge-")
+        models = [
+            str(m.get("name") or "")
+            for m in (tags_data.get("models") or [])
+            if isinstance(m, dict)
+            and m.get("name")
+            and not any(tok in str(m.get("name") or "").lower() for tok in _skip_model_toks)
+        ]
+        for pref in ("huihui_ai/foundation-sec-abliterated:8b", "qwen2.5:7b", "qwen2.5:14b", "qwen2.5:3b"):
+            if pref in models:
+                chosen_model = pref
+                break
+        if not chosen_model and models:
+            chosen_model = models[0]
+    except Exception:
+        return None
+
+    if not chosen_model:
+        return None
+
+    safe_title = sanitize_for_llm_prompt(str(finding.get("title") or ""), max_chars=240, source="finding_title")
+    safe_cwe = sanitize_for_llm_prompt(str(finding.get("cwe") or finding.get("cwe_id") or ""), max_chars=64, source="cwe")
+    safe_fn = sanitize_for_llm_prompt(str(finding.get("function_name") or finding.get("symbol") or ""), max_chars=120, source="symbol")
+    safe_ev = sanitize_for_llm_prompt(str(finding.get("evidence") or finding.get("summary") or ""), max_chars=500, source="evidence")
+    safe_code = sanitize_for_llm_prompt(snippet, max_chars=3500, source=rel_file)
+
+    sys_prompt = (
+        "You emit ONLY a minimal offline non-destructive unit test script in a single code block. "
+        "No network requests, no shell commands, no file deletions, no external libraries. "
+        "Import the local target file from workspace, call the target function with a harmless boundary canary, "
+        "and print exactly one line: JSON: {\"reproduced\": bool, \"guard_blocked\": bool, \"evidence\": str}."
+    )
+    user_prompt = (
+        f"Language: {lang}\n"
+        f"Target relative file: {rel_file}\n"
+        f"Target line: {line_no}\n"
+        f"Function hint: {safe_fn}\n"
+        f"CWE: {safe_cwe}\n"
+        f"Title: {safe_title}\n"
+        f"Static evidence: {safe_ev}\n"
+        f"Code around line {line_no}:\n{safe_code}\n"
+        "Use RFCHUNT_POE_WORKSPACE env var (or current directory) to locate the target file safely."
+    )
+    payload = json.dumps(
+        {
+            "model": chosen_model,
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0.1, "num_ctx": 4096},
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+    ).encode("utf-8")
+    try:
+        req_chat = urllib_request.Request(
+            f"{base_url}/api/chat",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req_chat, timeout=min(15.0, float(timeout_sec))) as resp:
+            chat_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw_content = str(((chat_data.get("message") or {}).get("content")) or chat_data.get("response") or "")
+    except (urllib_error.URLError, OSError, ValueError, TimeoutError):
+        return None
+
+    script = _extract_harness_code_from_llm(raw_content)
+    safe_ok, violations = validate_generated_harness_safety(script, language=lang)
+    if not safe_ok:
+        logger.warning("Rejected unsafe LLM-synthesized POE harness for %s: %s", rel_file, violations)
+        return None
+
+    return lang, script, {"llm_model": chosen_model, "language": lang, "file_path": rel_file}
 
 
 def _safe_worker_cap(requested: int, total_items: int) -> int:
@@ -910,9 +1854,12 @@ class ContainerPOEVerifier:
         local_trials: int = 3,
         local_max_memory_mb: int = 512,
         local_max_processes: int = 4,
+        enable_llm_harness: bool = False,
     ) -> None:
         self._docker_bin_override = docker_bin
-        self.image = str(image).strip() or DEFAULT_POE_IMAGE
+        self._image_explicit = image != DEFAULT_POE_IMAGE
+        env_img = os.environ.get("RFCHUNT_POE_IMAGE", "").strip()
+        self.image = env_img or (str(image).strip() or DEFAULT_POE_IMAGE)
         self.memory_limit = str(memory_limit).strip() or "256m"
         self.cpus = str(cpus).strip() or "1.0"
         self.pids_limit = max(32, int(pids_limit))
@@ -924,6 +1871,30 @@ class ContainerPOEVerifier:
         self.local_trials = max(3, int(local_trials))
         self.local_max_memory_mb = max(128, int(local_max_memory_mb))
         self.local_max_processes = max(2, int(local_max_processes))
+        self.enable_llm_harness = bool(enable_llm_harness)
+
+    def resolve_available_image(self) -> Tuple[bool, str, str]:
+        """Probes locally present POE Docker images without issuing network pulls."""
+        candidates: List[str] = []
+        env_img = os.environ.get("RFCHUNT_POE_IMAGE", "").strip()
+        if env_img:
+            candidates.append(env_img)
+        if self._image_explicit and self.image:
+            candidates.append(self.image)
+        for img in PREFERRED_POE_IMAGES:
+            if img not in candidates:
+                candidates.append(img)
+        if self.image and self.image not in candidates:
+            candidates.append(self.image)
+
+        last_info = ""
+        for cand in candidates:
+            ok, info = self.check_image_available(cand)
+            if ok:
+                self.image = cand
+                return True, cand, info
+            last_info = info
+        return False, self.image, last_info or f"no preferred local POE image found among {candidates}"
 
     def resolve_docker_bin(self) -> Optional[str]:
         if self._docker_bin_override:
@@ -1102,6 +2073,33 @@ class ContainerPOEVerifier:
 
             if reproduced and evidence:
                 if vkind == "static_invariant":
+                    _non_py_ext = Path(str(gen_meta.get("file_path") or "")).suffix.lower()
+                    if (
+                        _non_py_ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".go", ".rb", ".php")
+                        and self.allow_local_sandbox_fallback
+                        and not self._custom_runner
+                        and mode == "docker_network_none"
+                        and repo_path is not None
+                        and os.path.isdir(str(repo_path))
+                    ):
+                        local_res = self._verify_local_sandbox_fallback(
+                            finding_id=finding_id,
+                            title=title,
+                            orig_sev=orig_sev,
+                            existing_poe=existing_poe,
+                            script_code=script_code,
+                            gen_meta=gen_meta,
+                            repo_path=repo_path,
+                            docker_ok=True,
+                            docker_info=docker_info,
+                            img_ok=img_ok,
+                            img_info=img_info,
+                            db=db,
+                            task_id=task_id,
+                            t0=t0,
+                        )
+                        if local_res.verified or local_res.false_positive:
+                            return local_res
                     return POEVerificationResult(
                         finding_id=finding_id,
                         title=title,
@@ -1387,6 +2385,186 @@ class ContainerPOEVerifier:
             raise PermissionError(f"Hardened POE Docker command rejected: {reason}")
         return cmd
 
+    def _try_llm_unit_reproducer(
+        self,
+        *,
+        finding: Dict[str, Any],
+        finding_id: str,
+        title: str,
+        orig_sev: str,
+        existing_poe: int,
+        repo_path: Union[str, Path],
+        docker_ok: bool,
+        docker_info: str,
+        img_ok: bool,
+        img_info: str,
+        db: Optional[Any],
+        task_id: str,
+        t0: float,
+    ) -> Optional[POEVerificationResult]:
+        if not self.enable_llm_harness:
+            return None
+        synth = synthesize_safe_unit_reproducer(finding, repo_path=repo_path, timeout_sec=min(15.0, self.execution_timeout))
+        if synth is None:
+            return None
+        lang, script_code, synth_meta = synth
+        safe_ok, violations = validate_generated_harness_safety(script_code, language=lang)
+        if not safe_ok:
+            logger.warning("Blocked unsafe harness before execution for %s: %s", finding_id, violations)
+            return None
+
+        from engine.deep_repo_audit import build_scrubbed_enterprise_env
+
+        repo_root = Path(repo_path).resolve()
+        harness_tmp = Path(tempfile.mkdtemp(prefix="rfchunt_poe_llm_"))
+        try:
+            if lang == "python":
+                script_file = harness_tmp / "verify_poe.py"
+                script_file.write_text(script_code, encoding="utf-8")
+                use_docker = bool(docker_ok and img_ok)
+                cmd = [] if use_docker else [sys.executable, "-I", str(script_file)]
+            else:
+                node_bin = shutil.which("node")
+                if not node_bin:
+                    return None
+                ext = ".mts" if lang == "typescript" else ".mjs"
+                script_file = harness_tmp / f"verify_poe{ext}"
+                script_file.write_text(script_code, encoding="utf-8")
+                use_docker = False
+                flags = ["--experimental-strip-types", "--disallow-code-generation-from-strings"] if lang == "typescript" else ["--disallow-code-generation-from-strings"]
+                cmd = [node_bin, *flags, str(script_file)]
+
+            scrubbed_env = build_scrubbed_enterprise_env(
+                {
+                    "RFCHUNT_OFFLINE": "1",
+                    "RFCHUNT_POE_WORKSPACE": str(repo_root),
+                    "PYTHONPATH": str(repo_root),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+            )
+            trials = max(3, int(self.local_trials))
+            repro_hits = 0
+            guard_hits = 0
+            last_ev = ""
+            last_parsed: Optional[Dict[str, Any]] = None
+            last_rc: Optional[int] = None
+            trial_timeout = min(15.0, float(self.execution_timeout))
+
+            last_cmd: List[str] = list(cmd)
+            for _ in range(trials):
+                try:
+                    if use_docker:
+                        trial_cmd = self.build_docker_command(
+                            harness_tmp,
+                            mode="docker_network_none",
+                            repo_path=repo_root,
+                            image=self.image,
+                        )
+                        last_cmd = trial_cmd
+                        proc = self._run_docker(trial_cmd, timeout=trial_timeout)
+                    else:
+                        proc = self._run_local_sandbox_subprocess(
+                            cmd,
+                            cwd=str(harness_tmp),
+                            env=scrubbed_env,
+                            timeout=trial_timeout,
+                        )
+                except subprocess.TimeoutExpired:
+                    return None
+                last_rc = proc.returncode
+                parsed = parse_poe_container_output(proc.stdout or "")
+                if parsed is None:
+                    return None
+                last_parsed = parsed
+                ev = str(parsed.get("evidence") or "").strip()
+                if ev:
+                    last_ev = ev
+                if proc.returncode == 0 and bool(parsed.get("reproduced", False)) and ev:
+                    repro_hits += 1
+                elif proc.returncode == 0 and (bool(parsed.get("guard_blocked", False)) or bool(parsed.get("refuted", False))):
+                    guard_hits += 1
+                else:
+                    return None
+
+            if repro_hits == trials and last_ev:
+                fact_id: Optional[str] = None
+                if db is not None and hasattr(db, "add_fact"):
+                    fact_id = str(
+                        db.add_fact(
+                            content=f"POE==3 sandboxed unit reproducer confirmed [{finding_id}] {title} ({repro_hits}/{trials}): {last_ev}",
+                            task_id=task_id,
+                            domain="poe_verification",
+                            source_agent="ContainerPOEVerifier",
+                            payload={
+                                "finding_id": finding_id,
+                                "poe_level": int(POELevel.VERIFIED_EXPLOIT),
+                                "verification_mode": "sandboxed_unit_reproducer",
+                                "verification_attempts": trials,
+                                "successful_reproductions": repro_hits,
+                                "reproducibility_rate": 1.0,
+                                "file_path": synth_meta.get("file_path", ""),
+                                "evidence": last_ev,
+                                "original_severity": orig_sev,
+                            },
+                        )
+                    )
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=orig_sev,
+                    status="verified",
+                    poe_level=int(POELevel.VERIFIED_EXPLOIT),
+                    verified=True,
+                    false_positive=False,
+                    verification_mode="sandboxed_unit_reproducer",
+                    generated_test_code=script_code,
+                    docker_command=last_cmd,
+                    evidence=last_ev,
+                    exit_code=last_rc,
+                    cairn_fact_id=fact_id,
+                    provenance={
+                        "execution_backend": "docker" if use_docker else "local_isolated_sandbox",
+                        "verification_kind": "dynamic_runtime",
+                        "verification_attempts": trials,
+                        "successful_reproductions": repro_hits,
+                        "reproducibility_rate": 1.0,
+                        "docker_available": docker_ok,
+                        "image_available": img_ok,
+                        "container_output": last_parsed,
+                        **synth_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+
+            if guard_hits == trials:
+                return POEVerificationResult(
+                    finding_id=finding_id,
+                    title=title,
+                    original_severity=orig_sev,
+                    calibrated_severity=_downgrade_severity(orig_sev),
+                    status="downgraded_false_positive",
+                    poe_level=int(POELevel.NONE),
+                    verified=False,
+                    false_positive=True,
+                    verification_mode="sandboxed_unit_reproducer",
+                    generated_test_code=script_code,
+                    docker_command=last_cmd,
+                    evidence=last_ev or "Sandboxed unit reproducer confirmed security guard blocked exploit (3/3).",
+                    exit_code=last_rc,
+                    provenance={
+                        "execution_backend": "docker" if use_docker else "local_isolated_sandbox",
+                        "guard_blocked": True,
+                        "verification_attempts": trials,
+                        "container_output": last_parsed,
+                        **synth_meta,
+                    },
+                    elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                )
+        finally:
+            shutil.rmtree(harness_tmp, ignore_errors=True)
+        return None
+
     def verify_finding(
         self,
         finding: Dict[str, Any],
@@ -1451,7 +2629,10 @@ class ContainerPOEVerifier:
             docker_ok, docker_info, img_ok, img_info = docker_ready_cache
         else:
             docker_ok, docker_info = self.check_docker_available()
-            img_ok, img_info = self.check_image_available(self.image) if docker_ok else (False, "docker_unavailable")
+            if docker_ok:
+                img_ok, _resolved_img, img_info = self.resolve_available_image()
+            else:
+                img_ok, img_info = False, "docker_unavailable"
 
         if not docker_ok or not img_ok:
             if (
@@ -1460,7 +2641,7 @@ class ContainerPOEVerifier:
                 and repo_path is not None
                 and os.path.isdir(str(repo_path))
             ):
-                return self._verify_local_sandbox_fallback(
+                local_res = self._verify_local_sandbox_fallback(
                     finding_id=finding_id,
                     title=title,
                     orig_sev=orig_sev,
@@ -1476,6 +2657,25 @@ class ContainerPOEVerifier:
                     task_id=task_id,
                     t0=t0,
                 )
+                if local_res.status == "unconfirmed" and self.enable_llm_harness:
+                    llm_res = self._try_llm_unit_reproducer(
+                        finding=finding,
+                        finding_id=finding_id,
+                        title=title,
+                        orig_sev=orig_sev,
+                        existing_poe=existing_poe,
+                        repo_path=repo_path,
+                        docker_ok=docker_ok,
+                        docker_info=docker_info,
+                        img_ok=img_ok,
+                        img_info=img_info,
+                        db=db,
+                        task_id=task_id,
+                        t0=t0,
+                    )
+                    if llm_res is not None:
+                        return llm_res
+                return local_res
             reason = (
                 f"docker_daemon_unavailable: {docker_info}"
                 if not docker_ok
@@ -1559,6 +2759,33 @@ class ContainerPOEVerifier:
 
             if reproduced and evidence:
                 if vkind == "static_invariant":
+                    _non_py_ext = Path(str(gen_meta.get("file_path") or "")).suffix.lower()
+                    if (
+                        _non_py_ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".go", ".rb", ".php")
+                        and self.allow_local_sandbox_fallback
+                        and not self._custom_runner
+                        and mode == "docker_network_none"
+                        and repo_path is not None
+                        and os.path.isdir(str(repo_path))
+                    ):
+                        local_res = self._verify_local_sandbox_fallback(
+                            finding_id=finding_id,
+                            title=title,
+                            orig_sev=orig_sev,
+                            existing_poe=existing_poe,
+                            script_code=script_code,
+                            gen_meta=gen_meta,
+                            repo_path=repo_path,
+                            docker_ok=True,
+                            docker_info=docker_info,
+                            img_ok=img_ok,
+                            img_info=img_info,
+                            db=db,
+                            task_id=task_id,
+                            t0=t0,
+                        )
+                        if local_res.verified or local_res.false_positive:
+                            return local_res
                     return POEVerificationResult(
                         finding_id=finding_id,
                         title=title,
@@ -1658,7 +2885,7 @@ class ContainerPOEVerifier:
                     elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
 
-            return POEVerificationResult(
+            unconf_res = POEVerificationResult(
                 finding_id=finding_id,
                 title=title,
                 original_severity=orig_sev,
@@ -1682,6 +2909,52 @@ class ContainerPOEVerifier:
                 },
                 elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
             )
+            _non_py_ext = Path(str(gen_meta.get("file_path") or "")).suffix.lower()
+            if (
+                _non_py_ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".go", ".rb", ".php")
+                and self.allow_local_sandbox_fallback
+                and not self._custom_runner
+                and mode == "docker_network_none"
+                and repo_path is not None
+                and os.path.isdir(str(repo_path))
+            ):
+                local_res = self._verify_local_sandbox_fallback(
+                    finding_id=finding_id,
+                    title=title,
+                    orig_sev=orig_sev,
+                    existing_poe=existing_poe,
+                    script_code=script_code,
+                    gen_meta=gen_meta,
+                    repo_path=repo_path,
+                    docker_ok=True,
+                    docker_info=docker_info,
+                    img_ok=img_ok,
+                    img_info=img_info,
+                    db=db,
+                    task_id=task_id,
+                    t0=t0,
+                )
+                if local_res.verified or local_res.false_positive:
+                    return local_res
+            if self.enable_llm_harness and repo_path is not None and os.path.isdir(str(repo_path)):
+                llm_res = self._try_llm_unit_reproducer(
+                    finding=finding,
+                    finding_id=finding_id,
+                    title=title,
+                    orig_sev=orig_sev,
+                    existing_poe=existing_poe,
+                    repo_path=repo_path,
+                    docker_ok=True,
+                    docker_info=docker_info,
+                    img_ok=img_ok,
+                    img_info=img_info,
+                    db=db,
+                    task_id=task_id,
+                    t0=t0,
+                )
+                if llm_res is not None:
+                    return llm_res
+            return unconf_res
         finally:
             shutil.rmtree(harness_tmp, ignore_errors=True)
 
@@ -1752,7 +3025,10 @@ class ContainerPOEVerifier:
         selected_indices = set(eligible_ranked[:cap]) if cap is not None else set(eligible_ranked)
 
         docker_ok, docker_info = self.check_docker_available()
-        img_ok, img_info = self.check_image_available(self.image) if docker_ok else (False, "docker_unavailable")
+        if docker_ok:
+            img_ok, _resolved_img, img_info = self.resolve_available_image()
+        else:
+            img_ok, img_info = False, "docker_unavailable"
         cache = (docker_ok, docker_info, img_ok, img_info)
         use_local_fallback = (
             (not docker_ok or not img_ok)

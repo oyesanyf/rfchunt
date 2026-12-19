@@ -45,6 +45,7 @@ import urllib.request
 from engine.program_eligibility_db import (
     ProgramEligibilityDB,
     ProgramEligibilityRecord,
+    get_program_policy_weight,
     load_gmail_h1_rl_state,
     parse_scope_prose_metadata,
     resolve_eligibility_db_path,
@@ -324,6 +325,7 @@ class StarvationAssessment:
     skipped_ineligible_count: int
     skipped_already_processed_count: int
     har_hunted_count: int = 0
+    low_roi_starvation: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -333,11 +335,15 @@ def assess_queue_starvation(
     per_target_results: Sequence[Mapping[str, Any]],
     *,
     har_hunted_count: int = 0,
+    target_programs: Sequence[str] | None = None,
+    non_deprioritized_remaining: int | None = None,
+    deprioritized_only: bool = False,
 ) -> StarvationAssessment:
     """
     Deterministically detects queue starvation when every target in a cycle was skipped
-    (already processed or Signal-ineligible) or the target queue was empty, AND zero
-    fresh HAR captures were hunted.
+    (already processed or Signal-ineligible), the target queue was empty, OR only
+    deprioritized low-ROI programs remain with zero non-deprioritized fresh targets,
+    AND zero fresh HAR captures were hunted.
     """
     total = len(per_target_results)
     skipped_inelig = 0
@@ -354,6 +360,7 @@ def assess_queue_starvation(
             fresh_audited += 1
 
     starved = (fresh_audited == 0) and (int(har_hunted_count or 0) == 0)
+    low_roi_starvation = False
     if not starved:
         reason = "fresh_work_present"
     elif total == 0:
@@ -365,6 +372,16 @@ def assess_queue_starvation(
     else:
         reason = f"all_targets_skipped(processed={skipped_done},ineligible={skipped_inelig})"
 
+    programs_list = [str(p or "").strip().lower() for p in (target_programs or ()) if str(p or "").strip()]
+    all_deprioritized = bool(deprioritized_only) or (
+        bool(programs_list) and all(get_program_policy_weight(p) < 1.0 for p in programs_list)
+    )
+    non_dep_rem_zero = non_deprioritized_remaining is None or int(non_deprioritized_remaining) == 0
+    if all_deprioritized and non_dep_rem_zero:
+        starved = True
+        low_roi_starvation = True
+        reason = "only_deprioritized_programs_remaining"
+
     return StarvationAssessment(
         starvation_detected=starved,
         reason=reason,
@@ -373,6 +390,7 @@ def assess_queue_starvation(
         skipped_ineligible_count=skipped_inelig,
         skipped_already_processed_count=skipped_done,
         har_hunted_count=int(har_hunted_count or 0),
+        low_roi_starvation=low_roi_starvation,
     )
 
 
@@ -741,7 +759,7 @@ class QueueStarvationReplenisher:
     def discover_candidates(
         self,
         *,
-        signal_score: float = 0.0,
+        signal_score: float | None = None,
         signal_dropped: bool = False,
         allow_blocked: bool = False,
         existing_slugs_or_names: set[str] | None = None,
@@ -758,6 +776,21 @@ class QueueStarvationReplenisher:
         using Hawkes/competing-risks P_win + Signal-aware Gittins program allocation.
         """
         now = _utc_now()
+        if signal_score is None:
+            eff_signal_score = 0.0
+            try:
+                eff_db = (
+                    self.eligibility_db
+                    if self.eligibility_db is not None
+                    else ProgramEligibilityDB(db_path=resolve_eligibility_db_path(self.eligibility_db_path))
+                )
+                acct_st = eff_db.get_account_state()
+                eff_signal_score = float(getattr(acct_st, "signal_score", 0.0) or 0.0)
+            except Exception:  # noqa: BLE001
+                eff_signal_score = 0.0
+        else:
+            eff_signal_score = float(signal_score)
+
         skip_ids: set[str] = {str(x).strip().lower() for x in (existing_slugs_or_names or set()) if x}
         if self.dedup_db is not None:
             try:
@@ -776,7 +809,7 @@ class QueueStarvationReplenisher:
         programs = rank_programs_for_replenishment(
             eligibility_db=self.eligibility_db,
             db_path=self.eligibility_db_path,
-            signal_score=signal_score,
+            signal_score=eff_signal_score,
             signal_dropped=signal_dropped,
             allow_blocked=allow_blocked,
             rl_state=eff_rl,
@@ -837,6 +870,9 @@ class QueueStarvationReplenisher:
             p_alloc = prog_by_handle.get(program)
             gittins = p_alloc.gittins_score if p_alloc else 0.50
             is_vdp = p_alloc.is_vdp if p_alloc else False
+            is_paid_bbp = bool(p_alloc.offers_bounties) if p_alloc else False
+            policy_weight = get_program_policy_weight(program)
+            is_deprioritized = policy_weight < 1.0
 
             hw = compute_hawkes_competing_risks_win_prob(
                 stars=stars,
@@ -850,6 +886,13 @@ class QueueStarvationReplenisher:
             # Normalize gittins (~0.01..1.5) to ~0..1
             norm_gittins = max(0.0, min(1.0, gittins / 1.25))
             raw_comp = 0.45 * p_win + 0.35 * norm_gittins + 0.10 * lang_val + 0.10 + surface_delta
+            if eff_signal_score >= 1.0:
+                if is_paid_bbp and not is_deprioritized:
+                    raw_comp += 0.25
+                elif source == "github_org_feed" and not is_paid_bbp:
+                    raw_comp -= 0.12
+            if is_deprioritized:
+                raw_comp *= max(0.1, policy_weight)
             composite = round(max(0.001, min(1.0, raw_comp)), 5)
             seen_slugs.add(spec.slug.lower())
             candidates.append(
@@ -962,9 +1005,19 @@ class QueueStarvationReplenisher:
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
 
-        # Sort by composite score descending with diversity tie-breaker
+        def _candidate_tier(c: ReplenishCandidate) -> int:
+            p_alloc = prog_by_handle.get(c.program)
+            is_paid = bool(p_alloc.offers_bounties) if p_alloc else False
+            is_dep = get_program_policy_weight(c.program) < 1.0
+            if eff_signal_score >= 1.0:
+                if is_paid and not is_dep:
+                    return 2
+                return 0 if is_dep else 1
+            return 0 if is_dep else 1
+
+        # Sort by paid-first tier (when signal >= 1.0), policy weight, composite score descending
         candidates.sort(
-            key=lambda c: (c.composite_score, c.p_win, c.program_gittins_score, -c.stars, c.repo_slug),
+            key=lambda c: (_candidate_tier(c), c.composite_score, c.p_win, c.program_gittins_score, -c.stars, c.repo_slug),
             reverse=True,
         )
         return candidates, programs
@@ -974,7 +1027,7 @@ class QueueStarvationReplenisher:
         *,
         out_root: Path,
         max_replenish: int = 2,
-        signal_score: float = 0.0,
+        signal_score: float | None = None,
         signal_dropped: bool = False,
         allow_blocked: bool = False,
         existing_targets: Sequence[tuple[str, Path]] = (),
