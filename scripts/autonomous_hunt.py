@@ -760,6 +760,89 @@ def _build_isolated_worker_argv(raw_argv: Sequence[str], cycle_num: int) -> list
     return out
 
 
+def compute_rfchunt_code_fingerprint(root: Path | None = None) -> dict[str, tuple[int, int]]:
+    """
+    Computes a lightweight `(mtime_ns, size)` fingerprint across core RFCHunt
+    entrypoints and top-level `engine/*.py` modules without recursive directory walks.
+    """
+    base = (root or RFCHUNT_ROOT).resolve()
+    candidates: list[Path] = [
+        base / "hunt.py",
+        base / "revenue_cli.py",
+        base / "rfc_hunt_swarm.py",
+        base / "scripts" / "autonomous_hunt.py",
+    ]
+    engine_dir = base / "engine"
+    try:
+        if engine_dir.is_dir():
+            candidates.extend(sorted(engine_dir.glob("*.py")))
+    except OSError:
+        pass
+
+    fingerprint: dict[str, tuple[int, int]] = {}
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            st = candidate.stat()
+            rel = candidate.relative_to(base).as_posix()
+            fingerprint[rel] = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            continue
+    return fingerprint
+
+
+def diff_code_fingerprints(
+    prev: Mapping[str, tuple[int, int]],
+    curr: Mapping[str, tuple[int, int]],
+) -> list[str]:
+    """Returns sorted list of added, removed, or modified relative paths."""
+    all_paths = set(prev.keys()) | set(curr.keys())
+    return sorted(p for p in all_paths if prev.get(p) != curr.get(p))
+
+
+def compute_isolated_worker_timeout_sec(args: argparse.Namespace) -> float:
+    """Computes bounded per-cycle worker watchdog timeout scaled by max_repos."""
+    max_repos_n = max(1, int(getattr(args, "max_repos", 2) or 2))
+    ens_t = float(getattr(args, "ensemble_timeout_sec", None) or 1800.0)
+    step_t = max(float(getattr(args, "step_timeout_sec", 600.0) or 600.0), 1200.0)
+    return max(3600.0, min(21600.0, (ens_t + step_t) * max_repos_n + 600.0))
+
+
+def should_use_isolated_supervisor(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """
+    Determines whether `--watch` runs as a thin, Windows-safe, IDE-pipe-safe
+    cycle-isolated supervisor so every cycle spawns a fresh worker process and
+    hot-swaps code updates at cycle boundaries without changing the supervisor PID.
+    """
+    if (
+        not getattr(args, "watch", False)
+        or getattr(args, "dry_run", False)
+        or getattr(args, "single_cycle_worker", False)
+        or getattr(args, "no_isolate_cycle_process", False)
+    ):
+        return False
+    if getattr(args, "isolate_cycle_process", False):
+        return True
+    if getattr(args, "embedded", False):
+        return False
+
+    env_map = os.environ if env is None else env
+    raw_hot_swap = str(env_map.get("RFCHUNT_HOT_SWAP", "1") or "1").strip().lower()
+    if raw_hot_swap in {"0", "false", "no", "off"}:
+        try:
+            from ollama_manager import compute_adaptive_memory_profile
+
+            return bool(compute_adaptive_memory_profile().get("isolate_cycle_process", False))
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
 def classify_hunt_step_failure(
     rc: int,
     stdout: str,
@@ -4708,37 +4791,43 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pass
 
     # Determine whether `--watch` runs as a thin (<25 MB RSS) process-isolated supervisor
-    # (auto-enabled on constrained <=12 GB RAM hosts unless explicitly disabled or embedded)
-    use_isolated_supervisor = False
-    if (
-        args.watch
-        and not args.dry_run
-        and not getattr(args, "single_cycle_worker", False)
-        and not getattr(args, "no_isolate_cycle_process", False)
-    ):
-        if getattr(args, "isolate_cycle_process", False):
-            use_isolated_supervisor = True
-        elif not args.embedded:
-            try:
-                from ollama_manager import compute_adaptive_memory_profile
-
-                use_isolated_supervisor = bool(compute_adaptive_memory_profile().get("isolate_cycle_process", False))
-            except Exception:  # noqa: BLE001
-                use_isolated_supervisor = False
+    # (enabled by default for non-embedded `--watch` hot-swap unless disabled via flag/env)
+    use_isolated_supervisor = should_use_isolated_supervisor(args)
+    last_code_fp: dict[str, tuple[int, int]] | None = None
+    reload_sentinel = Path(str(args.out or "out/autonomous_hunt")) / ".reload_now"
 
     cycle_num = max(1, int(getattr(args, "worker_cycle_num", 0) or 0)) - 1 if getattr(args, "single_cycle_worker", False) else 0
     last_exit = 0
     while True:
         cycle_num += 1
         if use_isolated_supervisor:
+            curr_fp = compute_rfchunt_code_fingerprint(RFCHUNT_ROOT)
+            if last_code_fp is not None:
+                changed = diff_code_fingerprints(last_code_fp, curr_fp)
+                if changed and not args.json_out:
+                    print(
+                        f"[RFCHunt Supervisor] Hot-swap detected ({len(changed)} file(s) updated: {', '.join(changed[:4])}{'...' if len(changed) > 4 else ''}) — launching Cycle #{cycle_num} worker with updated code (supervisor PID={os.getpid()} unchanged).",
+                        flush=True,
+                    )
+            last_code_fp = curr_fp
+            if cycle_num == 1 and not args.json_out:
+                print(
+                    f"[RFCHunt Supervisor] Cycle-isolated hot-swap mode active (supervisor PID={os.getpid()}); code updates apply automatically on the next cycle.",
+                    flush=True,
+                )
             worker_argv = _build_isolated_worker_argv(raw_argv, cycle_num)
             worker_cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *worker_argv]
-            worker_timeout = max(
-                3600.0,
-                float(getattr(args, "ensemble_timeout_sec", None) or 1800.0) * 2.5,
-                float(getattr(args, "step_timeout_sec", 600.0) or 600.0) * 4.0,
-            )
+            worker_timeout = compute_isolated_worker_timeout_sec(args)
             win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+            win_startupinfo = None
+            if os.name == "nt":
+                startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+                if startupinfo_cls is not None:
+                    win_startupinfo = startupinfo_cls()
+                    win_startupinfo.dwFlags = int(getattr(win_startupinfo, "dwFlags", 0) or 0) | int(
+                        getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+                    )
+                    win_startupinfo.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
             worker_proc: subprocess.Popen[bytes] | None = None
             try:
                 worker_proc = subprocess.Popen(
@@ -4746,6 +4835,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cwd=str(RFCHUNT_ROOT),
                     stdin=subprocess.DEVNULL,
                     creationflags=win_flags,
+                    startupinfo=win_startupinfo,
                 )
                 deadline_w = time.monotonic() + worker_timeout
                 while worker_proc.poll() is None:
@@ -4757,6 +4847,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             print(
                                 f"[RFCHunt Supervisor] Cycle #{cycle_num} worker exceeded {int(worker_timeout)}s guard; process tree terminated cleanly.",
                                 file=sys.stderr,
+                                flush=True,
                             )
                         last_exit = 124 if not stop_requested else 0
                         break
@@ -4764,7 +4855,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if worker_proc.poll() is not None:
                     last_exit = int(worker_proc.returncode or 0)
             except OSError as exc:
-                print(f"[RFCHunt Supervisor] Worker launch failed: {exc}", file=sys.stderr)
+                print(f"[RFCHunt Supervisor] Worker launch failed: {exc}", file=sys.stderr, flush=True)
                 last_exit = 1
             finally:
                 if worker_proc is not None and worker_proc.poll() is None:
@@ -4779,8 +4870,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.max_cycles > 0 and cycle_num >= args.max_cycles:
                 break
             sleep_sec = max(5.0, float(args.interval_minutes) * 60.0)
+            if not args.json_out:
+                print(
+                    f"[RFCHunt Supervisor] Sleeping {sleep_sec / 60.0:.1f}m until Cycle #{cycle_num + 1} (touch {reload_sentinel.name} to start early with updated code)...",
+                    flush=True,
+                )
             deadline = time.monotonic() + sleep_sec
             while time.monotonic() < deadline and not stop_requested:
+                if reload_sentinel.is_file():
+                    try:
+                        reload_sentinel.unlink()
+                    except OSError:
+                        pass
+                    if not args.json_out:
+                        print(
+                            "[RFCHunt Supervisor] Reload sentinel detected during cooldown — starting next cycle immediately with updated code.",
+                            flush=True,
+                        )
+                    break
                 time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
             if stop_requested:
                 break
