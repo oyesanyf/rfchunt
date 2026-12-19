@@ -76,7 +76,7 @@ def get_repo_head_sha(repo_path: Union[str, Path]) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=None,
         )
         if proc.returncode == 0:
             return proc.stdout.strip()
@@ -90,7 +90,7 @@ def inspect_github_upstream_security(
     file_paths: Sequence[str],
     *,
     allow_network: bool = False,
-    timeout_sec: int = 15,
+    timeout_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Read-only GitHub API lookup for recent security advisories and recent commits
@@ -693,7 +693,7 @@ def run_reusable_bounty_audit(
                 scan_profile=eff_profile,
                 max_candidates=10,
                 max_workers=1,
-                time_budget_sec=25.0,
+                time_budget_sec=None,
                 enable_behavioral_reproducer=True,
                 enable_evidence_ladder=True,
             )

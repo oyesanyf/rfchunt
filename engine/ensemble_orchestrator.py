@@ -566,7 +566,7 @@ def _run_safe_subprocess(
     argv: Sequence[str],
     *,
     cwd: str | None = None,
-    timeout: int = 180,
+    timeout: float | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     return silent_subprocess_run(
@@ -577,7 +577,7 @@ def _run_safe_subprocess(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        timeout=timeout if (timeout is not None and float(timeout) > 0) else None,
         check=False,
     )
 
@@ -720,7 +720,7 @@ class RuntimeCapabilityProbe:
 
         ollama_ready = False
         if allow_daemon_probes and not _is_offline_or_test_env():
-            tags = OllamaLifecycleManager.probe_ollama(fast_timeout=0.4)
+            tags = OllamaLifecycleManager.probe_ollama(fast_timeout=None)
             ollama_ready = tags is not None
         else:
             ollama_ready = bool(OllamaLifecycleManager.find_ollama_binary())
@@ -1292,7 +1292,7 @@ class TrivyAdapter:
         *,
         binary_path: str | None = None,
         offline: bool = False,
-        timeout: int = 180,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -1426,7 +1426,7 @@ class TruffleHogAdapter:
         target_path: str,
         *,
         binary_path: str | None = None,
-        timeout: int = 180,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -1564,7 +1564,7 @@ class InfisicalScanAdapter:
         target_path: str,
         *,
         binary_path: str | None = None,
-        timeout: int = 180,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -1706,7 +1706,7 @@ class SemgrepNativeAdapter:
         target_path: str,
         *,
         offline: bool = False,
-        timeout: int = 180,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
         extra_config_paths: Sequence[str] | None = None,
     ) -> dict[str, Any]:
@@ -2188,7 +2188,7 @@ class BumblebeeAdapter:
         binary_path: str | None = None,
         bumblebee_root: Path | None = None,
         reports_dir: Path | None = None,
-        timeout: int = 120,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -2369,7 +2369,7 @@ class SkillSpectorAdapter:
     )
 
     @classmethod
-    def run(cls, target_path: str, *, timeout: int = 120, use_native_binary: bool | None = None) -> dict[str, Any]:
+    def run(cls, target_path: str, *, timeout: float | None = None, use_native_binary: bool | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         root = Path(target_path)
@@ -2650,7 +2650,7 @@ class LocalDiffSecurityReviewer:
         target_path: str,
         *,
         offline: bool = False,
-        timeout: int = 90,
+        timeout: float | None = None,
         hybrid_panel: bool = False,
         claude_binary: str | None = None,
     ) -> dict[str, Any]:
@@ -2658,11 +2658,35 @@ class LocalDiffSecurityReviewer:
         git_bin = shutil.which("git")
         if not git_bin:
             return {"tool_id": "local_diff_review", "scanner": cls.SCANNER_NAME, "status": "skipped_no_git", "mode": "disabled", "total_findings": 0, "findings": [], "elapsed_sec": 0.0}
-        proc = _run_safe_subprocess([git_bin, "diff", "HEAD"], cwd=target_path, timeout=20)
+        proc = _run_safe_subprocess([git_bin, "diff", "HEAD"], cwd=target_path, timeout=timeout)
         diff_text = (proc.stdout or "").strip()
         if not diff_text:
-            proc2 = _run_safe_subprocess([git_bin, "diff", "--cached"], cwd=target_path, timeout=20)
+            proc2 = _run_safe_subprocess([git_bin, "diff", "--cached"], cwd=target_path, timeout=timeout)
             diff_text = (proc2.stdout or "").strip()
+        if diff_text:
+            _noise_segments = ("tests", "test", "fixtures", "docs", "vendor", "node_modules")
+            _kept_chunks: list[str] = []
+            for chunk in diff_text.split("diff --git "):
+                if not chunk.strip():
+                    continue
+                first_line = chunk.splitlines()[0].strip() if chunk.splitlines() else ""
+                _diff_paths = []
+                for tok in first_line.split():
+                    p_norm = tok.strip().strip('"').replace("\\", "/").lower()
+                    if p_norm.startswith(("a/", "b/")):
+                        p_norm = p_norm[2:]
+                    if p_norm:
+                        _diff_paths.append(p_norm)
+                if _diff_paths and all(
+                    any(
+                        dp == seg or dp.startswith(seg + "/") or (f"/{seg}/" in dp)
+                        for seg in _noise_segments
+                    )
+                    for dp in _diff_paths
+                ):
+                    continue
+                _kept_chunks.append("diff --git " + chunk)
+            diff_text = "\n".join(_kept_chunks).strip()
         if not diff_text:
             return {"tool_id": "local_diff_review", "scanner": cls.SCANNER_NAME, "status": "executed_no_changes", "mode": "local_ollama", "total_findings": 0, "findings": [], "elapsed_sec": round(time.monotonic() - t0, 3)}
         if offline or _is_offline_or_test_env():
@@ -2732,7 +2756,7 @@ class CodeQLNativeAdapter:
         target_path: str,
         *,
         binary_path: str | None = None,
-        timeout: int = 180,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -2803,7 +2827,7 @@ class CodexSecurityAdapter:
         *,
         binary_path: str | None = None,
         offline: bool = False,
-        timeout: int = 120,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -3056,7 +3080,7 @@ class RaptorNativeAdapter:
     SCANNER_NAME = "Module-15-RAPTOR"
 
     @classmethod
-    def run(cls, target_path: str, *, use_native_binary: bool | None = None, timeout: int = 120) -> dict[str, Any]:
+    def run(cls, target_path: str, *, use_native_binary: bool | None = None, timeout: float | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
         allow_native = (not _is_pytest_env()) if use_native_binary is None else bool(use_native_binary)
         findings: list[dict[str, Any]] = []
@@ -3743,7 +3767,7 @@ class StrixAdapter:
         instruction: str | None = None,
         authorized: bool = False,
         reports_dir: Path | None = None,
-        timeout: int = 600,
+        timeout: float | None = None,
         use_native_binary: bool | None = None,
         min_total_ram_gb: float = MIN_TOTAL_RAM_GB,
         min_free_ram_gb: float = MIN_FREE_RAM_GB,
@@ -4645,7 +4669,7 @@ class CiscoMcpScannerAdapter:
                     "findings": [],
                     "elapsed_sec": round(time.monotonic() - t0, 3),
                 }
-            timeout_s = min(45, max(5, int(deadline - time.monotonic()))) if deadline is not None else 60
+            timeout_s = max(1, int(deadline - time.monotonic())) if deadline is not None else None
             res = bridge.scan_mcp_server(
                 target=target_path,
                 mode="static",
@@ -4747,7 +4771,7 @@ class CiscoSkillScannerAdapter:
                     "findings": [],
                     "elapsed_sec": round(time.monotonic() - t0, 3),
                 }
-            timeout_s = min(45, max(5, int(deadline - time.monotonic()))) if deadline is not None else 60
+            timeout_s = max(1, int(deadline - time.monotonic())) if deadline is not None else None
             res = bridge.scan_agent_skill(
                 skill_or_repo_path=target_path,
                 policy="balanced",
@@ -5833,7 +5857,7 @@ def inspect_repo_freshness(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10.0,
+            timeout=None,
         )
     except OSError:
         return RepoFreshnessSnapshot(
@@ -5854,7 +5878,7 @@ def inspect_repo_freshness(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=10.0,
+        timeout=None,
     )
     head_commit = ""
     head_iso = ""
@@ -5886,7 +5910,7 @@ def inspect_repo_freshness(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15.0,
+            timeout=None,
         )
         if proc.returncode != 0:
             return []
@@ -7057,6 +7081,8 @@ class EnsembleOrchestrator:
         stride_diagrams: Sequence[str | Path] = (),
         stride_out: str | Path | None = None,
         stride_write_repo: bool = False,
+        render_stride_diagrams: bool = True,
+        skip_engines: Sequence[str] | set[str] | None = None,
     ) -> None:
         # Free OSS Ensemble attributes (main)
         self.base_dir = Path(__file__).resolve().parent.parent
@@ -7097,6 +7123,10 @@ class EnsembleOrchestrator:
         self.stride_diagrams = tuple(str(p) for p in (stride_diagrams or ()) if str(p or "").strip())
         self.stride_out = str(stride_out).strip() if stride_out else None
         self.stride_write_repo = bool(stride_write_repo)
+        self.render_stride_diagrams = bool(render_stride_diagrams)
+        self.skip_engines: set[str] = {
+            str(s).strip().lower() for s in (skip_engines or ()) if str(s).strip()
+        }
         self.last_telemetry: dict[str, Any] = {}
 
 
@@ -8313,7 +8343,7 @@ class EnsembleOrchestrator:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=180.0,
+                timeout=None,
             )
             out: list[EngineFinding] = []
             try:
@@ -8833,9 +8863,25 @@ class EnsembleOrchestrator:
         if eff_llm_verify and (deadline is None or (deadline - time.monotonic()) >= 15.0):
             from engine.gha_llm_verifier import verify_gha_findings_with_llm
 
-            llm_candidates = [
-                f for f in collected if f.engine in ("zizmor", "actionlint", "gha_agent", "rea")
-            ]
+            _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
+            _seen_low_keys: set[tuple[str, str, str]] = set()
+            llm_candidates = []
+            for f in collected:
+                if f.engine not in ("zizmor", "actionlint", "gha_agent", "rea"):
+                    continue
+                fp_low = str(getattr(f, "file_path", "") or "").lower()
+                if any(p in fp_low for p in _noise_parts):
+                    continue
+                sev_u = str(getattr(f, "severity", "") or "").upper()
+                try:
+                    conf_f = float(getattr(f, "confidence", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    conf_f = 1.0
+                dkey = (str(f.engine), fp_low, str(getattr(f, "rule_id", "") or getattr(f, "title", "") or "").lower())
+                if (sev_u in ("LOW", "INFO") or conf_f < 0.45) and dkey in _seen_low_keys:
+                    continue
+                _seen_low_keys.add(dkey)
+                llm_candidates.append(f)
             llm_findings, llm_tele = verify_gha_findings_with_llm(
                 root,
                 llm_candidates,
@@ -9273,6 +9319,7 @@ class EnsembleOrchestrator:
         package_client_name: str | None = None,
         refresh_stix: bool = True,
         max_duration_sec: float | None = None,
+        cached_findings: Sequence[EngineFinding] | None = None,
     ) -> EnsembleReport:
         if all_scan_summary is not None and not isinstance(all_scan_summary, Mapping):
             raise TypeError(
@@ -9301,6 +9348,8 @@ class EnsembleOrchestrator:
             freshness = inspect_repo_freshness(target_str, freshness_hours=self.freshness_hours)
 
         active_findings: list[EngineFinding] = list(findings) if findings is not None else []
+        if cached_findings:
+            active_findings.extend(cached_findings)
         is_workflow_file = target_p.is_file() and target_p.suffix.lower() in (".yml", ".yaml")
         if findings is None and self.exhaustive_default and (target_p.is_dir() or is_workflow_file):
             auto_findings, tele = self.run_exhaustive_local_engines(
@@ -9314,6 +9363,7 @@ class EnsembleOrchestrator:
                 lean_dir=self.lean_dir,
                 program=self.program,
                 deadline=_run_deadline,
+                skip_engines=self.skip_engines,
             )
             self.last_telemetry = tele
             active_findings.extend(auto_findings)
@@ -9339,7 +9389,7 @@ class EnsembleOrchestrator:
         if self.embedded:
             toolchain_status = _embedded_toolchain_status()
         else:
-            toolchain_status = probe_optional_backends(lean_dir=self.lean_dir, timeout_sec=2.5)
+            toolchain_status = probe_optional_backends(lean_dir=self.lean_dir, timeout_sec=None)
 
         whiteboard = EnsembleWhiteboard(
             db=self.db,
@@ -9952,6 +10002,7 @@ class EnsembleOrchestrator:
                         use_fusion=_stride_use_fusion,
                         embedded=self.embedded,
                         model=self.model,
+                        render_stride_diagrams=self.render_stride_diagrams,
                     )
                     stride_tm = modeler.analyze_codebase(
                         target_p,

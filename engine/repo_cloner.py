@@ -25,6 +25,8 @@ import subprocess
 from typing import Any, Dict, Optional, Sequence
 import urllib.parse
 
+from engine.host_containment import silent_subprocess_run
+
 AUTO_UNLOCKED_SENTINEL = "__AUTO_UNLOCKED__"
 
 ALLOWED_CLONE_HOSTS = frozenset({"github.com", "gitlab.com", "bitbucket.org"})
@@ -162,7 +164,7 @@ def clone_or_update_repo(
     default_program: str = "generic",
     dry_run: bool = False,
     offline: Optional[bool] = None,
-    timeout_sec: float = 120.0,
+    timeout_sec: Optional[float] = None,
     clone_url_override: Optional[str] = None,
 ) -> CloneResult:
     """
@@ -204,24 +206,19 @@ def clone_or_update_repo(
         )
 
     root.mkdir(parents=True, exist_ok=True)
-    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     env = _git_subprocess_env()
     lp_args = _git_longpath_args()
     effective_url = str(clone_url_override) if clone_url_override is not None else spec.https_url
 
     try:
         if (dest / ".git").exists():
-            p_fetch = subprocess.run(
+            p_fetch = silent_subprocess_run(
                 ["git", *lp_args, "-C", str(dest), "fetch", "--depth", "1", "origin"],
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=timeout_sec,
                 check=False,
                 env=env,
-                creationflags=win_flags,
             )
             if p_fetch.returncode != 0:
                 return CloneResult(
@@ -230,31 +227,23 @@ def clone_or_update_repo(
                     local_path=str(dest),
                     error=(p_fetch.stderr or p_fetch.stdout or f"git fetch exit {p_fetch.returncode}").strip()[:300],
                 )
-            subprocess.run(
+            silent_subprocess_run(
                 ["git", *lp_args, "-C", str(dest), "reset", "--hard", "FETCH_HEAD"],
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30.0,
+                timeout=timeout_sec,
                 check=False,
                 env=env,
-                creationflags=win_flags,
             )
             return CloneResult(status="updated", spec=spec, local_path=str(dest))
 
-        p_clone = subprocess.run(
+        p_clone = silent_subprocess_run(
             ["git", *lp_args, "clone", "--depth", "1", "--single-branch", "--", effective_url, str(dest)],
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout_sec,
             check=False,
             env=env,
-            creationflags=win_flags,
         )
         if p_clone.returncode != 0:
             return CloneResult(

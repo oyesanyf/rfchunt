@@ -403,7 +403,7 @@ class DroidLLMHunterBridge:
         ollama_url: str = "http://localhost:11434",
         rules: Optional[str] = None,
         scan_libraries: bool = False,
-        timeout_sec: float = 240.0,
+        timeout_sec: Optional[float] = None,
         resources_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
@@ -602,7 +602,7 @@ class DroidLLMHunterBridge:
         max_workers: int,
         rules: Optional[str],
         scan_libraries: bool,
-        timeout_sec: float,
+        timeout_sec: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Executes `dlh.py scan <apk>` cleanly via argv list (`shell=False`) in an isolated temp workspace."""
         with tempfile.TemporaryDirectory(prefix="rfchunt_dlh_") as tmp_dir:
@@ -704,21 +704,17 @@ class DroidLLMHunterBridge:
 
             env = build_android_subprocess_env(toolchain)
             env["DLH_CONFIG_PATH"] = str(cfg_yaml)
-            creationflags = CREATE_NO_WINDOW if os.name == "nt" else 0
 
             try:
-                proc = subprocess.run(
+                from engine.host_containment import silent_subprocess_run
+
+                proc = silent_subprocess_run(
                     argv,
                     cwd=str(toolchain.dlh_dir or self.repo_root),
                     env=env,
                     capture_output=True,
                     text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    stdin=subprocess.DEVNULL,
                     timeout=timeout_sec,
-                    shell=False,
-                    creationflags=creationflags,
                     check=False,
                 )
             except subprocess.TimeoutExpired:

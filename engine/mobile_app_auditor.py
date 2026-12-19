@@ -583,7 +583,7 @@ def _audit_archive(rel_path: str, archive_path: Path, use_jadx: bool) -> list[di
                             text=True,
                             encoding="utf-8",
                             errors="replace",
-                            timeout=60.0,
+                            timeout=None,
                         )
                         if proc.returncode == 0:
                             decompiled_hits = audit_mobile_app(
@@ -626,7 +626,7 @@ def _probe_mobsf_api(mobsf_url: str) -> dict[str, Any] | None:
         resp = httpx.get(
             f"{base_url}/api/v1/scans",
             headers={"Authorization": api_key},
-            timeout=1.5,
+            timeout=None,
             follow_redirects=False,
             trust_env=False,
         )
@@ -654,7 +654,7 @@ def _probe_mobsf_api(mobsf_url: str) -> dict[str, Any] | None:
                         f"{base_url}/api/v1/report_json",
                         headers={"Authorization": api_key},
                         data={"hash": md5_hash},
-                        timeout=2.0,
+                        timeout=None,
                         follow_redirects=False,
                         trust_env=False,
                     )

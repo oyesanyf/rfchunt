@@ -677,10 +677,9 @@ EXPECTED_STATUSES = set({[int(s) for s in expected_statuses]!r})
 
 
 def run_once():
-    sock = socket.create_connection((TARGET_HOST, TARGET_PORT), timeout=3.0)
+    sock = socket.create_connection((TARGET_HOST, TARGET_PORT))
     try:
         sock.sendall(PROBE)
-        sock.settimeout(2.5)
         chunks = []
         while True:
             try:
@@ -776,16 +775,23 @@ def load_module(py_path: Path):
         return None
 
 
-def _run_node_dynamic_check(js_code: str, target: Path, timeout: float = 8.0, allow_eval: bool = False):
+def _silent_subproc_run(argv, **kwargs):
+    kwargs.setdefault("shell", False)
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
+    if os.name == "nt":
+        kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if hasattr(subprocess, "STARTUPINFO") and "startupinfo" not in kwargs:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+            si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+            kwargs["startupinfo"] = si
+    return subprocess.run(argv, **kwargs)
+
+
+def _run_node_dynamic_check(js_code: str, target: Path, timeout = None, allow_eval: bool = False):
     node_bin = shutil.which("node")
     if not node_bin:
         return None
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    startupinfo = None
-    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
     node_env = dict(os.environ)
     node_env.update({{"NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "", "NODE_OPTIONS": ""}})
     suffix = target.suffix.lower()
@@ -796,18 +802,14 @@ def _run_node_dynamic_check(js_code: str, target: Path, timeout: float = 8.0, al
     flag_sets.append(base_flags)
     for flags in flag_sets:
         try:
-            proc = subprocess.run(
+            proc = _silent_subproc_run(
                 [node_bin, *flags, "-e", js_code, str(target), FUNC_HINT],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 env=node_env,
-                timeout=min(15.0, float(timeout)),
-                creationflags=creationflags,
-                startupinfo=startupinfo,
+                timeout=min(15.0, float(timeout)) if timeout is not None else None,
             )
             for line in reversed((proc.stdout or "").splitlines()):
                 if line.startswith("NODE_POE:"):
@@ -821,13 +823,12 @@ def _run_node_dynamic_check(js_code: str, target: Path, timeout: float = 8.0, al
     return None
 
 
-def _run_php_dynamic_check(php_code: str, target: Path, timeout: float = 8.0):
+def _run_php_dynamic_check(php_code: str, target: Path, timeout = None):
     php_bin = shutil.which("php")
     if not php_bin:
         return None
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
-        proc = subprocess.run(
+        proc = _silent_subproc_run(
             [
                 php_bin,
                 "-d",
@@ -837,13 +838,11 @@ def _run_php_dynamic_check(php_code: str, target: Path, timeout: float = 8.0):
                 str(target),
                 FUNC_HINT,
             ],
-            shell=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            creationflags=creationflags,
         )
         for line in reversed((proc.stdout or "").splitlines()):
             if line.startswith("PHP_POE:"):
@@ -853,33 +852,23 @@ def _run_php_dynamic_check(php_code: str, target: Path, timeout: float = 8.0):
     return None
 
 
-def _run_ruby_dynamic_check(rb_code: str, target: Path, kind: str, timeout: float = 12.0):
+def _run_ruby_dynamic_check(rb_code: str, target: Path, kind: str, timeout = None):
     ruby_bin = shutil.which("ruby")
     if not ruby_bin:
         return None
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    startupinfo = None
-    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
     rb_env = dict(os.environ)
     rb_env.update({{"NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": ""}})
     with tempfile.TemporaryDirectory(prefix="rfchunt_rb_cwd_") as tmp_cwd:
         try:
-            proc = subprocess.run(
+            proc = _silent_subproc_run(
                 [ruby_bin, "-e", rb_code, str(target), FUNC_HINT, kind],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 cwd=tmp_cwd,
                 env=rb_env,
-                timeout=min(15.0, float(timeout)),
-                creationflags=creationflags,
-                startupinfo=startupinfo,
+                timeout=min(15.0, float(timeout)) if timeout is not None else None,
             )
             for line in reversed((proc.stdout or "").splitlines()):
                 if line.startswith("RUBY_POE:"):
@@ -889,7 +878,7 @@ def _run_ruby_dynamic_check(rb_code: str, target: Path, kind: str, timeout: floa
     return None
 
 
-def _run_go_dynamic_check(target: Path, kind: str, timeout: float = 12.0):
+def _run_go_dynamic_check(target: Path, kind: str, timeout = None):
     go_bin = shutil.which("go")
     if not go_bin or kind != "path_confinement":
         return None
@@ -947,12 +936,6 @@ def _run_go_dynamic_check(target: Path, kind: str, timeout: float = 12.0):
         + '  fmt.Println("GO_POE:" + string(b))\\n'
         + "}}\\n"
     )
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    startupinfo = None
-    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
     go_env = dict(os.environ)
     go_env.update({{"GOPROXY": "off", "GOSUMDB": "off", "CGO_ENABLED": "0", "NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "", "HTTPS_PROXY": ""}})
     with tempfile.TemporaryDirectory(prefix="rfchunt_go_poe_") as tmp_dir:
@@ -960,19 +943,15 @@ def _run_go_dynamic_check(target: Path, kind: str, timeout: float = 12.0):
             td = Path(tmp_dir)
             (td / "go.mod").write_text("module rfchunt_poe\\ngo 1.21\\n", encoding="utf-8")
             (td / "main.go").write_text(harness, encoding="utf-8")
-            proc = subprocess.run(
+            proc = _silent_subproc_run(
                 [go_bin, "run", "main.go"],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(td),
                 env=go_env,
-                timeout=min(15.0, float(timeout)),
-                creationflags=creationflags,
-                startupinfo=startupinfo,
+                timeout=min(15.0, float(timeout)) if timeout is not None else None,
             )
             for line in reversed((proc.stdout or "").splitlines()):
                 if line.startswith("GO_POE:"):
@@ -1690,7 +1669,7 @@ def synthesize_safe_unit_reproducer(
     *,
     repo_path: Union[str, Path],
     ollama_endpoint: Optional[str] = None,
-    timeout_sec: float = 15.0,
+    timeout_sec: Optional[float] = None,
 ) -> Optional[Tuple[str, str, Dict[str, Any]]]:
     """
     Uses the local loopback Ollama endpoint (`127.0.0.1:11434`) to synthesize a minimal
@@ -1731,7 +1710,7 @@ def synthesize_safe_unit_reproducer(
     chosen_model = ""
     try:
         req_tags = urllib_request.Request(f"{base_url}/api/tags", method="GET")
-        with opener.open(req_tags, timeout=0.6) as resp:
+        with opener.open(req_tags) as resp:
             tags_data = json.loads(resp.read().decode("utf-8", errors="replace"))
         _skip_model_toks = ("moondream", "llava", "embed", "nomic", "minilm", "bge-")
         models = [
@@ -1795,7 +1774,7 @@ def synthesize_safe_unit_reproducer(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(req_chat, timeout=min(15.0, float(timeout_sec))) as resp:
+        with opener.open(req_chat, timeout=min(15.0, float(timeout_sec)) if timeout_sec is not None else None) as resp:
             chat_data = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw_content = str(((chat_data.get("message") or {}).get("content")) or chat_data.get("response") or "")
     except (urllib_error.URLError, OSError, ValueError, TimeoutError):
@@ -1847,8 +1826,8 @@ class ContainerPOEVerifier:
         memory_limit: str = "256m",
         cpus: str = "1.0",
         pids_limit: int = 96,
-        docker_timeout: float = 3.0,
-        execution_timeout: float = 30.0,
+        docker_timeout: Optional[float] = None,
+        execution_timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
         allow_local_sandbox_fallback: bool = False,
         local_trials: int = 3,
@@ -1863,8 +1842,8 @@ class ContainerPOEVerifier:
         self.memory_limit = str(memory_limit).strip() or "256m"
         self.cpus = str(cpus).strip() or "1.0"
         self.pids_limit = max(32, int(pids_limit))
-        self.docker_timeout = max(0.5, float(docker_timeout))
-        self.execution_timeout = max(5.0, float(execution_timeout))
+        self.docker_timeout: Optional[float] = max(0.5, float(docker_timeout)) if docker_timeout is not None else None
+        self.execution_timeout: Optional[float] = max(5.0, float(execution_timeout)) if execution_timeout is not None else None
         self._custom_runner = subprocess_runner is not None
         self._runner = subprocess_runner or silent_subprocess_run
         self.allow_local_sandbox_fallback = bool(allow_local_sandbox_fallback)
@@ -1915,7 +1894,7 @@ class ContainerPOEVerifier:
         *,
         cwd: str,
         env: Dict[str, str],
-        timeout: float,
+        timeout: Optional[float] = None,
     ) -> subprocess.CompletedProcess:
         """Executes a non-destructive local POE script inside an isolated OS sandbox."""
         if self._custom_runner:
@@ -2031,7 +2010,11 @@ class ContainerPOEVerifier:
                     verification_mode="local_isolated_sandbox",
                     generated_test_code=script_code,
                     docker_command=cmd,
-                    evidence=f"Local sandbox POE verification timed out after {self.execution_timeout:.1f}s",
+                    evidence=(
+                        f"Local sandbox POE verification timed out after {self.execution_timeout:.1f}s"
+                        if self.execution_timeout is not None
+                        else "Local sandbox POE verification timed out"
+                    ),
                     provenance={
                         "execution_backend": "local_isolated_sandbox",
                         "docker_available": docker_ok,
@@ -2073,33 +2056,6 @@ class ContainerPOEVerifier:
 
             if reproduced and evidence:
                 if vkind == "static_invariant":
-                    _non_py_ext = Path(str(gen_meta.get("file_path") or "")).suffix.lower()
-                    if (
-                        _non_py_ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".go", ".rb", ".php")
-                        and self.allow_local_sandbox_fallback
-                        and not self._custom_runner
-                        and mode == "docker_network_none"
-                        and repo_path is not None
-                        and os.path.isdir(str(repo_path))
-                    ):
-                        local_res = self._verify_local_sandbox_fallback(
-                            finding_id=finding_id,
-                            title=title,
-                            orig_sev=orig_sev,
-                            existing_poe=existing_poe,
-                            script_code=script_code,
-                            gen_meta=gen_meta,
-                            repo_path=repo_path,
-                            docker_ok=True,
-                            docker_info=docker_info,
-                            img_ok=img_ok,
-                            img_info=img_info,
-                            db=db,
-                            task_id=task_id,
-                            t0=t0,
-                        )
-                        if local_res.verified or local_res.false_positive:
-                            return local_res
                     return POEVerificationResult(
                         finding_id=finding_id,
                         title=title,
@@ -2302,7 +2258,11 @@ class ContainerPOEVerifier:
             err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
             return False, err[:240]
         except subprocess.TimeoutExpired:
-            return False, f"docker daemon probe timed out after {self.docker_timeout:.1f}s"
+            return False, (
+                f"docker daemon probe timed out after {self.docker_timeout:.1f}s"
+                if self.docker_timeout is not None
+                else "docker daemon probe timed out"
+            )
         except OSError as exc:
             return False, str(exc)
 
@@ -2404,7 +2364,11 @@ class ContainerPOEVerifier:
     ) -> Optional[POEVerificationResult]:
         if not self.enable_llm_harness:
             return None
-        synth = synthesize_safe_unit_reproducer(finding, repo_path=repo_path, timeout_sec=min(15.0, self.execution_timeout))
+        synth = synthesize_safe_unit_reproducer(
+            finding,
+            repo_path=repo_path,
+            timeout_sec=(min(15.0, float(self.execution_timeout)) if self.execution_timeout is not None else None),
+        )
         if synth is None:
             return None
         lang, script_code, synth_meta = synth
@@ -2448,7 +2412,7 @@ class ContainerPOEVerifier:
             last_ev = ""
             last_parsed: Optional[Dict[str, Any]] = None
             last_rc: Optional[int] = None
-            trial_timeout = min(15.0, float(self.execution_timeout))
+            trial_timeout: Optional[float] = min(15.0, float(self.execution_timeout)) if self.execution_timeout is not None else None
 
             last_cmd: List[str] = list(cmd)
             for _ in range(trials):
@@ -2728,7 +2692,11 @@ class ContainerPOEVerifier:
                     verification_mode=mode,
                     generated_test_code=script_code,
                     docker_command=cmd,
-                    evidence=f"POE container verification timed out after {self.execution_timeout:.1f}s",
+                    evidence=(
+                        f"POE container verification timed out after {self.execution_timeout:.1f}s"
+                        if self.execution_timeout is not None
+                        else "POE container verification timed out"
+                    ),
                     provenance={"docker_available": True, "docker_version": docker_info, "image": self.image, **gen_meta},
                     elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )

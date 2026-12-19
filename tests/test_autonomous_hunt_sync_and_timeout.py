@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import sys
@@ -125,7 +126,29 @@ def test_repo_outside_repos_cache_never_runs_reset_hard(tmp_path: Path) -> None:
 
 
 def test_compute_stage3_ensemble_timeout_scales_and_honors_overrides() -> None:
+    # Default zero-timeout contract: returns (None, 0) unbounded when no override is supplied
+    assert ah.compute_stage3_ensemble_timeout(
+        model="huihui_ai/foundation-sec-abliterated:8b",
+        no_llm=False,
+        embedded=False,
+        free_vram_mb=0.0,
+        free_ram_gb=27.0,
+        cpu_busy_pct=50.0,
+        env={},
+    ) == (None, 0)
+    assert ah.compute_stage3_ensemble_timeout(
+        model=None,
+        no_llm=True,
+        embedded=False,
+        free_vram_mb=0.0,
+        free_ram_gb=27.0,
+        cpu_busy_pct=50.0,
+        env={},
+    ) == (None, 0)
+
+    # Explicit positive base_step_timeout_sec preserves hardware-aware scaling
     hard_cpu, soft_cpu = ah.compute_stage3_ensemble_timeout(
+        base_step_timeout_sec=600.0,
         model="huihui_ai/foundation-sec-abliterated:8b",
         no_llm=False,
         embedded=False,
@@ -134,10 +157,11 @@ def test_compute_stage3_ensemble_timeout_scales_and_honors_overrides() -> None:
         cpu_busy_pct=50.0,
         env={},
     )
-    assert hard_cpu >= 1800.0
+    assert hard_cpu is not None and hard_cpu >= 1800.0
     assert soft_cpu == int(hard_cpu * 0.85)
 
     hard_no_llm, soft_no_llm = ah.compute_stage3_ensemble_timeout(
+        base_step_timeout_sec=600.0,
         model=None,
         no_llm=True,
         embedded=False,
@@ -146,7 +170,7 @@ def test_compute_stage3_ensemble_timeout_scales_and_honors_overrides() -> None:
         cpu_busy_pct=50.0,
         env={},
     )
-    assert hard_no_llm >= 900.0
+    assert hard_no_llm is not None and hard_no_llm >= 900.0
     assert soft_no_llm == int(hard_no_llm * 0.85)
 
     hard_env, soft_env = ah.compute_stage3_ensemble_timeout(
@@ -213,6 +237,20 @@ def test_compute_adaptive_retry_plan_timeout_preserves_model_and_scales_budget()
     disabled_val = next_argv[next_argv.index("--disabled-tools") + 1]
     assert "formal_lean4" in disabled_val and "semgrep_oss" in disabled_val
     assert plan["env_overrides"].get("RFCHUNT_SCANNER_INNER_WORKERS") == "1"
+
+    # Unbounded zero-timeout plan preserves next_timeout_sec=None, --model, and cool-off backoff_sec
+    unbounded_plan = ah.compute_adaptive_retry_plan(
+        1,
+        "transient",
+        None,
+        [sys.executable, "rfc_hunt_swarm.py", "ensemble-audit", "--model", "huihui_ai/glm-4.7-flash-abliterated:latest"],
+        max_attempts=2,
+    )
+    assert unbounded_plan["should_retry"] is True
+    assert unbounded_plan["next_timeout_sec"] is None
+    assert unbounded_plan["backoff_sec"] > 0.0
+    assert "--no-llm" not in unbounded_plan["next_argv"]
+    assert "huihui_ai/glm-4.7-flash-abliterated:latest" in unbounded_plan["next_argv"]
 
 
 def test_compute_adaptive_retry_plan_fatal_stops_and_git_transient_retries() -> None:
@@ -405,3 +443,69 @@ def test_stage3_ensemble_audit_retries_timeout_with_scaled_budget_and_model_inta
     assert len(stage3_steps) == 1
     assert stage3_steps[0]["attempts"] == 2
     assert [h["kind"] for h in stage3_steps[0]["retry_history"]] == ["timeout", "ok"]
+
+
+def test_autonomous_hunt_zero_timeout_defaults_stage2_stage3_and_git_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert inspect.signature(ah.sync_cached_git_repo).parameters["timeout_sec"].default is None
+    assert inspect.signature(ah.run_step).parameters["timeout_sec"].default is None
+
+    target = tmp_path / "repo_zero"
+    target.mkdir(parents=True, exist_ok=True)
+    out_dir = tmp_path / "out_zero"
+    seen: list[tuple[str, list[str], float | None]] = []
+
+    def _fake_run_step(label: str, cmd, *, cwd: Path, env: dict[str, str], timeout_sec: float | None = None, dry_run: bool = False):
+        seen.append((label, list(cmd), timeout_sec))
+        return {
+            "label": label,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_sec": 0.05,
+            "command": list(cmd),
+            "stdout_tail": "{}",
+            "stderr_tail": "",
+        }
+
+    monkeypatch.setattr(ah, "run_step", _fake_run_step)
+    monkeypatch.setattr(ah, "probe_http_fast", lambda *a, **kw: False)
+    monkeypatch.setattr(ah, "discover_ollama_models", lambda *a, **kw: [])
+    monkeypatch.delenv("RFCHUNT_STAGE2_FAST_OODA_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("RFCHUNT_STAGE3_ENSEMBLE_TIMEOUT_SEC", raising=False)
+
+    rc = ah.main(
+        [
+            "--no-browser-hunt",
+            "--skip-freshness",
+            "--skip-har-hunt",
+            "--skip-email-sync",
+            "--skip-lean",
+            "--skip-qa-drafts",
+            "--skip-check-drafts",
+            "--skip-ml-ranking",
+            "--no-stage-drafts",
+            "--no-auto-replenish",
+            "--no-auto-reclaim-memory",
+            "--no-langgraph",
+            "--allow-blocked",
+            "--target",
+            str(target),
+            "--out",
+            str(out_dir),
+            "--model",
+            "huihui_ai/glm-4.7-flash-abliterated:latest",
+        ]
+    )
+    assert rc == 0
+    s2 = [row for row in seen if row[0].startswith("stage2_fast_ooda:")]
+    s3 = [row for row in seen if row[0].startswith("stage3_ensemble_audit:")]
+    assert len(s2) == 1 and len(s3) == 1
+    assert s2[0][2] is None
+    assert s2[0][1][s2[0][1].index("--max-duration") + 1] == "0"
+    assert s3[0][2] is None
+    assert s3[0][1][s3[0][1].index("--max-duration") + 1] == "0"
+    assert "--skip-completed-blackboard" in s3[0][1]
+    assert "--no-stride-diagrams" in s3[0][1]
+    assert "--no-llm" not in s2[0][1] and "--no-llm" not in s3[0][1]

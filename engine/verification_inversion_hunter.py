@@ -613,7 +613,7 @@ def verify_trusted_closure_lean4(
             }
             all_proved = False
         elif allow_native and lean_bin is not None:
-            proc = _run_quiet([str(lean_bin), str(lf)], cwd=str(root), timeout=90)
+            proc = _run_quiet([str(lean_bin), str(lf)], cwd=str(root), timeout=None)
             ok = proc.returncode == 0
             entry = {
                 "name": mod_name,

@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_poc = sub.add_parser("linux-poc", help="Run a PoC command inside a hardened Linux Docker container or WSL2.")
     p_poc.add_argument("--lang", required=True, choices=["rust", "node", "python", "ruby", "go"])
     p_poc.add_argument("--repo", required=True, help="Local repository directory to mount read-only.")
-    p_poc.add_argument("--timeout", type=float, default=120.0, help="Execution timeout in seconds.")
+    p_poc.add_argument("--timeout", type=float, default=None, help="Optional execution timeout in seconds (default: unbounded).")
     p_poc.add_argument("--image", default=None, help="Optional Docker image override.")
     p_poc.add_argument("--out", default="out/poc_transcripts", help="Directory to save JSON + Markdown transcript.")
     p_poc.add_argument("--stem", default="poc_transcript", help="Output filename stem.")
@@ -120,6 +120,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--cpu-workers", type=int, default=None, help="Bounded ProcessPoolExecutor CPU workers (default: clamped 2..8).")
     p_ens.add_argument("--blackboard-db", default=None, help="Optional Async SQLite WAL Blackboard database path.")
     p_ens.add_argument("--resume", action="store_true", default=False, help="Recover stale IN_PROGRESS intents from blackboard DB before running.")
+    p_ens.add_argument(
+        "--skip-completed-blackboard",
+        dest="skip_completed_blackboard",
+        action="store_true",
+        default=False,
+        help="Skip only exact engine IDs already completed in blackboard.sqlite3 for (repo_slug, commit_sha, code_fingerprint).",
+    )
+    p_ens.add_argument(
+        "--force-rescan",
+        dest="force_rescan",
+        action="store_true",
+        default=False,
+        help="Ignore cached completed engine records in blackboard.sqlite3 and re-run all engines.",
+    )
+    p_ens.add_argument(
+        "--no-stride-diagrams",
+        dest="no_stride_diagrams",
+        action="store_true",
+        default=False,
+        help="Skip slow SVG/PNG diagram rendering in StrideThreatModeler while keeping STRIDE threat reports.",
+    )
     p_ens.add_argument("--stride", dest="enable_stride", action="store_true", default=False, help="Force generation of an advanced Fusion-powered STRIDE + MITRE ATT&CK + Zero Trust threat model and attack-tree diagrams (auto-runs when codebase lacks a threat model).")
     p_ens.add_argument("--no-stride", dest="no_stride", action="store_true", default=False, help="Disable automatic STRIDE threat model generation during ensemble-audit.")
     p_ens.add_argument("--stride-diagram", dest="stride_diagrams", action="append", default=[], help="Architecture diagram file to ingest into STRIDE analysis (repeatable).")
@@ -668,15 +689,35 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
         cpu_workers_arg = getattr(args, "cpu_workers", None)
         bb_db_arg = getattr(args, "blackboard_db", None)
         resume_flag = bool(getattr(args, "resume", False))
+        skip_bb_flag = bool(getattr(args, "skip_completed_blackboard", False))
+        force_rescan_flag = bool(getattr(args, "force_rescan", False))
+        no_stride_diagrams_flag = bool(getattr(args, "no_stride_diagrams", False))
+        target_path = Path(args.target)
         bb_recovery: dict[str, Any] | None = None
-        if bb_db_arg or resume_flag:
-            from engine.async_blackboard_runtime import SqliteBlackboard
+        bb_cached_engines: dict[str, dict[str, Any]] = {}
+        bb_repo_slug = ""
+        bb_commit_sha = ""
+        bb_code_fingerprint = ""
+        bb_effective_path = str(bb_db_arg or "reports/ensemble_hunt/blackboard.sqlite3")
+        if bb_db_arg or resume_flag or skip_bb_flag:
+            from engine.async_blackboard_runtime import (
+                SqliteBlackboard,
+                compute_rfchunt_code_fingerprint,
+                resolve_repo_identity,
+            )
 
-            bb_path = str(bb_db_arg or "reports/ensemble_hunt/blackboard.sqlite3")
-            bb = SqliteBlackboard(bb_path)
+            bb_repo_slug, bb_commit_sha = resolve_repo_identity(target_path)
+            bb_code_fingerprint = compute_rfchunt_code_fingerprint(Path(__file__).resolve().parent)
+            bb = SqliteBlackboard(bb_effective_path)
             try:
                 if resume_flag:
                     bb_recovery = bb.recover_stale_intents(force_all_in_progress=True)
+                if skip_bb_flag and not force_rescan_flag:
+                    bb_cached_engines = bb.get_completed_engines(
+                        repo_slug=bb_repo_slug,
+                        commit_sha=bb_commit_sha,
+                        code_fingerprint=bb_code_fingerprint,
+                    )
             finally:
                 bb.close()
 
@@ -700,9 +741,9 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             stride_diagrams=list(getattr(args, "stride_diagrams", None) or []),
             stride_out=getattr(args, "stride_out", None),
             stride_write_repo=bool(getattr(args, "stride_write_repo", False)),
+            render_stride_diagrams=not no_stride_diagrams_flag,
         )
 
-        target_path = Path(args.target)
         raw_max_dur = getattr(args, "max_duration", None)
         _ens_deadline: float | None = (
             (time.monotonic() + float(raw_max_dur))
@@ -714,6 +755,43 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             for tok in str(getattr(args, "disabled_tools", "") or "").split(",")
             if tok.strip()
         }
+        cached_findings: list[Any] = []
+        _seen_cached_keys: set[tuple[str, str, str, int, str]] = set()
+        if bb_cached_engines:
+            for cached_eid, cached_entry in bb_cached_engines.items():
+                _disabled_tools_set.add(str(cached_eid).strip().lower())
+                raw_cf_list = list(cached_entry.get("findings") or [])
+                normalized_items: list[dict[str, Any]] = []
+                for cf_dict in raw_cf_list:
+                    if not isinstance(cf_dict, dict):
+                        continue
+                    if "member_findings" in cf_dict and "engine" not in cf_dict:
+                        for mf in cf_dict.get("member_findings") or []:
+                            if isinstance(mf, dict):
+                                normalized_items.append(mf)
+                    elif "engine" in cf_dict and "confidence" in cf_dict:
+                        normalized_items.append(cf_dict)
+                    else:
+                        conv = unified_findings_to_engine_findings(
+                            [cf_dict],
+                            target_root=str(target_path),
+                            exclude_speculative_and_preflight=True,
+                        )
+                        normalized_items.extend(ef.to_dict() for ef in conv)
+                for norm_dict in normalized_items:
+                    ef_obj = _finding_from_dict(norm_dict)
+                    dkey = (
+                        str(ef_obj.engine or "").strip().lower(),
+                        str(ef_obj.rule_id or "").strip().lower(),
+                        str(ef_obj.file_path or "").strip().lower(),
+                        int(ef_obj.line or 0),
+                        str(ef_obj.title or "").strip().lower(),
+                    )
+                    if dkey in _seen_cached_keys:
+                        continue
+                    _seen_cached_keys.add(dkey)
+                    cached_findings.append(ef_obj)
+        orch.skip_engines = set(_disabled_tools_set)
         if (
             bool(getattr(args, "all", False))
             and findings is None
@@ -761,6 +839,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                             confine_reports_to_workspace_root=False,
                             ensemble_disabled_tools=sorted(_disabled_tools_set) or None,
                             max_duration_sec=_unified_budget,
+                            render_stride_diagrams=not no_stride_diagrams_flag,
                         )
                     all_scan_summary = {
                         "status": "completed",
@@ -799,10 +878,22 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                             "semantic_boundaries": "semantic_boundaries",
                             "graphql_openapi_authz": "graphql_openapi_authz",
                             "phi_three_engine": "phi_three_engine",
+                            "js_bundle_delta": "js_bundle",
+                            "web_llm": "web_llm+atlas_stix",
+                            "mobile_mobsf": "mobile_mobsf",
+                            "api_jwt_sdjwt": "api_jwt_sdjwt",
+                            "ai_infra_guard": "ai_infra_guard",
+                            "parity_auditor": "parity_auditor",
+                            "physics_code_field": "physics_code_field",
+                            "zizmor": "zizmor",
+                            "actionlint": "actionlint",
+                            "gha_agent": "gha_agent",
+                            "stride_threat_model": "stride_threat_model",
                         }
                         for sc_id, sc_payload in sc_map.items():
                             st_val = str((sc_payload or {}).get("status") or "")
                             if st_val.startswith(("executed_", "completed")):
+                                skip_exhaustive.add(str(sc_id).lower())
                                 skip_exhaustive.add(_sc_to_exh.get(str(sc_id).lower(), str(sc_id).lower()))
                     if isinstance(all_res.get("raptor"), dict) and int(all_res["raptor"].get("total_findings", -1)) >= 0:
                         skip_exhaustive.add("raptor_semgrep")
@@ -823,7 +914,105 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                         skip_engines=skip_exhaustive,
                     )
                     orch.last_telemetry = tele
-                    findings = [*converted, *auto_findings]
+                    findings = [*cached_findings, *converted, *auto_findings]
+
+                    if (bb_db_arg or skip_bb_flag) and bb_repo_slug and bb_commit_sha and bb_code_fingerprint:
+                        from engine.async_blackboard_runtime import SqliteBlackboard
+
+                        bb_rec = SqliteBlackboard(bb_effective_path)
+                        try:
+                            def _dedup_engine_dicts(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+                                out_list: list[dict[str, Any]] = []
+                                seen_k: set[tuple[str, str, str, int, str]] = set()
+                                for d in items:
+                                    if not isinstance(d, dict):
+                                        continue
+                                    k = (
+                                        str(d.get("engine") or "").strip().lower(),
+                                        str(d.get("rule_id") or "").strip().lower(),
+                                        str(d.get("file_path") or "").strip().lower(),
+                                        int(d.get("line") or 0),
+                                        str(d.get("title") or "").strip().lower(),
+                                    )
+                                    if k not in seen_k:
+                                        seen_k.add(k)
+                                        out_list.append(d)
+                                return out_list
+
+                            def _normalize_raw_to_engine_dicts(raw_list: Sequence[Any], default_engine: str) -> list[dict[str, Any]]:
+                                norm_ef = unified_findings_to_engine_findings(
+                                    [dict(x) for x in raw_list if isinstance(x, dict)],
+                                    target_root=str(target_path),
+                                    exclude_speculative_and_preflight=True,
+                                )
+                                dicts = []
+                                for ef_item in norm_ef:
+                                    d = ef_item.to_dict()
+                                    if not str(d.get("engine") or "").strip():
+                                        d["engine"] = default_engine
+                                    dicts.append(d)
+                                return _dedup_engine_dicts(dicts)
+
+                            by_eng: dict[str, list[dict[str, Any]]] = {}
+                            for ef in (*converted, *auto_findings):
+                                fd = ef.to_dict() if hasattr(ef, "to_dict") else (dict(ef) if isinstance(ef, dict) else {})
+                                ek = str(fd.get("engine") or "").strip().lower()
+                                if ek:
+                                    by_eng.setdefault(ek, []).append(fd)
+                            for ek_k in list(by_eng.keys()):
+                                by_eng[ek_k] = _dedup_engine_dicts(by_eng[ek_k])
+                            for eng_ran in tele.get("engines_executed") or []:
+                                ek = str(eng_ran or "").strip().lower()
+                                if ek and ek not in bb_cached_engines:
+                                    bb_rec.record_completed_engine(
+                                        repo_slug=bb_repo_slug,
+                                        commit_sha=bb_commit_sha,
+                                        code_fingerprint=bb_code_fingerprint,
+                                        engine_id=ek,
+                                        findings=by_eng.get(ek, []),
+                                        status="completed",
+                                    )
+                            if isinstance(ens_info, dict):
+                                for sc_id, sc_payload in (ens_info.get("scanners") or {}).items():
+                                    ek = str(sc_id or "").strip().lower()
+                                    st_val = str((sc_payload or {}).get("status") or "")
+                                    if ek and st_val.startswith(("executed_", "completed")) and ek not in bb_cached_engines:
+                                        raw_sc = [
+                                            f for f in ((sc_payload or {}).get("findings") or []) if isinstance(f, dict)
+                                        ]
+                                        sc_finds = _dedup_engine_dicts(
+                                            _normalize_raw_to_engine_dicts(raw_sc, ek) + by_eng.get(ek, [])
+                                        )
+                                        bb_rec.record_completed_engine(
+                                            repo_slug=bb_repo_slug,
+                                            commit_sha=bb_commit_sha,
+                                            code_fingerprint=bb_code_fingerprint,
+                                            engine_id=ek,
+                                            findings=sc_finds,
+                                            status=st_val,
+                                        )
+                            for lane_id in ("mantis", "aiscan", "raptor", "rea", "phi", "pqc_cbom", "pe_dotnet", "droid_llm_hunter"):
+                                lane_obj = all_res.get(lane_id) if isinstance(all_res, dict) else None
+                                if not isinstance(lane_obj, dict):
+                                    continue
+                                lane_st = str(lane_obj.get("status") or "").lower()
+                                if lane_id not in bb_cached_engines and not any(
+                                    bad in lane_st for bad in ("disabled", "skipped", "error", "budget_exhausted", "pending")
+                                ) and (lane_st or int(lane_obj.get("total_findings", -1)) >= 0):
+                                    raw_lane = [f for f in (lane_obj.get("findings") or []) if isinstance(f, dict)]
+                                    lane_finds = _dedup_engine_dicts(
+                                        _normalize_raw_to_engine_dicts(raw_lane, lane_id) + by_eng.get(lane_id, [])
+                                    )
+                                    bb_rec.record_completed_engine(
+                                        repo_slug=bb_repo_slug,
+                                        commit_sha=bb_commit_sha,
+                                        code_fingerprint=bb_code_fingerprint,
+                                        engine_id=lane_id,
+                                        findings=lane_finds,
+                                        status=lane_st or "completed",
+                                    )
+                        finally:
+                            bb_rec.close()
                 except Exception as exc:  # noqa: BLE001
                     err_loc = ""
                     tb = exc.__traceback__
@@ -858,11 +1047,60 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             package_client_name=args.package_client,
             refresh_stix=not offline_mode,
             max_duration_sec=_run_budget,
+            cached_findings=(cached_findings if findings is None else None),
         )
+        if (
+            (bb_db_arg or skip_bb_flag)
+            and findings is None
+            and bb_repo_slug
+            and bb_commit_sha
+            and bb_code_fingerprint
+        ):
+            from engine.async_blackboard_runtime import SqliteBlackboard
+
+            bb_rec2 = SqliteBlackboard(bb_effective_path)
+            try:
+                by_eng2: dict[str, list[dict[str, Any]]] = {}
+                seen_eng2_keys: dict[str, set[tuple[str, str, int, str]]] = {}
+                for cl in rep.clusters or ():
+                    members = getattr(cl, "member_findings", None) or []
+                    for mf in members:
+                        if not isinstance(mf, dict):
+                            continue
+                        ek = str(mf.get("engine") or "").strip().lower()
+                        if not ek:
+                            continue
+                        dkey = (
+                            str(mf.get("rule_id") or "").strip().lower(),
+                            str(mf.get("file_path") or "").strip().lower(),
+                            int(mf.get("line") or 0),
+                            str(mf.get("title") or "").strip().lower(),
+                        )
+                        ek_seen = seen_eng2_keys.setdefault(ek, set())
+                        if dkey not in ek_seen:
+                            ek_seen.add(dkey)
+                            by_eng2.setdefault(ek, []).append(mf)
+                for eng_ran in (orch.last_telemetry or {}).get("engines_executed") or []:
+                    ek = str(eng_ran or "").strip().lower()
+                    if ek and ek not in bb_cached_engines:
+                        bb_rec2.record_completed_engine(
+                            repo_slug=bb_repo_slug,
+                            commit_sha=bb_commit_sha,
+                            code_fingerprint=bb_code_fingerprint,
+                            engine_id=ek,
+                            findings=by_eng2.get(ek, []),
+                            status="completed",
+                        )
+            finally:
+                bb_rec2.close()
         if bb_recovery is not None:
             orch.last_telemetry["blackboard_recovery"] = bb_recovery
         if bb_db_arg:
             orch.last_telemetry["blackboard_db"] = str(bb_db_arg)
+        if bb_code_fingerprint:
+            orch.last_telemetry["code_fingerprint"] = bb_code_fingerprint
+        if bb_cached_engines:
+            orch.last_telemetry["blackboard_cache_skipped_engines"] = sorted(bb_cached_engines.keys())
         if cpu_workers_arg is not None:
             orch.last_telemetry["cpu_workers"] = int(cpu_workers_arg)
         if args.sarif_out:
@@ -1481,6 +1719,9 @@ def _translate_swarm_argv_to_ensemble(argv: Sequence[str]) -> tuple[list[str], b
     cpu_workers: str | None = None
     blackboard_db: str | None = None
     resume = False
+    skip_completed_blackboard = False
+    force_rescan = False
+    no_stride_diagrams = False
     proxy: str | None = "auto"
     embedded = False
     no_llm = False
@@ -1658,6 +1899,15 @@ def _translate_swarm_argv_to_ensemble(argv: Sequence[str]) -> tuple[list[str], b
         elif tok == "--resume":
             resume = True
             i += 1
+        elif tok == "--skip-completed-blackboard":
+            skip_completed_blackboard = True
+            i += 1
+        elif tok == "--force-rescan":
+            force_rescan = True
+            i += 1
+        elif tok == "--no-stride-diagrams":
+            no_stride_diagrams = True
+            i += 1
         elif tok == "--proxy":
             if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
                 proxy = tokens[i + 1]
@@ -1713,6 +1963,12 @@ def _translate_swarm_argv_to_ensemble(argv: Sequence[str]) -> tuple[list[str], b
         mapped.extend(["--blackboard-db", blackboard_db])
     if resume:
         mapped.append("--resume")
+    if skip_completed_blackboard:
+        mapped.append("--skip-completed-blackboard")
+    if force_rescan:
+        mapped.append("--force-rescan")
+    if no_stride_diagrams:
+        mapped.append("--no-stride-diagrams")
     if proxy:
         mapped.extend(["--proxy", proxy])
     if enable_stride:

@@ -562,7 +562,7 @@ class LiveWorkerExecutorRegistry:
         approval_gate: Optional[ApprovalGate] = None,
         noise_governor: Optional[Any] = None,
         auth_profiles: Optional[Dict[str, AuthProfile]] = None,
-        timeout: float = 8.0,
+        timeout: Optional[float] = None,
         budget_ledger: Optional[Any] = None,
         trace_store: Optional[Any] = None,
         boundary: Optional[Any] = None,
@@ -591,7 +591,7 @@ class LiveWorkerExecutorRegistry:
         self.approval_gate = approval_gate or ApprovalGate(mode="policy")
         self.noise_governor = noise_governor
         self.auth_profiles: Dict[str, AuthProfile] = dict(auth_profiles or {})
-        self.timeout = float(timeout)
+        self.timeout: Optional[float] = float(timeout) if timeout is not None else None
         self.budget_ledger = budget_ledger
         self.trace_store = trace_store
         self.boundary = boundary
@@ -1264,7 +1264,7 @@ class LiveWorkerExecutorRegistry:
                     host=self.host,
                     port=self.port,
                     use_tls=self.use_tls,
-                    timeout=min(self.timeout, 3.0),
+                    timeout=(min(self.timeout, 3.0) if self.timeout is not None else None),
                     on_trace=lambda _: None,
                 )
                 ruler_res = ruler.run_comprehensive_audit(max_size=16384)
@@ -1306,7 +1306,7 @@ class LiveWorkerExecutorRegistry:
                     host=self.host,
                     port=self.port,
                     use_tls=self.use_tls,
-                    timeout=min(self.timeout, 2.5),
+                    timeout=(min(self.timeout, 2.5) if self.timeout is not None else None),
                     on_trace=lambda _: None,
                 )
                 vulns = prober.run_active_audit()
@@ -1343,7 +1343,11 @@ class LiveWorkerExecutorRegistry:
                 host=self.host,
                 port=self.port,
                 use_tls=self.use_tls,
-                timeout=min(self.timeout, 0.35 if is_explicit_loopback_host(self.host) else 1.5),
+                timeout=(
+                    min(self.timeout, 0.35 if is_explicit_loopback_host(self.host) else 1.5)
+                    if self.timeout is not None
+                    else None
+                ),
             )
             candidate_probes: List[Tuple[str, str]] = []
             if raw_probe_attr:
@@ -1615,12 +1619,12 @@ class LiveWorkerExecutorRegistry:
         transport = str(attrs.get("mcp_transport") or ("sse" if mcp_url.rstrip("/").endswith("/sse") else "http")).lower()
         if transport == "sse" and mcp_url.rstrip("/").endswith("/sse"):
             base_url = f"{parsed.scheme}://{parsed.netloc}"
-            sse_deadline = time.monotonic() + max(0.5, float(self.timeout))
+            sse_deadline = (time.monotonic() + max(0.5, float(self.timeout))) if self.timeout is not None else None
             with httpx.Client(timeout=self.timeout, trust_env=False, follow_redirects=False) as client:
                 with client.stream("GET", mcp_url, headers=hdrs) as stream_resp:
                     msg_path = "/message"
                     for line_idx, line in enumerate(stream_resp.iter_lines()):
-                        if line_idx >= 64 or time.monotonic() >= sse_deadline:
+                        if line_idx >= 64 or (sse_deadline is not None and time.monotonic() >= sse_deadline):
                             break
                         if line.startswith("data:"):
                             candidate = line.split("data:", 1)[1].strip()
@@ -2097,7 +2101,7 @@ class LiveWorkerExecutorRegistry:
                     host=target_host,
                     port=target_port,
                     use_tls=self.use_tls,
-                    timeout=min(self.timeout, 3.0),
+                    timeout=(min(self.timeout, 3.0) if self.timeout is not None else None),
                     on_trace=lambda _: None,
                 )
                 ruler_res = ruler.run_comprehensive_audit(
@@ -2255,7 +2259,11 @@ class LiveWorkerExecutorRegistry:
                 host=target_host,
                 port=target_port,
                 use_tls=self.use_tls,
-                timeout=min(self.timeout, 0.35 if is_explicit_loopback_host(target_host) else 1.5),
+                timeout=(
+                    min(self.timeout, 0.35 if is_explicit_loopback_host(target_host) else 1.5)
+                    if self.timeout is not None
+                    else None
+                ),
             )
             is_vuln, desync_class, details, meta = harness.run_evaluation(
                 {"raw_request": probe_str, "is_clean": False}

@@ -496,7 +496,7 @@ class FuzzTargetRunResult:
 
 @dataclass
 class FuzzBridgeConfig:
-    timeout_sec: float = 60.0
+    timeout_sec: Optional[float] = None
     max_total_time_sec: int = 30
     memory_limit: str = "1024m"
     cpu_limit: float = 1.0
@@ -512,11 +512,14 @@ class FuzzBridgeConfig:
     execute_containers: bool = True
     pull_images: bool = False
     max_workers: int = 4
-    docker_probe_timeout_sec: float = 2.5
+    docker_probe_timeout_sec: Optional[float] = None
 
     def __post_init__(self) -> None:
-        self.timeout_sec = max(1.0, min(float(self.timeout_sec), 1800.0))
-        self.max_total_time_sec = max(1, min(int(self.max_total_time_sec), int(self.timeout_sec)))
+        if self.timeout_sec is not None:
+            self.timeout_sec = max(1.0, min(float(self.timeout_sec), 1800.0))
+            self.max_total_time_sec = max(1, min(int(self.max_total_time_sec), int(self.timeout_sec)))
+        else:
+            self.max_total_time_sec = max(1, int(self.max_total_time_sec))
         self.memory_limit = _validate_memory_limit(self.memory_limit)
         self.cpu_limit = max(0.25, min(float(self.cpu_limit), 4.0))
         self.pids_limit = max(32, min(int(self.pids_limit), 512))
@@ -526,7 +529,8 @@ class FuzzBridgeConfig:
         self.max_files_scanned = max(10, min(int(self.max_files_scanned), 20000))
         self.max_file_bytes = max(1024, min(int(self.max_file_bytes), 2 * 1024 * 1024))
         self.max_workers = max(1, min(int(self.max_workers), max(1, (os.cpu_count() or 2) * 2)))
-        self.docker_probe_timeout_sec = max(0.2, min(float(self.docker_probe_timeout_sec), 10.0))
+        if self.docker_probe_timeout_sec is not None:
+            self.docker_probe_timeout_sec = max(0.2, min(float(self.docker_probe_timeout_sec), 10.0))
         cpp_b = str(self.cpp_backend or "afl++").strip().lower()
         if cpp_b not in ("afl++", "libafl"):
             raise ValueError(f"Unsupported cpp_backend: {self.cpp_backend!r}. Expected 'afl++' or 'libafl'.")
@@ -3662,7 +3666,7 @@ def run_fuzz_bridge_scan(
     arbiter: Optional[Any] = None,
     llm_callback: Optional[Callable[[str], Any]] = None,
     languages: Optional[Sequence[str]] = None,
-    timeout_sec: float = 60.0,
+    timeout_sec: Optional[float] = None,
     max_total_time_sec: int = 30,
     memory_limit: str = "1024m",
     cpu_limit: float = 1.0,

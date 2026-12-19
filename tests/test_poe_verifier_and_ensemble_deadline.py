@@ -175,9 +175,15 @@ def test_stage3_poe_escalation_filters_lockfiles_and_ranks_corroborated_prod_fir
     assert ".github/workflows/release.yml" not in files_ordered
     # Corroborated CRITICAL production finding must rank ahead of single-engine and Lean witnesses
     assert files_ordered == ["src/runner.py", "src/webhook.py", "pkg/proxy.go"]
-    # Defaults raised to 10 candidates / 90.0s budget
+    # Default max_candidates=10 and unbounded zero-timeout time_budget_sec=None
     assert captured["kwargs"]["max_candidates"] == 10
-    assert captured["kwargs"]["time_budget_sec"] == 90.0
+    assert captured["kwargs"]["time_budget_sec"] is None
+
+    # Explicit positive override via argument or env remains honored
+    captured.clear()
+    rep_ov = ah._run_stage3_poe_escalation(t_out, target_dir=tmp_path, env={"RFCHUNT_STAGE3_POE_BUDGET_SEC": "45"})
+    assert rep_ov["status"] == "completed"
+    assert captured["kwargs"]["time_budget_sec"] == 45.0
 
 
 def test_run_unified_all_scans_skips_stage2_and_stage3_when_deadline_exhausted(
@@ -307,6 +313,9 @@ def test_compute_isolated_worker_timeout_accounts_for_ensemble_retries(
     from scripts import autonomous_hunt as ah
 
     monkeypatch.delenv("RFCHUNT_STAGE3_ENSEMBLE_RETRIES", raising=False)
+
+    ns_unbounded = SimpleNamespace(max_repos=2, ensemble_timeout_sec=None, step_timeout_sec=None)
+    assert ah.compute_isolated_worker_timeout_sec(ns_unbounded) is None
 
     ns_default = SimpleNamespace(max_repos=2, ensemble_timeout_sec=None, step_timeout_sec=600.0)
     assert ah.compute_isolated_worker_timeout_sec(ns_default) == 12300.0

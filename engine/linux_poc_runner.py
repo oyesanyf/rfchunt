@@ -404,7 +404,7 @@ class LinuxPocRunner:
     (or WSL2 fallback) and returns structured `VerifiableTranscript` records.
     """
 
-    def __init__(self, timeout_sec: float = 120.0):
+    def __init__(self, timeout_sec: Optional[float] = None):
         self.timeout_sec = timeout_sec
         self._probe_lock = threading.Lock()
         self._probe_limiters: Dict[Tuple[str, float], Any] = {}
@@ -571,7 +571,7 @@ class LinuxPocRunner:
         max_rps: float = 2.0,
         researcher_handle: Optional[str] = None,
         allow_private: Optional[bool] = None,
-        timeout_sec: float = 3.0,
+        timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Fail-closed, strictly non-destructive HTTP GET probe enforcing:
@@ -693,7 +693,7 @@ class LinuxPocRunner:
                 self._probe_limiters[lim_key] = limiter
         limiter.acquire()
 
-        eff_timeout = min(max(0.2, float(timeout_sec)), 10.0)
+        eff_timeout = min(max(0.2, float(timeout_sec)), 10.0) if timeout_sec is not None else None
         try:
             with httpx.Client(timeout=eff_timeout, follow_redirects=False, trust_env=False) as client:
                 resp = client.get(clean_url, headers=headers)
@@ -719,7 +719,11 @@ class LinuxPocRunner:
                 "headers_sent": headers,
                 "response_preview": "",
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                "reason": f"Sandbox HTTP probe timed out after {eff_timeout:.1f}s.",
+                "reason": (
+                    f"Sandbox HTTP probe timed out after {eff_timeout:.1f}s."
+                    if eff_timeout is not None
+                    else "Sandbox HTTP probe timed out."
+                ),
             }
         except Exception as exc:
             return {
@@ -801,17 +805,17 @@ def _validate_symbolic_target_path(target_path: Union[str, Path]) -> Tuple[bool,
 def probe_optional_backends(
     lean_dir: Optional[Union[str, Path]] = None,
     *,
-    timeout_sec: float = 2.5,
+    timeout_sec: Optional[float] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Non-destructively probes optional local verification toolchains concurrently with
-    strictly bounded wall-clock timeouts (<= 3.0s). Returns availability dictionaries
+    Non-destructively probes optional local verification toolchains concurrently.
+    Returns availability dictionaries
     for `docker`, `wsl2`, `lean4`, `rfchunt_lean_oracle`, `angr`, `klee`, `semgrep`,
     `rea`, `trufflehog`, `jadx`, `subfinder`, `httpx`, `katana`, and `schemathesis`.
     """
     t0 = time.monotonic()
-    bounded_timeout = max(0.2, min(float(timeout_sec), 3.0))
-    deadline = t0 + bounded_timeout
+    bounded_timeout: Optional[float] = max(0.2, min(float(timeout_sec), 3.0)) if timeout_sec is not None else None
+    deadline: Optional[float] = (t0 + bounded_timeout) if bounded_timeout is not None else None
     resolved_lean_dir = (
         Path(lean_dir).resolve() if lean_dir is not None else _default_lean_dir()
     )
@@ -866,7 +870,11 @@ def probe_optional_backends(
             docker_box["value"] = _entry(
                 False,
                 "timeout",
-                f"Docker daemon probe timed out after {bounded_timeout:.1f}s.",
+                (
+                    f"Docker daemon probe timed out after {bounded_timeout:.1f}s."
+                    if bounded_timeout is not None
+                    else "Docker daemon probe timed out."
+                ),
                 docker_bin_ref[0],
             )
         except Exception as exc:
@@ -929,7 +937,11 @@ def probe_optional_backends(
             wsl_box["value"] = _entry(
                 False,
                 "timeout",
-                f"WSL2 probe timed out after {bounded_timeout:.1f}s.",
+                (
+                    f"WSL2 probe timed out after {bounded_timeout:.1f}s."
+                    if bounded_timeout is not None
+                    else "WSL2 probe timed out."
+                ),
                 wsl_bin_ref[0],
             )
         except Exception as exc:
@@ -1241,7 +1253,7 @@ def probe_optional_backends(
         results["katana"] = f_katana.result()
         results["schemathesis"] = f_schemathesis.result()
 
-    if docker_done.wait(timeout=max(0.0, deadline - time.monotonic())):
+    if docker_done.wait(timeout=(max(0.0, deadline - time.monotonic()) if deadline is not None else None)):
         results["docker"] = docker_box.get("value") or _entry(
             False, "unavailable", "Docker probe produced no result.", docker_bin_ref[0]
         )
@@ -1249,11 +1261,15 @@ def probe_optional_backends(
         results["docker"] = _entry(
             False,
             "timeout",
-            f"Docker daemon probe timed out after {bounded_timeout:.1f}s.",
+            (
+                f"Docker daemon probe timed out after {bounded_timeout:.1f}s."
+                if bounded_timeout is not None
+                else "Docker daemon probe timed out."
+            ),
             docker_bin_ref[0],
         )
 
-    if wsl_done.wait(timeout=max(0.0, deadline - time.monotonic())):
+    if wsl_done.wait(timeout=(max(0.0, deadline - time.monotonic()) if deadline is not None else None)):
         results["wsl2"] = wsl_box.get("value") or _entry(
             False, "unavailable", "WSL2 probe produced no result.", wsl_bin_ref[0]
         )
@@ -1261,7 +1277,11 @@ def probe_optional_backends(
         results["wsl2"] = _entry(
             False,
             "timeout",
-            f"WSL2 probe timed out after {bounded_timeout:.1f}s.",
+            (
+                f"WSL2 probe timed out after {bounded_timeout:.1f}s."
+                if bounded_timeout is not None
+                else "WSL2 probe timed out."
+            ),
             wsl_bin_ref[0],
         )
 
@@ -1290,7 +1310,7 @@ def run_rea_hook(
     target_path: Union[str, Path],
     *,
     query: str = "",
-    timeout_sec: float = 30.0,
+    timeout_sec: Optional[float] = None,
     exclude_noise: bool = False,
     max_files: Optional[int] = None,
 ) -> Dict[str, Any]:
@@ -1391,7 +1411,7 @@ def run_symbolic_hook(
     target_path: Union[str, Path],
     *,
     args: Optional[Sequence[str]] = None,
-    timeout_sec: float = 30.0,
+    timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Bounded, non-destructive optional symbolic/reverse-engineering hook for `angr`, `klee`,
@@ -1533,7 +1553,7 @@ def run_symbolic_hook(
                 remediation_hint="Optional symbolic backend 'klee' is not installed on PATH or in Python environment.",
             )
 
-    bounded_timeout = max(0.1, min(float(timeout_sec), 300.0))
+    bounded_timeout: Optional[float] = max(0.1, min(float(timeout_sec), 300.0)) if timeout_sec is not None else None
     if norm_backend == "angr":
         probe_script = (
             "import angr, json, sys; "

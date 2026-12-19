@@ -607,6 +607,20 @@ class SqliteBlackboard:
                 );
                 CREATE INDEX IF NOT EXISTS idx_hints_task_active
                     ON hints(task_id, active, priority DESC);
+                CREATE TABLE IF NOT EXISTS completed_engines (
+                    repo_slug TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    code_fingerprint TEXT NOT NULL,
+                    engine_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    findings_count INTEGER NOT NULL DEFAULT 0,
+                    findings_json TEXT NOT NULL DEFAULT '[]',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    completed_at TEXT NOT NULL,
+                    PRIMARY KEY (repo_slug, commit_sha, code_fingerprint, engine_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_completed_engines_lookup
+                    ON completed_engines(repo_slug, commit_sha, code_fingerprint);
                 """
             )
 
@@ -1237,6 +1251,178 @@ class SqliteBlackboard:
     async def arecover_stale_intents(self, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self.recover_stale_intents, **kwargs)
 
+    # -- Exact Engine-ID Deduplication & Fingerprint-Keyed Cache --
+
+    def get_completed_engines(
+        self,
+        *,
+        repo_slug: str,
+        commit_sha: str,
+        code_fingerprint: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Return exact engine_id -> cached completion payload for (repo_slug, commit_sha, code_fingerprint)."""
+        slug = str(repo_slug or "").strip()
+        sha = str(commit_sha or "").strip()
+        fp = str(code_fingerprint or "").strip()
+        if not slug or not sha or not fp:
+            return {}
+
+        def _query() -> dict[str, dict[str, Any]]:
+            rows = self._conn.execute(
+                """
+                SELECT engine_id, status, findings_count, findings_json, metadata_json, completed_at
+                FROM completed_engines
+                WHERE repo_slug = ? AND commit_sha = ? AND code_fingerprint = ?
+                """,
+                (slug, sha, fp),
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                eid = str(r["engine_id"] or "").strip()
+                if not eid:
+                    continue
+                try:
+                    findings = json.loads(r["findings_json"] or "[]")
+                    if not isinstance(findings, list):
+                        findings = []
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    findings = []
+                try:
+                    meta = json.loads(r["metadata_json"] or "{}")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    meta = {}
+                out[eid] = {
+                    "engine_id": eid,
+                    "status": str(r["status"] or "completed"),
+                    "findings_count": int(r["findings_count"] or len(findings)),
+                    "findings": findings,
+                    "metadata": meta,
+                    "completed_at": str(r["completed_at"] or ""),
+                }
+            return out
+
+        return dict(self._run_with_retry(_query))
+
+    def record_completed_engine(
+        self,
+        *,
+        repo_slug: str,
+        commit_sha: str,
+        code_fingerprint: str,
+        engine_id: str,
+        findings: Sequence[dict[str, Any]] = (),
+        status: str = "completed",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist completion record + findings for an exact engine_id under (repo_slug, commit_sha, code_fingerprint)."""
+        slug = str(repo_slug or "").strip()
+        sha = str(commit_sha or "").strip()
+        fp = str(code_fingerprint or "").strip()
+        eid = str(engine_id or "").strip()
+        if not slug or not sha or not fp or not eid:
+            return
+        findings_list = [dict(f) for f in (findings or ()) if isinstance(f, dict)]
+        try:
+            findings_json = json.dumps(findings_list, default=str)
+        except Exception:
+            findings_json = "[]"
+        try:
+            metadata_json = json.dumps(dict(metadata or {}), default=str)
+        except Exception:
+            metadata_json = "{}"
+        now_iso = datetime.now(UTC).isoformat()
+
+        def _upsert() -> None:
+            self._conn.execute(
+                """
+                INSERT INTO completed_engines (
+                    repo_slug, commit_sha, code_fingerprint, engine_id,
+                    status, findings_count, findings_json, metadata_json, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo_slug, commit_sha, code_fingerprint, engine_id) DO UPDATE SET
+                    status = excluded.status,
+                    findings_count = excluded.findings_count,
+                    findings_json = excluded.findings_json,
+                    metadata_json = excluded.metadata_json,
+                    completed_at = excluded.completed_at
+                """,
+                (
+                    slug,
+                    sha,
+                    fp,
+                    eid,
+                    str(status or "completed"),
+                    len(findings_list),
+                    findings_json,
+                    metadata_json,
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+
+        self._run_with_retry(_upsert)
+
+
+def compute_rfchunt_code_fingerprint(root: str | Path | None = None) -> str:
+    """Compute a deterministic SHA-256 fingerprint across rfchunt detector/PoE files.
+
+    Changes automatically whenever any scanner/orchestrator/PoE file is modified
+    (including hot-swaps via .reload_now), invalidating stale engine caches.
+    """
+    base = Path(root).resolve() if root is not None else Path(__file__).resolve().parent.parent
+    h = hashlib.sha256()
+    watched: list[Path] = []
+    for rel in ("revenue_cli.py", "hunt.py", "rfc_hunt_swarm.py", "scripts/autonomous_hunt.py"):
+        p = base / rel
+        if p.is_file():
+            watched.append(p)
+    eng_dir = base / "engine"
+    if eng_dir.is_dir():
+        for p in sorted(eng_dir.glob("*.py")):
+            if p.is_file():
+                watched.append(p)
+    for fp in watched:
+        try:
+            st = fp.stat()
+            rel_s = fp.relative_to(base).as_posix()
+            h.update(f"{rel_s}:{int(st.st_mtime_ns)}:{int(st.st_size)}\n".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()[:32]
+
+
+def resolve_repo_identity(target_path: str | Path) -> tuple[str, str]:
+    """Return (repo_slug, commit_sha) for target_path without noisy subprocess consoles."""
+    resolved = Path(target_path).resolve()
+    repo_dir = resolved if resolved.is_dir() else resolved.parent
+    repo_slug = resolved.name or str(resolved)
+    commit_sha = "no-git"
+    try:
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            commit_sha = proc.stdout.strip()[:40]
+        else:
+            st_hash = hashlib.sha256()
+            st_hash.update(str(resolved).encode("utf-8", errors="ignore"))
+            if repo_dir.exists():
+                try:
+                    st_hash.update(str(int(repo_dir.stat().st_mtime_ns)).encode("ascii"))
+                except OSError:
+                    pass
+            commit_sha = f"nogit-{st_hash.hexdigest()[:16]}"
+    except Exception:
+        pass
+    return repo_slug, commit_sha
+
 
 # ---------------------------------------------------------------------------
 # Top-Level Picklable Windows-Spawn-Safe ProcessPoolExecutor CPU Workers
@@ -1348,7 +1534,8 @@ def run_formal_and_differential_check(intent_payload: dict[str, Any]) -> dict[st
     target_description = payload.get("target_description")
     target_name = str(payload.get("target_name") or payload.get("program") or "rfchunt_formal_target")
     max_steps = int(payload.get("max_steps", 8))
-    timeout_ms = int(payload.get("timeout_ms", 5000))
+    raw_timeout_ms = payload.get("timeout_ms")
+    timeout_ms = int(raw_timeout_ms) if raw_timeout_ms is not None and int(raw_timeout_ms) > 0 else None
 
     # 1. Z3 Formal Verification (call WITHOUT scope_policy/target_intent when scope_bridge is None)
     if any(x is not None for x in (openapi_spec, iam_policy, state_machine, target_description)):

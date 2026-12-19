@@ -802,17 +802,14 @@ def probe_runtime_free_memory(*, check_gpu: Optional[bool] = None) -> RuntimeMem
                             ram_source = "proc.meminfo.MemAvailable"
                             break
             elif sys.platform == "darwin":
-                proc = subprocess.run(
+                from engine.host_containment import silent_subprocess_run
+
+                proc = silent_subprocess_run(
                     ["vm_stat"],
-                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=0.4,
+                    timeout=None,
                     check=False,
-                    shell=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                 )
                 if proc.returncode == 0 and proc.stdout:
                     page_size = 4096
@@ -856,7 +853,7 @@ def probe_runtime_free_memory(*, check_gpu: Optional[bool] = None) -> RuntimeMem
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=0.4,
+                    timeout=None,
                     check=False,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
@@ -1263,7 +1260,7 @@ class TieredModelRouter:
         user_prompt: str,
         *,
         ollama_endpoint: str = "http://127.0.0.1:11434",
-        timeout: float = 60.0,
+        timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Executes a routed model decision. Strictly enforces `frontier_api_opt_in`
@@ -1301,7 +1298,12 @@ class TieredModelRouter:
             import httpx
 
             provider = decision.provider.lower()
-            with httpx.Client(timeout=httpx.Timeout(float(timeout), connect=10.0)) as client:
+            eff_httpx_timeout = (
+                httpx.Timeout(float(timeout), connect=10.0)
+                if timeout is not None
+                else httpx.Timeout(None)
+            )
+            with httpx.Client(timeout=eff_httpx_timeout) as client:
                 if provider == "anthropic":
                     resp = client.post(
                         "https://api.anthropic.com/v1/messages",
@@ -1386,7 +1388,12 @@ class TieredModelRouter:
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
-        with httpx.Client(timeout=httpx.Timeout(float(timeout), connect=5.0)) as client:
+        eff_local_timeout = (
+            httpx.Timeout(float(timeout), connect=5.0)
+            if timeout is not None
+            else httpx.Timeout(None)
+        )
+        with httpx.Client(timeout=eff_local_timeout) as client:
             resp = client.post(
                 f"{norm_ep}/api/chat",
                 json={

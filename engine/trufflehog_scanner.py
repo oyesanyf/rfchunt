@@ -239,7 +239,7 @@ def _run_native_trufflehog(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=60.0,
+            timeout=None,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

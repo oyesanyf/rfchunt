@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_API_BASE = "https://api.github.com"
 DEFAULT_FRESHNESS_HOURS = 72
-DEFAULT_TIMEOUT_SEC = 12.0
+DEFAULT_TIMEOUT_SEC: Optional[float] = None
 MAX_WORKERS = 8
 
 
@@ -553,7 +553,7 @@ class FreshnessWatcher:
         api_base: str = DEFAULT_API_BASE,
         token: str | None = None,
         state_db: str | Path | None = None,
-        timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC,
         now_utc: datetime | None = None,
     ):
         self.api_base = api_base.rstrip("/")
@@ -1207,7 +1207,7 @@ class AsyncFreshnessPoller:
         api_base: str = DEFAULT_API_BASE,
         token: str | None = None,
         state_db: str | Path = Path("out/freshness_state.db"),
-        timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC,
         max_concurrency: int = MAX_WORKERS,
         allow_loopback: bool = True,
         now_utc: datetime | None = None,
@@ -1230,7 +1230,7 @@ class AsyncFreshnessPoller:
             raise ValueError(f"Unsafe api_base rejected by SSRF validator: {reason}")
 
         self.token = token if token is not None else load_github_token()
-        self.timeout_sec = float(timeout_sec)
+        self.timeout_sec: Optional[float] = float(timeout_sec) if timeout_sec is not None else None
         self.max_concurrency = max(1, int(max_concurrency))
         self._now_override = now_utc
         self.store = FreshnessStateStore(state_db)
@@ -2070,7 +2070,7 @@ def check_public_issue_duplicates(
     local_repo_path: str | Path | None = None,
     api_base: str = DEFAULT_API_BASE,
     token: str | None = None,
-    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC,
     max_retries: int = 2,
     max_retry_wait_sec: float = 5.0,
 ) -> dict[str, Any]:
@@ -2122,7 +2122,7 @@ def check_public_issue_duplicates(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=5,
+                    timeout=None,
                     check=False,
                 )
                 if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
@@ -2138,7 +2138,7 @@ def check_public_issue_duplicates(
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        timeout=5,
+                        timeout=None,
                         check=False,
                     )
                     if sh_proc.returncode == 0 and sh_proc.stdout.strip().lower() == "true":
@@ -2155,7 +2155,7 @@ def check_public_issue_duplicates(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=10,
+                    timeout=None,
                     check=False,
                 )
                 if proc.returncode == 0 and proc.stdout:
@@ -2287,7 +2287,10 @@ def check_public_issue_duplicates(
                     network_calls += 1
                     req = urllib.request.Request(url, headers=headers, method="GET")
                     try:
-                        with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
+                        with urllib.request.urlopen(
+                            req,
+                            timeout=(float(timeout_sec) if timeout_sec is not None else None),
+                        ) as resp:
                             resp_etag = resp.headers.get("ETag") or ""
                             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
                             if store is not None:

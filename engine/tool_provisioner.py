@@ -740,7 +740,7 @@ def _creation_flags() -> int:
 def _run_quiet_subprocess(
     argv: Sequence[str],
     *,
-    timeout: int = 300,
+    timeout: Optional[int] = None,
     cwd: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
@@ -1278,7 +1278,7 @@ class ToolProvisioner:
         try:
             proc = _run_quiet_subprocess(
                 [docker_bin, "image", "inspect", image_ref, "--format", "{{.Id}}"],
-                timeout=6,
+                timeout=None,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return proc.stdout.strip().splitlines()[0]
@@ -1291,7 +1291,7 @@ class ToolProvisioner:
         if not docker_bin:
             return False
         try:
-            proc = _run_quiet_subprocess([docker_bin, "info"], timeout=8)
+            proc = _run_quiet_subprocess([docker_bin, "info"], timeout=None)
             return proc.returncode == 0
         except Exception:
             return False
@@ -2058,13 +2058,13 @@ class ToolProvisioner:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _http_get_json(url: str, timeout: float = 15.0) -> Dict[str, Any]:
+    def _http_get_json(url: str, timeout: Optional[float] = None) -> Dict[str, Any]:
         req = urllib.request.Request(url, headers=GITHUB_API_HEADERS, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     @staticmethod
-    def _http_download_bytes(url: str, timeout: float = 120.0) -> bytes:
+    def _http_download_bytes(url: str, timeout: Optional[float] = None) -> bytes:
         req = urllib.request.Request(
             url,
             headers={"User-Agent": GITHUB_API_HEADERS["User-Agent"]},
@@ -2078,7 +2078,7 @@ class ToolProvisioner:
         meta = GITHUB_RELEASE_TOOLS[tool_id]
         repo_slug = meta["repo"]
         bin_stem = meta["binary"]
-        release = self._http_get_json(f"https://api.github.com/repos/{repo_slug}/releases/latest", timeout=20.0)
+        release = self._http_get_json(f"https://api.github.com/repos/{repo_slug}/releases/latest")
         assets = release.get("assets") or []
         asset = _select_release_asset(assets)
         if not asset or not asset.get("browser_download_url"):
@@ -2086,7 +2086,7 @@ class ToolProvisioner:
 
         asset_name = str(asset["name"])
         self._trace(f"[*] Downloading {tool_id} ({release.get('tag_name')}) from {repo_slug}: {asset_name}")
-        archive_bytes = self._http_download_bytes(str(asset["browser_download_url"]), timeout=180.0)
+        archive_bytes = self._http_download_bytes(str(asset["browser_download_url"]))
 
         checksum_note = ""
         checksum_asset = next(
@@ -2100,7 +2100,7 @@ class ToolProvisioner:
         )
         if checksum_asset:
             try:
-                csum_txt = self._http_download_bytes(str(checksum_asset["browser_download_url"]), timeout=20.0).decode(
+                csum_txt = self._http_download_bytes(str(checksum_asset["browser_download_url"])).decode(
                     "utf-8", errors="replace"
                 )
                 ok_sum, checksum_note = _verify_sha256_against_manifest(archive_bytes, asset_name, csum_txt)
@@ -2153,7 +2153,7 @@ class ToolProvisioner:
         go_env["GOPATH"] = str(self.go_root.resolve())
         go_env["GOCACHE"] = str((self.go_root / "cache").resolve())
         self._trace(f"[*] Installing {tool_id} via `go install {pkg_target}`...")
-        proc = _run_quiet_subprocess([go_bin, "install", "-v", pkg_target], timeout=600, env=go_env)
+        proc = _run_quiet_subprocess([go_bin, "install", "-v", pkg_target], env=go_env)
         if proc.returncode != 0:
             self._trace(f"[!] go install {tool_id} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-200:]}")
             return None
@@ -2208,7 +2208,6 @@ class ToolProvisioner:
                 self._trace(f"[*] Cloning assetnote/kiterunner into {kr_src}...")
                 p_clone = _run_quiet_subprocess(
                     [git_bin, "clone", "--depth", "1", "https://github.com/assetnote/kiterunner.git", str(kr_src)],
-                    timeout=300,
                 )
                 if p_clone.returncode != 0:
                     errors.append(f"git clone: {(p_clone.stderr or p_clone.stdout).strip()[-180:]}")
@@ -2226,7 +2225,6 @@ class ToolProvisioner:
                     [go_bin, "build", "-o", str(out_bin), "./cmd/kiterunner"],
                     cwd=kr_src,
                     env=go_env,
-                    timeout=600,
                 )
                 if p_build.returncode == 0 and out_bin.is_file():
                     register_process_bin_dir(self.bin_dir)
@@ -2292,7 +2290,7 @@ class ToolProvisioner:
         for label, argv in attempts:
             self._trace(f"[*] Building/installing {tool_id} via `{label}`...")
             try:
-                proc = _run_quiet_subprocess(argv, timeout=1800, env=cargo_env)
+                proc = _run_quiet_subprocess(argv, env=cargo_env)
             except (OSError, subprocess.SubprocessError) as exc:
                 self._trace(f"[!] {label} raised exception: {exc}")
                 continue
@@ -2377,7 +2375,7 @@ class ToolProvisioner:
                 argv = [cargo_bin, "install", "--git", AISCAN_REPO_URL, "--root", str(self.cargo_root)]
                 src_label = f"cargo install --git {AISCAN_REPO_URL}"
             self._trace(f"[*] Building/installing aiscan ({src_label})...")
-            proc = _run_quiet_subprocess(argv, timeout=900)
+            proc = _run_quiet_subprocess(argv)
             if proc.returncode == 0:
                 register_process_bin_dir(self.cargo_root / "bin")
                 found = self.find_binary("aiscan")
@@ -2430,7 +2428,7 @@ class ToolProvisioner:
                 target_tmp = self.raptor_root
                 proc = _run_quiet_subprocess(
                     [git_bin, "clone", "--depth", "1", RAPTOR_REPO_URL, str(target_tmp)],
-                    timeout=300,
+                    timeout=None,
                 )
                 cloned = proc.returncode == 0 and (self.raptor_root / "raptor.py").is_file()
                 if not cloned:
@@ -2439,7 +2437,7 @@ class ToolProvisioner:
             if not cloned:
                 try:
                     self._trace(f"[*] Downloading RAPTOR archive from {RAPTOR_ARCHIVE_ZIP_URL}...")
-                    zbytes = self._http_download_bytes(RAPTOR_ARCHIVE_ZIP_URL, timeout=180.0)
+                    zbytes = self._http_download_bytes(RAPTOR_ARCHIVE_ZIP_URL)
                     self.raptor_root.mkdir(parents=True, exist_ok=True)
                     with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
                         for info in zf.infolist():
@@ -2567,7 +2565,7 @@ class ToolProvisioner:
                 detail="Docker CLI found but daemon is not running",
             )
         self._trace(f"[*] Pulling Docker image {image_ref}...")
-        proc = _run_quiet_subprocess([docker_bin, "pull", image_ref], timeout=1200)
+        proc = _run_quiet_subprocess([docker_bin, "pull", image_ref])
         img_id = self._docker_image_id(image_ref)
         if proc.returncode == 0 or img_id:
             return ToolStatus(
@@ -2660,13 +2658,13 @@ class ToolProvisioner:
                     actions.append(f"docker_wsl_doctor_warn:{exc}")
             elif sys.platform == "darwin":
                 try:
-                    _run_quiet_subprocess(["open", "-a", "Docker"], timeout=15)
+                    _run_quiet_subprocess(["open", "-a", "Docker"])
                     actions.append("launched_docker_desktop_macos")
                 except Exception as exc:
                     actions.append(f"macos_docker_start_warn:{exc}")
             else:
                 if shutil.which("systemctl") and hasattr(os, "geteuid") and os.geteuid() == 0:
-                    proc = _run_quiet_subprocess(["systemctl", "start", "docker"], timeout=30)
+                    proc = _run_quiet_subprocess(["systemctl", "start", "docker"])
                     actions.append(f"systemctl_start_docker_rc={proc.returncode}")
 
             if self._docker_daemon_responsive():
@@ -2740,7 +2738,7 @@ class ToolProvisioner:
         fail_imgs = []
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="docker-pull") as pool:
             futs = {
-                pool.submit(_run_quiet_subprocess, [docker_bin, "pull", img_ref], timeout=900): (t_name, img_ref)
+                pool.submit(_run_quiet_subprocess, [docker_bin, "pull", img_ref]): (t_name, img_ref)
                 for t_name, img_ref in PROJECTDISCOVERY_DOCKER_IMAGES
             }
             for fut in as_completed(futs):
@@ -2835,7 +2833,7 @@ class ToolProvisioner:
             )
 
         self._trace(f"[*] Installing npm CLI {REA_NPM_PACKAGE} into {self.npm_prefix}...")
-        proc = _run_quiet_subprocess(argv, timeout=600)
+        proc = _run_quiet_subprocess(argv)
         register_process_bin_dir(self.npm_prefix / "node_modules" / ".bin")
         entry = self.find_rea_entrypoint()
         if entry and entry.get("installed"):
@@ -2879,7 +2877,7 @@ class ToolProvisioner:
             if constraint_file is not None:
                 cmd.extend(["-c", str(constraint_file)])
             cmd.extend(missing)
-            proc = _run_quiet_subprocess(cmd, timeout=600)
+            proc = _run_quiet_subprocess(cmd)
         finally:
             if constraint_file is not None:
                 try:
@@ -3000,7 +2998,7 @@ class ToolProvisioner:
                 self._trace(f"[*] Cloning {CLOUDFLARE_AUDIT_SKILL_REPO_URL} into {self.cloudflare_skill_root}...")
                 proc = _run_quiet_subprocess(
                     [git_bin, "clone", "--depth", "1", CLOUDFLARE_AUDIT_SKILL_REPO_URL, str(self.cloudflare_skill_root)],
-                    timeout=180,
+                    timeout=None,
                 )
                 cloned = proc.returncode == 0 and _is_present()
                 if not cloned:
@@ -3009,7 +3007,7 @@ class ToolProvisioner:
             if not cloned:
                 try:
                     self._trace(f"[*] Downloading Cloudflare Security Audit Skill archive...")
-                    zbytes = self._http_download_bytes(CLOUDFLARE_AUDIT_SKILL_ZIP_URL, timeout=120.0)
+                    zbytes = self._http_download_bytes(CLOUDFLARE_AUDIT_SKILL_ZIP_URL)
                     self.cloudflare_skill_root.mkdir(parents=True, exist_ok=True)
                     with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
                         for info in zf.infolist():
@@ -3061,14 +3059,14 @@ class ToolProvisioner:
                 self._trace(f"[*] Cloning {BUMBLEBEE_REPO_URL} into {self.bumblebee_root}...")
                 proc = _run_quiet_subprocess(
                     [git_bin, "clone", "--depth", "1", BUMBLEBEE_REPO_URL, str(self.bumblebee_root)],
-                    timeout=180,
+                    timeout=None,
                 )
                 cloned = proc.returncode == 0 and ti_dir.is_dir() and any(ti_dir.glob("*.json"))
                 if not cloned:
                     errors.append(f"git clone exit {proc.returncode}: {(proc.stderr or '')[:160]}")
             if not cloned:
                 try:
-                    zbytes = self._http_download_bytes(BUMBLEBEE_ZIP_URL, timeout=120.0)
+                    zbytes = self._http_download_bytes(BUMBLEBEE_ZIP_URL)
                     self.bumblebee_root.mkdir(parents=True, exist_ok=True)
                     with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
                         for info in zf.infolist():
@@ -3173,7 +3171,7 @@ class ToolProvisioner:
         for url in urls:
             try:
                 self._trace(f"[*] Downloading official elan installer from {url}...")
-                artifact_bytes = self._http_download_bytes(url, timeout=120.0)
+                artifact_bytes = self._http_download_bytes(url)
                 if artifact_bytes:
                     break
             except Exception as exc:
@@ -3240,7 +3238,7 @@ class ToolProvisioner:
                     LEAN4_PINNED_TOOLCHAIN,
                 ]
 
-            proc = _run_quiet_subprocess(cmd, timeout=600)
+            proc = _run_quiet_subprocess(cmd)
             if proc.returncode != 0:
                 init_error = (proc.stderr or proc.stdout or f"elan-init exited {proc.returncode}").strip()[-240:]
                 logger.warning("elan-init exited %s: %s", proc.returncode, init_error)
@@ -3279,15 +3277,15 @@ class ToolProvisioner:
             need_pin = not bool(tc_after.get("lean"))
             if not need_pin:
                 try:
-                    show_proc = _run_quiet_subprocess([elan_bin, "show"], timeout=30)
+                    show_proc = _run_quiet_subprocess([elan_bin, "show"])
                     show_out = show_proc.stdout or ""
                     if show_proc.returncode != 0 or LEAN4_PINNED_TOOLCHAIN not in show_out or "(default)" not in show_out:
                         need_pin = True
                 except Exception:
                     need_pin = True
             if need_pin:
-                _run_quiet_subprocess([elan_bin, "toolchain", "install", LEAN4_PINNED_TOOLCHAIN], timeout=600)
-                _run_quiet_subprocess([elan_bin, "default", LEAN4_PINNED_TOOLCHAIN], timeout=60)
+                _run_quiet_subprocess([elan_bin, "toolchain", "install", LEAN4_PINNED_TOOLCHAIN])
+                _run_quiet_subprocess([elan_bin, "default", LEAN4_PINNED_TOOLCHAIN])
 
         tc_final = discover_lean4_toolchain(self.repo_root)
         lean_final = tc_final.get("lean")
@@ -3324,7 +3322,7 @@ class ToolProvisioner:
             if constraint_file is not None:
                 cmd.extend(["-c", str(constraint_file)])
             cmd.append(f"git+{SKILLSPECTOR_REPO_URL}")
-            proc = _run_quiet_subprocess(cmd, timeout=300)
+            proc = _run_quiet_subprocess(cmd)
         finally:
             if constraint_file is not None:
                 try:
@@ -3411,7 +3409,7 @@ class ToolProvisioner:
             pt_url = "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
         try:
             self._trace(f"[*] Provisioning portable Android platform-tools (adb) from {pt_url}...")
-            raw = self._http_download_bytes(pt_url, timeout=180.0)
+            raw = self._http_download_bytes(pt_url)
             target_root = self.tools_dir / "android"
             self._safe_extract_zip_bytes(raw, target_root)
             st = self.check_tool_status("android_studio_sdk", allow_probes=False)
@@ -3433,7 +3431,7 @@ class ToolProvisioner:
         jadx_url = f"https://github.com/skylot/jadx/releases/download/v{jadx_ver}/jadx-{jadx_ver}.zip"
         try:
             self._trace(f"[*] Provisioning portable JADX v{jadx_ver} into tools/jadx/...")
-            raw = self._http_download_bytes(jadx_url, timeout=180.0)
+            raw = self._http_download_bytes(jadx_url)
             jadx_dir = self.tools_dir / "jadx"
             self._safe_extract_zip_bytes(raw, jadx_dir)
             st = self.check_tool_status("jadx", allow_probes=False)
@@ -3463,7 +3461,7 @@ class ToolProvisioner:
         for url in urls:
             try:
                 self._trace(f"[*] Provisioning portable Apktool v{apktool_ver} from {url}...")
-                raw = self._http_download_bytes(url, timeout=180.0)
+                raw = self._http_download_bytes(url)
                 if len(raw) < 1024 or not raw.startswith(b"PK"):
                     raise ValueError("Downloaded Apktool artifact is not a valid JAR archive.")
                 jar_path.write_bytes(raw)
@@ -3518,7 +3516,7 @@ class ToolProvisioner:
                     shutil.rmtree(dlh_dir, onerror=_on_rm_err)
                 zip_url = "https://github.com/roomkangali/droid-llm-hunter/archive/refs/heads/main.zip"
                 self._trace(f"[*] Provisioning roomkangali/droid-llm-hunter from {zip_url}...")
-                raw = self._http_download_bytes(zip_url, timeout=180.0)
+                raw = self._http_download_bytes(zip_url)
                 dlh_dir.mkdir(parents=True, exist_ok=True)
                 dest_resolved = dlh_dir.resolve()
                 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
@@ -3586,7 +3584,7 @@ class ToolProvisioner:
             self.tools_dir.mkdir(parents=True, exist_ok=True)
             if not bridge.find_venv_python():
                 self._trace("[*] Creating isolated Python 3.12 uv venv at tools/openpipe-art-venv/...")
-                p_venv = _run_quiet_subprocess([uv_bin, "venv", "--python", "3.12", str(venv_dir)], timeout=180)
+                p_venv = _run_quiet_subprocess([uv_bin, "venv", "--python", "3.12", str(venv_dir)])
                 if p_venv.returncode != 0:
                     raise RuntimeError(f"uv venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
 
@@ -3597,7 +3595,7 @@ class ToolProvisioner:
             tier = select_art_training_tier()
             pkg_spec = "openpipe-art[backend]" if (tier.get("local_gpu_capable") and sys.platform.startswith("linux")) else "openpipe-art"
             self._trace(f"[*] Installing `{pkg_spec}` inside isolated tools/openpipe-art-venv/...")
-            p_ins = _run_quiet_subprocess([uv_bin, "pip", "install", "--python", venv_py, pkg_spec], timeout=600)
+            p_ins = _run_quiet_subprocess([uv_bin, "pip", "install", "--python", venv_py, pkg_spec])
             if p_ins.returncode != 0:
                 raise RuntimeError(f"uv pip install {pkg_spec} failed: {(p_ins.stderr or p_ins.stdout).strip()[:240]}")
 
@@ -3661,7 +3659,6 @@ class ToolProvisioner:
             self._trace(f"[*] Cloning {FORMAL_PAPERS_REPO_URL} (--depth 1) into {fp_dir}...")
             proc = _run_quiet_subprocess(
                 [git_bin, "clone", "--depth", "1", FORMAL_PAPERS_REPO_URL, str(fp_dir)],
-                timeout=600,
             )
             has_repo = (
                 proc.returncode == 0
@@ -3698,7 +3695,6 @@ class ToolProvisioner:
                 p_fast = _run_quiet_subprocess(
                     [sys.executable, str(fast_get), "--root", str(fp_dir)],
                     cwd=fp_dir,
-                    timeout=900,
                 )
                 if p_fast.returncode == 0:
                     fetched_ok = True
@@ -3707,7 +3703,7 @@ class ToolProvisioner:
                     errors.append(f"lake_cache_fast_get exit {p_fast.returncode}: {(p_fast.stderr or p_fast.stdout)[-180:]}")
             if not fetched_ok and lake_bin is not None:
                 for sub_cmd in ([str(lake_bin), "exe", "mathlib/cache", "get"], [str(lake_bin), "exe", "cache", "get"]):
-                    p_lake = _run_quiet_subprocess(sub_cmd, cwd=fp_dir, timeout=900)
+                    p_lake = _run_quiet_subprocess(sub_cmd, cwd=fp_dir)
                     if p_lake.returncode == 0:
                         fetched_ok = True
                         cache_note = f"prebuilt_cache_{'_'.join(sub_cmd[2:])}_ok"
@@ -3921,7 +3917,7 @@ class ToolProvisioner:
                 cmd.extend(["-c", str(constraint_file)])
             cmd.extend(missing)
             self._trace(f"[*] Pin-safe pip install for {tool_id}: {', '.join(missing)}")
-            proc = _run_quiet_subprocess(cmd, timeout=600)
+            proc = _run_quiet_subprocess(cmd)
         finally:
             if constraint_file is not None:
                 try:
@@ -3957,7 +3953,7 @@ class ToolProvisioner:
         if not zap_info.get("found") and not self.is_offline_or_blocked():
             # Best-effort GitHub cross-platform portable ZAP extraction into tools/zap/
             try:
-                release = self._http_get_json("https://api.github.com/repos/zaproxy/zaproxy/releases/latest", timeout=20.0)
+                release = self._http_get_json("https://api.github.com/repos/zaproxy/zaproxy/releases/latest")
                 assets = release.get("assets") or []
                 cand = next(
                     (
@@ -3970,7 +3966,7 @@ class ToolProvisioner:
                 )
                 if cand:
                     self._trace(f"[*] Downloading portable OWASP ZAP archive: {cand['name']}...")
-                    raw = self._http_download_bytes(str(cand["browser_download_url"]), timeout=300.0)
+                    raw = self._http_download_bytes(str(cand["browser_download_url"]))
                     zap_dir = self.tools_dir / "zap"
                     self._safe_extract_zip_bytes(raw, zap_dir)
                     # Flatten single top-level ZAP_* directory if needed
@@ -4027,11 +4023,11 @@ class ToolProvisioner:
                 if not venv_py.is_file():
                     if uv_bin:
                         self._trace("[*] Creating isolated uv venv at tools/mobile-frida-venv/...")
-                        p_venv = _run_quiet_subprocess([uv_bin, "venv", "--seed", str(venv_dir)], timeout=180)
+                        p_venv = _run_quiet_subprocess([uv_bin, "venv", "--seed", str(venv_dir)])
                         if p_venv.returncode != 0:
                             raise RuntimeError(f"uv venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
                     else:
-                        p_venv = _run_quiet_subprocess([sys.executable, "-m", "venv", str(venv_dir)], timeout=180)
+                        p_venv = _run_quiet_subprocess([sys.executable, "-m", "venv", str(venv_dir)])
                         if p_venv.returncode != 0:
                             raise RuntimeError(f"python -m venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
 
@@ -4040,19 +4036,18 @@ class ToolProvisioner:
                     self._trace("[*] Installing frida-tools & objection inside tools/mobile-frida-venv/ via uv...")
                     p_ins = _run_quiet_subprocess(
                         [uv_bin, "pip", "install", "--python", str(venv_py), *pkgs],
-                        timeout=600,
                     )
                 else:
                     # Seed pip if an existing uv-created venv lacks pip
                     if not (venv_bin / f"pip{exe_s}").is_file():
-                        _run_quiet_subprocess([str(venv_py), "-m", "ensurepip", "--upgrade"], timeout=120)
+                        _run_quiet_subprocess([str(venv_py), "-m", "ensurepip", "--upgrade"])
                     constraint_file = self._build_pin_constraint_file()
                     try:
                         cmd = [str(venv_py), "-m", "pip", "install", "-q"]
                         if constraint_file is not None:
                             cmd.extend(["-c", str(constraint_file)])
                         cmd.extend(pkgs)
-                        p_ins = _run_quiet_subprocess(cmd, timeout=600)
+                        p_ins = _run_quiet_subprocess(cmd)
                     finally:
                         if constraint_file is not None:
                             try:
@@ -4084,7 +4079,7 @@ class ToolProvisioner:
             spec_name,
         )
         if st.installed and not self.is_offline_or_blocked():
-            _run_quiet_subprocess([sys.executable, "-m", "playwright", "install", "chromium"], timeout=600)
+            _run_quiet_subprocess([sys.executable, "-m", "playwright", "install", "chromium"])
         return st
 
     def ensure_api_wordlists(self) -> Path:
@@ -4203,13 +4198,13 @@ class ToolProvisioner:
                 if tool_id == "nuclei" and res.installed and res.path_or_source:
                     self._trace("[*] Updating Nuclei templates (-update-templates -silent)...")
                     try:
-                        _run_quiet_subprocess([res.path_or_source, "-update-templates", "-silent"], timeout=300)
+                        _run_quiet_subprocess([res.path_or_source, "-update-templates", "-silent"])
                     except subprocess.TimeoutExpired:
                         res.detail = f"{res.detail} (template update timed out; binary ready)"
                 elif tool_id == "trivy" and res.installed and res.path_or_source:
                     self._trace("[*] Pre-warming Trivy vulnerability DB (image --download-db-only)...")
                     try:
-                        _run_quiet_subprocess([res.path_or_source, "image", "--download-db-only", "--quiet"], timeout=300)
+                        _run_quiet_subprocess([res.path_or_source, "image", "--download-db-only", "--quiet"])
                     except subprocess.TimeoutExpired:
                         res.detail = f"{res.detail} (vuln DB download timed out; secret/misconfig native scan ready)"
             except Exception as exc:
@@ -4370,7 +4365,7 @@ class ToolProvisioner:
                     rep = repair_docker_wsl(
                         include_all_wsl=False,
                         launch_docker=True,
-                        wait_timeout_sec=45.0,
+                        wait_timeout_sec=None,
                         allow_in_tests=self.allow_in_tests,
                     )
                     docker_wsl_health = rep.to_dict()

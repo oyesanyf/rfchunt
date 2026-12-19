@@ -468,9 +468,9 @@ def _build_no_proxy_opener() -> urllib.request.OpenerDirector:
 
 def probe_ollama_models_fast(
     endpoint: str = "http://127.0.0.1:11434",
-    timeout_sec: float = 0.4,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[bool, List[str]]:
-    """Fast 400ms no-proxy probe of local Ollama `/api/tags`."""
+    """No-proxy probe of local Ollama `/api/tags`."""
     url = f"{endpoint.rstrip('/')}/api/tags"
     opener = _build_no_proxy_opener()
     req = urllib.request.Request(url, method="GET", headers={"User-Agent": "RFCHunt-CodeRepair/1.0"})
@@ -639,7 +639,7 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=15,
+                    timeout=None,
                     env=_build_scrubbed_subprocess_env(),
                     creationflags=creationflags,
                 )
@@ -745,7 +745,7 @@ def _builtin_ast_strict_type_check(source_code: str) -> Dict[str, Any]:
 
 def run_mypy_type_checker(
     source_code: str,
-    timeout_sec: int = 25,
+    timeout_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Executes strict static type checking (`mypy --strict --ignore-missing-imports` or built-in AST strict type checker)."""
     if importlib.util.find_spec("mypy") is None:
@@ -838,7 +838,7 @@ def run_mypy_type_checker(
 def run_generated_code_pytest(
     source_code: str,
     arxiv_id: str = "custom",
-    timeout_sec: int = 20,
+    timeout_sec: Optional[int] = None,
     require_tests: bool = False,
 ) -> Dict[str, Any]:
     """Executes real `python -m pytest` in an isolated temporary directory with scrubbed env."""
@@ -1188,7 +1188,7 @@ def run_property_based_fuzzing_and_benchmark(
     seed: int = 2026,
     num_trials: int = 35,
     benchmark_iterations: int = 40,
-    timeout_sec: int = 20,
+    timeout_sec: Optional[int] = None,
     require_properties: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1650,7 +1650,7 @@ def verify_python_code_native(
     code_stage: str = "synthesized",
     model_id: Optional[str] = None,
     ollama_endpoint: Optional[str] = None,
-    timeout_sec: float = 120.0,
+    timeout_sec: Optional[float] = None,
     enable_llm: bool = False,
     precomputed_det_checks: Optional[Dict[str, Any]] = None,
 ) -> CodeVerificationResult:
@@ -1717,7 +1717,7 @@ def verify_python_code_native(
             paid_handled = False
 
         if not paid_handled:
-            online, installed = probe_ollama_models_fast(endpoint=endpoint, timeout_sec=0.4)
+            online, installed = probe_ollama_models_fast(endpoint=endpoint, timeout_sec=None)
             ranked = rank_repair_and_verifier_models(installed, requested_model=model_id) if online else []
             if not online:
                 llm_audit["status"] = "ollama_offline_fallback"
@@ -1854,7 +1854,7 @@ def _invoke_ollama_json_judge(
     endpoint: str,
     model_tag: str,
     prompt: str,
-    timeout_sec: float = 120.0,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     clean_model = sanitize_model_tag(model_tag)
     is_reasoning = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
@@ -2264,7 +2264,7 @@ def request_ollama_code_patch(
     title: str,
     endpoint: str,
     model_tag: str,
-    timeout_sec: float = 120.0,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[Optional[str], str]:
     """Requests a complete repaired Python module from local Ollama."""
     clean_model = sanitize_model_tag(model_tag)
@@ -2323,7 +2323,7 @@ def auto_repair_generated_code(
     max_repair_attempts: int = 3,
     model_id: Optional[str] = None,
     ollama_endpoint: Optional[str] = None,
-    timeout_sec: float = 120.0,
+    timeout_sec: Optional[float] = None,
     enable_llm: bool = False,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> AutoRepairResult:
@@ -2391,7 +2391,7 @@ def auto_repair_generated_code(
         online = True
         repair_models = list(paid_cfg.panel_models) or [paid_cfg.primary_model]
     else:
-        online, installed = probe_ollama_models_fast(endpoint=endpoint, timeout_sec=0.4) if enable_llm else (False, [])
+        online, installed = probe_ollama_models_fast(endpoint=endpoint, timeout_sec=None) if enable_llm else (False, [])
         repair_models = rank_repair_and_verifier_models(installed, requested_model=model_id) if online else []
 
     init_passed, init_total = count_layer1_gates_passed(current_report.deterministic_checks)

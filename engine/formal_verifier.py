@@ -131,20 +131,16 @@ def discover_lean4_toolchain(repo_root: Optional[Path] = None) -> Dict[str, Opti
     }
 
 
-def _run_quiet(argv: Sequence[str], *, cwd: Optional[str] = None, timeout: int = 90) -> subprocess.CompletedProcess:
-    cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
-    return subprocess.run(
+def _run_quiet(argv: Sequence[str], *, cwd: Optional[str] = None, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    from engine.host_containment import silent_subprocess_run
+
+    return silent_subprocess_run(
         [str(a) for a in argv],
-        shell=False,
         cwd=cwd,
-        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout,
         check=False,
-        creationflags=cf,
     )
 
 
@@ -672,7 +668,7 @@ class Lean4FormalVerifier:
         lean_version: Optional[str] = None
         if allow_native and lean_bin is not None:
             try:
-                vp = _run_quiet([str(lean_bin), "--version"], timeout=15)
+                vp = _run_quiet([str(lean_bin), "--version"], timeout=None)
                 if vp.returncode == 0:
                     lean_version = (vp.stdout or "").strip().splitlines()[0]
             except Exception:
@@ -744,7 +740,7 @@ class Lean4FormalVerifier:
                         str(lf_abs),
                     ],
                     cwd=str(lf_abs.parent),
-                    timeout=90,
+                    timeout=None,
                 )
                 ok = proc.returncode == 0
                 if ok:

@@ -35,12 +35,17 @@ Full Pipeline (Single Run or Scheduled Continuous Loop):
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
+import inspect
 import json
 import os
 import random
 import re
+import select
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -48,7 +53,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,7 +73,7 @@ from engine.hackerone_porter import (
     validate_bug_hunt_url,
     validate_hackerone_url,
 )
-from engine.host_containment import silent_subprocess_run
+from engine.host_containment import silent_subprocess_popen, silent_subprocess_run
 from engine.hunt_dedup_db import HuntDedupDB
 from engine.program_eligibility_db import ProgramEligibilityDB
 
@@ -189,32 +194,286 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def probe_http_fast(url: str, timeout_sec: float = 0.4) -> bool:
-    """Strict <=400ms health probe so offline daemons never stall the hunter."""
-    eff = min(max(float(timeout_sec), 0.05), 0.4)
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=eff) as resp:
-            return 200 <= int(resp.status) < 500
-    except Exception:  # noqa: BLE001
+_ACTIVE_PAUSE_SENTINEL: Path | None = None
+_ACTIVE_STOP_CHECK: Callable[[], bool] | None = None
+
+
+def _is_pause_or_stop_requested(
+    env: Mapping[str, str] | None = None,
+    *,
+    is_paused_fn: Callable[[], bool] | None = None,
+) -> bool:
+    if is_paused_fn is not None:
+        try:
+            if is_paused_fn():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    if _ACTIVE_STOP_CHECK is not None:
+        try:
+            if _ACTIVE_STOP_CHECK():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    env_map = env if env is not None else os.environ
+    if str(env_map.get("RFCHUNT_IGNORE_PAUSE") or os.environ.get("RFCHUNT_IGNORE_PAUSE") or "").strip() == "1":
         return False
+    if _ACTIVE_PAUSE_SENTINEL is not None and _ACTIVE_PAUSE_SENTINEL.is_file():
+        return True
+    raw_sentinel = str(env_map.get("RFCHUNT_PAUSE_SENTINEL") or os.environ.get("RFCHUNT_PAUSE_SENTINEL") or "").strip()
+    if raw_sentinel and Path(raw_sentinel).is_file():
+        return True
+    raw_out = str(env_map.get("RFCHUNT_OUT_DIR") or os.environ.get("RFCHUNT_OUT_DIR") or "").strip()
+    if raw_out and (Path(raw_out) / ".pause_scheduled_hunt").is_file():
+        return True
+    return False
 
 
-def discover_ollama_models(ollama_endpoint: str, timeout_sec: float = 0.4) -> list[str]:
-    eff = min(max(float(timeout_sec), 0.05), 0.4)
-    url = f"{ollama_endpoint.rstrip('/')}/api/tags"
+def _decode_http_chunked_body(raw_body: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(raw_body)
+    while pos < n:
+        line_end = raw_body.find(b"\r\n", pos)
+        if line_end < 0:
+            break
+        size_tok = raw_body[pos:line_end].split(b";", 1)[0].strip()
+        try:
+            chunk_len = int(size_tok, 16)
+        except ValueError:
+            break
+        pos = line_end + 2
+        if chunk_len <= 0:
+            break
+        out.extend(raw_body[pos : pos + chunk_len])
+        pos += chunk_len + 2
+    return bytes(out) if out else raw_body
+
+
+def _http_get_nonblocking(
+    url: str,
+    *,
+    timeout_sec: float | None = None,
+    is_paused_fn: Callable[[], bool] | None = None,
+) -> tuple[int, bytes] | None:
+    """
+    Non-blocking HTTP/HTTPS GET using `sock.setblocking(False)` + `select.select`
+    polling pause/stop sentinels every 50ms, failing fast on immediate socket errors
+    with zero fixed step wall-clock timeout by default.
+    """
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    netloc = parsed.netloc or (f"{host}:{port}" if parsed.port else host)
+    eff_timeout = float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else None
+    deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+
     try:
-        with urllib.request.urlopen(url, timeout=eff) as resp:
-            if int(resp.status) == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                return [
-                    str(m.get("name"))
-                    for m in (data.get("models") or [])
-                    if isinstance(m, dict) and m.get("name")
-                ]
-    except Exception:  # noqa: BLE001, S110
-        pass
-    return []
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not addr_infos:
+        return None
+
+    in_progress_errnos = {
+        0,
+        errno.EINPROGRESS,
+        errno.EALREADY,
+        getattr(errno, "WSAEWOULDBLOCK", 10035),
+        getattr(errno, "WSAEINVAL", 10022),
+    }
+
+    sock: socket.socket | None = None
+    for af, socktype, proto, _canonname, sockaddr in addr_infos:
+        cand: socket.socket | None = None
+        try:
+            cand = socket.socket(af, socktype, proto)
+            cand.setblocking(False)
+            err = cand.connect_ex(sockaddr)
+            if err not in in_progress_errnos:
+                cand.close()
+                cand = None
+                continue
+            connected = err == 0
+            while not connected:
+                if _is_pause_or_stop_requested(is_paused_fn=is_paused_fn):
+                    cand.close()
+                    return None
+                if deadline is not None and time.monotonic() >= deadline:
+                    cand.close()
+                    return None
+                wait_slice = 0.05 if deadline is None else min(0.05, max(0.005, deadline - time.monotonic()))
+                _r, wlist, xlist = select.select([], [cand], [cand], wait_slice)
+                if wlist or xlist:
+                    so_err = cand.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if so_err != 0:
+                        raise OSError(so_err, os.strerror(so_err))
+                    connected = True
+            sock = cand
+            cand = None
+            break
+        except OSError:
+            if cand is not None:
+                try:
+                    cand.close()
+                except OSError:
+                    pass
+            continue
+
+    if sock is None:
+        return None
+
+    try:
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+            while True:
+                if _is_pause_or_stop_requested(is_paused_fn=is_paused_fn):
+                    return None
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                try:
+                    sock.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    select.select([sock], [], [], 0.05)
+                except ssl.SSLWantWriteError:
+                    select.select([], [sock], [], 0.05)
+
+        req_bytes = (
+            f"GET {path_q} HTTP/1.1\r\n"
+            f"Host: {netloc}\r\n"
+            "User-Agent: RFCHunt/1.0\r\n"
+            "Accept: application/json, */*\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii", errors="replace")
+        sent = 0
+        while sent < len(req_bytes):
+            if _is_pause_or_stop_requested(is_paused_fn=is_paused_fn):
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            wait_slice = 0.05 if deadline is None else min(0.05, max(0.005, deadline - time.monotonic()))
+            _r, wlist, xlist = select.select([], [sock], [sock], wait_slice)
+            if xlist:
+                return None
+            if not wlist:
+                continue
+            try:
+                n_sent = sock.send(req_bytes[sent:])
+                if n_sent <= 0:
+                    return None
+                sent += n_sent
+            except (BlockingIOError, ssl.SSLWantWriteError):
+                continue
+
+        chunks: list[bytes] = []
+        total_len = 0
+        hdr_end = -1
+        content_length: int | None = None
+        is_chunked = False
+        buf = bytearray()
+        while True:
+            if _is_pause_or_stop_requested(is_paused_fn=is_paused_fn):
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            wait_slice = 0.05 if deadline is None else min(0.05, max(0.005, deadline - time.monotonic()))
+            rlist, _w, xlist = select.select([sock], [], [sock], wait_slice)
+            if xlist:
+                break
+            if not rlist:
+                continue
+            try:
+                data = sock.recv(65536)
+            except (BlockingIOError, ssl.SSLWantReadError):
+                continue
+            except (ConnectionResetError, OSError):
+                break
+            if not data:
+                break
+            chunks.append(data)
+            buf.extend(data)
+            total_len += len(data)
+            if hdr_end < 0:
+                idx_sep = buf.find(b"\r\n\r\n")
+                if idx_sep >= 0:
+                    hdr_end = idx_sep
+                    hdr_text = bytes(buf[:hdr_end]).decode("latin-1", errors="ignore")
+                    for hline in hdr_text.splitlines()[1:]:
+                        if ":" in hline:
+                            hk, hv = hline.split(":", 1)
+                            hk_low = hk.strip().lower()
+                            if hk_low == "content-length":
+                                try:
+                                    content_length = int(hv.strip())
+                                except ValueError:
+                                    content_length = None
+                            elif hk_low == "transfer-encoding" and "chunked" in hv.lower():
+                                is_chunked = True
+            if hdr_end >= 0:
+                body_len = len(buf) - (hdr_end + 4)
+                if content_length is not None and body_len >= content_length:
+                    break
+                if is_chunked and buf.endswith(b"0\r\n\r\n"):
+                    break
+            if total_len >= 16 * 1024 * 1024:
+                break
+
+        raw_resp = bytes(buf) if buf else b"".join(chunks)
+        if not raw_resp:
+            return None
+        sep_idx = raw_resp.find(b"\r\n\r\n")
+        if sep_idx < 0:
+            return None
+        hdr_block = raw_resp[:sep_idx].decode("latin-1", errors="ignore")
+        status_line = hdr_block.splitlines()[0] if hdr_block else ""
+        parts = status_line.split()
+        if len(parts) < 2:
+            return None
+        try:
+            status_code = int(parts[1])
+        except ValueError:
+            return None
+        raw_body = raw_resp[sep_idx + 4 :]
+        if is_chunked:
+            raw_body = _decode_http_chunked_body(raw_body)
+        elif content_length is not None:
+            raw_body = raw_body[:content_length]
+        return status_code, raw_body
+    except (OSError, ssl.SSLError, ValueError):
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def probe_http_fast(url: str, timeout_sec: float | None = None) -> bool:
+    """Non-blocking HTTP health probe polling pause/stop sentinels every 50ms with zero fixed step timeout by default."""
+    res = _http_get_nonblocking(url, timeout_sec=timeout_sec)
+    return bool(res is not None and 200 <= int(res[0]) < 500)
+
+
+def discover_ollama_models(ollama_endpoint: str, timeout_sec: float | None = None) -> list[str]:
+    url = f"{ollama_endpoint.rstrip('/')}/api/tags"
+    res = _http_get_nonblocking(url, timeout_sec=timeout_sec)
+    if res is None or int(res[0]) != 200:
+        return []
+    try:
+        data = json.loads(res[1].decode("utf-8", errors="ignore"))
+        return [
+            str(m.get("name"))
+            for m in (data.get("models") or [])
+            if isinstance(m, dict) and m.get("name")
+        ]
+    except (ValueError, TypeError):
+        return []
 
 
 def validate_repo_slug(slug: str) -> str:
@@ -505,13 +764,14 @@ def run_step(
     *,
     cwd: Path,
     env: dict[str, str],
-    timeout_sec: float = 600.0,
+    timeout_sec: float | None = None,
     dry_run: bool = False,
+    is_paused_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """
-    Executes one CLI stage with `shell=False`, deterministic timeout, process-tree
-    termination on timeout (prevents orphaned `semgrep`/`git`/`lean` RAM leaks on Windows),
-    and structured telemetry.
+    Executes one CLI stage with `shell=False`, hidden console (`CREATE_NO_WINDOW` + `SW_HIDE`),
+    pause-sentinel polling every 0.25s, optional caller-supplied timeout, process-tree
+    termination on pause/timeout, and structured telemetry.
     """
     started = time.monotonic()
     if dry_run:
@@ -524,7 +784,11 @@ def run_step(
             "stdout_tail": "",
             "stderr_tail": "",
         }
-    eff_timeout = max(5.0, float(timeout_sec))
+    eff_timeout: float | None = (
+        float(timeout_sec)
+        if (timeout_sec is not None and float(timeout_sec) > 0)
+        else None
+    )
     emit_progress = str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1"
     try:
         heartbeat_sec = max(1.0, float(env.get("RFCHUNT_HEARTBEAT_SEC") or "30.0"))
@@ -540,72 +804,113 @@ def run_step(
     cmd_is_json = "--json" in cmd
     try:
         if emit_progress:
-            _emit_progress(f"-> starting {label} (timeout={int(eff_timeout)}s)")
-        win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-        proc = subprocess.Popen(
+            if eff_timeout is None:
+                _emit_progress(f"-> starting {label} (timeout=unbounded)")
+            else:
+                _emit_progress(f"-> starting {label} (timeout={int(eff_timeout)}s)")
+        proc = silent_subprocess_popen(
             list(cmd),
             cwd=str(cwd),
             env=env,
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=win_flags,
         )
-        if emit_progress:
-            out_len = [0]
-            err_len = [0]
-            last_child_log = [0.0]
+        out_len = [0]
+        err_len = [0]
+        last_child_log = [0.0]
 
-            def _drain(stream: Any, buf: deque[str], total_ref: list[int], is_err: bool) -> None:
-                if stream is None:
-                    return
-                try:
-                    for line in iter(stream.readline, ""):
-                        with buf_lock:
-                            buf.append(line)
-                            total_ref[0] += len(line)
-                            while total_ref[0] > 8192 and len(buf) > 1:
-                                dropped = buf.popleft()
-                                total_ref[0] -= len(dropped)
-                        if is_err or not cmd_is_json:
-                            stripped = line.strip()
-                            if stripped and (
-                                stripped.startswith(_CHILD_PROGRESS_PREFIXES)
-                                or "timed out" in stripped.lower()
-                            ):
-                                now_t = time.monotonic()
-                                if now_t - last_child_log[0] >= 2.0:
-                                    last_child_log[0] = now_t
-                                    _emit_progress(f"   [{label}] {stripped[:200]}")
-                except (OSError, ValueError):
-                    pass
+        def _drain(stream: Any, buf: deque[str], total_ref: list[int], is_err: bool) -> None:
+            if stream is None:
+                return
+            try:
+                for line in iter(stream.readline, ""):
+                    with buf_lock:
+                        buf.append(line)
+                        total_ref[0] += len(line)
+                        while total_ref[0] > 8192 and len(buf) > 1:
+                            dropped = buf.popleft()
+                            total_ref[0] -= len(dropped)
+                    if emit_progress and (is_err or not cmd_is_json):
+                        stripped = line.strip()
+                        if stripped and (
+                            stripped.startswith(_CHILD_PROGRESS_PREFIXES)
+                            or "timed out" in stripped.lower()
+                        ):
+                            now_t = time.monotonic()
+                            if now_t - last_child_log[0] >= 2.0:
+                                last_child_log[0] = now_t
+                                _emit_progress(f"   [{label}] {stripped[:200]}")
+            except (OSError, ValueError):
+                pass
 
-            t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf, out_len, False), daemon=True)
-            t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf, err_len, True), daemon=True)
-            t_out.start()
-            t_err.start()
-            deadline = started + eff_timeout
-            last_hb = started
-            while proc.poll() is None:
-                now_t = time.monotonic()
-                if now_t >= deadline:
-                    raise subprocess.TimeoutExpired(list(cmd), eff_timeout)
-                if now_t - last_hb >= heartbeat_sec:
-                    last_hb = now_t
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf, out_len, False), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf, err_len, True), daemon=True)
+        t_out.start()
+        t_err.start()
+        deadline: float | None = (started + eff_timeout) if eff_timeout is not None else None
+        last_hb = started
+        aborted_by_pause = False
+        while proc.poll() is None:
+            if _is_pause_or_stop_requested(env, is_paused_fn=is_paused_fn):
+                aborted_by_pause = True
+                break
+            now_t = time.monotonic()
+            if deadline is not None and now_t >= deadline:
+                raise subprocess.TimeoutExpired(list(cmd), eff_timeout)
+            if emit_progress and now_t - last_hb >= heartbeat_sec:
+                last_hb = now_t
+                if eff_timeout is None:
+                    _emit_progress(f"... {label} still running ({int(now_t - started)}s)")
+                else:
                     _emit_progress(f"... {label} still running ({int(now_t - started)}s / {int(eff_timeout)}s)")
-                time.sleep(min(0.25, max(0.02, deadline - now_t)))
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
+            sleep_for = 0.25 if deadline is None else min(0.25, max(0.02, deadline - now_t))
+            time.sleep(sleep_for)
+
+        if aborted_by_pause:
+            killed_tree = 0
+            if proc.pid:
+                try:
+                    from engine.memory_reclaimer import terminate_process_tree
+
+                    killed_tree = terminate_process_tree(proc.pid)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            for _pipe in (proc.stdout, proc.stderr):
+                if _pipe is not None:
+                    try:
+                        _pipe.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            t_out.join(timeout=0.5)
+            t_err.join(timeout=0.5)
             with buf_lock:
-                out_txt = _tail_join(out_buf, 2000)
-                err_txt = _tail_join(err_buf, 2000)
-        else:
-            out_raw, err_raw = proc.communicate(timeout=eff_timeout)
-            out_txt = (out_raw or "")[-2000:]
-            err_txt = (err_raw or "")[-2000:]
+                cap_out = _tail_join(out_buf, 2000)
+                cap_err = _tail_join(err_buf, 1600)
+            dur = round(time.monotonic() - started, 2)
+            _emit_progress(f"<- {label} paused/aborted ({dur}s, tree_killed={killed_tree})", enabled=emit_progress)
+            return {
+                "label": label,
+                "status": "paused",
+                "exit_code": 0,
+                "duration_sec": dur,
+                "command": list(cmd),
+                "stdout_tail": cap_out,
+                "stderr_tail": cap_err,
+            }
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        with buf_lock:
+            out_txt = _tail_join(out_buf, 2000)
+            err_txt = _tail_join(err_buf, 2000)
         rc = int(proc.returncode or 0)
         dur = round(time.monotonic() - started, 2)
         status = "ok" if rc == 0 else "failed"
@@ -631,26 +936,20 @@ def run_step(
                     proc.kill()
                 except Exception:  # noqa: BLE001
                     pass
-            if emit_progress:
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:  # noqa: BLE001
-                    pass
-                for _pipe in (proc.stdout, proc.stderr):
-                    if _pipe is not None:
-                        try:
-                            _pipe.close()
-                        except Exception:  # noqa: BLE001
-                            pass
-                if t_out is not None:
-                    t_out.join(timeout=0.5)
-                if t_err is not None:
-                    t_err.join(timeout=0.5)
-            else:
-                try:
-                    proc.communicate(timeout=2.0)
-                except Exception:  # noqa: BLE001
-                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            for _pipe in (proc.stdout, proc.stderr):
+                if _pipe is not None:
+                    try:
+                        _pipe.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if t_out is not None:
+                t_out.join(timeout=0.5)
+            if t_err is not None:
+                t_err.join(timeout=0.5)
         with buf_lock:
             cap_out = _tail_join(out_buf, 2000)
             cap_err = _tail_join(err_buf, 1600)
@@ -801,11 +1100,21 @@ def diff_code_fingerprints(
     return sorted(p for p in all_paths if prev.get(p) != curr.get(p))
 
 
-def compute_isolated_worker_timeout_sec(args: argparse.Namespace) -> float:
-    """Computes bounded per-cycle worker watchdog timeout scaled by max_repos and ensemble retries."""
+def compute_isolated_worker_timeout_sec(args: argparse.Namespace) -> float | None:
+    """
+    Returns None (unbounded) by default so autonomous cycle workers are never killed by
+    wall-clock deadlines. Preserves bounded watchdog scaling ONLY when explicit positive
+    `ensemble_timeout_sec` or `step_timeout_sec` overrides are provided.
+    """
+    raw_ens = getattr(args, "ensemble_timeout_sec", None)
+    raw_step = getattr(args, "step_timeout_sec", None)
+    has_ens = raw_ens is not None and float(raw_ens) > 0
+    has_step = raw_step is not None and float(raw_step) > 0
+    if not has_ens and not has_step:
+        return None
     max_repos_n = max(1, int(getattr(args, "max_repos", 2) or 2))
-    ens_t = float(getattr(args, "ensemble_timeout_sec", None) or 1800.0)
-    step_t = max(float(getattr(args, "step_timeout_sec", 600.0) or 600.0), 1200.0)
+    ens_t = float(raw_ens) if has_ens else 1800.0
+    step_t = max(float(raw_step) if has_step else 600.0, 1200.0)
     raw_retries = getattr(args, "ensemble_retries", None)
     if raw_retries is None:
         env_r = str(os.environ.get("RFCHUNT_STAGE3_ENSEMBLE_RETRIES") or "").strip()
@@ -1024,7 +1333,7 @@ def _inspect_completed_ensemble_tools(ens_out_dir: Path) -> list[str]:
 def compute_adaptive_retry_plan(
     attempt: int,
     kind: str,
-    current_timeout: float,
+    current_timeout: float | None,
     argv: Sequence[str],
     free_ram_gb: float | None = None,
     *,
@@ -1038,7 +1347,11 @@ def compute_adaptive_retry_plan(
     and never injects `--no-llm`.
     """
     next_argv = [str(a) for a in argv]
-    cur_t = max(5.0, float(current_timeout))
+    cur_t: float | None = (
+        max(5.0, float(current_timeout))
+        if (current_timeout is not None and float(current_timeout) > 0)
+        else None
+    )
 
     if attempt >= max_attempts or kind in ("ok", "fatal_cli_or_roe"):
         return {
@@ -1064,7 +1377,7 @@ def compute_adaptive_retry_plan(
             }
         base_backoff = 1.5 * (2 ** max(0, int(attempt) - 1))
         jitter = round(random.uniform(0.0, 0.35), 2)
-        next_timeout = min(300.0, float(int(cur_t * 1.25))) if kind == "timeout" else cur_t
+        next_timeout = (min(300.0, float(int(cur_t * 1.25))) if kind == "timeout" else cur_t) if cur_t is not None else None
         return {
             "should_retry": True,
             "next_attempt": attempt + 1,
@@ -1092,9 +1405,10 @@ def compute_adaptive_retry_plan(
         env_overrides["RFCHUNT_SCANNER_INNER_WORKERS"] = "1"
 
     if kind == "timeout":
-        next_timeout = float(min(3600, max(60, int(cur_t * 1.5))))
-        next_max_dur = max(60, int(next_timeout * 0.85))
-        next_argv = _set_or_replace_cli_flag(next_argv, "--max-duration", str(next_max_dur))
+        next_timeout: float | None = float(min(3600, max(60, int(cur_t * 1.5)))) if cur_t is not None else None
+        if next_timeout is not None:
+            next_max_dur = max(60, int(next_timeout * 0.85))
+            next_argv = _set_or_replace_cli_flag(next_argv, "--max-duration", str(next_max_dur))
 
         merged_disabled: list[str] = []
         existing_disabled = _get_cli_flag_value(next_argv, "--disabled-tools") or ""
@@ -1120,7 +1434,7 @@ def compute_adaptive_retry_plan(
         }
 
     if kind in ("oom_or_memory", "ollama_busy", "transient"):
-        next_timeout = float(min(3600, max(60, int(cur_t))))
+        next_timeout = float(min(3600, max(60, int(cur_t)))) if cur_t is not None else None
         backoff_sec = round(1.5 * attempt + random.uniform(0.0, 0.5), 2)
         return {
             "should_retry": True,
@@ -1173,15 +1487,15 @@ def count_repo_files_bounded(repo_dir: Path, *, limit: int = 15_001) -> int:
 def compute_stage2_fast_ooda_timeout(
     explicit_timeout_sec: float | None = None,
     *,
-    base_step_timeout_sec: float = 600.0,
+    base_step_timeout_sec: float | None = None,
     repo_dir: Path | None = None,
     file_count: int | None = None,
     env: Mapping[str, str] | None = None,
-) -> tuple[float, int]:
+) -> tuple[float | None, int]:
     """
-    Computes an adaptive `(hard_timeout_sec, soft_max_duration_sec)` pair for
-    `stage2_fast_ooda`, scaling up on mega-repositories so the OODA funnel flushes
-    cleanly at ~85% before the hard step timeout expires.
+    Returns `(None, 0)` (unbounded) by default so `stage2_fast_ooda` never hits wall-clock kills.
+    Honors explicit positive overrides when callers or tests pass `explicit_timeout_sec`,
+    `RFCHUNT_STAGE2_FAST_OODA_TIMEOUT_SEC`, or `base_step_timeout_sec`.
     """
     env_map = env if env is not None else os.environ
     if explicit_timeout_sec is not None and float(explicit_timeout_sec) > 0:
@@ -1197,6 +1511,9 @@ def compute_stage2_fast_ooda_timeout(
         except ValueError:
             pass
 
+    if base_step_timeout_sec is None or float(base_step_timeout_sec) <= 0:
+        return None, 0
+
     if file_count is not None:
         fc = max(0, int(file_count))
     elif repo_dir is not None and Path(repo_dir).is_dir():
@@ -1211,7 +1528,7 @@ def compute_stage2_fast_ooda_timeout(
     else:
         recommended = 600.0
 
-    eff = max(60.0, min(3600.0, max(recommended, float(base_step_timeout_sec or 600.0))))
+    eff = max(60.0, min(3600.0, max(recommended, float(base_step_timeout_sec))))
     soft = max(50, int(eff * 0.85))
     return eff, soft
 
@@ -1242,7 +1559,7 @@ def compute_watchlist_sort_key(
 def compute_stage3_ensemble_timeout(
     explicit_timeout_sec: float | None = None,
     *,
-    base_step_timeout_sec: float = 600.0,
+    base_step_timeout_sec: float | None = None,
     model: str | None = None,
     no_llm: bool = False,
     embedded: bool = False,
@@ -1250,11 +1567,11 @@ def compute_stage3_ensemble_timeout(
     free_ram_gb: float | None = None,
     cpu_busy_pct: float | None = None,
     env: Mapping[str, str] | None = None,
-) -> tuple[float, int]:
+) -> tuple[float | None, int]:
     """
-    Computes an adaptive `(hard_timeout_sec, soft_max_duration_sec)` pair for
-    `stage3_ensemble_audit`, scaling generously on CPU-only hosts when local LLM
-    reasoning is enabled while keeping `--model` active and flushing cleanly at ~85%.
+    Returns `(None, 0)` (unbounded) by default so `stage3_ensemble_audit` never hits
+    wall-clock kills. Honors explicit positive overrides when callers or tests pass
+    `explicit_timeout_sec`, `RFCHUNT_STAGE3_ENSEMBLE_TIMEOUT_SEC`, or `base_step_timeout_sec`.
     """
     env_map = env if env is not None else os.environ
     env_raw = str(env_map.get("RFCHUNT_STAGE3_ENSEMBLE_TIMEOUT_SEC") or "").strip()
@@ -1273,6 +1590,8 @@ def compute_stage3_ensemble_timeout(
     if env_override is not None:
         eff = max(60.0, min(3600.0, float(env_override)))
         return eff, max(50, int(eff * 0.85))
+    if base_step_timeout_sec is None or float(base_step_timeout_sec) <= 0:
+        return None, 0
 
     eff_ram = free_ram_gb
     eff_cpu = cpu_busy_pct
@@ -1311,7 +1630,7 @@ def compute_stage3_ensemble_timeout(
     else:
         recommended = 900.0
 
-    eff_timeout = max(recommended, float(base_step_timeout_sec or 600.0))
+    eff_timeout = max(recommended, float(base_step_timeout_sec))
     eff_timeout = max(600.0, min(3600.0, eff_timeout))
     soft_max_dur = max(60, int(eff_timeout * 0.85))
     return eff_timeout, soft_max_dur
@@ -1323,7 +1642,7 @@ def sync_cached_git_repo(
     *,
     label: str,
     env: dict[str, str],
-    timeout_sec: float = 120.0,
+    timeout_sec: float | None = None,
     max_attempts: int = 3,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -1370,7 +1689,11 @@ def sync_cached_git_repo(
         }
 
     retry_history: list[dict[str, Any]] = []
-    cur_timeout = float(timeout_sec)
+    cur_timeout: float | None = (
+        float(timeout_sec)
+        if (timeout_sec is not None and float(timeout_sec) > 0)
+        else None
+    )
     started_all = time.monotonic()
 
     for attempt in range(1, max(1, int(max_attempts)) + 1):
@@ -1388,7 +1711,7 @@ def sync_cached_git_repo(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=max(5.0, cur_timeout),
+                timeout=(max(5.0, cur_timeout) if cur_timeout is not None else None),
                 check=False,
             )
             rc = int(proc.returncode or 0)
@@ -1412,7 +1735,7 @@ def sync_cached_git_repo(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=30.0,
+                    timeout=cur_timeout,
                     check=False,
                 )
                 rc = int(p_rst.returncode or 0)
@@ -1430,7 +1753,7 @@ def sync_cached_git_repo(
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        timeout=15.0,
+                        timeout=cur_timeout,
                         check=False,
                     )
             except subprocess.TimeoutExpired as exc:
@@ -1502,7 +1825,7 @@ def sync_cached_git_repo(
             }
         if plan["backoff_sec"] > 0:
             time.sleep(float(plan["backoff_sec"]))
-        cur_timeout = float(plan["next_timeout_sec"])
+        cur_timeout = float(plan["next_timeout_sec"]) if plan["next_timeout_sec"] is not None else None
 
     return {
         "label": label,
@@ -1547,7 +1870,7 @@ def sync_watchlist_repo(
             repos_cache_dir,
             label=f"git_pull:{clean_slug}",
             env=env,
-            timeout_sec=120.0,
+            timeout_sec=None,
             max_attempts=3,
             dry_run=dry_run,
         )
@@ -1561,7 +1884,7 @@ def sync_watchlist_repo(
             clone_cmd,
             cwd=RFCHUNT_ROOT,
             env=git_env,
-            timeout_sec=180.0,
+            timeout_sec=None,
         )
         if res.get("status") != "ok":
             kind = classify_hunt_step_failure(
@@ -1573,7 +1896,7 @@ def sync_watchlist_repo(
             plan = compute_adaptive_retry_plan(
                 1,
                 kind,
-                180.0,
+                None,
                 clone_cmd,
                 max_attempts=3,
                 is_git_sync=True,
@@ -1584,7 +1907,7 @@ def sync_watchlist_repo(
                     "kind": kind,
                     "exit_code": int(res.get("exit_code") or 1),
                     "duration_sec": res.get("duration_sec", 0.0),
-                    "timeout_sec": 180.0,
+                    "timeout_sec": None,
                     "reason": plan["reason"],
                 }
             ]
@@ -1593,12 +1916,13 @@ def sync_watchlist_repo(
                 att += 1
                 if plan["backoff_sec"] > 0:
                     time.sleep(float(plan["backoff_sec"]))
+                next_t = float(plan["next_timeout_sec"]) if plan["next_timeout_sec"] is not None else None
                 res = run_step(
                     f"git_clone:{clean_slug}",
                     plan["next_argv"],
                     cwd=RFCHUNT_ROOT,
                     env=git_env,
-                    timeout_sec=float(plan["next_timeout_sec"]),
+                    timeout_sec=next_t,
                 )
                 if res.get("status") == "ok":
                     retry_hist.append(
@@ -1607,7 +1931,7 @@ def sync_watchlist_repo(
                             "kind": "ok",
                             "exit_code": 0,
                             "duration_sec": res.get("duration_sec", 0.0),
-                            "timeout_sec": float(plan["next_timeout_sec"]),
+                            "timeout_sec": next_t,
                             "reason": "succeeded",
                         }
                     )
@@ -1621,7 +1945,7 @@ def sync_watchlist_repo(
                 plan = compute_adaptive_retry_plan(
                     att,
                     kind,
-                    float(plan["next_timeout_sec"]),
+                    next_t,
                     plan["next_argv"],
                     max_attempts=3,
                     is_git_sync=True,
@@ -1632,7 +1956,7 @@ def sync_watchlist_repo(
                         "kind": kind,
                         "exit_code": int(res.get("exit_code") or 1),
                         "duration_sec": res.get("duration_sec", 0.0),
-                        "timeout_sec": float(plan["next_timeout_sec"]),
+                        "timeout_sec": (float(plan["next_timeout_sec"]) if plan["next_timeout_sec"] is not None else None),
                         "reason": plan["reason"],
                     }
                 )
@@ -1834,6 +2158,7 @@ def _run_stage3_poe_escalation(
     max_candidates: int | None = None,
     time_budget_sec: float | None = None,
     fresh_changed_files: Sequence[str] = (),
+    pause_sentinel: Path | str | None = None,
 ) -> dict[str, Any]:
     """Bounded offline-safe PoE escalation for HIGH/CRITICAL corroborated static leads."""
     if max_candidates is not None:
@@ -1846,15 +2171,18 @@ def _run_stage3_poe_escalation(
             parsed_mc = 10
         eff_max_candidates = max(1, min(25, parsed_mc))
 
-    if time_budget_sec is not None:
+    eff_time_budget_sec: float | None = None
+    if time_budget_sec is not None and float(time_budget_sec) > 0:
         eff_time_budget_sec = max(1.0, float(time_budget_sec))
     else:
         raw_tb = str(env.get("RFCHUNT_STAGE3_POE_BUDGET_SEC") or "").strip()
-        try:
-            parsed_tb = float(raw_tb) if raw_tb else 90.0
-        except ValueError:
-            parsed_tb = 90.0
-        eff_time_budget_sec = max(10.0, min(300.0, parsed_tb))
+        if raw_tb:
+            try:
+                parsed_tb = float(raw_tb)
+                if parsed_tb > 0:
+                    eff_time_budget_sec = max(10.0, min(300.0, parsed_tb))
+            except ValueError:
+                eff_time_budget_sec = None
 
     fresh_changed_set: set[str] = set()
     for raw_cf in fresh_changed_files or ():
@@ -1993,22 +2321,66 @@ def _run_stage3_poe_escalation(
     indexed_candidates.sort(key=lambda pair: pair[0])
     candidates = [cand for _, cand in indexed_candidates[: eff_max_candidates * 2]]
 
+    budget_str = f"budget={int(eff_time_budget_sec)}s" if eff_time_budget_sec is not None else "budget=unbounded"
     _emit_progress(
-        f"-> stage3.25 PoE escalation on {min(len(candidates), eff_max_candidates)}/{len(candidates)} candidate(s) (budget={int(eff_time_budget_sec)}s)",
+        f"-> stage3.25 PoE escalation on {min(len(candidates), eff_max_candidates)}/{len(candidates)} candidate(s) ({budget_str})",
         enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
     )
     try:
         from engine.fast_poe_escalator import escalate_candidates_fast
 
-        poe_rep = escalate_candidates_fast(
-            candidates,
-            repo_path=str(target_dir),
-            scan_profile="hackerone",
-            max_candidates=eff_max_candidates,
-            max_workers=1,
-            time_budget_sec=eff_time_budget_sec,
-            min_free_ram_gb=1.5,
-        )
+        eff_pause_sentinel: Path | None = None
+        if pause_sentinel is not None:
+            eff_pause_sentinel = Path(pause_sentinel)
+        elif str(env.get("RFCHUNT_PAUSE_SENTINEL") or "").strip():
+            eff_pause_sentinel = Path(str(env["RFCHUNT_PAUSE_SENTINEL"]).strip())
+        elif str(env.get("RFCHUNT_OUT_DIR") or "").strip():
+            eff_pause_sentinel = Path(str(env["RFCHUNT_OUT_DIR"]).strip()) / ".pause_scheduled_hunt"
+        elif _ACTIVE_PAUSE_SENTINEL is not None:
+            eff_pause_sentinel = _ACTIVE_PAUSE_SENTINEL
+
+        poe_kwargs: dict[str, Any] = {
+            "repo_path": str(target_dir),
+            "scan_profile": "hackerone",
+            "max_candidates": eff_max_candidates,
+            "max_workers": 1,
+            "time_budget_sec": eff_time_budget_sec,
+            "min_free_ram_gb": 1.5,
+        }
+        try:
+            sig = inspect.signature(escalate_candidates_fast)
+            accepts_pause = (
+                "pause_sentinel" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+            if accepts_pause and eff_pause_sentinel is not None:
+                poe_kwargs["pause_sentinel"] = eff_pause_sentinel
+        except (TypeError, ValueError):
+            pass
+
+        prev_out_env = os.environ.get("RFCHUNT_OUT_DIR")
+        prev_pause_env = os.environ.get("RFCHUNT_PAUSE_SENTINEL")
+        env_out = str(env.get("RFCHUNT_OUT_DIR") or "").strip()
+        if env_out:
+            os.environ["RFCHUNT_OUT_DIR"] = env_out
+        elif eff_pause_sentinel is not None:
+            os.environ["RFCHUNT_OUT_DIR"] = str(eff_pause_sentinel.parent)
+        if eff_pause_sentinel is not None:
+            os.environ["RFCHUNT_PAUSE_SENTINEL"] = str(eff_pause_sentinel)
+        try:
+            poe_rep = escalate_candidates_fast(
+                candidates,
+                **poe_kwargs,
+            )
+        finally:
+            if prev_out_env is None:
+                os.environ.pop("RFCHUNT_OUT_DIR", None)
+            else:
+                os.environ["RFCHUNT_OUT_DIR"] = prev_out_env
+            if prev_pause_env is None:
+                os.environ.pop("RFCHUNT_PAUSE_SENTINEL", None)
+            else:
+                os.environ["RFCHUNT_PAUSE_SENTINEL"] = prev_pause_env
         promoted: list[dict[str, Any]] = []
         for cand in candidates:
             ep = str(cand.get("epistemic_status") or "").strip().upper()
@@ -2178,6 +2550,7 @@ def open_urls_in_chrome(urls: Sequence[str], *, dry_run: bool = False) -> dict[s
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                shell=False,
                 creationflags=win_flags,
             )
             return {"status": "opened_in_chrome", "chrome_exe": chrome_exe, "opened_urls": validated}
@@ -2499,7 +2872,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 sync_cmd,
                 cwd=RFCHUNT_ROOT,
                 env=env,
-                timeout_sec=120.0,
+                timeout_sec=getattr(args, "step_timeout_sec", None),
                 dry_run=args.dry_run,
             )
         )
@@ -2526,7 +2899,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     rank_cmd,
                     cwd=RFCHUNT_ROOT,
                     env=env,
-                    timeout_sec=60.0,
+                    timeout_sec=getattr(args, "step_timeout_sec", None),
                     dry_run=True,
                 )
             )
@@ -2588,7 +2961,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 fresh_cmd,
                 cwd=RFCHUNT_ROOT,
                 env=env,
-                timeout_sec=180.0,
+                timeout_sec=getattr(args, "step_timeout_sec", None),
                 dry_run=args.dry_run,
             )
         )
@@ -2815,6 +3188,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 wl_added += 1
 
         seen_target_paths = {t_path.resolve() for _, t_path in targets_to_audit}
+        pending_clone_items: list[dict[str, Any]] = []
         for item in combined_clone_items:
             eligible, reason = check_program_eligibility(
                 item["program"],
@@ -2832,6 +3206,15 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
                 continue
+            if not args.dry_run and len(targets_to_audit) > 0:
+                pending_clone_items.append(
+                    {
+                        "program": item["program"],
+                        "repo": item["repo"],
+                        "repos_cache": repos_cache,
+                    }
+                )
+                continue
             _emit_progress(
                 f"-> syncing {item['repo']} ({item['program']})",
                 enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
@@ -2842,13 +3225,18 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 seen_target_paths.add(repo_dir.resolve())
                 target_repo_slug_by_path[str(repo_dir.resolve())] = item["repo"]
                 targets_to_audit.append((item["program"], repo_dir))
+        ctx["pending_clone_items"] = pending_clone_items
         wl_items_for_remaining = list(wl_items)
 
     if wl_items_for_remaining:
         try:
             from engine.program_eligibility_db import is_program_deprioritized
 
-            queued_slugs_low = {str(s or "").strip().lower() for s in target_repo_slug_by_path.values() if s}
+            queued_slugs_low = {str(s or "").strip().lower() for s in target_repo_slug_by_path.values() if s} | {
+                str(p.get("repo") or "").strip().lower()
+                for p in (ctx.get("pending_clone_items") or [])
+                if isinstance(p, Mapping) and p.get("repo")
+            }
             dedup_db_rem = ctx.get("dedup_db")
             force_rescan_rem = bool(getattr(args, "force_rescan", False))
             repos_cache_rem = out_root / "repos_cache"
@@ -2978,7 +3366,62 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         else min(4, max(2, (os.cpu_count() or 2) // 2))
     )
 
-    def _audit_single_target(idx: int, prog: str, target_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _prepare_target_artifacts(
+        idx: int,
+        prog: str,
+        target_dir: Path,
+        repo_slug_hint: str,
+    ) -> dict[str, Any]:
+        t_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{idx}_{prog}_{target_dir.name}")[:64]
+        t_out = cycle_dir / t_slug
+        target_bb = blackboard_db if getattr(args, "blackboard_db", None) else str(t_out / "blackboard.sqlite3")
+        ooda_should_resume = (not args.dry_run) and _blackboard_has_recoverable_intents(target_bb)
+
+        fresh_cf_map: dict[str, list[str]] = ctx.get("fresh_changed_files_by_repo") or {}
+        slug_low = (repo_slug_hint or target_dir.name.replace("__", "/")).strip().lower()
+        target_changed_files: list[str] = []
+        seen_tcf: set[str] = set()
+        target_dir_resolved = target_dir.resolve()
+        for rel_cf in fresh_cf_map.get(slug_low, []):
+            cf_norm = str(rel_cf or "").strip().replace("\\", "/")
+            while cf_norm.startswith("./"):
+                cf_norm = cf_norm[2:]
+            if not cf_norm or cf_norm in seen_tcf:
+                continue
+            try:
+                cand_p = (target_dir_resolved / cf_norm).resolve()
+                if cand_p.is_relative_to(target_dir_resolved) and cand_p.is_file():
+                    seen_tcf.add(cf_norm)
+                    target_changed_files.append(cf_norm)
+            except (OSError, ValueError):
+                continue
+
+        changed_files_path: Path | None = None
+        if target_changed_files and not args.dry_run:
+            changed_files_path = t_out / "fresh_changed_files.json"
+            changed_files_path.parent.mkdir(parents=True, exist_ok=True)
+            changed_files_path.write_text(
+                json.dumps({"repo": slug_low, "changed_files": target_changed_files}, indent=2),
+                encoding="utf-8",
+            )
+
+        return {
+            "t_slug": t_slug,
+            "t_out": t_out,
+            "target_bb": target_bb,
+            "ooda_should_resume": ooda_should_resume,
+            "target_changed_files": target_changed_files,
+            "changed_files_path": changed_files_path,
+        }
+
+    def _audit_single_target(
+        idx: int,
+        prog: str,
+        target_dir: Path,
+        *,
+        prefetched: dict[str, Any] | None = None,
+        repo_slug_override: str = "",
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         local_steps: list[dict[str, Any]] = []
         eligible, elig_reason = check_program_eligibility(
             prog,
@@ -2994,7 +3437,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 "reason": elig_reason,
             }
 
-        repo_slug_hint = target_repo_slug_by_path.get(str(target_dir.resolve()), "")
+        repo_slug_hint = repo_slug_override or target_repo_slug_by_path.get(str(target_dir.resolve()), "")
         cur_sha = ""
         cur_digest = ""
         if dedup_db is not None and not bool(getattr(args, "force_rescan", False)):
@@ -3031,34 +3474,18 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     "swarm_parallel": swarm_enabled,
                 }
 
-        t_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{idx}_{prog}_{target_dir.name}")[:64]
-        t_out = cycle_dir / t_slug
-        target_bb = blackboard_db if getattr(args, "blackboard_db", None) else str(t_out / "blackboard.sqlite3")
-        ooda_should_resume = (not args.dry_run) and _blackboard_has_recoverable_intents(target_bb)
-
-        fresh_cf_map: dict[str, list[str]] = ctx.get("fresh_changed_files_by_repo") or {}
-        slug_low = (repo_slug_hint or target_dir.name.replace("__", "/")).strip().lower()
-        target_changed_files: list[str] = []
-        seen_tcf: set[str] = set()
-        target_dir_resolved = target_dir.resolve()
-        for rel_cf in fresh_cf_map.get(slug_low, []):
-            cf_norm = str(rel_cf or "").strip().replace("\\", "/")
-            while cf_norm.startswith("./"):
-                cf_norm = cf_norm[2:]
-            if not cf_norm or cf_norm in seen_tcf:
-                continue
-            try:
-                cand_p = (target_dir_resolved / cf_norm).resolve()
-                if cand_p.is_relative_to(target_dir_resolved) and cand_p.is_file():
-                    seen_tcf.add(cf_norm)
-                    target_changed_files.append(cf_norm)
-            except (OSError, ValueError):
-                continue
+        prep = prefetched or _prepare_target_artifacts(idx, prog, target_dir, repo_slug_hint)
+        t_slug = prep["t_slug"]
+        t_out = prep["t_out"]
+        target_bb = prep["target_bb"]
+        ooda_should_resume = prep["ooda_should_resume"]
+        target_changed_files = prep["target_changed_files"]
+        changed_files_path = prep["changed_files_path"]
 
         # Stage 2: Fast 3-Stage OODA Funnel (Loop 3 + Loop 4 Auto-PoC Gate)
         ooda_timeout_sec, ooda_max_dur_sec = compute_stage2_fast_ooda_timeout(
             None,
-            base_step_timeout_sec=float(getattr(args, "step_timeout_sec", 600.0) or 600.0),
+            base_step_timeout_sec=getattr(args, "step_timeout_sec", None),
             repo_dir=target_dir,
             env=env,
         )
@@ -3080,13 +3507,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             str(t_out / "fast_ooda"),
             "--json",
         ]
-        if target_changed_files and not args.dry_run:
-            changed_files_path = t_out / "fresh_changed_files.json"
-            changed_files_path.parent.mkdir(parents=True, exist_ok=True)
-            changed_files_path.write_text(
-                json.dumps({"repo": slug_low, "changed_files": target_changed_files}, indent=2),
-                encoding="utf-8",
-            )
+        if changed_files_path is not None and not args.dry_run:
             ooda_cmd.extend(["--changed-files-file", str(changed_files_path)])
         if ooda_should_resume:
             ooda_cmd.append("--resume")
@@ -3118,7 +3539,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             sarif_path = ens_out_dir / "results.sarif"
             ens_timeout_sec, ens_max_dur_sec = compute_stage3_ensemble_timeout(
                 getattr(args, "ensemble_timeout_sec", None),
-                base_step_timeout_sec=float(getattr(args, "step_timeout_sec", 600.0) or 600.0),
+                base_step_timeout_sec=getattr(args, "step_timeout_sec", None),
                 model=args.model,
                 no_llm=bool(args.no_llm),
                 embedded=bool(args.embedded),
@@ -3141,6 +3562,8 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 "--blackboard-db",
                 target_bb,
                 "--resume",
+                "--skip-completed-blackboard",
+                "--no-stride-diagrams",
                 "--out",
                 str(ens_out_dir),
                 "--sarif-out",
@@ -3171,7 +3594,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
 
             ens_step_label = f"stage3_ensemble_audit:{t_slug}"
             cur_ens_cmd = list(ens_cmd)
-            cur_ens_timeout = float(ens_timeout_sec)
+            cur_ens_timeout: float | None = float(ens_timeout_sec) if ens_timeout_sec is not None else None
             cur_ens_env = dict(env)
             ens_retry_history: list[dict[str, Any]] = []
             cur_free_ram: float | None = None
@@ -3234,16 +3657,21 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 )
                 if not plan["should_retry"]:
                     break
+                next_t_str = (
+                    f"{int(plan['next_timeout_sec'])}s"
+                    if plan["next_timeout_sec"] is not None
+                    else "unbounded"
+                )
                 _emit_progress(
                     f"retrying {ens_step_label} attempt {plan['next_attempt']}/{max_ens_attempts} "
-                    f"(reason={plan['reason']}, timeout={int(plan['next_timeout_sec'])}s, "
+                    f"(reason={plan['reason']}, timeout={next_t_str}, "
                     f"skipped_tools={len(completed_tools)})",
                     enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
                 )
                 if plan["backoff_sec"] > 0:
                     time.sleep(float(plan["backoff_sec"]))
                 cur_ens_cmd = list(plan["next_argv"])
-                cur_ens_timeout = float(plan["next_timeout_sec"])
+                cur_ens_timeout = float(plan["next_timeout_sec"]) if plan["next_timeout_sec"] is not None else None
                 if plan["env_overrides"]:
                     cur_ens_env.update(plan["env_overrides"])
 
@@ -3271,6 +3699,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 target_dir=target_dir,
                 env=env,
                 fresh_changed_files=target_changed_files,
+                pause_sentinel=(ctx.get("pause_sentinel") or (out_root / ".pause_scheduled_hunt")),
             )
 
         # Stage 3.5: Auto-Port verified findings into QA-checked, secret/PHI-redacted HackerOne drafts
@@ -3387,7 +3816,64 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
 
         return local_steps, t_res
 
-    if swarm_enabled and len(targets_to_audit) > 1 and not args.dry_run:
+    pending_clone_items: list[dict[str, Any]] = list(ctx.get("pending_clone_items") or [])
+    work_items: list[dict[str, Any]] = [
+        {
+            "kind": "ready",
+            "program": prog,
+            "target_dir": target_dir,
+            "repo_slug": target_repo_slug_by_path.get(str(target_dir.resolve()), ""),
+        }
+        for prog, target_dir in targets_to_audit
+    ] + [
+        {
+            "kind": "pending_clone",
+            "program": item["program"],
+            "repo": item["repo"],
+            "repos_cache": item["repos_cache"],
+        }
+        for item in pending_clone_items
+    ]
+
+    def _prefetch_work_item(idx: int, item: dict[str, Any]) -> dict[str, Any]:
+        if item["kind"] == "pending_clone":
+            _emit_progress(
+                f"-> prefetching {item['repo']} ({item['program']})",
+                enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
+            )
+            repo_dir, sync_res = sync_watchlist_repo(
+                item["repo"],
+                item["repos_cache"],
+                env=env,
+                dry_run=args.dry_run,
+            )
+            if repo_dir is None:
+                return {
+                    "ok": False,
+                    "sync_res": sync_res,
+                    "program": item["program"],
+                    "repo_slug": item["repo"],
+                }
+            prep = _prepare_target_artifacts(idx, item["program"], repo_dir, item["repo"])
+            return {
+                "ok": True,
+                "sync_res": sync_res,
+                "program": item["program"],
+                "target_dir": repo_dir,
+                "repo_slug": item["repo"],
+                "prep": prep,
+            }
+        prep = _prepare_target_artifacts(idx, item["program"], item["target_dir"], item.get("repo_slug") or "")
+        return {
+            "ok": True,
+            "sync_res": None,
+            "program": item["program"],
+            "target_dir": item["target_dir"],
+            "repo_slug": item.get("repo_slug") or "",
+            "prep": prep,
+        }
+
+    if swarm_enabled and len(work_items) > 1 and not args.dry_run:
         # Pre-initialize shared SQLite WAL blackboard once before concurrent worker fan-out
         try:
             from engine.async_blackboard_runtime import SqliteBlackboard
@@ -3396,34 +3882,116 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             _pre_bb.close()
         except Exception:  # noqa: BLE001, S110
             pass
-        indexed_out: dict[int, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
-        max_w = min(eff_swarm_workers, len(targets_to_audit))
+
+        def _run_worker_item(idx: int, item: dict[str, Any]) -> tuple[dict[str, Any] | None, str, list[dict[str, Any]], dict[str, Any] | None]:
+            if item["kind"] == "pending_clone":
+                pf = _prefetch_work_item(idx, item)
+                if not pf.get("ok") or pf.get("target_dir") is None:
+                    return pf.get("sync_res"), "", [], None
+                l_steps, t_res = _audit_single_target(
+                    idx,
+                    pf["program"],
+                    pf["target_dir"],
+                    prefetched=pf.get("prep"),
+                    repo_slug_override=str(pf.get("repo_slug") or ""),
+                )
+                return pf.get("sync_res"), str(pf.get("repo_slug") or ""), l_steps, t_res
+            l_steps, t_res = _audit_single_target(idx, item["program"], item["target_dir"])
+            return None, str(item.get("repo_slug") or ""), l_steps, t_res
+
+        indexed_out: dict[int, tuple[dict[str, Any] | None, str, list[dict[str, Any]], dict[str, Any] | None]] = {}
+        max_w = min(eff_swarm_workers, len(work_items))
         with ThreadPoolExecutor(max_workers=max_w) as pool:
             futs = {
-                pool.submit(_audit_single_target, idx, prog, target_dir): idx
-                for idx, (prog, target_dir) in enumerate(targets_to_audit, start=1)
+                pool.submit(_run_worker_item, idx, item): idx
+                for idx, item in enumerate(work_items, start=1)
             }
             for fut in as_completed(futs):
                 orig_idx = futs[fut]
                 indexed_out[orig_idx] = fut.result()
+        seen_audited_paths = {t_path.resolve() for _, t_path in targets_to_audit}
         for orig_idx in sorted(indexed_out):
-            l_steps, t_res = indexed_out[orig_idx]
+            sync_res, slug_val, l_steps, t_res = indexed_out[orig_idx]
+            if sync_res is not None:
+                steps.append(sync_res)
+            if t_res is None:
+                continue
+            t_p = Path(str(t_res.get("target") or "")).resolve()
+            if work_items[orig_idx - 1]["kind"] == "pending_clone":
+                if t_p in seen_audited_paths:
+                    continue
+                seen_audited_paths.add(t_p)
+                if slug_val:
+                    target_repo_slug_by_path[str(t_p)] = slug_val
+                targets_to_audit.append((work_items[orig_idx - 1]["program"], t_p))
             steps.extend(l_steps)
             per_target_results.append(t_res)
-    else:
-        for idx, (prog, target_dir) in enumerate(targets_to_audit, start=1):
-            l_steps, t_res = _audit_single_target(idx, prog, target_dir)
-            steps.extend(l_steps)
-            per_target_results.append(t_res)
-            if cycle_reclaimer is not None and not args.dry_run and t_res.get("status") not in ("skipped_ineligible", "skipped_already_processed"):
-                try:
-                    cycle_reclaimer.reclaim_node_boundary(
-                        f"target_{idx}_{prog}",
-                        sqlite_paths=cycle_sql_paths(),
-                        dry_run=False,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+    elif work_items:
+        seen_audited_paths = {t_path.resolve() for _, t_path in targets_to_audit}
+        with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+            pending_fut = None
+            for pos, item in enumerate(work_items):
+                idx = pos + 1
+                pf: dict[str, Any] | None = pending_fut.result() if pending_fut is not None else None
+                pending_fut = None
+                if pos + 1 < len(work_items) and not args.dry_run:
+                    pending_fut = prefetch_pool.submit(_prefetch_work_item, pos + 2, work_items[pos + 1])
+
+                prep_data: dict[str, Any] | None = None
+                slug_override = str(item.get("repo_slug") or "")
+                if pf is not None:
+                    if pf.get("sync_res") is not None:
+                        steps.append(pf["sync_res"])
+                    if not pf.get("ok") or pf.get("target_dir") is None:
+                        continue
+                    t_dir = Path(pf["target_dir"])
+                    t_res_p = t_dir.resolve()
+                    slug_override = str(pf.get("repo_slug") or slug_override)
+                    if item["kind"] == "pending_clone":
+                        if t_res_p in seen_audited_paths:
+                            continue
+                        seen_audited_paths.add(t_res_p)
+                        if slug_override:
+                            target_repo_slug_by_path[str(t_res_p)] = slug_override
+                        targets_to_audit.append((item["program"], t_dir))
+                    prep_data = pf.get("prep")
+                elif item["kind"] == "pending_clone":
+                    pf_now = _prefetch_work_item(idx, item)
+                    if pf_now.get("sync_res") is not None:
+                        steps.append(pf_now["sync_res"])
+                    if not pf_now.get("ok") or pf_now.get("target_dir") is None:
+                        continue
+                    t_dir = Path(pf_now["target_dir"])
+                    t_res_p = t_dir.resolve()
+                    slug_override = str(pf_now.get("repo_slug") or "")
+                    if t_res_p in seen_audited_paths:
+                        continue
+                    seen_audited_paths.add(t_res_p)
+                    if slug_override:
+                        target_repo_slug_by_path[str(t_res_p)] = slug_override
+                    targets_to_audit.append((item["program"], t_dir))
+                    prep_data = pf_now.get("prep")
+                else:
+                    t_dir = item["target_dir"]
+
+                l_steps, t_res = _audit_single_target(
+                    idx,
+                    item["program"],
+                    t_dir,
+                    prefetched=prep_data,
+                    repo_slug_override=slug_override,
+                )
+                steps.extend(l_steps)
+                per_target_results.append(t_res)
+                if cycle_reclaimer is not None and not args.dry_run and t_res.get("status") not in ("skipped_ineligible", "skipped_already_processed"):
+                    try:
+                        cycle_reclaimer.reclaim_node_boundary(
+                            f"target_{idx}_{item['program']}",
+                            sqlite_paths=cycle_sql_paths(),
+                            dry_run=False,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
 
     ctx["_audit_single_target"] = _audit_single_target
     ctx["swarm_enabled"] = swarm_enabled
@@ -3822,7 +4390,7 @@ def _stage_lean_verify(ctx: dict[str, Any]) -> dict[str, Any]:
                 lean_cmd,
                 cwd=RFCHUNT_ROOT,
                 env=env,
-                timeout_sec=180.0,
+                timeout_sec=getattr(args, "step_timeout_sec", None),
                 dry_run=args.dry_run,
             )
         )
@@ -4398,7 +4966,7 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                 chk_cmd,
                 cwd=RFCHUNT_ROOT,
                 env=env,
-                timeout_sec=60.0,
+                timeout_sec=getattr(args, "step_timeout_sec", None),
                 dry_run=args.dry_run,
             )
         )
@@ -4635,9 +5203,22 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         try:
             sql_paths = cycle_sql_paths()
             allow_disk_prune = not args.dry_run and not getattr(args, "embedded", False)
+            want_cooldown_ollama_evict = bool(
+                getattr(args, "watch", False) or getattr(args, "single_cycle_worker", False)
+            )
+            if want_cooldown_ollama_evict:
+                try:
+                    mem_snap = cycle_reclaimer.inspect_memory(allow_in_tests=True)
+                    total_ram = float(getattr(mem_snap, "total_ram_gb", 0.0) or 0.0)
+                    free_ram = float(getattr(mem_snap, "free_ram_gb", 0.0) or 0.0)
+                    pol_tier = str(getattr(getattr(cycle_reclaimer, "policy", None), "tier", "") or "").lower()
+                    if (pol_tier == "workstation" or total_ram >= 48.0) and free_ram >= 12.0:
+                        want_cooldown_ollama_evict = False
+                except Exception:  # noqa: BLE001
+                    pass
             rep = cycle_reclaimer.reclaim(
                 reason=f"autonomous_hunt_cycle_{cycle_num}",
-                entering_cooldown=bool(getattr(args, "watch", False) or getattr(args, "single_cycle_worker", False)),
+                entering_cooldown=want_cooldown_ollama_evict,
                 sqlite_paths=sql_paths,
                 cycle_output_dir=out_root if allow_disk_prune else None,
                 repos_cache_dir=(out_root / "repos_cache") if (not getattr(args, "embedded", False)) else None,
@@ -4863,8 +5444,16 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
     `har_hunt_node` -> [`starvation_replenish_node`] -> `triage_and_verify_node` ->
     `lean_verify_node` -> `qa_and_stage_drafts_node` -> `reclaim_and_persist_node`).
     """
+    global _ACTIVE_PAUSE_SENTINEL
     cycle_started = utc_now_iso()
     out_root = Path(args.out).resolve()
+    pause_sentinel_path = out_root / ".pause_scheduled_hunt"
+    prev_active_pause_sentinel = _ACTIVE_PAUSE_SENTINEL
+    prev_out_dir_env = os.environ.get("RFCHUNT_OUT_DIR")
+    prev_pause_sentinel_env = os.environ.get("RFCHUNT_PAUSE_SENTINEL")
+    _ACTIVE_PAUSE_SENTINEL = pause_sentinel_path
+    os.environ["RFCHUNT_OUT_DIR"] = str(out_root)
+    os.environ["RFCHUNT_PAUSE_SENTINEL"] = str(pause_sentinel_path)
     cycle_id = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     cycle_dir = out_root / f"cycle_{cycle_id}_n{cycle_num}"
     if not args.dry_run:
@@ -4904,6 +5493,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         model_override=args.model,
         offline=args.embedded,
     )
+    env["RFCHUNT_OUT_DIR"] = str(out_root)
+    env["RFCHUNT_PAUSE_SENTINEL"] = str(pause_sentinel_path)
     env["RFCHUNT_PROGRESS_LOG"] = "0" if (args.json_out or args.dry_run) else "1"
     _emit_progress(
         f"=== Cycle #{cycle_num} started | modelfusion={'UP' if mf_reachable else 'OLLAMA_DIRECT'} "
@@ -4974,6 +5565,7 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "cycle_id": cycle_id,
         "cycle_started": cycle_started,
         "out_root": out_root,
+        "pause_sentinel": pause_sentinel_path,
         "cycle_dir": cycle_dir,
         "env": env,
         "mf_endpoint": mf_endpoint,
@@ -5043,6 +5635,15 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         summary_out = ctx.get("summary") or {}
         return summary_out
     finally:
+        _ACTIVE_PAUSE_SENTINEL = prev_active_pause_sentinel
+        if prev_out_dir_env is None:
+            os.environ.pop("RFCHUNT_OUT_DIR", None)
+        else:
+            os.environ["RFCHUNT_OUT_DIR"] = prev_out_dir_env
+        if prev_pause_sentinel_env is None:
+            os.environ.pop("RFCHUNT_PAUSE_SENTINEL", None)
+        else:
+            os.environ["RFCHUNT_PAUSE_SENTINEL"] = prev_pause_sentinel_env
         if dedup_db is not None:
             try:
                 close_fn = getattr(dedup_db, "close", None)
@@ -5259,12 +5860,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Automatically open every verified ready-to-submit HackerOne URL in Google Chrome for your manual Submit click.",
     )
-    p.add_argument("--step-timeout-sec", type=float, default=600.0, help="Per-stage timeout in seconds (default: 600).")
+    p.add_argument("--step-timeout-sec", type=float, default=None, help="Optional per-stage timeout in seconds (default: None / unbounded).")
     p.add_argument(
         "--ensemble-timeout-sec",
         type=float,
         default=None,
-        help="Optional explicit timeout override in seconds for stage3_ensemble_audit (default: adaptive 1800s on CPU hosts with LLM enabled, >=900s without LLM).",
+        help="Optional explicit timeout override in seconds for stage3_ensemble_audit (default: None / unbounded).",
     )
     p.add_argument(
         "--ensemble-retries",
@@ -5281,11 +5882,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _ACTIVE_PAUSE_SENTINEL, _ACTIVE_STOP_CHECK
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
 
     pause_sentinel = Path(str(args.out or "out/autonomous_hunt")) / ".pause_scheduled_hunt"
+    _ACTIVE_PAUSE_SENTINEL = pause_sentinel
     if (
         not args.dry_run
         and os.environ.get("RFCHUNT_IGNORE_PAUSE", "").strip() != "1"
@@ -5296,6 +5899,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     stop_requested = False
+    _ACTIVE_STOP_CHECK = lambda: stop_requested  # noqa: E731
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
@@ -5353,16 +5957,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     worker_cmd,
                     cwd=str(RFCHUNT_ROOT),
                     stdin=subprocess.DEVNULL,
+                    shell=False,
                     creationflags=win_flags,
                     startupinfo=win_startupinfo,
                 )
-                deadline_w = time.monotonic() + worker_timeout
+                deadline_w = (time.monotonic() + worker_timeout) if worker_timeout is not None else None
                 while worker_proc.poll() is None:
-                    if stop_requested or time.monotonic() >= deadline_w:
+                    if stop_requested or (deadline_w is not None and time.monotonic() >= deadline_w):
                         from engine.memory_reclaimer import terminate_process_tree
 
                         terminate_process_tree(worker_proc.pid)
-                        if not stop_requested:
+                        if not stop_requested and worker_timeout is not None:
                             print(
                                 f"[RFCHunt Supervisor] Cycle #{cycle_num} worker exceeded {int(worker_timeout)}s guard; process tree terminated cleanly.",
                                 file=sys.stderr,

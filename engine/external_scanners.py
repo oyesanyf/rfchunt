@@ -87,7 +87,7 @@ __all__ = [
 
 DEFAULT_SAFE_RATE_LIMIT: int = 5
 MAX_RATE_LIMIT: int = 150
-DEFAULT_TIMEOUT_SEC: float = 120.0
+DEFAULT_TIMEOUT_SEC: Optional[float] = None
 MAX_TIMEOUT_SEC: float = 1800.0
 
 DEFAULT_NUCLEI_TAGS: Tuple[str, ...] = ("tech", "misconfig", "exposure", "headers")
@@ -444,7 +444,9 @@ def _validate_rate_limit_field(rate_limit: Optional[int]) -> Optional[int]:
     return rate_limit
 
 
-def _validate_timeout_field(timeout_sec: Any) -> float:
+def _validate_timeout_field(timeout_sec: Any) -> Optional[float]:
+    if timeout_sec is None:
+        return None
     if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
         raise ValueError(f"timeout_sec must be numeric, got {timeout_sec!r}.")
     val = float(timeout_sec)
@@ -495,7 +497,7 @@ class ExternalScannerConfig:
     docker_network: Optional[str] = None
     binary_path: Optional[str] = None
     rate_limit: Optional[int] = None
-    timeout_sec: float = DEFAULT_TIMEOUT_SEC
+    timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC
     max_depth: int = 2
     crawl_duration_sec: int = 30
     js_crawl: bool = True
@@ -1894,7 +1896,7 @@ class _BaseExternalScannerAdapter:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=float(self.config.timeout_sec),
+                timeout=(float(self.config.timeout_sec) if self.config.timeout_sec is not None else None),
                 check=False,
             )
         except FileNotFoundError as exc:
@@ -1983,7 +1985,7 @@ class HttpxScannerAdapter(_BaseExternalScannerAdapter):
     ) -> List[str]:
         timeout_val = _validate_timeout_field(self.config.timeout_sec)
         threads_val = _validate_threads_field(self.config.threads)
-        req_timeout = max(1, min(30, int(timeout_val)))
+        req_timeout = max(1, min(30, int(timeout_val))) if timeout_val is not None else None
         extra_keys = _extract_extra_flag_keys(extra_flags)
         flags = [
             "-u",
@@ -1998,7 +2000,7 @@ class HttpxScannerAdapter(_BaseExternalScannerAdapter):
         ]
         if not (extra_keys & {"-rl", "-rate-limit"}):
             flags.extend(["-rl", str(rate_limit)])
-        if "-timeout" not in extra_keys:
+        if req_timeout is not None and "-timeout" not in extra_keys:
             flags.extend(["-timeout", str(req_timeout)])
         if "-retries" not in extra_keys:
             flags.extend(["-retries", "1"])
@@ -2190,7 +2192,7 @@ class KatanaScannerAdapter(_BaseExternalScannerAdapter):
         max_depth_val = _validate_max_depth(self.config.max_depth)
         crawl_dur_val = _validate_crawl_duration_sec(self.config.crawl_duration_sec)
         threads_val = _validate_threads_field(self.config.threads)
-        req_timeout = max(1, min(60, int(timeout_val)))
+        req_timeout = max(1, min(60, int(timeout_val))) if timeout_val is not None else None
         extra_keys = _extract_extra_flag_keys(extra_flags)
         flags = [
             "-u",
@@ -2205,7 +2207,7 @@ class KatanaScannerAdapter(_BaseExternalScannerAdapter):
             flags.extend(["-crawl-duration", str(crawl_dur_val)])
         if not (extra_keys & {"-rl", "-rate-limit"}):
             flags.extend(["-rl", str(rate_limit)])
-        if "-timeout" not in extra_keys:
+        if req_timeout is not None and "-timeout" not in extra_keys:
             flags.extend(["-timeout", str(req_timeout)])
         if self.config.js_crawl and not (extra_keys & {"-jc", "-js-crawl"}):
             flags.append("-jc")
@@ -2523,7 +2525,7 @@ class NucleiScannerAdapter(_BaseExternalScannerAdapter):
         severities = _normalize_nuclei_severities(self.config.nuclei_severity)
         timeout_val = _validate_timeout_field(self.config.timeout_sec)
         threads_val = _validate_threads_field(self.config.threads)
-        req_timeout = max(1, min(60, int(timeout_val)))
+        req_timeout = max(1, min(60, int(timeout_val))) if timeout_val is not None else None
 
         # Avoid duplicating -tags/-severity/-rl/-timeout/-retries if caller passed validated overrides in extra_flags.
         extra_keys = _extract_extra_flag_keys(extra_flags)
@@ -2544,7 +2546,7 @@ class NucleiScannerAdapter(_BaseExternalScannerAdapter):
             flags.extend(["-severity", ",".join(severities)])
         if not (extra_keys & {"-rl", "-rate-limit"}):
             flags.extend(["-rl", str(rate_limit)])
-        if "-timeout" not in extra_keys:
+        if req_timeout is not None and "-timeout" not in extra_keys:
             flags.extend(["-timeout", str(req_timeout)])
         if "-retries" not in extra_keys:
             flags.extend(["-retries", "1"])

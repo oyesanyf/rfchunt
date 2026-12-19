@@ -235,16 +235,16 @@ def build_step_run_tests() -> Tuple[bool, str]:
             "test_protocol_ruler.py",
             "-q",
         ]
+        from engine.host_containment import silent_subprocess_run
+
         creationflags = 0x08000000 if (sys.platform == "win32" or os.name == "nt") else 0
-        res = subprocess.run(
+        res = silent_subprocess_run(
             cmd,
             cwd=str(ROOT_DIR),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=1800,
+            timeout=None,
             creationflags=creationflags,
         )
         if res.returncode == 0:

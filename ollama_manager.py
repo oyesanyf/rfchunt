@@ -93,17 +93,14 @@ def get_total_memory_gb() -> float:
         pass
     if sys.platform == "darwin":
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 ["sysctl", "-n", "hw.memsize"],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC,
+                timeout=None,
                 check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             if proc.returncode == 0 and proc.stdout.strip().isdigit():
                 return float(int(proc.stdout.strip())) / (1024 ** 3)
@@ -183,17 +180,14 @@ def get_free_memory_gb() -> float:
 
     if sys.platform == "darwin" and not OllamaLifecycleManager._is_automated_or_offline_env():
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 ["vm_stat"],
-                shell=False,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC,
+                timeout=None,
                 check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             if proc.returncode == 0 and proc.stdout:
                 page_size = 4096
@@ -229,18 +223,14 @@ def get_free_vram_mb(*, allow_in_tests: bool = False) -> float:
         return 0.0
 
     try:
-        cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             [nvidia_smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-            shell=False,
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC,
+            timeout=None,
             check=False,
-            creationflags=cf,
         )
         if proc.returncode == 0 and proc.stdout:
             free_vals: List[float] = []
@@ -649,16 +639,23 @@ class OllamaLifecycleManager:
             proc_env.setdefault("OLLAMA_MAX_LOADED_MODELS", str(max_loaded))
             proc_env.setdefault("OLLAMA_KEEP_ALIVE", "60m")
 
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            from engine.host_containment import get_silent_subprocess_kwargs
+
+            silent_kw = get_silent_subprocess_kwargs(
+                env=proc_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            creation_flags = int(silent_kw.pop("creationflags", 0))
+            startup_info = silent_kw.pop("startupinfo", None)
+            silent_kw.pop("stdin", None)
             try:
                 subprocess.Popen(
                     [ollama_bin, "serve"],
-                    shell=False,
-                    env=proc_env,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
                     creationflags=creation_flags,
+                    startupinfo=startup_info,
+                    **silent_kw,
                 )
             except Exception as e:
                 logger.warning("Failed to start ollama serve: %s", e)
@@ -674,15 +671,29 @@ class OllamaLifecycleManager:
             return list(cached[1]) if cached else list(cls._cached_tags)
 
     @classmethod
-    def _pull_model_via_http(cls, model_name: str, endpoint: str, timeout_sec: int = 900) -> bool:
+    def _pull_model_via_http(
+        cls,
+        model_name: str,
+        endpoint: str,
+        timeout_sec: Optional[float] = None,
+    ) -> bool:
         """Pulls a model using Ollama's HTTP `/api/pull` endpoint (`shell=False`, zero CLI dependency)."""
         norm_ep = (endpoint or cls.DEFAULT_ENDPOINT).rstrip("/")
+        httpx_timeout = (
+            httpx.Timeout(float(timeout_sec), connect=10.0)
+            if (timeout_sec is not None and float(timeout_sec) > 0)
+            else httpx.Timeout(None)
+        )
         try:
-            with httpx.Client(timeout=httpx.Timeout(float(timeout_sec), connect=10.0)) as client:
+            from engine.ollama_concurrency_guard import is_pause_or_stop_requested
+
+            with httpx.Client(timeout=httpx_timeout) as client:
                 with client.stream("POST", f"{norm_ep}/api/pull", json={"name": model_name, "stream": True}) as resp:
                     if resp.status_code != 200:
                         return False
                     for line in resp.iter_lines():
+                        if is_pause_or_stop_requested():
+                            return False
                         if not line:
                             continue
                         try:
@@ -704,7 +715,7 @@ class OllamaLifecycleManager:
         cls,
         model_name: str,
         endpoint: str = DEFAULT_ENDPOINT,
-        timeout_sec: int = 900,
+        timeout_sec: Optional[float] = None,
         allow_in_tests: bool = False,
     ) -> bool:
         """
@@ -719,6 +730,9 @@ class OllamaLifecycleManager:
             return False
 
         norm_ep = (endpoint or cls.DEFAULT_ENDPOINT).rstrip("/")
+        eff_timeout: Optional[float] = (
+            float(timeout_sec) if (timeout_sec is not None and float(timeout_sec) > 0) else None
+        )
         with cls._lock:
             cached = cls._cached_by_endpoint.get(norm_ep)
             known = list(cached[1]) if cached else list(cls._cached_tags)
@@ -738,24 +752,22 @@ class OllamaLifecycleManager:
         try:
             ollama_bin = cls.find_ollama_binary()
             if ollama_bin:
-                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                 try:
-                    res = subprocess.run(
+                    from engine.host_containment import silent_subprocess_run
+
+                    res = silent_subprocess_run(
                         [ollama_bin, "pull", clean_name],
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        timeout=timeout_sec,
+                        timeout=eff_timeout,
                         check=False,
-                        creationflags=creation_flags,
                     )
                     ok = res.returncode == 0
                 except Exception as exc:
                     logger.debug("ollama CLI pull failed for %s: %s", clean_name, exc)
                     ok = False
             if not ok:
-                ok = cls._pull_model_via_http(clean_name, endpoint=norm_ep, timeout_sec=timeout_sec)
+                ok = cls._pull_model_via_http(clean_name, endpoint=norm_ep, timeout_sec=eff_timeout)
 
             if ok:
                 refreshed = cls.probe_ollama(endpoint=norm_ep, fast_timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC) or []
@@ -915,22 +927,20 @@ class OllamaLifecycleManager:
             try:
                 ollama_bin = cls.find_ollama_binary()
                 if ollama_bin:
-                    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-                    res = subprocess.run(
+                    from engine.host_containment import silent_subprocess_run
+
+                    res = silent_subprocess_run(
                         [ollama_bin, "pull", clean_name],
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        timeout=600,
+                        timeout=None,
                         check=False,
-                        creationflags=creation_flags,
                     )
                     if res.returncode == 0:
                         ok = True
                         cls.probe_ollama(endpoint=endpoint, fast_timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC)
                 if not ok:
-                    ok = cls._pull_model_via_http(clean_name, endpoint=endpoint, timeout_sec=600)
+                    ok = cls._pull_model_via_http(clean_name, endpoint=endpoint, timeout_sec=None)
                     if ok:
                         cls.probe_ollama(endpoint=endpoint, fast_timeout=HEALTH_PROBE_MAX_TIMEOUT_SEC)
                 if not ok:
@@ -992,7 +1002,7 @@ class OllamaLifecycleManager:
         cls,
         model_name: str,
         endpoint: str = DEFAULT_ENDPOINT,
-        timeout_sec: float = 5.0,
+        timeout_sec: Optional[float] = None,
         *,
         allow_in_tests: bool = False,
     ) -> bool:
@@ -1006,7 +1016,9 @@ class OllamaLifecycleManager:
         if cls._is_automated_or_offline_env(allow_in_tests=allow_in_tests):
             return False
         norm_ep = (endpoint or cls.DEFAULT_ENDPOINT).rstrip("/")
-        eff_timeout = max(0.2, min(float(timeout_sec), 30.0))
+        eff_timeout: Optional[float] = (
+            max(0.2, float(timeout_sec)) if (timeout_sec is not None and float(timeout_sec) > 0) else None
+        )
         try:
             resp = httpx.post(
                 f"{norm_ep}/api/generate",
@@ -1033,7 +1045,7 @@ class OllamaLifecycleManager:
         endpoint: str = DEFAULT_ENDPOINT,
         *,
         models: Optional[Iterable[str]] = None,
-        timeout_sec: float = 5.0,
+        timeout_sec: Optional[float] = None,
         allow_in_tests: bool = False,
     ) -> Dict[str, Any]:
         """

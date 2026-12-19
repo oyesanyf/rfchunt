@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.server
+import inspect
 import json
 import subprocess
 import sys
@@ -425,9 +426,11 @@ def test_map_scanner_to_ensemble_engine_prevents_semantic_boundary_double_count(
 
 
 def test_run_step_timeout_preserves_tails_and_build_env_without_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from scripts import autonomous_hunt as ah
+
+    assert inspect.signature(ah.run_step).parameters["timeout_sec"].default is None
 
     monkeypatch.delenv("RFCHUNT_DISABLE_FUSION", raising=False)
     monkeypatch.delenv("USE_MODEL_FUSION", raising=False)
@@ -449,6 +452,30 @@ def test_run_step_timeout_preserves_tails_and_build_env_without_model(
     env["RFCHUNT_PROGRESS_LOG"] = "1"
     env["RFCHUNT_HEARTBEAT_SEC"] = "60.0"
 
+    # 1. Default zero-timeout execution runs unbounded and reports timeout=unbounded
+    unbounded_res = ah.run_step(
+        "unit_unbounded_step",
+        [sys.executable, "-c", "print('unbounded-ok')"],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert unbounded_res["status"] == "ok"
+    assert "unbounded-ok" in unbounded_res["stdout_tail"]
+    assert "timeout=unbounded" in capsys.readouterr().out
+
+    # 2. Pause-sentinel cancellation aborts unbounded step cleanly with status='paused'
+    pause_flag = {"paused": False}
+    paused_res = ah.run_step(
+        "unit_pause_step",
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=tmp_path,
+        env=env,
+        is_paused_fn=lambda: (pause_flag.update({"paused": True}) or True) if pause_flag["paused"] else (pause_flag.update({"paused": True}) or False),
+    )
+    assert paused_res["status"] == "paused"
+    assert paused_res["exit_code"] == 0
+
+    # 3. Explicit positive timeout_sec override still enforces deadline and preserves tails
     script = (
         "import sys, time; "
         "sys.stdout.write('before-timeout-stdout\\n'); sys.stdout.flush(); "
@@ -645,6 +672,12 @@ def test_gha_llm_verifier_orchestrate_payload_and_timeout_break(monkeypatch: pyt
     from engine import gha_llm_verifier as glv
     from engine.ollama_concurrency_guard import OllamaConcurrencyGuard
 
+    # Zero-timeout defaults across gha_llm_verifier entrypoints & guard
+    assert inspect.signature(glv.verify_gha_findings_with_llm).parameters["request_timeout_sec"].default is None
+    assert inspect.signature(glv._call_ollama_chat).parameters["timeout_sec"].default is None
+    assert inspect.signature(glv._call_modelfusion_orchestrate).parameters["timeout_sec"].default is None
+    assert OllamaConcurrencyGuard().acquire_timeout_sec is None
+
     monkeypatch.setenv("RFCHUNT_DISABLE_FUSION", "1")
     monkeypatch.delenv("USE_MODEL_FUSION", raising=False)
     calls: list[tuple[str, dict]] = []
@@ -654,7 +687,7 @@ def test_gha_llm_verifier_orchestrate_payload_and_timeout_break(monkeypatch: pyt
         raise httpx.ReadTimeout("timed out")
 
     monkeypatch.setattr(httpx, "post", _fake_post)
-    guard = OllamaConcurrencyGuard()
+    guard = OllamaConcurrencyGuard(failure_threshold=2, cooldown_sec=60.0)
     res = glv._call_modelfusion_orchestrate(
         "http://127.0.0.1:5000",
         "huihui_ai/glm-4.7-flash-abliterated:latest",
@@ -670,6 +703,22 @@ def test_gha_llm_verifier_orchestrate_payload_and_timeout_break(monkeypatch: pyt
     assert calls[0][1]["format"] == "json"
     assert calls[0][1]["slash_commands"] is False
     assert calls[0][1]["think"] is False
+    # Slow inference / timeout must NOT open the circuit breaker
+    assert guard.is_circuit_open() is False
+
+    # Genuine connection / HTTP errors DO trip circuit breaker for cooldown_sec
+    def _fake_connect_err(url: str, json=None, timeout=None):  # noqa: A002
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx, "post", _fake_connect_err)
+    glv._call_modelfusion_orchestrate(
+        "http://127.0.0.1:5000",
+        "huihui_ai/glm-4.7-flash-abliterated:latest",
+        "sys-gha",
+        "user-gha",
+        guard=guard,
+    )
+    assert guard.is_circuit_open() is True
 
 
 def test_mantis_hypothesis_generator_applies_generate_json_ordering(

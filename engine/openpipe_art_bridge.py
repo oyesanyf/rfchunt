@@ -1954,7 +1954,7 @@ class OpenPipeArtBridge:
         dry_run: bool = False,
         offline: Optional[bool] = None,
         resources_override: Optional[Dict[str, Any]] = None,
-        timeout_sec: float = 3600.0,
+        timeout_sec: Optional[float] = None,
         rl_algorithm: str = "dapo",
         eps_low: float = 0.20,
         eps_high: float = 0.28,
@@ -2118,18 +2118,14 @@ class OpenPipeArtBridge:
 
         argv: List[str] = [venv_py, *planned_argv[1:]]
 
-        cf = CREATE_NO_WINDOW if os.name == "nt" else 0
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             argv,
             cwd=str(self.repo_root),
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
             timeout=timeout_sec,
-            shell=False,
-            creationflags=cf,
             check=False,
         )
         return {

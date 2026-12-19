@@ -32,6 +32,10 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from engine.host_containment import silent_subprocess_run
 GEMINI_CONFIG_DIR = Path.home() / ".gemini" / "config"
 RULES_DIR = GEMINI_CONFIG_DIR / "rules"
 LOCAL_MODELS_PATH = GEMINI_CONFIG_DIR / "local_models.json"
@@ -330,17 +334,13 @@ def install_go_tools() -> dict[str, Any]:
 
     for tool_name, pkg in GO_INSTALL_PACKAGES:
         print(f"[*] Installing {tool_name} via `{go_bin} install {pkg}`...")
-        proc = subprocess.run(
+        proc = silent_subprocess_run(
             [go_bin, "install", pkg],
             env=proc_env,
             cwd=str(REPO_ROOT),
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
             check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
         )
         if proc.returncode == 0:
             installed.append(tool_name)

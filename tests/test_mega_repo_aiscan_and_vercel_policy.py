@@ -234,9 +234,15 @@ def test_run_local_rfchunt_async_soft_budget_partial_timeout(tmp_path: Path) -> 
 
 
 def test_compute_stage2_fast_ooda_timeout_tiers_and_overrides() -> None:
-    assert compute_stage2_fast_ooda_timeout(file_count=100, env={}) == (600.0, 510)
-    assert compute_stage2_fast_ooda_timeout(file_count=6_000, env={}) == (900.0, 765)
-    assert compute_stage2_fast_ooda_timeout(file_count=16_000, env={}) == (1200.0, 1020)
+    # Default zero-timeout contract: unbounded (None, 0) regardless of file_count
+    assert compute_stage2_fast_ooda_timeout(file_count=100, env={}) == (None, 0)
+    assert compute_stage2_fast_ooda_timeout(file_count=6_000, env={}) == (None, 0)
+    assert compute_stage2_fast_ooda_timeout(file_count=16_000, env={}) == (None, 0)
+
+    # Explicit positive base_step_timeout_sec / env / positional overrides remain honored
+    assert compute_stage2_fast_ooda_timeout(file_count=100, base_step_timeout_sec=600.0, env={}) == (600.0, 510)
+    assert compute_stage2_fast_ooda_timeout(file_count=6_000, base_step_timeout_sec=600.0, env={}) == (900.0, 765)
+    assert compute_stage2_fast_ooda_timeout(file_count=16_000, base_step_timeout_sec=600.0, env={}) == (1200.0, 1020)
     assert compute_stage2_fast_ooda_timeout(
         file_count=16_000, env={"RFCHUNT_STAGE2_FAST_OODA_TIMEOUT_SEC": "750"}
     ) == (750.0, 637)

@@ -1283,11 +1283,16 @@ class MantisThreatModeler:
         if self.fusion_arbiter is not None and hasattr(self.fusion_arbiter, "arbitrate_structured_json"):
             from engine.execution_policy import sanitize_for_llm_prompt
 
+            _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
+            _llm_ranked = [
+                r for r in ranked
+                if not any(np in str(r.get("rel_path") or "").lower() for np in _noise_parts)
+            ] or ranked[:8]
             fenced_tm_payload = sanitize_for_llm_prompt(
                 json.dumps(
                     {
                         "target": os.path.basename(resolved),
-                        "top_files": [r["rel_path"] for r in ranked[:8]],
+                        "top_files": [r["rel_path"] for r in _llm_ranked[:8]],
                         "components": [c.get("name") for c in (dyn_stride.get("components") or [])[:8]],
                         "entry_points_count": len(entry_points),
                         "trust_boundaries_count": len(trust_boundaries),
@@ -1538,8 +1543,26 @@ class MantisHypothesisGenerator:
         )
 
         # ModelFusion + Abliterated refinement pass on deeper audits (skip live HTTP call when RFCHUNT_OFFLINE=1)
+        _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
+        _seen_hyp_keys: set[tuple[str, str, str]] = set()
+        _filtered_hyps = []
+        for h in results:
+            hp = str(getattr(h, "file_path", "") or "").lower()
+            if any(np in hp for np in _noise_parts):
+                continue
+            hk = (os.path.basename(hp), str(getattr(h, "rule_id", "") or "").lower(), str(getattr(h, "sink", "") or "").lower())
+            try:
+                conf_v = float(getattr(h, "confidence", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                conf_v = 1.0
+            sev_u = str(getattr(h, "severity", "") or "").upper()
+            if (sev_u in ("LOW", "INFO") or conf_v < 0.45) and hk in _seen_hyp_keys:
+                continue
+            _seen_hyp_keys.add(hk)
+            _filtered_hyps.append(h)
+
         if (
-            results
+            _filtered_hyps
             and profile["use_fusion_confirmation"]
             and os.environ.get("RFCHUNT_OFFLINE") != "1"
             and self.model_adapter is not None
@@ -1556,7 +1579,7 @@ class MantisHypothesisGenerator:
                     "line": h.line_number,
                     "sink": h.sink,
                 }
-                for h in results[:10]
+                for h in _filtered_hyps[:10]
             ]
             fenced_sample = sanitize_for_llm_prompt(
                 json.dumps(sample),
@@ -2133,9 +2156,15 @@ class MantisZeroDaySynthesizer:
         ]
 
         raw_rfs = tm_dict.get("risk_ranked_files")
+        _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
         top_files = [
             str(f.get("rel_path") if isinstance(f, dict) else f)
             for f in (raw_rfs if isinstance(raw_rfs, list) else [])
+            if not any(np in str(f.get("rel_path") if isinstance(f, dict) else f).lower() for np in _noise_parts)
+        ]
+        filtered_findings = [
+            fn for fn in (findings or [])
+            if not any(np in str(getattr(fn, "file_path", "") or "").lower() for np in _noise_parts)
         ]
 
         prompt_payload = {
@@ -2144,7 +2173,7 @@ class MantisZeroDaySynthesizer:
             "entry_points": entry_points,
             "trust_boundaries": boundaries,
             "data_flows": flows,
-            "existing_findings_count": len(findings),
+            "existing_findings_count": len(filtered_findings),
         }
 
         from engine.execution_policy import sanitize_for_llm_prompt
@@ -3038,16 +3067,17 @@ print(json.dumps({{"canary_reached_sink": bool(canary_hits), "hits": canary_hits
                 harness_file = os.path.join(tmpdir, "canary_harness.py")
                 with open(harness_file, "w", encoding="utf-8") as f:
                     f.write(harness_code)
-                proc = subprocess.run(
+                from engine.host_containment import silent_subprocess_run
+
+                proc = silent_subprocess_run(
                     [sys.executable, "-I", "-S", harness_file],
                     cwd=tmpdir,
-                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=5,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+                    timeout=None,
+                    check=False,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     last_line = proc.stdout.strip().splitlines()[-1]
@@ -3208,7 +3238,9 @@ class MantisPatchEngine:
         verified = self._verify_neutralized(patched_full, hypothesis, repro_engine)
 
         notes = "Patch passed ast.parse and neutralization re-verification." if verified else "Patch compiles, residual manual review recommended."
-        if verified and self.fusion_arbiter is not None and hasattr(self.fusion_arbiter, "arbitrate_structured_json"):
+        _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
+        _is_noise_patch = any(np in str(getattr(hypothesis, "file_path", "") or "").lower() for np in _noise_parts)
+        if verified and not _is_noise_patch and self.fusion_arbiter is not None and hasattr(self.fusion_arbiter, "arbitrate_structured_json"):
             from engine.execution_policy import sanitize_for_llm_prompt
 
             fenced_patch_payload = sanitize_for_llm_prompt(
@@ -4549,7 +4581,7 @@ def run_unified_all_scans(
     preflight_prompt: str = "",
     preflight_skills_dirs: Optional[Sequence[str]] = None,
     preflight_include_home_skills: Optional[bool] = None,
-    preflight_timeout: float = 15.0,
+    preflight_timeout: Optional[float] = None,
     enable_ensemble: bool = True,
     ensemble_tools: Optional[Sequence[str]] = None,
     ensemble_disabled_tools: Optional[Sequence[str]] = None,
@@ -4594,6 +4626,7 @@ def run_unified_all_scans(
     strix_mode: str = "quick",
     max_duration_sec: Optional[float] = None,
     auto_route_heavy_local: bool = False,
+    render_stride_diagrams: bool = True,
 ) -> Dict[str, Any]:
     """
     Execute ALL integrated RFCHunt security scanners against `--repo`, `--path`, or remote `--host` in one pass,
@@ -5147,7 +5180,7 @@ def run_unified_all_scans(
                     ),
                     extra_skills_dirs=preflight_skills_dirs,
                     output_dir=str(out_dir),
-                    timeout_sec=float(preflight_timeout or 15.0),
+                    timeout_sec=float(preflight_timeout) if preflight_timeout is not None else None,
                     dry_run=False,
                 )
                 pf_plan = preflight_res.get("recommended_scanner_plan") or {}
@@ -5381,7 +5414,11 @@ def run_unified_all_scans(
             try:
                 from engine.ensemble_orchestrator import EnsembleOrchestrator
 
-                orch = EnsembleOrchestrator(reports_dir=str(out_dir), on_trace=effective_trace)
+                orch = EnsembleOrchestrator(
+                    reports_dir=str(out_dir),
+                    on_trace=effective_trace,
+                    render_stride_diagrams=bool(render_stride_diagrams),
+                )
                 # Avoid duplicating engines already run by --all's dedicated lanes unless explicitly requested
                 eff_disabled = set(ensemble_disabled_tools or ())
                 req_low = {str(t).strip().lower() for t in (ensemble_tools or ())}
@@ -5581,9 +5618,9 @@ def run_unified_all_scans(
                 docker_ok = bool(status.get("docker_image_present") or status.get("docker_ready"))
                 if repo_ok:
                     raptor_mode_eff = "all" if docker_ok else "scan"
-                    raptor_timeout = 1800
+                    raptor_timeout: Optional[int] = None
                     if _unified_deadline is not None:
-                        raptor_timeout = max(30, min(1800, int(_unified_deadline - time.monotonic())))
+                        raptor_timeout = max(30, int(_unified_deadline - time.monotonic()))
                     res = raptor.run_scan(
                         target_path=scan_root,
                         mode=raptor_mode_eff,
@@ -5606,7 +5643,7 @@ def run_unified_all_scans(
             and (not in_test_env or is_explicit_loopback_host(clean_host))
             and str(approval_mode or "policy").strip().lower() != "deny"
         )
-        net_timeout = 0.2 if offline_or_ci else 3.5
+        net_timeout: Optional[float] = None
 
         def _run_raptor_remote_task() -> Dict[str, Any]:
             try:
@@ -5627,7 +5664,7 @@ def run_unified_all_scans(
                     host=clean_host or "",
                     port=resolved_port,
                     use_tls=resolved_tls,
-                    timeout_sec=(5 if in_test_env else 600),
+                    timeout_sec=None,
                     authorized=authorized,
                 )
             except Exception as exc:
@@ -6043,27 +6080,41 @@ def run_unified_all_scans(
                             return {**default_res, "status": f"error:{exc}", "lane": lane_name}
                     return {**default_res, "status": "budget_exhausted_partial", "lane": lane_name}
 
+            _disabled_set = {
+                str(t).strip().lower()
+                for t in (ensemble_disabled_tools or ())
+                if str(t).strip()
+            }
             if has_local and local_target_path:
-                fut_mantis = _submit_ctx(_run_mantis_task, local_target_path)
-                fut_aiscan = _submit_ctx(_run_aiscan_task, local_target_path)
-                fut_raptor_local = _submit_ctx(_run_raptor_local_task, local_target_path, candidate_files)
-                if enable_verification_inversion:
+                if "mantis" not in _disabled_set:
+                    fut_mantis = _submit_ctx(_run_mantis_task, local_target_path)
+                else:
+                    mantis_res["status"] = "skipped_blackboard_cached"
+                if "aiscan" not in _disabled_set:
+                    fut_aiscan = _submit_ctx(_run_aiscan_task, local_target_path)
+                else:
+                    aiscan_res["status"] = "skipped_blackboard_cached"
+                if "raptor" not in _disabled_set:
+                    fut_raptor_local = _submit_ctx(_run_raptor_local_task, local_target_path, candidate_files)
+                else:
+                    raptor_res["status"] = "skipped_blackboard_cached"
+                if enable_verification_inversion and "verification_inversion" not in _disabled_set:
                     fut_verif_inv = _submit_ctx(_run_verification_inversion_task, local_target_path)
-                if enable_arxiv_detect:
+                if enable_arxiv_detect and "arxiv_detect" not in _disabled_set:
                     fut_arxiv_detect = _submit_ctx(_run_arxiv_detect_task, local_target_path)
-                if enable_last30days_skills:
+                if enable_last30days_skills and "last30days_skills" not in _disabled_set:
                     fut_last30days = _submit_ctx(_run_last30days_skills_task, local_target_path)
-                if enable_phi_scan:
+                if enable_phi_scan and "phi" not in _disabled_set:
                     fut_phi = _submit_ctx(_run_phi_local_task, local_target_path)
-                if enable_pe_audit:
+                if enable_pe_audit and "pe_dotnet" not in _disabled_set:
                     fut_pe_dotnet = _submit_ctx(_run_pe_dotnet_task, local_target_path)
                 if enable_ensemble:
                     fut_ensemble = _submit_ctx(_run_ensemble_local_task, local_target_path)
-            if enable_droid_llm_hunter is not False and (has_local or apk_path or android_package or enable_droid_llm_hunter is True):
+            if enable_droid_llm_hunter is not False and "droid_llm_hunter" not in _disabled_set and (has_local or apk_path or android_package or enable_droid_llm_hunter is True):
                 fut_dlh = _submit_ctx(_run_droid_llm_hunter_task, local_target_path if has_local else None)
-            if enable_pqc_cbom and (has_local or has_remote):
+            if enable_pqc_cbom and "pqc_cbom" not in _disabled_set and (has_local or has_remote):
                 fut_pqc_cbom = _submit_ctx(_run_pqc_cbom_task, local_target_path if has_local else None)
-            if enable_rea and rea_local_root:
+            if enable_rea and rea_local_root and "rea" not in _disabled_set:
                 fut_rea = _submit_ctx(_run_rea_local_task, rea_local_root)
             if has_remote and clean_host:
                 fut_raptor_remote = _submit_ctx(_run_raptor_remote_task)
@@ -6152,12 +6203,28 @@ def run_unified_all_scans(
                                 ("graphql_openapi_authz", "graphql_openapi_authz"),
                                 ("phi_three_engine", "phi_three_engine"),
                                 ("formal_z3", "z3_formal"),
+                                ("js_bundle_delta", "js_bundle"),
+                                ("web_llm", "web_llm+atlas_stix"),
+                                ("mobile_mobsf", "mobile_mobsf"),
+                                ("api_jwt_sdjwt", "api_jwt_sdjwt"),
+                                ("ai_infra_guard", "ai_infra_guard"),
+                                ("parity_auditor", "parity_auditor"),
+                                ("physics_code_field", "physics_code_field"),
+                                ("zizmor", "zizmor"),
+                                ("actionlint", "actionlint"),
+                                ("gha_agent", "gha_agent"),
+                                ("formal_lean4", "formal_lean4"),
+                                ("stride_threat_model", "stride_threat_model"),
                             ):
                                 _st_str = str((_ens_sc.get(_ek) or {}).get("status") or "")
                                 if _st_str.startswith(("executed_", "completed")):
                                     _skip_exh.add(_exh_k)
 
-                        _exh_orch = EnsembleOrchestrator(reports_dir=str(out_dir), embedded=True)
+                        _exh_orch = EnsembleOrchestrator(
+                            reports_dir=str(out_dir),
+                            embedded=True,
+                            render_stride_diagrams=bool(render_stride_diagrams),
+                        )
                         _exh_findings, _exh_tele = _exh_orch.run_exhaustive_local_engines(
                             _exh_target_p,
                             refresh_stix=False,
@@ -6434,7 +6501,7 @@ def run_unified_all_scans(
                         # Auto-enable safe non-destructive live verification only when target port is reachable
                         import socket as _sock
                         try:
-                            with _sock.create_connection((clean_host, int(resolved_port)), timeout=1.0):
+                            with _sock.create_connection((clean_host, int(resolved_port)), timeout=net_timeout):
                                 _enable_live = True
                         except OSError:
                             _enable_live = False
@@ -6608,7 +6675,7 @@ def run_unified_all_scans(
                                 proxy=embedded_mitm.proxy_url,
                                 verify=embedded_mitm.ca_cert_path if resolved_tls else True,
                                 trust_env=False,
-                                timeout=min(10.0, max(2.0, net_timeout)),
+                                timeout=net_timeout,
                                 follow_redirects=False,
                             ) as p_client:
                                 root_resp = p_client.get(f"{base_p_url}/")
@@ -6630,7 +6697,7 @@ def run_unified_all_scans(
                                 "GET",
                                 f"{base_p_url}/",
                                 authorized=bool(authorized or _is_loopback_target),
-                                timeout=min(10.0, max(2.0, net_timeout)),
+                                timeout=net_timeout,
                             )
                             if r_root and r_root.decoded_response_text():
                                 import re as _re
@@ -6645,7 +6712,7 @@ def run_unified_all_scans(
                                             "GET",
                                             f"{base_p_url}{ep_p}",
                                             authorized=bool(authorized or _is_loopback_target),
-                                            timeout=min(10.0, max(2.0, net_timeout)),
+                                            timeout=net_timeout,
                                         )
                                     except Exception:
                                         pass

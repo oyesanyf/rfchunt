@@ -1185,7 +1185,7 @@ class ReaIntegrator:
         scripts_fetched = 0
         try:
             self.noise_governor.acquire_slot(clean_host)
-            root_ex = session.send_and_capture("GET", base_url, authorized=eff_authorized, timeout=8.0)
+            root_ex = session.send_and_capture("GET", base_url, authorized=eff_authorized, timeout=None)
             root_bytes = root_ex.decoded_response_bytes()
             if root_ex.status_code <= 0 or not root_bytes:
                 unknowns.append(f"Root page {base_url} returned status {root_ex.status_code} with empty body.")
@@ -1237,7 +1237,7 @@ class ReaIntegrator:
                 seen_script_urls.add(resolved_url)
 
                 self.noise_governor.acquire_slot(clean_host)
-                js_ex = session.send_and_capture("GET", resolved_url, authorized=eff_authorized, timeout=8.0)
+                js_ex = session.send_and_capture("GET", resolved_url, authorized=eff_authorized, timeout=None)
                 if js_ex.status_code != 200:
                     continue
                 js_body = js_ex.decoded_response_bytes()
@@ -1271,7 +1271,7 @@ class ReaIntegrator:
         self,
         target: str,
         command: str = "analyze-javascript-application",
-        timeout_sec: int = 60,
+        timeout_sec: Optional[int] = None,
         *,
         auto_install: bool = True,
     ) -> Dict[str, Any]:

@@ -29,6 +29,11 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from engine.host_containment import silent_subprocess_run
+
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _COUNT_RX = re.compile(r"(\d+)\s+(passed|failed|skipped|errors?|xfailed|xpassed)\b", re.IGNORECASE)
@@ -125,7 +130,7 @@ def run_regression_batches(
     allow_low_ram: bool = False,
     match_substr: str = "",
     pytest_k: str = "",
-    timeout_per_batch: float = 300.0,
+    timeout_per_batch: float | None = None,
     dry_run: bool = False,
     stop_on_fail: bool = False,
     python_exe: str | None = None,
@@ -202,19 +207,19 @@ def run_regression_batches(
             cmd.extend(["-k", pytest_k.strip()])
 
         t0 = time.monotonic()
+        eff_batch_timeout = (
+            max(10.0, float(timeout_per_batch))
+            if timeout_per_batch is not None and float(timeout_per_batch) > 0
+            else None
+        )
         try:
-            proc = subprocess.run(
+            proc = silent_subprocess_run(
                 cmd,
                 cwd=str(eff_cwd),
                 env=env,
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=max(10.0, float(timeout_per_batch)),
-                shell=False,
-                creationflags=CREATE_NO_WINDOW,
+                timeout=eff_batch_timeout,
                 check=False,
             )
             dur = round(time.monotonic() - t0, 2)
@@ -323,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-low-ram", action="store_true", default=False, help="Continue with warning if Free RAM is below threshold.")
     p.add_argument("--match", default="", help="Optional substring filter on test filenames.")
     p.add_argument("-k", dest="pytest_k", default="", help="Optional pytest -k expression.")
-    p.add_argument("--timeout-per-batch", type=float, default=300.0, help="Per-batch timeout in seconds (default: 300).")
+    p.add_argument("--timeout-per-batch", type=float, default=None, help="Optional per-batch timeout in seconds (default: None / unbounded).")
     p.add_argument("--report-out", default="", help="Optional path to write JSON regression report.")
     p.add_argument("--dry-run", action="store_true", default=False, help="List planned batches with zero execution or disk writes.")
     p.add_argument("--stop-on-fail", action="store_true", default=False, help="Stop after the first failing batch.")

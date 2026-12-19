@@ -17,6 +17,7 @@ import httpx
 
 from engine.ollama_concurrency_guard import (
     get_shared_ollama_guard,
+    is_pause_or_stop_requested,
     is_vision_only_model,
     should_disable_thinking_for_json,
 )
@@ -325,9 +326,9 @@ class ModelFusionAdapter:
                 parsed_to = float(timeout_env_raw)
                 self.timeout: Optional[float] = parsed_to if parsed_to > 0.0 else None
             except ValueError:
-                self.timeout = _resolve_default_ollama_timeout()
+                self.timeout = None
         else:
-            self.timeout = _resolve_default_ollama_timeout()
+            self.timeout = None
 
         self.paid_config: PaidModelConfig = load_paid_model_config(
             env_local_path=env_local_path,
@@ -394,7 +395,8 @@ class ModelFusionAdapter:
             self.backend_mode = "hybrid"
             self.using_ollama = True
             self.paid_client = PaidModelClient(self.paid_config, timeout=self.timeout)
-            self.ollama_client = httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0))
+            httpx_timeout = httpx.Timeout(self.timeout, connect=10.0) if self.timeout is not None else httpx.Timeout(None)
+            self.ollama_client = httpx.Client(timeout=httpx_timeout)
             self.client = self.ollama_client
             local_tags = self._fetch_available_tags()
             panel = list(
@@ -431,7 +433,8 @@ class ModelFusionAdapter:
             )
 
         self.active_model = self._resolve_model(self.preferred_model)
-        self.client = httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0))
+        httpx_timeout = httpx.Timeout(self.timeout, connect=10.0) if self.timeout is not None else httpx.Timeout(None)
+        self.client = httpx.Client(timeout=httpx_timeout)
         if self.use_modelfusion_server and not force_ollama:
             self.modelfusion_server_ready = self._probe_modelfusion_server()
             if self.modelfusion_server_ready:
@@ -504,8 +507,19 @@ class ModelFusionAdapter:
         }
 
         guard = get_shared_ollama_guard()
-        if guard.is_circuit_open():
+        if guard.is_circuit_open() or is_pause_or_stop_requested():
             return []
+
+        client_is_mocked = (
+            not isinstance(self.client, httpx.Client)
+            or "mock" in type(self.client).__name__.lower()
+            or "mock" in type(getattr(self.client, "post", None)).__name__.lower()
+        )
+        use_stream = not client_is_mocked and callable(getattr(self.client, "stream", None))
+        if use_stream:
+            payload_orchestrate["stream"] = True
+            payload_openai["stream"] = True
+        httpx_timeout = httpx.Timeout(self.timeout, connect=5.0) if self.timeout is not None else httpx.Timeout(None)
 
         raw_text = ""
         with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
@@ -516,45 +530,74 @@ class ModelFusionAdapter:
                 ("/api/orchestrate", payload_orchestrate),
                 ("/v1/chat/completions", payload_openai),
             ):
-                try:
-                    resp = self.client.post(
-                        f"{self.modelfusion_endpoint}{path}",
-                        json=body,
-                        timeout=httpx.Timeout(self.timeout, connect=5.0),
-                    )
-                except Exception as exc:
-                    logger.debug("[ModelFusion] HTTP %s failed: %s", path, exc)
-                    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-                        guard.record_failure(is_oom=False)
-                        break
-                    continue
-                if resp.status_code == 404:
-                    continue
-                if resp.status_code >= 500:
-                    guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
-                    continue
-                if resp.status_code == 200:
-                    guard.record_success()
+                if is_pause_or_stop_requested():
+                    return []
+                if use_stream:
                     try:
-                        data = resp.json()
-                    except Exception:
-                        raw_text = (resp.text or "").strip()
+                        with self.client.stream(
+                            "POST",
+                            f"{self.modelfusion_endpoint}{path}",
+                            json=body,
+                            timeout=httpx_timeout,
+                        ) as resp:
+                            if resp.status_code == 404:
+                                continue
+                            if resp.status_code >= 500:
+                                body_txt = resp.read().decode("utf-8", errors="replace")
+                                guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, body_txt))
+                                continue
+                            if resp.status_code == 200:
+                                guard.record_success()
+                                raw_text = self._read_streaming_lines(resp)
+                                if raw_text is None:
+                                    return []
+                                break
+                    except Exception as exc:
+                        logger.debug("[ModelFusion] HTTP stream %s failed: %s", path, exc)
+                        if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                            break
+                        guard.record_failure(is_oom=False)
+                        continue
+                else:
+                    try:
+                        resp = self.client.post(
+                            f"{self.modelfusion_endpoint}{path}",
+                            json=body,
+                            timeout=httpx_timeout,
+                        )
+                    except Exception as exc:
+                        logger.debug("[ModelFusion] HTTP %s failed: %s", path, exc)
+                        if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                            break
+                        guard.record_failure(is_oom=False)
+                        continue
+                    if resp.status_code == 404:
+                        continue
+                    if resp.status_code >= 500:
+                        guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
+                        continue
+                    if resp.status_code == 200:
+                        guard.record_success()
+                        try:
+                            data = resp.json()
+                        except Exception:
+                            raw_text = (resp.text or "").strip()
+                            break
+                        if isinstance(data, dict):
+                            raw_text = str(
+                                data.get("content")
+                                or data.get("response")
+                                or data.get("result")
+                                or data.get("answer")
+                                or ((data.get("message") or {}).get("content") if isinstance(data.get("message"), dict) else "")
+                                or (
+                                    (((data.get("choices") or [{}])[0].get("message") or {}).get("content"))
+                                    if isinstance(data.get("choices"), list) and data.get("choices")
+                                    else ""
+                                )
+                                or ""
+                            ).strip()
                         break
-                    if isinstance(data, dict):
-                        raw_text = str(
-                            data.get("content")
-                            or data.get("response")
-                            or data.get("result")
-                            or data.get("answer")
-                            or ((data.get("message") or {}).get("content") if isinstance(data.get("message"), dict) else "")
-                            or (
-                                (((data.get("choices") or [{}])[0].get("message") or {}).get("content"))
-                                if isinstance(data.get("choices"), list) and data.get("choices")
-                                else ""
-                            )
-                            or ""
-                        ).strip()
-                    break
 
         if not raw_text:
             return []
@@ -646,13 +689,15 @@ class ModelFusionAdapter:
                             kb = int(line.split()[1])
                             return kb / (1024 ** 2)
             elif sys.platform == "darwin":
-                out = subprocess.check_output(
+                from engine.host_containment import silent_subprocess_run
+
+                out = silent_subprocess_run(
                     ["vm_stat"],
-                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
                     text=True,
-                    timeout=2,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
-                )
+                    timeout=None,
+                    check=True,
+                ).stdout
                 page_size = 4096
                 m_ps = re.search(r"page size of (\d+) bytes", out)
                 if m_ps:
@@ -1023,6 +1068,53 @@ class ModelFusionAdapter:
                     all_probes.append(p)
         return all_probes
 
+    @staticmethod
+    def _read_streaming_lines(resp: httpx.Response) -> Optional[str]:
+        chunks: List[str] = []
+        raw_lines: List[str] = []
+        for raw_line in resp.iter_lines():
+            if is_pause_or_stop_requested():
+                return None
+            if not raw_line:
+                continue
+            line_s = raw_line.strip()
+            raw_lines.append(line_s)
+            if line_s.startswith("data:"):
+                line_s = line_s[5:].strip()
+            if not line_s or line_s == "[DONE]":
+                continue
+            try:
+                evt = json.loads(line_s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(evt, dict):
+                msg = evt.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                    chunks.append(msg["content"])
+                elif isinstance(evt.get("content"), str):
+                    chunks.append(evt["content"])
+                elif isinstance(evt.get("response"), str):
+                    chunks.append(evt["response"])
+                elif isinstance(evt.get("choices"), list) and evt["choices"]:
+                    ch0 = evt["choices"][0]
+                    if isinstance(ch0, dict):
+                        delta = ch0.get("delta") or ch0.get("message") or {}
+                        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                            chunks.append(delta["content"])
+        if chunks:
+            return "".join(chunks).strip()
+        if raw_lines:
+            joined = "\n".join(raw_lines).strip()
+            try:
+                data = json.loads(joined)
+                if isinstance(data, dict):
+                    msg = data.get("message")
+                    msg_c = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+                    return (msg_c or str(data.get("content") or data.get("response") or "")).strip()
+            except Exception:
+                return joined
+        return ""
+
     def _query_ollama(
         self,
         model: str,
@@ -1079,10 +1171,13 @@ class ModelFusionAdapter:
         if system_instruction:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": full_prompt})
+        use_stream = not client_is_mocked and isinstance(self.client, httpx.Client) and callable(
+            getattr(self.client, "stream", None)
+        )
         payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
-            "stream": False,
+            "stream": bool(use_stream),
             "keep_alive": "60m",
             "options": {
                 "temperature": 0.15 if schema_hint is not None else 0.4,
@@ -1098,33 +1193,69 @@ class ModelFusionAdapter:
 
         allowed_files = extract_file_paths(user_prompt)
         guard = None if client_is_mocked else get_shared_ollama_guard()
-        if guard is not None and guard.is_circuit_open():
+        if (guard is not None and guard.is_circuit_open()) or is_pause_or_stop_requested():
             return []
+        httpx_timeout = httpx.Timeout(self.timeout, connect=10.0) if self.timeout is not None else httpx.Timeout(None)
+        raw_text: Optional[str] = None
         try:
-            if guard is not None:
-                with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
-                    if not acquired or guard.is_circuit_open():
-                        return []
+            if use_stream:
+                if guard is not None:
+                    with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
+                        if not acquired or guard.is_circuit_open() or is_pause_or_stop_requested():
+                            return []
+                        with self.client.stream(
+                            "POST",
+                            f"{self.endpoint}/api/chat",
+                            json=payload,
+                            timeout=httpx_timeout,
+                        ) as resp:
+                            if resp.status_code >= 500:
+                                body_txt = resp.read().decode("utf-8", errors="replace")
+                                guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, body_txt))
+                                return []
+                            if resp.status_code == 200:
+                                raw_text = self._read_streaming_lines(resp)
+                                if raw_text is None:
+                                    return []
+                                guard.record_success()
+                else:
+                    with self.client.stream(
+                        "POST",
+                        f"{self.endpoint}/api/chat",
+                        json=payload,
+                        timeout=httpx_timeout,
+                    ) as resp:
+                        if resp.status_code == 200:
+                            raw_text = self._read_streaming_lines(resp)
+                            if raw_text is None:
+                                return []
+            else:
+                if guard is not None:
+                    with guard.acquire(timeout_sec=guard.acquire_timeout_sec) as acquired:
+                        if not acquired or guard.is_circuit_open() or is_pause_or_stop_requested():
+                            return []
+                        resp = self.client.post(
+                            f"{self.endpoint}/api/chat",
+                            json=payload,
+                            timeout=httpx_timeout,
+                        )
+                        if resp.status_code >= 500:
+                            guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
+                        elif resp.status_code == 200:
+                            guard.record_success()
+                else:
                     resp = self.client.post(
                         f"{self.endpoint}/api/chat",
                         json=payload,
-                        timeout=httpx.Timeout(self.timeout, connect=10.0),
+                        timeout=httpx_timeout,
                     )
-                    if resp.status_code >= 500:
-                        guard.record_failure(is_oom=guard.is_oom_500(resp.status_code, resp.text or ""))
-                    elif resp.status_code == 200:
-                        guard.record_success()
-            else:
-                resp = self.client.post(
-                    f"{self.endpoint}/api/chat",
-                    json=payload,
-                    timeout=httpx.Timeout(self.timeout, connect=10.0),
-                )
-            if resp.status_code == 200:
-                data = resp.json()
-                msg = data.get("message") if isinstance(data, dict) else None
-                msg_content = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
-                raw_text = msg_content or str((data.get("response") if isinstance(data, dict) else "") or "").strip()
+                if resp.status_code == 200:
+                    data = resp.json()
+                    msg = data.get("message") if isinstance(data, dict) else None
+                    msg_content = str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+                    raw_text = msg_content or str((data.get("response") if isinstance(data, dict) else "") or "").strip()
+
+            if raw_text is not None:
                 if self._is_refusal(raw_text):
                     return []
                 if getattr(self, "enable_anti_junk_guard", True):
@@ -1147,7 +1278,7 @@ class ModelFusionAdapter:
                     if isinstance(it, dict) and not self._is_refusal(json.dumps(it, sort_keys=True))
                 ]
         except Exception as e:
-            if guard is not None:
+            if guard is not None and not isinstance(e, (httpx.TimeoutException, TimeoutError)):
                 guard.record_failure(is_oom=False)
             logger.warning("Ollama query failed on %s: %s", target_model, e)
         return []

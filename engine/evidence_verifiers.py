@@ -551,7 +551,7 @@ def _check_tool_locally_available(tool_name: str) -> Tuple[bool, str]:
                         [rustup, "component", "list", "--installed"],
                         capture_output=True,
                         text=True,
-                        timeout=8,
+                        timeout=None,
                     )
                     if "miri" in (p.stdout or "").lower():
                         return True, f"{which_path} (+nightly miri)"
@@ -867,14 +867,14 @@ def _run_cmd(
     *,
     cwd: Optional[Union[str, Path]] = None,
     env: Optional[Dict[str, str]] = None,
-    timeout: int = 45,
+    timeout: Optional[float] = None,
     subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
 ) -> subprocess.CompletedProcess:
     runner = subprocess_runner or silent_subprocess_run
     kwargs: Dict[str, Any] = {
         "capture_output": True,
         "text": True,
-        "timeout": int(timeout),
+        "timeout": (int(timeout) if isinstance(timeout, int) else float(timeout)) if timeout is not None else None,
     }
     if cwd is not None:
         kwargs["cwd"] = str(cwd)
@@ -1047,7 +1047,7 @@ class HypothesisVerifier:
         *,
         repo_path: Optional[Union[str, Path]] = None,
         max_examples: int = 60,
-        timeout: int = 30,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -1192,7 +1192,7 @@ class FastCheckVerifier:
         *,
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
-        timeout: int = 30,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -1363,7 +1363,7 @@ class CBMCVerifier:
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
         unwind: int = 8,
-        timeout: int = 60,
+        timeout: Optional[float] = None,
         resources: Optional[Dict[str, Any]] = None,
         use_z3_fallback: bool = True,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
@@ -1474,7 +1474,7 @@ class SmatchVerifier:
         *,
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
-        timeout: int = 45,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -1593,7 +1593,7 @@ class SyzkallerKasanVerifier:
             )
 
         cmd = [loc if avail else "syz-execprog", str(reproducer_path or "repro.syz")]
-        proc = _run_cmd(cmd, timeout=60, subprocess_runner=subprocess_runner)
+        proc = _run_cmd(cmd, timeout=None, subprocess_runner=subprocess_runner)
         status, ce, summary, is_hw = parse_kasan_syzkaller_trace(f"{proc.stdout or ''}\n{proc.stderr or ''}")
         ep = derive_verifier_epistemic_status(
             verifier_class=VerifierClass.DYNAMIC_RUNTIME_PBT.value,
@@ -1752,7 +1752,7 @@ class GoFuzzRaceVerifier:
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
         fuzz_time: str = "5s",
-        timeout: int = 45,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -1855,7 +1855,7 @@ class RustMiriVerifier:
         *,
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
-        timeout: int = 90,
+        timeout: Optional[float] = None,
         resources: Optional[Dict[str, Any]] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
@@ -1960,7 +1960,7 @@ class RustKaniVerifier:
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
         unwind: int = 8,
-        timeout: int = 90,
+        timeout: Optional[float] = None,
         resources: Optional[Dict[str, Any]] = None,
         use_z3_fallback: bool = True,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
@@ -2085,7 +2085,7 @@ class JazzerTargetedVerifier:
         *,
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
-        timeout: int = 45,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -2159,7 +2159,7 @@ class MicrosoftCoyoteVerifier:
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
         iterations: int = 50,
-        timeout: int = 60,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -2239,7 +2239,7 @@ class PsalmVerifier:
         *,
         repo_path: Optional[Union[str, Path]] = None,
         captured_output: str = "",
-        timeout: int = 45,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> EvidenceVerificationResult:
         t0 = time.monotonic()
@@ -2382,7 +2382,7 @@ class PatchDeltaReproducerVerifier:
         *,
         repo_path: Union[str, Path],
         patched_files: Optional[Dict[str, str]] = None,
-        timeout: int = 30,
+        timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> PatchDeltaResult:
         t0 = time.monotonic()

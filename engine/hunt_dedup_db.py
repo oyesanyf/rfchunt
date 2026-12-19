@@ -245,16 +245,14 @@ def compute_target_revision(target_dir: str | Path) -> tuple[str, str]:
         except OSError:
             pass
         try:
-            proc = subprocess.run(
+            from engine.host_containment import silent_subprocess_run
+
+            proc = silent_subprocess_run(
                 ["git", "-c", "core.fsmonitor=false", "-C", str(p), "rev-parse", "HEAD"],
-                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8.0,
+                timeout=None,
                 check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             )
             sha = (proc.stdout or "").strip()
             if proc.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):

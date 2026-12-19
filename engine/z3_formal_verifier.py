@@ -1360,8 +1360,8 @@ def translate_target_to_formal_model(
     offline: Optional[bool] = None,
     embedded: bool = False,
     ollama_endpoint: Optional[str] = None,
-    probe_timeout_sec: float = 0.4,
-    request_timeout_sec: float = 20.0,
+    probe_timeout_sec: Optional[float] = None,
+    request_timeout_sec: Optional[float] = None,
     env_local_path: Optional[Union[str, Path]] = None,
     force_ollama: bool = False,
 ) -> Tuple[Optional[StateMachineIR], Dict[str, Any]]:
@@ -1406,15 +1406,17 @@ def translate_target_to_formal_model(
         telemetry["status"] = "skipped_offline"
         return None, telemetry
 
-    resolution = resolve_gha_llm_backend(
-        model=model,
-        embedded=embedded,
-        offline=offline,
-        ollama_endpoint=ollama_endpoint,
-        probe_timeout_sec=probe_timeout_sec,
-        env_local_path=env_local_path,
-        force_ollama=force_ollama,
-    )
+    _resolve_kw: Dict[str, Any] = {
+        "model": model,
+        "embedded": embedded,
+        "offline": offline,
+        "ollama_endpoint": ollama_endpoint,
+        "env_local_path": env_local_path,
+        "force_ollama": force_ollama,
+    }
+    if probe_timeout_sec is not None:
+        _resolve_kw["probe_timeout_sec"] = probe_timeout_sec
+    resolution = resolve_gha_llm_backend(**_resolve_kw)
     telemetry.update(resolution.to_telemetry())
     if resolution.status != "ready":
         if resolution.paid_client is not None:
@@ -1544,7 +1546,7 @@ def _is_privileged_scope(scope_name: str) -> bool:
 def verify_openapi_invariants(
     spec_or_ir: Union[OpenApiModelIR, str, Path, Dict[str, Any]],
     *,
-    timeout_ms: int = 5000,
+    timeout_ms: Optional[int] = None,
 ) -> List[FormalVerificationFinding]:
     """Symbolically verify OpenAPI/Swagger access-control, RBAC, and tenant isolation invariants."""
     model = spec_or_ir if isinstance(spec_or_ir, OpenApiModelIR) else parse_openapi_spec(spec_or_ir)
@@ -1570,7 +1572,8 @@ def verify_openapi_invariants(
     def _build_openapi_solver() -> Tuple[z3.Context, z3.Solver, Dict[str, Any]]:
         ctx = z3.Context()
         solver = z3.Solver(ctx=ctx)
-        solver.set("timeout", max(1, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", int(timeout_ms))
 
         caller_auth = z3.Bool("caller_authenticated", ctx=ctx)
         caller_role = z3.Int("caller_role", ctx=ctx)
@@ -2330,7 +2333,7 @@ def _encode_iam_conditions(
 def verify_iam_invariants(
     policy_or_ir: Union[IamPolicyIR, str, Path, Dict[str, Any]],
     *,
-    timeout_ms: int = 5000,
+    timeout_ms: Optional[int] = None,
 ) -> List[FormalVerificationFinding]:
     """Symbolically verify IAM policy Allow/Deny precedence, privilege, MFA, and tenant invariants."""
     policy = policy_or_ir if isinstance(policy_or_ir, IamPolicyIR) else parse_iam_policy(policy_or_ir)
@@ -2397,7 +2400,8 @@ def verify_iam_invariants(
     def _build_iam_solver() -> Tuple[z3.Context, z3.Solver, Dict[str, Any]]:
         ctx = z3.Context()
         solver = z3.Solver(ctx=ctx)
-        solver.set("timeout", max(1, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", int(timeout_ms))
 
         principal_sym = z3.Int("principal_id", ctx=ctx)
         action_sym = z3.Int("action_id", ctx=ctx)
@@ -2901,7 +2905,7 @@ def verify_state_machine_invariants(
     sm_or_ir: Union[StateMachineIR, str, Path, Dict[str, Any]],
     *,
     max_steps: int = 8,
-    timeout_ms: int = 5000,
+    timeout_ms: Optional[int] = None,
 ) -> List[FormalVerificationFinding]:
     """Symbolically verify bounded multi-step reachability of privileged states in StateMachineIR."""
     sm = sm_or_ir if isinstance(sm_or_ir, StateMachineIR) else parse_state_machine(sm_or_ir)
@@ -2948,7 +2952,8 @@ def verify_state_machine_invariants(
     def _build_bmc_solver() -> Tuple[z3.Context, z3.Solver, Dict[str, Any]]:
         ctx = z3.Context()
         solver = z3.Solver(ctx=ctx)
-        solver.set("timeout", max(1, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", int(timeout_ms))
 
         state_vars = [z3.Int(f"state_{t}", ctx=ctx) for t in range(steps + 1)]
         auth_vars = [z3.Bool(f"auth_{t}", ctx=ctx) for t in range(steps + 1)]
@@ -3429,7 +3434,7 @@ def run_z3_formal_verification(
     embedded: bool = False,
     ollama_endpoint: Optional[str] = None,
     max_steps: int = 8,
-    timeout_ms: int = 5000,
+    timeout_ms: Optional[int] = None,
     scope_bridge: Optional[Any] = None,
     scope_policy: Optional[Dict[str, Any]] = None,
     target_intent: Optional[Dict[str, Any]] = None,

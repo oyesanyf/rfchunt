@@ -193,7 +193,7 @@ def _probe_toolchain_status_safe(lean_dir: Path | None, embedded: bool) -> dict[
         from engine.linux_poc_runner import probe_optional_backends
 
         eff_lean = lean_dir if (lean_dir is not None and lean_dir.is_dir()) else None
-        return probe_optional_backends(lean_dir=eff_lean, timeout_sec=2.5)
+        return probe_optional_backends(lean_dir=eff_lean, timeout_sec=None)
     except Exception as exc:  # noqa: BLE001
         return {
             name: {
@@ -234,7 +234,7 @@ def run_rfchunt_all_scan(
     embedded: bool = False,
     model: str | None = None,
     include_lean_verify: bool = True,
-    timeout_sec: float = 300.0,
+    timeout_sec: float | None = None,
     extra_flags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Executes RFCHunt `--all` (optionally `--ensemble` / `--embedded`) safely (`shell=False`) plus Lean 4 check."""
@@ -247,7 +247,7 @@ def run_rfchunt_all_scan(
             raise TypeError("freshness_hours, ensemble_quorum, and timeout_sec must be numeric, not bool.")
         eff_freshness_hours = int(freshness_hours)
         eff_quorum = max(1, int(ensemble_quorum))
-        eff_timeout_sec = float(timeout_sec)
+        eff_timeout_sec: float | None = float(timeout_sec) if timeout_sec is not None else None
     except (TypeError, ValueError) as exc:
         return {
             "ok": False,
@@ -590,7 +590,7 @@ def _run_non_destructive_verification(
     line_num: int,
     commit_sha: str,
     run_sandbox: bool = True,
-    timeout_sec: float = 45.0,
+    timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     repo_res = Path(repo_root).resolve(strict=True)
     target_file = (repo_res / rel_posix).resolve(strict=True)
@@ -2389,7 +2389,7 @@ def _resolve_git_head_and_origin(repo_root: Path) -> tuple[str, tuple[str, str] 
             cwd=str(repo_root),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=None,
         )
         if res_sha.returncode == 0 and res_sha.stdout.strip():
             cand_sha = res_sha.stdout.strip().splitlines()[0].strip()
@@ -2404,7 +2404,7 @@ def _resolve_git_head_and_origin(repo_root: Path) -> tuple[str, tuple[str, str] 
             cwd=str(repo_root),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=None,
         )
         if res_rem.returncode == 0 and res_rem.stdout.strip():
             rem = res_rem.stdout.strip().splitlines()[0].strip()
@@ -2680,7 +2680,7 @@ def synthesize_and_stage_drafts(
                     scan_profile="hackerone",
                     max_candidates=6,
                     max_workers=1,
-                    time_budget_sec=45.0,
+                    time_budget_sec=None,
                     min_free_ram_gb=1.5,
                 )
                 poe_escalation_info = (

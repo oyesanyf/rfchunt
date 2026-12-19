@@ -29,6 +29,49 @@ else:
 from ollama_manager import is_embedding_model
 
 DEFAULT_LOCK_FILENAME = "rfchunt_ollama_slot.lock"
+_UNSET = object()
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def is_pause_or_stop_requested(pause_sentinel: str | Path | None = None) -> bool:
+    """
+    Returns True when an explicit stop/pause sentinel is active so unbounded
+    lock-polling and streaming inference loops abort cleanly without timeouts.
+    """
+    if os.environ.get("RFCHUNT_STOP_REQUESTED", "").strip() == "1":
+        return True
+    if os.environ.get("RFCHUNT_PAUSE_REQUESTED", "").strip() == "1":
+        return True
+    if os.environ.get("RFCHUNT_IGNORE_PAUSE", "").strip() == "1":
+        return False
+    if pause_sentinel is not None:
+        try:
+            ps = Path(pause_sentinel)
+            if ps.is_file():
+                return True
+        except OSError:
+            pass
+    explicit_sentinel = os.environ.get("RFCHUNT_PAUSE_SENTINEL", "").strip()
+    if explicit_sentinel:
+        try:
+            if Path(explicit_sentinel).is_file():
+                return True
+        except OSError:
+            pass
+    out_dir_env = os.environ.get("RFCHUNT_OUT_DIR", "").strip()
+    if out_dir_env:
+        try:
+            if (Path(out_dir_env) / ".pause_scheduled_hunt").is_file():
+                return True
+        except OSError:
+            pass
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        try:
+            if (_REPO_ROOT / "out" / "autonomous_hunt" / ".pause_scheduled_hunt").is_file():
+                return True
+        except OSError:
+            pass
+    return False
 
 OOM_ERROR_MARKERS: tuple[str, ...] = (
     "out of memory",
@@ -147,7 +190,7 @@ class OllamaConcurrencyGuard:
         self,
         *,
         lock_path: Path | str | None = None,
-        acquire_timeout_sec: float = 30.0,
+        acquire_timeout_sec: float | None = None,
         failure_threshold: int = 2,
         cooldown_sec: float = 60.0,
     ) -> None:
@@ -159,7 +202,9 @@ class OllamaConcurrencyGuard:
         else:
             self.lock_path = Path(tempfile.gettempdir()) / DEFAULT_LOCK_FILENAME
 
-        self.acquire_timeout_sec = max(0.05, float(acquire_timeout_sec))
+        self.acquire_timeout_sec: float | None = (
+            None if acquire_timeout_sec is None else max(0.05, float(acquire_timeout_sec))
+        )
         self.failure_threshold = max(1, int(failure_threshold))
         self.cooldown_sec = max(0.05, float(cooldown_sec))
 
@@ -169,7 +214,12 @@ class OllamaConcurrencyGuard:
         self._consecutive_failures = 0
         self._opened_at_monotonic: float | None = None
 
-    def _acquire_os_lock(self, deadline: float) -> int | None:
+    def _acquire_os_lock(
+        self,
+        deadline: float | None,
+        *,
+        pause_sentinel: str | Path | None = None,
+    ) -> int | None:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o666)
         try:
@@ -184,6 +234,12 @@ class OllamaConcurrencyGuard:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return fd
                 except (OSError, BlockingIOError):
+                    if is_pause_or_stop_requested(pause_sentinel=pause_sentinel):
+                        os.close(fd)
+                        return None
+                    if deadline is None:
+                        time.sleep(0.025)
+                        continue
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         os.close(fd)
@@ -213,18 +269,34 @@ class OllamaConcurrencyGuard:
                 pass
 
     @contextlib.contextmanager
-    def acquire(self, timeout_sec: float | None = None) -> Iterator[bool]:
+    def acquire(
+        self,
+        timeout_sec: Any = _UNSET,
+        *,
+        pause_sentinel: str | Path | None = None,
+    ) -> Iterator[bool]:
         """
         Acquires the single-slot Ollama concurrency lock (in-process RLock + cross-process
-        OS file lock). Yields `True` if acquired within `timeout_sec`, else `False`.
+        OS file lock). Yields `True` if acquired (unbounded when `timeout_sec is None`,
+        polling pause/stop sentinels cleanly), else `False` on bounded timeout or pause/stop.
         Reentrant on the same thread without self-deadlock.
         """
-        eff_timeout = self.acquire_timeout_sec if timeout_sec is None else max(0.0, float(timeout_sec))
-        deadline = time.monotonic() + eff_timeout
-        got_thread = self._thread_lock.acquire(blocking=True, timeout=eff_timeout)
-        if not got_thread:
-            yield False
-            return
+        raw_timeout = self.acquire_timeout_sec if timeout_sec is _UNSET else timeout_sec
+        if raw_timeout is None:
+            deadline: float | None = None
+            got_thread = False
+            while not got_thread:
+                if is_pause_or_stop_requested(pause_sentinel=pause_sentinel):
+                    yield False
+                    return
+                got_thread = self._thread_lock.acquire(blocking=True, timeout=0.25)
+        else:
+            eff_timeout = max(0.0, float(raw_timeout))
+            deadline = time.monotonic() + eff_timeout
+            got_thread = self._thread_lock.acquire(blocking=True, timeout=eff_timeout)
+            if not got_thread:
+                yield False
+                return
 
         if self._os_lock_depth > 0:
             self._os_lock_depth += 1
@@ -237,7 +309,7 @@ class OllamaConcurrencyGuard:
 
         fd: int | None = None
         try:
-            fd = self._acquire_os_lock(deadline)
+            fd = self._acquire_os_lock(deadline, pause_sentinel=pause_sentinel)
         except Exception:
             self._thread_lock.release()
             raise

@@ -1834,17 +1834,14 @@ def detect_codeql(codeql_bin: Optional[str] = None, *, enabled: bool = False) ->
 
     version: Optional[str] = None
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             [resolved, "version", "--format=terse"],
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
+            timeout=None,
             check=False,
-            shell=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             version = proc.stdout.strip().splitlines()[0].strip()
@@ -2035,17 +2032,14 @@ def parse_codeql_bqrs_slices(
         return []
 
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             [codeql_bin, "bqrs", "decode", "--format=json", str(bp)],
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
+            timeout=None,
             check=False,
-            shell=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
         )
     except Exception as exc:
         logger.debug("CodeQL BQRS decode failed: %s", exc)
@@ -2866,17 +2860,14 @@ class CallGraphSlicer:
                     if codeql_query_suite:
                         cmd.append(str(codeql_query_suite))
                     try:
-                        proc = subprocess.run(
+                        from engine.host_containment import silent_subprocess_run
+
+                        proc = silent_subprocess_run(
                             cmd,
-                            stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=180,
+                            timeout=None,
                             check=False,
-                            shell=False,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                         )
                         if proc.returncode == 0 and out_sarif.is_file():
                             cql_report.executed = True

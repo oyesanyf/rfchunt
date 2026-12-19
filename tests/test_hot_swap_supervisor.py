@@ -93,7 +93,11 @@ def test_should_use_isolated_supervisor_matrix(monkeypatch: pytest.MonkeyPatch) 
 def test_compute_isolated_worker_timeout_sec_scales_and_clamps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("RFCHUNT_STAGE3_ENSEMBLE_RETRIES", raising=False)
 
-    # Default (1 retry): (1800 + min(3600, 1800 * 1.5) + 1200) * 2 + 900 = 12300.0
+    # Zero-timeout supervisor default when no explicit positive timeout override is given
+    ns_unbounded = SimpleNamespace(max_repos=2, ensemble_timeout_sec=None, step_timeout_sec=None)
+    assert autonomous_hunt.compute_isolated_worker_timeout_sec(ns_unbounded) is None
+
+    # Explicit positive step_timeout_sec (1 retry): (1800 + min(3600, 1800 * 1.5) + 1200) * 2 + 900 = 12300.0
     ns_default = SimpleNamespace(max_repos=2, ensemble_timeout_sec=None, step_timeout_sec=600.0)
     assert autonomous_hunt.compute_isolated_worker_timeout_sec(ns_default) == 12300.0
 

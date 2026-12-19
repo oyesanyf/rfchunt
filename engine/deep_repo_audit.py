@@ -1409,7 +1409,7 @@ def run_trust_boundary_review(
     }
 
 
-def _send_raw_loopback_probe(host: str, port: int, probe: bytes, timeout: float = 2.5) -> Tuple[int, str, int]:
+def _send_raw_loopback_probe(host: str, port: int, probe: bytes, timeout: Optional[float] = None) -> Tuple[int, str, int]:
     """Sends a single non-destructive raw HTTP framing probe strictly to loopback."""
     if not _is_loopback_host(host):
         raise PermissionError(f"LiveLoopbackProxyFuzzer strictly forbids non-loopback host: {host!r}")
@@ -1443,14 +1443,30 @@ def _pick_ephemeral_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait_for_loopback_port(host: str, port: int, timeout_sec: float = 8.0) -> bool:
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
+def _wait_for_loopback_port(
+    host: str,
+    port: int,
+    timeout_sec: Optional[float] = None,
+    *,
+    proc: Optional[subprocess.Popen] = None,
+    pause_sentinel: Optional[Union[str, Path]] = None,
+) -> bool:
+    deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
+    sentinel_path = Path(pause_sentinel) if pause_sentinel is not None else None
+    while deadline is None or time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        if (
+            os.environ.get("RFCHUNT_STOP_REQUESTED", "").strip() == "1"
+            or os.environ.get("RFCHUNT_PAUSE_REQUESTED", "").strip() == "1"
+            or (sentinel_path is not None and sentinel_path.exists())
+        ):
+            return False
         try:
-            with socket.create_connection((host, port), timeout=0.3):
+            with socket.create_connection((host, port), timeout=0.3 if deadline is not None else None):
                 return True
         except OSError:
-            time.sleep(0.2)
+            time.sleep(0.05)
     return False
 
 
@@ -1630,7 +1646,7 @@ def _run_auto_node_proxy_harness(
     entrypoint: Path,
     *,
     allow_repo_exec: bool = False,
-    timeout_sec: float = 25.0,
+    timeout_sec: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Spins up a compiled Node `createHttpProxyServer` module strictly on `127.0.0.1:0`
@@ -2039,7 +2055,7 @@ def run_live_proxy_fuzz(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            if not _wait_for_loopback_port("127.0.0.1", active_port, timeout_sec=8.0):
+            if not _wait_for_loopback_port("127.0.0.1", active_port, timeout_sec=timeout_sec, proc=spawned_proc):
                 return {
                     "status": "proxy_start_timeout",
                     "discovered_proxy_files": discovered_proxies,
@@ -2253,7 +2269,7 @@ def run_coverage_fuzz_orchestration(
     output_dir: Union[str, Path],
     dry_run: bool = False,
     fuzz_max_time: int = 30,
-    fuzz_timeout: int = 60,
+    fuzz_timeout: Optional[int] = None,
     languages: Optional[Sequence[str]] = None,
     approval_mode: str = "policy",
     db: Any = None,
@@ -2298,7 +2314,7 @@ def run_coverage_fuzz_orchestration(
                 db=db,
                 task_id=f"{task_id}:{label}",
                 languages=list(languages) if languages else None,
-                timeout_sec=float(fuzz_timeout),
+                timeout_sec=(float(fuzz_timeout) if fuzz_timeout is not None else None),
                 max_total_time_sec=int(fuzz_max_time),
                 execute_containers=not effective_dry_run,
             )
@@ -2396,7 +2412,7 @@ def run_deep_repo_audit(
     max_trust_files: int = DEFAULT_MAX_TRUST_FILES,
     fuzz_dry_run: bool = False,
     fuzz_max_time: int = 30,
-    fuzz_timeout: int = 60,
+    fuzz_timeout: Optional[int] = None,
     fuzz_languages: Optional[Sequence[str]] = None,
     approval_mode: str = "policy",
     db: Any = None,

@@ -37,6 +37,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.parse
@@ -99,6 +100,12 @@ _LOW_EV_DOCS_REPO_RE = re.compile(
     r"(?:^|/)(?:awesome-|.*(?:best-practices|documentation|-docs$|-samples?$|-examples?$|-tutorials?$|-workshops?$|-demos?$|starter-kit|cheatsheet|handbook|sample-app))",
     re.IGNORECASE,
 )
+_MONOREPO_GIANT_RE = re.compile(
+    r"^(?:vercel/next\.js|vercel/turborepo|cloudflare/workerd|ruby/ruby|rails/rails|"
+    r"rust-lang/rust|kubernetes/kubernetes|llvm/llvm-project|chromium/chromium)$",
+    re.IGNORECASE,
+)
+_HIGH_YIELD_OSS_LANGS: frozenset[str] = frozenset({"python", "typescript", "go", "rust", "solidity"})
 _AUTOGEN_CLIENT_SDK_RE = re.compile(
     r"(?:-(?:go|python|node|nodejs|java|ruby|php|dotnet|swift|cpp|rust|js|ts|client)-sdk$|"
     r"-sdk-(?:go|python|node|nodejs|java|ruby|php|dotnet|swift|cpp|rust|js|ts|v\d+)$|"
@@ -152,6 +159,31 @@ _GH_REPO_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
 def is_low_ev_docs_or_samples_repo(repo_slug: str) -> bool:
     """Returns True for documentation, best-practices, tutorial, or sample-only repositories."""
     return bool(_LOW_EV_DOCS_REPO_RE.search(str(repo_slug or "").strip()))
+
+
+def is_monorepo_giant_repo(repo_slug: str, *, size_kb: int = 0) -> bool:
+    """Returns True for oversized/giant monorepos that incur heavy uncached clone/scan latency."""
+    slug = str(repo_slug or "").strip().removesuffix(".git")
+    if int(size_kb or 0) >= 20480:
+        return True
+    return bool(_MONOREPO_GIANT_RE.match(slug))
+
+
+def _infer_language_from_slug(repo_slug: str) -> str:
+    low = str(repo_slug or "").strip().lower()
+    if not low:
+        return ""
+    if "contract" in low or "evm" in low or "solidity" in low:
+        return "solidity"
+    if any(tok in low for tok in ("-python", "_python", "sdk-python", "-py", "mcp", "strands")):
+        return "python"
+    if any(tok in low for tok in ("-typescript", "_typescript", "sdk-typescript", "-ts")):
+        return "typescript"
+    if any(tok in low for tok in ("-go", "_go", "sdk-go", "-golang")):
+        return "go"
+    if any(tok in low for tok in ("-rust", "_rust", "sdk-rust", "-rs")):
+        return "rust"
+    return ""
 
 
 def compute_repo_attack_surface_score(
@@ -453,6 +485,9 @@ def rank_programs_for_replenishment(
         if not allow_blocked:
             if status in ("PAUSED", "NOT_FOUND"):
                 continue
+            sub_state = str(getattr(rec, "submission_state", "open") or "open").strip().lower()
+            if sub_state != "open":
+                continue
             if status == "BLOCKED_SIGNAL":
                 req_sig = rec.signal_required
                 if req_sig is None or float(signal_score) < float(req_sig):
@@ -575,20 +610,41 @@ class ReplenishCandidate:
         return asdict(self)
 
 
-def fetch_github_org_recent_repos(
+def _extract_github_retry_after_sec(headers: Any) -> float:
+    """Parses Retry-After or X-RateLimit-Reset from a GitHub 403/429 response without sleeping."""
+    try:
+        if headers is not None:
+            ra = headers.get("Retry-After")
+            if ra is not None and str(ra).strip().isdigit():
+                return max(5.0, min(3600.0, float(int(str(ra).strip()))))
+            rem = headers.get("X-RateLimit-Remaining")
+            rst = headers.get("X-RateLimit-Reset")
+            if rem is not None and str(rem).strip() == "0" and rst is not None:
+                delta = float(int(str(rst).strip())) - datetime.now(UTC).timestamp()
+                if delta > 0:
+                    return max(5.0, min(3600.0, delta))
+    except Exception:  # noqa: BLE001
+        pass
+    return 60.0
+
+
+def fetch_github_org_recent_repos_ex(
     org: str,
     *,
     per_page: int = 30,
-    timeout_sec: float = 10.0,
-) -> list[dict[str, Any]]:
+    timeout_sec: float | None = None,
+) -> tuple[list[dict[str, Any]], bool, float]:
     """
     Read-only public GitHub API query fetching recently pushed repositories for `org`.
-    Pinned strictly to `https://api.github.com/orgs/<org>/repos`. Degrades gracefully on
-    offline mode, HTTP 403 rate limits, or network errors.
+    Returns `(repos, rate_limited, retry_after_sec)`.
+    Uses `timeout=None` by default (zero step timeout) and immediately signals `rate_limited=True`
+    on HTTP 403/429 without waiting so callers can fall back to cached/unlocked DB repos.
     """
+    if str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() in ("1", "true", "yes"):
+        return [], False, 0.0
     clean_org = re.sub(r"[^A-Za-z0-9_.-]+", "", str(org or "").strip())
     if not clean_org:
-        return []
+        return [], False, 0.0
     url = (
         f"{GITHUB_API_BASE}/orgs/{urllib.parse.quote(clean_org)}/repos"
         f"?sort=pushed&direction=desc&per_page={max(1, min(50, int(per_page)))}"
@@ -601,14 +657,38 @@ def fetch_github_org_recent_repos(
     if gh_tok.strip():
         headers["Authorization"] = f"Bearer {gh_tok.strip()}"
     req = urllib.request.Request(url, headers=headers, method="GET")
+    eff_timeout = None if timeout_sec is None else max(0.1, float(timeout_sec))
     try:
-        with urllib.request.urlopen(req, timeout=max(2.0, float(timeout_sec))) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             if int(resp.status) != 200:
-                return []
+                return [], False, 0.0
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return payload if isinstance(payload, list) else []
+            return (payload if isinstance(payload, list) else []), False, 0.0
+    except urllib.error.HTTPError as exc:
+        if int(getattr(exc, "code", 0) or 0) in (403, 429):
+            return [], True, _extract_github_retry_after_sec(getattr(exc, "headers", None))
+        return [], False, 0.0
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
-        return []
+        return [], False, 0.0
+
+
+def fetch_github_org_recent_repos(
+    org: str,
+    *,
+    per_page: int = 30,
+    timeout_sec: float | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Read-only public GitHub API query fetching recently pushed repositories for `org`.
+    Pinned strictly to `https://api.github.com/orgs/<org>/repos`. Degrades gracefully on
+    offline mode, HTTP 403/429 rate limits, or network errors.
+    """
+    repos, _rate_limited, _retry_after = fetch_github_org_recent_repos_ex(
+        org,
+        per_page=per_page,
+        timeout_sec=timeout_sec,
+    )
+    return repos
 
 
 def _load_replenish_state(state_path: Path) -> dict[str, Any]:
@@ -751,7 +831,9 @@ class QueueStarvationReplenisher:
         self.watchlist_path = Path(watchlist_path) if watchlist_path else None
         self.max_repo_kb = max(1024, int(max_repo_kb))
         self.min_free_ram_gb = max(0.0, float(min_free_ram_gb))
+        self._github_org_fetcher_is_default = github_org_fetcher is None
         self._github_org_fetcher = github_org_fetcher or fetch_github_org_recent_repos
+        self._github_rate_limit_until_monotonic: float = 0.0
         self._h1_scope_fetcher = h1_scope_fetcher
         self._free_ram_probe = free_ram_probe or _probe_free_ram_gb
         self._cloner_fn = cloner_fn or clone_or_update_repo
@@ -770,6 +852,7 @@ class QueueStarvationReplenisher:
         offline: bool = False,
         dry_run: bool = False,
         max_orgs_to_query: int = 6,
+        repos_cache: Path | None = None,
     ) -> tuple[list[ReplenishCandidate], list[ProgramAllocationScore]]:
         """
         Discovers and ranks fresh, unlocked, unprocessed open-source repository candidates
@@ -857,15 +940,23 @@ class QueueStarvationReplenisher:
                 return
             if int(size_kb or 0) > self.max_repo_kb:
                 return
-            lang_low = str(language or "").strip().lower()
+            eff_language = str(language or "").strip() or _infer_language_from_slug(spec.slug)
+            lang_low = eff_language.lower()
             if source == "github_org_feed" and (
                 lang_low in _DOCS_ONLY_LANGUAGES or is_low_ev_docs_or_samples_repo(spec.slug)
             ):
                 return
+            cached_local = bool(repos_cache is not None and (Path(repos_cache) / spec.cache_dir_name).exists())
             lang_val = HIGH_VALUE_LANGUAGES.get(lang_low, 0.75 if lang_low else 0.70)
             surface_delta, surface_tags = compute_repo_attack_surface_score(
                 spec.slug, description=description, language=lang_low
             )
+            if lang_low in _HIGH_YIELD_OSS_LANGS:
+                surface_delta += 0.04
+                surface_tags = (*surface_tags, f"high_yield_lang:{lang_low}")
+            if not cached_local and is_monorepo_giant_repo(spec.slug, size_kb=int(size_kb or 0)):
+                surface_delta -= 0.22
+                surface_tags = (*surface_tags, "uncached_monorepo_giant_penalty")
 
             p_alloc = prog_by_handle.get(program)
             gittins = p_alloc.gittins_score if p_alloc else 0.50
@@ -902,7 +993,7 @@ class QueueStarvationReplenisher:
                     source=source,
                     p_win=p_win,
                     program_gittins_score=round(gittins, 4),
-                    language=language or "unknown",
+                    language=eff_language or "unknown",
                     language_value=round(lang_val, 3),
                     stars=max(0, int(stars or 0)),
                     watchers=max(0, int(watchers or 0)),
@@ -928,12 +1019,13 @@ class QueueStarvationReplenisher:
                     stars=15,
                     watchers=3,
                     age_hours=18.0,
-                    language="solidity" if "contract" in slug.lower() or "evm" in slug.lower() else "",
+                    language=_infer_language_from_slug(slug),
                 )
 
         # Source 2 & 3: Live read-only HackerOne API scope + GitHub Org recently-pushed feed
         allow_network = (not offline) and (not dry_run) and (
-            str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() not in ("1", "true", "yes")
+            (not self._github_org_fetcher_is_default)
+            or (str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() not in ("1", "true", "yes"))
         )
         if allow_network:
             if self._h1_scope_fetcher is not None:
@@ -951,17 +1043,38 @@ class QueueStarvationReplenisher:
                             _add_candidate(program=p.handle, slug=slug, source="h1_api_scope", stars=12, age_hours=16.0)
 
             orgs_queried = 0
+            rate_limited_now = time.monotonic() < self._github_rate_limit_until_monotonic
             for p in programs:
-                if orgs_queried >= max(1, int(max_orgs_to_query)):
+                if rate_limited_now or orgs_queried >= max(1, int(max_orgs_to_query)):
                     break
                 for org in p.github_orgs:
-                    if orgs_queried >= max(1, int(max_orgs_to_query)):
+                    if rate_limited_now or orgs_queried >= max(1, int(max_orgs_to_query)):
                         break
                     orgs_queried += 1
-                    try:
-                        gh_repos = self._github_org_fetcher(org) or []
-                    except Exception:  # noqa: BLE001
-                        gh_repos = []
+                    gh_repos: list[dict[str, Any]] = []
+                    if self._github_org_fetcher_is_default:
+                        gh_repos, rl_hit, retry_after = fetch_github_org_recent_repos_ex(org, timeout_sec=None)
+                        if rl_hit:
+                            self._github_rate_limit_until_monotonic = time.monotonic() + max(5.0, min(3600.0, retry_after))
+                            rate_limited_now = True
+                            break
+                    else:
+                        try:
+                            gh_repos = self._github_org_fetcher(org) or []
+                        except urllib.error.HTTPError as exc:
+                            if int(getattr(exc, "code", 0) or 0) in (403, 429):
+                                retry_after = _extract_github_retry_after_sec(getattr(exc, "headers", None))
+                                self._github_rate_limit_until_monotonic = time.monotonic() + max(5.0, min(3600.0, retry_after))
+                                rate_limited_now = True
+                                break
+                            gh_repos = []
+                        except Exception as exc:  # noqa: BLE001
+                            msg = str(exc).lower()
+                            if "403" in msg or "429" in msg or "rate limit" in msg:
+                                self._github_rate_limit_until_monotonic = time.monotonic() + 60.0
+                                rate_limited_now = True
+                                break
+                            gh_repos = []
                     for item in gh_repos:
                         if not isinstance(item, Mapping):
                             continue
@@ -1073,6 +1186,7 @@ class QueueStarvationReplenisher:
             rl_state=rl_state,
             offline=offline,
             dry_run=dry_run,
+            repos_cache=repos_cache,
         )
 
         # Diversify picks across programs when multiple programs are competitive
@@ -1209,7 +1323,9 @@ __all__ = [
     "compute_hawkes_competing_risks_win_prob",
     "compute_repo_attack_surface_score",
     "fetch_github_org_recent_repos",
+    "fetch_github_org_recent_repos_ex",
     "is_low_ev_docs_or_samples_repo",
+    "is_monorepo_giant_repo",
     "rank_programs_for_replenishment",
     "record_timed_out_target",
 ]

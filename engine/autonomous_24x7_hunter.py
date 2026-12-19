@@ -304,19 +304,16 @@ def _get_git_head_sha(repo_path: Union[str, Path]) -> str:
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     proc: Optional[subprocess.Popen[str]] = None
     try:
-        proc = subprocess.Popen(
+        from engine.host_containment import silent_subprocess_popen
+
+        proc = silent_subprocess_popen(
             ["git", "-c", "core.fsmonitor=false", "-C", str(root), "rev-parse", "HEAD"],
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            encoding="utf-8",
-            errors="replace",
             env=git_env,
-            shell=False,
-            creationflags=_win_creation_flags(),
         )
-        out, _ = proc.communicate(timeout=5.0)
+        out, _ = proc.communicate(timeout=None)
         if proc.returncode == 0:
             sha = (out or "").strip()
             if re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
@@ -352,17 +349,14 @@ def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
     before = _get_git_head_sha(root)
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             ["git", "-c", "core.fsmonitor=false", "-C", str(root), "pull", "--ff-only", "--quiet"],
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
             env=git_env,
-            timeout=30.0,
-            shell=False,
-            creationflags=_win_creation_flags(),
+            timeout=None,
         )
         after = _get_git_head_sha(root)
         return (proc.returncode == 0 and bool(after) and after != before), after or before
@@ -387,17 +381,14 @@ def _get_git_changed_files(
         return []
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        proc = subprocess.run(
+        from engine.host_containment import silent_subprocess_run
+
+        proc = silent_subprocess_run(
             ["git", "-c", "core.fsmonitor=false", "-C", str(root), "diff", "--name-only", "--diff-filter=ACMR", f"{prev_sha}..{curr_sha}"],
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
             env=git_env,
-            timeout=12.0,
-            shell=False,
-            creationflags=_win_creation_flags(),
+            timeout=None,
         )
         if proc.returncode != 0:
             return []
@@ -3747,15 +3738,14 @@ class Autonomous24x7Hunter:
                 continue
 
             try:
-                proc = subprocess.run(
+                from engine.host_containment import silent_subprocess_run
+
+                proc = silent_subprocess_run(
                     ["git", "clone", "--depth", "1", "--no-tags", "--", safe_url, str(clone_dst)],
-                    stdin=subprocess.DEVNULL,
                     env=clone_env,
                     capture_output=True,
                     text=True,
-                    timeout=120.0,
-                    shell=False,
-                    creationflags=_win_creation_flags(),
+                    timeout=None,
                 )
                 if proc.returncode == 0:
                     cloned.append(str(clone_dst))
@@ -4493,7 +4483,7 @@ class Autonomous24x7Hunter:
                             authorized=True,
                         )
                         session = TrafficCaptureSession(proxy_config=proxy_cfg)
-                        session.send_and_capture("GET", norm_target_url, authorized=True, timeout=10.0)
+                        session.send_and_capture("GET", norm_target_url, authorized=True, timeout=None)
                         session.export_har(str(har_out), page_url=norm_target_url, page_title="RFCHunt 24/7 Proxy HAR")
                         if har_out.is_file():
                             har_paths_to_hunt.append(har_out)
@@ -6222,7 +6212,7 @@ class Autonomous24x7Hunter:
                     scan_profile=self.config.scan_profile,
                     max_candidates=max_poe,
                     max_workers=1 if is_constrained else 2,
-                    time_budget_sec=35.0 if is_constrained else 45.0,
+                    time_budget_sec=None,
                     enable_behavioral_reproducer=True,
                     enable_evidence_ladder=bool(self.config.verify_triaged_candidates_fast),
                 )

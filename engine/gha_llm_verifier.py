@@ -32,6 +32,7 @@ from engine.execution_policy import sanitize_for_llm_prompt
 from engine.ollama_concurrency_guard import (
     OllamaConcurrencyGuard,
     get_shared_ollama_guard,
+    is_pause_or_stop_requested,
 )
 from engine.paid_model_provider import (
     PaidModelClient,
@@ -366,7 +367,7 @@ def resolve_gha_llm_backend(
             model=chosen_model,
             endpoint=ep.base_url,
             available_models=list(paid_cfg.panel_models),
-            paid_client=PaidModelClient(paid_cfg, timeout=min(paid_cfg.timeout_sec, 30.0)),
+            paid_client=PaidModelClient(paid_cfg, timeout=paid_cfg.timeout_sec),
         )
 
     eff_guard = guard or get_shared_ollama_guard()
@@ -476,23 +477,101 @@ def _extract_json_payload(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def _extract_streamed_text_from_obj(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    msg = data.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+        return msg["content"]
+    if isinstance(data.get("content"), str):
+        return data["content"]
+    if isinstance(data.get("response"), str):
+        return data["response"]
+    if isinstance(data.get("result"), str):
+        return data["result"]
+    if isinstance(data.get("answer"), str):
+        return data["answer"]
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        ch0 = choices[0]
+        delta = ch0.get("delta") or ch0.get("message")
+        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+            return delta["content"]
+    return ""
+
+
+def _read_streaming_response(resp: httpx.Response, eff_guard: OllamaConcurrencyGuard) -> tuple[str, bool]:
+    """
+    Reads NDJSON, SSE (`data: ...`), or single-object JSON responses from a streaming
+    `httpx.Response`, checking pause/stop sentinels between chunks.
+    Returns `(text, aborted_by_pause)`.
+    """
+    chunks: list[str] = []
+    raw_lines: list[str] = []
+    for raw_line in resp.iter_lines():
+        if is_pause_or_stop_requested():
+            return "", True
+        if not raw_line:
+            continue
+        line_s = raw_line.strip()
+        raw_lines.append(line_s)
+        if line_s.startswith("data:"):
+            line_s = line_s[5:].strip()
+        if not line_s or line_s == "[DONE]":
+            continue
+        try:
+            evt = json.loads(line_s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(evt, dict):
+            if evt.get("error"):
+                err_txt = str(evt.get("error"))
+                is_oom = eff_guard.is_oom_500(500, err_txt)
+                eff_guard.record_failure(is_oom=is_oom)
+                raise OllamaChatHttpError(500, err_txt, is_oom=is_oom)
+            part = _extract_streamed_text_from_obj(evt)
+            if part:
+                chunks.append(part)
+    if chunks:
+        return "".join(chunks), False
+    if raw_lines:
+        joined = "\n".join(raw_lines).strip()
+        try:
+            parsed = json.loads(joined)
+            return _extract_streamed_text_from_obj(parsed), False
+        except Exception:  # noqa: BLE001
+            return joined, False
+    return "", False
+
+
 def _call_ollama_chat(
     endpoint: str,
     model_name: str,
     system_prompt: str,
     user_prompt: str,
     *,
-    timeout_sec: float = 25.0,
+    timeout_sec: float | None = None,
     guard: OllamaConcurrencyGuard | None = None,
 ) -> str:
     from engine.ollama_concurrency_guard import should_disable_thinking_for_json
+    from fusion_engine import _resolve_ollama_num_ctx
+
+    if is_pause_or_stop_requested():
+        return ""
 
     url = f"{endpoint.rstrip('/')}/api/chat"
-    payload = {
+    use_stream = getattr(httpx.post, "__module__", "").startswith("httpx") and callable(
+        getattr(httpx, "stream", None)
+    )
+    payload: dict[str, Any] = {
         "model": model_name,
-        "stream": False,
+        "stream": bool(use_stream),
         "format": "json",
-        "options": {"temperature": 0.1, "repeat_penalty": 1.15},
+        "options": {
+            "temperature": 0.1,
+            "repeat_penalty": 1.15,
+            "num_ctx": _resolve_ollama_num_ctx(),
+        },
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -503,15 +582,40 @@ def _call_ollama_chat(
     eff_guard = guard or get_shared_ollama_guard()
     if eff_guard.is_circuit_open():
         raise OllamaCircuitOpenError("Ollama circuit breaker is open")
+    httpx_timeout = (
+        httpx.Timeout(float(timeout_sec), connect=10.0)
+        if (timeout_sec is not None and float(timeout_sec) > 0)
+        else httpx.Timeout(None)
+    )
     with eff_guard.acquire(timeout_sec=eff_guard.acquire_timeout_sec) as acquired:
         if not acquired:
+            if is_pause_or_stop_requested():
+                return ""
             raise OllamaLockTimeoutError("Timed out acquiring Ollama concurrency slot")
         if eff_guard.is_circuit_open():
             raise OllamaCircuitOpenError("Ollama circuit breaker is open")
+        if is_pause_or_stop_requested():
+            return ""
         try:
+            if use_stream:
+                with httpx.stream("POST", url, json=payload, timeout=httpx_timeout) as resp:
+                    if resp.status_code >= 400:
+                        body = resp.read().decode("utf-8", errors="replace")
+                        is_oom = eff_guard.is_oom_500(resp.status_code, body)
+                        if resp.status_code >= 500:
+                            eff_guard.record_failure(is_oom=is_oom)
+                        raise OllamaChatHttpError(resp.status_code, body, is_oom=is_oom)
+                    text, paused = _read_streaming_response(resp, eff_guard)
+                    if paused:
+                        return ""
+                    eff_guard.record_success()
+                    return text
             resp = httpx.post(url, json=payload, timeout=timeout_sec)
-        except (httpx.HTTPError, OSError):
-            eff_guard.record_failure(is_oom=False)
+        except OllamaChatHttpError:
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            if not isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                eff_guard.record_failure(is_oom=False)
             raise
         if resp.status_code >= 400:
             body = resp.text or ""
@@ -521,16 +625,7 @@ def _call_ollama_chat(
             raise OllamaChatHttpError(resp.status_code, body, is_oom=is_oom)
         eff_guard.record_success()
         data = resp.json()
-    if isinstance(data, dict):
-        msg = data.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            return msg["content"]
-        if isinstance(data.get("response"), str):
-            return data["response"]
-        choices = data.get("choices")
-        if isinstance(choices, list) and choices:
-            return str(((choices[0].get("message") or {}).get("content")) or "")
-    return ""
+    return _extract_streamed_text_from_obj(data)
 
 
 def _call_modelfusion_orchestrate(
@@ -539,10 +634,12 @@ def _call_modelfusion_orchestrate(
     system_prompt: str,
     user_prompt: str,
     *,
-    timeout_sec: float = 25.0,
+    timeout_sec: float | None = None,
     guard: OllamaConcurrencyGuard | None = None,
 ) -> str:
     """Invokes local ModelFusion HTTP server (:5000) under the shared OllamaConcurrencyGuard."""
+    if is_pause_or_stop_requested():
+        return ""
     base = endpoint.rstrip("/")
     combined_prompt = f"{system_prompt}\n\n{user_prompt}".strip()
     disable_fusion = os.environ.get("RFCHUNT_DISABLE_FUSION", "0").strip() == "1"
@@ -552,7 +649,10 @@ def _call_modelfusion_orchestrate(
         want_fusion = not disable_fusion
     from engine.ollama_concurrency_guard import should_disable_thinking_for_json
 
-    payload_orch = {
+    use_stream = getattr(httpx.post, "__module__", "").startswith("httpx") and callable(
+        getattr(httpx, "stream", None)
+    )
+    payload_orch: dict[str, Any] = {
         "prompt": combined_prompt,
         "system": system_prompt,
         "task": "code-vulnerability-detection",
@@ -564,13 +664,15 @@ def _call_modelfusion_orchestrate(
         "model": model_name,
         "temperature": 0.1,
         "max_tokens": 1024,
+        "stream": bool(use_stream),
     }
     if should_disable_thinking_for_json(model_name):
         payload_orch["think"] = False
-    payload_openai = {
+    payload_openai: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.1,
         "max_tokens": 1024,
+        "stream": bool(use_stream),
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -580,8 +682,15 @@ def _call_modelfusion_orchestrate(
     eff_guard = guard or get_shared_ollama_guard()
     if eff_guard.is_circuit_open():
         raise OllamaCircuitOpenError("Ollama circuit breaker is open")
+    httpx_timeout = (
+        httpx.Timeout(float(timeout_sec), connect=10.0)
+        if (timeout_sec is not None and float(timeout_sec) > 0)
+        else httpx.Timeout(None)
+    )
     with eff_guard.acquire(timeout_sec=eff_guard.acquire_timeout_sec) as acquired:
         if not acquired:
+            if is_pause_or_stop_requested():
+                return ""
             raise OllamaLockTimeoutError("Timed out acquiring Ollama concurrency slot")
         if eff_guard.is_circuit_open():
             raise OllamaCircuitOpenError("Ollama circuit breaker is open")
@@ -590,40 +699,55 @@ def _call_modelfusion_orchestrate(
             ("/api/orchestrate", payload_orch),
             ("/v1/chat/completions", payload_openai),
         ):
-            try:
-                resp = httpx.post(f"{base}{path}", json=body, timeout=timeout_sec)
-            except (httpx.HTTPError, OSError) as exc:
-                if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+            if is_pause_or_stop_requested():
+                return ""
+            if use_stream:
+                try:
+                    with httpx.stream("POST", f"{base}{path}", json=body, timeout=httpx_timeout) as resp:
+                        if resp.status_code == 404:
+                            continue
+                        if resp.status_code >= 400:
+                            body_txt = resp.read().decode("utf-8", errors="replace")
+                            is_oom = eff_guard.is_oom_500(resp.status_code, body_txt)
+                            if resp.status_code >= 500:
+                                eff_guard.record_failure(is_oom=is_oom)
+                            raise OllamaChatHttpError(resp.status_code, body_txt, is_oom=is_oom)
+                        txt, paused = _read_streaming_response(resp, eff_guard)
+                        if paused:
+                            return ""
+                        eff_guard.record_success()
+                        if txt.strip():
+                            return txt.strip()
+                        continue
+                except OllamaChatHttpError:
+                    raise
+                except (httpx.HTTPError, OSError) as exc:
+                    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                        break
                     eff_guard.record_failure(is_oom=False)
-                    break
-                continue
-            if resp.status_code == 404:
-                continue
-            if resp.status_code >= 400:
-                body_txt = resp.text or ""
-                is_oom = eff_guard.is_oom_500(resp.status_code, body_txt)
-                if resp.status_code >= 500:
-                    eff_guard.record_failure(is_oom=is_oom)
-                raise OllamaChatHttpError(resp.status_code, body_txt, is_oom=is_oom)
-            eff_guard.record_success()
-            try:
-                data = resp.json()
-            except Exception:  # noqa: BLE001
-                return (resp.text or "").strip()
-            if isinstance(data, dict):
-                txt = str(
-                    data.get("content")
-                    or data.get("response")
-                    or data.get("result")
-                    or data.get("answer")
-                    or ((data.get("message") or {}).get("content") if isinstance(data.get("message"), dict) else "")
-                    or (
-                        (((data.get("choices") or [{}])[0].get("message") or {}).get("content"))
-                        if isinstance(data.get("choices"), list) and data.get("choices")
-                        else ""
-                    )
-                    or ""
-                ).strip()
+                    continue
+            else:
+                try:
+                    resp = httpx.post(f"{base}{path}", json=body, timeout=timeout_sec)
+                except (httpx.HTTPError, OSError) as exc:
+                    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+                        break
+                    eff_guard.record_failure(is_oom=False)
+                    continue
+                if resp.status_code == 404:
+                    continue
+                if resp.status_code >= 400:
+                    body_txt = resp.text or ""
+                    is_oom = eff_guard.is_oom_500(resp.status_code, body_txt)
+                    if resp.status_code >= 500:
+                        eff_guard.record_failure(is_oom=is_oom)
+                    raise OllamaChatHttpError(resp.status_code, body_txt, is_oom=is_oom)
+                eff_guard.record_success()
+                try:
+                    data = resp.json()
+                except Exception:  # noqa: BLE001
+                    return (resp.text or "").strip()
+                txt = _extract_streamed_text_from_obj(data).strip()
                 if txt:
                     return txt
     return ""
@@ -656,7 +780,7 @@ def verify_gha_findings_with_llm(
     offline: bool | None = None,
     ollama_endpoint: str | None = None,
     probe_timeout_sec: float = HEALTH_PROBE_MAX_TIMEOUT_SEC,
-    request_timeout_sec: float = 25.0,
+    request_timeout_sec: float | None = None,
     env_local_path: str | Path | None = None,
     force_ollama: bool = False,
     guard: OllamaConcurrencyGuard | None = None,
@@ -803,6 +927,9 @@ def verify_gha_findings_with_llm(
             downshifted_from: list[str] = []
             last_exc: Exception | None = None
             while queue:
+                if is_pause_or_stop_requested():
+                    telemetry["status"] = "paused_by_sentinel"
+                    return [], telemetry
                 if eff_guard.is_circuit_open():
                     telemetry["status"] = "skipped_circuit_open"
                     if downshifted_from:

@@ -336,7 +336,7 @@ class PaidModelConfig:
     arbiter_model: str = ""
     panel_models: Tuple[str, ...] = ()
     source_file: Optional[str] = None
-    timeout_sec: float = 120.0
+    timeout_sec: Optional[float] = None
     providers: Dict[str, PaidProviderEndpoint] = field(default_factory=dict)
     reason: str = "no_env_local_paid_models"
     hybrid_mode: bool = False
@@ -704,13 +704,15 @@ def load_paid_model_config(
     elif primary_model.lower().startswith("gemini-") and "gemini" in providers:
         primary_provider = "gemini"
 
-    timeout_raw = env_map.get("RFCHUNT_PAID_TIMEOUT") or env_map.get("PAID_MODEL_TIMEOUT") or os.environ.get("OLLAMA_TIMEOUT") or "120.0"
-    try:
-        timeout_sec = float(timeout_raw)
-        if timeout_sec <= 0:
-            timeout_sec = 120.0
-    except ValueError:
-        timeout_sec = 120.0
+    timeout_raw = env_map.get("RFCHUNT_PAID_TIMEOUT") or env_map.get("PAID_MODEL_TIMEOUT") or os.environ.get("OLLAMA_TIMEOUT") or ""
+    timeout_sec: Optional[float] = None
+    if timeout_raw.strip():
+        try:
+            parsed_to = float(timeout_raw)
+            if parsed_to > 0:
+                timeout_sec = parsed_to
+        except ValueError:
+            timeout_sec = None
 
     explicit_hybrid = _truthy(env_map.get("RFCHUNT_HYBRID_PANEL")) or _truthy(
         os.environ.get("RFCHUNT_HYBRID_PANEL")
@@ -765,9 +767,15 @@ class PaidModelClient:
         client: Optional[httpx.Client] = None,
     ) -> None:
         self.config = config
-        self.timeout = float(timeout if (timeout is not None and timeout > 0) else (config.timeout_sec or 120.0))
+        if timeout is not None and float(timeout) > 0:
+            self.timeout: Optional[float] = float(timeout)
+        elif config.timeout_sec is not None and float(config.timeout_sec) > 0:
+            self.timeout = float(config.timeout_sec)
+        else:
+            self.timeout = None
         self._owns_client = client is None
-        self.client = client or httpx.Client(timeout=httpx.Timeout(self.timeout, connect=10.0))
+        httpx_timeout = httpx.Timeout(self.timeout, connect=10.0) if self.timeout is not None else httpx.Timeout(None)
+        self.client = client or httpx.Client(timeout=httpx_timeout)
 
     def close(self) -> None:
         if self._owns_client and getattr(self, "client", None) is not None:
@@ -805,6 +813,13 @@ class PaidModelClient:
         """
         if not self.config.enabled:
             return ""
+        try:
+            from engine.ollama_concurrency_guard import is_pause_or_stop_requested
+
+            if is_pause_or_stop_requested():
+                return ""
+        except Exception:
+            pass
 
         endpoint, wire_model = self.config.resolve_provider_for_model(model)
 

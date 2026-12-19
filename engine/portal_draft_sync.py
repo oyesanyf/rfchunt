@@ -352,9 +352,9 @@ def _validate_loopback_cdp_url(cdp_url: str) -> str:
     return f"{parsed.scheme}://{host}:{port}"
 
 
-def _probe_cdp_version(cdp_url: str, *, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+def _probe_cdp_version(cdp_url: str, *, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
     clean_cdp = _validate_loopback_cdp_url(cdp_url)
-    eff_timeout = min(1.5, max(0.2, float(timeout)))
+    eff_timeout: Optional[float] = min(1.5, max(0.2, float(timeout))) if timeout is not None else None
     req = urllib.request.Request(f"{clean_cdp}/json/version", method="GET")
     try:
         with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
@@ -3328,13 +3328,14 @@ def _url_matches_hackerone_target(cur_url: str, target_url: str) -> bool:
     return bool(tgt_path) and cur_path.startswith(tgt_path)
 
 
-def _goto_hackerone_page(page: Any, url: str, *, timeout: int = 30000) -> None:
+def _goto_hackerone_page(page: Any, url: str, *, timeout: Optional[int] = None) -> None:
     """
     Navigate a Playwright CDP page to a HackerOne URL, tolerating transient
     `net::ERR_ABORTED` caused by HackerOne's React/SPA client-side redirects.
     """
+    eff_nav_timeout = int(timeout) if timeout is not None else 0
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        page.goto(url, wait_until="domcontentloaded", timeout=eff_nav_timeout)
         return
     except Exception as exc:
         if "ERR_ABORTED" not in str(exc):
@@ -3347,7 +3348,7 @@ def _goto_hackerone_page(page: Any, url: str, *, timeout: int = 30000) -> None:
     if _url_matches_hackerone_target(str(getattr(page, "url", "") or ""), url):
         return
     try:
-        page.goto(url, wait_until="commit", timeout=timeout)
+        page.goto(url, wait_until="commit", timeout=eff_nav_timeout)
     except Exception as retry_exc:
         if "ERR_ABORTED" in str(retry_exc):
             try:
@@ -3360,7 +3361,8 @@ def _goto_hackerone_page(page: Any, url: str, *, timeout: int = 30000) -> None:
         raise
     try:
         if hasattr(page, "wait_for_load_state"):
-            page.wait_for_load_state("domcontentloaded", timeout=min(timeout, 20000))
+            load_timeout = min(eff_nav_timeout, 20000) if timeout is not None else 0
+            page.wait_for_load_state("domcontentloaded", timeout=load_timeout)
     except Exception:
         pass
     try:
@@ -3385,7 +3387,7 @@ def _fetch_live_portal_drafts(
     except Exception:
         pass
     drafts_url = validate_hackerone_url(PORTAL_DRAFTS_FETCH_URL)
-    _goto_hackerone_page(page, drafts_url, timeout=30000)
+    _goto_hackerone_page(page, drafts_url, timeout=None)
     try:
         page.wait_for_timeout(1200)
     except Exception:
@@ -3637,7 +3639,7 @@ def _fill_and_save_portal_draft(
     verify_in_portal: bool = True,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     target_url = validate_hackerone_url(str(candidate["target_url"]))
-    _goto_hackerone_page(page, target_url, timeout=30000)
+    _goto_hackerone_page(page, target_url, timeout=None)
     try:
         page.wait_for_timeout(1200)
     except Exception:
@@ -3653,7 +3655,7 @@ def _fill_and_save_portal_draft(
 
     try:
         if hasattr(page, "wait_for_selector"):
-            page.wait_for_selector("#report_title, #report_vulnerability_information", timeout=15000)
+            page.wait_for_selector("#report_title, #report_vulnerability_information", timeout=0)
     except Exception:
         pass
 
@@ -4250,7 +4252,7 @@ def save_portal_drafts_via_cdp(
         }
 
     if cdp_connector is None:
-        if _probe_cdp_version(clean_cdp_url, timeout=1.5) is None:
+        if _probe_cdp_version(clean_cdp_url) is None:
             return {
                 **base_flags,
                 "status": "cdp_unreachable",

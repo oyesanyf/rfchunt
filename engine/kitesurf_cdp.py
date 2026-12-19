@@ -77,7 +77,7 @@ class KitesurfConfig:
     cdp_url: Optional[str] = None
     auth_token: Optional[str] = None
     headers: Dict[str, str] = field(default_factory=dict)
-    timeout_sec: float = 15.0
+    timeout_sec: Optional[float] = None
     settle_ms: int = 800
     max_response_bytes: int = 5 * 1024 * 1024
     max_dom_chars: int = 500_000
@@ -238,7 +238,7 @@ def _discover_ws_from_http(
     http_cdp_url: str,
     *,
     headers: Dict[str, str],
-    timeout_sec: float,
+    timeout_sec: Optional[float],
     authorized: bool,
 ) -> Tuple[Optional[str], Optional[str]]:
     """
@@ -254,7 +254,11 @@ def _discover_ws_from_http(
         version_url = urlunparse((parsed.scheme, parsed.netloc, f"{base_path}/json/version", "", "", ""))
 
     try:
-        with httpx.Client(trust_env=False, timeout=min(float(timeout_sec), 10.0), follow_redirects=False) as client:
+        with httpx.Client(
+            trust_env=False,
+            timeout=(min(float(timeout_sec), 10.0) if timeout_sec is not None else None),
+            follow_redirects=False,
+        ) as client:
             resp = client.get(version_url, headers=headers)
             resp.raise_for_status()
             payload = resp.json()
@@ -380,16 +384,19 @@ def _sync_send_cmd(
     params: Optional[Dict[str, Any]] = None,
     *,
     session_id: Optional[str] = None,
-    timeout: float = 10.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     cid, wire = state.build_command(method, params, session_id=session_id)
     ws.send(wire)
-    deadline = time.monotonic() + max(0.5, float(timeout))
+    deadline = (time.monotonic() + max(0.5, float(timeout))) if timeout is not None else None
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"Timed out waiting for CDP response to {method}")
-        raw = ws.recv(timeout=remaining)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for CDP response to {method}")
+            raw = ws.recv(timeout=remaining)
+        else:
+            raw = ws.recv()
         try:
             msg = json.loads(raw) if isinstance(raw, (str, bytes)) else {}
         except ValueError:
@@ -404,18 +411,22 @@ def _sync_send_cmd(
             state.handle_event(msg)
 
 
-def _sync_pump_events(ws: Any, state: _CdpSessionState, *, timeout_sec: float, stop_on_load: bool) -> None:
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+def _sync_pump_events(ws: Any, state: _CdpSessionState, *, timeout_sec: Optional[float], stop_on_load: bool) -> None:
+    deadline = (time.monotonic() + max(0.0, float(timeout_sec))) if timeout_sec is not None else None
     while True:
         if stop_on_load and state.load_fired:
             break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_chunk = min(remaining, 0.25)
+        else:
+            wait_chunk = 0.25
         try:
-            raw = ws.recv(timeout=min(remaining, 0.25))
+            raw = ws.recv(timeout=wait_chunk)
         except TimeoutError:
-            if stop_on_load and not state.load_fired and time.monotonic() < deadline:
+            if stop_on_load and not state.load_fired and (deadline is None or time.monotonic() < deadline):
                 continue
             break
         except websockets.exceptions.ConnectionClosed:
@@ -429,13 +440,16 @@ def _sync_pump_events(ws: Any, state: _CdpSessionState, *, timeout_sec: float, s
 
 
 def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessionState) -> None:
-    timeout_sec = max(1.0, float(state.config.timeout_sec))
+    timeout_sec: Optional[float] = (
+        max(1.0, float(state.config.timeout_sec)) if state.config.timeout_sec is not None else None
+    )
+    cmd_timeout: Optional[float] = min(timeout_sec, 5.0) if timeout_sec is not None else None
     max_ws_size = max(10 * 1024 * 1024, int(state.config.max_response_bytes) * 2)
     with websockets.sync.client.connect(
         ws_url,
         additional_headers=ws_headers or None,
         open_timeout=timeout_sec,
-        close_timeout=2.0,
+        close_timeout=(2.0 if timeout_sec is not None else None),
         max_size=max_ws_size,
         proxy=None,
     ) as ws:
@@ -446,7 +460,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
                     state,
                     "Target.createBrowserContext",
                     {"disposeOnDetach": True},
-                    timeout=min(timeout_sec, 5.0),
+                    timeout=cmd_timeout,
                 )
                 state.browser_context_id = ctx_res.get("browserContextId")
             except _CdpProtocolError:
@@ -456,7 +470,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
                 create_params: Dict[str, Any] = {"url": "about:blank"}
                 if state.browser_context_id:
                     create_params["browserContextId"] = state.browser_context_id
-                tgt_res = _sync_send_cmd(ws, state, "Target.createTarget", create_params, timeout=min(timeout_sec, 5.0))
+                tgt_res = _sync_send_cmd(ws, state, "Target.createTarget", create_params, timeout=cmd_timeout)
                 state.target_id = tgt_res.get("targetId")
                 if state.target_id:
                     try:
@@ -465,7 +479,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
                             state,
                             "Target.attachToTarget",
                             {"targetId": state.target_id, "flatten": True},
-                            timeout=min(timeout_sec, 5.0),
+                            timeout=cmd_timeout,
                         )
                         state.session_id = att_res.get("sessionId")
                     except _CdpProtocolError:
@@ -477,7 +491,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
             sid = state.session_id
             for domain_cmd in ("Page.enable", "Network.enable", "Runtime.enable"):
                 try:
-                    _sync_send_cmd(ws, state, domain_cmd, {}, session_id=sid, timeout=min(timeout_sec, 5.0))
+                    _sync_send_cmd(ws, state, domain_cmd, {}, session_id=sid, timeout=cmd_timeout)
                 except _CdpProtocolError:
                     pass
 
@@ -497,7 +511,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
                         "Network.getResponseBody",
                         {"requestId": rid},
                         session_id=sid,
-                        timeout=min(timeout_sec, 5.0),
+                        timeout=cmd_timeout,
                     )
                     raw_body = body_res.get("body")
                     b64_flag = bool(body_res.get("base64Encoded", False))
@@ -520,7 +534,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
                         "awaitPromise": True,
                     },
                     session_id=sid,
-                    timeout=min(timeout_sec, 5.0),
+                    timeout=cmd_timeout,
                 )
                 state.apply_dom_eval_result(eval_res)
             except _CdpProtocolError:
@@ -528,7 +542,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
         finally:
             if state.target_id:
                 try:
-                    _sync_send_cmd(ws, state, "Target.closeTarget", {"targetId": state.target_id}, timeout=2.0)
+                    _sync_send_cmd(ws, state, "Target.closeTarget", {"targetId": state.target_id}, timeout=cmd_timeout)
                 except Exception:
                     pass
             if state.browser_context_id:
@@ -538,7 +552,7 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
                         state,
                         "Target.disposeBrowserContext",
                         {"browserContextId": state.browser_context_id},
-                        timeout=2.0,
+                        timeout=cmd_timeout,
                     )
                 except Exception:
                     pass
@@ -551,17 +565,20 @@ async def _async_send_cmd(
     params: Optional[Dict[str, Any]] = None,
     *,
     session_id: Optional[str] = None,
-    timeout: float = 10.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     cid, wire = state.build_command(method, params, session_id=session_id)
     await ws.send(wire)
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.5, float(timeout))
+    deadline = (loop.time() + max(0.5, float(timeout))) if timeout is not None else None
     while True:
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError(f"Timed out waiting for CDP response to {method}")
-        raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+        if deadline is not None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for CDP response to {method}")
+            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+        else:
+            raw = await ws.recv()
         try:
             msg = json.loads(raw) if isinstance(raw, (str, bytes)) else {}
         except ValueError:
@@ -576,19 +593,23 @@ async def _async_send_cmd(
             state.handle_event(msg)
 
 
-async def _async_pump_events(ws: Any, state: _CdpSessionState, *, timeout_sec: float, stop_on_load: bool) -> None:
+async def _async_pump_events(ws: Any, state: _CdpSessionState, *, timeout_sec: Optional[float], stop_on_load: bool) -> None:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.0, float(timeout_sec))
+    deadline = (loop.time() + max(0.0, float(timeout_sec))) if timeout_sec is not None else None
     while True:
         if stop_on_load and state.load_fired:
             break
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            break
+        if deadline is not None:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            wait_chunk = min(remaining, 0.25)
+        else:
+            wait_chunk = 0.25
         try:
-            raw = await asyncio.wait_for(ws.recv(), timeout=min(remaining, 0.25))
+            raw = await asyncio.wait_for(ws.recv(), timeout=wait_chunk)
         except asyncio.TimeoutError:
-            if stop_on_load and not state.load_fired and loop.time() < deadline:
+            if stop_on_load and not state.load_fired and (deadline is None or loop.time() < deadline):
                 continue
             break
         except websockets.exceptions.ConnectionClosed:
@@ -602,13 +623,16 @@ async def _async_pump_events(ws: Any, state: _CdpSessionState, *, timeout_sec: f
 
 
 async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessionState) -> None:
-    timeout_sec = max(1.0, float(state.config.timeout_sec))
+    timeout_sec: Optional[float] = (
+        max(1.0, float(state.config.timeout_sec)) if state.config.timeout_sec is not None else None
+    )
+    cmd_timeout: Optional[float] = min(timeout_sec, 5.0) if timeout_sec is not None else None
     max_ws_size = max(10 * 1024 * 1024, int(state.config.max_response_bytes) * 2)
     async with websockets.asyncio.client.connect(
         ws_url,
         additional_headers=ws_headers or None,
         open_timeout=timeout_sec,
-        close_timeout=2.0,
+        close_timeout=(2.0 if timeout_sec is not None else None),
         max_size=max_ws_size,
         proxy=None,
     ) as ws:
@@ -619,7 +643,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
                     state,
                     "Target.createBrowserContext",
                     {"disposeOnDetach": True},
-                    timeout=min(timeout_sec, 5.0),
+                    timeout=cmd_timeout,
                 )
                 state.browser_context_id = ctx_res.get("browserContextId")
             except _CdpProtocolError:
@@ -630,7 +654,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
                 if state.browser_context_id:
                     create_params["browserContextId"] = state.browser_context_id
                 tgt_res = await _async_send_cmd(
-                    ws, state, "Target.createTarget", create_params, timeout=min(timeout_sec, 5.0)
+                    ws, state, "Target.createTarget", create_params, timeout=cmd_timeout
                 )
                 state.target_id = tgt_res.get("targetId")
                 if state.target_id:
@@ -640,7 +664,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
                             state,
                             "Target.attachToTarget",
                             {"targetId": state.target_id, "flatten": True},
-                            timeout=min(timeout_sec, 5.0),
+                            timeout=cmd_timeout,
                         )
                         state.session_id = att_res.get("sessionId")
                     except _CdpProtocolError:
@@ -652,7 +676,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
             sid = state.session_id
             for domain_cmd in ("Page.enable", "Network.enable", "Runtime.enable"):
                 try:
-                    await _async_send_cmd(ws, state, domain_cmd, {}, session_id=sid, timeout=min(timeout_sec, 5.0))
+                    await _async_send_cmd(ws, state, domain_cmd, {}, session_id=sid, timeout=cmd_timeout)
                 except _CdpProtocolError:
                     pass
 
@@ -674,7 +698,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
                         "Network.getResponseBody",
                         {"requestId": rid},
                         session_id=sid,
-                        timeout=min(timeout_sec, 5.0),
+                        timeout=cmd_timeout,
                     )
                     raw_body = body_res.get("body")
                     b64_flag = bool(body_res.get("base64Encoded", False))
@@ -697,7 +721,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
                         "awaitPromise": True,
                     },
                     session_id=sid,
-                    timeout=min(timeout_sec, 5.0),
+                    timeout=cmd_timeout,
                 )
                 state.apply_dom_eval_result(eval_res)
             except _CdpProtocolError:
@@ -705,7 +729,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
         finally:
             if state.target_id:
                 try:
-                    await _async_send_cmd(ws, state, "Target.closeTarget", {"targetId": state.target_id}, timeout=2.0)
+                    await _async_send_cmd(ws, state, "Target.closeTarget", {"targetId": state.target_id}, timeout=cmd_timeout)
                 except Exception:
                     pass
             if state.browser_context_id:
@@ -715,7 +739,7 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
                         state,
                         "Target.disposeBrowserContext",
                         {"browserContextId": state.browser_context_id},
-                        timeout=2.0,
+                        timeout=cmd_timeout,
                     )
                 except Exception:
                     pass
@@ -871,7 +895,7 @@ def crawl_with_kitesurf(
     authorized: bool = False,
     capture_har: bool = True,
     har_output_path: Optional[str] = None,
-    timeout_sec: float = 15.0,
+    timeout_sec: Optional[float] = None,
     settle_ms: int = 800,
 ) -> KitesurfCrawlResult:
     cfg = KitesurfConfig(

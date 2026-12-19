@@ -758,7 +758,7 @@ class PythonAIScanner:
 DEFAULT_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-_AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC: float = 90.0
+_AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC: Optional[float] = None
 _AISCAN_DEFAULT_NATIVE_MAX_FILES: int = 10_000
 _AISCAN_WALK_SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -1007,11 +1007,12 @@ class AiscanIntegrator:
 
         # Attempt native Rust binary if installed (or explicitly assigned on the instance)
         if self.binary_path:
-            base_t = _AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC
+            base_t: Optional[float] = _AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC
             raw_t = os.environ.get("RFCHUNT_AISCAN_NATIVE_TIMEOUT_SEC", "").strip()
             if raw_t:
                 try:
-                    base_t = max(5.0, float(raw_t))
+                    parsed_t = float(raw_t)
+                    base_t = max(5.0, parsed_t) if parsed_t > 0 else None
                 except ValueError:
                     base_t = _AISCAN_DEFAULT_NATIVE_TIMEOUT_SEC
 
@@ -1023,6 +1024,7 @@ class AiscanIntegrator:
                 except ValueError:
                     native_max_files = _AISCAN_DEFAULT_NATIVE_MAX_FILES
 
+            run_native = True
             native_budget: Optional[float] = base_t
             if deadline is not None:
                 rem = deadline - time.monotonic()
@@ -1031,11 +1033,12 @@ class AiscanIntegrator:
                         "Skipping native aiscan binary: remaining budget %.2fs < 5.0s; using Python fallback",
                         rem,
                     )
-                    native_budget = None
+                    run_native = False
                 else:
-                    native_budget = min(base_t, max(5.0, rem * 0.6))
+                    rem_cap = max(5.0, rem * 0.6)
+                    native_budget = min(base_t, rem_cap) if base_t is not None else rem_cap
 
-            if native_budget is not None:
+            if run_native:
                 native_targets, is_mega = _select_aiscan_native_targets(tp, max_files=native_max_files)
                 if is_mega:
                     if native_targets:
@@ -1050,33 +1053,40 @@ class AiscanIntegrator:
                             native_max_files,
                         )
                 if native_targets:
-                    native_deadline = time.monotonic() + native_budget
-                    cf = CREATE_NO_WINDOW if (sys.platform == "win32" or os.name == "nt") else 0
+                    from engine.host_containment import get_silent_subprocess_kwargs
+
+                    native_deadline = (
+                        (time.monotonic() + native_budget)
+                        if (native_budget is not None and native_budget > 0)
+                        else None
+                    )
                     for idx, nt in enumerate(native_targets):
-                        rem_native = native_deadline - time.monotonic()
-                        if rem_native < (1.0 if idx == 0 else 5.0):
-                            logger.info(
-                                "Native aiscan budget exhausted (%.2fs remaining); switching to Python fallback",
-                                rem_native,
+                        per_timeout: Optional[float] = None
+                        if native_deadline is not None:
+                            rem_native = native_deadline - time.monotonic()
+                            if rem_native < (1.0 if idx == 0 else 5.0):
+                                logger.info(
+                                    "Native aiscan budget exhausted (%.2fs remaining); switching to Python fallback",
+                                    rem_native,
+                                )
+                                break
+                            per_timeout = (
+                                min(rem_native, max(15.0, float(native_budget) * 0.6))
+                                if len(native_targets) > 1 and native_budget is not None
+                                else rem_native
                             )
-                            break
-                        per_timeout = (
-                            min(rem_native, max(15.0, native_budget * 0.6))
-                            if len(native_targets) > 1
-                            else rem_native
-                        )
                         try:
-                            proc = subprocess.run(
-                                [str(self.binary_path), "audit", "--json", str(nt)],
-                                shell=False,
-                                stdin=subprocess.DEVNULL,
+                            sp_kwargs = get_silent_subprocess_kwargs(
                                 capture_output=True,
                                 text=True,
                                 encoding="utf-8",
                                 errors="replace",
                                 timeout=per_timeout,
                                 check=False,
-                                creationflags=cf,
+                            )
+                            proc = subprocess.run(
+                                [str(self.binary_path), "audit", "--json", str(nt)],
+                                **sp_kwargs,
                             )
                             raw_out = (proc.stdout or "").strip()
                             if raw_out:

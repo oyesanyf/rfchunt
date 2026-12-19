@@ -979,7 +979,7 @@ def parse_uploaded_diagram(
         # Optional local multimodal Ollama vision extraction (strict <=400ms tag probe; zero cloud egress)
         if use_vision_llm and os.environ.get("RFCHUNT_OFFLINE") != "1":
             try:
-                with urllib.request.urlopen(f"{ollama_endpoint.rstrip('/')}/api/tags", timeout=0.4) as resp:
+                with urllib.request.urlopen(f"{ollama_endpoint.rstrip('/')}/api/tags") as resp:
                     tags_doc = json.loads(resp.read().decode("utf-8", errors="replace"))
                 vision_models = [
                     str(m.get("name") or "")
@@ -1006,7 +1006,7 @@ def parse_uploaded_diagram(
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=25.0) as vresp:
+                    with urllib.request.urlopen(req) as vresp:
                         vjson = json.loads(vresp.read().decode("utf-8", errors="replace"))
                     vtext = str(vjson.get("response") or "")
                     m_obj = re.search(r"\{.*\}", vtext, re.DOTALL)
@@ -1560,12 +1560,14 @@ class StrideThreatModeler:
         model: str | None = None,
         sec_model: str | None = None,
         max_files: int = 1200,
+        render_stride_diagrams: bool = True,
     ) -> None:
         self.use_fusion = bool(use_fusion) and not bool(embedded)
         self.embedded = bool(embedded)
         self.model = model
         self.sec_model = sec_model
         self.max_files = max(50, int(max_files))
+        self.render_stride_diagrams = bool(render_stride_diagrams)
 
     def _collect_repo_files(self, repo_root: Path) -> list[Path]:
         if repo_root.is_file():
@@ -1758,7 +1760,25 @@ class StrideThreatModeler:
     ) -> tuple[list[StrideThreatScenario], list[SecurityRequirement]]:
         scenarios: list[StrideThreatScenario] = []
         requirements: list[SecurityRequirement] = []
-        finding_list = [f for f in (existing_findings or ()) if isinstance(f, dict)]
+        _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
+        finding_list: list[dict[str, Any]] = []
+        _seen_finding_keys: set[tuple[str, str]] = set()
+        for f in existing_findings or ():
+            if not isinstance(f, dict):
+                continue
+            fpath_s = str(f.get("file_path") or f.get("file") or "").lower()
+            if any(p in fpath_s for p in _noise_parts):
+                continue
+            sev_s = str(f.get("severity") or "").upper()
+            try:
+                conf_v = float(f.get("confidence", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                conf_v = 1.0
+            key = (Path(fpath_s).name, str(f.get("title") or f.get("rule_id") or "")[:90].lower())
+            if (sev_s in ("LOW", "INFO") or conf_v < 0.45) and key in _seen_finding_keys:
+                continue
+            _seen_finding_keys.add(key)
+            finding_list.append(f)
 
         t_counter = 0
         r_counter = 0
@@ -2376,6 +2396,7 @@ class StrideThreatModeler:
         force_generate: bool = False,
         write_to_repo: bool = False,
         dry_run: bool = False,
+        render_diagrams: bool | None = None,
     ) -> dict[str, Any]:
         """
         Detects existing threat models in `target_path` and—when missing or `force_generate=True`—
@@ -2444,34 +2465,41 @@ class StrideThreatModeler:
             requirements,
             real_rel_paths,
         )
+        should_render_diagrams = (
+            self.render_stride_diagrams if render_diagrams is None else bool(render_diagrams)
+        )
         attack_trees = self._build_attack_trees(scenarios, max_trees=min(5, max(1, len(components))))
         arch_mermaid = render_architecture_mermaid(components, flows, boundaries)
-        arch_svg = render_architecture_svg(root.name, components, flows, boundaries)
 
         out_root.mkdir(parents=True, exist_ok=True)
-        arch_svg_file = out_root / "threat_model_architecture.svg"
-        arch_svg_file.write_text(arch_svg, encoding="utf-8")
-        arch_png_path = render_architecture_png(
-            root.name,
-            components,
-            flows,
-            boundaries,
-            out_root / "threat_model_architecture.png",
-        )
-
-        diagram_files: list[str] = [str(arch_svg_file)]
-        if arch_png_path:
-            diagram_files.append(arch_png_path)
-        for tree in attack_trees:
-            slug = _slugify(f"{tree.tree_id}_{tree.component_id}_{tree.mitre_attack_id}")
-            svg_file = out_root / f"attack_tree_{slug}.svg"
-            svg_file.write_text(render_attack_tree_svg(tree), encoding="utf-8")
-            tree.svg_path = str(svg_file)
-            diagram_files.append(str(svg_file))
-            png_written = render_attack_tree_png(tree, out_root / f"attack_tree_{slug}.png")
-            if png_written:
-                tree.png_path = png_written
-                diagram_files.append(png_written)
+        diagram_files: list[str] = []
+        arch_svg_str = ""
+        arch_png_path = ""
+        if should_render_diagrams:
+            arch_svg = render_architecture_svg(root.name, components, flows, boundaries)
+            arch_svg_file = out_root / "threat_model_architecture.svg"
+            arch_svg_file.write_text(arch_svg, encoding="utf-8")
+            arch_svg_str = str(arch_svg_file)
+            diagram_files.append(arch_svg_str)
+            arch_png_path = render_architecture_png(
+                root.name,
+                components,
+                flows,
+                boundaries,
+                out_root / "threat_model_architecture.png",
+            )
+            if arch_png_path:
+                diagram_files.append(arch_png_path)
+            for tree in attack_trees:
+                slug = _slugify(f"{tree.tree_id}_{tree.component_id}_{tree.mitre_attack_id}")
+                svg_file = out_root / f"attack_tree_{slug}.svg"
+                svg_file.write_text(render_attack_tree_svg(tree), encoding="utf-8")
+                tree.svg_path = str(svg_file)
+                diagram_files.append(str(svg_file))
+                png_written = render_attack_tree_png(tree, out_root / f"attack_tree_{slug}.png")
+                if png_written:
+                    tree.png_path = png_written
+                    diagram_files.append(png_written)
 
         report_md = self._render_markdown_report(
             repo_name=root.name,
@@ -2486,7 +2514,7 @@ class StrideThreatModeler:
             attack_trees=attack_trees,
             fusion_meta=fusion_meta,
             arch_mermaid=arch_mermaid,
-            arch_svg_path=str(arch_svg_file),
+            arch_svg_path=arch_svg_str or "skipped (--no-stride-diagrams)",
             arch_png_path=arch_png_path,
             parsed_diagrams=parsed_diagrams,
         )
@@ -2512,9 +2540,10 @@ class StrideThreatModeler:
             "markdown": str(md_file),
             "json": str(out_root / "threat_model_stride.json"),
             "sarif": str(sarif_file),
-            "architecture_svg": str(arch_svg_file),
-            "attack_tree_svgs": [t.svg_path for t in attack_trees],
+            "architecture_svg": arch_svg_str,
+            "attack_tree_svgs": [t.svg_path for t in attack_trees if t.svg_path],
             "all_diagrams": diagram_files,
+            "diagrams_rendered": should_render_diagrams,
         }
         if arch_png_path:
             report_files["architecture_png"] = arch_png_path

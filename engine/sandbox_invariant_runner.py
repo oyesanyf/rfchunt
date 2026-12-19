@@ -1163,8 +1163,8 @@ class SandboxInvariantRunner:
         memory_limit: str = "512m",
         cpus: str = "1.0",
         pids_limit: int = 128,
-        docker_timeout: float = 3.0,
-        execution_timeout: float = 60.0,
+        docker_timeout: Optional[float] = None,
+        execution_timeout: Optional[float] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
     ) -> None:
         self._docker_bin_override = docker_bin
@@ -1173,8 +1173,8 @@ class SandboxInvariantRunner:
         self.memory_limit = str(memory_limit).strip() or "512m"
         self.cpus = str(cpus).strip() or "1.0"
         self.pids_limit = max(32, int(pids_limit))
-        self.docker_timeout = max(0.5, float(docker_timeout))
-        self.execution_timeout = max(5.0, float(execution_timeout))
+        self.docker_timeout: Optional[float] = max(0.5, float(docker_timeout)) if docker_timeout is not None else None
+        self.execution_timeout: Optional[float] = max(5.0, float(execution_timeout)) if execution_timeout is not None else None
         self._runner = subprocess_runner or silent_subprocess_run
 
     def resolve_docker_bin(self) -> Optional[str]:
@@ -1215,7 +1215,11 @@ class SandboxInvariantRunner:
             err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
             return False, err[:240]
         except subprocess.TimeoutExpired:
-            return False, f"docker daemon probe timed out after {self.docker_timeout:.1f}s"
+            return False, (
+                f"docker daemon probe timed out after {self.docker_timeout:.1f}s"
+                if self.docker_timeout is not None
+                else "docker daemon probe timed out"
+            )
         except OSError as exc:
             return False, str(exc)
 
@@ -1461,7 +1465,11 @@ class SandboxInvariantRunner:
                         "docker_available": True,
                         "docker_version": docker_info,
                         "image_available": True,
-                        "error": f"sandbox invariant container timed out after {self.execution_timeout:.1f}s",
+                        "error": (
+                            f"sandbox invariant container timed out after {self.execution_timeout:.1f}s"
+                            if self.execution_timeout is not None
+                            else "sandbox invariant container timed out"
+                        ),
                         "runtime": runtime,
                     },
                     elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),

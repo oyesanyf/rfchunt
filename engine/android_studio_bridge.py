@@ -373,7 +373,7 @@ def _run_adb_argv(
     args: Sequence[str],
     *,
     serial: Optional[str] = None,
-    timeout: float = 15.0,
+    timeout: Optional[float] = None,
     allow_network_adb: bool = False,
 ) -> subprocess.CompletedProcess:
     if not toolchain.adb_exe:
@@ -400,18 +400,14 @@ def _run_adb_argv(
                 f"AI Replicator Stage 1 blocked forbidden ADB lateral-movement subcommand '{first_sub}'."
             )
     argv.extend(clean_args)
-    creationflags = CREATE_NO_WINDOW if _is_windows() else 0
-    return subprocess.run(
+    from engine.host_containment import silent_subprocess_run
+
+    return silent_subprocess_run(
         argv,
         capture_output=True,
         text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
         env=build_android_subprocess_env(toolchain),
         timeout=timeout,
-        shell=False,
-        creationflags=creationflags,
         check=False,
     )
 
@@ -419,7 +415,7 @@ def _run_adb_argv(
 def list_adb_devices(
     toolchain: Optional[AndroidToolchainStatus] = None,
     *,
-    timeout: float = 8.0,
+    timeout: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Lists connected physical USB Android devices and running emulators via `adb devices -l`."""
     tc = toolchain or discover_android_studio_toolchain()
@@ -463,7 +459,7 @@ def pull_package_apk(
     *,
     serial: Optional[str] = None,
     authorized: bool = False,
-    timeout: float = 30.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Pulls the installed base APK for an authorized package from a connected ADB device
@@ -505,7 +501,7 @@ def setup_adb_reverse_proxy(
     *,
     serial: Optional[str] = None,
     authorized: bool = False,
-    timeout: float = 10.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Configures `adb reverse tcp:<port> tcp:<port>` so an authorized Android device routes
@@ -532,7 +528,7 @@ def remove_adb_reverse_proxy(
     toolchain: Optional[AndroidToolchainStatus] = None,
     *,
     serial: Optional[str] = None,
-    timeout: float = 10.0,
+    timeout: Optional[float] = None,
 ) -> bool:
     port = int(local_port)
     if not (1024 <= port <= 65535):
@@ -553,7 +549,7 @@ def capture_adb_logcat_tail(
     serial: Optional[str] = None,
     lines: int = 200,
     authorized: bool = False,
-    timeout: float = 12.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Captures bounded read-only `adb logcat -d -t <N>` output for Level 4 on-device verification."""
     if not authorized:

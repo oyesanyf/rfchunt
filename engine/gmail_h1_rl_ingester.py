@@ -673,12 +673,12 @@ def fetch_hackerone_emails_via_gmail_cli(
     *,
     query: str = "from:hackerone.com",
     max_messages: int = 30,
-    timeout_sec: float = 25.0,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Strictly READ-ONLY fetch of HackerOne notification emails via the connected `gmail` plugin CLI:
       `gmail readonly read <query> --max <N> --json`
-    Falls back to `search` + `get` within a bounded total wall-clock budget.
+    Falls back to `search` + `get`.
     Never invokes any mutating subcommand (`send`, `trash`, `archive`, `mark-read`, etc.).
     """
     gmail_bin = find_gmail_cli_executable()
@@ -690,23 +690,19 @@ def fetch_hackerone_emails_via_gmail_cli(
     if "hackerone" not in safe_query.lower() and not safe_query.lower().startswith("from:github.com"):
         safe_query = f"from:hackerone.com ({safe_query})"
 
-    cf = CREATE_NO_WINDOW if os.name == "nt" else 0
-    total_budget = max(5.0, float(timeout_sec or 25.0))
-    deadline = time.monotonic() + total_budget
+    from engine.host_containment import silent_subprocess_run
+
+    total_budget: Optional[float] = max(5.0, float(timeout_sec)) if timeout_sec is not None else None
+    deadline: Optional[float] = (time.monotonic() + total_budget) if total_budget is not None else None
 
     # Fast path: search for message IDs first to minimize latency
     search_argv = [gmail_bin, "readonly", "search", safe_query, "--max", str(safe_max), "--json"]
     try:
-        s_proc = subprocess.run(
+        s_proc = silent_subprocess_run(
             search_argv,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            timeout=min(15.0, total_budget),
-            shell=False,
-            creationflags=cf,
+            timeout=total_budget,
             check=False,
         )
         if s_proc.returncode != 0:
@@ -721,23 +717,20 @@ def fetch_hackerone_emails_via_gmail_cli(
             if isinstance(search_items, list) and search_items:
                 messages: List[Dict[str, Any]] = []
                 for item in search_items[:safe_max]:
-                    rem_t = deadline - time.monotonic()
-                    if rem_t <= 1.0:
-                        break
+                    rem_t: Optional[float] = None
+                    if deadline is not None:
+                        rem_t = deadline - time.monotonic()
+                        if rem_t <= 1.0:
+                            break
                     msg_id = item.get("id") if isinstance(item, dict) else None
                     if not msg_id:
                         continue
                     get_argv = [gmail_bin, "readonly", "get", str(msg_id), "--json"]
-                    g_proc = subprocess.run(
+                    g_proc = silent_subprocess_run(
                         get_argv,
                         capture_output=True,
                         text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        stdin=subprocess.DEVNULL,
-                        timeout=min(8.0, rem_t),
-                        shell=False,
-                        creationflags=cf,
+                        timeout=rem_t,
                         check=False,
                     )
                     if g_proc.returncode == 0 and g_proc.stdout.strip().startswith("{"):
@@ -754,23 +747,20 @@ def fetch_hackerone_emails_via_gmail_cli(
     except Exception:
         pass
 
-    rem_fallback = deadline - time.monotonic()
-    if rem_fallback <= 1.5:
-        return [], "Timed out querying Gmail plugin CLI."
+    rem_fallback: Optional[float] = None
+    if deadline is not None:
+        rem_fallback = deadline - time.monotonic()
+        if rem_fallback <= 1.5:
+            return [], "Timed out querying Gmail plugin CLI."
 
-    # Standard batch read fallback within remaining wall-clock budget
+    # Standard batch read fallback
     argv = [gmail_bin, "readonly", "read", safe_query, "--max", str(safe_max), "--json"]
     try:
-        proc = subprocess.run(
+        proc = silent_subprocess_run(
             argv,
             capture_output=True,
             text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
             timeout=rem_fallback,
-            shell=False,
-            creationflags=cf,
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -889,7 +879,7 @@ def fetch_hackerone_emails_via_imap(
     mailbox_name: Optional[str] = None,
     sender_filter: str = "hackerone.com",
     max_messages: int = 30,
-    timeout_sec: float = 30.0,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Strictly READ-ONLY standalone IMAP4_SSL fetcher (zero Antigravity / zero extra deps).
@@ -1002,7 +992,7 @@ def validate_gmail_readonly_scopes(raw_scope: Any) -> List[str]:
 def _verify_gmail_access_token_scope(
     access_token: str,
     *,
-    timeout_sec: float = 15.0,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Verifies an env-var Gmail access token via GET-only Google OAuth2 `tokeninfo`."""
     tok = str(access_token or "").strip()
@@ -1064,7 +1054,7 @@ def _load_gmail_api_token_bundle(token_file: Optional[Union[str, Path]] = None) 
     return bundle
 
 
-def _refresh_gmail_api_access_token(bundle: Dict[str, str], *, timeout_sec: float = 20.0) -> Tuple[str, Optional[str]]:
+def _refresh_gmail_api_access_token(bundle: Dict[str, str], *, timeout_sec: Optional[float] = None) -> Tuple[str, Optional[str]]:
     token_uri = bundle.get("token_uri") or "https://oauth2.googleapis.com/token"
     parsed = urllib.parse.urlparse(token_uri)
     if parsed.scheme != "https" or parsed.hostname not in ("oauth2.googleapis.com", "accounts.google.com"):
@@ -1106,7 +1096,7 @@ def fetch_hackerone_emails_via_gmail_api(
     query: str = "from:hackerone.com",
     max_messages: int = 30,
     token_file: Optional[Union[str, Path]] = None,
-    timeout_sec: float = 30.0,
+    timeout_sec: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Strictly READ-ONLY standalone Google Gmail REST API v1 client (pure Python stdlib
@@ -1276,7 +1266,7 @@ def run_standalone_gmail_oauth_setup(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
+        with urllib.request.urlopen(req, timeout=None) as resp:
             tok_data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
         return {"status": "error", "error": f"Token exchange failed: {exc}"}
@@ -1383,7 +1373,7 @@ def fetch_hackerone_emails_from_local_path(
 def fetch_hackerone_outcomes_via_api(
     *,
     max_messages: int = 50,
-    timeout_sec: float = 20.0,
+    timeout_sec: Optional[float] = None,
     workspace_root: Optional[Union[str, Path]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
@@ -1402,10 +1392,12 @@ def fetch_hackerone_outcomes_via_api(
     except Exception as exc:
         return [], f"HackerOneApiClient unavailable: {exc}"
 
-    client = HackerOneApiClient(
-        workspace_root=Path(workspace_root) if workspace_root else REPO_ROOT,
-        timeout_sec=max(5.0, float(timeout_sec or 20.0)),
-    )
+    client_kwargs: Dict[str, Any] = {
+        "workspace_root": Path(workspace_root) if workspace_root else REPO_ROOT,
+    }
+    if timeout_sec is not None:
+        client_kwargs["timeout_sec"] = max(5.0, float(timeout_sec))
+    client = HackerOneApiClient(**client_kwargs)
     if not client.has_credentials:
         return [], "HackerOne API credentials not configured (HACKERONE_API_USERNAME / HACKERONE_API_TOKEN)."
 
@@ -2056,7 +2048,7 @@ class GmailHackerOneRLFeedbackEngine:
                         inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_cli(
                             query=inv_query,
                             max_messages=10,
-                            timeout_sec=15.0,
+                            timeout_sec=None,
                         )
                     else:
                         inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_api(

@@ -40,9 +40,63 @@ RFCHUNT_ROOT = Path(__file__).resolve().parent
 if str(RFCHUNT_ROOT) not in sys.path:
     sys.path.insert(0, str(RFCHUNT_ROOT))
 
+from engine.host_containment import get_silent_subprocess_kwargs  # noqa: F401 (silent-subprocess contract)
 from scripts.autonomous_hunt import main as autonomous_hunt_main
 
 DEFAULT_TASK_NAME = "RFCHunt-Autonomous-Defensive-Hunt"
+
+
+def _probe_free_ram_gb() -> float | None:
+    """Lightweight live free physical RAM probe in GB (zero subprocesses)."""
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        return round(float(psutil.virtual_memory().available) / (1024.0 ** 3), 3)
+    except Exception:  # noqa: BLE001
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(float(stat.ullAvailPhys) / (1024.0 ** 3), 3)
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def compute_dynamic_swarm_workers(
+    *,
+    max_repos: int = 4,
+    free_ram_gb: float | None = None,
+) -> int:
+    """
+    Computes bounded dynamic swarm worker concurrency when `--swarm` is enabled
+    without an explicit `--swarm-workers N` flag:
+        min(max_repos, max(2, int(free_ram_gb // 8)))
+    capped safely to [1, 8].
+    """
+    eff_max_repos = max(1, min(8, int(max_repos or 4)))
+    eff_ram = free_ram_gb if free_ram_gb is not None else _probe_free_ram_gb()
+    if eff_ram is None:
+        eff_ram = 16.0
+    ram_workers = max(2, int(max(0.0, float(eff_ram)) // 8))
+    return max(1, min(8, min(eff_max_repos, ram_workers)))
 
 
 def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
@@ -157,10 +211,15 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
         argv.extend(["--login-timeout", str(float(ns.login_timeout))])
     if getattr(ns, "probe_report_id", None) is not None and int(ns.probe_report_id) != 4243972:
         argv.extend(["--probe-report-id", str(int(ns.probe_report_id))])
-    if getattr(ns, "swarm", False):
+    swarm_enabled = bool(getattr(ns, "swarm", False))
+    if swarm_enabled:
         argv.append("--swarm")
-    if getattr(ns, "swarm_workers", None) is not None:
-        argv.extend(["--swarm-workers", str(max(1, int(ns.swarm_workers)))])
+    raw_sw = getattr(ns, "swarm_workers", None)
+    if raw_sw is not None:
+        argv.extend(["--swarm-workers", str(max(1, int(raw_sw)))])
+    elif swarm_enabled:
+        eff_max_repos = max(1, int(getattr(ns, "max_repos", 4) or 4))
+        argv.extend(["--swarm-workers", str(compute_dynamic_swarm_workers(max_repos=eff_max_repos))])
     if getattr(ns, "dedup_db", None):
         argv.extend(["--dedup-db", str(ns.dedup_db)])
     if getattr(ns, "force_rescan", False):

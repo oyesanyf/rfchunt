@@ -124,7 +124,7 @@ class RaptorIntegrator:
     REPO_INVOKE_SCRIPT = REPO_SCRIPTS_DIR / "Invoke-RaptorScan.ps1"
     REPO_SETUP_SCRIPT = REPO_SCRIPTS_DIR / "setup_raptor.ps1"
     OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
-    OLLAMA_PROBE_TIMEOUT_SEC: float = 0.4
+    OLLAMA_PROBE_TIMEOUT_SEC: Optional[float] = None
 
     def __init__(
         self,
@@ -176,7 +176,7 @@ class RaptorIntegrator:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=300,
+                    timeout=None,
                     check=False,
                 )
             except Exception as exc:
@@ -191,7 +191,7 @@ class RaptorIntegrator:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=10,
+                    timeout=None,
                     check=False,
                 )
                 if insp.returncode == 0 and insp.stdout.strip():
@@ -203,7 +203,7 @@ class RaptorIntegrator:
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        timeout=1200,
+                        timeout=None,
                         check=False,
                     )
                     docker_ready = pull_proc.returncode == 0
@@ -294,7 +294,7 @@ class RaptorIntegrator:
         extended: bool = False,
         sarif_path: Optional[Path] = None,
         binary_path: Optional[Path] = None,
-        timeout_sec: int = 1800,
+        timeout_sec: Optional[int] = None,
         env: Optional[Dict[str, str]] = None,
     ) -> subprocess.CompletedProcess:
         """
@@ -611,7 +611,7 @@ class RaptorIntegrator:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=6,
+                timeout=None,
                 check=False,
             )
             if res.returncode == 0 and res.stdout.strip():
@@ -637,9 +637,13 @@ class RaptorIntegrator:
         except Exception:
             paid_active = False
 
-        # 2b. Check Ollama models with strict <=400ms health probe timeout (only when paid models inactive)
+        # 2b. Check Ollama models (only when paid models inactive)
         if not paid_active:
-            probe_timeout = min(max(float(self.OLLAMA_PROBE_TIMEOUT_SEC), 0.05), HEALTH_PROBE_MAX_TIMEOUT_SEC)
+            probe_timeout = (
+                float(self.OLLAMA_PROBE_TIMEOUT_SEC)
+                if (self.OLLAMA_PROBE_TIMEOUT_SEC is not None and float(self.OLLAMA_PROBE_TIMEOUT_SEC) > 0)
+                else None
+            )
             try:
                 req = urllib.request.Request(self.OLLAMA_TAGS_URL, method="GET")
                 with urllib.request.urlopen(req, timeout=probe_timeout) as resp:
@@ -697,14 +701,14 @@ class RaptorIntegrator:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=120,
+                    timeout=None,
                     check=False,
                 )
             else:
                 proc = self._run_raptor_docker(
                     mode="describe",
                     target_path=target,
-                    timeout_sec=120,
+                    timeout_sec=None,
                     env=run_env,
                 )
             return {
@@ -719,7 +723,7 @@ class RaptorIntegrator:
         except Exception as exc:
             return {"error": f"Failed to execute RAPTOR target description: {exc}"}
 
-    def run_doctor(self, timeout_sec: int = 60) -> Dict[str, Any]:
+    def run_doctor(self, timeout_sec: Optional[int] = None) -> Dict[str, Any]:
         """Runs `raptor.py doctor` via Docker (when ready) or local Python fallback."""
         is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
         docker_ok = self._is_docker_ready(is_mocked)
@@ -763,11 +767,15 @@ class RaptorIntegrator:
         except subprocess.TimeoutExpired:
             return {
                 "status": "error",
-                "error": f"RAPTOR doctor timed out after {timeout_sec}s.",
+                "error": (
+                    f"RAPTOR doctor timed out after {timeout_sec}s."
+                    if timeout_sec is not None
+                    else "RAPTOR doctor timed out."
+                ),
                 "returncode": -1,
                 "stdout": "",
                 "stderr": "",
-                "duration_sec": round(float(timeout_sec), 2),
+                "duration_sec": round(float(timeout_sec), 2) if timeout_sec is not None else None,
                 "backend": "docker" if (docker_ok or is_mocked) else "python",
             }
         except Exception as exc:
@@ -788,7 +796,7 @@ class RaptorIntegrator:
         model: str = RAPTOR_DEFAULT_MODEL,
         policy_groups: str = "",
         include_codeql: bool = False,
-        timeout_sec: int = 1800,
+        timeout_sec: Optional[int] = None,
         *,
         languages: str = "",
         extended: bool = False,
@@ -833,7 +841,7 @@ class RaptorIntegrator:
                 direct_out.mkdir(parents=True, exist_ok=True)
                 raptor_py = str(self.raptor_root / "raptor.py")
 
-                def _run_py(sub_args: List[str], step_timeout: int) -> subprocess.CompletedProcess:
+                def _run_py(sub_args: List[str], step_timeout: Optional[int]) -> subprocess.CompletedProcess:
                     return silent_subprocess_run(
                         [sys.executable, raptor_py, *sub_args],
                         cwd=str(self.raptor_root),
@@ -872,7 +880,7 @@ class RaptorIntegrator:
                     ag_args.extend(["--out", str(direct_out)])
                     proc = _run_py(ag_args, timeout_sec)
                 elif mode == "all":
-                    per_step = max(30, int(timeout_sec // 5))
+                    per_step = max(30, int(timeout_sec // 5)) if timeout_sec else None
                     proc = _run_py(["scan", "--repo", str(target), "--out", str(direct_out / "scan")], per_step)
                     _run_py(["scan", "--repo", str(target), "--policy-groups", "crypto", "--out", str(direct_out / "crypto")], per_step)
                     _run_py(["sca", "--repo", str(target), "--out", str(direct_out / "sca")], per_step)
@@ -962,7 +970,7 @@ class RaptorIntegrator:
         *,
         languages: str = "",
         extended: bool = False,
-        timeout_sec: int = 1800,
+        timeout_sec: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Executes RAPTOR CodeQL static analysis on a local repository."""
         languages = _validate_raptor_option(languages, "languages")
@@ -980,7 +988,7 @@ class RaptorIntegrator:
         *,
         target_path: Optional[Union[str, Path]] = None,
         model: str = RAPTOR_DEFAULT_MODEL,
-        timeout_sec: int = 900,
+        timeout_sec: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Runs RAPTOR LLM SARIF triage (`analyze --no-exploits`) on an existing SARIF file or directory."""
         model = _validate_raptor_option(model, "model") or RAPTOR_DEFAULT_MODEL
@@ -996,6 +1004,52 @@ class RaptorIntegrator:
 
         self._ensure_docker_host_loopback_bypass()
         is_mocked = getattr(subprocess.run, "__module__", None) != "subprocess"
+        effective_sarif = sarif
+        if not is_mocked and sarif.is_file():
+            try:
+                raw_sarif = json.loads(sarif.read_text(encoding="utf-8"))
+                runs = raw_sarif.get("runs") or []
+                _noise_parts = ("/tests/", "/test/", "/fixtures/", "/docs/", "/vendor/", "/node_modules/", "\\tests\\", "\\test\\", "\\fixtures\\", "\\docs\\", "\\vendor\\", "\\node_modules\\")
+                _seen_low: set[tuple[str, str]] = set()
+                kept_any = False
+                for run_obj in runs:
+                    if not isinstance(run_obj, dict):
+                        continue
+                    res_list = run_obj.get("results") or []
+                    filtered_res = []
+                    for item in res_list:
+                        if not isinstance(item, dict):
+                            continue
+                        locs = item.get("locations") or []
+                        uri = ""
+                        if locs and isinstance(locs[0], dict):
+                            uri = str((((locs[0].get("physicalLocation") or {}).get("artifactLocation") or {}).get("uri") or "")).lower()
+                        if uri and any(np in uri for np in _noise_parts):
+                            continue
+                        level = str(item.get("level") or "").lower()
+                        rule_id = str(item.get("ruleId") or "").lower()
+                        if level in ("note", "none") and (uri, rule_id) in _seen_low:
+                            continue
+                        if level in ("note", "none"):
+                            _seen_low.add((uri, rule_id))
+                        filtered_res.append(item)
+                    run_obj["results"] = filtered_res
+                    if filtered_res:
+                        kept_any = True
+                if runs and not kept_any:
+                    return {
+                        "status": "skipped_noise_filtered",
+                        "total_findings": 0,
+                        "findings": [],
+                        "duration_sec": 0.0,
+                    }
+                if runs:
+                    filtered_file = self.out_root / f"filtered_{sarif.stem}_{int(time.time())}.sarif"
+                    filtered_file.parent.mkdir(parents=True, exist_ok=True)
+                    filtered_file.write_text(json.dumps(raw_sarif), encoding="utf-8")
+                    effective_sarif = filtered_file
+            except Exception:
+                effective_sarif = sarif
         cli_model = self._resolve_cli_model(model, need_llm=True)
         docker_ok = self._is_docker_ready(is_mocked)
         run_env = self._build_run_env()
@@ -1011,7 +1065,7 @@ class RaptorIntegrator:
                     str(self.raptor_root / "raptor.py"),
                     "analyze",
                     "--sarif",
-                    str(sarif),
+                    str(effective_sarif),
                 ]
                 if target is not None:
                     cmd.extend(["--repo", str(target)])
@@ -1031,7 +1085,7 @@ class RaptorIntegrator:
                 proc = self._run_raptor_docker(
                     mode="analyze",
                     target_path=target,
-                    sarif_path=sarif,
+                    sarif_path=effective_sarif,
                     cli_model=cli_model,
                     timeout_sec=timeout_sec,
                     env=run_env,
@@ -1087,7 +1141,7 @@ class RaptorIntegrator:
         self,
         binary_path: Union[str, Path],
         *,
-        timeout_sec: int = 600,
+        timeout_sec: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Runs RAPTOR binary investigation (`raptor.py binary investigate`) on a compiled artifact."""
         bin_path = Path(binary_path).resolve()
@@ -1181,7 +1235,7 @@ class RaptorIntegrator:
         url: str,
         *,
         authorized: bool = False,
-        timeout_sec: int = 600,
+        timeout_sec: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Executes RAPTOR Web Application Security Testing against a full http(s):// URL
@@ -1286,7 +1340,7 @@ class RaptorIntegrator:
         host: str,
         port: int = 443,
         use_tls: bool = True,
-        timeout_sec: int = 600,
+        timeout_sec: Optional[int] = None,
         authorized: bool = False,
     ) -> Dict[str, Any]:
         """

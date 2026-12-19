@@ -3067,14 +3067,14 @@ class HackerOneApiClient:
         username: Optional[str] = None,
         api_token: Optional[str] = None,
         workspace_root: Optional[Path] = None,
-        timeout_sec: float = 12.0,
+        timeout_sec: Optional[float] = None,
         rate_limiter: Optional[_HackerOneApiRateLimiter] = None,
         bypass_rate_limit: bool = False,
     ) -> None:
         env_u, env_t = _load_dotenv_credentials(workspace_root)
         self.username = (username or env_u or "").strip()
         self.api_token = (api_token or env_t or "").strip()
-        self.timeout_sec = max(2.0, float(timeout_sec))
+        self.timeout_sec: Optional[float] = max(2.0, float(timeout_sec)) if timeout_sec is not None else None
         self._structured_scope_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._weakness_cache: Dict[str, Dict[str, int]] = {}
         self._weakness_details_cache: Dict[str, List[Dict[str, Any]]] = {}
@@ -3175,7 +3175,10 @@ class HackerOneApiClient:
         headers["Accept"] = "application/json"
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
         req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 30.0)) as resp:
+        with urllib.request.urlopen(
+            req,
+            timeout=(max(self.timeout_sec, 30.0) if self.timeout_sec is not None else None),
+        ) as resp:
             raw_body = resp.read().decode("utf-8", errors="replace").strip()
             return json.loads(raw_body) if raw_body else {}
 
@@ -5172,7 +5175,7 @@ class HackerOnePublicDirectoryClient:
         self,
         *,
         endpoint_url: Optional[str] = None,
-        timeout_sec: float = 12.0,
+        timeout_sec: Optional[float] = None,
         max_rps: float = 1.0,
     ) -> None:
         raw_url = str(endpoint_url or self.PUBLIC_GRAPHQL_URL).strip()
@@ -5181,7 +5184,7 @@ class HackerOnePublicDirectoryClient:
         if host not in ("127.0.0.1", "localhost", "::1"):
             raw_url = validate_hackerone_url(raw_url)
         self.endpoint_url = raw_url
-        self.timeout_sec = max(2.0, float(timeout_sec))
+        self.timeout_sec: Optional[float] = max(2.0, float(timeout_sec)) if timeout_sec is not None else None
         from engine.request_hygiene import TokenBucketRateLimiter
 
         self._limiter = TokenBucketRateLimiter(max(0.1, min(float(max_rps), 2.0)))
@@ -5525,7 +5528,7 @@ class HackerOneComputerUsePorter:
             page = context.new_page()
             try:
                 login_url = validate_hackerone_url(f"{HACKERONE_BASE_URL}/users/sign_in")
-                page.goto(login_url, wait_until="domcontentloaded", timeout=30_000)
+                page.goto(login_url, wait_until="domcontentloaded", timeout=0)
                 prompt_fn(
                     "\n[HITL LOGIN] Complete HackerOne login, 2FA/MFA, and any anti-bot check "
                     "in the browser window, then press ENTER so RFCHunt can read campaigns & RoE policies: "
@@ -5537,7 +5540,7 @@ class HackerOneComputerUsePorter:
                 else:
                     q_part = f"?search={urllib.parse.quote_plus(search_query)}" if search_query else ""
                     opp_url = validate_hackerone_url(f"{HACKERONE_BASE_URL}/opportunities/all{q_part}")
-                    page.goto(opp_url, wait_until="domcontentloaded", timeout=30_000)
+                    page.goto(opp_url, wait_until="domcontentloaded", timeout=0)
                     page.wait_for_timeout(1800)
                     links = page.locator("a[href^='/']")
                     reserved = {
@@ -5556,7 +5559,7 @@ class HackerOneComputerUsePorter:
 
                 for h_item in handles_to_inspect[: max(1, int(max_programs or 3))]:
                     prog_url = validate_hackerone_url(f"{HACKERONE_BASE_URL}/{h_item}")
-                    page.goto(prog_url, wait_until="domcontentloaded", timeout=30_000)
+                    page.goto(prog_url, wait_until="domcontentloaded", timeout=0)
                     page.wait_for_timeout(1500)
                     policy_text = ""
                     try:
@@ -5761,7 +5764,7 @@ class HackerOneComputerUsePorter:
             try:
                 # Checkpoint 1: Human login, 2FA, and any CAPTCHA/Turnstile check
                 login_url = validate_hackerone_url(f"{HACKERONE_BASE_URL}/users/sign_in")
-                page.goto(login_url, wait_until="domcontentloaded", timeout=30_000)
+                page.goto(login_url, wait_until="domcontentloaded", timeout=0)
                 prompt_fn(
                     "\n[HITL CHECKPOINT 1/2] Complete HackerOne login, 2FA/MFA, and any anti-bot check "
                     "in the open browser window, then press ENTER here to continue: "
@@ -5772,7 +5775,7 @@ class HackerOneComputerUsePorter:
                     opp_url = validate_hackerone_url(
                         f"{HACKERONE_BASE_URL}/opportunities/all?search={urllib.parse.quote_plus(search_query)}"
                     )
-                    page.goto(opp_url, wait_until="domcontentloaded", timeout=30_000)
+                    page.goto(opp_url, wait_until="domcontentloaded", timeout=0)
                     page.wait_for_timeout(1500)
                     links = page.locator("a[href^='/']")
                     count = min(links.count(), 40)
@@ -5797,7 +5800,7 @@ class HackerOneComputerUsePorter:
 
                 for target_draft in drafts_to_process:
                     submit_url = validate_hackerone_url(target_draft.submit_url)
-                    page.goto(submit_url, wait_until="domcontentloaded", timeout=30_000)
+                    page.goto(submit_url, wait_until="domcontentloaded", timeout=0)
                     page.wait_for_timeout(1500)
 
                     # Read-only cool-off banner & anti-bot/CAPTCHA inspection
@@ -6104,7 +6107,7 @@ class HackerOneComputerUsePorter:
 
         cdp_reachable = False
         try:
-            with urllib.request.urlopen(f"{spec['cdp_url']}/json/version", timeout=0.4) as resp:
+            with urllib.request.urlopen(f"{spec['cdp_url']}/json/version", timeout=None) as resp:
                 cdp_reachable = int(resp.status) == 200
         except Exception:
             cdp_reachable = False
@@ -6193,7 +6196,7 @@ class HackerOneComputerUsePorter:
 
         cdp_reachable = False
         try:
-            with urllib.request.urlopen(f"{eff_cdp}/json/version", timeout=0.4) as resp:
+            with urllib.request.urlopen(f"{eff_cdp}/json/version", timeout=None) as resp:
                 cdp_reachable = int(resp.status) == 200
         except Exception:
             cdp_reachable = False
@@ -6224,7 +6227,7 @@ class HackerOneComputerUsePorter:
                     page = context.new_page()
                     close_browser_on_exit = False  # Keep tab open for human review/submit or close only on auth error
 
-                page.goto(validated_submit_url, wait_until="domcontentloaded", timeout=30_000)
+                page.goto(validated_submit_url, wait_until="domcontentloaded", timeout=0)
                 page.wait_for_timeout(1500)
                 cur_url = (page.url or "").lower()
                 page_text_raw = ""
@@ -6438,7 +6441,7 @@ class HackerOneComputerUsePorter:
 
         cdp_reachable = False
         try:
-            with urllib.request.urlopen(f"{eff_cdp}/json/version", timeout=0.4) as resp:
+            with urllib.request.urlopen(f"{eff_cdp}/json/version", timeout=None) as resp:
                 cdp_reachable = int(resp.status) == 200
         except Exception:
             cdp_reachable = False
@@ -6630,7 +6633,7 @@ class HackerOneComputerUsePorter:
                 if not logged_in:
                     page = context.new_page()
                     created_page = True
-                    page.goto(validated_url, wait_until="domcontentloaded", timeout=45_000)
+                    page.goto(validated_url, wait_until="domcontentloaded", timeout=0)
                     page.wait_for_timeout(1200)
 
                     logged_in, current_user = _check_auth_state(page)
@@ -6779,11 +6782,11 @@ class HackerOneComputerUsePorter:
                         created_page = True
                 if (page.url or "").rstrip("/") != validated_url.rstrip("/"):
                     try:
-                        page.goto(validated_url, wait_until="domcontentloaded", timeout=30_000)
+                        page.goto(validated_url, wait_until="domcontentloaded", timeout=0)
                         try:
                             page.wait_for_selector(
                                 "a[href*='/reports/new'], a[data-testid*='opportunity'], a[href*='/opportunities/']",
-                                timeout=6000,
+                                timeout=0,
                             )
                         except Exception:
                             page.wait_for_timeout(1500)
@@ -6823,7 +6826,7 @@ class HackerOneComputerUsePorter:
                     for handle in candidate_handles[:eff_max_progs]:
                         prog_url = validate_hackerone_url(f"{HACKERONE_BASE_URL}/{handle}")
                         try:
-                            page.goto(prog_url, wait_until="domcontentloaded", timeout=25_000)
+                            page.goto(prog_url, wait_until="domcontentloaded", timeout=0)
                             page.wait_for_timeout(900)
                             p_body = (page.inner_text("body") or "")[:15000]
                             p_links = page.evaluate(
@@ -8555,7 +8558,7 @@ class HackerOneAutonomousRunner:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
+            timeout=None,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"git clone failed for {safe_url}: {(proc.stderr or proc.stdout)[:300]}")

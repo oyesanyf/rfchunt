@@ -277,7 +277,7 @@ class ParserMatrixSpec:
     memory_limit: str = "256m"
     cpus: str = "1.0"
     pids_limit: int = 128
-    startup_timeout: float = 15.0
+    startup_timeout: Optional[float] = None
 
 
 DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
@@ -298,7 +298,7 @@ DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
         memory_limit="256m",
         cpus="1.0",
         pids_limit=128,
-        startup_timeout=12.0,
+        startup_timeout=None,
     ),
     "envoy": ParserMatrixSpec(
         name="envoy",
@@ -314,7 +314,7 @@ DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
         memory_limit="512m",
         cpus="1.0",
         pids_limit=128,
-        startup_timeout=15.0,
+        startup_timeout=None,
     ),
     "haproxy": ParserMatrixSpec(
         name="haproxy",
@@ -330,7 +330,7 @@ DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
         memory_limit="256m",
         cpus="1.0",
         pids_limit=128,
-        startup_timeout=12.0,
+        startup_timeout=None,
     ),
     "node_undici": ParserMatrixSpec(
         name="node_undici",
@@ -346,7 +346,7 @@ DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
         memory_limit="256m",
         cpus="1.0",
         pids_limit=128,
-        startup_timeout=12.0,
+        startup_timeout=None,
     ),
     "go_net_http": ParserMatrixSpec(
         name="go_net_http",
@@ -363,7 +363,7 @@ DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
         memory_limit="512m",
         cpus="1.0",
         pids_limit=128,
-        startup_timeout=20.0,
+        startup_timeout=None,
     ),
     "rust_hyper": ParserMatrixSpec(
         name="rust_hyper",
@@ -380,7 +380,7 @@ DEFAULT_PARSER_MATRIX_SPECS: Dict[str, ParserMatrixSpec] = {
         memory_limit="256m",
         cpus="1.0",
         pids_limit=128,
-        startup_timeout=15.0,
+        startup_timeout=None,
     ),
 }
 
@@ -435,7 +435,7 @@ class TargetEndpoint:
     name: str
     host: str
     port: int
-    timeout: float = 3.0
+    timeout: Optional[float] = None
 
 
 @dataclass
@@ -605,13 +605,13 @@ def validate_parser_matrix_docker_command(cmd: Sequence[str]) -> Tuple[bool, str
     return True, "ok"
 
 
-def _wait_for_loopback_tcp(host: str, port: int, timeout: float = 12.0) -> bool:
+def _wait_for_loopback_tcp(host: str, port: int, timeout: Optional[float] = None) -> bool:
     """Polls 127.0.0.1:<port> until a TCP listener accepts connections or timeout elapses."""
-    deadline = time.monotonic() + max(0.2, float(timeout))
-    while time.monotonic() < deadline:
+    deadline = (time.monotonic() + max(0.2, float(timeout))) if timeout is not None else None
+    while deadline is None or time.monotonic() < deadline:
         sock = None
         try:
-            sock = socket.create_connection((host, int(port)), timeout=0.4)
+            sock = socket.create_connection((host, int(port)), timeout=0.4 if deadline is not None else None)
             return True
         except OSError:
             time.sleep(0.15)
@@ -638,12 +638,12 @@ class DockerParserMatrix:
         *,
         specs: Optional[Dict[str, ParserMatrixSpec]] = None,
         docker_bin: Optional[str] = None,
-        docker_timeout: float = 3.0,
+        docker_timeout: Optional[float] = None,
         startup_timeout: Optional[float] = None,
         image_overrides: Optional[Dict[str, str]] = None,
         subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
-        readiness_probe: Optional[Callable[[str, int, float], bool]] = None,
-        endpoint_timeout: float = 3.0,
+        readiness_probe: Optional[Callable[[str, int, Optional[float]], bool]] = None,
+        endpoint_timeout: Optional[float] = None,
     ) -> None:
         base_specs = dict(specs or DEFAULT_PARSER_MATRIX_SPECS)
         if image_overrides:
@@ -672,9 +672,9 @@ class DockerParserMatrix:
         self._specs: Dict[str, ParserMatrixSpec] = base_specs
         self.requested_parsers: List[str] = self.resolve_parser_names(parsers, available_specs=self._specs)
         self._docker_bin_override: Optional[str] = docker_bin
-        self.docker_timeout: float = max(0.5, float(docker_timeout))
+        self.docker_timeout: Optional[float] = max(0.5, float(docker_timeout)) if docker_timeout is not None else None
         self.startup_timeout_override: Optional[float] = startup_timeout
-        self.endpoint_timeout: float = max(0.5, float(endpoint_timeout))
+        self.endpoint_timeout: Optional[float] = max(0.5, float(endpoint_timeout)) if endpoint_timeout is not None else None
         self._runner = subprocess_runner or silent_subprocess_run
         self._readiness_probe = readiness_probe or _wait_for_loopback_tcp
 
@@ -745,7 +745,11 @@ class DockerParserMatrix:
             err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
             return False, err[:240]
         except subprocess.TimeoutExpired:
-            return False, f"docker daemon probe timed out after {self.docker_timeout:.1f}s"
+            return False, (
+                f"docker daemon probe timed out after {self.docker_timeout:.1f}s"
+                if self.docker_timeout is not None
+                else "docker daemon probe timed out"
+            )
         except OSError as exc:
             return False, str(exc)
 
@@ -907,7 +911,10 @@ class DockerParserMatrix:
                 config_host_path=cfg_path,
             )
             try:
-                proc = self._run_docker(cmd, timeout=max(10.0, self.docker_timeout * 3.0))
+                proc = self._run_docker(
+                    cmd,
+                    timeout=(max(10.0, self.docker_timeout * 3.0) if self.docker_timeout is not None else None),
+                )
             except Exception as exc:
                 return spec.name, None, None, f"docker_run_failed: {exc}", cmd
 
@@ -915,14 +922,18 @@ class DockerParserMatrix:
                 err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:240]
                 return spec.name, None, None, f"docker_run_exit_{proc.returncode}: {err}", cmd
 
-            ready_timeout = (
+            ready_timeout: Optional[float] = (
                 float(self.startup_timeout_override)
                 if self.startup_timeout_override is not None
-                else float(spec.startup_timeout)
+                else (float(spec.startup_timeout) if spec.startup_timeout is not None else None)
             )
             if not self._readiness_probe("127.0.0.1", host_port, ready_timeout):
                 self._remove_container(cid_name)
-                return spec.name, None, None, f"container_not_ready_within_{ready_timeout:.1f}s", cmd
+                return spec.name, None, None, (
+                    f"container_not_ready_within_{ready_timeout:.1f}s"
+                    if ready_timeout is not None
+                    else "container_not_ready"
+                ), cmd
 
             endpoint = TargetEndpoint(
                 name=spec.name,
@@ -969,7 +980,10 @@ class DockerParserMatrix:
         if not docker_bin:
             return False
         try:
-            proc = self._run_docker([docker_bin, "rm", "-f", container_name], timeout=max(5.0, self.docker_timeout))
+            proc = self._run_docker(
+                [docker_bin, "rm", "-f", container_name],
+                timeout=(max(5.0, self.docker_timeout) if self.docker_timeout is not None else None),
+            )
             return proc.returncode == 0
         except Exception:
             return False

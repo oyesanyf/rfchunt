@@ -38,7 +38,7 @@ FILE_ATTRIBUTE_COMPRESSED = 0x0800
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 STREAM_COPY_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MB streaming chunks
 MIN_FREE_SPACE_SAFETY_RATIO = 1.15
-DOCKER_PROBE_TIMEOUT_SEC = 3.0
+DOCKER_PROBE_TIMEOUT_SEC: Optional[float] = None
 
 _DOCKER_STOP_PROCESS_NAMES = (
     "Docker Desktop.exe",
@@ -150,7 +150,7 @@ def _creationflags() -> int:
 def _default_run_cmd(
     argv: Sequence[str],
     *,
-    timeout: float = 30.0,
+    timeout: Optional[float] = None,
 ) -> subprocess.CompletedProcess:
     from engine.host_containment import silent_subprocess_run
 
@@ -218,7 +218,7 @@ def find_docker_desktop_exe(local_appdata: Optional[Path] = None) -> Optional[st
 def probe_docker_daemon(
     docker_binary: Optional[str] = None,
     *,
-    timeout: float = DOCKER_PROBE_TIMEOUT_SEC,
+    timeout: Optional[float] = DOCKER_PROBE_TIMEOUT_SEC,
     run_cmd: Callable[..., subprocess.CompletedProcess] = _default_run_cmd,
 ) -> Tuple[bool, Optional[str]]:
     """
@@ -346,7 +346,7 @@ def diagnose_docker_wsl(
     local_appdata: Optional[Union[str, Path]] = None,
     roaming_appdata: Optional[Union[str, Path]] = None,
     include_all_wsl: bool = True,
-    probe_timeout: float = DOCKER_PROBE_TIMEOUT_SEC,
+    probe_timeout: Optional[float] = DOCKER_PROBE_TIMEOUT_SEC,
     compression_checker: Callable[[Union[str, Path]], bool] = is_ntfs_compressed,
     run_cmd: Callable[..., subprocess.CompletedProcess] = _default_run_cmd,
     platform_override: Optional[str] = None,
@@ -629,7 +629,7 @@ def repair_docker_wsl(
     include_all_wsl: bool = False,
     reset_stateless_distro: bool = False,
     launch_docker: bool = True,
-    wait_timeout_sec: float = 60.0,
+    wait_timeout_sec: Optional[float] = None,
     approval_mode: str = "policy",
     allow_in_tests: bool = False,
     compression_checker: Callable[[Union[str, Path]], bool] = is_ntfs_compressed,
@@ -692,12 +692,12 @@ def repair_docker_wsl(
     if needs_wsl_stop:
         for proc_name in _DOCKER_STOP_PROCESS_NAMES:
             try:
-                run_cmd(["taskkill", "/F", "/IM", proc_name], timeout=10.0)
+                run_cmd(["taskkill", "/F", "/IM", proc_name], timeout=None)
             except Exception:
                 pass
         actions.append("Stopped Docker Desktop host processes cleanly.")
         try:
-            run_cmd(["wsl", "--shutdown"], timeout=30.0)
+            run_cmd(["wsl", "--shutdown"], timeout=None)
             actions.append("Executed `wsl --shutdown` to release VHDX file handles.")
         except Exception as exc:
             errors.append(f"wsl --shutdown failed: {exc}")
@@ -705,7 +705,7 @@ def repair_docker_wsl(
     # Remove NTFS compression from parent directories first
     for drec in before.compressed_dirs:
         try:
-            res = run_cmd(["compact", "/u", drec.path], timeout=30.0)
+            res = run_cmd(["compact", "/u", drec.path], timeout=None)
             if res.returncode == 0:
                 actions.append(f"Removed NTFS compression from directory: {drec.path}")
             else:
@@ -716,7 +716,7 @@ def repair_docker_wsl(
     # Decompress VHDX files (compact /u first, streaming copy fallback on STATUS_FILE_SYSTEM_LIMITATION)
     for frec in before.compressed_vhdxs:
         try:
-            res = run_cmd(["compact", "/u", frec.path], timeout=300.0)
+            res = run_cmd(["compact", "/u", frec.path], timeout=None)
             if res.returncode == 0 and not compression_checker(frec.path):
                 actions.append(f"Decompressed VHDX in-place via compact /u: {frec.path}")
                 continue
@@ -738,7 +738,7 @@ def repair_docker_wsl(
     # Optional stateless `docker-desktop` distro reset (NEVER touches docker_data.vhdx)
     if reset_stateless_distro:
         try:
-            res = run_cmd(["wsl", "--unregister", "docker-desktop"], timeout=60.0)
+            res = run_cmd(["wsl", "--unregister", "docker-desktop"], timeout=None)
             if res.returncode == 0:
                 actions.append("Unregistered stateless `docker-desktop` runtime distro (data disk preserved).")
             else:
@@ -767,18 +767,19 @@ def repair_docker_wsl(
                     close_fds=True,
                 )
             else:
-                run_cmd(["explorer.exe", before.docker_desktop_exe], timeout=10.0)
+                run_cmd(["explorer.exe", before.docker_desktop_exe], timeout=None)
             actions.append(f"Launched Docker Desktop detached: {before.docker_desktop_exe}")
         except Exception as exc:
             errors.append(f"Failed to launch Docker Desktop: {exc}")
 
-        deadline = time.monotonic() + max(0.0, float(wait_timeout_sec))
-        while time.monotonic() < deadline:
+        deadline = (time.monotonic() + max(0.0, float(wait_timeout_sec))) if wait_timeout_sec is not None else None
+        while deadline is None or time.monotonic() < deadline:
             up, ver = probe_docker_daemon(before.docker_binary, timeout=DOCKER_PROBE_TIMEOUT_SEC, run_cmd=run_cmd)
             if up and ver:
                 actions.append(f"Docker Engine Server verified ready (version {ver}).")
                 break
-            time.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
+            sleep_sec = min(3.0, max(0.1, deadline - time.monotonic())) if deadline is not None else 3.0
+            time.sleep(sleep_sec)
 
     after = diagnose_docker_wsl(
         local_appdata=local_appdata,

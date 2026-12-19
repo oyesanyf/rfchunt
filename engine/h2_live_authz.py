@@ -194,7 +194,7 @@ class LiveH2DesyncProber:
         host: str = "127.0.0.1",
         port: int = 8080,
         use_tls: bool = False,
-        timeout: float = 3.0,
+        timeout: Optional[float] = None,
         *,
         authorized: bool = False,
         hygiene_config: Optional[RequestHygieneConfig] = None,
@@ -206,7 +206,7 @@ class LiveH2DesyncProber:
         self.host = str(host or "127.0.0.1").strip()
         self.port = int(port or (443 if use_tls else 8080))
         self.use_tls = bool(use_tls or self.port == 443)
-        self.timeout = float(timeout or 3.0)
+        self.timeout: Optional[float] = float(timeout) if timeout is not None else None
         self.authorized = bool(authorized)
         self.hygiene_config, self.rate_limiter = resolve_hygiene(hygiene_config, rate_limiter)
         self.traffic_session = traffic_session
@@ -983,7 +983,7 @@ class TwoAccountAuthzDiffer:
         auth_profiles: Optional[Dict[str, AuthProfile]] = None,
         endpoints: Optional[Sequence[str]] = None,
         authorized: bool = False,
-        timeout: float = 3.5,
+        timeout: Optional[float] = None,
         hygiene_config: Optional[RequestHygieneConfig] = None,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         traffic_session: Optional[Any] = None,
@@ -997,7 +997,7 @@ class TwoAccountAuthzDiffer:
         self.auth_profiles = dict(auth_profiles or {})
         self.endpoints = list(endpoints or ["/api/v1/users/1", "/api/account", "/internal/service"])
         self.authorized = bool(authorized)
-        self.timeout = float(timeout or 3.5)
+        self.timeout: Optional[float] = float(timeout) if timeout is not None else None
         self.hygiene_config, self.rate_limiter = resolve_hygiene(hygiene_config, rate_limiter)
         self.traffic_session = traffic_session
         self.approval_gate = approval_gate
@@ -1708,7 +1708,7 @@ class H2SinglePacketRaceProber:
         use_tls: bool = False,
         *,
         authorized: bool = False,
-        timeout: float = 3.5,
+        timeout: Optional[float] = None,
         hygiene_config: Optional[RequestHygieneConfig] = None,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
     ) -> None:
@@ -1716,7 +1716,7 @@ class H2SinglePacketRaceProber:
         self.port = int(port or (443 if use_tls else 8080))
         self.use_tls = bool(use_tls or self.port == 443)
         self.authorized = bool(authorized)
-        self.timeout = float(timeout or 3.5)
+        self.timeout: Optional[float] = float(timeout) if timeout is not None else None
         self.hygiene_config, self.rate_limiter = resolve_hygiene(hygiene_config, rate_limiter)
 
     def run_single_packet_race_probe(
@@ -1771,8 +1771,8 @@ class H2SinglePacketRaceProber:
                 sock.sendall(last_byte_batch)
                 sock.settimeout(self.timeout)
                 chunks: List[bytes] = []
-                deadline = time.monotonic() + min(self.timeout, 1.5)
-                while time.monotonic() < deadline:
+                deadline = (time.monotonic() + min(self.timeout, 1.5)) if self.timeout is not None else None
+                while deadline is None or time.monotonic() < deadline:
                     try:
                         chunk = sock.recv(16384)
                         if not chunk:
@@ -1914,7 +1914,7 @@ class StatefulBusinessLogicProber:
         *,
         auth_profiles: Optional[Dict[str, AuthProfile]] = None,
         authorized: bool = False,
-        timeout: float = 3.5,
+        timeout: Optional[float] = None,
         hygiene_config: Optional[RequestHygieneConfig] = None,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
     ) -> None:
@@ -1923,7 +1923,7 @@ class StatefulBusinessLogicProber:
         self.use_tls = bool(use_tls or self.port == 443)
         self.auth_profiles = dict(auth_profiles or {})
         self.authorized = bool(authorized)
-        self.timeout = float(timeout or 3.5)
+        self.timeout: Optional[float] = float(timeout) if timeout is not None else None
         self.hygiene_config, self.rate_limiter = resolve_hygiene(hygiene_config, rate_limiter)
 
     def run_oauth2_state_machine_audit(

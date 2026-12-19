@@ -1859,7 +1859,7 @@ def run_zizmor_scan(
     *,
     embedded: bool = False,
     binary_path: Optional[str] = None,
-    timeout_sec: float = 60.0,
+    timeout_sec: Optional[float] = None,
 ) -> GhaScanResult:
     """
     Runs Zizmor on GitHub Actions workflows:
@@ -1948,7 +1948,7 @@ def run_actionlint_scan(
     *,
     embedded: bool = False,
     binary_path: Optional[str] = None,
-    timeout_sec: float = 60.0,
+    timeout_sec: Optional[float] = None,
 ) -> GhaScanResult:
     """
     Runs Actionlint on GitHub Actions workflows:

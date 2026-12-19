@@ -2058,7 +2058,7 @@ def _run_authorized_live_pipeline(
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        timeout=20.0,
+                        timeout=None,
                     )
                     sub_hits = _parse_subfinder_jsonl(
                         proc.stdout or "",
@@ -2118,7 +2118,7 @@ def _run_authorized_live_pipeline(
                             text=True,
                             encoding="utf-8",
                             errors="replace",
-                            timeout=15.0,
+                            timeout=None,
                         )
                         hx_findings, hx_specs = _parse_httpx_jsonl(
                             proc.stdout or "",
@@ -2155,7 +2155,7 @@ def _run_authorized_live_pipeline(
                             text=True,
                             encoding="utf-8",
                             errors="replace",
-                            timeout=20.0,
+                            timeout=None,
                         )
                         kt_findings, kt_specs = _parse_katana_jsonl(
                             proc.stdout or "",
@@ -2231,7 +2231,7 @@ def _run_authorized_live_pipeline(
                         text=True,
                         encoding="utf-8",
                         errors="replace",
-                        timeout=30.0,
+                        timeout=None,
                     )
                     sch_findings = _parse_schemathesis_output(
                         proc.stdout or "",

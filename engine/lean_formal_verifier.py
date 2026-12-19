@@ -596,7 +596,7 @@ def audit_lean_file(path: Union[str, Path]) -> LeanModuleAudit:
 
 def verify_lean_workspace(
     lean_dir: Union[str, Path] = "formal/lean4",
-    timeout_sec: float = 120.0,
+    timeout_sec: Optional[float] = None,
 ) -> LeanVerificationReport:
     """
     Audits all `.lean` modules under `lean_dir/RFCHunt` for zero `sorry`/axioms and,
@@ -836,7 +836,7 @@ class LeanCompiledOracle:
     so Python executes the exact kernel-proven Lean 4 code with zero mirror drift.
     """
 
-    def __init__(self, binary_path: Union[str, Path], timeout_sec: float = 10.0):
+    def __init__(self, binary_path: Union[str, Path], timeout_sec: Optional[float] = None):
         self.binary_path = Path(binary_path).resolve()
         self.timeout_sec = timeout_sec
 
@@ -2289,7 +2289,7 @@ def _resolve_lake_binary(lean_dir: Optional[Path] = None) -> Optional[str]:
     return None
 
 
-def _get_lake_version(lake_bin: str, cwd: Path, timeout_seconds: float = 10.0) -> Optional[str]:
+def _get_lake_version(lake_bin: str, cwd: Path, timeout_seconds: Optional[float] = None) -> Optional[str]:
     cached = _LAKE_VERSION_CACHE.get(lake_bin)
     if cached is not None:
         return cached
@@ -2301,7 +2301,7 @@ def _get_lake_version(lake_bin: str, cwd: Path, timeout_seconds: float = 10.0) -
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=min(timeout_seconds, 10.0),
+            timeout=min(float(timeout_seconds), 10.0) if timeout_seconds is not None else None,
         )
         if proc.returncode == 0:
             ver = (proc.stdout or "").strip().splitlines()[0].strip() if (proc.stdout or "").strip() else ""
@@ -2906,7 +2906,7 @@ def _parse_lean_gate_output(stdout: str) -> Tuple[Optional[bool], Optional[List[
 def _ensure_draft_quality_gate_built(
     root: Path,
     lake_bin: str,
-    timeout_seconds: float,
+    timeout_seconds: Optional[float] = None,
 ) -> Optional[str]:
     """
     Ensures `DraftQualityGate` is compiled to `.olean` in `root`, cached per
@@ -2957,7 +2957,7 @@ def _ensure_draft_quality_gate_built(
 def verify_draft_quality_with_lean4(
     candidate_facts: Mapping[str, Any],
     lean_dir: Optional[Union[str, Path]] = None,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Machine-checks a candidate draft's concrete facts against `DraftQualityGate`

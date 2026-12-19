@@ -421,7 +421,7 @@ def _is_pytest_env() -> bool:
 def _run_safe_subprocess(
     argv: Sequence[str],
     *,
-    timeout: int = 120,
+    timeout: Optional[int] = None,
     cwd: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -1245,7 +1245,7 @@ class SemgrepCryptoASTScanner:
         *,
         rules_path: Optional[Path] = None,
         use_native_binary: Optional[bool] = None,
-        timeout: int = 120,
+        timeout: Optional[int] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         cfg_path = Path(rules_path) if rules_path else DEFAULT_SEMGREP_CRYPTO_RULES_PATH
@@ -1745,7 +1745,7 @@ class IBMQuantumSafeCBOMKitWrapper:
         *,
         offline: bool = False,
         allow_docker: bool = True,
-        timeout: int = 120,
+        timeout: Optional[int] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         bin_path = cls.discover_binary()
@@ -1814,7 +1814,7 @@ class IBMQuantumSafeCBOMKitWrapper:
                         docker_bin = str(local_dd)
                 if docker_bin:
                     # Only invoke if image is already cached locally (never stalls offline/slow links)
-                    chk = _run_safe_subprocess([docker_bin, "image", "inspect", cls.DOCKER_IMAGE], timeout=10)
+                    chk = _run_safe_subprocess([docker_bin, "image", "inspect", cls.DOCKER_IMAGE], timeout=timeout)
                     if chk.returncode == 0:
                         proc = _run_safe_subprocess(
                             [
@@ -1874,7 +1874,7 @@ class PQShieldCLIWrapper:
         return None
 
     @classmethod
-    def run(cls, target_path: Path, *, timeout: int = 120) -> Dict[str, Any]:
+    def run(cls, target_path: Path, *, timeout: Optional[int] = None) -> Dict[str, Any]:
         t0 = time.monotonic()
         bin_path = cls.discover_binary()
         if bin_path is None:
@@ -2215,7 +2215,7 @@ class LiveTLSPQCProber:
         port: int,
         client_hello: bytes,
         *,
-        timeout: float = 5.0,
+        timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         sock: Optional[socket.socket] = None
         try:
@@ -2247,7 +2247,7 @@ class LiveTLSPQCProber:
                     pass
 
     @classmethod
-    def _inspect_live_ssl_cert(cls, host: str, port: int, *, timeout: float = 5.0) -> Dict[str, Any]:
+    def _inspect_live_ssl_cert(cls, host: str, port: int, *, timeout: Optional[float] = None) -> Dict[str, Any]:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -2274,7 +2274,7 @@ class LiveTLSPQCProber:
         port: int = 443,
         *,
         authorized: bool = False,
-        timeout: float = 5.0,
+        timeout: Optional[float] = None,
         offline: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
@@ -2944,7 +2944,7 @@ class QuantumReadyCBOMScanner:
         enable_external_cbom: bool = True,
         use_native_binaries: Optional[bool] = None,
         offline: Optional[bool] = None,
-        tls_timeout: float = 5.0,
+        tls_timeout: Optional[float] = None,
         max_duration_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
@@ -3021,7 +3021,7 @@ class QuantumReadyCBOMScanner:
                         "total_findings": 0,
                     }
                 else:
-                    sg_timeout = min(45, max(5, int(rem_sg - 2))) if rem_sg is not None else 120
+                    sg_timeout = min(45, max(5, int(rem_sg - 2))) if rem_sg is not None else None
                     sg_res = SemgrepCryptoASTScanner.run(
                         local_root,
                         use_native_binary=use_native_binaries,
@@ -3055,7 +3055,7 @@ class QuantumReadyCBOMScanner:
                         "total_findings": 0,
                     }
                 else:
-                    ext_timeout = min(30, max(5, int(rem_ext - 2))) if rem_ext is not None else 120
+                    ext_timeout = min(30, max(5, int(rem_ext - 2))) if rem_ext is not None else None
                     ibm_res = IBMQuantumSafeCBOMKitWrapper.run(local_root, offline=is_off, timeout=ext_timeout)
                     ibm_assets = ibm_res.get("assets") or []
                     ibm_findings = ibm_res.get("findings") or []
@@ -3076,7 +3076,7 @@ class QuantumReadyCBOMScanner:
                             "total_findings": 0,
                         }
                     else:
-                        pqs_timeout = min(30, max(5, int(rem_pqs - 2))) if rem_pqs is not None else 120
+                        pqs_timeout = min(30, max(5, int(rem_pqs - 2))) if rem_pqs is not None else None
                         pqs_res = PQShieldCLIWrapper.run(local_root, timeout=pqs_timeout)
                         pqs_assets = pqs_res.get("assets") or []
                         pqs_findings = pqs_res.get("findings") or []
@@ -3229,7 +3229,7 @@ def run_pqc_cbom_scan(
     enable_external_cbom: bool = True,
     use_native_binaries: Optional[bool] = None,
     offline: Optional[bool] = None,
-    tls_timeout: float = 5.0,
+    tls_timeout: Optional[float] = None,
     max_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Convenience entrypoint for Module 24 Quantum-Ready CBOM & Hybrid PQC Scanner."""

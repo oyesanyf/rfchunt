@@ -44,6 +44,7 @@ def resolve_eligibility_db_path(db_path: str | Path | None = None) -> Path:
 
 VALID_STATUSES = frozenset({"UNLOCKED", "BLOCKED_SIGNAL", "PAUSED", "NOT_FOUND"})
 VALID_OUTCOMES = frozenset({"TRIAGED", "RESOLVED", "BOUNTY", "DUPLICATE", "INFORMATIVE", "NA", "NO_FINDING"})
+HIGH_YIELD_OSS_LANGUAGES: frozenset[str] = frozenset({"python", "typescript", "go", "rust", "solidity"})
 
 # Effective 2026-12-17, Vercel tightened its HackerOne bug bounty rewards for
 # open-source repositories to focus on critical/React2Shell-level findings due
@@ -1209,6 +1210,61 @@ class ProgramEligibilityDB:
 
     def list_unlocked(self) -> list[ProgramEligibilityRecord]:
         return self.list_by_status("UNLOCKED")
+
+    def list_unlocked_oss_programs(
+        self,
+        *,
+        allow_blocked: bool = False,
+        signal_score: float | None = None,
+        include_deprioritized: bool = True,
+    ) -> list[ProgramEligibilityRecord]:
+        """
+        Returns eligible open OSS programs (strictly enforcing `submission_state == 'open'`
+        and `roe_automated_prohibited == False`) ordered by policy weight, paid-bounty yield,
+        response efficiency, and declared source repositories.
+        """
+        rows = self.list_all()
+        eligible: list[ProgramEligibilityRecord] = []
+        for rec in rows:
+            handle = str(rec.handle or "").strip().lower()
+            if not handle or handle == "generic":
+                continue
+            status = str(rec.status or "").strip().upper()
+            sub_state = str(rec.submission_state or "open").strip().lower()
+            if sub_state != "open":
+                continue
+            if bool(rec.roe_automated_prohibited):
+                continue
+            if status == "UNLOCKED":
+                pass
+            elif allow_blocked and status == "BLOCKED_SIGNAL":
+                if rec.signal_required is not None and signal_score is not None:
+                    if float(signal_score) < float(rec.signal_required):
+                        continue
+            elif status == "BLOCKED_SIGNAL" and signal_score is not None and rec.signal_required is not None:
+                if float(signal_score) < float(rec.signal_required):
+                    continue
+            else:
+                continue
+            if not include_deprioritized and is_program_deprioritized(handle):
+                continue
+            has_oss_scope = bool(rec.in_scope_repos) or ("github.com/" in str(rec.scope_summary or "").lower())
+            if not has_oss_scope:
+                continue
+            eligible.append(rec)
+
+        eligible.sort(
+            key=lambda r: (
+                round(get_program_policy_weight(r.handle), 4),
+                1 if r.offers_bounties else 0,
+                int(r.bounty_max_usd or 0),
+                float(r.response_efficiency_pct or 0.0),
+                len(r.in_scope_repos or ()),
+                r.handle,
+            ),
+            reverse=True,
+        )
+        return eligible
 
     def list_all(self) -> list[ProgramEligibilityRecord]:
         with contextlib.closing(self._connect()) as conn:

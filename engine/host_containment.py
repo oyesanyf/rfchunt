@@ -65,6 +65,7 @@ def get_silent_subprocess_kwargs(**overrides) -> Dict[str, Any]:
         kwargs.setdefault("encoding", "utf-8")
         kwargs.setdefault("errors", "replace")
     if sys.platform == "win32" or os.name == "nt":
+        kwargs["shell"] = False
         cf = int(kwargs.get("creationflags") or 0)
         cf &= ~CREATE_NEW_CONSOLE
         kwargs["creationflags"] = cf | CREATE_NO_WINDOW
@@ -1051,7 +1052,7 @@ def run_contained_subprocess(
     *,
     max_memory_mb: int = 1536,
     max_processes: int = 8,
-    timeout: float = 30.0,
+    timeout: Optional[float] = None,
     cwd: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:

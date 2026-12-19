@@ -952,6 +952,7 @@ class MemoryReclaimer:
         *,
         entering_cooldown: bool = False,
         force: bool = False,
+        keep_warm_min_free_gb: Optional[float] = None,
     ) -> bool:
         if force:
             return True
@@ -966,6 +967,8 @@ class MemoryReclaimer:
         if snapshot.pressure_level in ("elevated", "critical") and self.policy.unload_ollama_on_pressure:
             return True
         if entering_cooldown and self.policy.unload_ollama_on_cooldown:
+            if keep_warm_min_free_gb is not None and snapshot.free_ram_gb >= float(keep_warm_min_free_gb):
+                return False
             return True
         return bool(self.policy.unload_ollama_after_cycle)
 
@@ -1065,6 +1068,7 @@ class MemoryReclaimer:
         reason: str = "cycle_complete",
         entering_cooldown: bool = False,
         force_unload_ollama: bool = False,
+        keep_warm_min_free_gb: Optional[float] = None,
         sqlite_paths: Sequence[Union[str, Path]] = (),
         har_dir: Optional[Union[str, Path]] = None,
         cycle_output_dir: Optional[Union[str, Path]] = None,
@@ -1081,6 +1085,7 @@ class MemoryReclaimer:
                 before,
                 entering_cooldown=entering_cooldown,
                 force=force_unload_ollama,
+                keep_warm_min_free_gb=keep_warm_min_free_gb,
             )
             eff_har_dir = Path(har_dir) if har_dir is not None else self.har_dir
             eff_cycle_dir = Path(cycle_output_dir) if cycle_output_dir is not None else self.cycle_output_dir
