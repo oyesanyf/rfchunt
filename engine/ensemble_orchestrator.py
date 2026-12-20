@@ -274,6 +274,70 @@ RESOURCE_BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "docker_required": False,
         "description": "Full google-deepmind/formal-papers Mathlib/TauCeti/PaperLib prebuilt .olean cache verification (never compiled from source on <=8 GB RAM)",
     },
+    "scilean": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 2.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 4.0,
+        "docker_required": False,
+        "description": "Lean 4 SciLean scientific computing & verified numerics ecosystem",
+    },
+    "dafny": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 2.0,
+        "docker_required": False,
+        "description": "Dafny program verifier (Boogie + Z3 backend for functional correctness & bounds)",
+    },
+    "verus": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 2.0,
+        "docker_required": False,
+        "description": "Verus SMT-backed formal verifier for safe & unsafe Rust code",
+    },
+    "aeneas_charon": {
+        "min_total_ram_gb": 11.5,
+        "min_free_ram_gb": 4.0,
+        "min_cpu_cores": 4,
+        "min_free_disk_gb": 10.0,
+        "docker_required": True,
+        "description": "Aeneas + Charon Rust-to-Lean/Rocq/F* functional translation & proof pipeline",
+    },
+    "rocq_mathcomp": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 2.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 6.0,
+        "docker_required": True,
+        "description": "Rocq (Coq) + Mathematical Components formal proof & extraction environment",
+    },
+    "isabelle_hol": {
+        "min_total_ram_gb": 11.5,
+        "min_free_ram_gb": 4.0,
+        "min_cpu_cores": 4,
+        "min_free_disk_gb": 10.0,
+        "docker_required": True,
+        "description": "Isabelle/HOL interactive theorem prover & AFP session verification",
+    },
+    "fstar_hacl": {
+        "min_total_ram_gb": 7.5,
+        "min_free_ram_gb": 2.0,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 6.0,
+        "docker_required": True,
+        "description": "F* + HACL* verified cryptographic specification & C extraction verifier",
+    },
+    "lean4_ecosystem": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 1.5,
+        "min_cpu_cores": 2,
+        "min_free_disk_gb": 2.0,
+        "docker_required": False,
+        "description": "Lean 4 / elan / lake formal verification ecosystem (PolicyGuard, HttpFramingOracle, DraftQualityGate)",
+    },
     "owasp_zap": {
         "min_total_ram_gb": 8.0,
         "min_free_ram_gb": 1.5,
@@ -3489,6 +3553,130 @@ class Lean4FormalVerifierAdapter:
             except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
                 logger.debug("Formal papers Lean4 enrichment skipped: %s", exc)
         return res
+
+
+class ProofOracleSuiteAdapter:
+    """Wraps `ProofOracleSuite` (6-technique in-process Z3 SMT proof oracle)."""
+
+    SCANNER_NAME = "RFCHunt-Z3-ProofOracleSuite"
+
+    @classmethod
+    def run(
+        cls,
+        findings: list[dict[str, Any]],
+        *,
+        max_findings: int = 25,
+    ) -> dict[str, Any]:
+        from engine.proof_oracle_suite import ProofOracleSuite
+
+        t0 = time.monotonic()
+        suite = ProofOracleSuite()
+        proven_count = 0
+        refuted_count = 0
+        checked = 0
+        for f in findings[:max_findings]:
+            if not isinstance(f, dict):
+                continue
+            checked += 1
+            title = str(f.get("title") or f.get("rule_id") or "").lower()
+            desc = str(f.get("description") or f.get("evidence") or "").lower()
+            blob = f"{title} {desc}"
+            res = None
+            if any(k in blob for k in ("overflow", "bounds", "aliasing", "buffer", "slice")):
+                res = suite.verify_memory_bounds_aliasing(str(f.get("rule_id") or "bounds"))
+            elif any(k in blob for k in ("desync", "smuggling", "differential", "bisimulation")):
+                res = suite.verify_differential_equivalence(str(f.get("rule_id") or "diff"))
+            elif any(k in blob for k in ("non_interference", "tenant", "cross_tenant", "taint")):
+                res = suite.verify_non_interference(str(f.get("rule_id") or "ni"))
+            elif any(k in blob for k in ("dolev", "tls", "protocol", "mitm")):
+                res = suite.verify_dolev_yao_protocol(str(f.get("rule_id") or "dy"))
+            elif any(k in blob for k in ("toctou", "state_machine", "race", "consensus")):
+                res = suite.verify_temporal_state_machine(str(f.get("rule_id") or "tm"))
+            else:
+                res = suite.verify_string_encoder_reachability(str(f.get("rule_id") or "str"))
+
+            if res is not None:
+                verdict = str(getattr(res, "verdict", "") or "")
+                f.setdefault("proof_oracle", getattr(res, "to_dict", lambda: {"verdict": verdict})())
+                if verdict in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER"):
+                    f["epistemic_status"] = "REFUTED"
+                    refuted_count += 1
+                elif verdict == "SAT_WITNESS":
+                    if f.get("epistemic_status") in (None, "", "UNRESOLVED"):
+                        f["epistemic_status"] = "PROVEN_STATIC_INVARIANT"
+                    proven_count += 1
+
+        return {
+            "tool_id": "proof_oracle_suite",
+            "status": "executed_native",
+            "checked": checked,
+            "z3_oracle_proven": proven_count,
+            "z3_oracle_refuted": refuted_count,
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+        }
+
+
+class FormalProverSuiteAdapter:
+    """Dispatches findings to language-appropriate formal provers (`engine/formal_prover_suite.py`)."""
+
+    SCANNER_NAME = "RFCHunt-FormalProverSuite"
+
+    @classmethod
+    def _pick_prover(cls, finding: dict[str, Any], repo_path: str) -> str:
+        lang = str(finding.get("language") or "").lower()
+        file_p = str(finding.get("file") or finding.get("path") or "").lower()
+        if lang == "rust" or file_p.endswith(".rs"):
+            return "verus"
+        if lang in ("c", "cpp") or file_p.endswith((".c", ".h", ".cpp", ".hpp")):
+            return "fstar_hacl"
+        if lang in ("csharp", "java", "go", "python") or file_p.endswith((".cs", ".dfy")):
+            return "dafny"
+        return "lean4_ecosystem"
+
+    @classmethod
+    def run(
+        cls,
+        findings: list[dict[str, Any]],
+        *,
+        repo_path: str,
+        max_findings: int = 10,
+    ) -> dict[str, Any]:
+        from engine.formal_prover_suite import run_formal_prover
+
+        t0 = time.monotonic()
+        dispatched = 0
+        unresolved = 0
+        proven = 0
+        refuted = 0
+        for f in findings[:max_findings]:
+            if not isinstance(f, dict):
+                continue
+            prover = cls._pick_prover(f, repo_path)
+            res = run_formal_prover(prover, f, repo_path=repo_path)
+            dispatched += 1
+            ep = str(getattr(res, "epistemic_status", "UNRESOLVED") or "UNRESOLVED")
+            f.setdefault("formal_prover_result", {
+                "prover": prover,
+                "status": getattr(res, "status", "error"),
+                "epistemic_status": ep,
+                "oracle_id": getattr(res, "independent_oracle_id", ""),
+            })
+            if ep == "REFUTED":
+                refuted += 1
+            elif ep == "PROVEN_STATIC_INVARIANT":
+                proven += 1
+            else:
+                unresolved += 1
+
+        return {
+            "tool_id": "formal_prover_suite",
+            "status": "executed_native",
+            "formal_prover_dispatched": dispatched,
+            "formal_prover_proven": proven,
+            "formal_prover_refuted": refuted,
+            "formal_prover_unresolved": unresolved,
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+        }
 
 
 class StrideThreatModelAdapter:
@@ -7046,6 +7234,12 @@ def _evaluate_lean_domains_embedded(
 
 
 
+def _is_stage3_llm_eligible(cand: Mapping[str, Any]) -> bool:
+    """Returns True only for CRITICAL/HIGH/MEDIUM candidates; skips LOW/INFO/NOTE in Stage 3 LLM."""
+    sev = str(cand.get("calibrated_severity") or cand.get("severity") or "").strip().upper()
+    return sev in ("CRITICAL", "HIGH", "MEDIUM")
+
+
 class EnsembleOrchestrator:
     """
     Unified Ensemble Orchestrator supporting BOTH:
@@ -7629,6 +7823,19 @@ class EnsembleOrchestrator:
                 for f in (lean_res.get("findings") or []):
                     if isinstance(f, dict):
                         all_findings.append(f)
+
+        if all_findings and (deadline is None or (deadline - time.monotonic()) >= 10.0):
+            try:
+                scanner_results["proof_oracle_suite"] = ProofOracleSuiteAdapter.run(all_findings)
+            except (ImportError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                logger.debug("ProofOracleSuiteAdapter skipped: %s", exc)
+            try:
+                scanner_results["formal_prover_suite"] = FormalProverSuiteAdapter.run(
+                    all_findings,
+                    repo_path=target_path,
+                )
+            except (ImportError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                logger.debug("FormalProverSuiteAdapter skipped: %s", exc)
 
         if "stride_threat_model" in enabled_ids:
             if deadline is not None and (deadline - time.monotonic()) < 5.0:
@@ -10372,6 +10579,9 @@ class EnsembleOrchestrator:
         else:
             stage2_res = rank_stage2_candidates(deduped_prod, top_k=5)
         stage2_selected = list(stage2_res.get("selected") or [])
+        stage3_pool = list(stage2_selected[:5])
+        stage3_eligible = [c for c in stage3_pool if _is_stage3_llm_eligible(c)]
+        skipped_low_sev_count = len(stage3_pool) - len(stage3_eligible)
 
         stage3_findings: list[EngineFinding] = []
         stage3_results: list[dict[str, Any]] = []
@@ -10379,11 +10589,14 @@ class EnsembleOrchestrator:
             "status": "skipped",
             "candidates_evaluated": 0,
             "findings_emitted": 0,
+            "skipped_low_severity_count": skipped_low_sev_count,
             "results": [],
         }
 
         if not self.embedded and self.enable_llm_verify and stage2_selected:
-            if ooda_deadline is not None and time.monotonic() >= ooda_deadline:
+            if not stage3_eligible:
+                stage3_telemetry["status"] = "skipped_low_severity_only"
+            elif ooda_deadline is not None and time.monotonic() >= ooda_deadline:
                 stage3_telemetry["status"] = "skipped_budget_exhausted"
             else:
                 from engine.gha_llm_verifier import verify_gha_findings_with_llm
@@ -10392,7 +10605,7 @@ class EnsembleOrchestrator:
                 _reset_guard_on_endpoint_change(guard)
                 active_model = self.model
                 stage3_budget_hit = False
-                for cand in stage2_selected[:5]:
+                for cand in stage3_eligible:
                     if ooda_deadline is not None and time.monotonic() >= ooda_deadline:
                         stage3_budget_hit = True
                         break
@@ -10435,6 +10648,7 @@ class EnsembleOrchestrator:
                     "status": "partial_timeout" if stage3_budget_hit else "completed",
                     "candidates_evaluated": len(stage3_results),
                     "findings_emitted": len(stage3_findings),
+                    "skipped_low_severity_count": skipped_low_sev_count,
                     "results": stage3_results,
                 }
         else:
@@ -10997,6 +11211,7 @@ __all__ = [
     "EnsembleOrchestrator",
     "EnsembleReport",
     "EnsembleWhiteboard",
+    "FormalProverSuiteAdapter",
     "GraphQLOpenAPIAuthzAdapter",
     "Harness2Adapter",
     "InfisicalScanAdapter",
@@ -11009,6 +11224,7 @@ __all__ = [
     "PhiNativeAdapter",
     "PhiThreeEngineAdapter",
     "PqcCbomNativeAdapter",
+    "ProofOracleSuiteAdapter",
     "ProjectDiscoveryHostNativeAdapter",
     "PyritDefensiveEvalAdapter",
     "RaptorNativeAdapter",
