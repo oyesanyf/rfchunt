@@ -2017,145 +2017,209 @@ def escalate_candidates_fast(
                     run_prover_callable = None
 
             if run_prover_callable is not None:
-                for f in still_pending_formal:
+                try:
+                    from engine.formal_prover_suite import _normalize_prover_name as _norm_prover_id
+                except ImportError:
+                    def _norm_prover_id(prover_name: str) -> str:
+                        return str(prover_name or "").strip().lower()
+
+                try:
+                    from engine.evidence_verifiers import detect_bug_class as _detect_formal_bug_class
+                except ImportError:
+                    def _detect_formal_bug_class(finding: Mapping[str, Any]) -> str:
+                        return str(finding.get("bug_class") or "general").strip().lower()
+
+                discover_cache: Dict[str, bool] = {}
+                slice_prover_cache: Dict[Tuple[str, str, str], Any] = {}
+                synthetic_prover_cache: Dict[Tuple[str, str], Any] = {}
+                last_hb_t = t0
+                total_formal_cands = len(still_pending_formal)
+
+                def _is_prover_available(pc: str) -> bool:
+                    if pc in discover_cache:
+                        return discover_cache[pc]
+                    avail = False
+                    if discover_fn is not None:
+                        try:
+                            rt = discover_fn(pc)
+                            avail = (
+                                bool(rt.get("available") or rt.get("installed"))
+                                if isinstance(rt, dict)
+                                else bool(getattr(rt, "available", False) or getattr(rt, "installed", False))
+                            )
+                        except Exception:
+                            avail = False
+                    discover_cache[pc] = avail
+                    return avail
+
+                for idx_f, f in enumerate(still_pending_formal, start=1):
                     if _budget_exhausted():
                         break
-                    roi_low = str(f.get("formal_roi_profile") or formal_roi_profile or "").strip().lower()
-                    pref_list = [str(p).strip().lower() for p in (f.get("preferred_provers") or preferred_provers or []) if str(p).strip()]
-                    base_cands = _select_formal_prover_candidates(f)
-                    if roi_low == "web_crud" and not pref_list:
-                        # Prioritize lighter provers first without excluding any heavy prover (no tools left behind).
-                        ordered_base = [p for p in base_cands if p not in _HEAVY_FORMAL_PROVER_IDS] + [
-                            p for p in base_cands if p in _HEAVY_FORMAL_PROVER_IDS
-                        ]
-                        prover_cands = list(dict.fromkeys(ordered_base))
-                    else:
-                        prover_cands = list(dict.fromkeys(pref_list + base_cands))
-                    if not prover_cands:
-                        continue
-                    provers_to_try: List[str] = []
-                    if formal_prover_fn is not None or f.get("captured_output"):
-                        provers_to_try = [prover_cands[0]]
-                    elif enable_formal_provers is True:
-                        if discover_fn is not None:
-                            avail_list: List[str] = []
-                            for pc in prover_cands:
-                                try:
-                                    rt = discover_fn(pc)
-                                    is_avail = (
-                                        bool(rt.get("available") or rt.get("installed"))
-                                        if isinstance(rt, dict)
-                                        else bool(getattr(rt, "available", False) or getattr(rt, "installed", False))
-                                    )
-                                    if is_avail:
-                                        avail_list.append(pc)
-                                except Exception:
-                                    continue
-                            provers_to_try = avail_list or [prover_cands[0]]
+                    try:
+                        roi_low = str(f.get("formal_roi_profile") or formal_roi_profile or "").strip().lower()
+                        pref_list = [str(p).strip().lower() for p in (f.get("preferred_provers") or preferred_provers or []) if str(p).strip()]
+                        base_cands = _select_formal_prover_candidates(f)
+                        if roi_low == "web_crud" and not pref_list:
+                            # Prioritize lighter provers first without excluding any heavy prover (no tools left behind).
+                            ordered_base = [p for p in base_cands if p not in _HEAVY_FORMAL_PROVER_IDS] + [
+                                p for p in base_cands if p in _HEAVY_FORMAL_PROVER_IDS
+                            ]
+                            prover_cands = list(dict.fromkeys(ordered_base))
                         else:
-                            provers_to_try = list(prover_cands)
-                    elif discover_fn is not None:
-                        for pc in prover_cands:
-                            try:
-                                rt = discover_fn(pc)
-                                is_avail = (
-                                    bool(rt.get("available") or rt.get("installed"))
-                                    if isinstance(rt, dict)
-                                    else bool(getattr(rt, "available", False) or getattr(rt, "installed", False))
-                                )
-                                if is_avail:
-                                    provers_to_try.append(pc)
-                            except Exception:
-                                continue
-                    if not provers_to_try:
-                        continue
+                            prover_cands = list(dict.fromkeys(pref_list + base_cands))
+                        if not prover_cands:
+                            continue
+                        provers_to_try: List[str] = []
+                        if formal_prover_fn is not None or f.get("captured_output"):
+                            provers_to_try = [prover_cands[0]]
+                        elif enable_formal_provers is True:
+                            if discover_fn is not None:
+                                avail_list = [pc for pc in prover_cands if _is_prover_available(pc)]
+                                provers_to_try = avail_list or [prover_cands[0]]
+                            else:
+                                provers_to_try = list(prover_cands)
+                        elif discover_fn is not None:
+                            provers_to_try = [pc for pc in prover_cands if _is_prover_available(pc)]
+                        if not provers_to_try:
+                            continue
 
-                    executed_slice_provers: set[str] = set()
-                    for chosen_prover in provers_to_try:
-                        if _budget_exhausted():
-                            break
-                        # Upgrade 1: Prefer real-code slice extraction when local source file exists and no custom mock/override.
-                        # If slicing is ungrounded (or lowers to a dialect that already ran for this finding), fall back
-                        # to `run_prover_callable(chosen_prover, ...)` while keeping `slice_grounded=False` so Theorem 13
-                        # Signal Shield still blocks synthetic refutations and no prover runs redundantly twice.
-                        p_res = None
-                        used_ungrounded_fallback = False
-                        if (
-                            formal_prover_fn is None
-                            and repo_path is not None
-                            and not f.get("captured_output")
-                            and not f.get("proof_source")
-                        ):
-                            raw_src_f = str(f.get("file_path") or f.get("file") or "").strip()
-                            if raw_src_f:
-                                cand_fp = Path(raw_src_f) if Path(raw_src_f).is_absolute() else (Path(repo_path) / raw_src_f)
-                                if cand_fp.is_file():
-                                    try:
-                                        from engine.formal_prover_suite import extract_and_verify_real_slice
-                                        from engine.real_code_slice_extractor import build_grounded_prover_artifact
+                        bug_class_key = str(_detect_formal_bug_class(f) or "general").strip().lower()
+                        executed_slice_provers: set[str] = set()
+                        for chosen_prover in provers_to_try:
+                            if _budget_exhausted():
+                                break
+                            # Upgrade 1: Prefer real-code slice extraction when local source file exists and no custom mock/override.
+                            # Never spawn cold synthetic Docker containers when real-code slicing is ungrounded (`slice_grounded=False`)
+                            # or when the lowered dialect already ran for this finding.
+                            p_res = None
+                            has_real_local_file = False
+                            if (
+                                formal_prover_fn is None
+                                and repo_path is not None
+                                and not f.get("captured_output")
+                                and not f.get("proof_source")
+                            ):
+                                raw_src_f = str(f.get("file_path") or f.get("file") or "").strip()
+                                if raw_src_f:
+                                    cand_fp = Path(raw_src_f) if Path(raw_src_f).is_absolute() else (Path(repo_path) / raw_src_f)
+                                    if cand_fp.is_file():
+                                        has_real_local_file = True
+                                        try:
+                                            from engine.formal_prover_suite import extract_and_verify_real_slice
+                                            from engine.real_code_slice_extractor import build_grounded_prover_artifact
 
-                                        pre_art = build_grounded_prover_artifact(f, repo_root=repo_path, prover=chosen_prover)
-                                        art_target = str(pre_art.prover_target or "").strip().lower()
-                                        if pre_art.slice_grounded and art_target and art_target in executed_slice_provers:
-                                            used_ungrounded_fallback = True
-                                        else:
-                                            slice_res = extract_and_verify_real_slice(
-                                                f,
-                                                repo_root=repo_path,
-                                                prover=chosen_prover,
-                                                allow_synthetic_template=False,
-                                            )
-                                            if getattr(slice_res, "slice_grounded", False):
+                                            pre_art = build_grounded_prover_artifact(f, repo_root=repo_path, prover=chosen_prover)
+                                            raw_art_target = str(pre_art.prover_target or "").strip().lower()
+                                            norm_art_target = _norm_prover_id(raw_art_target) if raw_art_target else ""
+                                            norm_chosen = _norm_prover_id(chosen_prover)
+                                            cache_prover_key = norm_art_target or norm_chosen or chosen_prover
+                                            if pre_art.slice_grounded:
+                                                if norm_art_target and norm_art_target in executed_slice_provers:
+                                                    # Grounded dialect already ran for this finding; skip duplicate/synthetic fallback.
+                                                    continue
+                                                slice_cache_key = (
+                                                    cache_prover_key,
+                                                    str(pre_art.slice_sha256 or ""),
+                                                    bug_class_key,
+                                                )
+                                                if slice_cache_key in slice_prover_cache:
+                                                    slice_res = slice_prover_cache[slice_cache_key]
+                                                else:
+                                                    slice_res = extract_and_verify_real_slice(
+                                                        f,
+                                                        repo_root=repo_path,
+                                                        prover=chosen_prover,
+                                                        allow_synthetic_template=False,
+                                                    )
+                                                    if getattr(slice_res, "slice_grounded", False):
+                                                        slice_prover_cache[slice_cache_key] = slice_res
                                                 p_res = slice_res
-                                                executed_slice_provers.add(str(getattr(slice_res, "tool", art_target or chosen_prover) or "").strip().lower())
+                                                if getattr(slice_res, "slice_grounded", False):
+                                                    res_tool = _norm_prover_id(str(getattr(slice_res, "tool", "") or ""))
+                                                    if res_tool:
+                                                        executed_slice_provers.add(res_tool)
+                                                    if norm_art_target:
+                                                        executed_slice_provers.add(norm_art_target)
                                             else:
-                                                used_ungrounded_fallback = True
-                                    except ImportError:
-                                        p_res = None
-                        if p_res is None:
-                            p_res = run_prover_callable(
-                                chosen_prover,
-                                f,
-                                repo_path=repo_path,
-                            )
-                        report.formal_prover_checked_count += 1
-                        fp_dict = (
-                            p_res.to_dict()
-                            if hasattr(p_res, "to_dict")
-                            else (dict(p_res) if isinstance(p_res, dict) else {})
-                        )
-                        if used_ungrounded_fallback:
-                            fp_dict["slice_grounded"] = False
-                        f["formal_prover_result"] = fp_dict
-                        fp_status = str(fp_dict.get("status") or "").strip().lower()
-                        fp_oracle = str(
-                            fp_dict.get("independent_oracle_id") or fp_dict.get("oracle_id") or chosen_prover
-                        ).strip()
-                        if fp_status == "refuted_explicit_guard":
-                            if enable_signal_shield and formal_prover_fn is None:
-                                try:
-                                    from engine.formal_signal_shield import evaluate_finding_signal_shield
-
-                                    shield_verdict = evaluate_finding_signal_shield(
+                                                # Real source file exists but dialect cannot faithfully translate it:
+                                                # record honest UNRESOLVED (`slice_grounded=False`) immediately without
+                                                # spinning up a throwaway synthetic Docker container.
+                                                p_res = extract_and_verify_real_slice(
+                                                    f,
+                                                    repo_root=repo_path,
+                                                    prover=chosen_prover,
+                                                    allow_synthetic_template=False,
+                                                )
+                                        except ImportError:
+                                            p_res = None
+                            if p_res is None:
+                                if (
+                                    formal_prover_fn is None
+                                    and not f.get("captured_output")
+                                    and not f.get("proof_source")
+                                    and not has_real_local_file
+                                ):
+                                    syn_key = (_norm_prover_id(chosen_prover) or chosen_prover, bug_class_key)
+                                    if syn_key in synthetic_prover_cache:
+                                        p_res = synthetic_prover_cache[syn_key]
+                                    else:
+                                        p_res = run_prover_callable(
+                                            chosen_prover,
+                                            f,
+                                            repo_path=repo_path,
+                                        )
+                                        synthetic_prover_cache[syn_key] = p_res
+                                else:
+                                    p_res = run_prover_callable(
+                                        chosen_prover,
                                         f,
-                                        repo_root=repo_path,
-                                        formal_result=fp_dict,
-                                        run_live_prover=False,
+                                        repo_path=repo_path,
                                     )
-                                    f["formal_signal_shield"] = shield_verdict.to_dict()
-                                    if shield_verdict.suppressed:
-                                        f["formal_signal_shield_refuted"] = True
-                                        f["ticket_state"] = "informative_prevented"
+                            report.formal_prover_checked_count += 1
+                            fp_dict = (
+                                p_res.to_dict()
+                                if hasattr(p_res, "to_dict")
+                                else (dict(p_res) if isinstance(p_res, dict) else {})
+                            )
+                            f["formal_prover_result"] = fp_dict
+                            fp_status = str(fp_dict.get("status") or "").strip().lower()
+                            fp_oracle = str(
+                                fp_dict.get("independent_oracle_id") or fp_dict.get("oracle_id") or chosen_prover
+                            ).strip()
+                            if fp_status == "refuted_explicit_guard":
+                                if enable_signal_shield and formal_prover_fn is None:
+                                    try:
+                                        from engine.formal_signal_shield import evaluate_finding_signal_shield
+
+                                        shield_verdict = evaluate_finding_signal_shield(
+                                            f,
+                                            repo_root=repo_path,
+                                            formal_result=fp_dict,
+                                            run_live_prover=False,
+                                        )
+                                        f["formal_signal_shield"] = shield_verdict.to_dict()
+                                        if shield_verdict.suppressed:
+                                            f["formal_signal_shield_refuted"] = True
+                                            f["ticket_state"] = "informative_prevented"
+                                            _apply_refutation(
+                                                f,
+                                                reason=f"formal_signal_shield:{shield_verdict.prover}:{shield_verdict.reason}",
+                                                oracle_id="formal_signal_shield",
+                                            )
+                                            report.refuted_fp_count += 1
+                                            report.signal_shield_suppressed_fp += 1
+                                            report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
+                                            break
+                                    except ImportError:
                                         _apply_refutation(
                                             f,
-                                            reason=f"formal_signal_shield:{shield_verdict.prover}:{shield_verdict.reason}",
-                                            oracle_id="formal_signal_shield",
+                                            reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
+                                            oracle_id=fp_oracle,
                                         )
                                         report.refuted_fp_count += 1
-                                        report.signal_shield_suppressed_fp += 1
                                         report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
                                         break
-                                except ImportError:
+                                else:
                                     _apply_refutation(
                                         f,
                                         reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
@@ -2164,46 +2228,47 @@ def escalate_candidates_fast(
                                     report.refuted_fp_count += 1
                                     report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
                                     break
-                            else:
-                                _apply_refutation(
+                            elif fp_status == "static_counterexample":
+                                witness = dict(fp_dict.get("counterexample") or {})
+                                if isinstance(witness.get("typed_seed"), dict) and witness["typed_seed"]:
+                                    try:
+                                        from engine.formal_witness_bridge import TypedCounterexampleSeed
+
+                                        f["formal_seed_inputs"] = TypedCounterexampleSeed.from_dict(witness["typed_seed"]).to_dict()
+                                    except (ImportError, TypeError, ValueError):
+                                        f["formal_seed_inputs"] = dict(witness["typed_seed"])
+                                else:
+                                    try:
+                                        from engine.formal_witness_bridge import extract_typed_witness
+
+                                        t_seed = extract_typed_witness(
+                                            chosen_prover,
+                                            stdout=str(fp_dict.get("evidence") or ""),
+                                            raw_witness=witness,
+                                        )
+                                        if t_seed.has_any_seed():
+                                            f["formal_seed_inputs"] = t_seed.to_dict()
+                                    except (ImportError, TypeError, ValueError):
+                                        pass
+                                _apply_static_invariant_promotion(
                                     f,
-                                    reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
                                     oracle_id=fp_oracle,
+                                    witness=witness,
+                                    rationale=str(fp_dict.get("evidence") or "formal_prover_counterexample"),
                                 )
-                                report.refuted_fp_count += 1
-                                report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
+                                if fp_dict.get("reproducer_code") and not f.get("reproducer_test_code"):
+                                    f["reproducer_test_code"] = str(fp_dict["reproducer_code"])
                                 break
-                        elif fp_status == "static_counterexample":
-                            witness = dict(fp_dict.get("counterexample") or {})
-                            if isinstance(witness.get("typed_seed"), dict) and witness["typed_seed"]:
-                                try:
-                                    from engine.formal_witness_bridge import TypedCounterexampleSeed
-
-                                    f["formal_seed_inputs"] = TypedCounterexampleSeed.from_dict(witness["typed_seed"]).to_dict()
-                                except (ImportError, TypeError, ValueError):
-                                    f["formal_seed_inputs"] = dict(witness["typed_seed"])
-                            else:
-                                try:
-                                    from engine.formal_witness_bridge import extract_typed_witness
-
-                                    t_seed = extract_typed_witness(
-                                        chosen_prover,
-                                        stdout=str(fp_dict.get("evidence") or ""),
-                                        raw_witness=witness,
-                                    )
-                                    if t_seed.has_any_seed():
-                                        f["formal_seed_inputs"] = t_seed.to_dict()
-                                except (ImportError, TypeError, ValueError):
-                                    pass
-                            _apply_static_invariant_promotion(
-                                f,
-                                oracle_id=fp_oracle,
-                                witness=witness,
-                                rationale=str(fp_dict.get("evidence") or "formal_prover_counterexample"),
+                    finally:
+                        now_hb = time.monotonic()
+                        if idx_f % 10 == 0 or (now_hb - last_hb_t) >= 30.0:
+                            last_hb_t = now_hb
+                            print(
+                                f"[RFCHunt] ... stage3.25 PoE progress: {idx_f}/{total_formal_cands} candidates "
+                                f"(promoted={report.promoted_runtime_count}, refuted={report.refuted_fp_count}, "
+                                f"formal_checked={report.formal_prover_checked_count})",
+                                flush=True,
                             )
-                            if fp_dict.get("reproducer_code") and not f.get("reproducer_test_code"):
-                                f["reproducer_test_code"] = str(fp_dict["reproducer_code"])
-                            break
         except Exception as exc:
             logger.debug("FormalProverSuite stage failed: %s", exc)
 
@@ -2312,46 +2377,59 @@ def escalate_candidates_fast(
                 timeout_sec=None if rem_b is None else min(10.0, max(2.0, rem_b)),
                 pause_sentinel=eff_pause_sentinel,
             )
-            for cand in still_pending:
+            last_behav_hb_t = time.monotonic()
+            total_behav_cands = len(still_pending)
+            for idx_b, cand in enumerate(still_pending, start=1):
                 if _budget_exhausted():
                     break
-                if (
-                    str(cand.get("scanner") or "").strip().lower() == "prooforaclesuite"
-                    and not (cand.get("loopback_url") or cand.get("target_url"))
-                ):
-                    continue
-                b_res = reproducer.verify_finding(cand, repo_path=repo_path, pause_sentinel=eff_pause_sentinel)
-                report.behavioral_reproducer_checked_count += 1
-                if b_res.get("reproduced"):
-                    cand["behavioral_reproducer_family"] = str(b_res.get("family") or "")
-                    b_ev_note = str(
-                        b_res.get("transcript")
-                        or b_res.get("stdout")
-                        or b_res.get("evidence")
-                        or ""
-                    )
-                    _apply_runtime_promotion(
-                        cand,
-                        oracle_id=str(b_res.get("oracle_id") or "runtime_poe_local_sandbox"),
-                        verification_mode=str(b_res.get("verification_mode") or "local_isolated_sandbox"),
-                        evidence_note=b_ev_note,
-                        poe_level=3,
-                    )
-                    _record_formal_handoff_if_seeded(
-                        cand,
-                        runtime_executor="BehavioralSandboxReproducer",
-                        concrete_witness=b_ev_note,
-                    )
-                    report.promoted_runtime_count += 1
-                    report.promoted_rule_ids.append(str(cand.get("rule_id") or ""))
-                elif b_res.get("guard_blocked"):
-                    _apply_refutation(
-                        cand,
-                        reason=f"behavioral_sandbox_guard_blocked:{str(b_res.get('evidence') or '')[:160]}",
-                        oracle_id=str(b_res.get("oracle_id") or "runtime_poe_local_sandbox"),
-                    )
-                    report.refuted_fp_count += 1
-                    report.refuted_rule_ids.append(str(cand.get("rule_id") or ""))
+                try:
+                    if (
+                        str(cand.get("scanner") or "").strip().lower() == "prooforaclesuite"
+                        and not (cand.get("loopback_url") or cand.get("target_url"))
+                    ):
+                        continue
+                    b_res = reproducer.verify_finding(cand, repo_path=repo_path, pause_sentinel=eff_pause_sentinel)
+                    report.behavioral_reproducer_checked_count += 1
+                    if b_res.get("reproduced"):
+                        cand["behavioral_reproducer_family"] = str(b_res.get("family") or "")
+                        b_ev_note = str(
+                            b_res.get("transcript")
+                            or b_res.get("stdout")
+                            or b_res.get("evidence")
+                            or ""
+                        )
+                        _apply_runtime_promotion(
+                            cand,
+                            oracle_id=str(b_res.get("oracle_id") or "runtime_poe_local_sandbox"),
+                            verification_mode=str(b_res.get("verification_mode") or "local_isolated_sandbox"),
+                            evidence_note=b_ev_note,
+                            poe_level=3,
+                        )
+                        _record_formal_handoff_if_seeded(
+                            cand,
+                            runtime_executor="BehavioralSandboxReproducer",
+                            concrete_witness=b_ev_note,
+                        )
+                        report.promoted_runtime_count += 1
+                        report.promoted_rule_ids.append(str(cand.get("rule_id") or ""))
+                    elif b_res.get("guard_blocked"):
+                        _apply_refutation(
+                            cand,
+                            reason=f"behavioral_sandbox_guard_blocked:{str(b_res.get('evidence') or '')[:160]}",
+                            oracle_id=str(b_res.get("oracle_id") or "runtime_poe_local_sandbox"),
+                        )
+                        report.refuted_fp_count += 1
+                        report.refuted_rule_ids.append(str(cand.get("rule_id") or ""))
+                finally:
+                    now_hb_b = time.monotonic()
+                    if idx_b % 10 == 0 or (now_hb_b - last_behav_hb_t) >= 30.0:
+                        last_behav_hb_t = now_hb_b
+                        print(
+                            f"[RFCHunt] ... stage3.25 PoE progress: {idx_b}/{total_behav_cands} candidates "
+                            f"(promoted={report.promoted_runtime_count}, refuted={report.refuted_fp_count}, "
+                            f"formal_checked={report.formal_prover_checked_count})",
+                            flush=True,
+                        )
         except Exception as exc:
             logger.debug("BehavioralSandboxReproducer stage failed: %s", exc)
 

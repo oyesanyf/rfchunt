@@ -1941,5 +1941,210 @@ def test_real_code_slice_extractor_ts_object_return_semicolonless_and_param_name
     assert 'if user == "admin"' in art.prover_source
 
 
+def test_fast_poe_skips_throwaway_synthetic_provers_on_ungrounded_cpp_and_memoizes_grounded_slices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stage 1.5 must:
+      1. NEVER spawn throwaway synthetic Docker prover runs when a real `.cpp` source file
+         has ungrounded `isabelle_hol` / `rocq_mathcomp` / `fstar_hacl` / `lean4_ecosystem`
+         slices (`formal_prover_fn=None`), completing in <1s with `UNRESOLVED`.
+      2. Memoize identical grounded `(prover, slice_sha256, bug_class)` slices without
+         duplicate prover executions across candidates or redundant mismatched dialects.
+    """
+    import time as _time
+    import engine.formal_prover_suite as fps
+    from engine.epistemic_state import EpistemicStatus
+    from engine.fast_poe_escalator import escalate_candidates_fast
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact
+
+    # 1. Real .cpp file with pointer/malloc construct that cannot be faithfully lowered
+    cpp_file = tmp_path / "mpc_share.cpp"
+    cpp_file.write_text(
+        "void* alloc_share(size_t n) {\n"
+        "    return malloc(n * 32);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    synthetic_calls: list[tuple[str, str]] = []
+    spawned_cmds: list[list[str]] = []
+    orig_run_formal_prover = fps.run_formal_prover
+
+    def _forbid_run_formal_prover(prover: str, finding: Dict[str, Any], **kw: Any) -> Any:
+        synthetic_calls.append((str(prover), str(finding.get("finding_id") or "")))
+        raise AssertionError(f"Throwaway synthetic prover called for {prover} on real file!")
+
+    def _forbid_subprocess(cmd, **kw):
+        spawned_cmds.append(list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)])
+        raise AssertionError(f"Unexpected subprocess spawned on ungrounded .cpp slice: {cmd}")
+
+    monkeypatch.setattr(
+        fps,
+        "discover_prover_runtime",
+        lambda pc, **kw: {
+            "prover": pc,
+            "available": True,
+            "installed": True,
+            "mode": "native",
+            "binary_or_image": str(pc),
+            "extra_mounts": {},
+        },
+    )
+    monkeypatch.setattr(fps, "run_formal_prover", _forbid_run_formal_prover)
+    monkeypatch.setattr("engine.host_containment.silent_subprocess_run", _forbid_subprocess)
+
+    cpp_cands = [
+        {
+            "finding_id": f"CPP-UNGROUNDED-{i}",
+            "rule_id": f"CPP-RULE-{i}",
+            "title": "Crypto buffer allocation in alloc_share",
+            "cwe": "CWE-119",
+            "severity": "HIGH",
+            "language": "cpp",
+            "file_path": "mpc_share.cpp",
+            "line": 2,
+            "preferred_provers": ["isabelle_hol", "rocq_mathcomp", "fstar_hacl", "lean4_ecosystem"],
+        }
+        for i in range(4)
+    ]
+
+    t0 = _time.monotonic()
+    rep_cpp = escalate_candidates_fast(
+        cpp_cands,
+        repo_path=tmp_path,
+        enable_proof_oracle=False,
+        enable_formal_provers=True,
+        formal_prover_fn=None,
+        enable_poe_sandbox=False,
+        enable_behavioral_reproducer=False,
+        enable_evidence_ladder=False,
+    )
+    elapsed_cpp = _time.monotonic() - t0
+
+    assert elapsed_cpp < 1.0
+    assert synthetic_calls == []
+    assert spawned_cmds == []
+    assert rep_cpp.formal_prover_checked_count == len(cpp_cands) * 4
+    for c in cpp_cands:
+        assert c.get("epistemic_status", EpistemicStatus.UNRESOLVED.value) == EpistemicStatus.UNRESOLVED.value
+        assert c["formal_prover_result"]["slice_grounded"] is False
+
+    # 2. Grounded slices with identical (prover, slice_sha256, bug_class) must be memoized
+    py_file = tmp_path / "auth_guard.py"
+    py_file.write_text(
+        "def check_access(role: str) -> bool:\n"
+        '    return role == "admin"\n',
+        encoding="utf-8",
+    )
+    expected_art = build_grounded_prover_artifact(
+        {"file": "auth_guard.py", "line": 2, "bug_class": "authz_access_control"},
+        repo_root=tmp_path,
+        prover="dafny",
+    )
+    assert expected_art.slice_grounded is True
+
+    # Restore real `run_formal_prover` while still failing on any non-grounded synthetic invocation
+    def _grounded_only_run_formal_prover(prover: str, finding: Dict[str, Any], **kw: Any) -> Any:
+        if not finding.get("verify_target_proof"):
+            synthetic_calls.append((str(prover), str(finding.get("finding_id") or "")))
+            raise AssertionError(f"Non-grounded synthetic prover called for {prover}!")
+        return orig_run_formal_prover(prover, finding, **kw)
+
+    monkeypatch.setattr(fps, "run_formal_prover", _grounded_only_run_formal_prover)
+
+    slice_exec_calls: list[tuple[str, str, str]] = []
+    real_extract_and_verify = fps.extract_and_verify_real_slice
+
+    def _spy_extract_and_verify(
+        finding: Dict[str, Any],
+        repo_root: Any = None,
+        prover: Any = None,
+        **kw: Any,
+    ) -> Any:
+        def _fake_dafny(cmd, **run_kw):
+            if str(finding.get("bug_class") or "") == "general":
+                # Return non-refuting/non-cex output so Stage 1.5 continues to `lean4_ecosystem`
+                return subprocess.CompletedProcess(cmd, 1, stdout="Verification inconclusive", stderr="")
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="Dafny program verifier finished with 0 verified, 1 errors\nassertion might not hold\nx = -1",
+                stderr="",
+            )
+
+        res = real_extract_and_verify(
+            finding,
+            repo_root=repo_root,
+            prover=prover,
+            subprocess_runner=_fake_dafny,
+            **{k: v for k, v in kw.items() if k != "subprocess_runner"},
+        )
+        if getattr(res, "slice_grounded", False):
+            slice_exec_calls.append((str(prover), str(res.slice_sha256), str(finding.get("bug_class") or "")))
+        return res
+
+    monkeypatch.setattr(fps, "extract_and_verify_real_slice", _spy_extract_and_verify)
+
+    grounded_cands = [
+        # Duplicate pair sharing exact (dafny, slice_sha256, authz_access_control) + mismatched lean4_ecosystem
+        {
+            "finding_id": "MEMO-1",
+            "rule_id": "PY-AUTHZ-1",
+            "title": "Authz bypass in check_access",
+            "severity": "HIGH",
+            "language": "python",
+            "bug_class": "authz_access_control",
+            "file_path": "auth_guard.py",
+            "line": 2,
+            "preferred_provers": ["dafny", "lean4_ecosystem"],
+        },
+        {
+            "finding_id": "MEMO-2",
+            "rule_id": "PY-AUTHZ-2",
+            "title": "Duplicate authz bypass in check_access",
+            "severity": "HIGH",
+            "language": "python",
+            "bug_class": "authz_access_control",
+            "file_path": "auth_guard.py",
+            "line": 2,
+            "preferred_provers": ["dafny", "lean4_ecosystem"],
+        },
+        # Different bug_class on the same slice MUST still execute separately
+        {
+            "finding_id": "MEMO-3",
+            "rule_id": "PY-GEN-3",
+            "title": "General invariant in check_access",
+            "severity": "HIGH",
+            "language": "python",
+            "bug_class": "general",
+            "file_path": "auth_guard.py",
+            "line": 2,
+            "preferred_provers": ["dafny", "lean4_ecosystem"],
+        },
+    ]
+
+    rep_memo = escalate_candidates_fast(
+        grounded_cands,
+        repo_path=tmp_path,
+        enable_proof_oracle=False,
+        enable_formal_provers=True,
+        formal_prover_fn=None,
+        enable_poe_sandbox=False,
+        enable_behavioral_reproducer=False,
+        enable_evidence_ladder=False,
+    )
+
+    assert synthetic_calls == []
+    assert rep_memo.formal_prover_checked_count == 3
+    assert len(slice_exec_calls) == 2
+    assert [c[2] for c in slice_exec_calls] == ["authz_access_control", "general"]
+    assert all(c["formal_prover_result"]["slice_grounded"] is True for c in grounded_cands)
+    assert grounded_cands[0]["epistemic_status"] == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+    assert grounded_cands[1]["epistemic_status"] == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+
+
+
 
 
