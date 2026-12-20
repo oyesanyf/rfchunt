@@ -673,17 +673,17 @@ def _build_rust_test_code(seed: TypedCounterexampleSeed, finding: Optional[Dict[
         f"    fn reproduce_{fn_name}_witness() {{",
     ]
     if seed.byte_seeds:
-        for idx, hx in enumerate(seed.byte_seeds[:4]):
+        for idx, hx in enumerate(seed.byte_seeds):
             pairs = [hx[i : i + 2] for i in range(0, len(hx), 2)]
             byte_list = ", ".join(f"0x{p}u8" for p in pairs if len(p) == 2)
             lines.append(f"        let concrete_bytes_{idx}: Vec<u8> = vec![{byte_list}];")
             lines.append(f"        assert!(!concrete_bytes_{idx}.is_empty());")
     if seed.int_seeds:
-        for idx, iv in enumerate(seed.int_seeds[:6]):
+        for idx, iv in enumerate(seed.int_seeds):
             lines.append(f"        let concrete_int_{idx}: i128 = {iv};")
             lines.append(f"        let _ = concrete_int_{idx};")
     if seed.str_seeds:
-        for idx, sv in enumerate(seed.str_seeds[:4]):
+        for idx, sv in enumerate(seed.str_seeds):
             escaped = json.dumps(sv)
             lines.append(f"        let concrete_str_{idx}: &str = {escaped};")
             lines.append(f"        let _ = concrete_str_{idx};")
@@ -773,17 +773,17 @@ def build_runtime_handoff_payloads(
         kw_str = ", ".join(f"{k}={v!r}" for k, v in valid_kw.items())
         hypothesis_examples.append(f"@example({kw_str})")
         hypothesis_examples.append(tuple(valid_kw.values()))
-    for iv in seed.int_seeds[:8]:
+    for iv in seed.int_seeds:
         hypothesis_examples.append(f"@example({iv!r})")
-    for sv in seed.str_seeds[:8]:
+    for sv in seed.str_seeds:
         hypothesis_examples.append(f"@example({sv!r})")
-    for hx in seed.byte_seeds[:4]:
+    for hx in seed.byte_seeds:
         try:
             b_val = bytes.fromhex(hx)
             hypothesis_examples.append(f"@example({b_val!r})")
         except ValueError:
             continue
-    for rs in seed.role_seeds[:4]:
+    for rs in seed.role_seeds:
         hypothesis_examples.append(f"@example({rs!r})")
     hypothesis_examples = _dedupe_preserve(hypothesis_examples)
 

@@ -2733,7 +2733,7 @@ def select_provers_for_finding(
             str(finding.get("title") or ""),
             str(finding.get("bug_class") or ""),
             str(finding.get("cwe") or ""),
-            str(finding.get("description") or "")[:800],
+            str(finding.get("description") or ""),
         ]
     ).lower()
 
@@ -2811,7 +2811,13 @@ def extract_and_verify_real_slice(
 
     root_path = Path(repo_root).resolve() if repo_root else None
     slice_art = build_grounded_prover_artifact(finding, repo_root=root_path, prover=prover)
-    selected_prover = prover or slice_art.prover_target
+    norm_req_prover = _normalize_prover_name(prover) if prover else ""
+    norm_art_prover = _normalize_prover_name(slice_art.prover_target) if slice_art.prover_target else ""
+    if slice_art.slice_grounded and norm_art_prover:
+        # Never feed a lowered dialect (e.g. Dafny) into an incompatible prover (e.g. Lean 4)
+        selected_prover = norm_art_prover
+    else:
+        selected_prover = norm_req_prover or norm_art_prover
     if not selected_prover:
         cands = select_provers_for_finding(finding, repo_path=root_path)
         selected_prover = cands[0] if cands else "dafny"
@@ -2854,8 +2860,17 @@ def extract_and_verify_real_slice(
         if slice_art.slice_grounded and slice_art.start_line
         else []
     )
+    art_missing = max(0, int(getattr(slice_art, "missing_obligations", 0) or 0))
     if isinstance(res.provenance, dict):
         res.provenance["slice_artifact"] = slice_art.to_dict()
+        res.provenance["missing_obligations"] = art_missing
+    if art_missing > 0 and res.status == VerifierOutcomeStatus.REFUTED_EXPLICIT_GUARD.value:
+        # Lean 4 Theorems 12 & 14: a vacuous proof with missing security obligations NEVER refutes a finding.
+        res.status = VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value
+        res.epistemic_status = EpistemicStatus.UNRESOLVED.value
+        res.evidence = (
+            f"{res.evidence} (downgraded to UNRESOLVED: {art_missing} missing non-trivial security obligation(s))"
+        ).strip()
     return res
 
 

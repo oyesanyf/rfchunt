@@ -778,14 +778,14 @@ if __name__ == "__main__":
     func_hint = str(finding.get("function_name") or finding.get("symbol") or "").strip()
     snippet_hint = str(finding.get("snippet") or "").strip()[:240]
     seed_meta = _extract_formal_seed_vectors(finding)
-    seed_vectors = list(seed_meta.get("container_vectors") or [])[:12]
+    seed_vectors = list(seed_meta.get("container_vectors") or [])
     seed_str_vectors = list(
         dict.fromkeys(
             [str(v) for v in (seed_meta.get("url_seeds") or []) + (seed_meta.get("str_seeds") or []) if str(v).strip()]
         )
-    )[:8]
-    seed_role_vectors = [dict(v) for v in (seed_meta.get("role_seeds") or []) if isinstance(v, dict)][:4]
-    seed_http_vectors = [str(v) for v in (seed_meta.get("http_raw_seeds") or []) if str(v).strip()][:4]
+    )
+    seed_role_vectors = [dict(v) for v in (seed_meta.get("role_seeds") or []) if isinstance(v, dict)]
+    seed_http_vectors = [str(v) for v in (seed_meta.get("http_raw_seeds") or []) if str(v).strip()]
 
     script = f'''#!/usr/bin/env python3
 """Auto-generated non-destructive local-repo POE verification assertion (--network=none)."""

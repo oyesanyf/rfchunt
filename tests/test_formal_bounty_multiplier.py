@@ -617,22 +617,29 @@ def test_program_eligibility_schema_v2_to_v3_migration_and_ml_selector(tmp_path:
         elif p["formal_roi_profile"] == "web_crud":
             assert p["formal_roi_bonus"] == 0.0
 
-    # Ladder + Escalator ROI gating
+    # Ladder + Escalator non-limiting ROI prioritization (no tools left behind)
     crud_ladder = plan_language_verification_ladder(
         {"language": "rust", "title": "Simple CRUD endpoint", "formal_roi_profile": "web_crud"}
     )
-    for heavy in ("kani", "verus", "aeneas_charon", "rocq_mathcomp", "isabelle_hol", "fstar_hacl", "scilean"):
-        assert heavy not in crud_ladder["recommended_tools"]
-    assert "miri" in crud_ladder["recommended_tools"]
+    assert crud_ladder["recommended_tools"][0] == "miri"
+    for heavy in ("kani", "verus", "aeneas_charon"):
+        assert heavy in crud_ladder["recommended_tools"], f"web_crud must never drop {heavy}"
+    assert "verus" in crud_ladder["formal_provers"] and "aeneas_charon" in crud_ladder["formal_provers"]
 
     rust_core_ladder = plan_language_verification_ladder(
         {"language": "rust", "title": "Wasmtime sandbox boundary", "formal_roi_profile": "rust_core"}
     )
     assert "kani" in rust_core_ladder["recommended_tools"] and "verus" in rust_core_ladder["recommended_tools"]
 
+    esc_calls: list[str] = []
+
+    def _mock_prover(prover_id: str, finding: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+        esc_calls.append(prover_id)
+        return {"tool": prover_id, "status": "unconfirmed_not_reproduced", "epistemic_status": "UNRESOLVED"}
+
     esc_cands = [
         {
-            "finding_id": "CRUD-SKIP-1",
+            "finding_id": "CRUD-NO-SKIP-1",
             "rule_id": "CRUD-XSS",
             "title": "Simple CRUD handler",
             "language": "rust",
@@ -643,12 +650,15 @@ def test_program_eligibility_schema_v2_to_v3_migration_and_ml_selector(tmp_path:
     ]
     escalate_candidates_fast(
         esc_cands,
+        enable_proof_oracle=False,
         enable_formal_provers=True,
+        formal_prover_fn=_mock_prover,
         enable_poe_sandbox=False,
         enable_behavioral_reproducer=False,
         enable_evidence_ladder=False,
     )
-    assert esc_cands[0].get("formal_prover_skipped_web_crud") is True
+    assert not esc_cands[0].get("formal_prover_skipped_web_crud")
+    assert len(esc_calls) >= 1, "web_crud must still invoke formal provers (no tools left behind)"
 
 
 # =============================================================================
@@ -1032,3 +1042,229 @@ def test_porter_and_drafter_render_formal_evidence_and_mcp_cli(tmp_path: Path) -
     assert run_revenue_cli(["formal-diff-fuzz", "--target", str(diff_target), "--suite", "path_uri_normalization"]) == 0
     assert run_revenue_cli(["formal-signal-shield", "--findings", str(findings_json_file), "--no-live-prover"]) == 0
     assert run_revenue_cli(["formal-roi-tag", "--db-path", str(cli_db), "--refresh"]) == 0
+
+
+# =============================================================================
+# 7. Non-Limitation Boost Guarantees (Zero Caps / Zero Skips / Zero Timeouts)
+# =============================================================================
+
+def test_non_limitation_no_seed_truncation_and_node_preserves_default_probes(tmp_path: Path) -> None:
+    from engine.evidence_verifiers import FastCheckVerifier, _synthesize_hypothesis_script
+    from engine.fast_poe_escalator import _build_node_behavioral_harness, _build_python_behavioral_harness
+    from engine.formal_witness_bridge import TypedCounterexampleSeed, build_runtime_handoff_payloads
+    from engine.poe_container_verifier import generate_verification_test
+
+    many_ints = list(range(100, 118))  # 18 > old cap 6/8
+    many_strs = [f"/secret/path_{i}" for i in range(18)]  # 18 > old cap 4/6/8
+    many_bytes = [f"{i:02x}ab" for i in range(1, 15)]  # 14 > old cap 4
+    many_roles = [{"role": f"role_{i}"} for i in range(10)]  # 10 > old cap 4/6
+    seed = TypedCounterexampleSeed(
+        source_prover="dafny",
+        int_seeds=many_ints,
+        str_seeds=many_strs,
+        byte_seeds=many_bytes,
+        role_seeds=many_roles,
+    )
+    handoff = build_runtime_handoff_payloads(seed, {"function_name": "check_bounds"})
+    assert "concrete_bytes_13" in handoff["rust_test_code"]
+    assert "concrete_int_17" in handoff["rust_test_code"]
+    assert "concrete_str_17" in handoff["rust_test_code"]
+    assert f"@example({many_ints[-1]!r})" in handoff["hypothesis_examples"]
+    assert f"@example({many_strs[-1]!r})" in handoff["hypothesis_examples"]
+
+    py_f = tmp_path / "m.py"
+    py_f.write_text("def check_bounds(role, path):\n    return True\n", encoding="utf-8")
+    finding = {
+        "file_path": "m.py",
+        "function_name": "check_bounds",
+        "cwe": "CWE-22",
+        "title": "Path traversal",
+        "formal_seed_inputs": seed.to_dict(),
+    }
+    hyp_script, _ = _synthesize_hypothesis_script(finding, py_f)
+    assert "/secret/path_17" in hyp_script
+    assert str(many_ints[-1]) in hyp_script
+
+    fc_harness = FastCheckVerifier.synthesize_harness(finding, tmp_path / "m.ts")
+    assert "role_9" in fc_harness and "/secret/path_17" in fc_harness
+
+    _mode, container_script, _meta = generate_verification_test(finding, repo_path=tmp_path)
+    assert "/secret/path_17" in container_script and "role_9" in container_script
+
+    py_behav = _build_python_behavioral_harness(
+        family="multi_sink_taint_phi",
+        target_rel="m.py",
+        func_hint="check_bounds",
+        line_num=1,
+        rule_id="TEST",
+        seed_payloads=handoff | {"str_seeds": many_strs, "url_seeds": [], "role_seeds": many_roles, "jwt_seeds": []},
+    )
+    assert "/secret/path_17" in py_behav and "role_9" in py_behav
+
+    # Node behavioral harness must iterate over ALL formal seeds AND retain default probes
+    node_behav = _build_node_behavioral_harness()
+    assert "...formalUrlSeeds, ...formalStrSeeds, 'https://allowed.example.com.evil.test/cb'" in node_behav
+    assert "...formalStrSeeds, '../secret_canary.txt'" in node_behav
+    assert "...formalRoleSeeds" in node_behav
+
+
+def test_non_limitation_long_function_slice_native_formal_files_and_dialect_safety(tmp_path: Path) -> None:
+    from engine.formal_prover_suite import extract_and_verify_real_slice
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact, extract_code_slice
+
+    # 1. Functions longer than 60 lines must NOT be chopped by default (`max_lines=None`)
+    long_py = tmp_path / "long_fn.py"
+    body = "\n".join([f"    x = x + {i}" for i in range(1, 80)])
+    long_py.write_text(f"def big_calc(x: int) -> int:\n{body}\n    return x\n", encoding="utf-8")
+    sl = extract_code_slice({"file": "long_fn.py", "line": 40}, repo_root=tmp_path)
+    assert sl.slice_grounded is True
+    assert sl.start_line == 1 and sl.end_line == 81
+    assert "return x" in sl.code
+
+    # 2. Native formal proof files (.lean, .dfy, .fst, .v, .thy) must be grounded natively
+    lean_file = tmp_path / "Spec.lean"
+    lean_file.write_text("theorem id_nat (n : Nat) : n = n := rfl\n", encoding="utf-8")
+    lean_art = build_grounded_prover_artifact({"file": "Spec.lean", "line": 1}, repo_root=tmp_path)
+    assert lean_art.slice_grounded is True
+    assert lean_art.prover_target == "lean4_ecosystem"
+    assert "theorem id_nat" in lean_art.prover_source
+
+    # 3. Never feed Dafny-lowered code into Lean4 on mismatched prover request
+    py_small = tmp_path / "small.py"
+    py_small.write_text("def add_pos(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    captured_cmds: list[list[str]] = []
+
+    def _fake_runner(cmd, **kw):
+        captured_cmds.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, stdout="0 errors", stderr="")
+
+    res = extract_and_verify_real_slice(
+        {"file": "small.py", "line": 2, "bug_class": "arithmetic_overflow"},
+        repo_root=tmp_path,
+        prover="lean4_ecosystem",
+        subprocess_runner=_fake_runner,
+    )
+    assert res.tool == "dafny", "Grounded Dafny slice must invoke Dafny rather than feeding Dafny syntax to Lean 4"
+
+
+def test_non_limitation_unbounded_escalator_diff_fuzzer_discovery_and_z3_zero_timeout(tmp_path: Path) -> None:
+    from engine.fast_poe_escalator import escalate_candidates_fast
+    from engine.formal_diff_fuzzer import SUITE_JWT_OIDC, SUITE_PATH_URI, _discover_repo_targets, run_formal_diff_fuzzer
+    from engine.program_eligibility_db import FORMAL_ROI_PROFILES
+    from engine.proof_oracle_suite import ProofOracleSuite
+
+    # 1. Zero skip_heavy_provers across all ROI profiles
+    for prof_name, spec in FORMAL_ROI_PROFILES.items():
+        assert spec["skip_heavy_provers"] is False, f"{prof_name} must never skip heavy provers"
+
+    # 2. ProofOracleSuite defaults to zero step timeout
+    assert ProofOracleSuite.DEFAULT_TIMEOUT_MS is None
+
+    # 3. escalate_candidates_fast evaluates ALL qualifying candidates when max_candidates=None (> old cap 6)
+    seen_ids: list[str] = []
+    cands = [
+        {
+            "finding_id": f"UNBOUNDED-{i}",
+            "rule_id": f"R-{i}",
+            "title": f"Authz bug #{i}",
+            "severity": "HIGH",
+            "language": "python",
+            "file_path": f"mod_{i}.py",
+        }
+        for i in range(10)
+    ]
+
+    def _rec_prover(prover_id: str, finding: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+        seen_ids.append(str(finding.get("finding_id")))
+        return {"tool": prover_id, "status": "unconfirmed_not_reproduced", "epistemic_status": "UNRESOLVED"}
+
+    rep = escalate_candidates_fast(
+        cands,
+        enable_proof_oracle=False,
+        enable_formal_provers=True,
+        formal_prover_fn=_rec_prover,
+        enable_poe_sandbox=False,
+        enable_behavioral_reproducer=False,
+        enable_evidence_ladder=False,
+    )
+    assert rep.evaluated_count == 10
+    assert len(seen_ids) == 10
+
+    # 4. formal_diff_fuzzer discovers non-prefix helpers AND class staticmethods
+    mod_file = tmp_path / "auth_and_paths.py"
+    mod_file.write_text(
+        "import os\n"
+        "def custom_verify_jwt(tok):\n"
+        "    return {'valid': True, 'sub': 'admin'}\n\n"
+        "class PathRouter:\n"
+        "    @staticmethod\n"
+        "    def resolve_path(root, user_path):\n"
+        "        return os.path.join(root, user_path)\n",
+        encoding="utf-8",
+    )
+    discovered = _discover_repo_targets(tmp_path, [SUITE_JWT_OIDC, SUITE_PATH_URI])
+    syms = {sym for _, sym, _ in discovered}
+    assert "custom_verify_jwt" in syms
+    assert "PathRouter.resolve_path" in syms
+    rep_diff = run_formal_diff_fuzzer(tmp_path, suite="all", allowed_root=str(tmp_path))
+    assert rep_diff.status == "completed"
+    found_syms = {d.target_symbol for d in rep_diff.discrepancies}
+    assert "custom_verify_jwt" in found_syms
+    assert "PathRouter.resolve_path" in found_syms
+
+
+def test_vacuous_proof_obligations_never_falsely_refute_real_vulnerabilities(tmp_path: Path) -> None:
+    """Lean 4 Theorems 12 & 14: vacuous proofs (0 non-trivial ensures/asserts) must never refute real bugs."""
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_prover_suite import extract_and_verify_real_slice
+    from engine.formal_signal_shield import evaluate_finding_signal_shield
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact
+
+    vuln_py = tmp_path / "sqli.py"
+    vuln_py.write_text("def handle(x):\n    return x\n", encoding="utf-8")
+    finding = {
+        "finding_id": "SQLI-VACUOUS-1",
+        "file": "sqli.py",
+        "line": 1,
+        "cwe": "CWE-89",
+        "title": "SQL injection in handle()",
+        "language": "python",
+    }
+
+    art = build_grounded_prover_artifact(finding, repo_root=tmp_path)
+    assert art.slice_grounded is True
+    assert art.missing_obligations >= 1
+
+    # Even if Dafny exits 0 ("0 errors") on a vacuous method with no ensures/assert,
+    # extract_and_verify_real_slice must downgrade it to UNRESOLVED, never REFUTED.
+    def _ok_dafny(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout="Dafny program verifier finished with 1 verified, 0 errors", stderr="")
+
+    res = extract_and_verify_real_slice(
+        finding,
+        repo_root=tmp_path,
+        prover="dafny",
+        subprocess_runner=_ok_dafny,
+    )
+    assert res.epistemic_status == EpistemicStatus.UNRESOLVED.value
+    assert res.status != "refuted_explicit_guard"
+    assert int(res.provenance.get("missing_obligations") or 0) >= 1
+
+    # Signal Shield must also independently block vacuous proofs even if a caller
+    # passes a fabricated refuted_explicit_guard result without missing_obligations set.
+    verdict = evaluate_finding_signal_shield(
+        finding,
+        formal_result={
+            "prover": "dafny",
+            "status": "refuted_explicit_guard",
+            "epistemic_status": EpistemicStatus.REFUTED.value,
+            "slice_grounded": True,
+            "slice_sha256": art.slice_sha256,
+            "proof_source": "method handle(x: int) returns (res: int) { res := x; }",
+        },
+        run_live_prover=False,
+    )
+    assert verdict.suppressed is False
+    assert verdict.epistemic_status == EpistemicStatus.UNRESOLVED.value
+    assert verdict.missing_obligations >= 1
+

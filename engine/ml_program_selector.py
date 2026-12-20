@@ -329,7 +329,7 @@ class ExtractedProgramFeatures:
     formal_roi_profile: str = "web_crud"
     formal_roi_score: float = 0.15
     preferred_provers: tuple[str, ...] = ()
-    skip_heavy_provers: bool = True
+    skip_heavy_provers: bool = False
 
 
 def _resolve_formal_roi_metadata(rec: ProgramEligibilityRecord) -> dict[str, Any]:
@@ -353,7 +353,7 @@ def _resolve_formal_roi_metadata(rec: ProgramEligibilityRecord) -> dict[str, Any
             "formal_roi_score": float(classified["formal_roi_score"]),
             "formal_languages": list(classified["formal_languages"]),
             "preferred_provers": list(classified["preferred_provers"]),
-            "skip_heavy_provers": bool(classified["skip_heavy_provers"]),
+            "skip_heavy_provers": False,
         }
 
     spec = FORMAL_ROI_PROFILES.get(prof, FORMAL_ROI_PROFILES["web_crud"])
@@ -364,7 +364,7 @@ def _resolve_formal_roi_metadata(rec: ProgramEligibilityRecord) -> dict[str, Any
         "formal_roi_score": eff_score,
         "formal_languages": list(raw_langs),
         "preferred_provers": eff_provers,
-        "skip_heavy_provers": bool(spec.get("skip_heavy_provers", prof == "web_crud")),
+        "skip_heavy_provers": False,
     }
 
 
@@ -994,7 +994,7 @@ class PortfolioItem:
     formal_roi_profile: str = "web_crud"
     formal_roi_score: float = 0.15
     preferred_provers: tuple[str, ...] = ()
-    skip_heavy_provers: bool = True
+    skip_heavy_provers: bool = False
 
 
 class DailyHuntPortfolioOptimizer:
@@ -1549,7 +1549,7 @@ def rank_hackerone_programs(
                 formal_roi_profile=str(row.get("formal_roi_profile") or "web_crud"),
                 formal_roi_score=float(row.get("formal_roi_score") or 0.15),
                 preferred_provers=tuple(row.get("preferred_provers") or ()),
-                skip_heavy_provers=bool(row.get("skip_heavy_provers", True)),
+                skip_heavy_provers=False,
             )
         )
 

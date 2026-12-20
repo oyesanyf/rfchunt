@@ -169,7 +169,7 @@ class ProofOracleSuite:
     concrete exploit witnesses for Level 3/4 runtime PoE verification.
     """
 
-    DEFAULT_TIMEOUT_MS = 3000
+    DEFAULT_TIMEOUT_MS: Optional[int] = None
 
     # =========================================================================
     # 1. SMT Satisfiability & String/Encoder Witness
@@ -183,7 +183,7 @@ class ProofOracleSuite:
         template: str = "url_scheme_wildcard_bypass",
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         t0 = time.monotonic()
         z3, z3_ver = _get_z3()
@@ -200,7 +200,8 @@ class ProofOracleSuite:
             )
 
         solver = z3.Solver()
-        solver.set("timeout", max(200, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", max(200, int(timeout_ms)))
 
         if template == "url_scheme_wildcard_bypass":
             # Models Better Auth `matchesOriginPattern` host-only wildcard (e.g. `*.my-site.com`):
@@ -436,7 +437,7 @@ class ProofOracleSuite:
         template: str = "oauth_rfc8707_resource_narrowing",
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         t0 = time.monotonic()
         z3, z3_ver = _get_z3()
@@ -453,7 +454,8 @@ class ProofOracleSuite:
             )
 
         solver = z3.Solver()
-        solver.set("timeout", max(200, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", max(200, int(timeout_ms)))
 
         if template == "oauth_rfc8707_resource_narrowing":
             # Bounded 3-step OAuth RFC 8707 model (`@better-auth/oauth-provider`):
@@ -693,7 +695,7 @@ class ProofOracleSuite:
         template: str = "integrity_trust_boundary",
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         t0 = time.monotonic()
         z3, z3_ver = _get_z3()
@@ -710,7 +712,8 @@ class ProofOracleSuite:
             )
 
         solver = z3.Solver()
-        solver.set("timeout", max(200, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", max(200, int(timeout_ms)))
 
         if template in ("integrity_trust_boundary", "caller_trusted_config_only", "workflow_user_env_override"):
             # 2-Copy Integrity Non-Interference:
@@ -910,7 +913,7 @@ class ProofOracleSuite:
         template: str = "duplicate_query_param_first_vs_last",
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         t0 = time.monotonic()
         z3, z3_ver = _get_z3()
@@ -927,7 +930,8 @@ class ProofOracleSuite:
             )
 
         solver = z3.Solver()
-        solver.set("timeout", max(200, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", max(200, int(timeout_ms)))
 
         if template == "duplicate_query_param_first_vs_last":
             # Models Shopify OAuth callback HMAC differential:
@@ -1129,7 +1133,7 @@ class ProofOracleSuite:
         template: str = "c_buffer_concat_overrun",
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         t0 = time.monotonic()
         z3, z3_ver = _get_z3()
@@ -1146,7 +1150,8 @@ class ProofOracleSuite:
             )
 
         solver = z3.Solver()
-        solver.set("timeout", max(200, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", max(200, int(timeout_ms)))
 
         if template == "c_buffer_concat_overrun":
             # Models C `strncpy(dst, a, cap_a); strcat(dst, b);` into fixed `dst_cap`
@@ -1336,7 +1341,7 @@ class ProofOracleSuite:
         template: str = "auth_redirect_channel_model",
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         t0 = time.monotonic()
         z3, z3_ver = _get_z3()
@@ -1353,7 +1358,8 @@ class ProofOracleSuite:
             )
 
         solver = z3.Solver()
-        solver.set("timeout", max(200, int(timeout_ms)))
+        if timeout_ms is not None and int(timeout_ms) > 0:
+            solver.set("timeout", max(200, int(timeout_ms)))
 
         if template == "android_selinux_netlink_reachability":
             # Models Android AOSP SEPolicy (`app_neverallows.te`) outer-layer enforcement on
@@ -1670,7 +1676,7 @@ class ProofOracleSuite:
         template: str,
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        timeout_ms: Optional[int] = DEFAULT_TIMEOUT_MS,
     ) -> ProofOracleResult:
         tech = str(technique or "").strip().lower()
         if tech in ("smt_string", "smt_string_witness", "string_encoder"):

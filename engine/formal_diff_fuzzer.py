@@ -1317,10 +1317,10 @@ def _evaluate_callable_against_suite(
 # =============================================================================
 
 _SUITE_FUNCTION_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    (SUITE_RFC9112, re.compile(r"^(?:parse_http|parse_request|parse_headers|http_parse)", re.IGNORECASE)),
-    (SUITE_JWT_OIDC, re.compile(r"^(?:verify_jwt|decode_jwt|validate_jwt|parse_jwt|verify_token)", re.IGNORECASE)),
-    (SUITE_CRYPTO_HACL, re.compile(r"^(?:decrypt|verify_tag|aead_decrypt|unpad|pkcs7_unpad|x25519|dh_exchange)", re.IGNORECASE)),
-    (SUITE_PATH_URI, re.compile(r"^(?:resolve_path|safe_join|normalize_path|sanitize_path|join_safe)", re.IGNORECASE)),
+    (SUITE_RFC9112, re.compile(r"(?:^|_)(?:parse_http|parse_request|parse_headers|http_parse)", re.IGNORECASE)),
+    (SUITE_JWT_OIDC, re.compile(r"(?:^|_)(?:verify_jwt|decode_jwt|validate_jwt|parse_jwt|verify_token)", re.IGNORECASE)),
+    (SUITE_CRYPTO_HACL, re.compile(r"(?:^|_)(?:decrypt|verify_tag|aead_decrypt|unpad|pkcs7_unpad|x25519|dh_exchange)", re.IGNORECASE)),
+    (SUITE_PATH_URI, re.compile(r"(?:^|_)(?:resolve_path|safe_join|normalize_path|sanitize_path|join_safe)", re.IGNORECASE)),
 )
 
 
@@ -1356,14 +1356,26 @@ def _discover_repo_targets(
             continue
 
         for node in tree.body:
-            if not isinstance(node, ast.FunctionDef):
-                continue
-            if node.name.startswith("_"):
-                continue
-            for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
-                if suite_name in allowed_suites and rx.match(node.name):
-                    targets.append((py_path, node.name, suite_name))
-                    break
+            if isinstance(node, ast.FunctionDef):
+                if node.name.startswith("_"):
+                    continue
+                for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
+                    if suite_name in allowed_suites and rx.search(node.name):
+                        targets.append((py_path, node.name, suite_name))
+            elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                for sub in node.body:
+                    if not isinstance(sub, ast.FunctionDef) or sub.name.startswith("_"):
+                        continue
+                    decs = [
+                        (d.id if isinstance(d, ast.Name) else "")
+                        for d in getattr(sub, "decorator_list", ())
+                    ]
+                    if "staticmethod" not in decs and "classmethod" not in decs:
+                        continue
+                    qual = f"{node.name}.{sub.name}"
+                    for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
+                        if suite_name in allowed_suites and rx.search(sub.name):
+                            targets.append((py_path, qual, suite_name))
 
     return targets
 
@@ -1409,7 +1421,11 @@ def main():
                 continue
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            fn = getattr(mod, sym, None)
+            fn = mod
+            for part in sym.split("."):
+                fn = getattr(fn, part, None)
+                if fn is None:
+                    break
             if not callable(fn):
                 continue
             cases, discs = _evaluate_callable_against_suite(
@@ -1872,7 +1888,7 @@ def pair_with_patch_delta_reproducer(
 def _infer_suite_for_callable(fn: Callable[..., Any]) -> str:
     name = getattr(fn, "__name__", "")
     for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
-        if rx.match(name):
+        if rx.search(name):
             return suite_name
     low = name.lower()
     if any(k in low for k in ("jwt", "oidc", "token")):

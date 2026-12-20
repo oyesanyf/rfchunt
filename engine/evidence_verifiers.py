@@ -861,6 +861,14 @@ def plan_verification_ladder(
         formal_provers_for_finding.append("dafny")
 
     roi_profile = str(finding.get("formal_roi_profile") or "").strip().lower()
+    raw_pref = finding.get("preferred_provers") or ()
+    pref_provers = [str(p).strip().lower() for p in raw_pref if str(p).strip()]
+    if pref_provers:
+        pref_set = set(pref_provers)
+        formal_provers_for_finding = [
+            *[p for p in pref_provers if p in formal_provers_for_finding],
+            *[p for p in formal_provers_for_finding if p not in pref_set],
+        ]
     _exempt_classes = frozenset({
         "http_smuggling",
         "jwt",
@@ -893,12 +901,18 @@ def plan_verification_ladder(
         and bug_class not in _exempt_classes
         and not _exempt_rx.search(blob)
     ):
-        ladder = [t for t in ladder if t not in _heavy_formal]
-        formal_provers_for_finding = [t for t in formal_provers_for_finding if t not in _heavy_formal]
-        if not ladder:
+        # Prioritize fast runtime/PBT tools first WITHOUT excluding any formal prover (no tools left behind).
+        fast_tools = [t for t in ladder if t not in _heavy_formal]
+        heavy_tools = [t for t in ladder if t in _heavy_formal]
+        if not fast_tools:
             fallback_pbt = "fast_check" if lang == "js_ts" else ("go_fuzz_native" if lang == "go" else "hypothesis")
-            ladder = [fallback_pbt]
-        rationale = f"{rationale} (web_crud ROI profile excluded heavy formal provers; fast runtime/PBT active)."
+            if fallback_pbt in TOOL_METADATA and fallback_pbt not in heavy_tools:
+                fast_tools = [fallback_pbt]
+        ladder = fast_tools + heavy_tools
+        rationale = (
+            f"{rationale} (web_crud ROI profile prioritizes fast runtime/PBT first "
+            "while keeping all applicable formal provers active)."
+        )
 
     steps: List[Dict[str, Any]] = []
     for tool in ladder:
@@ -1214,18 +1228,18 @@ def _synthesize_hypothesis_script(
     role_examples: List[Dict[str, Any]] = list(getattr(seed_obj, "role_seeds", []) or [])
 
     path_ex_lines = ""
-    for vec in str_examples[:6]:
+    for vec in str_examples:
         path_ex_lines += f"            @example(user_path={vec!r})\n"
 
     authz_ex_lines = ""
     seen_auth_pairs: set[Tuple[str, str]] = set()
-    for rs in role_examples[:6]:
+    for rs in role_examples:
         role_val = str(rs.get("role") or rs.get("actor") or rs.get("user") or "guest")
         path_val = str((str_examples[0] if str_examples else "/admin/secret"))
         if (role_val, path_val) not in seen_auth_pairs:
             seen_auth_pairs.add((role_val, path_val))
             authz_ex_lines += f"        @example(role={role_val!r}, path={path_val!r})\n"
-    for sv in str_examples[:4]:
+    for sv in str_examples:
         if sv.startswith("/"):
             if ("guest", sv) not in seen_auth_pairs:
                 seen_auth_pairs.add(("guest", sv))
@@ -1246,8 +1260,8 @@ TARGET_PATH = Path({target_str!r}).resolve()
 FUNC_HINT = {func_hint!r}
 BUG_CLASS = {bug_class!r}
 MAX_EXAMPLES = {int(max_examples)}
-FORMAL_INT_SEEDS = {int_examples[:8]!r}
-FORMAL_STR_SEEDS = {str_examples[:8]!r}
+FORMAL_INT_SEEDS = {int_examples!r}
+FORMAL_STR_SEEDS = {str_examples!r}
 
 
 def _load_target():
@@ -1333,7 +1347,7 @@ def main():
             _n = len(req_params)
             _seed_vec = [FORMAL_INT_SEEDS[i % len(FORMAL_INT_SEEDS)] for i in range(_n)]
             prop_no_negative_or_wrap = example(vals=_seed_vec)(prop_no_negative_or_wrap)
-            for _iv in FORMAL_INT_SEEDS[:4]:
+            for _iv in FORMAL_INT_SEEDS:
                 prop_no_negative_or_wrap = example(vals=[_iv] * _n)(prop_no_negative_or_wrap)
 
         prop_no_negative_or_wrap()
@@ -1353,7 +1367,7 @@ def main():
 
         if FORMAL_STR_SEEDS:
             _k = max(1, len(req_params))
-            for _sv in FORMAL_STR_SEEDS[:4]:
+            for _sv in FORMAL_STR_SEEDS:
                 prop_no_unhandled_crash = example(vals=[_sv] * _k)(prop_no_unhandled_crash)
 
         prop_no_unhandled_crash()
@@ -1506,10 +1520,10 @@ class FastCheckVerifier:
             paths = list(getattr(seed_obj, "url_seeds", []) or []) + [
                 s for s in (getattr(seed_obj, "str_seeds", []) or []) if s.startswith("/")
             ] or ["/admin/secret"]
-            for r in roles[:4]:
-                for p in paths[:4]:
+            for r in roles:
+                for p in paths:
                     fc_pairs.append([r, p])
-            for sv in (getattr(seed_obj, "str_seeds", []) or [])[:4]:
+            for sv in (getattr(seed_obj, "str_seeds", []) or []):
                 if [sv, paths[0]] not in fc_pairs:
                     fc_pairs.append([sv, paths[0]])
         opts_str = (
@@ -3298,8 +3312,14 @@ def verify_findings_with_evidence_ladder(
 
         evaluated_cnt += 1
         plan = plan_verification_ladder(item, repo_path=repo_path, resources=resources)
-        chosen_tools = [t.strip().lower() for t in (tools_override or plan["recommended_tools"][:1]) if t.strip()]
+        chosen_tools = [t.strip().lower() for t in (tools_override or plan["recommended_tools"]) if t.strip()]
         best_res: Optional[EvidenceVerificationResult] = None
+        _ep_rank = {
+            EpistemicStatus.PROVEN_RUNTIME.value: 4,
+            EpistemicStatus.REFUTED.value: 3,
+            EpistemicStatus.PROVEN_STATIC_INVARIANT.value: 2,
+            EpistemicStatus.UNRESOLVED.value: 1,
+        }
         for tname in chosen_tools:
             res = run_evidence_verifier(
                 item,
@@ -3309,8 +3329,9 @@ def verify_findings_with_evidence_ladder(
                 subprocess_runner=subprocess_runner,
             )
             results.append(res.to_dict())
-            best_res = res
-            if res.epistemic_status == EpistemicStatus.PROVEN_RUNTIME.value:
+            if best_res is None or _ep_rank.get(res.epistemic_status, 0) > _ep_rank.get(best_res.epistemic_status, 0):
+                best_res = res
+            if res.epistemic_status in (EpistemicStatus.PROVEN_RUNTIME.value, EpistemicStatus.REFUTED.value):
                 break
 
         if best_res is not None:

@@ -183,7 +183,7 @@ FORMAL_ROI_PROFILES: dict[str, dict[str, Any]] = {
     "web_crud": {
         "score": 0.15,
         "provers": (),
-        "skip_heavy_provers": True,
+        "skip_heavy_provers": False,
     },
 }
 

@@ -31,6 +31,30 @@ from engine.epistemic_state import EpistemicStatus
 
 _BOUNDED_PROVERS: frozenset[str] = frozenset({"kani", "cbmc", "kani_bmc", "cbmc_bmc"})
 _CBMC_ASSUME_FALSE_RX = re.compile(r"\b__CPROVER_assume\s*\(\s*(?:0|false)\s*\)", re.IGNORECASE)
+_DAFNY_ENSURES_RX = re.compile(r"^\s*ensures\s+(.+?)\s*;?\s*$", re.MULTILINE)
+_DAFNY_ASSERT_RX = re.compile(r"^\s*assert\s+(.+?)\s*;\s*$", re.MULTILINE)
+
+
+def _has_vacuous_proof_obligations(prover: str, proof_source: str) -> bool:
+    """Returns True if `proof_source` has no non-trivial security postcondition/assertion (Theorem 14)."""
+    src = str(proof_source or "").strip()
+    if not src:
+        return False
+    norm = _normalize_prover_id(prover)
+    if norm == "dafny":
+        clauses = [
+            re.sub(r"//.*$", "", m.group(1)).strip().rstrip(";").strip()
+            for m in _DAFNY_ENSURES_RX.finditer(src)
+        ] + [
+            re.sub(r"//.*$", "", m.group(1)).strip().rstrip(";").strip()
+            for m in _DAFNY_ASSERT_RX.finditer(src)
+        ]
+        non_trivial = [c for c in clauses if c and c.lower() not in ("true", "(true)")]
+        return len(non_trivial) == 0
+    if norm == "fstar_hacl":
+        if "ensures True" in src and "ensures (" not in src:
+            return True
+    return False
 
 
 def _fallback_evaluate_signal_shield(
@@ -318,7 +342,12 @@ def evaluate_finding_signal_shield(
             synthetic_flag = True
 
         slice_grounded = bool(fr.get("slice_grounded", False)) and not synthetic_flag
-        missing_obligations = max(0, int(fr.get("missing_obligations") or 0))
+        missing_obligations = max(
+            0,
+            int(fr.get("missing_obligations") or prov.get("missing_obligations") or 0),
+        )
+        if _has_vacuous_proof_obligations(prover, proof_source):
+            missing_obligations = max(1, missing_obligations)
         if "guard_discharged" in fr:
             guard_discharged = bool(fr.get("guard_discharged"))
         else:
@@ -463,8 +492,19 @@ def evaluate_finding_signal_shield(
         )
         missing_obligations = max(
             0,
-            int(run_res.get("missing_obligations") if run_res.get("missing_obligations") is not None else (artifact.get("missing_obligations") or 0)),
+            int(
+                run_res.get("missing_obligations")
+                if run_res.get("missing_obligations") is not None
+                else (
+                    (run_res.get("provenance") or {}).get("missing_obligations")
+                    if isinstance(run_res.get("provenance"), Mapping)
+                    and (run_res.get("provenance") or {}).get("missing_obligations") is not None
+                    else (artifact.get("missing_obligations") or 0)
+                )
+            ),
         )
+        if _has_vacuous_proof_obligations(prover, proof_source):
+            missing_obligations = max(1, missing_obligations)
         if "guard_discharged" in run_res:
             guard_discharged = bool(run_res.get("guard_discharged"))
         else:

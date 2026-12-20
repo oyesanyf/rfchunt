@@ -59,6 +59,24 @@ _EXT_TO_LANGUAGE: Dict[str, str] = {
     ".cs": "csharp",
     ".c": "c",
     ".h": "c",
+    ".cpp": "c",
+    ".cc": "c",
+    ".cxx": "c",
+    ".hpp": "c",
+    ".lean": "lean4",
+    ".v": "rocq",
+    ".thy": "isabelle",
+    ".fst": "fstar",
+    ".fsti": "fstar",
+    ".dfy": "dafny",
+}
+
+_NATIVE_FORMAL_LANG_TO_PROVER: Dict[str, str] = {
+    "lean4": "lean4_ecosystem",
+    "rocq": "rocq_mathcomp",
+    "isabelle": "isabelle_hol",
+    "fstar": "fstar_hacl",
+    "dafny": "dafny",
 }
 
 _FUNC_SIG_PATTERNS: Dict[str, re.Pattern[str]] = {
@@ -104,6 +122,7 @@ class CodeSliceArtifact:
     prover_source: str = ""
     security_property: str = ""
     failure_reason: str = ""
+    missing_obligations: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -175,9 +194,15 @@ def _derive_security_property(finding: Mapping[str, Any], bug_class: str) -> str
     return f"Security invariant for {title}" if title else "Target function must uphold safety and input bounds."
 
 
-def _window_lines(lines: List[str], start_line: int, end_line: int, target_line: int, max_lines: int) -> Tuple[int, int, str]:
+def _window_lines(
+    lines: List[str],
+    start_line: int,
+    end_line: int,
+    target_line: int,
+    max_lines: Optional[int],
+) -> Tuple[int, int, str]:
     total_fn = end_line - start_line + 1
-    if total_fn <= max_lines:
+    if max_lines is None or max_lines <= 0 or total_fn <= max_lines:
         snippet = "\n".join(lines[start_line - 1 : end_line])
         return start_line, end_line, snippet
 
@@ -265,7 +290,7 @@ def _extract_python_slice(
     src_path: Path,
     text: str,
     target_line: int,
-    max_lines: int,
+    max_lines: Optional[int],
     finding: Mapping[str, Any],
 ) -> CodeSliceArtifact:
     bug_class = _detect_bug_class(finding)
@@ -443,7 +468,7 @@ def _extract_brace_language_slice(
     text: str,
     language: str,
     target_line: int,
-    max_lines: int,
+    max_lines: Optional[int],
     finding: Mapping[str, Any],
 ) -> CodeSliceArtifact:
     bug_class = _detect_bug_class(finding)
@@ -531,7 +556,7 @@ def _extract_brace_language_slice(
 def extract_code_slice(
     finding: Dict[str, Any],
     repo_root: Optional[Union[str, Path]] = None,
-    max_lines: int = 60,
+    max_lines: Optional[int] = None,
 ) -> CodeSliceArtifact:
     """
     Extracts the real enclosing function slice, typed/untyped parameters, and
@@ -589,6 +614,28 @@ def extract_code_slice(
             code="",
             transpilation_status="file_or_function_not_found",
             failure_reason=f"Failed to read target file: {exc}",
+        )
+
+    if language in _NATIVE_FORMAL_LANG_TO_PROVER:
+        lines = text.splitlines()
+        end_ln = max(1, len(lines))
+        out_start, out_end, code = _window_lines(lines, 1, end_ln, target_line, max_lines)
+        bug_class = _detect_bug_class(finding)
+        sec_prop = _derive_security_property(finding, bug_class)
+        native_prover = _NATIVE_FORMAL_LANG_TO_PROVER[language]
+        return CodeSliceArtifact(
+            slice_grounded=bool(code.strip()),
+            language=language,
+            function_name=str(finding.get("function_name") or src_path.stem),
+            source_file=str(src_path),
+            start_line=out_start,
+            end_line=out_end,
+            slice_sha256=_sha256_text(code),
+            code=code,
+            transpilation_status="extracted" if code.strip() else "file_or_function_not_found",
+            prover_target=native_prover,
+            prover_source=code,
+            security_property=sec_prop,
         )
 
     if language == "python":
@@ -804,6 +851,7 @@ def build_rust_verus_harness(slice_art: CodeSliceArtifact, finding: Dict[str, An
         prover_target="verus",
         prover_source=verus_src,
         security_property=sec_prop,
+        missing_obligations=0 if bug_class in ("arithmetic_overflow", "memory_corruption", "large_allocation_oom") else 1,
     )
 
 
@@ -908,6 +956,7 @@ class _PythonToDafnyTranslator:
         self.local_vars: Dict[str, str] = {}
         self.return_type: str = "int"
         self.has_raise: bool = False
+        self.synthesized_obligations: int = 0
 
     def _infer_expr_type(self, node: ast.AST) -> str:
         if isinstance(node, ast.Constant):
@@ -1184,6 +1233,7 @@ class _PythonToDafnyTranslator:
         elif self.bug_class in ("arithmetic_overflow", "memory_corruption", "large_allocation_oom") and self.return_type == "int":
             ens_lines.append("  ensures res >= 0")
 
+        self.synthesized_obligations = len(ens_lines)
         method_name = self.fn_node.name
         out_lines = [
             f"method {method_name}({param_sig}) returns (res: {self.return_type})",
@@ -1318,6 +1368,7 @@ def transpile_slice_to_dafny(slice_art: CodeSliceArtifact, finding: Dict[str, An
         )
 
     try:
+        missing_obligations = 0
         if slice_art.language == "python":
             mod = ast.parse(slice_art.code)
             fn_node = next(
@@ -1328,8 +1379,12 @@ def transpile_slice_to_dafny(slice_art: CodeSliceArtifact, finding: Dict[str, An
                 raise ValueError("Missing Python function node in extracted slice")
             translator = _PythonToDafnyTranslator(fn_node, bug_class, slice_art.caller_guards)
             dfy_body = translator.translate()
+            if translator.synthesized_obligations == 0:
+                missing_obligations = 1
         elif slice_art.language in ("typescript", "javascript", "go", "csharp"):
             dfy_body = _translate_c_like_simple_to_dafny(slice_art, bug_class)
+            if "ensures " not in dfy_body:
+                missing_obligations = 1
         else:
             raise ValueError(f"Dafny transpiler does not support language '{slice_art.language}'")
     except (SyntaxError, ValueError, TypeError) as exc:
@@ -1371,6 +1426,7 @@ def transpile_slice_to_dafny(slice_art: CodeSliceArtifact, finding: Dict[str, An
         prover_target="dafny",
         prover_source=header + dfy_body,
         security_property=sec_prop,
+        missing_obligations=missing_obligations,
     )
 
 
@@ -1564,6 +1620,7 @@ def transpile_c_crypto_to_fstar(
         prover_target="fstar",
         prover_source=fstar_src,
         security_property=sec_prop,
+        missing_obligations=1 if "ensures True" in fstar_src else 0,
     )
 
 
@@ -1582,6 +1639,25 @@ def build_grounded_prover_artifact(
 
     prover_l = str(prover or "").strip().lower()
     lang = slice_art.language
+
+    if lang in _NATIVE_FORMAL_LANG_TO_PROVER:
+        native_prover = _NATIVE_FORMAL_LANG_TO_PROVER[lang]
+        return CodeSliceArtifact(
+            slice_grounded=True,
+            language=lang,
+            function_name=slice_art.function_name,
+            source_file=slice_art.source_file,
+            start_line=slice_art.start_line,
+            end_line=slice_art.end_line,
+            slice_sha256=slice_art.slice_sha256,
+            code=slice_art.code,
+            caller_guards=list(slice_art.caller_guards),
+            parameters=list(slice_art.parameters),
+            transpilation_status="native_formal_source",
+            prover_target=native_prover,
+            prover_source=slice_art.code,
+            security_property=slice_art.security_property,
+        )
 
     if lang == "rust":
         if "verus" in prover_l:

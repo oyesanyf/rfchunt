@@ -2237,7 +2237,7 @@ def _resolve_target_formal_roi_metadata(
                 "formal_roi_profile": prof,
                 "formal_roi_score": float(row.get("formal_roi_score") if row.get("formal_roi_score") is not None else spec["score"]),
                 "preferred_provers": list(row.get("preferred_provers") or spec["provers"]),
-                "skip_heavy_provers": bool(row.get("skip_heavy_provers", spec["skip_heavy_provers"])),
+                "skip_heavy_provers": False,
             }
 
     db_obj = eligibility_db
@@ -2263,7 +2263,7 @@ def _resolve_target_formal_roi_metadata(
                     "formal_roi_profile": prof,
                     "formal_roi_score": float(getattr(rec, "formal_roi_score", spec["score"])),
                     "preferred_provers": provers or list(spec["provers"]),
-                    "skip_heavy_provers": bool(spec["skip_heavy_provers"]),
+                    "skip_heavy_provers": False,
                 }
             classified = classify_formal_roi_profile(
                 handle=rec.handle,
@@ -2277,7 +2277,7 @@ def _resolve_target_formal_roi_metadata(
                 "formal_roi_profile": str(classified["formal_roi_profile"]),
                 "formal_roi_score": float(classified["formal_roi_score"]),
                 "preferred_provers": list(classified["preferred_provers"]),
-                "skip_heavy_provers": bool(classified["skip_heavy_provers"]),
+                "skip_heavy_provers": False,
             }
 
     in_repos = [f"https://github.com/{repo_slug}"] if repo_slug else ()
@@ -2290,7 +2290,7 @@ def _resolve_target_formal_roi_metadata(
         "formal_roi_profile": str(classified_fb["formal_roi_profile"]),
         "formal_roi_score": float(classified_fb["formal_roi_score"]),
         "preferred_provers": list(classified_fb["preferred_provers"]),
-        "skip_heavy_provers": bool(classified_fb["skip_heavy_provers"]),
+        "skip_heavy_provers": False,
     }
 
 
@@ -2307,14 +2307,17 @@ def _run_stage3_poe_escalation(
 ) -> dict[str, Any]:
     """Bounded offline-safe PoE escalation for HIGH/CRITICAL corroborated static leads."""
     if max_candidates is not None:
-        eff_max_candidates = max(1, int(max_candidates))
+        eff_max_candidates: int | None = max(1, int(max_candidates))
     else:
         raw_mc = str(env.get("RFCHUNT_STAGE3_POE_MAX_CANDIDATES") or "").strip()
-        try:
-            parsed_mc = int(raw_mc) if raw_mc else 10
-        except ValueError:
-            parsed_mc = 10
-        eff_max_candidates = max(1, min(25, parsed_mc))
+        eff_max_candidates = None
+        if raw_mc:
+            try:
+                parsed_mc = int(raw_mc)
+                if parsed_mc > 0:
+                    eff_max_candidates = parsed_mc
+            except ValueError:
+                eff_max_candidates = None
 
     eff_time_budget_sec: float | None = None
     if time_budget_sec is not None and float(time_budget_sec) > 0:
@@ -2325,7 +2328,7 @@ def _run_stage3_poe_escalation(
             try:
                 parsed_tb = float(raw_tb)
                 if parsed_tb > 0:
-                    eff_time_budget_sec = max(10.0, min(300.0, parsed_tb))
+                    eff_time_budget_sec = max(1.0, parsed_tb)
             except ValueError:
                 eff_time_budget_sec = None
 
@@ -2464,11 +2467,20 @@ def _run_stage3_poe_escalation(
         return {"status": "no_candidates", "evaluated_count": 0, "promoted_runtime_count": 0, "refuted_fp_count": 0}
 
     indexed_candidates.sort(key=lambda pair: pair[0])
-    candidates = [cand for _, cand in indexed_candidates[: eff_max_candidates * 2]]
+    candidates = (
+        [cand for _, cand in indexed_candidates[: eff_max_candidates * 2]]
+        if eff_max_candidates is not None
+        else [cand for _, cand in indexed_candidates]
+    )
 
     budget_str = f"budget={int(eff_time_budget_sec)}s" if eff_time_budget_sec is not None else "budget=unbounded"
+    cand_count_str = (
+        f"{min(len(candidates), eff_max_candidates)}/{len(candidates)}"
+        if eff_max_candidates is not None
+        else f"{len(candidates)}/{len(candidates)} (unbounded)"
+    )
     _emit_progress(
-        f"-> stage3.25 PoE escalation on {min(len(candidates), eff_max_candidates)}/{len(candidates)} candidate(s) ({budget_str})",
+        f"-> stage3.25 PoE escalation on {cand_count_str} candidate(s) ({budget_str})",
         enabled=str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1",
     )
     try:
@@ -4093,7 +4105,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     "formal_roi_profile": item["formal_roi_profile"],
                     "formal_roi_score": item["formal_roi_score"],
                     "preferred_provers": list(item.get("preferred_provers") or []),
-                    "skip_heavy_provers": bool(item.get("skip_heavy_provers", True)),
+                    "skip_heavy_provers": False,
                 }
                 if "formal_roi_profile" in item
                 else _resolve_target_formal_roi_metadata(
