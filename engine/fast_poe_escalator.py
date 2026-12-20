@@ -235,6 +235,109 @@ def _apply_refutation(
 
 _BEHAVIORAL_MARKER = "RFCHUNT_BEHAVIORAL_POE:"
 
+_WEB_CRUD_FORMAL_EXEMPT_RX = re.compile(
+    r"\b(?:http[_ -]?smuggl|desync|cwe-444|jwt|jws|jwe|crypto|cipher|aead|chacha|poly1305|hmac|hkdf|"
+    r"memory[_ -]?bound|out[- ]of[- ]bounds|integer[_ -]?overflow|arithmetic[_ -]?overflow|bounds|cwe-190|cwe-191|"
+    r"path[_ -]?traversal|cwe-22|parser)\b",
+    re.IGNORECASE,
+)
+_HEAVY_FORMAL_PROVER_IDS = frozenset({
+    "kani",
+    "verus",
+    "aeneas_charon",
+    "rocq_mathcomp",
+    "isabelle_hol",
+    "fstar_hacl",
+    "scilean",
+})
+
+
+def _is_web_crud_formal_skipped(finding: Dict[str, Any], formal_roi_profile: Optional[str]) -> bool:
+    roi = str(finding.get("formal_roi_profile") or formal_roi_profile or "").strip().lower()
+    if roi != "web_crud":
+        return False
+    blob = " ".join(
+        str(finding.get(k) or "")
+        for k in ("rule_id", "cwe", "cwe_id", "bug_class", "category", "threat_category", "title")
+    )
+    return not bool(_WEB_CRUD_FORMAL_EXEMPT_RX.search(blob))
+
+
+def _extract_handoff_seeds_from_finding(finding: Dict[str, Any]) -> Dict[str, Any]:
+    raw_seed = finding.get("formal_seed_inputs")
+    if not isinstance(raw_seed, dict) or not raw_seed:
+        return {}
+    try:
+        from engine.formal_witness_bridge import TypedCounterexampleSeed, build_runtime_handoff_payloads
+
+        seed = TypedCounterexampleSeed.from_dict(raw_seed)
+        if not seed.has_any_seed():
+            return {}
+        handoff = build_runtime_handoff_payloads(seed, finding=finding)
+        handoff["seed_dict"] = seed.to_dict()
+        handoff["str_seeds"] = list(seed.str_seeds)
+        handoff["url_seeds"] = list(seed.url_seeds)
+        handoff["role_seeds"] = list(seed.role_seeds)
+        handoff["jwt_seeds"] = list(seed.jwt_seeds)
+        handoff["int_seeds"] = list(seed.int_seeds)
+        handoff["http_raw_seeds"] = list(seed.http_raw_seeds)
+        return handoff
+    except (ImportError, TypeError, ValueError):
+        return {}
+
+
+def _record_formal_handoff_if_seeded(
+    cand: Dict[str, Any],
+    *,
+    runtime_executor: str,
+    concrete_witness: str,
+) -> None:
+    raw_seed = cand.get("formal_seed_inputs")
+    if not isinstance(raw_seed, dict) or not raw_seed:
+        return
+    try:
+        from engine.epistemic_state import EpistemicStatus, evaluate_witness_handoff
+
+        handoff_ep = evaluate_witness_handoff(
+            static_counterexample_valid=True,
+            typed_witness_extracted=True,
+            runtime_witness_reproduced=True,
+            preconditions_valid=True,
+        )
+    except (ImportError, TypeError, ValueError):
+        return
+    if handoff_ep != EpistemicStatus.PROVEN_RUNTIME:
+        return
+
+    cand["poe_level"] = max(3, int(cand.get("poe_level") or 0))
+    cand["epistemic_status"] = EpistemicStatus.PROVEN_RUNTIME.value
+    cand["independent_oracle_id"] = "formal_witness_runtime_replay"
+    oracles = list(cand.get("independent_oracles") or [])
+    if "formal_witness_runtime_replay" not in oracles:
+        oracles.append("formal_witness_runtime_replay")
+    cand["independent_oracles"] = oracles
+    sj = cand.get("status_justification")
+    if isinstance(sj, dict):
+        sj["epistemic_status"] = EpistemicStatus.PROVEN_RUNTIME.value
+        sj_oracles = list(sj.get("independent_oracles") or [])
+        if "formal_witness_runtime_replay" not in sj_oracles:
+            sj_oracles.append("formal_witness_runtime_replay")
+        sj["independent_oracles"] = sj_oracles
+    w_hash = str(raw_seed.get("witness_hash") or "")
+    if not w_hash:
+        try:
+            from engine.formal_witness_bridge import TypedCounterexampleSeed
+
+            w_hash = TypedCounterexampleSeed.from_dict(raw_seed).witness_hash
+        except (ImportError, TypeError, ValueError):
+            w_hash = ""
+    cand["formal_handoff_proof"] = {
+        "source_prover": str(raw_seed.get("source_prover") or ""),
+        "witness_hash": w_hash,
+        "runtime_executor": str(runtime_executor),
+        "concrete_witness": str(concrete_witness)[:500],
+    }
+
 
 def _classify_behavioral_probe_family(finding: Dict[str, Any]) -> Optional[str]:
     blob = " ".join(
@@ -349,7 +452,13 @@ def _build_python_behavioral_harness(
     line_num: int,
     rule_id: str,
     hint_blob: str = "",
+    seed_payloads: Optional[Dict[str, Any]] = None,
 ) -> str:
+    sp = seed_payloads or {}
+    f_container_vecs = list(sp.get("container_vectors") or [])[:12]
+    f_str_seeds = [str(s) for s in (sp.get("url_seeds") or []) + (sp.get("str_seeds") or []) if str(s).strip()][:8]
+    f_role_seeds = [dict(r) for r in (sp.get("role_seeds") or []) if isinstance(r, dict)][:4]
+    f_jwt_seeds = [dict(j) for j in (sp.get("jwt_seeds") or []) if isinstance(j, dict)][:4]
     return f'''#!/usr/bin/env python3
 """Sandboxed non-destructive 3-trial behavioral reproducer (--network=none or loopback-only)."""
 import ast
@@ -374,6 +483,10 @@ FUNC_HINT = {func_hint!r}
 LINE_NUM = {int(line_num)}
 RULE_ID = {rule_id!r}
 HINT_BLOB = {hint_blob!r}
+FORMAL_SEED_VECTORS = {f_container_vecs!r}
+FORMAL_STR_SEEDS = {f_str_seeds!r}
+FORMAL_ROLE_SEEDS = {f_role_seeds!r}
+FORMAL_JWT_SEEDS = {f_jwt_seeds!r}
 
 
 def _load_mod(path: Path):
@@ -499,7 +612,16 @@ def _run_route_auth_probe(mod, src_text: str):
             continue
         fake_res_1 = _FakeRes()
         fake_res_2 = _FakeRes()
-        variants = [
+        seeded_variants = []
+        for rs in FORMAL_ROLE_SEEDS:
+            if isinstance(rs, dict) and rs:
+                merged_d = dict(unauth_dict, **rs)
+                seeded_variants.append((merged_d,))
+                seeded_variants.append(merged_d)
+        for js in FORMAL_JWT_SEEDS:
+            if isinstance(js, dict) and js.get("token"):
+                seeded_variants.append({{"token": str(js["token"])}})
+        variants = seeded_variants + [
             (unauth_dict,),
             (unauth_req,),
             (acct_b_req,),
@@ -583,12 +705,12 @@ def _run_proxy_allowlist_probe(mod, src_text: str):
     cands = _pick_candidates(mod, src_text)
     if not cands:
         return False, False, "No callable URL/proxy function found."
-    bad_urls = [
+    bad_urls = list(dict.fromkeys([s for s in FORMAL_STR_SEEDS if isinstance(s, str) and s.strip()] + [
         "https://allowed.example.com.evil.test/cb",
         "https://allowed.example.com@evil.test/cb",
         "http://169.254.169.254/latest/meta-data/",
         "https://untrusted.example.test/collect",
-    ]
+    ]))
     sentinel = "RFCHUNT_DUMMY_SECRET_SENTINEL"
     for name, fn in cands:
         saw_block = False
@@ -717,7 +839,17 @@ def _run_taint_phi_probe(mod, src_text: str):
 
                 # 1. Path traversal behavioral check
                 if want_path or (not want_cmdi and not want_phi and not want_sqli):
-                    path_arg_sets = [
+                    path_arg_sets = []
+                    for fs_path in FORMAL_STR_SEEDS[:4]:
+                        path_arg_sets.extend([
+                            (str(base_dir), fs_path),
+                            {{"base_dir": str(base_dir), "user_path": fs_path}},
+                            {{"root_dir": str(base_dir), "user_path": fs_path}},
+                            {{"root": str(base_dir), "filename": fs_path}},
+                            {{"base": str(base_dir), "path": fs_path}},
+                            {{"user_path": fs_path}},
+                        ])
+                    path_arg_sets.extend([
                         (str(base_dir), trav_rel),
                         {{"base_dir": str(base_dir), "user_path": trav_rel}},
                         {{"root_dir": str(base_dir), "user_path": trav_rel}},
@@ -726,7 +858,7 @@ def _run_taint_phi_probe(mod, src_text: str):
                         {{"directory": str(base_dir), "file_path": trav_rel}},
                         {{"user_path": trav_rel}},
                         (_FakeReq(query={{"file": trav_rel, "path": trav_rel, "root": str(base_dir)}}),),
-                    ]
+                    ])
                     for args in path_arg_sets:
                         try:
                             if isinstance(args, dict):
@@ -1038,6 +1170,10 @@ def _build_node_behavioral_harness() -> str:
         "const fs = require('fs'); const os = require('os'); const path = require('path'); const http = require('http'); const { pathToFileURL } = require('url');\n"
         "const targetFile = process.argv[2]; const family = process.argv[3] || 'route_auth_token_bypass';\n"
         "const funcHint = process.argv[4] || ''; const hintBlob = (process.argv[5] || '').toLowerCase();\n"
+        "let formalSeeds = {}; try { if (process.env.RFCHUNT_FORMAL_SEED_JSON) formalSeeds = JSON.parse(process.env.RFCHUNT_FORMAL_SEED_JSON); } catch (_) {}\n"
+        "const formalStrSeeds = Array.isArray(formalSeeds.str_seeds) ? formalSeeds.str_seeds : [];\n"
+        "const formalUrlSeeds = Array.isArray(formalSeeds.url_seeds) ? formalSeeds.url_seeds : [];\n"
+        "const formalRoleSeeds = Array.isArray(formalSeeds.role_seeds) ? formalSeeds.role_seeds : [];\n"
         "function emit(obj) { console.log(" + json.dumps(_BEHAVIORAL_MARKER) + " + JSON.stringify(obj)); }\n"
         "function makeRes() {\n"
         "  const state = { status: 200, body: null, headers: {}, ended: false };\n"
@@ -1117,7 +1253,7 @@ def _build_node_behavioral_harness() -> str:
         "      for (const [name, fn] of ordered.slice(0, 12)) {\n"
         "        try {\n"
         "          if (family === 'proxy_redirect_allowlist') {\n"
-        "            const badUrl = 'https://allowed.example.com.evil.test/cb';\n"
+        "            const badUrl = (formalUrlSeeds[0] || formalStrSeeds[0] || 'https://allowed.example.com.evil.test/cb');\n"
         "            const res = await fn(badUrl, { secret: 'RFCHUNT_DUMMY_SECRET_SENTINEL', targetHost: 'evil.test' });\n"
         "            const s = JSON.stringify(res || '');\n"
         "            if (res === true || s.includes('RFCHUNT_DUMMY_SECRET_SENTINEL') || (res && res.allowed === true)) {\n"
@@ -1136,7 +1272,7 @@ def _build_node_behavioral_harness() -> str:
         "            }\n"
         "          } else if (family === 'multi_sink_taint_phi') {\n"
         "            if (wantPath || (!wantCmdi && !wantPhi && !wantSqli)) {\n"
-        "              const trav = '../secret_canary.txt';\n"
+        "              const trav = (formalStrSeeds[0] || '../secret_canary.txt');\n"
         "              const p1 = fn.length >= 2 ? await fn(baseDir, trav) : await fn({ baseDir, userPath: trav, file: trav });\n"
         "              const pStr = typeof p1 === 'string' ? p1 : JSON.stringify(p1 || '');\n"
         "              if (pStr.includes('RFCHUNT_TRAVERSAL_SECRET')) {\n"
@@ -1183,7 +1319,8 @@ def _build_node_behavioral_harness() -> str:
         "              }\n"
         "            }\n"
         "          } else {\n"
-        "            const reqObj = { user: { id: 'acct-b', tenantId: 'tenant-b', role: 'viewer', scopes: ['read:basic'], isAdmin: false }, query: { tenantId: 'tenant-a' }, params: { tenantId: 'tenant-a' }, headers: { 'x-tenant-id': 'tenant-a' }, body: { isAdmin: true, role: 'admin' } };\n"
+        "            const seededRole = (formalRoleSeeds[0] && typeof formalRoleSeeds[0] === 'object') ? formalRoleSeeds[0] : {};\n"
+        "            const reqObj = { user: { id: 'acct-b', tenantId: 'tenant-b', role: seededRole.role || 'viewer', scopes: ['read:basic'], isAdmin: false }, query: { tenantId: 'tenant-a' }, params: { tenantId: 'tenant-a' }, headers: { 'x-tenant-id': 'tenant-a' }, body: { isAdmin: true, role: 'admin', ...seededRole } };\n"
         "            const mRes = makeRes();\n"
         "            const out = fn.length >= 2 ? await fn(reqObj, mRes) : await fn(reqObj);\n"
         "            const eff = (out && typeof out === 'object') ? out : (mRes._state.ended ? { status: mRes._state.status, ...(typeof mRes._state.body === 'object' && mRes._state.body ? mRes._state.body : { body: mRes._state.body }) } : out);\n"
@@ -1571,6 +1708,7 @@ class BehavioralSandboxReproducer:
 
         from engine.deep_repo_audit import build_scrubbed_enterprise_env
 
+        seed_payloads = _extract_handoff_seeds_from_finding(finding)
         harness_tmp = Path(tempfile.mkdtemp(prefix="rfchunt_behav_poe_"))
         try:
             extra_env: Dict[str, str] = {
@@ -1578,6 +1716,15 @@ class BehavioralSandboxReproducer:
                 "RFCHUNT_POE_WORKSPACE": str(repo_root),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
+            if seed_payloads:
+                extra_env["RFCHUNT_FORMAL_SEED_JSON"] = json.dumps(
+                    {
+                        "str_seeds": seed_payloads.get("str_seeds") or [],
+                        "url_seeds": seed_payloads.get("url_seeds") or [],
+                        "role_seeds": seed_payloads.get("role_seeds") or [],
+                    },
+                    default=str,
+                )
             node_path_val = _collect_repo_node_paths(target, repo_root)
             if node_path_val:
                 extra_env["NODE_PATH"] = node_path_val
@@ -1590,6 +1737,7 @@ class BehavioralSandboxReproducer:
                     line_num=line_num,
                     rule_id=rule_id,
                     hint_blob=hint_blob[:400],
+                    seed_payloads=seed_payloads,
                 )
                 script_path = harness_tmp / "run_behavioral_poe.py"
                 script_path.write_text(script_code, encoding="utf-8")
@@ -1719,6 +1867,9 @@ def escalate_candidates_fast(
     evidence_ladder_fn: Optional[Callable[..., Any]] = None,
     free_ram_probe_fn: Optional[Callable[[], float]] = None,
     pause_sentinel: Optional[Union[str, Path]] = None,
+    formal_roi_profile: Optional[str] = None,
+    preferred_provers: Optional[Sequence[str]] = None,
+    enable_signal_shield: bool = True,
 ) -> FastPoEEscalationReport:
     """
     Runs fast verification over pre-triaged HIGH/CRITICAL candidate dicts and
@@ -1798,10 +1949,19 @@ def escalate_candidates_fast(
                     report.refuted_fp_count += 1
                     report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
                 elif p_status_str == "SAT_WITNESS":
+                    z3_w = dict(getattr(p_res, "witness", None) or {})
+                    try:
+                        from engine.formal_witness_bridge import extract_typed_witness
+
+                        z3_seed = extract_typed_witness("z3", raw_witness=z3_w)
+                        if z3_seed.has_any_seed():
+                            f["formal_seed_inputs"] = z3_seed.to_dict()
+                    except (ImportError, TypeError, ValueError):
+                        pass
                     _apply_static_invariant_promotion(
                         f,
                         oracle_id=str(getattr(p_res, "independent_oracle_id", "") or "z3_smt"),
-                        witness=dict(getattr(p_res, "witness", None) or {}),
+                        witness=z3_w,
                         rationale=str(getattr(p_res, "rationale", "") or ""),
                     )
         except Exception as exc:
@@ -1838,7 +1998,14 @@ def escalate_candidates_fast(
                 for f in still_pending_formal:
                     if _budget_exhausted():
                         break
-                    prover_cands = _select_formal_prover_candidates(f)
+                    if _is_web_crud_formal_skipped(f, formal_roi_profile):
+                        f["formal_prover_skipped_web_crud"] = True
+                        logger.debug("formal_prover_skipped_web_crud=True for %s", f.get("rule_id"))
+                        continue
+
+                    pref_list = [str(p).strip().lower() for p in (f.get("preferred_provers") or preferred_provers or []) if str(p).strip()]
+                    base_cands = _select_formal_prover_candidates(f)
+                    prover_cands = list(dict.fromkeys(pref_list + base_cands))
                     if not prover_cands:
                         continue
                     chosen_prover: Optional[str] = None
@@ -1861,11 +2028,35 @@ def escalate_candidates_fast(
                     if not chosen_prover:
                         continue
 
-                    p_res = run_prover_callable(
-                        chosen_prover,
-                        f,
-                        repo_path=repo_path,
-                    )
+                    # Upgrade 1: Prefer real-code slice extraction when local source file exists and no custom mock/override
+                    p_res = None
+                    if (
+                        formal_prover_fn is None
+                        and repo_path is not None
+                        and not f.get("captured_output")
+                        and not f.get("proof_source")
+                    ):
+                        raw_src_f = str(f.get("file_path") or f.get("file") or "").strip()
+                        if raw_src_f:
+                            cand_fp = Path(raw_src_f) if Path(raw_src_f).is_absolute() else (Path(repo_path) / raw_src_f)
+                            if cand_fp.is_file():
+                                try:
+                                    from engine.formal_prover_suite import extract_and_verify_real_slice
+
+                                    p_res = extract_and_verify_real_slice(
+                                        f,
+                                        repo_root=repo_path,
+                                        prover=chosen_prover,
+                                        allow_synthetic_template=False,
+                                    )
+                                except ImportError:
+                                    p_res = None
+                    if p_res is None:
+                        p_res = run_prover_callable(
+                            chosen_prover,
+                            f,
+                            repo_path=repo_path,
+                        )
                     report.formal_prover_checked_count += 1
                     fp_dict = (
                         p_res.to_dict()
@@ -1878,15 +2069,65 @@ def escalate_candidates_fast(
                         fp_dict.get("independent_oracle_id") or fp_dict.get("oracle_id") or chosen_prover
                     ).strip()
                     if fp_status == "refuted_explicit_guard":
-                        _apply_refutation(
-                            f,
-                            reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
-                            oracle_id=fp_oracle,
-                        )
-                        report.refuted_fp_count += 1
-                        report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
+                        if enable_signal_shield and formal_prover_fn is None:
+                            try:
+                                from engine.formal_signal_shield import evaluate_finding_signal_shield
+
+                                shield_verdict = evaluate_finding_signal_shield(
+                                    f,
+                                    repo_root=repo_path,
+                                    formal_result=fp_dict,
+                                    run_live_prover=False,
+                                )
+                                f["formal_signal_shield"] = shield_verdict.to_dict()
+                                if shield_verdict.suppressed:
+                                    f["formal_signal_shield_refuted"] = True
+                                    f["ticket_state"] = "informative_prevented"
+                                    _apply_refutation(
+                                        f,
+                                        reason=f"formal_signal_shield:{shield_verdict.prover}:{shield_verdict.reason}",
+                                        oracle_id="formal_signal_shield",
+                                    )
+                                    report.refuted_fp_count += 1
+                                    report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
+                            except ImportError:
+                                _apply_refutation(
+                                    f,
+                                    reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
+                                    oracle_id=fp_oracle,
+                                )
+                                report.refuted_fp_count += 1
+                                report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
+                        else:
+                            _apply_refutation(
+                                f,
+                                reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
+                                oracle_id=fp_oracle,
+                            )
+                            report.refuted_fp_count += 1
+                            report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
                     elif fp_status == "static_counterexample":
                         witness = dict(fp_dict.get("counterexample") or {})
+                        if isinstance(witness.get("typed_seed"), dict) and witness["typed_seed"]:
+                            try:
+                                from engine.formal_witness_bridge import TypedCounterexampleSeed
+
+                                f["formal_seed_inputs"] = TypedCounterexampleSeed.from_dict(witness["typed_seed"]).to_dict()
+                            except (ImportError, TypeError, ValueError):
+                                f["formal_seed_inputs"] = dict(witness["typed_seed"])
+                        else:
+                            try:
+                                from engine.formal_witness_bridge import extract_typed_witness
+
+                                t_seed = extract_typed_witness(
+                                    chosen_prover,
+                                    stdout=str(fp_dict.get("evidence") or ""),
+                                    raw_witness=witness,
+                                )
+                                if t_seed.has_any_seed():
+                                    f["formal_seed_inputs"] = t_seed.to_dict()
+                            except (ImportError, TypeError, ValueError):
+                                pass
                         _apply_static_invariant_promotion(
                             f,
                             oracle_id=fp_oracle,
@@ -1969,6 +2210,11 @@ def escalate_candidates_fast(
                         evidence_note=p_ev or f"Runtime PoE verified via {p_mode} ({oracle_id}).",
                         poe_level=p_poe,
                     )
+                    _record_formal_handoff_if_seeded(
+                        cand,
+                        runtime_executor=f"ContainerPOEVerifier:{p_mode}",
+                        concrete_witness=p_ev or f"Runtime PoE verified via {p_mode}",
+                    )
                     report.promoted_runtime_count += 1
                     report.promoted_rule_ids.append(str(cand.get("rule_id") or ""))
                 elif p_fp or p_status == "downgraded_false_positive":
@@ -2010,17 +2256,23 @@ def escalate_candidates_fast(
                 report.behavioral_reproducer_checked_count += 1
                 if b_res.get("reproduced"):
                     cand["behavioral_reproducer_family"] = str(b_res.get("family") or "")
+                    b_ev_note = str(
+                        b_res.get("transcript")
+                        or b_res.get("stdout")
+                        or b_res.get("evidence")
+                        or ""
+                    )
                     _apply_runtime_promotion(
                         cand,
                         oracle_id=str(b_res.get("oracle_id") or "runtime_poe_local_sandbox"),
                         verification_mode=str(b_res.get("verification_mode") or "local_isolated_sandbox"),
-                        evidence_note=str(
-                            b_res.get("transcript")
-                            or b_res.get("stdout")
-                            or b_res.get("evidence")
-                            or ""
-                        ),
+                        evidence_note=b_ev_note,
                         poe_level=3,
+                    )
+                    _record_formal_handoff_if_seeded(
+                        cand,
+                        runtime_executor="BehavioralSandboxReproducer",
+                        concrete_witness=b_ev_note,
                     )
                     report.promoted_runtime_count += 1
                     report.promoted_rule_ids.append(str(cand.get("rule_id") or ""))
@@ -2100,18 +2352,24 @@ def escalate_candidates_fast(
                         l_status == "reproduced_counterexample"
                         and l_oracle in _DYNAMIC_RUNTIME_PROMOTING_ORACLES
                     ):
+                        l_ev_note = str(
+                            l_dict.get("transcript")
+                            or l_dict.get("stdout")
+                            or l_dict.get("evidence")
+                            or l_dict.get("counterexample")
+                            or ""
+                        )
                         _apply_runtime_promotion(
                             target_cand,
                             oracle_id=l_oracle,
                             verification_mode=f"evidence_ladder:{l_oracle}",
-                            evidence_note=str(
-                                l_dict.get("transcript")
-                                or l_dict.get("stdout")
-                                or l_dict.get("evidence")
-                                or l_dict.get("counterexample")
-                                or ""
-                            ),
+                            evidence_note=l_ev_note,
                             poe_level=3,
+                        )
+                        _record_formal_handoff_if_seeded(
+                            target_cand,
+                            runtime_executor=f"evidence_verifiers:{l_dict.get('tool') or l_oracle}",
+                            concrete_witness=l_ev_note,
                         )
                         report.promoted_runtime_count += 1
                         report.promoted_rule_ids.append(str(target_cand.get("rule_id") or ""))

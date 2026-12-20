@@ -113,6 +113,11 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "presidio_pii",
     "gliner_pii",
     "redactx_phi",
+    # Wave 1A Formal Methods Bounty-Multiplier oracles
+    "formal_signal_shield",
+    "formal_witness_runtime_replay",
+    "formal_spec_diff_fuzzer",
+    "real_code_slice_prover",
 })
 
 RUNTIME_PROOF_ORACLE_IDS = frozenset({
@@ -128,6 +133,8 @@ RUNTIME_PROOF_ORACLE_IDS = frozenset({
     "two_account_har_bola",
     "mobile_frida_guard",
     "patch_delta_reproducer",
+    "formal_witness_runtime_replay",
+    "formal_spec_diff_fuzzer",
 })
 
 # Static triage-only verifiers that identify suspicious paths but NEVER alone prove runtime exploitability
@@ -319,6 +326,54 @@ def evaluate_epistemic_transition(
     if bool(static_invariant_witness):
         return EpistemicStatus.PROVEN_STATIC_INVARIANT.value
     return EpistemicStatus.UNRESOLVED.value
+
+
+def evaluate_signal_shield(
+    *,
+    slice_grounded: bool,
+    anti_cheat_clean: bool,
+    guard_discharged: bool,
+    is_bounded_only: bool = False,
+    missing_obligations: int = 0,
+) -> EpistemicStatus:
+    """
+    1-to-1 Python counterpart of `RFCHunt.EvidenceVerifier.evaluateSignalShield`
+    in `formal/lean4/EvidenceVerifierInvariants.lean` (Theorems 13-14).
+    """
+    if isinstance(missing_obligations, bool):
+        return EpistemicStatus.UNRESOLVED
+    try:
+        missing_count = int(missing_obligations)
+    except (TypeError, ValueError):
+        return EpistemicStatus.UNRESOLVED
+    if (
+        bool(slice_grounded)
+        and bool(anti_cheat_clean)
+        and bool(guard_discharged)
+        and (not bool(is_bounded_only))
+        and missing_count == 0
+    ):
+        return EpistemicStatus.REFUTED
+    return EpistemicStatus.UNRESOLVED
+
+
+def evaluate_witness_handoff(
+    *,
+    static_counterexample_valid: bool,
+    typed_witness_extracted: bool,
+    runtime_witness_reproduced: bool,
+    preconditions_valid: bool,
+) -> EpistemicStatus:
+    """
+    1-to-1 Python counterpart of `RFCHunt.EvidenceVerifier.evaluateWitnessHandoff`
+    in `formal/lean4/EvidenceVerifierInvariants.lean` (Theorem 15).
+    """
+    _ = bool(typed_witness_extracted)
+    if bool(runtime_witness_reproduced) and bool(preconditions_valid):
+        return EpistemicStatus.PROVEN_RUNTIME
+    if bool(static_counterexample_valid) and bool(preconditions_valid):
+        return EpistemicStatus.PROVEN_STATIC_INVARIANT
+    return EpistemicStatus.UNRESOLVED
 
 
 def can_promote_to_proven_runtime(
@@ -1277,6 +1332,8 @@ __all__ = [
     "derive_epistemic_status",
     "enrich_sarif_result_epistemic",
     "evaluate_epistemic_transition",
+    "evaluate_signal_shield",
+    "evaluate_witness_handoff",
     "has_flaky_reproduction",
     "is_correlated_oracle_name",
     "is_strictly_reproducible",

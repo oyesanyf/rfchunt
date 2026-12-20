@@ -78,6 +78,28 @@ _FORMAL_THEOREM_PROVER_CLASS: str = (
     else "formal_theorem_prover"
 )
 
+FormalProverResult = EvidenceVerificationResult
+
+
+def _attach_typed_seed_to_ce(
+    prover: str,
+    status: str,
+    ce: Optional[Dict[str, Any]],
+    stdout: str = "",
+    stderr: str = "",
+) -> Dict[str, Any]:
+    out_ce = dict(ce or {})
+    if status != VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value:
+        return out_ce
+    try:
+        from engine.formal_witness_bridge import extract_typed_witness
+
+        typed_seed = extract_typed_witness(prover, stdout=stdout, stderr=stderr, raw_witness=out_ce)
+        out_ce["typed_seed"] = typed_seed.to_dict()
+    except (ImportError, TypeError, ValueError):
+        pass
+    return out_ce
+
 _CONTROL_CHAR_RX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _BIDI_RX = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
@@ -725,15 +747,19 @@ def discover_prover_runtime(
 
     if norm == "isabelle_hol":
         afp_dir = root / "tools" / "afp"
+        if not afp_dir.is_dir():
+            afp_dir = DEFAULT_REPO_ROOT / "tools" / "afp"
         if afp_dir.is_dir():
             extra_mounts[str(afp_dir.resolve())] = "/afp"
     elif norm == "fstar_hacl":
         hacl_dir = root / "tools" / "hacl-star"
+        if not hacl_dir.is_dir():
+            hacl_dir = DEFAULT_REPO_ROOT / "tools" / "hacl-star"
         if hacl_dir.is_dir():
             extra_mounts[str(hacl_dir.resolve())] = "/hacl-star"
 
     if norm == "lean4_ecosystem":
-        lean_bin = find_lean4_binary(root)
+        lean_bin = find_lean4_binary(root) or find_lean4_binary(DEFAULT_REPO_ROOT)
         if lean_bin is not None:
             return {
                 "prover": norm,
@@ -804,7 +830,12 @@ def discover_prover_runtime(
         bin_path = _find_native_binary(
             ("dafny",),
             repo_root=root,
-            extra_dirs=(root / "tools" / "dafny", root / "tools" / "dafny" / "bin"),
+            extra_dirs=(
+                root / "tools" / "dafny",
+                root / "tools" / "dafny" / "bin",
+                DEFAULT_REPO_ROOT / "tools" / "dafny",
+                DEFAULT_REPO_ROOT / "tools" / "dafny" / "bin",
+            ),
         )
         if bin_path is not None:
             return {
@@ -820,7 +851,12 @@ def discover_prover_runtime(
         bin_path = _find_native_binary(
             ("verus",),
             repo_root=root,
-            extra_dirs=(root / "tools" / "verus", root / "tools" / "verus" / "bin"),
+            extra_dirs=(
+                root / "tools" / "verus",
+                root / "tools" / "verus" / "bin",
+                DEFAULT_REPO_ROOT / "tools" / "verus",
+                DEFAULT_REPO_ROOT / "tools" / "verus" / "bin",
+            ),
         )
         if bin_path is not None:
             return {
@@ -1257,7 +1293,9 @@ class Lean4EcosystemVerifier:
             )
 
         lean_env_meta: Dict[str, Any] = {}
+        raw_out, raw_err = "", ""
         if captured_output:
+            raw_out = captured_output
             status, ce, summary = cls.parse_output(captured_output, "", 0)
             cmd = ["lean", "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", "-Dwarn.sorry=true", filename]
         else:
@@ -1302,8 +1340,10 @@ class Lean4EcosystemVerifier:
                     timeout=None,
                     subprocess_runner=subprocess_runner,
                 )
-            status, ce, summary = cls.parse_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+            raw_out, raw_err = proc.stdout or "", proc.stderr or ""
+            status, ce, summary = cls.parse_output(raw_out, raw_err, proc.returncode)
 
+        ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, raw_out, raw_err)
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
             tool=cls.PROVER_ID,
@@ -1424,7 +1464,9 @@ class RocqMathCompVerifier:
                 t0=t0,
             )
 
+        raw_out, raw_err = "", ""
         if captured_output:
+            raw_out = captured_output
             status, ce, summary = cls.parse_output(captured_output, "", 0)
             cmd = ["rocq", "compile", filename]
         else:
@@ -1498,8 +1540,10 @@ class RocqMathCompVerifier:
                     else:
                         cmd = [str(bin_path), str(v_file)]
                 proc = _run_subprocess(cmd, cwd=tmp_path, timeout=None, subprocess_runner=subprocess_runner)
-            status, ce, summary = cls.parse_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+            raw_out, raw_err = proc.stdout or "", proc.stderr or ""
+            status, ce, summary = cls.parse_output(raw_out, raw_err, proc.returncode)
 
+        ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, raw_out, raw_err)
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
             tool=cls.PROVER_ID,
@@ -1643,7 +1687,9 @@ class IsabelleHolVerifier:
                 t0=t0,
             )
 
+        raw_out, raw_err = "", ""
         if captured_output:
+            raw_out = captured_output
             status, ce, summary = cls.parse_output(captured_output, "", 0)
             cmd = ["isabelle", "build", "-D", "."]
         else:
@@ -1707,8 +1753,10 @@ class IsabelleHolVerifier:
                         cmd.extend(["-d", str((root / "tools" / "afp" / "thys").resolve())])
                     cmd.extend(["-D", str(tmp_path)])
                 proc = _run_subprocess(cmd, cwd=tmp_path, timeout=None, subprocess_runner=subprocess_runner)
-            status, ce, summary = cls.parse_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+            raw_out, raw_err = proc.stdout or "", proc.stderr or ""
+            status, ce, summary = cls.parse_output(raw_out, raw_err, proc.returncode)
 
+        ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, raw_out, raw_err)
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
             tool=cls.PROVER_ID,
@@ -1812,7 +1860,9 @@ class FStarHaclVerifier:
 
         custom_src = str(finding.get("proof_source") or "").strip()
         if custom_src:
-            filename, source_code = "RFCHuntObligation.fst", custom_src
+            m_mod = re.search(r"^\s*module\s+([A-Za-z_][A-Za-z0-9_]*)", custom_src, re.MULTILINE)
+            filename = f"{m_mod.group(1)}.fst" if m_mod else "RFCHuntObligation.fst"
+            source_code = custom_src
         else:
             target_fp = _resolve_target_source_file(finding, repo_path, (".fst", ".fsti"))
             if target_fp is not None and bool(finding.get("verify_target_proof")):
@@ -1832,7 +1882,9 @@ class FStarHaclVerifier:
                 t0=t0,
             )
 
+        raw_out, raw_err = "", ""
         if captured_output:
+            raw_out = captured_output
             status, ce, summary = cls.parse_output(captured_output, "", 0)
             cmd = ["/home/build/FStar/bin/fstar.exe", "--admit_smt_queries", "false", filename]
         else:
@@ -1856,6 +1908,8 @@ class FStarHaclVerifier:
                 fst_file = tmp_path / filename
                 fst_file.write_text(source_code, encoding="utf-8")
                 hacl_host_dir = root / "tools" / "hacl-star"
+                if not hacl_host_dir.is_dir():
+                    hacl_host_dir = DEFAULT_REPO_ROOT / "tools" / "hacl-star"
                 hacl_subdirs = [sub for sub in ("lib", "specs", "code") if (hacl_host_dir / sub).is_dir()]
                 if runtime["mode"] == "docker":
                     cmd = ["docker", "run", "--rm", "--network=none", "-v", f"{tmp_path}:/work", "-w", "/work"]
@@ -1880,8 +1934,10 @@ class FStarHaclVerifier:
                             cmd.extend(["--include", str(hacl_host_dir.resolve())])
                     cmd.append(str(fst_file))
                 proc = _run_subprocess(cmd, cwd=tmp_path, timeout=None, subprocess_runner=subprocess_runner)
-            status, ce, summary = cls.parse_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+            raw_out, raw_err = proc.stdout or "", proc.stderr or ""
+            status, ce, summary = cls.parse_output(raw_out, raw_err, proc.returncode)
 
+        ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, raw_out, raw_err)
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
             tool=cls.PROVER_ID,
@@ -2021,9 +2077,11 @@ class DafnyVerifier:
                 t0=t0,
             )
 
+        raw_out, raw_err = "", ""
         if captured_output:
+            raw_out = captured_output
             status, ce, summary = cls.parse_output(captured_output, "", 0)
-            cmd = ["dafny", "verify", filename]
+            cmd = ["dafny", "verify", "--extract-counterexample", filename]
         else:
             runtime = discover_prover_runtime(cls.PROVER_ID, repo_root=root, subprocess_runner=subprocess_runner)
             if not runtime["available"] and subprocess_runner is None:
@@ -2044,10 +2102,24 @@ class DafnyVerifier:
                 tmp_path = Path(tmpdir)
                 dfy_file = tmp_path / filename
                 dfy_file.write_text(source_code, encoding="utf-8")
-                cmd = [runtime["binary_or_image"] or "dafny", "verify", str(dfy_file)]
+                dafny_exe = str(runtime["binary_or_image"] or "dafny")
+                cmd = [dafny_exe, "verify", "--extract-counterexample"]
+                dafny_dir = Path(dafny_exe).resolve().parent if dafny_exe and Path(dafny_exe).exists() else None
+                if dafny_dir is not None:
+                    z3_bin_dir = dafny_dir / "z3" / "bin"
+                    if z3_bin_dir.is_dir():
+                        z3_cands = sorted(
+                            [p for p in z3_bin_dir.iterdir() if p.is_file() and p.name.lower().startswith("z3")],
+                            key=lambda p: p.name,
+                        )
+                        if z3_cands:
+                            cmd.extend(["--solver-path", str(z3_cands[0].resolve())])
+                cmd.append(str(dfy_file))
                 proc = _run_subprocess(cmd, cwd=tmp_path, timeout=None, subprocess_runner=subprocess_runner)
-            status, ce, summary = cls.parse_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+            raw_out, raw_err = proc.stdout or "", proc.stderr or ""
+            status, ce, summary = cls.parse_output(raw_out, raw_err, proc.returncode)
 
+        ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, raw_out, raw_err)
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
             tool=cls.PROVER_ID,
@@ -2190,9 +2262,11 @@ class VerusRustVerifier:
                 t0=t0,
             )
 
+        raw_out, raw_err = "", ""
         if captured_output:
+            raw_out = captured_output
             status, ce, summary = cls.parse_output(captured_output, "", 0)
-            cmd = ["verus", "--output-json", filename]
+            cmd = ["verus", "--output-json", "--expand-errors", filename]
         else:
             runtime = discover_prover_runtime(cls.PROVER_ID, repo_root=root, subprocess_runner=subprocess_runner)
             if not runtime["available"] and subprocess_runner is None:
@@ -2216,10 +2290,12 @@ class VerusRustVerifier:
                 cmd = [runtime["binary_or_image"] or "verus"]
                 if not re.search(r"\bfn\s+main\s*\(", source_code):
                     cmd.append("--crate-type=lib")
-                cmd.extend(["--output-json", str(rs_file)])
+                cmd.extend(["--output-json", "--expand-errors", str(rs_file)])
                 proc = _run_subprocess(cmd, cwd=tmp_path, timeout=None, subprocess_runner=subprocess_runner)
-            status, ce, summary = cls.parse_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+            raw_out, raw_err = proc.stdout or "", proc.stderr or ""
+            status, ce, summary = cls.parse_output(raw_out, raw_err, proc.returncode)
 
+        ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, raw_out, raw_err)
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
             tool=cls.PROVER_ID,
@@ -2332,6 +2408,7 @@ class AeneasCharonRustToLeanVerifier:
 
         if captured_output:
             status, ce, summary = cls.parse_output(captured_output, "", 0)
+            ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, captured_output, "")
             cmd = ["charon", "&&", "aeneas", "-backend", "lean", "&&", "lean", lean_name]
             ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
             return EvidenceVerificationResult(
@@ -2556,6 +2633,7 @@ class AeneasCharonRustToLeanVerifier:
                 subprocess_runner=subprocess_runner,
             )
             status, ce, summary = cls.parse_output(p3.stdout or "", p3.stderr or "", p3.returncode)
+            ce = _attach_typed_seed_to_ce(cls.PROVER_ID, status, ce, p3.stdout or "", p3.stderr or "")
 
         ep = _derive_formal_epistemic(outcome=status, preconditions_valid=True, missing_obligations=0)
         return EvidenceVerificationResult(
@@ -2713,10 +2791,79 @@ def validate_finding_with_formal_provers(
     }
 
 
+def extract_and_verify_real_slice(
+    finding: Dict[str, Any],
+    repo_root: Optional[Union[str, Path]] = None,
+    prover: Optional[str] = None,
+    *,
+    allow_synthetic_template: bool = False,
+    timeout: Optional[float] = None,
+    subprocess_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+) -> FormalProverResult:
+    """
+    Extracts the real target source slice via `engine.real_code_slice_extractor`,
+    lowers it into a grounded prover artifact, and verifies it via `run_formal_prover`.
+    Fails closed (`slice_grounded=False`, `UNRESOLVED`) when the slice cannot be grounded
+    and `allow_synthetic_template=False`.
+    """
+    _ = timeout
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact
+
+    root_path = Path(repo_root).resolve() if repo_root else None
+    slice_art = build_grounded_prover_artifact(finding, repo_root=root_path, prover=prover)
+    selected_prover = prover or slice_art.prover_target
+    if not selected_prover:
+        cands = select_provers_for_finding(finding, repo_path=root_path)
+        selected_prover = cands[0] if cands else "dafny"
+
+    if not slice_art.slice_grounded and not allow_synthetic_template:
+        return FormalProverResult(
+            tool=selected_prover or "real_code_slice_prover",
+            language=slice_art.language or detect_finding_language(finding, repo_path=root_path),
+            bug_class=detect_bug_class(finding),
+            verifier_class=_FORMAL_THEOREM_PROVER_CLASS,
+            status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+            epistemic_status=EpistemicStatus.UNRESOLVED.value,
+            independent_oracle_id="real_code_slice_prover",
+            evidence=f"Real-code slice ungrounded ({slice_art.transpilation_status}); synthetic stub fallback disabled.",
+            provenance={"slice_artifact": slice_art.to_dict()},
+            slice_grounded=False,
+            slice_sha256=slice_art.slice_sha256,
+            slice_lines=[slice_art.start_line, slice_art.end_line] if slice_art.start_line else [],
+        )
+
+    grounded_finding = dict(finding)
+    if slice_art.slice_grounded and slice_art.prover_source.strip():
+        if slice_art.prover_target == "aeneas_charon":
+            grounded_finding["rust_source"] = slice_art.prover_source
+        else:
+            grounded_finding["proof_source"] = slice_art.prover_source
+        grounded_finding["verify_target_proof"] = True
+
+    res = run_formal_prover(
+        selected_prover,
+        grounded_finding,
+        repo_path=root_path,
+        captured_output=str(finding.get("captured_output") or ""),
+        subprocess_runner=subprocess_runner,
+    )
+    res.slice_grounded = bool(slice_art.slice_grounded)
+    res.slice_sha256 = str(slice_art.slice_sha256 or "")
+    res.slice_lines = (
+        [int(slice_art.start_line), int(slice_art.end_line)]
+        if slice_art.slice_grounded and slice_art.start_line
+        else []
+    )
+    if isinstance(res.provenance, dict):
+        res.provenance["slice_artifact"] = slice_art.to_dict()
+    return res
+
+
 __all__ = [
     "AeneasCharonRustToLeanVerifier",
     "DafnyVerifier",
     "FORMAL_PROVER_IDS",
+    "FormalProverResult",
     "FStarHaclVerifier",
     "IsabelleHolVerifier",
     "Lean4EcosystemVerifier",
@@ -2725,6 +2872,7 @@ __all__ = [
     "VerusRustVerifier",
     "audit_formal_proof_integrity",
     "discover_prover_runtime",
+    "extract_and_verify_real_slice",
     "get_multi_prover_status",
     "run_formal_prover",
     "select_provers_for_finding",

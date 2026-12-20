@@ -152,6 +152,319 @@ _SCHEMA_V2_COLUMNS: tuple[tuple[str, str], ...] = (
     ("roe_no_oos_redirects", "INTEGER NOT NULL DEFAULT 1"),
 )
 
+_SCHEMA_V3_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("formal_roi_profile", "TEXT NOT NULL DEFAULT 'web_crud'"),
+    ("formal_roi_score", "REAL NOT NULL DEFAULT 0.15"),
+    ("formal_languages_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("preferred_provers_json", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
+FORMAL_ROI_PROFILES: dict[str, dict[str, Any]] = {
+    "crypto_zk": {
+        "score": 1.00,
+        "provers": ("fstar_hacl", "lean4", "rocq_mathcomp", "isabelle_hol", "z3"),
+        "skip_heavy_provers": False,
+    },
+    "rust_core": {
+        "score": 0.95,
+        "provers": ("kani", "verus", "aeneas_charon", "lean4"),
+        "skip_heavy_provers": False,
+    },
+    "protocol_auth": {
+        "score": 0.80,
+        "provers": ("dafny", "z3", "isabelle_hol", "lean4"),
+        "skip_heavy_provers": False,
+    },
+    "ml_numeric": {
+        "score": 0.75,
+        "provers": ("scilean", "kani", "cbmc", "z3"),
+        "skip_heavy_provers": False,
+    },
+    "web_crud": {
+        "score": 0.15,
+        "provers": (),
+        "skip_heavy_provers": True,
+    },
+}
+
+_RUST_INFRA_ANCHOR_KEYWORDS: tuple[str, ...] = (
+    "sandbox-runtime",
+    "sandbox_runtime",
+    "wasmtime",
+    "bytecodealliance",
+    "cloudflare",
+    "solana",
+    "firecracker",
+    "nitro",
+    "microvm",
+    "hypervisor",
+    "ebpf",
+    "tokio",
+    "hyper",
+    "envoy",
+    "tailscale",
+    "wireguard",
+)
+
+_RUST_GENERAL_KEYWORDS: tuple[str, ...] = (
+    "rust",
+    "cargo",
+    "wasm",
+    "proxy",
+    "kernel",
+)
+
+_CRYPTO_ZK_KEYWORDS: tuple[str, ...] = (
+    "crypto",
+    "zk",
+    "zero-knowledge",
+    "zero knowledge",
+    "defi",
+    "smart contract",
+    "smart-contract",
+    "solidity",
+    "oauth",
+    "oauth2",
+    "oidc",
+    "jwt",
+    "saml",
+    "tls",
+    "ssl",
+    "pki",
+    "x509",
+    "x.509",
+    "aead",
+    "cipher",
+    "openssl",
+    "libsodium",
+    "pingidentity",
+    "ping identity",
+    "okta",
+    "auth0",
+    "coinbase",
+    "blockchain",
+    "wallet",
+    "kms",
+    "hsm",
+    "s2n-tls",
+    "s2n-quic",
+)
+
+_PROTOCOL_AUTH_KEYWORDS: tuple[str, ...] = (
+    "multi-tenant",
+    "multitenant",
+    "rbac",
+    "billing",
+    "payment",
+    "payments",
+    "ledger",
+    "state-machine",
+    "state machine",
+    "iam",
+    "sso",
+    "http/2",
+    "http2",
+    "grpc",
+    "api gateway",
+    "api-gateway",
+    "graphql",
+    "webhook",
+    "webhooks",
+    "fintech",
+    "authz",
+    "authorization",
+)
+
+_ML_NUMERIC_KEYWORDS: tuple[str, ...] = (
+    "quantization",
+    "tensor",
+    "numerical",
+    "numeric",
+    "safetensors",
+    "gguf",
+    "onnx",
+    "pytorch",
+    "llama",
+    "vllm",
+    "triton",
+    "model runtime",
+    "model-runtime",
+    "scientific computing",
+    "inference",
+    "ai model",
+    "ai models",
+    "genai",
+    "llm",
+)
+
+_LANG_ALIAS_MAP: dict[str, str] = {
+    "rs": "rust",
+    "rust": "rust",
+    "py": "python",
+    "python": "python",
+    "ts": "typescript",
+    "typescript": "typescript",
+    "js": "javascript",
+    "javascript": "javascript",
+    "go": "go",
+    "golang": "go",
+    "sol": "solidity",
+    "solidity": "solidity",
+    "c": "c",
+    "c++": "cpp",
+    "cpp": "cpp",
+    "cs": "csharp",
+    "csharp": "csharp",
+    "c#": "csharp",
+    "java": "java",
+    "rb": "ruby",
+    "ruby": "ruby",
+}
+
+
+def _match_boundary_keywords(blob: str, keywords: Sequence[str]) -> list[str]:
+    hits: list[str] = []
+    if not blob:
+        return hits
+    for kw in keywords:
+        rx = re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", re.IGNORECASE)
+        if rx.search(blob):
+            hits.append(kw)
+    return hits
+
+
+def _infer_formal_languages(
+    *,
+    blob: str,
+    repo_languages: Sequence[str],
+    profile: str,
+) -> list[str]:
+    langs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(lang: str) -> None:
+        norm = _LANG_ALIAS_MAP.get(str(lang or "").strip().lower(), str(lang or "").strip().lower())
+        if norm and norm not in seen:
+            seen.add(norm)
+            langs.append(norm)
+
+    for rl in repo_languages:
+        _add(rl)
+
+    if _match_boundary_keywords(
+        blob,
+        ("rust", "cargo", "wasmtime", "solana", "tokio", "hyper", "firecracker", "sandbox-runtime", "bytecodealliance"),
+    ):
+        _add("rust")
+    if _match_boundary_keywords(blob, ("solidity", "smart contract", "smart-contract", "defi")):
+        _add("solidity")
+    if _match_boundary_keywords(blob, ("openssl", "libsodium", "s2n-tls", "s2n-quic", "ebpf", "kernel", "gguf", "curl")):
+        _add("c")
+    if _match_boundary_keywords(blob, ("python", "pytorch", "vllm", "llama", "sdk-python", "safetensors")):
+        _add("python")
+    if _match_boundary_keywords(blob, ("typescript", "sdk-typescript", "sandbox-runtime")):
+        _add("typescript")
+    if _match_boundary_keywords(blob, ("golang", "tailscale", "wireguard", "envoy", "sdk-go")):
+        _add("go")
+
+    if not langs:
+        if profile == "rust_core":
+            _add("rust")
+        elif profile == "crypto_zk":
+            for dl in ("c", "rust", "solidity"):
+                _add(dl)
+        elif profile == "protocol_auth":
+            for dl in ("typescript", "python", "go"):
+                _add(dl)
+        elif profile == "ml_numeric":
+            for dl in ("python", "c"):
+                _add(dl)
+    return langs
+
+
+def classify_formal_roi_profile(
+    *,
+    handle: str = "",
+    name: str = "",
+    policy_text: str = "",
+    scope_domains: Sequence[str] = (),
+    in_scope_repos: Sequence[str] = (),
+    repo_languages: Sequence[str] = (),
+    platform: str = "",
+) -> dict[str, Any]:
+    """
+    Deterministic Target-to-Tool formal verification ROI classifier (Schema v3).
+    Maps programs onto `crypto_zk`, `rust_core`, `protocol_auth`, `ml_numeric`, or `web_crud`.
+    """
+    norm_platform = str(platform or "").strip().lower()
+    norm_langs = [
+        _LANG_ALIAS_MAP.get(str(x or "").strip().lower(), str(x or "").strip().lower())
+        for x in repo_languages
+        if str(x or "").strip()
+    ]
+    parts = [
+        str(handle or ""),
+        str(name or ""),
+        str(policy_text or ""),
+        " ".join(str(d or "") for d in scope_domains),
+        " ".join(str(r or "") for r in in_scope_repos),
+        " ".join(norm_langs),
+    ]
+    blob = " ".join(p for p in parts if p).strip().lower()
+
+    rust_anchor_hits = _match_boundary_keywords(blob, _RUST_INFRA_ANCHOR_KEYWORDS)
+    rust_general_hits = _match_boundary_keywords(blob, _RUST_GENERAL_KEYWORDS)
+    crypto_hits = _match_boundary_keywords(blob, _CRYPTO_ZK_KEYWORDS)
+    proto_hits = _match_boundary_keywords(blob, _PROTOCOL_AUTH_KEYWORDS)
+    ml_hits = _match_boundary_keywords(blob, _ML_NUMERIC_KEYWORDS)
+
+    matched_signals: list[str] = []
+    if norm_platform == "immunefi":
+        profile = "crypto_zk"
+        matched_signals.append("platform:immunefi")
+        matched_signals.extend(f"crypto_zk:{h}" for h in crypto_hits)
+    elif rust_anchor_hits:
+        profile = "rust_core"
+        matched_signals.extend(f"rust_anchor:{h}" for h in rust_anchor_hits)
+        matched_signals.extend(f"rust:{h}" for h in rust_general_hits)
+    elif crypto_hits or "solidity" in norm_langs:
+        profile = "crypto_zk"
+        if "solidity" in norm_langs:
+            matched_signals.append("lang:solidity")
+        matched_signals.extend(f"crypto_zk:{h}" for h in crypto_hits)
+    elif "rust" in norm_langs or rust_general_hits:
+        profile = "rust_core"
+        if "rust" in norm_langs:
+            matched_signals.append("lang:rust")
+        matched_signals.extend(f"rust:{h}" for h in rust_general_hits)
+    elif proto_hits:
+        profile = "protocol_auth"
+        matched_signals.extend(f"protocol_auth:{h}" for h in proto_hits)
+    elif ml_hits:
+        profile = "ml_numeric"
+        matched_signals.extend(f"ml_numeric:{h}" for h in ml_hits)
+    else:
+        profile = "web_crud"
+
+    spec = FORMAL_ROI_PROFILES[profile]
+    formal_langs = _infer_formal_languages(blob=blob, repo_languages=norm_langs, profile=profile)
+    # Deduplicate matched_signals deterministically
+    dedup_signals: list[str] = []
+    seen_sig: set[str] = set()
+    for s in matched_signals:
+        if s not in seen_sig:
+            seen_sig.add(s)
+            dedup_signals.append(s)
+
+    return {
+        "formal_roi_profile": profile,
+        "formal_roi_score": float(spec["score"]),
+        "formal_languages": formal_langs,
+        "preferred_provers": list(spec["provers"]),
+        "skip_heavy_provers": bool(spec["skip_heavy_provers"]),
+        "matched_signals": dedup_signals,
+    }
+
 
 def _normalize_hostname(raw: str) -> str:
     """Extracts a normalized lowercase DNS hostname without scheme, port, path, or trailing dot."""
@@ -518,6 +831,11 @@ class ProgramEligibilityRecord:
     roe_user_agent: str = ""
     roe_ai_disclosure_required: bool = False
     roe_no_oos_redirects: bool = True
+    # Schema v3 Target-to-Tool Formal Verification ROI fields
+    formal_roi_profile: str = "web_crud"
+    formal_roi_score: float = 0.15
+    formal_languages: tuple[str, ...] = ()
+    preferred_provers: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -525,6 +843,8 @@ class ProgramEligibilityRecord:
         d["in_scope_repos"] = list(self.in_scope_repos)
         d["out_of_scope_assets"] = list(self.out_of_scope_assets)
         d["roe_required_headers"] = list(self.roe_required_headers)
+        d["formal_languages"] = list(self.formal_languages)
+        d["preferred_provers"] = list(self.preferred_provers)
         return d
 
 
@@ -685,6 +1005,13 @@ class ProgramEligibilityDB:
             for col_name, col_ddl in _SCHEMA_V2_COLUMNS:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE program_eligibility ADD COLUMN {col_name} {col_ddl};")
+                    existing_cols.add(col_name)
+            added_v3 = False
+            for col_name, col_ddl in _SCHEMA_V3_COLUMNS:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE program_eligibility ADD COLUMN {col_name} {col_ddl};")
+                    existing_cols.add(col_name)
+                    added_v3 = True
 
             # Deterministic v1 -> v2 prose backfill for legacy rows missing structured v2 metadata
             legacy_rows = conn.execute(
@@ -751,6 +1078,9 @@ class ProgramEligibilityDB:
                         str(row["handle"]),
                     ),
                 )
+
+            if added_v3:
+                self._backfill_formal_roi_profiles(conn)
 
             conn.execute(
                 """
@@ -874,6 +1204,11 @@ class ProgramEligibilityDB:
         roe_user_agent: str | None = None,
         roe_ai_disclosure_required: bool | None = None,
         roe_no_oos_redirects: bool | None = None,
+        # Optional Schema v3 Formal ROI fields
+        formal_roi_profile: str | None = None,
+        formal_roi_score: float | None = None,
+        formal_languages: Sequence[str] | None = None,
+        preferred_provers: Sequence[str] | None = None,
     ) -> ProgramEligibilityRecord:
         norm_handle = handle.strip().lower()
         norm_status = status.strip().upper()
@@ -976,9 +1311,56 @@ class ProgramEligibilityDB:
         eff_roe_ai = bool(roe_ai_disclosure_required) if roe_ai_disclosure_required is not None else False
         eff_roe_no_redir = bool(roe_no_oos_redirects) if roe_no_oos_redirects is not None else True
 
+        eff_platform = platform.strip().lower() or "hackerone"
+        classified_roi = classify_formal_roi_profile(
+            handle=norm_handle,
+            policy_text=f"{scope_summary} {notes}".strip(),
+            scope_domains=eff_in_assets,
+            in_scope_repos=eff_in_repos,
+            repo_languages=tuple(formal_languages or ()),
+            platform=eff_platform,
+        )
+        raw_roi_profile = str(formal_roi_profile or "").strip().lower()
+        has_new_scope_signals = bool(eff_in_repos or eff_in_assets or scope_summary.strip() or notes.strip())
+        if not raw_roi_profile or (
+            raw_roi_profile == "web_crud"
+            and has_new_scope_signals
+            and classified_roi["formal_roi_profile"] != "web_crud"
+        ):
+            eff_roi_profile = classified_roi["formal_roi_profile"]
+            eff_roi_score = (
+                float(formal_roi_score)
+                if formal_roi_score is not None
+                else float(classified_roi["formal_roi_score"])
+            )
+            eff_roi_langs = (
+                tuple(str(x).strip().lower() for x in formal_languages if str(x or "").strip())
+                if formal_languages is not None
+                else tuple(classified_roi["formal_languages"])
+            )
+            eff_roi_provers = (
+                tuple(str(x).strip().lower() for x in preferred_provers if str(x or "").strip())
+                if preferred_provers is not None
+                else tuple(classified_roi["preferred_provers"])
+            )
+        else:
+            eff_roi_profile = raw_roi_profile if raw_roi_profile in FORMAL_ROI_PROFILES else classified_roi["formal_roi_profile"]
+            prof_spec = FORMAL_ROI_PROFILES.get(eff_roi_profile, FORMAL_ROI_PROFILES["web_crud"])
+            eff_roi_score = float(formal_roi_score) if formal_roi_score is not None else float(prof_spec["score"])
+            eff_roi_langs = (
+                tuple(str(x).strip().lower() for x in formal_languages if str(x or "").strip())
+                if formal_languages is not None
+                else tuple(classified_roi["formal_languages"])
+            )
+            eff_roi_provers = (
+                tuple(str(x).strip().lower() for x in preferred_provers if str(x or "").strip())
+                if preferred_provers is not None
+                else tuple(prof_spec["provers"])
+            )
+
         rec = ProgramEligibilityRecord(
             handle=norm_handle,
-            platform=platform.strip().lower() or "hackerone",
+            platform=eff_platform,
             status=norm_status,
             signal_required=signal_required,
             bounty_min_usd=bounty_min_usd,
@@ -1018,6 +1400,10 @@ class ProgramEligibilityDB:
             roe_user_agent=eff_roe_ua,
             roe_ai_disclosure_required=eff_roe_ai,
             roe_no_oos_redirects=eff_roe_no_redir,
+            formal_roi_profile=eff_roi_profile,
+            formal_roi_score=eff_roi_score,
+            formal_languages=eff_roi_langs,
+            preferred_provers=eff_roi_provers,
         )
 
         with contextlib.closing(self._connect()) as conn, conn:
@@ -1036,12 +1422,15 @@ class ProgramEligibilityDB:
                     in_scope_assets_json, in_scope_repos_json, out_of_scope_assets_json,
                     scope_asset_types_json, roe_automation_tier, roe_automated_prohibited,
                     roe_max_rps, roe_required_headers_json, roe_user_agent,
-                    roe_ai_disclosure_required, roe_no_oos_redirects
+                    roe_ai_disclosure_required, roe_no_oos_redirects,
+                    formal_roi_profile, formal_roi_score, formal_languages_json,
+                    preferred_provers_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?
                 )
                 ON CONFLICT(handle) DO UPDATE SET
                     platform=excluded.platform,
@@ -1083,7 +1472,11 @@ class ProgramEligibilityDB:
                     roe_required_headers_json=CASE WHEN excluded.roe_required_headers_json != '[]' THEN excluded.roe_required_headers_json ELSE program_eligibility.roe_required_headers_json END,
                     roe_user_agent=CASE WHEN excluded.roe_user_agent != '' THEN excluded.roe_user_agent ELSE program_eligibility.roe_user_agent END,
                     roe_ai_disclosure_required=excluded.roe_ai_disclosure_required,
-                    roe_no_oos_redirects=excluded.roe_no_oos_redirects;
+                    roe_no_oos_redirects=excluded.roe_no_oos_redirects,
+                    formal_roi_profile=CASE WHEN excluded.formal_roi_profile != 'web_crud' THEN excluded.formal_roi_profile ELSE program_eligibility.formal_roi_profile END,
+                    formal_roi_score=CASE WHEN excluded.formal_roi_profile != 'web_crud' THEN excluded.formal_roi_score ELSE program_eligibility.formal_roi_score END,
+                    formal_languages_json=CASE WHEN excluded.formal_languages_json != '[]' THEN excluded.formal_languages_json ELSE program_eligibility.formal_languages_json END,
+                    preferred_provers_json=CASE WHEN excluded.preferred_provers_json != '[]' THEN excluded.preferred_provers_json ELSE program_eligibility.preferred_provers_json END;
                 """,
                 (
                     rec.handle,
@@ -1127,9 +1520,62 @@ class ProgramEligibilityDB:
                     rec.roe_user_agent,
                     1 if rec.roe_ai_disclosure_required else 0,
                     1 if rec.roe_no_oos_redirects else 0,
+                    rec.formal_roi_profile,
+                    rec.formal_roi_score,
+                    json.dumps(list(rec.formal_languages)),
+                    json.dumps(list(rec.preferred_provers)),
                 ),
             )
         return rec
+
+    def _backfill_formal_roi_profiles(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        rows = conn.execute(
+            """
+            SELECT handle, platform, scope_summary, notes,
+                   in_scope_assets_json, in_scope_repos_json, formal_languages_json
+            FROM program_eligibility
+            """
+        ).fetchall()
+        by_profile: dict[str, int] = {}
+        updated = 0
+        for row in rows:
+            handle = str(row["handle"] or "").strip().lower()
+            platform = str(row["platform"] or "hackerone").strip().lower()
+            policy_text = f"{row['scope_summary'] or ''} {row['notes'] or ''}".strip()
+            scope_domains = _json_load_list(row["in_scope_assets_json"])
+            in_scope_repos = _json_load_list(row["in_scope_repos_json"])
+            existing_langs = _json_load_list(row["formal_languages_json"])
+            classified = classify_formal_roi_profile(
+                handle=handle,
+                policy_text=policy_text,
+                scope_domains=scope_domains,
+                in_scope_repos=in_scope_repos,
+                repo_languages=existing_langs,
+                platform=platform,
+            )
+            prof = classified["formal_roi_profile"]
+            score = float(classified["formal_roi_score"])
+            langs_json = json.dumps(classified["formal_languages"])
+            provers_json = json.dumps(classified["preferred_provers"])
+            conn.execute(
+                """
+                UPDATE program_eligibility
+                SET formal_roi_profile = ?,
+                    formal_roi_score = ?,
+                    formal_languages_json = ?,
+                    preferred_provers_json = ?
+                WHERE handle = ?
+                """,
+                (prof, score, langs_json, provers_json, handle),
+            )
+            by_profile[prof] = by_profile.get(prof, 0) + 1
+            updated += 1
+        return {"updated": updated, "by_profile": by_profile}
+
+    def refresh_formal_roi_profiles(self) -> dict[str, Any]:
+        """Backfills Schema v3 formal verification ROI profiles for all rows in `program_eligibility`."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            return self._backfill_formal_roi_profiles(conn)
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ProgramEligibilityRecord:
@@ -1176,6 +1622,10 @@ class ProgramEligibilityDB:
             roe_user_agent=str(row["roe_user_agent"] or "") if "roe_user_agent" in keys else "",
             roe_ai_disclosure_required=bool(row["roe_ai_disclosure_required"]) if "roe_ai_disclosure_required" in keys else False,
             roe_no_oos_redirects=bool(row["roe_no_oos_redirects"]) if "roe_no_oos_redirects" in keys else True,
+            formal_roi_profile=str(row["formal_roi_profile"] or "web_crud") if "formal_roi_profile" in keys else "web_crud",
+            formal_roi_score=float(row["formal_roi_score"] if row["formal_roi_score"] is not None else 0.15) if "formal_roi_score" in keys else 0.15,
+            formal_languages=_json_load_list(row["formal_languages_json"]) if "formal_languages_json" in keys else (),
+            preferred_provers=_json_load_list(row["preferred_provers_json"]) if "preferred_provers_json" in keys else (),
         )
 
     def get(self, handle: str) -> ProgramEligibilityRecord | None:

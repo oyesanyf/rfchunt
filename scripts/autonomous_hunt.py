@@ -2207,6 +2207,93 @@ def _extract_candidate_engines(item: Mapping[str, Any]) -> list[str]:
     return engines
 
 
+def _resolve_target_formal_roi_metadata(
+    program: str,
+    *,
+    repo_slug: str = "",
+    target_dir: Path | None = None,
+    eligibility_db: ProgramEligibilityDB | None = None,
+    eligibility_db_path: str | None = None,
+    ranked_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Resolves formal-methods ROI routing metadata (`formal_roi_profile`, `formal_roi_score`,
+    `preferred_provers`, `skip_heavy_provers`) via ranked selector cache, `ProgramEligibilityDB`,
+    or deterministic `classify_formal_roi_profile(...)` fallback.
+    """
+    from engine.program_eligibility_db import (
+        FORMAL_ROI_PROFILES,
+        classify_formal_roi_profile,
+        resolve_eligibility_db_path,
+    )
+
+    prog_low = str(program or "generic").strip().lower()
+    if ranked_by_handle and prog_low in ranked_by_handle:
+        row = ranked_by_handle[prog_low]
+        prof = str(row.get("formal_roi_profile") or "").strip().lower()
+        if prof:
+            spec = FORMAL_ROI_PROFILES.get(prof, FORMAL_ROI_PROFILES["web_crud"])
+            return {
+                "formal_roi_profile": prof,
+                "formal_roi_score": float(row.get("formal_roi_score") if row.get("formal_roi_score") is not None else spec["score"]),
+                "preferred_provers": list(row.get("preferred_provers") or spec["provers"]),
+                "skip_heavy_provers": bool(row.get("skip_heavy_provers", spec["skip_heavy_provers"])),
+            }
+
+    db_obj = eligibility_db
+    if db_obj is None:
+        try:
+            cand_p = resolve_eligibility_db_path(eligibility_db_path)
+            if cand_p.is_file():
+                db_obj = ProgramEligibilityDB(db_path=cand_p)
+        except (OSError, ValueError):
+            db_obj = None
+
+    if db_obj is not None and prog_low and prog_low != "generic":
+        try:
+            rec = db_obj.get(prog_low)
+        except (OSError, ValueError):
+            rec = None
+        if rec is not None:
+            prof = str(getattr(rec, "formal_roi_profile", "") or "").strip().lower()
+            provers = list(getattr(rec, "preferred_provers", ()) or ())
+            if prof and (prof != "web_crud" or provers):
+                spec = FORMAL_ROI_PROFILES.get(prof, FORMAL_ROI_PROFILES["web_crud"])
+                return {
+                    "formal_roi_profile": prof,
+                    "formal_roi_score": float(getattr(rec, "formal_roi_score", spec["score"])),
+                    "preferred_provers": provers or list(spec["provers"]),
+                    "skip_heavy_provers": bool(spec["skip_heavy_provers"]),
+                }
+            classified = classify_formal_roi_profile(
+                handle=rec.handle,
+                policy_text=f"{rec.scope_summary} {rec.notes}".strip(),
+                scope_domains=rec.in_scope_assets,
+                in_scope_repos=rec.in_scope_repos,
+                repo_languages=getattr(rec, "formal_languages", ()) or (),
+                platform=rec.platform,
+            )
+            return {
+                "formal_roi_profile": str(classified["formal_roi_profile"]),
+                "formal_roi_score": float(classified["formal_roi_score"]),
+                "preferred_provers": list(classified["preferred_provers"]),
+                "skip_heavy_provers": bool(classified["skip_heavy_provers"]),
+            }
+
+    in_repos = [f"https://github.com/{repo_slug}"] if repo_slug else ()
+    classified_fb = classify_formal_roi_profile(
+        handle=prog_low,
+        policy_text=(target_dir.name if target_dir is not None else ""),
+        in_scope_repos=in_repos,
+    )
+    return {
+        "formal_roi_profile": str(classified_fb["formal_roi_profile"]),
+        "formal_roi_score": float(classified_fb["formal_roi_score"]),
+        "preferred_provers": list(classified_fb["preferred_provers"]),
+        "skip_heavy_provers": bool(classified_fb["skip_heavy_provers"]),
+    }
+
+
 def _run_stage3_poe_escalation(
     target_out_dir: Path,
     *,
@@ -2216,6 +2303,7 @@ def _run_stage3_poe_escalation(
     time_budget_sec: float | None = None,
     fresh_changed_files: Sequence[str] = (),
     pause_sentinel: Path | str | None = None,
+    formal_roi: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bounded offline-safe PoE escalation for HIGH/CRITICAL corroborated static leads."""
     if max_candidates is not None:
@@ -2412,8 +2500,21 @@ def _run_stage3_poe_escalation(
             )
             if accepts_pause and eff_pause_sentinel is not None:
                 poe_kwargs["pause_sentinel"] = eff_pause_sentinel
+            if formal_roi:
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                for rk in ("formal_roi_profile", "preferred_provers", "skip_heavy_provers"):
+                    if rk in formal_roi and (rk in sig.parameters or has_varkw):
+                        poe_kwargs[rk] = formal_roi[rk]
+                if "formal_roi" in sig.parameters or has_varkw:
+                    poe_kwargs["formal_roi"] = dict(formal_roi)
         except (TypeError, ValueError):
             pass
+
+        if formal_roi:
+            for cand in candidates:
+                for rk in ("formal_roi_profile", "formal_roi_score", "preferred_provers", "skip_heavy_provers"):
+                    if rk in formal_roi and rk not in cand:
+                        cand[rk] = formal_roi[rk]
 
         prev_out_env = os.environ.get("RFCHUNT_OUT_DIR")
         prev_pause_env = os.environ.get("RFCHUNT_PAUSE_SENTINEL")
@@ -3387,6 +3488,65 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
     ctx["email_sync_summary"] = email_sync_summary
     ctx["ml_program_selection"] = ml_program_selection
     ctx["watchlist_path"] = watchlist_path
+
+    ranked_roi_by_handle: dict[str, Mapping[str, Any]] = {}
+    for rp in ml_program_selection.get("ranked_programs") or []:
+        if isinstance(rp, Mapping) and rp.get("handle"):
+            ranked_roi_by_handle[str(rp["handle"]).strip().lower()] = rp
+    ctx["ranked_roi_by_handle"] = ranked_roi_by_handle
+
+    roi_elig_db: ProgramEligibilityDB | None = None
+    try:
+        from engine.program_eligibility_db import resolve_eligibility_db_path as _res_elig_p
+
+        _cand_elig_p = _res_elig_p(args.eligibility_db)
+        if _cand_elig_p.is_file():
+            roi_elig_db = ProgramEligibilityDB(db_path=_cand_elig_p)
+    except (OSError, ValueError):
+        roi_elig_db = None
+
+    queued_targets: list[dict[str, Any]] = []
+    for prog, tp in targets_to_audit:
+        slug_val = target_repo_slug_by_path.get(str(tp.resolve()), "")
+        roi_meta = _resolve_target_formal_roi_metadata(
+            prog,
+            repo_slug=slug_val,
+            target_dir=tp,
+            eligibility_db=roi_elig_db,
+            eligibility_db_path=args.eligibility_db,
+            ranked_by_handle=ranked_roi_by_handle,
+        )
+        queued_targets.append(
+            {
+                "kind": "ready",
+                "program": prog,
+                "target": str(tp),
+                "repo_slug": slug_val,
+                **roi_meta,
+            }
+        )
+    for p_item in ctx.get("pending_clone_items") or []:
+        if not isinstance(p_item, dict):
+            continue
+        p_prog = str(p_item.get("program") or "generic")
+        p_repo = str(p_item.get("repo") or "")
+        roi_meta = _resolve_target_formal_roi_metadata(
+            p_prog,
+            repo_slug=p_repo,
+            eligibility_db=roi_elig_db,
+            eligibility_db_path=args.eligibility_db,
+            ranked_by_handle=ranked_roi_by_handle,
+        )
+        p_item.update(roi_meta)
+        queued_targets.append(
+            {
+                "kind": "pending_clone",
+                "program": p_prog,
+                "repo": p_repo,
+                **roi_meta,
+            }
+        )
+    ctx["queued_targets"] = queued_targets
     _prog_on = str(env.get("RFCHUNT_PROGRESS_LOG") or "").strip() == "1"
     if _prog_on:
         selected_labels = [f"{p}:{target_repo_slug_by_path.get(str(tp.resolve()), tp.name)}" for p, tp in targets_to_audit]
@@ -3495,6 +3655,13 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             }
 
         repo_slug_hint = repo_slug_override or target_repo_slug_by_path.get(str(target_dir.resolve()), "")
+        roi_meta = _resolve_target_formal_roi_metadata(
+            prog,
+            repo_slug=repo_slug_hint,
+            target_dir=target_dir,
+            eligibility_db_path=args.eligibility_db,
+            ranked_by_handle=ctx.get("ranked_roi_by_handle"),
+        )
         cur_sha = ""
         cur_digest = ""
         if dedup_db is not None and not bool(getattr(args, "force_rescan", False)):
@@ -3746,18 +3913,30 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "ensemble_audit_status": ens_res["status"] if ens_res else "skipped",
             "output_dir": str(t_out),
             "swarm_parallel": swarm_enabled,
+            "formal_roi_profile": roi_meta["formal_roi_profile"],
+            "formal_roi_score": roi_meta["formal_roi_score"],
+            "preferred_provers": list(roi_meta["preferred_provers"]),
+            "skip_heavy_provers": bool(roi_meta["skip_heavy_provers"]),
+            "signal_shield_suppressed_fp": 0,
+            "formal_handoff_promoted": 0,
         }
 
         # Stage 3.25: Bounded Fast Behavioral PoE Escalation (offline-safe, non-destructive)
         # Promotes corroborated static HIGH/CRITICAL production-code leads to PROVEN_RUNTIME
         # when genuinely reproducible so Stage 3.5 / 3.6 can draft them under strict R3 HITL gates.
         if not args.dry_run and not args.embedded and not bool(getattr(args, "no_poe_escalation", False)):
-            t_res["poe_escalation"] = _run_stage3_poe_escalation(
+            poe_esc = _run_stage3_poe_escalation(
                 t_out,
                 target_dir=target_dir,
                 env=env,
                 fresh_changed_files=target_changed_files,
                 pause_sentinel=(ctx.get("pause_sentinel") or (out_root / ".pause_scheduled_hunt")),
+                formal_roi=roi_meta,
+            )
+            t_res["poe_escalation"] = poe_esc
+            t_res["signal_shield_suppressed_fp"] = int(poe_esc.get("signal_shield_suppressed_fp") or 0)
+            t_res["formal_handoff_promoted"] = int(
+                poe_esc.get("formal_handoff_promoted") or poe_esc.get("handoff_promoted_count") or 0
             )
 
         # Stage 3.5: Auto-Port verified findings into QA-checked, secret/PHI-redacted HackerOne drafts
@@ -3768,6 +3947,13 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         if not args.dry_run:
             verified_findings = extract_verified_findings_from_cycle(t_out)
             verified_count = len(verified_findings)
+            handoff_vf_count = sum(
+                1
+                for vf in verified_findings
+                if isinstance(vf, Mapping) and (vf.get("formal_handoff_proof") or vf.get("patch_delta_certified"))
+            )
+            if handoff_vf_count > t_res["formal_handoff_promoted"]:
+                t_res["formal_handoff_promoted"] = handoff_vf_count
             if verified_findings:
                 porter = HackerOnePorter(
                     output_dir=str(t_out / "hackerone_drafts"),
@@ -3786,6 +3972,9 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     enforce_eligibility=(not args.allow_blocked and prog != "generic"),
                 )
                 ported_count = int(port_res.get("eligible_drafts_count") or 0)
+                port_shield_cnt = int(port_res.get("signal_shield_suppressed_count") or 0)
+                if port_shield_cnt > t_res["signal_shield_suppressed_fp"]:
+                    t_res["signal_shield_suppressed_fp"] = port_shield_cnt
                 duplicates_skipped_in_port = sum(
                     1
                     for rj in (port_res.get("rejected") or [])
@@ -3811,6 +4000,9 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                         dry_run=False,
                         require_taint_and_runtime_poc=True,
                     )
+                    ld_shield_cnt = int(ld_res.get("signal_shield_suppressed_count") or 0)
+                    if ld_shield_cnt > t_res["signal_shield_suppressed_fp"]:
+                        t_res["signal_shield_suppressed_fp"] = ld_shield_cnt
                     t_res["local_triage_drafts_created"] = int(ld_res.get("created_count") or 0)
                     t_res["local_triage_drafts_total"] = int(ld_res.get("total_local_drafts") or 0)
                     t_res["local_triage_drafts"] = list(ld_res.get("created_drafts") or [])
@@ -3881,6 +4073,13 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "program": prog,
             "target_dir": target_dir,
             "repo_slug": target_repo_slug_by_path.get(str(target_dir.resolve()), ""),
+            **_resolve_target_formal_roi_metadata(
+                prog,
+                repo_slug=target_repo_slug_by_path.get(str(target_dir.resolve()), ""),
+                target_dir=target_dir,
+                eligibility_db_path=args.eligibility_db,
+                ranked_by_handle=ctx.get("ranked_roi_by_handle"),
+            ),
         }
         for prog, target_dir in targets_to_audit
     ] + [
@@ -3889,9 +4088,25 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "program": item["program"],
             "repo": item["repo"],
             "repos_cache": item["repos_cache"],
+            **(
+                {
+                    "formal_roi_profile": item["formal_roi_profile"],
+                    "formal_roi_score": item["formal_roi_score"],
+                    "preferred_provers": list(item.get("preferred_provers") or []),
+                    "skip_heavy_provers": bool(item.get("skip_heavy_provers", True)),
+                }
+                if "formal_roi_profile" in item
+                else _resolve_target_formal_roi_metadata(
+                    item["program"],
+                    repo_slug=item["repo"],
+                    eligibility_db_path=args.eligibility_db,
+                    ranked_by_handle=ctx.get("ranked_roi_by_handle"),
+                )
+            ),
         }
         for item in pending_clone_items
     ]
+    ctx["work_items"] = work_items
 
     def _prefetch_work_item(idx: int, item: dict[str, Any]) -> dict[str, Any]:
         if item["kind"] == "pending_clone":
@@ -5184,12 +5399,35 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
             pass
     expiring_priv_invites = _find_expiring_private_invites(all_priv_invites_for_summary, within_days=7)
 
+    signal_shield_suppressed_fp_total = sum(
+        int(
+            tr.get("signal_shield_suppressed_fp")
+            or (tr.get("poe_escalation") or {}).get("signal_shield_suppressed_fp")
+            or 0
+        )
+        for tr in per_target_results
+        if isinstance(tr, Mapping)
+    )
+    formal_handoff_promoted_total = sum(
+        int(
+            tr.get("formal_handoff_promoted")
+            or (tr.get("poe_escalation") or {}).get("formal_handoff_promoted")
+            or (tr.get("poe_escalation") or {}).get("handoff_promoted_count")
+            or 0
+        )
+        for tr in per_target_results
+        if isinstance(tr, Mapping)
+    )
+
     summary: dict[str, Any] = {
         "schema": "rfchunt.autonomous_hunt_cycle.v1",
         "cycle_number": cycle_num,
         "started_utc": cycle_started,
         "finished_utc": utc_now_iso(),
         "dry_run": bool(args.dry_run),
+        "signal_shield_suppressed_fp": signal_shield_suppressed_fp_total,
+        "formal_handoff_promoted": formal_handoff_promoted_total,
+        "queued_targets": list(ctx.get("queued_targets") or []),
         "langgraph": {
             "engine": str(state.get("graph_engine") or "langgraph"),
             "nodes_executed": list(state.get("node_events") or []),
@@ -5456,12 +5694,35 @@ def _stage_reclaim_and_defer(ctx: dict[str, Any], state: dict[str, Any]) -> dict
         except Exception as exc:  # noqa: BLE001
             reclaim_summary = {"status": f"defer_reclaim_error:{exc}"}
 
+    signal_shield_suppressed_fp_total = sum(
+        int(
+            tr.get("signal_shield_suppressed_fp")
+            or (tr.get("poe_escalation") or {}).get("signal_shield_suppressed_fp")
+            or 0
+        )
+        for tr in per_target_results
+        if isinstance(tr, Mapping)
+    )
+    formal_handoff_promoted_total = sum(
+        int(
+            tr.get("formal_handoff_promoted")
+            or (tr.get("poe_escalation") or {}).get("formal_handoff_promoted")
+            or (tr.get("poe_escalation") or {}).get("handoff_promoted_count")
+            or 0
+        )
+        for tr in per_target_results
+        if isinstance(tr, Mapping)
+    )
+
     summary: dict[str, Any] = {
         "schema": "rfchunt.autonomous_hunt_cycle.v1",
         "cycle_number": cycle_num,
         "started_utc": cycle_started,
         "finished_utc": utc_now_iso(),
         "dry_run": bool(args.dry_run),
+        "signal_shield_suppressed_fp": signal_shield_suppressed_fp_total,
+        "formal_handoff_promoted": formal_handoff_promoted_total,
+        "queued_targets": list(ctx.get("queued_targets") or []),
         "deferred_memory_pressure": True,
         "pressure_reason": str(state.get("pressure_reason") or "critical_ram_pressure"),
         "langgraph": {
@@ -6119,6 +6380,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if ld_sum.get("enabled", True)
                 else ""
             )
+            shield_fp_n = int(summary.get("signal_shield_suppressed_fp") or 0)
+            handoff_n = int(summary.get("formal_handoff_promoted") or 0)
+            shield_tag = f" | shield_fp={shield_fp_n}" if shield_fp_n > 0 else ""
+            handoff_tag = f" | handoff={handoff_n}" if handoff_n > 0 else ""
             print(
                 f"[RFCHunt] Cycle #{cycle_num}{mode_tag} complete | targets={len(summary['targets_audited'])} "
                 f"| steps_planned={len(summary['steps'])} "
@@ -6130,6 +6395,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{lg_tag}"
                 f"{starv_tag}"
                 f"{ld_tag}"
+                f"{shield_tag}"
+                f"{handoff_tag}"
                 f"{rc_tag}"
                 f"{mem_tag}",
                 flush=True,

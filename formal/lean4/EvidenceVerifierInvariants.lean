@@ -29,6 +29,9 @@ public section
    10. formal_prover_counterexample_never_proven_runtime
    11. formal_prover_counterexample_caps_at_static_invariant
    12. formal_prover_incomplete_or_missing_obligations_stays_unresolved
+   13. synthetic_stub_never_refutes_real_finding
+   14. signal_shield_refutation_iff_grounded_unbounded_clean
+   15. witness_handoff_requires_runtime_replay_for_proven_runtime
 -/
 
 namespace RFCHunt.EvidenceVerifier
@@ -298,5 +301,78 @@ theorem formal_prover_incomplete_or_missing_obligations_stays_unresolved
     rcases hinc with hgt | hp
     · exact absurd hm (Nat.ne_of_gt hgt)
     · exact hp
+
+/-- Input record for formal signal-shield gating on real-code slices. -/
+structure SignalShieldInput where
+  sliceGrounded      : Bool
+  antiCheatClean     : Bool
+  guardDischarged    : Bool
+  isBoundedOnly      : Bool
+  missingObligations : Nat
+  deriving DecidableEq, Repr
+
+/--
+  Canonical fail-closed signal-shield evaluation function.
+  Matches `engine.epistemic_state.evaluate_signal_shield` 1-to-1.
+-/
+def evaluateSignalShield (s : SignalShieldInput) : EpistemicState :=
+  if s.sliceGrounded && s.antiCheatClean && s.guardDischarged && !s.isBoundedOnly && s.missingObligations == 0 then
+    EpistemicState.refuted
+  else
+    EpistemicState.unresolved
+
+/-- Input record for static-to-runtime formal witness handoff gating. -/
+structure WitnessHandoffInput where
+  staticCounterexampleValid : Bool
+  typedWitnessExtracted     : Bool
+  runtimeWitnessReproduced  : Bool
+  preconditionsValid        : Bool
+  deriving DecidableEq, Repr
+
+/--
+  Canonical fail-closed witness-handoff epistemic evaluator.
+  Matches `engine.epistemic_state.evaluate_witness_handoff` 1-to-1.
+-/
+def evaluateWitnessHandoff (w : WitnessHandoffInput) : EpistemicState :=
+  if w.runtimeWitnessReproduced && w.preconditionsValid then
+    EpistemicState.provenRuntime
+  else if w.staticCounterexampleValid && w.preconditionsValid then
+    EpistemicState.provenStaticInvariant
+  else
+    EpistemicState.unresolved
+
+/-- Theorem 13: Un-grounded synthetic stubs NEVER refute a real finding. -/
+theorem synthetic_stub_never_refutes_real_finding
+    (s : SignalShieldInput)
+    (h : s.sliceGrounded = false) :
+    evaluateSignalShield s ≠ EpistemicState.refuted := by
+  simp [evaluateSignalShield, h]
+
+/-- Theorem 14: Signal-shield refutation holds iff the slice is grounded, anti-cheat clean, guard-discharged, unbounded, and has zero missing obligations. -/
+theorem signal_shield_refutation_iff_grounded_unbounded_clean
+    (s : SignalShieldInput) :
+    evaluateSignalShield s = EpistemicState.refuted ↔
+      (s.sliceGrounded = true ∧
+       s.antiCheatClean = true ∧
+       s.guardDischarged = true ∧
+       s.isBoundedOnly = false ∧
+       s.missingObligations = 0) := by
+  unfold evaluateSignalShield
+  cases h1 : s.sliceGrounded <;>
+  cases h2 : s.antiCheatClean <;>
+  cases h3 : s.guardDischarged <;>
+  cases h4 : s.isBoundedOnly <;>
+  simp
+
+/-- Theorem 15: Promoting a formal witness handoff to PROVEN_RUNTIME strictly requires runtime witness reproduction and valid preconditions. -/
+theorem witness_handoff_requires_runtime_replay_for_proven_runtime
+    (w : WitnessHandoffInput)
+    (h : evaluateWitnessHandoff w = EpistemicState.provenRuntime) :
+    w.runtimeWitnessReproduced = true ∧ w.preconditionsValid = true := by
+  unfold evaluateWitnessHandoff at h
+  cases hr : w.runtimeWitnessReproduced <;>
+  cases hp : w.preconditionsValid <;>
+  cases hs : w.staticCounterexampleValid <;>
+  simp_all
 
 end RFCHunt.EvidenceVerifier

@@ -1186,6 +1186,78 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_formal_diff_fuzzer",
+                "description": (
+                    "[Formal-Spec Differential Fuzzer] Generates spec-rejected inputs from formal oracles "
+                    "(Lean 4 strictRfc9112, Z3+AFP JWT/OIDC, F*/HACL* crypto bounds, Dafny/Lean 4 path confinement) "
+                    "and replays them against local targets or loopback endpoints."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["target_path"],
+                    "properties": {
+                        "target_path": {
+                            "type": "string",
+                            "description": "Local repository/file path or loopback URL to fuzz (remote hosts blocked unless authorized=True)",
+                        },
+                        "suite": {
+                            "type": "string",
+                            "default": "all",
+                            "enum": [
+                                "all",
+                                "rfc9112_http_framing",
+                                "jwt_oidc_protocol",
+                                "crypto_hacl_bounds",
+                                "path_uri_normalization",
+                            ],
+                            "description": "Differential oracle suite to execute",
+                        },
+                        "verify_patch_delta": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "If true, certify discrepancies with PatchDeltaReproducerVerifier in an isolated temp workspace",
+                        },
+                        "authorized": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Must be true to allow non-loopback remote targets",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "run_formal_signal_shield",
+                "description": (
+                    "[Formal Signal Shield] Runs prover-backed false-positive suppression & anti-cheat verification "
+                    "over candidate findings (accepts JSON string or path to JSON file)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["findings_json"],
+                    "properties": {
+                        "findings_json": {
+                            "type": "string",
+                            "description": "JSON string (list or {'findings': [...]}) or path to a JSON file of candidate findings",
+                        },
+                        "repo_root": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Optional repository root path for source slice & guard checks",
+                        },
+                        "run_live_prover": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Whether to invoke live formal provers when cached prover results are absent",
+                        },
+                        "audit_output_path": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Optional file path to write Signal Shield audit telemetry JSON",
+                        },
+                    },
+                },
+            },
+            {
                 "name": "run_stride_threat_model",
                 "description": "[Dynamic Per-Component STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees] Generates component-grounded STRIDE scenarios, MITRE ATT&CK mappings, Zero Trust recommendations, Security Requirements, Attack Trees, SVG/Mermaid diagrams, and 5-section Markdown/HTML/JSON reports.",
                 "inputSchema": {
@@ -4143,6 +4215,40 @@ class TerminatorMCPServer:
                 },
                 target_root=repo_path,
                 tool_name="run_multi_prover_validation",
+            )
+
+        elif name == "run_formal_diff_fuzzer":
+            self._reject_shell_execution(args)
+            target_path = self._parse_strict_str(args, "target_path", None)
+            if target_path is None or "\x00" in target_path:
+                raise ValueError("Invalid or missing 'target_path'.")
+            suite = self._parse_strict_str(args, "suite", "all") or "all"
+            verify_patch_delta = bool(self._parse_strict_bool(args, "verify_patch_delta", False))
+            authorized = bool(self._parse_strict_bool(args, "authorized", False))
+            return _exec_formal_diff_fuzzer(
+                target_path,
+                suite=suite,
+                verify_patch_delta=verify_patch_delta,
+                authorized=authorized,
+            )
+
+        elif name == "run_formal_signal_shield":
+            self._reject_shell_execution(args)
+            findings_json = self._parse_strict_str(args, "findings_json", None)
+            if findings_json is None or "\x00" in findings_json:
+                raise ValueError("Invalid or missing 'findings_json'.")
+            repo_root = self._parse_strict_str(args, "repo_root", "", allow_empty=True) or ""
+            if "\x00" in repo_root:
+                raise ValueError("Invalid repo_root containing NUL byte.")
+            run_live_prover = bool(self._parse_strict_bool(args, "run_live_prover", True))
+            audit_output_path = self._parse_strict_str(args, "audit_output_path", "", allow_empty=True) or ""
+            if "\x00" in audit_output_path:
+                raise ValueError("Invalid audit_output_path containing NUL byte.")
+            return _exec_formal_signal_shield(
+                findings_json,
+                repo_root=repo_root,
+                run_live_prover=run_live_prover,
+                audit_output_path=audit_output_path,
             )
 
         elif name == "run_stride_threat_model":
@@ -9585,6 +9691,101 @@ class MCPHttpServer:
             except Exception:
                 pass
             self._httpd = None
+
+
+def _parse_findings_json_input(findings_json: str) -> List[Dict[str, Any]]:
+    raw = str(findings_json or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("findings_json must be a non-empty JSON string or file path.")
+    parsed: Any
+    is_file = False
+    if not raw.lstrip().startswith(("{", "[")):
+        try:
+            cand = Path(raw)
+            if cand.is_file():
+                is_file = True
+                parsed = json.loads(cand.read_text(encoding="utf-8"))
+        except OSError:
+            is_file = False
+    if not is_file:
+        parsed = json.loads(raw)
+    if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
+        return [dict(x) for x in parsed["findings"] if isinstance(x, dict)]
+    if isinstance(parsed, list):
+        return [dict(x) for x in parsed if isinstance(x, dict)]
+    if isinstance(parsed, dict):
+        return [dict(parsed)]
+    raise ValueError("findings_json must decode to a list of finding dicts or {'findings': [...]}.")
+
+
+def _exec_formal_diff_fuzzer(
+    target_path: str,
+    *,
+    suite: str = "all",
+    verify_patch_delta: bool = False,
+    authorized: bool = False,
+) -> Dict[str, Any]:
+    from engine.formal_diff_fuzzer import run_formal_diff_fuzzer as _engine_run_diff_fuzzer
+
+    with _suppress_stdout_to_stderr():
+        report = _engine_run_diff_fuzzer(
+            target_path,
+            suite=suite,
+            verify_patch_delta=bool(verify_patch_delta),
+            authorized=bool(authorized),
+        )
+    return report.to_dict()
+
+
+def _exec_formal_signal_shield(
+    findings_json: str,
+    *,
+    repo_root: str = "",
+    run_live_prover: bool = True,
+    audit_output_path: str = "",
+) -> Dict[str, Any]:
+    from engine.formal_signal_shield import run_signal_shield_batch
+
+    findings = _parse_findings_json_input(findings_json)
+    with _suppress_stdout_to_stderr():
+        return run_signal_shield_batch(
+            findings,
+            repo_root=repo_root or None,
+            audit_output_path=audit_output_path or None,
+            run_live_prover=bool(run_live_prover),
+        )
+
+
+def run_formal_diff_fuzzer(
+    target_path: str,
+    suite: str = "all",
+    verify_patch_delta: bool = False,
+    authorized: bool = False,
+) -> str:
+    """MCP tool entrypoint for Differential Fuzzing From Formal Specs."""
+    payload = _exec_formal_diff_fuzzer(
+        target_path,
+        suite=suite,
+        verify_patch_delta=verify_patch_delta,
+        authorized=authorized,
+    )
+    return json.dumps(payload, indent=2, default=str)
+
+
+def run_formal_signal_shield(
+    findings_json: str,
+    repo_root: str = "",
+    run_live_prover: bool = True,
+    audit_output_path: str = "",
+) -> str:
+    """MCP tool entrypoint for Formal Signal Shield batch verification."""
+    payload = _exec_formal_signal_shield(
+        findings_json,
+        repo_root=repo_root,
+        run_live_prover=run_live_prover,
+        audit_output_path=audit_output_path,
+    )
+    return json.dumps(payload, indent=2, default=str)
 
 
 def main(argv: Optional[List[str]] = None) -> None:

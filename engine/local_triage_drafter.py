@@ -388,7 +388,11 @@ def extract_local_triage_candidates(
                 continue
             if bool(item.get("non_production_noise", False)):
                 continue
-            if bool(item.get("false_positive", False)) or str(item.get("epistemic_status") or "").strip().upper() == "REFUTED":
+            if (
+                bool(item.get("false_positive", False))
+                or bool(item.get("formal_signal_shield_refuted", False))
+                or str(item.get("epistemic_status") or "").strip().upper() == "REFUTED"
+            ):
                 continue
             tm = item.get("threat_model")
             if isinstance(tm, Mapping) and tm.get("passed") is False:
@@ -500,6 +504,14 @@ def extract_local_triage_candidates(
                     "sink_expression": r3_res["sink_expression"],
                     "has_reproduced_runtime_poc": r3_res["has_reproduced_runtime_poc"],
                     "r3_gate": r3_res,
+                    "finding_id": str(item.get("finding_id") or item.get("id") or ""),
+                    "epistemic_status": str(item.get("epistemic_status") or "").strip().upper(),
+                    "formal_signal_shield_refuted": bool(item.get("formal_signal_shield_refuted", False)),
+                    "formal_signal_shield": item.get("formal_signal_shield") if isinstance(item.get("formal_signal_shield"), Mapping) else None,
+                    "formal_handoff_proof": item.get("formal_handoff_proof") if isinstance(item.get("formal_handoff_proof"), Mapping) else None,
+                    "patch_delta_certified": bool(item.get("patch_delta_certified", False)),
+                    "verification_backend": str(item.get("verification_backend") or ""),
+                    "spec_origin": str(item.get("spec_origin") or item.get("formal_spec_suite") or ""),
                 }
             )
 
@@ -590,6 +602,35 @@ def _render_draft_markdown(
             ]
         )
 
+    handoff = cand.get("formal_handoff_proof") if isinstance(cand.get("formal_handoff_proof"), Mapping) else {}
+    patch_certified = bool(cand.get("patch_delta_certified", False))
+    if handoff or patch_certified:
+        h_prover = str(handoff.get("source_prover") or handoff.get("prover") or "").strip()
+        h_spec = str(handoff.get("spec_origin") or handoff.get("suite") or cand.get("spec_origin") or "").strip()
+        h_hash = str(handoff.get("witness_hash") or handoff.get("seed_hash") or "").strip()
+        h_exec = str(handoff.get("runtime_executor") or handoff.get("executor") or cand.get("verification_backend") or "runtime_poe_replay").strip()
+        h_confirmed = handoff.get("runtime_confirmed")
+        if h_confirmed is None:
+            h_confirmed = bool(cand.get("has_reproduced_runtime_poc") or str(cand.get("epistemic_status") or "").upper() == "PROVEN_RUNTIME")
+        lines.extend(
+            [
+                "## Formal Proof & Runtime Handoff Evidence",
+                "",
+            ]
+        )
+        if h_prover and h_spec:
+            lines.append(f"- **Source Prover / Spec Origin**: `{h_prover}` (`{h_spec}`)")
+        elif h_prover:
+            lines.append(f"- **Source Prover**: `{h_prover}`")
+        elif h_spec:
+            lines.append(f"- **Spec Origin**: `{h_spec}`")
+        if h_hash:
+            lines.append(f"- **Witness Hash**: `{h_hash}`")
+        lines.append(f"- **Runtime Replay Executor**: `{h_exec}` (confirmed=`{bool(h_confirmed)}`)")
+        if patch_certified:
+            lines.append("- **Patch-Delta Certification**: `Fail-Before-Fix / Pass-After-Fix: CERTIFIED`")
+        lines.append("")
+
     lines.extend(
         [
             "## Manual Verification & Signal-Protection Checklist",
@@ -643,6 +684,61 @@ def _write_index_markdown(local_drafts_dir: Path, manifest: Mapping[str, Any]) -
     return index_path
 
 
+def _build_prevented_record(item: Mapping[str, Any]) -> dict[str, Any]:
+    shield_refuted = bool(item.get("formal_signal_shield_refuted", False))
+    shield_meta = item.get("formal_signal_shield") if isinstance(item.get("formal_signal_shield"), Mapping) else {}
+    rule_id = _extract_primary_rule_id(item) if "member_findings" in item or "rule_id" in item else str(item.get("rule_id") or "")
+    finding_id = str(item.get("finding_id") or item.get("id") or rule_id or item.get("file_path") or "finding").strip()
+    prover = str(shield_meta.get("prover") or item.get("prover") or "").strip()
+    reason = str(
+        shield_meta.get("reason")
+        or ("informative_prevented_formal_signal_shield" if shield_refuted else "epistemic_refuted")
+    ).strip()
+    return {
+        "finding_id": finding_id,
+        "rule_id": str(rule_id or ""),
+        "prover": prover,
+        "reason": reason,
+        "proof_digest": str(shield_meta.get("proof_digest") or "").strip(),
+        "formal_signal_shield_refuted": shield_refuted,
+        "epistemic_status": "REFUTED",
+    }
+
+
+def _collect_prevented_findings(target_out_dir: Path) -> list[dict[str, Any]]:
+    """Collects REFUTED / Formal Signal Shield suppressed findings across scan outputs for telemetry."""
+    if not target_out_dir.is_dir():
+        return []
+    prevented: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for json_path in sorted(target_out_dir.rglob("*.json")):
+        if json_path.name in ("summary.json", "latest_summary.json", "submission_ledger.json", "fresh_hunt_queue.json"):
+            continue
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        for key in ("clusters", "findings", "verified_findings", "ready_findings"):
+            arr = data.get(key)
+            if not isinstance(arr, list):
+                continue
+            for item in arr:
+                if not isinstance(item, Mapping):
+                    continue
+                shield_refuted = bool(item.get("formal_signal_shield_refuted", False))
+                ep_up = str(item.get("epistemic_status") or "").strip().upper()
+                if not (shield_refuted or ep_up == "REFUTED"):
+                    continue
+                rec = _build_prevented_record(item)
+                dk = f"{rec['finding_id'].lower()}|{rec['rule_id'].lower()}|{rec['reason'].lower()}"
+                if dk not in seen_keys:
+                    seen_keys.add(dk)
+                    prevented.append(rec)
+    return prevented
+
+
 def generate_local_triage_drafts(
     target_out_dir: Path,
     *,
@@ -665,6 +761,11 @@ def generate_local_triage_drafts(
         max_candidates=max_drafts_per_target,
         require_taint_and_runtime_poc=require_taint_and_runtime_poc,
     )
+    informative_prevented: list[dict[str, Any]] = _collect_prevented_findings(target_out_dir)
+    seen_prev_keys = {
+        f"{p['finding_id'].lower()}|{p['rule_id'].lower()}|{p['reason'].lower()}"
+        for p in informative_prevented
+    }
     manifest_path = local_drafts_dir / "local_drafts_manifest.json"
     manifest = _load_manifest(manifest_path) if manifest_path.is_file() else {
         "schema": "rfchunt.local_triage_drafts.v1",
@@ -681,6 +782,16 @@ def generate_local_triage_drafts(
     skipped_duplicates = 0
 
     for cand in candidates:
+        if bool(cand.get("formal_signal_shield_refuted", False)) or (
+            str(cand.get("epistemic_status") or "").strip().upper() == "REFUTED"
+        ):
+            prev_rec = _build_prevented_record(cand)
+            dk = f"{prev_rec['finding_id'].lower()}|{prev_rec['rule_id'].lower()}|{prev_rec['reason'].lower()}"
+            if dk not in seen_prev_keys:
+                seen_prev_keys.add(dk)
+                informative_prevented.append(prev_rec)
+            continue
+
         fp_seed = (
             f"{prog_clean}|{repo_clean.lower()}|{cand['file_path'].lower()}|"
             f"{cand['line']}|{cand['cwe'].upper()}|{cand['rule_id'].lower()}"
@@ -737,12 +848,18 @@ def generate_local_triage_drafts(
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         _write_index_markdown(local_drafts_dir, manifest)
 
+    signal_shield_suppressed_count = sum(
+        1 for p in informative_prevented if bool(p.get("formal_signal_shield_refuted"))
+    )
     return {
         "status": "dry_run_planned" if dry_run else ("created" if created else "no_new_candidates"),
         "dry_run": bool(dry_run),
         "candidates_considered": len(candidates),
         "created_count": len(created),
         "skipped_duplicates": skipped_duplicates,
+        "informative_prevented_count": len(informative_prevented),
+        "signal_shield_suppressed_count": signal_shield_suppressed_count,
+        "informative_prevented": informative_prevented,
         "total_local_drafts": len(drafts_map),
         "created_drafts": created,
         "local_drafts_dir": str(local_drafts_dir),

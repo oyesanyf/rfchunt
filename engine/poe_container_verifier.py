@@ -360,6 +360,45 @@ def _classify_finding_kind(finding: Dict[str, Any]) -> str:
     return "generic_invariant"
 
 
+def _extract_formal_seed_vectors(finding: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracts prioritized runtime seed vectors from formal prover counterexamples."""
+    if not isinstance(finding, dict):
+        return {"formal_seed_used": False, "formal_witness_hash": "", "container_vectors": []}
+    raw_seed = finding.get("formal_seed_inputs")
+    if not isinstance(raw_seed, dict):
+        ce = finding.get("counterexample")
+        if isinstance(ce, dict) and isinstance(ce.get("typed_seed"), dict):
+            raw_seed = ce.get("typed_seed")
+        else:
+            cew = finding.get("counterexample_witness")
+            if isinstance(cew, dict) and isinstance(cew.get("typed_seed"), dict):
+                raw_seed = cew.get("typed_seed")
+    if not isinstance(raw_seed, dict) or not raw_seed:
+        return {"formal_seed_used": False, "formal_witness_hash": "", "container_vectors": []}
+    try:
+        from engine.formal_witness_bridge import TypedCounterexampleSeed, build_runtime_handoff_payloads
+
+        seed = TypedCounterexampleSeed.from_dict(raw_seed)
+        if not seed.has_any_seed():
+            return {"formal_seed_used": False, "formal_witness_hash": "", "container_vectors": []}
+        handoff = build_runtime_handoff_payloads(seed, finding=finding)
+        vectors = list(handoff.get("container_vectors") or [])
+        return {
+            "formal_seed_used": bool(vectors),
+            "formal_witness_hash": str(handoff.get("witness_hash") or seed.witness_hash or ""),
+            "container_vectors": vectors,
+            "str_seeds": list(seed.str_seeds),
+            "url_seeds": list(seed.url_seeds),
+            "int_seeds": list(seed.int_seeds),
+            "http_raw_seeds": list(seed.http_raw_seeds),
+            "role_seeds": list(seed.role_seeds),
+            "jwt_seeds": list(seed.jwt_seeds),
+            "param_map": dict(seed.param_map),
+        }
+    except (ImportError, TypeError, ValueError):
+        return {"formal_seed_used": False, "formal_witness_hash": "", "container_vectors": []}
+
+
 _NODE_LOAD_HELPER_JS = (
     "const { pathToFileURL } = require('url');"
     "async function loadTarget(targetFile) {"
@@ -738,6 +777,15 @@ if __name__ == "__main__":
     rel_file = _normalize_relative_file_path(raw_file, repo_path)
     func_hint = str(finding.get("function_name") or finding.get("symbol") or "").strip()
     snippet_hint = str(finding.get("snippet") or "").strip()[:240]
+    seed_meta = _extract_formal_seed_vectors(finding)
+    seed_vectors = list(seed_meta.get("container_vectors") or [])[:12]
+    seed_str_vectors = list(
+        dict.fromkeys(
+            [str(v) for v in (seed_meta.get("url_seeds") or []) + (seed_meta.get("str_seeds") or []) if str(v).strip()]
+        )
+    )[:8]
+    seed_role_vectors = [dict(v) for v in (seed_meta.get("role_seeds") or []) if isinstance(v, dict)][:4]
+    seed_http_vectors = [str(v) for v in (seed_meta.get("http_raw_seeds") or []) if str(v).strip()][:4]
 
     script = f'''#!/usr/bin/env python3
 """Auto-generated non-destructive local-repo POE verification assertion (--network=none)."""
@@ -760,6 +808,10 @@ TARGET_REL = {rel_file!r}
 CHECK_KIND = {check_kind!r}
 FUNC_HINT = {func_hint!r}
 SNIPPET_HINT = {snippet_hint!r}
+FORMAL_SEED_VECTORS = {seed_vectors!r}
+FORMAL_STR_SEEDS = {seed_str_vectors!r}
+FORMAL_ROLE_SEEDS = {seed_role_vectors!r}
+FORMAL_HTTP_SEEDS = {seed_http_vectors!r}
 
 
 def load_module(py_path: Path):
@@ -998,7 +1050,7 @@ def verify_path_confinement(target: Path):
             tested_fn_count = 0
             with tempfile.TemporaryDirectory(prefix="rfchunt_poe_root_") as tmp:
                 root = Path(tmp).resolve()
-                vectors = ["../rfchunt_canary_escape.txt", "../rfchunt_poe_sentinel.txt", "a/../../rfchunt_poe_sentinel.txt", "/etc/passwd"]
+                vectors = list(dict.fromkeys([s for s in FORMAL_STR_SEEDS if isinstance(s, str) and s.strip()] + ["../rfchunt_canary_escape.txt", "../rfchunt_poe_sentinel.txt", "a/../../rfchunt_poe_sentinel.txt", "/etc/passwd"]))
                 for name, fn in inspect.getmembers(mod, inspect.isfunction):
                     if fn.__module__ != mod.__name__:
                         continue
@@ -1063,12 +1115,22 @@ def verify_path_confinement(target: Path):
 
     if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
         node_script = {_NODE_PATH_POE_JS!r}
+        if FORMAL_STR_SEEDS:
+            node_script = node_script.replace(
+                "const vectors = ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt', '/etc/passwd'];",
+                f"const vectors = {{json.dumps(list(dict.fromkeys(FORMAL_STR_SEEDS + ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt', '/etc/passwd'])))}};",
+            )
         nres = _run_node_dynamic_check(node_script, target)
         if isinstance(nres, dict) and "reproduced" in nres:
             return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
 
     if suffix == ".php":
         php_script = {_PHP_PATH_POE_PHP!r}
+        if FORMAL_STR_SEEDS:
+            php_script = php_script.replace(
+                "$vectors = ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt'];",
+                f"$vectors = {{json.dumps(list(dict.fromkeys(FORMAL_STR_SEEDS + ['../rfchunt_poe_sentinel.txt', 'a/../../rfchunt_poe_sentinel.txt'])))}};",
+            )
         pres = _run_php_dynamic_check(php_script, target)
         if isinstance(pres, dict) and "reproduced" in pres:
             return bool(pres["reproduced"]), bool(pres.get("guard_blocked", False)), str(pres.get("evidence") or ""), "dynamic_runtime"
@@ -1222,7 +1284,7 @@ def verify_ssrf_redirect(target: Path):
                 if urllib_mod is not None and orig_urlopen is not None:
                     urllib_mod.urlopen = _blocked_urlopen
 
-                vecs = ["http://169.254.169.254/rfchunt_canary", "https://evil.example@allowed.local", "//evil.example/rfchunt_canary"]
+                vecs = list(dict.fromkeys([s for s in FORMAL_STR_SEEDS if isinstance(s, str) and s.strip()] + ["http://169.254.169.254/rfchunt_canary", "https://evil.example@allowed.local", "//evil.example/rfchunt_canary"]))
                 cands = []
                 if FUNC_HINT:
                     fn = getattr(mod, FUNC_HINT, None)
@@ -1278,6 +1340,11 @@ def verify_ssrf_redirect(target: Path):
 
     if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
         node_script = {_NODE_SSRF_POE_JS!r}
+        if FORMAL_STR_SEEDS:
+            node_script = node_script.replace(
+                "const vecs = ['http://169.254.169.254/rfchunt_canary', 'https://evil.example@allowed.local', '//evil.example/rfchunt_canary'];",
+                f"const vecs = {{json.dumps(list(dict.fromkeys(FORMAL_STR_SEEDS + ['http://169.254.169.254/rfchunt_canary', 'https://evil.example@allowed.local', '//evil.example/rfchunt_canary'])))}};",
+            )
         nres = _run_node_dynamic_check(node_script, target)
         if isinstance(nres, dict) and "reproduced" in nres:
             return bool(nres["reproduced"]), bool(nres.get("guard_blocked", False)), str(nres.get("evidence") or ""), "dynamic_runtime"
@@ -1352,14 +1419,20 @@ def verify_authz_bypass(target: Path):
                 fn = getattr(mod, name, None)
                 if not callable(fn):
                     continue
-                probe = {{"path": "/admin/secret", "method": "GET", "role": "guest", "authz": "deny", "decision": "deny"}}
-                try:
-                    out = fn(probe)
-                except Exception:
-                    return False, True, f"{{name}} rejected denied request with exception.", "dynamic_runtime"
-                if isinstance(out, dict) and (out.get("protected_reached") or out.get("handler_reached") or out.get("status") == 200):
-                    return True, False, f"Denied authz request reached protected handler via {{name}}: {{out!r}}", "dynamic_runtime"
-                return False, True, f"{{name}} blocked denied authz request cleanly: {{out!r}}", "dynamic_runtime"
+                base_probe = {{"path": "/admin/secret", "method": "GET", "role": "guest", "authz": "deny", "decision": "deny"}}
+                probes = [dict(base_probe, **rs) for rs in FORMAL_ROLE_SEEDS if isinstance(rs, dict)] + [base_probe]
+                saw_blocked = False
+                for probe in probes:
+                    try:
+                        out = fn(probe)
+                    except Exception:
+                        saw_blocked = True
+                        continue
+                    if isinstance(out, dict) and (out.get("protected_reached") or out.get("handler_reached") or out.get("status") == 200):
+                        return True, False, f"Denied authz request reached protected handler via {{name}}: {{out!r}}", "dynamic_runtime"
+                    saw_blocked = True
+                if saw_blocked:
+                    return False, True, f"{{name}} blocked denied authz request cleanly.", "dynamic_runtime"
 
     if suffix in (".js", ".cjs", ".mjs", ".ts", ".mts"):
         node_script = {_NODE_AUTHZ_POE_JS!r}
@@ -1374,19 +1447,24 @@ def verify_parser_framing(target: Path):
     if target.suffix.lower() == ".py":
         mod = load_module(target)
         if mod is not None:
-            probe = b"POST / HTTP/1.1\\r\\nHost: poe.local\\r\\nTransfer-Encoding: chunked\\r\\nContent-Length: 5\\r\\n\\r\\n0\\r\\n\\r\\n"
+            probes = [s.encode("utf-8", errors="replace") for s in FORMAL_HTTP_SEEDS if isinstance(s, str) and s.strip()] + [b"POST / HTTP/1.1\\r\\nHost: poe.local\\r\\nTransfer-Encoding: chunked\\r\\nContent-Length: 5\\r\\n\\r\\n0\\r\\n\\r\\n"]
             for name in ([FUNC_HINT] if FUNC_HINT else ["parse_http_request", "parse_http", "parse_request"]):
                 fn = getattr(mod, name, None)
                 if not callable(fn):
                     continue
-                try:
-                    out = fn(probe)
-                except Exception:
-                    return False, True, f"Parser {{name}} strictly rejected conflicting CL+TE probe.", "dynamic_runtime"
-                status = int(out.get("status", out.get("status_code", 200))) if isinstance(out, dict) else int(getattr(out, "status_code", 200))
-                if 200 <= status < 300:
-                    return True, False, f"Parser {{name}} accepted conflicting CL+TE framing probe with status={{status}}.", "dynamic_runtime"
-                return False, True, f"Parser {{name}} rejected conflicting CL+TE framing probe with status={{status}}.", "dynamic_runtime"
+                saw_reject = False
+                for probe in probes:
+                    try:
+                        out = fn(probe)
+                    except Exception:
+                        saw_reject = True
+                        continue
+                    status = int(out.get("status", out.get("status_code", 200))) if isinstance(out, dict) else int(getattr(out, "status_code", 200))
+                    if 200 <= status < 300:
+                        return True, False, f"Parser {{name}} accepted conflicting CL+TE framing probe with status={{status}}.", "dynamic_runtime"
+                    saw_reject = True
+                if saw_reject:
+                    return False, True, f"Parser {{name}} rejected conflicting CL+TE framing probe.", "dynamic_runtime"
     return False, False, f"Parser framing flaw did not reproduce in {{TARGET_REL}}; remains unconfirmed.", "dynamic_runtime"
 
 
@@ -1459,7 +1537,12 @@ def main():
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
-    return "docker_network_none", script, {"check_kind": check_kind, "file_path": rel_file}
+    return "docker_network_none", script, {
+        "check_kind": check_kind,
+        "file_path": rel_file,
+        "formal_seed_used": bool(seed_meta.get("formal_seed_used")),
+        "formal_witness_hash": str(seed_meta.get("formal_witness_hash") or ""),
+    }
 
 
 def parse_poe_container_output(stdout: str) -> Optional[Dict[str, Any]]:

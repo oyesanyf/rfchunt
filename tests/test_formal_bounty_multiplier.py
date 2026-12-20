@@ -1,0 +1,1034 @@
+"""
+Comprehensive Verification Suite for Formal Methods Bounty-Multiplier Upgrades 1-5
+(`tests/test_formal_bounty_multiplier.py`).
+
+Covers:
+  1. Lean 4 Theorems 13-15 <-> Python 1-to-1 epistemic equivalence & oracle allowlists
+  2. Upgrade 1: Formal counterexample -> typed seed -> runtime PoC auto-handoff (poe 2 -> 3)
+  3. Upgrade 2: Real-code slice extraction + live offline provers (Dafny, Verus, Kani, F*, Aeneas) + fail-closed dynamic check
+  4. Upgrade 3: Target-to-Tool ROI DB schema v2->v3 migration, backfill, ML selector bonus, & ladder/escalator gating
+  5. Upgrade 4: Automated Formal Signal Shield (live Dafny suppression, Porter & Triage Drafter blocks, anti-stub/bounded/cheat)
+  6. Upgrade 5: Formal-spec differential fuzzer (all 4 suites, offline remote block, PatchDelta pairing, MCP & CLI)
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+from typing import Any, Dict
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ollama_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RFCHUNT_OLLAMA_LOCK_PATH", str(tmp_path / "ollama_test.lock"))
+
+
+def _docker_image_present(image_name: str) -> bool:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        from engine.host_containment import silent_subprocess_run
+
+        p_info = silent_subprocess_run([docker_bin, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=10)
+        if p_info.returncode != 0:
+            return False
+        p_img = silent_subprocess_run([docker_bin, "image", "inspect", image_name], capture_output=True, text=True, timeout=10)
+        return p_img.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# =============================================================================
+# 1. Foundation: Lean 4 Theorems 13-15 <-> Python 1-to-1 Equivalence
+# =============================================================================
+
+def test_signal_shield_theorems_13_14_exhaustive_equivalence() -> None:
+    from engine.epistemic_state import (
+        INDEPENDENT_ORACLE_KINDS,
+        RUNTIME_PROOF_ORACLE_IDS,
+        EpistemicStatus,
+        evaluate_signal_shield,
+    )
+
+    for oid in (
+        "formal_signal_shield",
+        "formal_witness_runtime_replay",
+        "formal_spec_diff_fuzzer",
+        "real_code_slice_prover",
+    ):
+        assert oid in INDEPENDENT_ORACLE_KINDS
+
+    assert "formal_witness_runtime_replay" in RUNTIME_PROOF_ORACLE_IDS
+    assert "formal_spec_diff_fuzzer" in RUNTIME_PROOF_ORACLE_IDS
+    assert "formal_signal_shield" not in RUNTIME_PROOF_ORACLE_IDS
+    assert "real_code_slice_prover" not in RUNTIME_PROOF_ORACLE_IDS
+    for static_id in ("lean4_kernel", "z3_smt", "kani_bmc", "cbmc_bmc"):
+        assert static_id not in RUNTIME_PROOF_ORACLE_IDS
+
+    # Exhaustive 2^5 = 32 combinations matching Theorems 13 & 14
+    combos = list(itertools.product([False, True], [False, True], [False, True], [False, True], [0, 1]))
+    assert len(combos) == 32
+    for grounded, clean, discharged, bounded, missing in combos:
+        res = evaluate_signal_shield(
+            slice_grounded=grounded,
+            anti_cheat_clean=clean,
+            guard_discharged=discharged,
+            is_bounded_only=bounded,
+            missing_obligations=missing,
+        )
+        expected_refuted = grounded and clean and discharged and (not bounded) and (missing == 0)
+        if not grounded:
+            # Theorem 13: synthetic stub never refutes
+            assert res == EpistemicStatus.UNRESOLVED
+        if expected_refuted:
+            assert res == EpistemicStatus.REFUTED
+        else:
+            assert res == EpistemicStatus.UNRESOLVED
+
+
+def test_witness_handoff_theorem_15_exhaustive_equivalence() -> None:
+    from engine.epistemic_state import EpistemicStatus, evaluate_witness_handoff
+
+    combos = list(itertools.product([False, True], repeat=4))
+    assert len(combos) == 16
+    for static_ok, extracted, rt_repro, pre_ok in combos:
+        res = evaluate_witness_handoff(
+            static_counterexample_valid=static_ok,
+            typed_witness_extracted=extracted,
+            runtime_witness_reproduced=rt_repro,
+            preconditions_valid=pre_ok,
+        )
+        if rt_repro and pre_ok:
+            assert res == EpistemicStatus.PROVEN_RUNTIME
+        elif static_ok and pre_ok:
+            assert res == EpistemicStatus.PROVEN_STATIC_INVARIANT
+        else:
+            assert res == EpistemicStatus.UNRESOLVED
+
+
+# =============================================================================
+# 2. Upgrade 1: Counterexample -> Runtime PoC Auto-Handoff ("The Money Loop")
+# =============================================================================
+
+def test_extract_typed_witness_all_provers_and_handoff_payloads(tmp_path: Path) -> None:
+    from engine.evidence_verifiers import (
+        FastCheckVerifier,
+        RustKaniVerifier,
+        _synthesize_hypothesis_script,
+    )
+    from engine.formal_witness_bridge import (
+        TypedCounterexampleSeed,
+        build_runtime_handoff_payloads,
+        extract_typed_witness,
+        merge_typed_seeds,
+    )
+    from engine.poe_container_verifier import generate_verification_test
+
+    # Kani concrete playback + CBMC trace
+    kani_seed = extract_typed_witness(
+        "kani",
+        stdout="Concrete playback unit test:\nkani::concrete_playback_run(vec![65u8, 66u8, 67u8, 68u8]);\nlen=0x1000 (0x1000)",
+    )
+    assert "41424344" in kani_seed.byte_seeds
+    assert "ABCD" in kani_seed.str_seeds
+    assert 0x1000 in kani_seed.int_seeds
+
+    # Dafny Boogie state assignments
+    dafny_seed = extract_typed_witness(
+        "dafny",
+        stdout='State 0:\nx = -1\nrole = "guest"\nisAdmin = false\npath = "../etc/passwd"\nlen = 2147483648\n',
+    )
+    assert -1 in dafny_seed.int_seeds
+    assert 2147483648 in dafny_seed.int_seeds
+    assert dafny_seed.role_seeds
+    assert "../etc/passwd" in dafny_seed.url_seeds
+
+    # Verus JSON + expand-errors
+    verus_seed = extract_typed_witness(
+        "verus",
+        stdout='{"counterexample": {"offset": 4096, "tenant": "tenant-a"}}',
+    )
+    assert 4096 in verus_seed.int_seeds
+    assert verus_seed.role_seeds
+
+    # F* / Z3 SMT model + raw_witness
+    z3_seed = extract_typed_witness(
+        "fstar",
+        stdout=(
+            '(define-fun idx () Int (- 7))\n'
+            '(define-fun redirect_url () String "https://evil.example/cb")\n'
+            '(define-fun flags () (_ BitVec 16) #x00ff)\n'
+        ),
+        raw_witness={
+            "raw_http": "POST /admin HTTP/1.1\r\nHost: target.local\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "jwt": {"alg": "none", "sub": "admin"},
+        },
+    )
+    assert -7 in z3_seed.int_seeds
+    assert 255 in z3_seed.int_seeds
+    assert "https://evil.example/cb" in z3_seed.url_seeds
+    assert z3_seed.http_raw_seeds
+    assert z3_seed.jwt_seeds
+
+    # Lean 4 / Rocq / Isabelle
+    lean_seed = extract_typed_witness("lean4", stdout="witness=1337\nx := 99\n")
+    assert 1337 in lean_seed.int_seeds and 99 in lean_seed.int_seeds
+
+    merged = merge_typed_seeds([kani_seed, dafny_seed, verus_seed, z3_seed, lean_seed])
+    roundtrip = TypedCounterexampleSeed.from_dict(merged.to_dict())
+    assert roundtrip.witness_hash == merged.witness_hash
+    assert roundtrip.has_any_seed()
+
+    handoff = build_runtime_handoff_payloads(merged, {"url": "https://api.example.test", "function_name": "check_auth"})
+    assert handoff["container_vectors"]
+    assert any(str(ex).startswith("@example(") for ex in handoff["hypothesis_examples"])
+    assert handoff["fast_check_examples"]
+    assert "#[test]" in handoff["rust_test_code"]
+    assert handoff["har_replay_requests"]
+
+    # Hypothesis, FastCheck, ContainerPOEVerifier, RustKaniVerifier integration
+    py_file = tmp_path / "auth.py"
+    py_file.write_text("def check_auth(role, path):\n    return True\n", encoding="utf-8")
+    finding = {
+        "file_path": "auth.py",
+        "function_name": "check_auth",
+        "cwe": "CWE-863",
+        "title": "Authz bypass",
+        "formal_seed_inputs": merged.to_dict(),
+    }
+    hyp_script, _ = _synthesize_hypothesis_script(finding, py_file)
+    assert "@example(" in hyp_script
+    assert "from hypothesis import example" in hyp_script
+
+    fc_harness = FastCheckVerifier.synthesize_harness(finding, tmp_path / "auth.ts")
+    assert "examples:" in fc_harness
+
+    _mode, container_script, gen_meta = generate_verification_test(finding, repo_path=tmp_path)
+    assert gen_meta["formal_seed_used"] is True
+    assert gen_meta["formal_witness_hash"] == merged.witness_hash
+    assert "FORMAL_SEED_VECTORS" in container_script
+
+    rust_playback = RustKaniVerifier.synthesize_cargo_playback_test(kani_seed, {"function_name": "parse_frame"})
+    assert "#[test]" in rust_playback and "parse_frame" in rust_playback
+
+
+def test_end_to_end_formal_counterexample_promotes_poe_2_to_3(tmp_path: Path) -> None:
+    from engine.epistemic_state import EpistemicStatus
+    from engine.fast_poe_escalator import escalate_candidates_fast
+
+    vuln_py = tmp_path / "path_handler.py"
+    vuln_py.write_text(
+        "import os\n\n"
+        "def resolve_user_file(base_dir: str, user_path: str) -> str:\n"
+        "    return os.path.join(base_dir, user_path)\n",
+        encoding="utf-8",
+    )
+
+    candidate: Dict[str, Any] = {
+        "finding_id": "E2E-HANDOFF-1",
+        "rule_id": "SEM-PATH-TRAVERSAL",
+        "title": "Path traversal via unguarded os.path.join",
+        "cwe": "CWE-22",
+        "severity": "HIGH",
+        "file_path": "path_handler.py",
+        "file": "path_handler.py",
+        "line": 4,
+        "function_name": "resolve_user_file",
+        "formal_prover": "dafny",
+        "poe_level": 2,
+        "epistemic_status": EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+    }
+
+    def mock_formal_counterexample(prover_id: str, finding: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+        return {
+            "tool": prover_id,
+            "status": "static_counterexample",
+            "epistemic_status": EpistemicStatus.PROVEN_STATIC_INVARIANT.value,
+            "independent_oracle_id": "dafny_boogie_smt",
+            "counterexample": {
+                "user_path": "../secret_canary.txt",
+                "typed_seed": {
+                    "source_prover": "dafny",
+                    "str_seeds": ["../secret_canary.txt"],
+                    "url_seeds": ["../secret_canary.txt"],
+                    "param_map": {"user_path": "../secret_canary.txt"},
+                },
+            },
+            "evidence": "Dafny counterexample: user_path = '../secret_canary.txt'",
+        }
+
+    report = escalate_candidates_fast(
+        [candidate],
+        repo_path=tmp_path,
+        enable_proof_oracle=False,
+        enable_formal_provers=True,
+        formal_prover_fn=mock_formal_counterexample,
+        enable_poe_sandbox=False,
+        enable_behavioral_reproducer=True,
+        enable_evidence_ladder=False,
+    )
+
+    assert report.promoted_runtime_count >= 1
+    assert candidate["epistemic_status"] == EpistemicStatus.PROVEN_RUNTIME.value
+    assert int(candidate["poe_level"]) >= 3
+    assert candidate.get("independent_oracle_id") == "formal_witness_runtime_replay"
+    assert "formal_witness_runtime_replay" in (candidate.get("independent_oracles") or [])
+    handoff_proof = candidate.get("formal_handoff_proof") or {}
+    assert handoff_proof.get("source_prover") == "dafny"
+    assert handoff_proof.get("witness_hash")
+    assert handoff_proof.get("runtime_executor") == "BehavioralSandboxReproducer"
+
+
+# =============================================================================
+# 3. Upgrade 2: Real-Code Slice Extraction & LIVE Offline Provers (--network=none)
+# =============================================================================
+
+def test_live_dafny_on_real_vulnerable_python_slice(tmp_path: Path) -> None:
+    dafny_exe = REPO_ROOT / "tools" / "dafny" / "dafny.exe"
+    if not dafny_exe.is_file():
+        pytest.skip("tools/dafny/dafny.exe not present")
+
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_prover_suite import extract_and_verify_real_slice
+
+    py_src = tmp_path / "alloc_calc.py"
+    py_src.write_text(
+        "def alloc_size(req: int, header: int) -> int:\n"
+        "    total = req + header\n"
+        "    return total\n",
+        encoding="utf-8",
+    )
+
+    res = extract_and_verify_real_slice(
+        {
+            "file": "alloc_calc.py",
+            "line": 2,
+            "title": "Negative integer overflow in alloc_size",
+            "bug_class": "arithmetic_overflow",
+        },
+        repo_root=tmp_path,
+        prover="dafny",
+    )
+    assert res.slice_grounded is True
+    assert len(res.slice_sha256) == 64
+    assert res.slice_lines == [1, 3]
+    assert res.status == "static_counterexample"
+    assert res.epistemic_status == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+    assert "typed_seed" in res.counterexample
+
+
+def test_live_verus_on_real_vulnerable_rust_slice(tmp_path: Path) -> None:
+    verus_exe = REPO_ROOT / "tools" / "verus" / "verus.exe"
+    if not verus_exe.is_file():
+        pytest.skip("tools/verus/verus.exe not present")
+
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_prover_suite import extract_and_verify_real_slice
+
+    rs_src = tmp_path / "lib.rs"
+    rs_src.write_text(
+        "pub fn sub_len(a: u32, b: u32) -> u32 {\n"
+        "    a - b\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    res = extract_and_verify_real_slice(
+        {
+            "file": "lib.rs",
+            "line": 2,
+            "title": "Integer underflow in sub_len",
+            "bug_class": "arithmetic_overflow",
+        },
+        repo_root=tmp_path,
+        prover="verus",
+    )
+    assert res.slice_grounded is True
+    assert len(res.slice_sha256) == 64
+    assert res.status == "static_counterexample"
+    assert res.epistemic_status == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+    assert "typed_seed" in res.counterexample
+
+
+def test_live_kani_docker_network_none_on_real_rust_slice(tmp_path: Path) -> None:
+    if not _docker_image_present("rfchunt-kani:latest"):
+        pytest.skip("Docker daemon or rfchunt-kani:latest image unavailable")
+
+    from engine.epistemic_state import EpistemicStatus
+    from engine.evidence_verifiers import RustKaniVerifier
+    from engine.host_containment import silent_subprocess_run
+    from engine.real_code_slice_extractor import build_rust_kani_harness, extract_code_slice
+
+    crate_dir = tmp_path / "kani_crate"
+    src_dir = crate_dir / "src"
+    src_dir.mkdir(parents=True)
+
+    rs_file = src_dir / "lib.rs"
+    rs_file.write_text(
+        "pub fn unsafe_add(x: u8) -> u8 {\n"
+        "    x + 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    slice_art = extract_code_slice({"file": "src/lib.rs", "line": 2, "title": "integer overflow"}, repo_root=crate_dir)
+    assert slice_art.slice_grounded is True
+    harness_art = build_rust_kani_harness(slice_art, {"title": "integer overflow"})
+    assert "#[kani::proof]" in harness_art.prover_source
+    assert "pub fn unsafe_add" in harness_art.prover_source
+
+    (crate_dir / "Cargo.toml").write_text(
+        '[package]\nname = "rfchunt_kani_live"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    rs_file.write_text(harness_art.prover_source, encoding="utf-8")
+
+    res = RustKaniVerifier.verify(
+        {"title": "Rust integer overflow", "function_name": "unsafe_add", "proof_source": harness_art.prover_source},
+        repo_path=crate_dir,
+        unwind=4,
+        resources={"docker_daemon": True, "available_ram_gb": 16.0, "free_ram_gb": 16.0, "free_vram_mb": 0.0},
+        subprocess_runner=silent_subprocess_run,
+    )
+    assert res.status == "static_counterexample"
+    assert res.epistemic_status == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+    assert "typed_seed" in res.counterexample
+
+
+def test_live_fstar_docker_network_none_on_real_c_slice(tmp_path: Path) -> None:
+    if not _docker_image_present("fstarlang/fstar:latest"):
+        pytest.skip("Docker daemon or fstarlang/fstar:latest image unavailable")
+
+    from engine.formal_prover_suite import FStarHaclVerifier
+    from engine.host_containment import silent_subprocess_run
+    from engine.real_code_slice_extractor import extract_code_slice, transpile_c_crypto_to_fstar
+
+    c_file = tmp_path / "parser.c"
+    c_file.write_text(
+        "uint32_t chacha20_tlv_len(uint32_t hdr_len) {\n"
+        "    return hdr_len;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    slice_art = extract_code_slice({"file": "parser.c", "line": 2, "title": "crypto buffer bounds"}, repo_root=tmp_path)
+    assert slice_art.slice_grounded is True
+    fstar_art = transpile_c_crypto_to_fstar(slice_art, {"title": "crypto buffer bounds"})
+    assert fstar_art.slice_grounded is True
+    assert "module RFCHuntSlice" in fstar_art.prover_source
+
+    res = FStarHaclVerifier.verify(
+        {"title": "C crypto bounds", "file": "parser.c", "proof_source": fstar_art.prover_source},
+        repo_path=tmp_path,
+        subprocess_runner=silent_subprocess_run,
+    )
+    assert res.tool == "fstar_hacl"
+    assert res.status == "refuted_explicit_guard"
+
+
+def test_aeneas_workspace_and_fail_closed_dynamic_slice(tmp_path: Path) -> None:
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_prover_suite import extract_and_verify_real_slice
+    from engine.real_code_slice_extractor import (
+        build_rust_aeneas_workspace,
+        extract_code_slice,
+        transpile_slice_to_dafny,
+    )
+
+    rs_file = tmp_path / "clamp.rs"
+    rs_file.write_text("fn clamp(x: u32, cap: u32) -> u32 {\n    if x <= cap { x } else { cap }\n}\n", encoding="utf-8")
+    rs_art = extract_code_slice({"file": "clamp.rs", "line": 2}, repo_root=tmp_path)
+    ws = build_rust_aeneas_workspace(rs_art, {"title": "bounds"}, tmp_path / "aeneas_ws")
+    assert ws["slice_grounded"] is True
+    cargo_txt = Path(ws["cargo_toml"]).read_text(encoding="utf-8")
+    assert "[dependencies]" in cargo_txt
+    assert "pub fn clamp" in Path(ws["lib_rs"]).read_text(encoding="utf-8")
+    assert Path(ws["lean_appendix"]).is_file()
+
+    # Dynamic Python construct must fail closed without fabricating a stub
+    dyn_py = tmp_path / "dynamic_eval.py"
+    dyn_py.write_text(
+        "import requests\n\n"
+        "def fetch_and_eval(url: str):\n"
+        "    data = requests.get(url).text\n"
+        "    return eval(data)\n",
+        encoding="utf-8",
+    )
+    dyn_art = extract_code_slice({"file": "dynamic_eval.py", "line": 4}, repo_root=tmp_path)
+    assert dyn_art.slice_grounded is True
+    dfy_art = transpile_slice_to_dafny(dyn_art, {"title": "dynamic eval"})
+    assert dfy_art.slice_grounded is False
+    assert dfy_art.transpilation_status == "untranslatable_dynamic_construct"
+    assert dfy_art.prover_source == ""
+
+    res_fail = extract_and_verify_real_slice(
+        {"file": "dynamic_eval.py", "line": 4, "title": "dynamic eval"},
+        repo_root=tmp_path,
+        prover="dafny",
+        allow_synthetic_template=False,
+    )
+    assert res_fail.slice_grounded is False
+    assert res_fail.epistemic_status == EpistemicStatus.UNRESOLVED.value
+
+
+# =============================================================================
+# 4. Upgrade 3: Target-to-Tool ROI Routing & Schema v2->v3 Migration
+# =============================================================================
+
+def test_program_eligibility_schema_v2_to_v3_migration_and_ml_selector(tmp_path: Path) -> None:
+    from engine.evidence_verifiers import plan_language_verification_ladder
+    from engine.fast_poe_escalator import escalate_candidates_fast
+    from engine.ml_program_selector import rank_hackerone_programs
+    from engine.program_eligibility_db import _SCHEMA_V2_COLUMNS, ProgramEligibilityDB, ProgramEligibilityRecord
+
+    db_path = tmp_path / "elig_v2.db"
+    # Create legacy Schema v2 table (v1 base + _SCHEMA_V2_COLUMNS, WITHOUT _SCHEMA_V3_COLUMNS)
+    conn = sqlite3.connect(str(db_path))
+    v2_cols_ddl = ", ".join(f"{col} {ddl}" for col, ddl in _SCHEMA_V2_COLUMNS)
+    conn.execute(
+        f"""
+        CREATE TABLE program_eligibility (
+            handle TEXT PRIMARY KEY,
+            platform TEXT NOT NULL DEFAULT 'hackerone',
+            status TEXT NOT NULL,
+            signal_required REAL,
+            bounty_min_usd INTEGER,
+            bounty_max_usd INTEGER,
+            submit_url TEXT NOT NULL DEFAULT '',
+            scope_summary TEXT NOT NULL DEFAULT '',
+            last_checked_utc TEXT NOT NULL,
+            next_recheck_utc TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            {v2_cols_ddl}
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO program_eligibility (handle, platform, status, scope_summary, in_scope_repos_json, offers_bounties, last_checked_utc, next_recheck_utc) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "cloudflare-rust",
+            "hackerone",
+            "UNLOCKED",
+            "Rust edge proxy and wasmtime",
+            '["https://github.com/cloudflare/pingora"]',
+            1,
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO program_eligibility (handle, platform, status, scope_summary, offers_bounties, last_checked_utc, next_recheck_utc) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "plain-crud-corp",
+            "hackerone",
+            "UNLOCKED",
+            "Simple marketing website and CRUD blog",
+            1,
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    # Open with ProgramEligibilityDB -> triggers Schema v2 -> v3 idempotent migration
+    db = ProgramEligibilityDB(db_path=db_path)
+    cols = {r[1] for r in sqlite3.connect(str(db_path)).execute("PRAGMA table_info(program_eligibility)").fetchall()}
+    for c in ("formal_roi_profile", "formal_roi_score", "formal_languages_json", "preferred_provers_json"):
+        assert c in cols
+
+    backfill_rep = db.refresh_formal_roi_profiles()
+    assert backfill_rep["updated"] >= 2
+
+    # Insert additional targets covering all 5 profiles + blocked program
+    db.upsert(
+        "anthropic-sandbox",
+        "UNLOCKED",
+        scope_summary="sandbox-runtime isolation",
+        in_scope_repos=["https://github.com/anthropic/sandbox-runtime"],
+        offers_bounties=True,
+    )
+    db.upsert(
+        "immunefi-vault",
+        "UNLOCKED",
+        platform="immunefi",
+        scope_summary="Zero-knowledge proof smart contract",
+        offers_bounties=True,
+    )
+    db.upsert(
+        "ping-oidc",
+        "UNLOCKED",
+        scope_summary="OIDC / OAuth2 / JWT / SAML authentication server",
+        offers_bounties=True,
+    )
+    db.upsert(
+        "acme-rbac",
+        "UNLOCKED",
+        scope_summary="Multi-tenant RBAC and billing ledger authorization",
+        offers_bounties=True,
+    )
+    db.upsert(
+        "vllm-inference",
+        "UNLOCKED",
+        scope_summary="vLLM tensor quantization and FP16 numerical inference",
+        offers_bounties=True,
+    )
+    db.upsert(
+        "blocked-crypto",
+        "BLOCKED_SIGNAL",
+        platform="immunefi",
+        scope_summary="Zero-knowledge cryptography",
+        roe_automated_prohibited=True,
+    )
+
+    assert db.get("cloudflare-rust").formal_roi_profile == "rust_core"
+    assert db.get("anthropic-sandbox").formal_roi_profile == "rust_core"
+    assert db.get("immunefi-vault").formal_roi_profile == "crypto_zk"
+    assert db.get("ping-oidc").formal_roi_profile == "crypto_zk"
+    assert db.get("acme-rbac").formal_roi_profile == "protocol_auth"
+    assert db.get("vllm-inference").formal_roi_profile == "ml_numeric"
+    plain = db.get("plain-crud-corp")
+    assert plain.formal_roi_profile == "web_crud"
+    assert plain.preferred_provers == ()
+
+    # ML Program Selector applies bounded ROI bonus to eligible only (blocked stays blocked)
+    sel = rank_hackerone_programs(eligibility_db=db, capacity=10, include_deferred=True)
+    ranked_rows = sel.get("ranked_programs") or sel.get("ranked") or sel.get("selected_portfolio") or []
+    ranked_handles = [p["handle"] for p in ranked_rows]
+    assert "blocked-crypto" not in ranked_handles
+    for p in ranked_rows:
+        assert "formal_roi_profile" in p
+        assert "preferred_provers" in p
+        if p["formal_roi_profile"] in ("rust_core", "crypto_zk"):
+            assert p["formal_roi_bonus"] > 0.0
+        elif p["formal_roi_profile"] == "web_crud":
+            assert p["formal_roi_bonus"] == 0.0
+
+    # Ladder + Escalator ROI gating
+    crud_ladder = plan_language_verification_ladder(
+        {"language": "rust", "title": "Simple CRUD endpoint", "formal_roi_profile": "web_crud"}
+    )
+    for heavy in ("kani", "verus", "aeneas_charon", "rocq_mathcomp", "isabelle_hol", "fstar_hacl", "scilean"):
+        assert heavy not in crud_ladder["recommended_tools"]
+    assert "miri" in crud_ladder["recommended_tools"]
+
+    rust_core_ladder = plan_language_verification_ladder(
+        {"language": "rust", "title": "Wasmtime sandbox boundary", "formal_roi_profile": "rust_core"}
+    )
+    assert "kani" in rust_core_ladder["recommended_tools"] and "verus" in rust_core_ladder["recommended_tools"]
+
+    esc_cands = [
+        {
+            "finding_id": "CRUD-SKIP-1",
+            "rule_id": "CRUD-XSS",
+            "title": "Simple CRUD handler",
+            "language": "rust",
+            "file_path": "crud.rs",
+            "severity": "HIGH",
+            "formal_roi_profile": "web_crud",
+        }
+    ]
+    escalate_candidates_fast(
+        esc_cands,
+        enable_formal_provers=True,
+        enable_poe_sandbox=False,
+        enable_behavioral_reproducer=False,
+        enable_evidence_ladder=False,
+    )
+    assert esc_cands[0].get("formal_prover_skipped_web_crud") is True
+
+
+# =============================================================================
+# 5. Upgrade 4: Automated Signal Shield (Live Dafny + Porter/Drafter + Anti-Cheat)
+# =============================================================================
+
+def test_signal_shield_live_dafny_suppression_and_draft_gates(tmp_path: Path) -> None:
+    dafny_exe = REPO_ROOT / "tools" / "dafny" / "dafny.exe"
+    if not dafny_exe.is_file():
+        pytest.skip("tools/dafny/dafny.exe not present")
+
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_signal_shield import evaluate_finding_signal_shield
+    from engine.hackerone_porter import HackerOnePorter
+    from engine.local_triage_drafter import generate_local_triage_drafts
+
+    # Real airtight guarded Python function
+    safe_py = tmp_path / "safe_auth.py"
+    safe_py.write_text(
+        "def check_access(role: str, is_admin: bool) -> bool:\n"
+        '    if role == "admin" and is_admin:\n'
+        "        return True\n"
+        "    return False\n",
+        encoding="utf-8",
+    )
+
+    finding: Dict[str, Any] = {
+        "finding_id": "SHIELD-LIVE-1",
+        "rule_id": "AUTHZ-RBAC-CHECK",
+        "title": "Potential RBAC authorization bypass in check_access",
+        "severity": "HIGH",
+        "cwe": "CWE-863",
+        "bug_class": "authz_access_control",
+        "file": "safe_auth.py",
+        "file_path": "safe_auth.py",
+        "line": 2,
+        "function_name": "check_access",
+        "prover": "dafny",
+        "disposition": "CONFIRMED",
+        "engines": ["semgrep", "codeql"],
+        "confidence": 0.92,
+    }
+
+    verdict = evaluate_finding_signal_shield(finding, repo_root=tmp_path, run_live_prover=True)
+    assert verdict.suppressed is True
+    assert verdict.epistemic_status == EpistemicStatus.REFUTED.value
+    assert verdict.slice_grounded is True
+    assert verdict.anti_cheat_clean is True
+    assert verdict.is_bounded_only is False
+    assert verdict.guard_discharged is True
+    assert verdict.missing_obligations == 0
+    assert verdict.proof_digest
+
+    suppressed_finding = dict(finding)
+    suppressed_finding.update(
+        {
+            "formal_signal_shield_refuted": True,
+            "formal_signal_shield": verdict.to_dict(),
+            "epistemic_status": EpistemicStatus.REFUTED.value,
+            "independent_oracle_id": "formal_signal_shield",
+            "ticket_state": "informative_prevented",
+            "false_positive": True,
+        }
+    )
+
+    # 1. HackerOnePorter gate
+    porter = HackerOnePorter(output_dir=tmp_path / "h1_out")
+    port_res = porter.port_findings(
+        [suppressed_finding],
+        program_handle="test-program",
+        dry_run=True,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert port_res["eligible_drafts_count"] == 0
+    assert port_res["signal_shield_suppressed_count"] >= 1
+    assert any(
+        isinstance(rj, dict) and rj.get("reason") == "informative_prevented_formal_signal_shield"
+        for rj in (port_res.get("rejected") or [])
+    )
+
+    # 2. Local Triage Drafter gate
+    scan_out = tmp_path / "scan_out"
+    scan_out.mkdir()
+    (scan_out / "findings.json").write_text(json.dumps({"findings": [suppressed_finding]}), encoding="utf-8")
+    drafts_dir = tmp_path / "local_drafts"
+    triage_res = generate_local_triage_drafts(
+        scan_out,
+        local_drafts_dir=drafts_dir,
+        program="test-program",
+        repo_name="safe_repo",
+        target_dir=tmp_path,
+        require_taint_and_runtime_poc=False,
+    )
+    assert triage_res["created_count"] == 0
+    assert triage_res["informative_prevented_count"] >= 1
+    assert triage_res["signal_shield_suppressed_count"] >= 1
+
+
+def test_signal_shield_blocks_stubs_bounded_only_and_anticheat() -> None:
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_signal_shield import evaluate_finding_signal_shield
+
+    base_finding = {"finding_id": "SS-GUARD-1", "title": "Candidate bug"}
+
+    # Theorem 13: Synthetic stub (`slice_grounded=False`) NEVER refutes
+    v_stub = evaluate_finding_signal_shield(
+        base_finding,
+        formal_result={
+            "prover": "dafny",
+            "status": "refuted_explicit_guard",
+            "epistemic_status": EpistemicStatus.REFUTED.value,
+            "slice_grounded": False,
+            "proof_source": "method stub() ensures true {}",
+        },
+        run_live_prover=False,
+    )
+    assert v_stub.suppressed is False
+    assert v_stub.epistemic_status == EpistemicStatus.UNRESOLVED.value
+    assert v_stub.reason == "blocked_ungrounded_or_synthetic_stub"
+
+    # Theorem 14: Bounded-only BMC pass (`kani` / `cbmc`) NEVER refutes
+    v_bounded = evaluate_finding_signal_shield(
+        base_finding,
+        formal_result={
+            "prover": "kani",
+            "status": "refuted_explicit_guard",
+            "epistemic_status": EpistemicStatus.REFUTED.value,
+            "slice_grounded": True,
+            "slice_sha256": "a" * 64,
+            "is_bounded_only": True,
+            "proof_source": "fn real_fn(x: u32) { assert!(x == x); }",
+        },
+        run_live_prover=False,
+    )
+    assert v_bounded.suppressed is False
+    assert v_bounded.epistemic_status == EpistemicStatus.UNRESOLVED.value
+    assert v_bounded.reason == "blocked_bounded_only_verification"
+
+    # Anti-Cheat: `assume false` / `sorry` / `admit` blocked
+    for prover, cheat_src in (
+        ("dafny", "method m() ensures false { assume false; }"),
+        ("lean4", "theorem t : False := by sorry"),
+        ("verus", "proof fn p() ensures false { admit(); }"),
+    ):
+        v_cheat = evaluate_finding_signal_shield(
+            base_finding,
+            formal_result={
+                "prover": prover,
+                "status": "refuted_explicit_guard",
+                "epistemic_status": EpistemicStatus.REFUTED.value,
+                "slice_grounded": True,
+                "slice_sha256": "b" * 64,
+                "proof_source": cheat_src,
+            },
+            run_live_prover=False,
+        )
+        assert v_cheat.suppressed is False
+        assert v_cheat.epistemic_status == EpistemicStatus.UNRESOLVED.value
+        assert v_cheat.reason == "blocked_anticheat_violation"
+
+
+# =============================================================================
+# 6. Upgrade 5: Differential Fuzzer + PatchDelta + Draft Rendering + MCP/CLI
+# =============================================================================
+
+def test_formal_diff_fuzzer_all_4_suites_patch_delta_and_remote_block(tmp_path: Path) -> None:
+    from engine.formal_diff_fuzzer import (
+        SUITE_CRYPTO_HACL,
+        SUITE_JWT_OIDC,
+        SUITE_PATH_URI,
+        SUITE_RFC9112,
+        pair_with_patch_delta_reproducer,
+        run_formal_diff_fuzzer,
+        strict_rfc9112_verdict,
+    )
+
+    # Vulnerable targets across all 4 suites
+    def vuln_http(raw: bytes) -> Dict[str, Any]:
+        return {"status": 200, "accepted": True}
+
+    def vuln_jwt(tok: str) -> Dict[str, Any]:
+        return {"valid": True, "sub": "admin"}
+
+    def vuln_crypto(case: Dict[str, Any]) -> Dict[str, Any]:
+        return {"valid": True, "accepted": True}
+
+    def vuln_path(root: str, user_path: str) -> str:
+        return os.path.join(root, user_path)
+
+    rep_vuln = run_formal_diff_fuzzer(
+        "vuln_suite",
+        suite="all",
+        target_parsers={
+            SUITE_RFC9112: vuln_http,
+            SUITE_JWT_OIDC: vuln_jwt,
+            SUITE_CRYPTO_HACL: vuln_crypto,
+            SUITE_PATH_URI: vuln_path,
+        },
+        allowed_root=str(tmp_path),
+    )
+    assert rep_vuln.status == "completed"
+    suites_found = {d.suite for d in rep_vuln.discrepancies}
+    assert suites_found == {SUITE_RFC9112, SUITE_JWT_OIDC, SUITE_CRYPTO_HACL, SUITE_PATH_URI}
+    for d in rep_vuln.discrepancies:
+        assert d.epistemic_status == "PROVEN_RUNTIME"
+        assert d.poe_level == 3
+        assert d.independent_oracle_id == "formal_spec_diff_fuzzer"
+
+    # RFC-compliant parsers emit 0 discrepancies
+    def safe_http(raw: bytes) -> Dict[str, Any]:
+        if strict_rfc9112_verdict(raw).startswith("reject"):
+            raise ValueError("Invalid RFC 9112 request")
+        return {"status": 200}
+
+    def safe_jwt(tok: str) -> Dict[str, Any]:
+        raise ValueError("Invalid JWT")
+
+    def safe_crypto(case: Dict[str, Any]) -> Dict[str, Any]:
+        raise ValueError("Invalid crypto input")
+
+    def safe_path(root: str, user_path: str) -> str:
+        raise ValueError("Blocked path")
+
+    rep_safe = run_formal_diff_fuzzer(
+        "safe_suite",
+        suite="all",
+        target_parsers={
+            SUITE_RFC9112: safe_http,
+            SUITE_JWT_OIDC: safe_jwt,
+            SUITE_CRYPTO_HACL: safe_crypto,
+            SUITE_PATH_URI: safe_path,
+        },
+    )
+    assert rep_safe.discrepancies == []
+
+    # Remote unauthorized URL fails closed with zero network traffic
+    rep_remote = run_formal_diff_fuzzer("https://example.com", authorized=False)
+    assert rep_remote.status == "blocked_unauthorized_remote"
+    assert rep_remote.discrepancies == []
+
+    # PatchDeltaReproducerVerifier pairing without mutating original source file
+    vuln_file = tmp_path / "path_mod.py"
+    orig_code = "import os\ndef resolve_path(root, user_path):\n    return os.path.join(root, user_path)\n"
+    vuln_file.write_text(orig_code, encoding="utf-8")
+    path_rep = run_formal_diff_fuzzer(vuln_file, suite=SUITE_PATH_URI, allowed_root=str(tmp_path))
+    assert path_rep.discrepancies
+    certified = pair_with_patch_delta_reproducer(
+        path_rep.discrepancies[0],
+        target_file=vuln_file,
+        allowed_root=str(tmp_path),
+    )
+    assert certified.patch_delta_certified is True
+    assert vuln_file.read_text(encoding="utf-8") == orig_code
+
+
+def test_porter_and_drafter_render_formal_evidence_and_mcp_cli(tmp_path: Path) -> None:
+    from bugbounty_mcp_server import bb_formal_diff_fuzzer, bb_formal_signal_shield
+    from engine.epistemic_state import EpistemicStatus
+    from engine.hackerone_porter import HackerOnePorter
+    from engine.local_triage_drafter import generate_local_triage_drafts
+    from engine.program_eligibility_db import ProgramEligibilityDB
+    from mcp_server import run_formal_diff_fuzzer as mcp_diff_fuzz, run_formal_signal_shield as mcp_signal_shield
+    from revenue_cli import run_revenue_cli
+
+    target_src = tmp_path / "src" / "router.py"
+    target_src.parent.mkdir(parents=True)
+    target_src.write_text(
+        "import os\n"
+        "from flask import request\n\n"
+        "def resolve_path(base_dir, user_path=None):\n"
+        '    raw_path = user_path if user_path is not None else request.args.get("path", "")\n'
+        "    return os.path.join(base_dir, raw_path)\n",
+        encoding="utf-8",
+    )
+
+    proven_finding: Dict[str, Any] = {
+        "finding_id": "FORMAL-DRAFT-1",
+        "rule_id": "PATH-TRAVERSAL-FORMAL",
+        "title": "Unguarded path traversal confirmed by Dafny + Runtime Replay",
+        "severity": "HIGH",
+        "cwe": "CWE-22",
+        "file": "src/router.py",
+        "file_path": "src/router.py",
+        "line": 6,
+        "function_name": "resolve_path",
+        "taint_source": 'request.args.get("path")',
+        "sink_expression": "os.path.join(base_dir, raw_path)",
+        "taint_slice": {
+            "source": 'request.args.get("path")',
+            "mechanism": "path_traversal",
+            "sink": "os.path.join(base_dir, raw_path)",
+        },
+        "snippet": "return os.path.join(base_dir, raw_path)",
+        "epistemic_status": EpistemicStatus.PROVEN_RUNTIME.value,
+        "poe_level": 3,
+        "poc_verified_runtime": True,
+        "runtime_poe_verified": True,
+        "has_independent_runtime_oracle": True,
+        "verification_backend": "local_isolated_sandbox",
+        "verification_mode": "local_isolated_sandbox",
+        "verified": True,
+        "reproduced": True,
+        "independent_oracles": ["formal_witness_runtime_replay", "formal_spec_diff_fuzzer"],
+        "independent_oracle_id": "formal_witness_runtime_replay",
+        "disposition": "CONFIRMED",
+        "engines": ["semgrep", "codeql"],
+        "confidence": 0.96,
+        "evidence": "3/3 runtime replay reproduced path escape in src/router.py:6",
+        "poc_output": "Path escape reproduced via resolve_path('/srv/public', '../etc/passwd') -> /etc/passwd",
+        "poc_transcript": "HTTP GET /download?path=../etc/passwd -> os.path.join('/srv/public', '../etc/passwd') escaped sandbox root",
+        "formal_handoff_proof": {
+            "source_prover": "dafny",
+            "spec_origin": "path_uri_normalization",
+            "witness_hash": "deadbeef" * 8,
+            "runtime_executor": "BehavioralSandboxReproducer",
+            "runtime_confirmed": True,
+        },
+        "patch_delta_certified": True,
+    }
+
+    # HackerOnePorter renders Formal Verification & Runtime Reproduction Evidence
+    porter = HackerOnePorter(output_dir=tmp_path / "h1_out")
+    p_res = porter.port_findings(
+        [proven_finding],
+        program_handle="test-program",
+        dry_run=True,
+        repo_path=tmp_path,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert p_res["eligible_drafts_count"] == 1
+    draft_md = p_res["drafts"][0]["vulnerability_information"]
+    assert "Formal Verification & Runtime Reproduction Evidence" in draft_md
+    assert "deadbeef" in draft_md
+
+    # LocalTriageDrafter renders Formal Proof & Runtime Handoff Evidence
+    out_dir = tmp_path / "triage_out"
+    out_dir.mkdir()
+    (out_dir / "ready.json").write_text(json.dumps({"findings": [proven_finding]}), encoding="utf-8")
+    l_res = generate_local_triage_drafts(
+        out_dir,
+        local_drafts_dir=tmp_path / "local_drafts",
+        program="test-program",
+        repo_name="router_repo",
+        target_dir=tmp_path,
+        require_taint_and_runtime_poc=False,
+    )
+    assert l_res["created_count"] == 1
+    md_text = Path(l_res["created_drafts"][0]["markdown_path"]).read_text(encoding="utf-8")
+    assert "Formal Proof & Runtime Handoff Evidence" in md_text
+    assert "deadbeef" in md_text
+
+    # MCP Tools (mcp_server + bugbounty_mcp_server)
+    diff_target = tmp_path / "src" / "path_helper.py"
+    diff_target.write_text(
+        "import os\ndef resolve_path(base_dir, user_path):\n    return os.path.join(base_dir, user_path)\n",
+        encoding="utf-8",
+    )
+    mcp_diff_out = json.loads(mcp_diff_fuzz(str(diff_target), suite="path_uri_normalization", verify_patch_delta=False))
+    assert mcp_diff_out["status"] == "completed"
+    assert len(mcp_diff_out["discrepancies"]) >= 1
+
+    stub_json = json.dumps([{"finding_id": "STUB1", "formal_signal_shield_result": {"prover": "dafny", "status": "refuted_explicit_guard", "slice_grounded": False}}])
+    mcp_shield_out = json.loads(mcp_signal_shield(stub_json, run_live_prover=False))
+    assert mcp_shield_out["signal_shield_checked"] == 1
+    assert mcp_shield_out["signal_shield_suppressed_fp"] == 0
+    assert mcp_shield_out["signal_shield_blocked_stub_attempt"] == 1
+
+    bb_diff_out = json.loads(bb_formal_diff_fuzzer(str(diff_target), suite="path_uri_normalization"))
+    assert bb_diff_out["status"] == "completed"
+    assert len(bb_diff_out["discrepancies"]) >= 1
+    bb_shield_out = json.loads(bb_formal_signal_shield(stub_json, run_live_prover=False))
+    assert bb_shield_out["signal_shield_checked"] == 1
+    assert bb_shield_out["signal_shield_suppressed_fp"] == 0
+
+    # CLI commands (`formal-diff-fuzz`, `formal-signal-shield`, `formal-roi-tag --refresh`)
+    findings_json_file = tmp_path / "findings_cli.json"
+    findings_json_file.write_text(stub_json, encoding="utf-8")
+    cli_db = tmp_path / "cli_elig.db"
+    ProgramEligibilityDB(db_path=cli_db)
+
+    assert run_revenue_cli(["formal-diff-fuzz", "--target", str(diff_target), "--suite", "path_uri_normalization"]) == 0
+    assert run_revenue_cli(["formal-signal-shield", "--findings", str(findings_json_file), "--no-live-prover"]) == 0
+    assert run_revenue_cli(["formal-roi-tag", "--db-path", str(cli_db), "--refresh"]) == 0

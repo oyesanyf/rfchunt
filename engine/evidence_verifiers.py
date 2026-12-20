@@ -42,7 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from engine.epistemic_state import EpistemicStatus, attach_epistemic_metadata
 from engine.host_containment import silent_subprocess_run
@@ -336,6 +336,9 @@ class EvidenceVerificationResult:
     fallback_used: str = ""
     elapsed_ms: float = 0.0
     provenance: Dict[str, Any] = field(default_factory=dict)
+    slice_grounded: bool = False
+    slice_sha256: str = ""
+    slice_lines: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -857,6 +860,46 @@ def plan_verification_ladder(
     elif lang == "csharp" and "dafny" not in formal_provers_for_finding:
         formal_provers_for_finding.append("dafny")
 
+    roi_profile = str(finding.get("formal_roi_profile") or "").strip().lower()
+    _exempt_classes = frozenset({
+        "http_smuggling",
+        "jwt",
+        "crypto",
+        "crypto_invariant",
+        "memory_bounds",
+        "memory_corruption",
+        "integer_overflow",
+        "arithmetic_overflow",
+        "path_traversal",
+    })
+    _exempt_rx = re.compile(
+        r"\b(?:http[_ -]?smuggl|desync|cwe-444|jwt|jws|jwe|crypto|cipher|aead|chacha|poly1305|hmac|hkdf|"
+        r"memory[_ -]?bound|out[- ]of[- ]bounds|integer[_ -]?overflow|arithmetic[_ -]?overflow|cwe-190|cwe-191|"
+        r"path[_ -]?traversal|cwe-22)\b",
+        re.IGNORECASE,
+    )
+    _heavy_formal = frozenset({
+        "kani",
+        "verus",
+        "aeneas_charon",
+        "rocq_mathcomp",
+        "isabelle_hol",
+        "fstar_hacl",
+        "scilean",
+    })
+    if (
+        roi_profile == "web_crud"
+        and include_formal_provers is not True
+        and bug_class not in _exempt_classes
+        and not _exempt_rx.search(blob)
+    ):
+        ladder = [t for t in ladder if t not in _heavy_formal]
+        formal_provers_for_finding = [t for t in formal_provers_for_finding if t not in _heavy_formal]
+        if not ladder:
+            fallback_pbt = "fast_check" if lang == "js_ts" else ("go_fuzz_native" if lang == "go" else "hypothesis")
+            ladder = [fallback_pbt]
+        rationale = f"{rationale} (web_crud ROI profile excluded heavy formal provers; fast runtime/PBT active)."
+
     steps: List[Dict[str, Any]] = []
     for tool in ladder:
         meta = TOOL_METADATA[tool]
@@ -1132,6 +1175,27 @@ def _resolve_target_file(finding: Dict[str, Any], repo_path: Optional[Union[str,
     return None
 
 
+def _resolve_formal_handoff_for_finding(finding: Mapping[str, Any]) -> Dict[str, Any]:
+    raw_seed = finding.get("formal_seed_inputs")
+    if not isinstance(raw_seed, Mapping):
+        ce = finding.get("counterexample")
+        if isinstance(ce, Mapping) and isinstance(ce.get("typed_seed"), Mapping):
+            raw_seed = ce.get("typed_seed")
+    if not isinstance(raw_seed, Mapping) or not raw_seed:
+        return {}
+    try:
+        from engine.formal_witness_bridge import TypedCounterexampleSeed, build_runtime_handoff_payloads
+
+        seed = TypedCounterexampleSeed.from_dict(raw_seed)
+        if not seed.has_any_seed():
+            return {}
+        handoff = build_runtime_handoff_payloads(seed, finding=dict(finding))
+        handoff["seed"] = seed
+        return handoff
+    except (ImportError, TypeError, ValueError):
+        return {}
+
+
 def _synthesize_hypothesis_script(
     finding: Dict[str, Any],
     target_file: Path,
@@ -1143,6 +1207,30 @@ def _synthesize_hypothesis_script(
     bug_class = detect_bug_class(finding)
     target_str = str(target_file.resolve())
 
+    handoff = _resolve_formal_handoff_for_finding(finding)
+    seed_obj = handoff.get("seed")
+    str_examples: List[str] = list(getattr(seed_obj, "url_seeds", []) or []) + list(getattr(seed_obj, "str_seeds", []) or [])
+    int_examples: List[int] = list(getattr(seed_obj, "int_seeds", []) or [])
+    role_examples: List[Dict[str, Any]] = list(getattr(seed_obj, "role_seeds", []) or [])
+
+    path_ex_lines = ""
+    for vec in str_examples[:6]:
+        path_ex_lines += f"            @example(user_path={vec!r})\n"
+
+    authz_ex_lines = ""
+    seen_auth_pairs: set[Tuple[str, str]] = set()
+    for rs in role_examples[:6]:
+        role_val = str(rs.get("role") or rs.get("actor") or rs.get("user") or "guest")
+        path_val = str((str_examples[0] if str_examples else "/admin/secret"))
+        if (role_val, path_val) not in seen_auth_pairs:
+            seen_auth_pairs.add((role_val, path_val))
+            authz_ex_lines += f"        @example(role={role_val!r}, path={path_val!r})\n"
+    for sv in str_examples[:4]:
+        if sv.startswith("/"):
+            if ("guest", sv) not in seen_auth_pairs:
+                seen_auth_pairs.add(("guest", sv))
+                authz_ex_lines += f"        @example(role='guest', path={sv!r})\n"
+
     script = f'''#!/usr/bin/env python3
 """Auto-generated targeted Hypothesis property-based verifier for RFCHunt."""
 import importlib.util
@@ -1152,12 +1240,14 @@ from pathlib import Path
 import sys
 import tempfile
 
-from hypothesis import given, settings, strategies as st, HealthCheck
+from hypothesis import example, given, settings, strategies as st, HealthCheck
 
 TARGET_PATH = Path({target_str!r}).resolve()
 FUNC_HINT = {func_hint!r}
 BUG_CLASS = {bug_class!r}
 MAX_EXAMPLES = {int(max_examples)}
+FORMAL_INT_SEEDS = {int_examples[:8]!r}
+FORMAL_STR_SEEDS = {str_examples[:8]!r}
 
 
 def _load_target():
@@ -1194,7 +1284,7 @@ def main():
             )
 
             @settings(max_examples=MAX_EXAMPLES, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
-            @given(user_path=path_strat)
+{path_ex_lines}            @given(user_path=path_strat)
             def prop_path_confined(user_path):
                 try:
                     res = fn(str(root), user_path)
@@ -1211,7 +1301,7 @@ def main():
         path_strat = st.sampled_from(["/admin", "/admin/secret", "/internal/billing", "/api/private"])
 
         @settings(max_examples=MAX_EXAMPLES, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
-        @given(role=role_strat, path=path_strat)
+{authz_ex_lines}        @given(role=role_strat, path=path_strat)
         def prop_unauth_denied(role, path):
             req = {{"role": role, "path": path, "method": "GET", "authz": "deny", "decision": "deny"}}
             try:
@@ -1239,6 +1329,13 @@ def main():
             if isinstance(out, int) and all(v >= 0 for v in vals):
                 assert out >= 0, f"Non-negative inputs {{vals!r}} wrapped to negative {{out!r}}"
 
+        if FORMAL_INT_SEEDS:
+            _n = len(req_params)
+            _seed_vec = [FORMAL_INT_SEEDS[i % len(FORMAL_INT_SEEDS)] for i in range(_n)]
+            prop_no_negative_or_wrap = example(vals=_seed_vec)(prop_no_negative_or_wrap)
+            for _iv in FORMAL_INT_SEEDS[:4]:
+                prop_no_negative_or_wrap = example(vals=[_iv] * _n)(prop_no_negative_or_wrap)
+
         prop_no_negative_or_wrap()
     else:
         text_strat = st.one_of(
@@ -1253,6 +1350,11 @@ def main():
                 fn(*vals[:len(req_params)])
             except (ValueError, TypeError, KeyError, PermissionError):
                 return
+
+        if FORMAL_STR_SEEDS:
+            _k = max(1, len(req_params))
+            for _sv in FORMAL_STR_SEEDS[:4]:
+                prop_no_unhandled_crash = example(vals=[_sv] * _k)(prop_no_unhandled_crash)
 
         prop_no_unhandled_crash()
 
@@ -1392,6 +1494,29 @@ class FastCheckVerifier:
     def synthesize_harness(cls, finding: Dict[str, Any], target_file: Optional[Path]) -> str:
         rel = str(target_file.name) if target_file else str(finding.get("file_path") or "target.js")
         fn_hint = str(finding.get("function_name") or finding.get("symbol") or "handleRequest")
+        handoff = _resolve_formal_handoff_for_finding(finding)
+        seed_obj = handoff.get("seed")
+        fc_pairs: List[List[str]] = []
+        if seed_obj is not None:
+            roles = [
+                str(r.get("role") or r.get("actor") or r.get("user") or next(iter(r.values()), "guest"))
+                for r in (getattr(seed_obj, "role_seeds", []) or [])
+                if isinstance(r, Mapping)
+            ] or ["guest"]
+            paths = list(getattr(seed_obj, "url_seeds", []) or []) + [
+                s for s in (getattr(seed_obj, "str_seeds", []) or []) if s.startswith("/")
+            ] or ["/admin/secret"]
+            for r in roles[:4]:
+                for p in paths[:4]:
+                    fc_pairs.append([r, p])
+            for sv in (getattr(seed_obj, "str_seeds", []) or [])[:4]:
+                if [sv, paths[0]] not in fc_pairs:
+                    fc_pairs.append([sv, paths[0]])
+        opts_str = (
+            f"{{ numRuns: 100, examples: {json.dumps(fc_pairs)} }}"
+            if fc_pairs
+            else "{ numRuns: 100 }"
+        )
         return (
             "// Auto-generated RFCHunt fast-check property harness\n"
             "const fc = require('fast-check');\n"
@@ -1409,7 +1534,7 @@ class FastCheckVerifier:
             "      return true;\n"
             "    }\n"
             "  ),\n"
-            "  { numRuns: 100 }\n"
+            f"  {opts_str}\n"
             ");\n"
         )
 
@@ -2168,6 +2293,37 @@ class RustKaniVerifier:
     """Rust Kani bounded model checker with Z3 BitVec fallback."""
 
     @classmethod
+    def synthesize_cargo_playback_test(
+        cls,
+        seed_or_finding: Any,
+        finding: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        from engine.formal_witness_bridge import (
+            TypedCounterexampleSeed,
+            build_runtime_handoff_payloads,
+        )
+
+        if isinstance(seed_or_finding, TypedCounterexampleSeed):
+            seed_obj = seed_or_finding
+            target_finding = dict(finding or {})
+        elif isinstance(seed_or_finding, Mapping):
+            if "int_seeds" in seed_or_finding or "byte_seeds" in seed_or_finding or "source_prover" in seed_or_finding:
+                seed_obj = TypedCounterexampleSeed.from_dict(seed_or_finding)
+                target_finding = dict(finding or {})
+            else:
+                target_finding = dict(seed_or_finding)
+                raw_seed = target_finding.get("formal_seed_inputs") or (
+                    (target_finding.get("counterexample") or {}).get("typed_seed")
+                    if isinstance(target_finding.get("counterexample"), Mapping)
+                    else {}
+                )
+                seed_obj = TypedCounterexampleSeed.from_dict(raw_seed if isinstance(raw_seed, Mapping) else {})
+        else:
+            seed_obj = TypedCounterexampleSeed(source_prover="kani")
+            target_finding = dict(finding or {})
+        return str(build_runtime_handoff_payloads(seed_obj, finding=target_finding).get("rust_test_code") or "")
+
+    @classmethod
     def synthesize_harness(cls, finding: Dict[str, Any], unwind: int = 8) -> str:
         fn_name = str(finding.get("function_name") or "target_fn")
         return (
@@ -2358,6 +2514,14 @@ class RustKaniVerifier:
                 outcome=VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
                 preconditions_valid=True,
             )
+            ce_payload: Dict[str, Any] = {"kani_output_excerpt": combined[:500]}
+            try:
+                from engine.formal_witness_bridge import extract_typed_witness
+
+                typed_seed = extract_typed_witness("kani", stdout=combined, raw_witness=ce_payload)
+                ce_payload["typed_seed"] = typed_seed.to_dict()
+            except (ImportError, TypeError, ValueError):
+                pass
             return EvidenceVerificationResult(
                 tool="kani",
                 language="rust",
@@ -2366,7 +2530,7 @@ class RustKaniVerifier:
                 status=VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value,
                 epistemic_status=ep,
                 independent_oracle_id="kani_bmc",
-                counterexample={"kani_output_excerpt": combined[:500]},
+                counterexample=ce_payload,
                 reproducer_code=harness,
                 command=cmd,
                 evidence="Kani bounded model checker produced VERIFICATION:- FAILED counterexample.",
@@ -3179,6 +3343,9 @@ def verify_findings_with_evidence_ladder(
     }
 
 
+plan_language_verification_ladder = plan_verification_ladder
+
+
 __all__ = [
     "CBMCVerifier",
     "EvidenceVerificationResult",
@@ -3208,6 +3375,7 @@ __all__ = [
     "parse_kasan_syzkaller_trace",
     "parse_psalm_json_output",
     "parse_smatch_output",
+    "plan_language_verification_ladder",
     "plan_verification_ladder",
     "rank_candidates_for_runtime_verification",
     "run_evidence_verifier",

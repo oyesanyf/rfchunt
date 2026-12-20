@@ -1895,6 +1895,28 @@ def filter_eligible_findings(
     for raw in findings or ():
         if not isinstance(raw, dict):
             continue
+        existing_j = raw.get("status_justification") if isinstance(raw.get("status_justification"), dict) else {}
+        raw_ep = str(raw.get("epistemic_status") or existing_j.get("epistemic_status") or "").strip().upper()
+        shield_refuted = bool(raw.get("formal_signal_shield_refuted"))
+        if shield_refuted or raw_ep == EpistemicStatus.REFUTED.value:
+            shield_meta = raw.get("formal_signal_shield") if isinstance(raw.get("formal_signal_shield"), dict) else {}
+            rej_item: Dict[str, Any] = {
+                "rule_id": raw.get("rule_id"),
+                "reason": "informative_prevented_formal_signal_shield" if shield_refuted else "rejected_epistemic_refuted",
+                "ticket_state": "informative_prevented",
+                "epistemic_status": EpistemicStatus.REFUTED.value,
+                "formal_signal_shield_refuted": shield_refuted,
+            }
+            if shield_meta:
+                rej_item["formal_signal_shield"] = {
+                    "prover": shield_meta.get("prover"),
+                    "proof_digest": shield_meta.get("proof_digest"),
+                    "reason": shield_meta.get("reason"),
+                    "slice_sha256": shield_meta.get("slice_sha256"),
+                }
+            rejected.append(rej_item)
+            continue
+
         scanner = str(raw.get("scanner") or "")
         poe = int(raw.get("poe_level", 1) or 1)
         lane = str(raw.get("evidence_lane") or "").upper()
@@ -2203,6 +2225,64 @@ def _strip_internal_scanner_artifacts(text: str, *, allow_runtime_label: bool = 
     return "\n".join(cleaned_lines).strip()
 
 
+def _render_formal_handoff_evidence_lines(finding: Dict[str, Any]) -> List[str]:
+    """Renders concise Formal Verification & Runtime Reproduction Evidence for PROVEN_RUNTIME drafts."""
+    handoff = finding.get("formal_handoff_proof") if isinstance(finding.get("formal_handoff_proof"), dict) else {}
+    patch_certified = bool(finding.get("patch_delta_certified"))
+    if not handoff and not patch_certified:
+        return []
+
+    source_prover = str(
+        handoff.get("source_prover")
+        or handoff.get("prover")
+        or finding.get("formal_prover")
+        or finding.get("scanner")
+        or ""
+    ).strip()
+    spec_origin = str(
+        handoff.get("spec_origin")
+        or handoff.get("suite")
+        or finding.get("spec_origin")
+        or finding.get("formal_spec_suite")
+        or ""
+    ).strip()
+    witness_hash = str(
+        handoff.get("witness_hash")
+        or handoff.get("seed_hash")
+        or finding.get("witness_hash")
+        or ""
+    ).strip()
+    replay_exec = str(
+        handoff.get("runtime_executor")
+        or handoff.get("executor")
+        or finding.get("verification_backend")
+        or "runtime_poe_replay"
+    ).strip()
+    witness_confirmed = handoff.get("runtime_confirmed")
+    if witness_confirmed is None:
+        witness_confirmed = bool(
+            finding.get("poc_verified_runtime")
+            or finding.get("runtime_poe_verified")
+            or str(finding.get("epistemic_status") or "").strip().upper() == EpistemicStatus.PROVEN_RUNTIME.value
+        )
+
+    lines: List[str] = ["", "## Formal Verification & Runtime Reproduction Evidence"]
+    if source_prover and spec_origin:
+        lines.append(f"- **Source Prover / Spec Origin**: `{source_prover}` (`{spec_origin}`)")
+    elif source_prover:
+        lines.append(f"- **Source Prover**: `{source_prover}`")
+    elif spec_origin:
+        lines.append(f"- **Spec Origin**: `{spec_origin}`")
+    if witness_hash:
+        lines.append(f"- **Witness Hash**: `{witness_hash}`")
+    lines.append(
+        f"- **Runtime Replay Executor**: `{replay_exec}` (concrete witness confirmed=`{bool(witness_confirmed)}`)"
+    )
+    if patch_certified:
+        lines.append("- **Patch-Delta Certification**: `Fail-Before-Fix / Pass-After-Fix: CERTIFIED`")
+    return lines
+
+
 def build_hackerone_report_draft(
     finding: Dict[str, Any],
     campaign: HackerOneCampaign,
@@ -2361,6 +2441,10 @@ def build_hackerone_report_draft(
         vuln_info_parts.extend(["", f"## {intel.verification_heading}"])
         for item in intel.verification_items:
             vuln_info_parts.append(f"- {_strip_internal_scanner_artifacts(item, allow_runtime_label=is_runtime_proven)}")
+    if is_runtime_proven or epistemic_status == EpistemicStatus.PROVEN_RUNTIME.value:
+        formal_ev_lines = _render_formal_handoff_evidence_lines(finding)
+        if formal_ev_lines:
+            vuln_info_parts.extend(formal_ev_lines)
     vuln_info_parts.extend(
         [
             "",
@@ -7923,6 +8007,7 @@ class HackerOnePorter:
                     "matching_campaigns": [c.to_dict() for c in matches],
                     "eligible_drafts_count": 0,
                     "rejected_findings_count": len(findings or ()),
+                    "signal_shield_suppressed_count": 0,
                     "drafts": [],
                     "rejected": [{"reason": f"program_ineligible:{campaign.handle}"}],
                     "browser_session": None,
@@ -8454,6 +8539,11 @@ class HackerOnePorter:
 
         site_saved_count = int((browser_result or {}).get("site_drafts_saved", 0) or 0)
         zero_violation_drafts_count = sum(1 for d in drafts if d.submission_eligible)
+        signal_shield_suppressed_count = sum(
+            1
+            for rj in rejected
+            if isinstance(rj, dict) and rj.get("reason") == "informative_prevented_formal_signal_shield"
+        )
         result = {
             "status": "dry_run_completed" if dry_run else "completed",
             "dry_run": bool(dry_run),
@@ -8477,6 +8567,7 @@ class HackerOnePorter:
             "local_drafts_saved": 0 if dry_run else len(drafts),
             "site_drafts_saved": site_saved_count,
             "rejected_findings_count": len(rejected),
+            "signal_shield_suppressed_count": signal_shield_suppressed_count,
             "cash_held_count": len(cash_held),
             "drafts": draft_dicts,
             "rejected": rejected,

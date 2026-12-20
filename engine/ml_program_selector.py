@@ -48,10 +48,12 @@ from engine.acdso_bridge import (
 )
 from engine.asset_scope_gate import normalize_local_capabilities
 from engine.program_eligibility_db import (
+    FORMAL_ROI_PROFILES,
     AccountSignalState,
     HuntOutcomeRecord,
     ProgramEligibilityDB,
     ProgramEligibilityRecord,
+    classify_formal_roi_profile,
     load_gmail_h1_rl_state,
 )
 
@@ -324,6 +326,46 @@ class ExtractedProgramFeatures:
     launch_age_days: float
     total_assets: int
     estimated_scan_minutes: float
+    formal_roi_profile: str = "web_crud"
+    formal_roi_score: float = 0.15
+    preferred_provers: tuple[str, ...] = ()
+    skip_heavy_provers: bool = True
+
+
+def _resolve_formal_roi_metadata(rec: ProgramEligibilityRecord) -> dict[str, Any]:
+    """Reads Schema v3 formal ROI fields from `rec` with deterministic classifier fallback."""
+    prof = str(getattr(rec, "formal_roi_profile", "") or "").strip().lower()
+    raw_score = getattr(rec, "formal_roi_score", None)
+    raw_provers = tuple(getattr(rec, "preferred_provers", ()) or ())
+    raw_langs = tuple(getattr(rec, "formal_languages", ()) or ())
+
+    if not prof or (prof == "web_crud" and not raw_provers):
+        classified = classify_formal_roi_profile(
+            handle=rec.handle,
+            policy_text=f"{rec.scope_summary} {rec.notes}".strip(),
+            scope_domains=rec.in_scope_assets,
+            in_scope_repos=rec.in_scope_repos,
+            repo_languages=raw_langs,
+            platform=rec.platform,
+        )
+        return {
+            "formal_roi_profile": str(classified["formal_roi_profile"]),
+            "formal_roi_score": float(classified["formal_roi_score"]),
+            "formal_languages": list(classified["formal_languages"]),
+            "preferred_provers": list(classified["preferred_provers"]),
+            "skip_heavy_provers": bool(classified["skip_heavy_provers"]),
+        }
+
+    spec = FORMAL_ROI_PROFILES.get(prof, FORMAL_ROI_PROFILES["web_crud"])
+    eff_score = float(raw_score) if raw_score is not None else float(spec["score"])
+    eff_provers = list(raw_provers) if raw_provers else list(spec["provers"])
+    return {
+        "formal_roi_profile": prof,
+        "formal_roi_score": eff_score,
+        "formal_languages": list(raw_langs),
+        "preferred_provers": eff_provers,
+        "skip_heavy_provers": bool(spec.get("skip_heavy_provers", prof == "web_crud")),
+    }
 
 
 class ProgramFeatureExtractor:
@@ -430,6 +472,7 @@ class ProgramFeatureExtractor:
 
         # Estimated scan cost in minutes for knapsack ROI budgeting
         est_minutes = 8.0 + min(25.0, 2.5 * src + 1.5 * api + 0.05 * wc + 2.0 * mob + 1.5 * ai)
+        roi_meta = _resolve_formal_roi_metadata(rec)
 
         return ExtractedProgramFeatures(
             handle=rec.handle,
@@ -441,6 +484,10 @@ class ProgramFeatureExtractor:
             launch_age_days=round(launch_age_days, 2),
             total_assets=total_assets,
             estimated_scan_minutes=round(est_minutes, 2),
+            formal_roi_profile=roi_meta["formal_roi_profile"],
+            formal_roi_score=float(roi_meta["formal_roi_score"]),
+            preferred_provers=tuple(roi_meta["preferred_provers"]),
+            skip_heavy_provers=bool(roi_meta["skip_heavy_provers"]),
         )
 
 
@@ -944,6 +991,10 @@ class PortfolioItem:
     bounty_max_usd: int
     response_efficiency_pct: float | None
     ai_in_scope: bool
+    formal_roi_profile: str = "web_crud"
+    formal_roi_score: float = 0.15
+    preferred_provers: tuple[str, ...] = ()
+    skip_heavy_provers: bool = True
 
 
 class DailyHuntPortfolioOptimizer:
@@ -1342,13 +1393,28 @@ def rank_hackerone_programs(
             all_records=all_records,
             capability_result=capability_by_handle.get(h),
         )
-        expected_val = round(0.55 * ltr_score + 0.30 * surv_72h + 0.15 * ts_bonus, 6)
+        roi_meta = _resolve_formal_roi_metadata(rec)
+        cap_info = capability_by_handle.get(h, {"eligible": True, "disqualified": False})
+        roe_ok = (
+            rec.status == "UNLOCKED"
+            and (rec.submission_state or "open").strip().lower() == "open"
+            and not bool(rec.roe_automated_prohibited)
+            and not bool(cap_info.get("disqualified"))
+        )
+        formal_roi_bonus = (
+            round(0.08 * max(0.0, float(roi_meta["formal_roi_score"]) - 0.15), 6)
+            if roe_ok
+            else 0.0
+        )
+        expected_val = round(0.55 * ltr_score + 0.30 * surv_72h + 0.15 * ts_bonus + formal_roi_bonus, 6)
 
         from engine.program_eligibility_db import get_program_policy_weight
 
         policy_w = get_program_policy_weight(rec.handle)
         raw_rank_score = ev_info["rank_score"]
         adj_rank_score = round(float(raw_rank_score) * policy_w, 6) if policy_w != 1.0 else raw_rank_score
+        if formal_roi_bonus > 0.0:
+            adj_rank_score = round(float(adj_rank_score) * (1.0 + formal_roi_bonus), 6)
 
         launch_staleness_log = math.log1p(max(0.0, ef.launch_age_days))
         sat_log = ef.feature_map["saturation_log"]
@@ -1372,13 +1438,18 @@ def rank_hackerone_programs(
                 "rank_score": adj_rank_score,
                 "raw_rank_score": raw_rank_score,
                 "policy_weight": policy_w,
+                "formal_roi_bonus": formal_roi_bonus,
+                "formal_roi_profile": roi_meta["formal_roi_profile"],
+                "formal_roi_score": roi_meta["formal_roi_score"],
+                "preferred_provers": list(roi_meta["preferred_provers"]),
+                "skip_heavy_provers": roi_meta["skip_heavy_provers"],
                 "launch_age_days": ef.launch_age_days,
                 "resolved_count": rec.resolved_count,
                 "first_response_hours": rec.first_response_hours,
                 "response_efficiency_pct": rec.response_efficiency_pct,
                 "total_assets": ef.total_assets,
             },
-            meta={"lane": ef.lane},
+            meta={"lane": ef.lane, "formal_roi_profile": roi_meta["formal_roi_profile"]},
         )
         pareto_candidates.append(cand)
         prelim_rows[h] = {
@@ -1398,6 +1469,12 @@ def rank_hackerone_programs(
             "roe_automated_prohibited": rec.roe_automated_prohibited,
             "roe_max_rps": rec.roe_max_rps,
             "in_scope_repos": list(rec.in_scope_repos),
+            "formal_roi_profile": roi_meta["formal_roi_profile"],
+            "formal_roi_score": roi_meta["formal_roi_score"],
+            "formal_roi_bonus": formal_roi_bonus,
+            "formal_languages": list(roi_meta["formal_languages"]),
+            "preferred_provers": list(roi_meta["preferred_provers"]),
+            "skip_heavy_provers": roi_meta["skip_heavy_provers"],
             "ltr_score": ltr_score,
             "survival_72h": round(surv_72h, 5),
             "thompson_bonus": ts_bonus,
@@ -1410,7 +1487,7 @@ def rank_hackerone_programs(
             "p_dup": ev_info["p_dup"],
             "p_triaged": ev_info["p_triaged"],
             "ev_router_breakdown": ev_info,
-            "capability_check": capability_by_handle.get(h, {"eligible": True, "disqualified": False}),
+            "capability_check": cap_info,
             "estimated_scan_minutes": ef.estimated_scan_minutes,
             "feature_attributions": attributions,
             "objectives": list(cand.objectives),
@@ -1469,6 +1546,10 @@ def rank_hackerone_programs(
                 bounty_max_usd=int(row["bounty_max_usd"]),
                 response_efficiency_pct=row["response_efficiency_pct"],
                 ai_in_scope=bool(row["ai_in_scope"]),
+                formal_roi_profile=str(row.get("formal_roi_profile") or "web_crud"),
+                formal_roi_score=float(row.get("formal_roi_score") or 0.15),
+                preferred_provers=tuple(row.get("preferred_provers") or ()),
+                skip_heavy_provers=bool(row.get("skip_heavy_provers", True)),
             )
         )
 

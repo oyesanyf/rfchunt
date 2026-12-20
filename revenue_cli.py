@@ -38,6 +38,9 @@ REVENUE_SUBCOMMANDS = {
     "lean-verify",
     "provision-formal",
     "formal-validate",
+    "formal-diff-fuzz",
+    "formal-signal-shield",
+    "formal-roi-tag",
     "ensemble-audit",
     "fast-ooda",
     "atlas-llm-eval",
@@ -169,6 +172,96 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Print JSON output to stdout.",
+    )
+
+    p_diff_fuzz = sub.add_parser(
+        "formal-diff-fuzz",
+        help="Run formal-spec differential fuzzer against a local repo/file or authorized loopback target.",
+    )
+    p_diff_fuzz.add_argument(
+        "--target",
+        required=True,
+        help="Local repository/file path or loopback URL (remote hosts blocked unless --authorized).",
+    )
+    p_diff_fuzz.add_argument(
+        "--suite",
+        default="all",
+        choices=[
+            "all",
+            "rfc9112_http_framing",
+            "jwt_oidc_protocol",
+            "crypto_hacl_bounds",
+            "path_uri_normalization",
+            "rfc9112",
+            "jwt",
+            "crypto",
+            "path",
+        ],
+        help="Differential oracle suite to execute (default: all).",
+    )
+    p_diff_fuzz.add_argument(
+        "--verify-patch-delta",
+        dest="verify_patch_delta",
+        action="store_true",
+        default=False,
+        help="Certify discrepancies with PatchDeltaReproducerVerifier in an isolated temp workspace.",
+    )
+    p_diff_fuzz.add_argument(
+        "--authorized",
+        action="store_true",
+        default=False,
+        help="Allow non-loopback remote targets.",
+    )
+    p_diff_fuzz.add_argument(
+        "--json-out",
+        dest="json_out",
+        default=None,
+        help="Optional file path to save the JSON report.",
+    )
+
+    p_sig_shield = sub.add_parser(
+        "formal-signal-shield",
+        help="Run Formal Signal Shield prover-backed false-positive suppression on candidate findings JSON.",
+    )
+    p_sig_shield.add_argument(
+        "--findings",
+        required=True,
+        help="Path to JSON file of candidate findings (list or {'findings': [...]}).",
+    )
+    p_sig_shield.add_argument(
+        "--repo",
+        default=None,
+        help="Optional repository root path.",
+    )
+    p_sig_shield.add_argument(
+        "--audit-out",
+        dest="audit_out",
+        default=None,
+        help="Optional output path for signal_shield_audit.json.",
+    )
+    p_sig_shield.add_argument(
+        "--no-live-prover",
+        dest="no_live_prover",
+        action="store_true",
+        default=False,
+        help="Disable live formal prover execution (evaluate cached/static checks only).",
+    )
+
+    p_roi_tag = sub.add_parser(
+        "formal-roi-tag",
+        help="Inspect or refresh Schema v3 formal verification ROI profiles in ProgramEligibilityDB.",
+    )
+    p_roi_tag.add_argument(
+        "--db-path",
+        dest="db_path",
+        default=None,
+        help="Optional path to program_eligibility.db (defaults to standard DB path).",
+    )
+    p_roi_tag.add_argument(
+        "--refresh",
+        action="store_true",
+        default=False,
+        help="Backfill formal verification ROI profiles across all rows in program_eligibility.",
     )
 
     p_ens = sub.add_parser("ensemble-audit", help="Run exhaustive Stage 0-5 --all --ensemble --proxy audit (exhaustive multi-engine fan-out by default).")
@@ -836,6 +929,109 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             "result": results_out[0] if len(results_out) == 1 else results_out,
         }
         print(json.dumps(out_payload, indent=2, default=str))
+        return 0
+
+    if args.command == "formal-diff-fuzz":
+        from engine.formal_diff_fuzzer import run_formal_diff_fuzzer
+
+        suite_aliases = {
+            "rfc9112": "rfc9112_http_framing",
+            "jwt": "jwt_oidc_protocol",
+            "crypto": "crypto_hacl_bounds",
+            "path": "path_uri_normalization",
+        }
+        resolved_suite = suite_aliases.get(str(args.suite), str(args.suite))
+        report = run_formal_diff_fuzzer(
+            args.target,
+            suite=resolved_suite,
+            verify_patch_delta=bool(args.verify_patch_delta),
+            authorized=bool(args.authorized),
+        )
+        payload = report.to_dict()
+        if getattr(args, "json_out", None):
+            out_p = Path(str(args.json_out))
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        print(json.dumps(payload, indent=2, default=str))
+        return 0 if report.status in ("completed", "no_matching_targets") else 1
+
+    if args.command == "formal-signal-shield":
+        from engine.formal_signal_shield import run_signal_shield_batch
+
+        findings_path = Path(str(args.findings))
+        if not findings_path.is_file():
+            print(
+                json.dumps({"status": "error", "error": f"Findings JSON file not found: {findings_path}"}),
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            parsed_findings = json.loads(findings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(
+                json.dumps({"status": "error", "error": f"Failed to parse findings JSON: {exc}"}),
+                file=sys.stderr,
+            )
+            return 2
+
+        if isinstance(parsed_findings, dict) and isinstance(parsed_findings.get("findings"), list):
+            findings_list = [dict(x) for x in parsed_findings["findings"] if isinstance(x, dict)]
+        elif isinstance(parsed_findings, list):
+            findings_list = [dict(x) for x in parsed_findings if isinstance(x, dict)]
+        elif isinstance(parsed_findings, dict):
+            findings_list = [dict(parsed_findings)]
+        else:
+            print(
+                json.dumps({"status": "error", "error": "Findings JSON must be a list or object with 'findings'."}),
+                file=sys.stderr,
+            )
+            return 2
+
+        result = run_signal_shield_batch(
+            findings_list,
+            repo_root=args.repo or None,
+            audit_output_path=args.audit_out or None,
+            run_live_prover=not bool(args.no_live_prover),
+        )
+        print(json.dumps(result, indent=2, default=str))
+        return 0
+
+    if args.command == "formal-roi-tag":
+        from engine.program_eligibility_db import ProgramEligibilityDB
+
+        db = ProgramEligibilityDB(db_path=args.db_path or None)
+        if bool(args.refresh):
+            summary = db.refresh_formal_roi_profiles()
+            print(
+                json.dumps(
+                    {
+                        "status": "refreshed",
+                        "db_path": str(db.db_path),
+                        **summary,
+                    },
+                    indent=2,
+                    default=str,
+                )
+            )
+            return 0
+
+        records = db.list_all()
+        by_profile: dict[str, int] = {}
+        for rec in records:
+            prof = str(getattr(rec, "formal_roi_profile", "web_crud") or "web_crud")
+            by_profile[prof] = by_profile.get(prof, 0) + 1
+        print(
+            json.dumps(
+                {
+                    "status": "summary",
+                    "db_path": str(db.db_path),
+                    "total": len(records),
+                    "by_profile": by_profile,
+                },
+                indent=2,
+                default=str,
+            )
+        )
         return 0
 
     if args.command == "ensemble-audit":
