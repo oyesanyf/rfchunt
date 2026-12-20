@@ -2678,7 +2678,7 @@ def synthesize_and_stage_drafts(
                     eligible_for_escalation,
                     repo_path=repo_root,
                     scan_profile="hackerone",
-                    max_candidates=6,
+                    max_candidates=None,
                     max_workers=1,
                     time_budget_sec=None,
                     min_free_ram_gb=1.5,

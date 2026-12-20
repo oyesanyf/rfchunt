@@ -3931,9 +3931,10 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "skip_heavy_provers": bool(roi_meta["skip_heavy_provers"]),
             "signal_shield_suppressed_fp": 0,
             "formal_handoff_promoted": 0,
+            "formal_diff_fuzzer_discrepancies": 0,
         }
 
-        # Stage 3.25: Bounded Fast Behavioral PoE Escalation (offline-safe, non-destructive)
+        # Stage 3.25: Fast Behavioral + Multi-Prover PoE Escalation (offline-safe, non-destructive, unbounded)
         # Promotes corroborated static HIGH/CRITICAL production-code leads to PROVEN_RUNTIME
         # when genuinely reproducible so Stage 3.5 / 3.6 can draft them under strict R3 HITL gates.
         if not args.dry_run and not args.embedded and not bool(getattr(args, "no_poe_escalation", False)):
@@ -3950,6 +3951,36 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             t_res["formal_handoff_promoted"] = int(
                 poe_esc.get("formal_handoff_promoted") or poe_esc.get("handoff_promoted_count") or 0
             )
+
+        # Stage 3.3: Formal-Spec Differential Fuzzer (offline-only, zero-timeout, non-fatal)
+        # Replays formal-spec rejected inputs against local parsers/verifiers and emits
+        # PROVEN_RUNTIME discrepancies for Stage 3.5 drafting when found.
+        if not args.dry_run and not args.embedded and target_dir.exists():
+            try:
+                from engine.formal_diff_fuzzer import run_formal_diff_fuzzer
+
+                diff_rep = run_formal_diff_fuzzer(
+                    target_dir,
+                    suite="all",
+                    verify_patch_delta=False,
+                    authorized=False,
+                    allowed_root=str(target_dir),
+                    timeout=None,
+                )
+                diff_findings = [d.to_finding() for d in diff_rep.discrepancies]
+                t_res["formal_diff_fuzzer"] = {
+                    "status": diff_rep.status,
+                    "cases_executed": int(diff_rep.cases_executed),
+                    "discrepancies_count": len(diff_findings),
+                }
+                t_res["formal_diff_fuzzer_discrepancies"] = len(diff_findings)
+                if diff_findings:
+                    (t_out / "formal_diff_fuzzer_findings.json").write_text(
+                        json.dumps({"findings": diff_findings, "report": diff_rep.to_dict()}, indent=2, default=str),
+                        encoding="utf-8",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                t_res["formal_diff_fuzzer"] = {"status": f"warning:{str(exc)[:200]}", "discrepancies_count": 0}
 
         # Stage 3.5: Auto-Port verified findings into QA-checked, secret/PHI-redacted HackerOne drafts
         # Uses shared persistent `submission_ledger.json` + SQLite `HuntDedupDB` to prevent duplicate drafts!

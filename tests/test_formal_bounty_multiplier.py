@@ -1268,3 +1268,207 @@ def test_vacuous_proof_obligations_never_falsely_refute_real_vulnerabilities(tmp
     assert verdict.epistemic_status == EpistemicStatus.UNRESOLVED.value
     assert verdict.missing_obligations >= 1
 
+
+def test_c_fstar_untranslated_and_narrowing_never_falsely_refute(tmp_path: Path) -> None:
+    """Real C/C++ overflow or multi-statement bodies must never be falsely refuted by F* tautologies."""
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_prover_suite import extract_and_verify_real_slice
+    from engine.formal_signal_shield import evaluate_finding_signal_shield
+
+    def _fake_fstar_ok(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="Verified module: RFCHuntSlice\nAll verification conditions discharged successfully",
+            stderr="",
+        )
+
+    c_narrow = tmp_path / "narrow_ovf.c"
+    c_narrow.write_text("int add_overflow(unsigned int a, unsigned int b) {\n    return a + b;\n}\n", encoding="utf-8")
+    f_narrow = {"finding_id": "C-OVF-NARROW", "file": "narrow_ovf.c", "line": 2, "cwe": "CWE-190", "title": "Integer overflow", "language": "c"}
+    res_n = extract_and_verify_real_slice(f_narrow, repo_root=tmp_path, prover="fstar_hacl", subprocess_runner=_fake_fstar_ok)
+    assert res_n.epistemic_status == EpistemicStatus.UNRESOLVED.value
+    assert int(res_n.provenance.get("missing_obligations") or 0) >= 1
+    v_n = evaluate_finding_signal_shield(f_narrow, formal_result=res_n.to_dict(), run_live_prover=False)
+    assert v_n.suppressed is False and v_n.epistemic_status == EpistemicStatus.UNRESOLVED.value
+
+    c_multi = tmp_path / "complex.c"
+    c_multi.write_text(
+        "uint32_t copy_len(uint32_t a, uint32_t b) {\n"
+        "    uint32_t n = a + b;\n"
+        "    if (n > 100) return n;\n"
+        "    return a;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    f_multi = {"finding_id": "C-OVF-MULTI", "file": "complex.c", "line": 2, "cwe": "CWE-190", "title": "Integer overflow", "language": "c"}
+    res_m = extract_and_verify_real_slice(f_multi, repo_root=tmp_path, prover="fstar_hacl", subprocess_runner=_fake_fstar_ok)
+    assert res_m.epistemic_status == EpistemicStatus.UNRESOLVED.value
+    v_m = evaluate_finding_signal_shield(f_multi, formal_result=res_m.to_dict(), run_live_prover=False)
+    assert v_m.suppressed is False and v_m.epistemic_status == EpistemicStatus.UNRESOLVED.value
+
+
+def test_signal_shield_blocks_tautological_obligations_across_all_6_provers(tmp_path: Path) -> None:
+    """Signal Shield must block tautological/vacuous proofs across Dafny/Verus/Lean4/F*/Rocq/Isabelle while allowing real proofs."""
+    from engine.epistemic_state import EpistemicStatus
+    from engine.formal_signal_shield import evaluate_finding_signal_shield
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact
+
+    cases = [
+        ("dafny_refl", "dafny", "method f(x: int) returns (res: int)\n  ensures res == res\n{ res := x; }", False),
+        ("dafny_ge_self", "dafny", "method f(x: int) returns (res: int)\n  ensures x >= x\n{ res := x; }", False),
+        ("dafny_inline_true", "dafny", "method f(x: int) returns (res: int) ensures true { res := x; }", False),
+        ("dafny_inline_real", "dafny", 'method f(role: string) returns (res: bool) ensures role != "admin" ==> !res { res := role == "admin"; }', True),
+        ("verus_true", "verus", "verus! { fn f(x: u64) -> (r: u64) ensures true { x } }", False),
+        ("verus_no_ensures", "verus", "verus! { fn check_auth(is_admin: bool) -> bool { true } }", False),
+        ("lean4_trivial", "lean4_ecosystem", "theorem id_nat (n : Nat) : n = n := rfl", False),
+        ("lean4_true", "lean4_ecosystem", "theorem t : True := trivial", False),
+        ("lean4_no_thm", "lean4_ecosystem", "def handle (x : Nat) : Nat := x", False),
+        ("lean4_real", "lean4_ecosystem", 'theorem guard_holds (role : String) (ok : Bool) : role != "admin" -> ok = false := by decide', True),
+        ("fstar_fun_true", "fstar_hacl", "module M\nval f : int -> Lemma (ensures (fun _ -> True))\nlet f x = ()", False),
+        ("fstar_nat_ge0", "fstar_hacl", "module M\nlet f (x: nat) : Tot nat = 0\nval l : x:nat -> Lemma (ensures (let r = f x in r >= 0))\nlet l x = ()", False),
+        ("rocq_trivial", "rocq_mathcomp", "Theorem t (n : nat) : n = n. Proof. reflexivity. Qed.", False),
+        ("rocq_true", "rocq_mathcomp", "Theorem t : True. Proof. exact I. Qed.", False),
+        ("isabelle_trivial", "isabelle_hol", 'theory T imports Main begin lemma t: "True" by simp end', False),
+    ]
+    for name, prov, src, exp_suppressed in cases:
+        v = evaluate_finding_signal_shield(
+            {"finding_id": name, "cwe": "CWE-89", "title": "SQLi"},
+            formal_result={
+                "prover": prov,
+                "status": "refuted_explicit_guard",
+                "epistemic_status": EpistemicStatus.REFUTED.value,
+                "slice_grounded": True,
+                "slice_sha256": "a" * 64,
+                "proof_source": src,
+            },
+            run_live_prover=False,
+        )
+        assert v.suppressed is exp_suppressed, f"Unexpected Signal Shield result on {name}: {v}"
+
+    # Native .lean file with trivial theorem must set missing_obligations=1
+    triv_lean = tmp_path / "Trivial.lean"
+    triv_lean.write_text("theorem id_nat (n : Nat) : n = n := rfl\n", encoding="utf-8")
+    art = build_grounded_prover_artifact({"file": "Trivial.lean", "line": 1}, repo_root=tmp_path)
+    assert art.slice_grounded is True
+    assert art.missing_obligations >= 1
+
+
+def test_diff_fuzzer_relative_imports_async_instance_methods_patch_delta_and_loopback_http(tmp_path: Path) -> None:
+    """formal_diff_fuzzer must handle package relative imports, async def, instance methods, dotted PatchDelta, and loopback HTTP."""
+    import http.server
+    import socketserver
+    import threading
+    from engine.formal_diff_fuzzer import (
+        ALL_SUITES,
+        SUITE_JWT_OIDC,
+        SUITE_PATH_URI,
+        SUITE_RFC9112,
+        _discover_repo_targets,
+        pair_with_patch_delta_reproducer,
+        run_formal_diff_fuzzer,
+    )
+
+    pkg = tmp_path / "mypkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "helpers.py").write_text("import os\ndef join_it(a, b):\n    return os.path.join(a, b)\n", encoding="utf-8")
+    router_file = pkg / "router.py"
+    router_file.write_text(
+        "from .helpers import join_it\n\n"
+        "class PathRouter:\n"
+        "    @staticmethod\n"
+        "    def resolve_path(root, user_path):\n"
+        "        return join_it(root, user_path)\n\n"
+        "async def parse_http_request(raw):\n"
+        '    return {"ok": True}\n\n'
+        "class AuthSvc:\n"
+        "    def verify_jwt(self, tok):\n"
+        '        return {"valid": True}\n',
+        encoding="utf-8",
+    )
+
+    discovered = _discover_repo_targets(tmp_path, ALL_SUITES)
+    syms = {sym for _, sym, _ in discovered}
+    assert {"PathRouter.resolve_path", "parse_http_request", "AuthSvc.verify_jwt"}.issubset(syms)
+
+    rep = run_formal_diff_fuzzer(tmp_path, suite="all", verify_patch_delta=False, allowed_root=str(tmp_path))
+    assert rep.status == "completed"
+    found_syms = {d.target_symbol for d in rep.discrepancies}
+    assert {"PathRouter.resolve_path", "parse_http_request", "AuthSvc.verify_jwt"}.issubset(found_syms)
+
+    # PatchDelta certification must succeed without SyntaxError on staticmethod, instance method, and async def
+    for target_sym, target_suite in (
+        ("PathRouter.resolve_path", SUITE_PATH_URI),
+        ("AuthSvc.verify_jwt", SUITE_JWT_OIDC),
+        ("parse_http_request", SUITE_RFC9112),
+    ):
+        disc = next(d for d in rep.discrepancies if d.target_symbol == target_sym and d.suite == target_suite)
+        cert = pair_with_patch_delta_reproducer(disc, target_file=router_file, allowed_root=str(tmp_path))
+        assert cert.patch_delta_certified is True, f"PatchDelta failed for {target_sym}: {cert.patch_delta_result}"
+
+    # Loopback HTTP endpoint differential fuzzing
+    class _VulnHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"accepted": true}')
+
+        def log_message(self, *args):
+            pass
+
+    with socketserver.TCPServer(("127.0.0.1", 0), _VulnHandler) as httpd:
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            rep_http = run_formal_diff_fuzzer(f"http://127.0.0.1:{port}/api", suite=SUITE_JWT_OIDC)
+            assert rep_http.status == "completed"
+            assert rep_http.cases_executed >= 1
+            assert len(rep_http.discrepancies) >= 1
+        finally:
+            httpd.shutdown()
+
+
+def test_mcp_proof_oracle_zero_timeout_and_unbounded_python_harness(tmp_path: Path) -> None:
+    """Verify mcp_server ProofOracle zero default timeout (no 5000ms clamp) and unbounded Python behavioral harness."""
+    from unittest.mock import patch
+    from engine.fast_poe_escalator import _build_python_behavioral_harness
+    from engine.proof_oracle_suite import ProofOracleResult
+    from mcp_server import TerminatorMCPServer
+
+    # 1. Python behavioral harness must not cap candidate functions at [:6]
+    py_harness = _build_python_behavioral_harness(
+        family="multi_sink_taint_phi",
+        target_rel="m.py",
+        func_hint="",
+        line_num=1,
+        rule_id="R1",
+    )
+    assert "return fns[:6]" not in py_harness
+    assert "return fns" in py_harness
+
+    # 2. mcp_server run_mathematical_proof_oracle defaults to timeout_ms=None and honors >5000ms without clamping
+    captured_timeouts: list[Any] = []
+
+    def _fake_oracle(*, technique, template, params=None, timeout_ms=None):
+        captured_timeouts.append(timeout_ms)
+        return ProofOracleResult(
+            oracle_kind="smt_string",
+            template=template,
+            status="UNKNOWN",
+            epistemic_effect="NO_OP",
+            witness={},
+            trace=[],
+            solver_version="test",
+            elapsed_ms=1.0,
+            rationale="mock",
+        )
+
+    srv = TerminatorMCPServer(db_path=str(tmp_path / "test_mcp.db"))
+    with patch("engine.proof_oracle_suite.ProofOracleSuite.run_oracle", side_effect=_fake_oracle):
+        srv._execute_tool("run_mathematical_proof_oracle", {"technique": "smt_string", "template": "url_scheme_wildcard_bypass"})
+        srv._execute_tool("run_mathematical_proof_oracle", {"technique": "smt_string", "template": "url_scheme_wildcard_bypass", "timeout_ms": 12000})
+    assert captured_timeouts == [None, 12000]
+
+

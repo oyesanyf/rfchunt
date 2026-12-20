@@ -29,6 +29,7 @@ Safety Invariants:
 from __future__ import annotations
 
 import ast
+import asyncio
 import base64
 from dataclasses import asdict, dataclass, field
 import hashlib
@@ -42,13 +43,16 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+import urllib.error
 import urllib.parse
+import urllib.request
 
 try:
     import z3  # type: ignore
@@ -1126,6 +1130,15 @@ def _invoke_target_callable(
             res = _call_crypto_callable(fn, params, case.payload)
         else:
             res = fn(case.payload)
+        if inspect.iscoroutine(res):
+            try:
+                res.send(None)
+            except StopIteration as stop:
+                res = stop.value
+            else:
+                res = asyncio.run(res)
+        elif inspect.isawaitable(res):
+            res = asyncio.run(res)
     except TypeError as exc:
         # Signature mismatch (e.g. missing required domain context in auto-discovery)
         return "error", f"signature_error:{exc}"
@@ -1218,7 +1231,7 @@ def _classify_target_result(
         if verdict_val.startswith("reject"):
             return "reject", repr(res)[:400]
 
-        if res.get("accepted") is True or res.get("valid") is True:
+        if res.get("accepted") is True or res.get("valid") is True or res.get("ok") is True:
             return "accept", repr(res)[:400]
         if isinstance(status_code, int) and 200 <= status_code < 300:
             return "accept", repr(res)[:400]
@@ -1356,7 +1369,7 @@ def _discover_repo_targets(
             continue
 
         for node in tree.body:
-            if isinstance(node, ast.FunctionDef):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if node.name.startswith("_"):
                     continue
                 for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
@@ -1364,13 +1377,7 @@ def _discover_repo_targets(
                         targets.append((py_path, node.name, suite_name))
             elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
                 for sub in node.body:
-                    if not isinstance(sub, ast.FunctionDef) or sub.name.startswith("_"):
-                        continue
-                    decs = [
-                        (d.id if isinstance(d, ast.Name) else "")
-                        for d in getattr(sub, "decorator_list", ())
-                    ]
-                    if "staticmethod" not in decs and "classmethod" not in decs:
+                    if not isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) or sub.name.startswith("_"):
                         continue
                     qual = f"{node.name}.{sub.name}"
                     for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
@@ -1381,15 +1388,85 @@ def _discover_repo_targets(
 
 
 _ISOLATED_RUNNER_CODE = r'''
+import importlib
+import importlib.util
+import inspect
 import json
 import os
 import socket
 import sys
 from pathlib import Path
-import importlib.util
+
+_REAL_SOCKET = socket.socket
+
+class _OfflineSocket(_REAL_SOCKET):
+    def connect(self, *args, **kwargs):
+        raise PermissionError("rfchunt_offline_isolation: network disabled")
+    def connect_ex(self, *args, **kwargs):
+        raise PermissionError("rfchunt_offline_isolation: network disabled")
+    def sendto(self, *args, **kwargs):
+        raise PermissionError("rfchunt_offline_isolation: network disabled")
 
 def _blocked_net(*args, **kwargs):
     raise PermissionError("rfchunt_offline_isolation: network disabled")
+
+
+def _load_target_module(fpath: str, repo_root: str):
+    p = Path(fpath).resolve()
+    # Walk up package directories containing __init__.py so relative imports work cleanly.
+    pkg_parts = [p.stem]
+    cur = p.parent
+    while (cur / "__init__.py").is_file():
+        pkg_parts.insert(0, cur.name)
+        cur = cur.parent
+    if len(pkg_parts) > 1:
+        pkg_parent = str(cur)
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        try:
+            return importlib.import_module(".".join(pkg_parts))
+        except Exception:
+            pass
+    if str(p.parent) not in sys.path:
+        sys.path.insert(0, str(p.parent))
+    spec = importlib.util.spec_from_file_location("_rfchunt_target_mod", str(p))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _resolve_target_callable(mod, sym: str):
+    parts = sym.split(".")
+    if len(parts) == 1:
+        fn = getattr(mod, parts[0], None)
+        return fn if callable(fn) else None
+    cls = getattr(mod, parts[0], None)
+    if cls is None:
+        return None
+    attr_name = parts[1]
+    raw_attr = inspect.getattr_static(cls, attr_name, None) if isinstance(cls, type) else getattr(cls, attr_name, None)
+    if isinstance(raw_attr, (staticmethod, classmethod)):
+        fn = getattr(cls, attr_name, None)
+        return fn if callable(fn) else None
+    if isinstance(cls, type):
+        # Regular instance method: instantiate cls() (or cls.__new__(cls) fallback) so self is bound.
+        inst = None
+        try:
+            inst = cls()
+        except Exception:
+            try:
+                inst = cls.__new__(cls)
+            except Exception:
+                inst = None
+        if inst is not None:
+            fn = getattr(inst, attr_name, None)
+            if callable(fn):
+                return fn
+    fn = getattr(cls, attr_name, None)
+    return fn if callable(fn) else None
+
 
 def main():
     job_path = Path(sys.argv[1])
@@ -1405,7 +1482,7 @@ def main():
     if repo_root and repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    socket.socket = _blocked_net
+    socket.socket = _OfflineSocket
     socket.create_connection = _blocked_net
 
     results = []
@@ -1416,16 +1493,10 @@ def main():
         suite = item["suite"]
         allowed_root = job.get("allowed_root", "/srv/public")
         try:
-            spec = importlib.util.spec_from_file_location("_rfchunt_target_mod", fpath)
-            if spec is None or spec.loader is None:
+            mod = _load_target_module(fpath, repo_root)
+            if mod is None:
                 continue
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            fn = mod
-            for part in sym.split("."):
-                fn = getattr(fn, part, None)
-                if fn is None:
-                    break
+            fn = _resolve_target_callable(mod, sym)
             if not callable(fn):
                 continue
             cases, discs = _evaluate_callable_against_suite(
@@ -1541,19 +1612,52 @@ def _synthesize_unpatched_stub(symbol: str, discrepancy: DiffDiscrepancy) -> str
 def _synthesize_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy) -> str:
     """
     Produces a patched copy of `orig_source` that wraps `discrepancy.target_symbol`
-    with an explicit formal-spec rejection guard for `discrepancy.suite` so that
+    (top-level function or dotted `ClassName.method_name`, sync or async) with an
+    explicit formal-spec rejection guard for `discrepancy.suite` so that
     `PatchDeltaReproducerVerifier` can verify fail-before-fix / pass-after-fix
     strictly inside an isolated temporary directory.
     """
     sym = discrepancy.target_symbol
     suite = discrepancy.suite
+    safe_sym = re.sub(r"[^A-Za-z0-9_]", "_", sym)
+    is_dotted = "." in sym
+    cls_name, meth_name = sym.split(".", 1) if is_dotted else ("", sym)
+
+    if is_dotted:
+        preamble = textwrap.dedent(f'''
+            # --- RFCHunt Formal Spec Guard ({suite}) ---
+            import inspect as _rfchunt_inspect_{safe_sym}
+            _rfchunt_raw_attr_{safe_sym} = _rfchunt_inspect_{safe_sym}.getattr_static({cls_name}, {meth_name!r})
+            _rfchunt_is_static_{safe_sym} = isinstance(_rfchunt_raw_attr_{safe_sym}, staticmethod)
+            _rfchunt_is_cls_{safe_sym} = isinstance(_rfchunt_raw_attr_{safe_sym}, classmethod)
+            _rfchunt_orig_{safe_sym} = (
+                _rfchunt_raw_attr_{safe_sym}.__func__
+                if isinstance(_rfchunt_raw_attr_{safe_sym}, (staticmethod, classmethod))
+                else _rfchunt_raw_attr_{safe_sym}
+            )
+            _rfchunt_strip_first_{safe_sym} = not _rfchunt_is_static_{safe_sym}
+        ''')
+        bind_tail = textwrap.dedent(f'''
+            if _rfchunt_is_static_{safe_sym}:
+                setattr({cls_name}, {meth_name!r}, staticmethod(_rfchunt_guard_{safe_sym}))
+            elif _rfchunt_is_cls_{safe_sym}:
+                setattr({cls_name}, {meth_name!r}, classmethod(_rfchunt_guard_{safe_sym}))
+            else:
+                setattr({cls_name}, {meth_name!r}, _rfchunt_guard_{safe_sym})
+        ''')
+    else:
+        preamble = textwrap.dedent(f'''
+            # --- RFCHunt Formal Spec Guard ({suite}) ---
+            _rfchunt_orig_{safe_sym} = {sym}
+            _rfchunt_strip_first_{safe_sym} = False
+        ''')
+        bind_tail = f"{sym} = _rfchunt_guard_{safe_sym}\n"
 
     if suite == SUITE_RFC9112:
-        guard_body = textwrap.dedent(f'''
-            # --- RFCHunt Formal Spec Guard ({suite}) ---
-            _rfchunt_orig_{sym} = {sym}
-
-            def {sym}(raw_http, *args, **kwargs):
+        check_body = textwrap.dedent(f'''
+            def _rfchunt_guard_{safe_sym}(*args, **kwargs):
+                eff_args = args[1:] if (_rfchunt_strip_first_{safe_sym} and args) else args
+                raw_http = eff_args[0] if eff_args else kwargs.get("raw_http", kwargs.get("raw", b""))
                 raw = raw_http.encode("latin-1", errors="replace") if isinstance(raw_http, str) else bytes(raw_http)
                 idx = raw.find(b"\\r\\n\\r\\n")
                 head = raw[:idx] if idx != -1 else raw
@@ -1594,18 +1698,17 @@ def _synthesize_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy) -> s
                     raise ValueError("RFC 9112 §6.3 violation: invalid Transfer-Encoding sequence")
                 if len(set(cls)) > 1:
                     raise ValueError("RFC 9112 §6.3 violation: conflicting Content-Length headers")
-                return _rfchunt_orig_{sym}(raw_http, *args, **kwargs)
+                return _rfchunt_orig_{safe_sym}(*args, **kwargs)
         ''')
     elif suite == SUITE_JWT_OIDC:
-        guard_body = textwrap.dedent(f'''
-            # --- RFCHunt Formal Spec Guard ({suite}) ---
+        check_body = textwrap.dedent(f'''
             import base64 as _rfchunt_b64
             import json as _rfchunt_json
             import time as _rfchunt_time
 
-            _rfchunt_orig_{sym} = {sym}
-
-            def {sym}(token, *args, **kwargs):
+            def _rfchunt_guard_{safe_sym}(*args, **kwargs):
+                eff_args = args[1:] if (_rfchunt_strip_first_{safe_sym} and args) else args
+                token = eff_args[0] if eff_args else kwargs.get("token", kwargs.get("tok", ""))
                 parts = str(token or "").split(".")
                 if len(parts) != 3 or not parts[2]:
                     raise ValueError("RFC 7519 violation: invalid or unsigned JWT")
@@ -1638,17 +1741,14 @@ def _synthesize_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy) -> s
                 if "nbf" in claims and int(claims["nbf"]) > now:
                     raise ValueError("RFC 7519 §4.1.5 violation: token not yet valid")
                 if alg == "HS256":
-                    # Reject forged RS256->HS256 confusion tokens without trusted key
                     raise ValueError("RFC 8725 violation: untrusted HS256 verification")
-                return _rfchunt_orig_{sym}(token, *args, **kwargs)
+                return _rfchunt_orig_{safe_sym}(*args, **kwargs)
         ''')
     elif suite == SUITE_CRYPTO_HACL:
-        guard_body = textwrap.dedent(f'''
-            # --- RFCHunt Formal Spec Guard ({suite}) ---
-            _rfchunt_orig_{sym} = {sym}
-
-            def {sym}(*args, **kwargs):
-                payload = args[0] if len(args) == 1 and isinstance(args[0], dict) else kwargs
+        check_body = textwrap.dedent(f'''
+            def _rfchunt_guard_{safe_sym}(*args, **kwargs):
+                eff_args = args[1:] if (_rfchunt_strip_first_{safe_sym} and args) else args
+                payload = eff_args[0] if len(eff_args) == 1 and isinstance(eff_args[0], dict) else kwargs
                 if isinstance(payload, dict):
                     op = str(payload.get("op") or "")
                     if op == "aead_decrypt":
@@ -1674,32 +1774,34 @@ def _synthesize_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy) -> s
                 raise ValueError("HACL* formal crypto bound rejected invalid input")
         ''')
     else:  # SUITE_PATH_URI
-        guard_body = textwrap.dedent(f'''
-            # --- RFCHunt Formal Spec Guard ({suite}) ---
+        check_body = textwrap.dedent(f'''
             import posixpath as _rfchunt_posix
             import unicodedata as _rfchunt_ucd
             import urllib.parse as _rfchunt_url
 
-            _rfchunt_orig_{sym} = {sym}
-
-            def {sym}(*args, **kwargs):
-                raw_path = str(args[0] if args else kwargs.get("raw_path", ""))
-                allowed_root = str(args[1] if len(args) > 1 else kwargs.get("allowed_root", "/srv/public"))
-                if "\\x00" in raw_path:
-                    raise ValueError("Path confinement violation: NUL byte")
-                decoded = _rfchunt_url.unquote(_rfchunt_url.unquote(raw_path))
-                normed = _rfchunt_ucd.normalize("NFKC", decoded)
-                for candidate in (raw_path, decoded, normed):
-                    fwd = candidate.replace("\\\\", "/")
-                    if fwd.startswith("//") or candidate.startswith("/\\\\"):
-                        raise ValueError("Path confinement violation: authority prefix")
-                    parts = [p.strip() for p in fwd.split("/") if p]
-                    if ".." in parts:
-                        raise ValueError("Path confinement violation: traversal segment")
-                return _rfchunt_orig_{sym}(*args, **kwargs)
+            def _rfchunt_guard_{safe_sym}(*args, **kwargs):
+                eff_args = args[1:] if (_rfchunt_strip_first_{safe_sym} and args) else args
+                path_candidates = [str(a) for a in eff_args if isinstance(a, str)]
+                for k in ("raw_path", "user_path", "path", "rel_path", "filename"):
+                    if k in kwargs and kwargs[k] is not None:
+                        path_candidates.append(str(kwargs[k]))
+                for raw_path in path_candidates:
+                    if "\\x00" in raw_path:
+                        raise ValueError("Path confinement violation: NUL byte")
+                    decoded = _rfchunt_url.unquote(_rfchunt_url.unquote(raw_path))
+                    normed = _rfchunt_ucd.normalize("NFKC", decoded)
+                    for candidate in (raw_path, decoded, normed):
+                        fwd = candidate.replace("\\\\", "/")
+                        if fwd.startswith("//") or candidate.startswith("/\\\\"):
+                            raise ValueError("Path confinement violation: authority prefix")
+                        parts = [p.strip() for p in fwd.split("/") if p]
+                        if ".." in parts:
+                            raise ValueError("Path confinement violation: traversal segment")
+                return _rfchunt_orig_{safe_sym}(*args, **kwargs)
         ''')
 
-    return orig_source.rstrip() + "\n\n" + guard_body.lstrip("\n")
+    guard_body = preamble.lstrip("\n") + "\n" + check_body.lstrip("\n") + "\n" + bind_tail.lstrip("\n")
+    return orig_source.rstrip() + "\n\n" + guard_body
 
 
 def _synthesize_reproducer_test(
@@ -1711,20 +1813,57 @@ def _synthesize_reproducer_test(
     allowed_root: str = "/srv/public",
 ) -> str:
     payload_literal = repr(payload)
-    if discrepancy.suite == SUITE_PATH_URI:
-        invoke_expr = f"{symbol}(payload, {allowed_root!r})"
-    else:
-        invoke_expr = f"{symbol}(payload)"
+    import_name = symbol.split(".", 1)[0] if "." in symbol else symbol
 
     return textwrap.dedent(
         f'''\
         """Auto-generated formal-spec differential reproducer ({discrepancy.suite}/{discrepancy.case_id})."""
 
+        import asyncio
+        import inspect
         import os
         import posixpath
         import re
         from pathlib import Path
-        from {module_stem} import {symbol}
+        from {module_stem} import {import_name} as _rfchunt_root_obj
+
+
+        def _resolve_target_fn():
+            sym = {symbol!r}
+            if "." not in sym:
+                return _rfchunt_root_obj
+            _, meth_name = sym.split(".", 1)
+            raw_attr = inspect.getattr_static(_rfchunt_root_obj, meth_name, None) if isinstance(_rfchunt_root_obj, type) else getattr(_rfchunt_root_obj, meth_name, None)
+            if isinstance(raw_attr, (staticmethod, classmethod)):
+                return getattr(_rfchunt_root_obj, meth_name)
+            if isinstance(_rfchunt_root_obj, type):
+                try:
+                    inst = _rfchunt_root_obj()
+                except Exception:
+                    inst = _rfchunt_root_obj.__new__(_rfchunt_root_obj)
+                return getattr(inst, meth_name)
+            return getattr(_rfchunt_root_obj, meth_name)
+
+
+        def _invoke_repro(fn, payload, allowed_root):
+            try:
+                params = list(inspect.signature(fn).parameters.values())
+            except (TypeError, ValueError):
+                params = []
+            if {discrepancy.suite!r} == {SUITE_PATH_URI!r}:
+                if len(params) >= 2:
+                    p0 = params[0].name.lower()
+                    if any(tok in p0 for tok in ("root", "base", "dir", "allowed")):
+                        res = fn(allowed_root, payload)
+                    else:
+                        res = fn(payload, allowed_root)
+                else:
+                    res = fn(payload)
+            else:
+                res = fn(payload)
+            if inspect.isawaitable(res):
+                res = asyncio.run(res)
+            return res
 
 
         def _path_escapes(resolved: str, allowed_root: str) -> bool:
@@ -1736,21 +1875,31 @@ def _synthesize_reproducer_test(
                 return True
             if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]{{1,}}://", resolved):
                 return True
-            if len(res_fwd) >= 3 and res_fwd[0].isalpha() and res_fwd[1:3] == ":/":
-                res_fwd = res_fwd[2:]
-            if not res_fwd.startswith("/"):
+            is_posix_root = root_fwd.startswith("/") and not (len(root_fwd) >= 2 and root_fwd[1] == ":")
+            if is_posix_root:
+                if len(res_fwd) >= 3 and res_fwd[0].isalpha() and res_fwd[1:3] == ":/":
+                    res_fwd = res_fwd[2:]
+                if not res_fwd.startswith("/"):
+                    return True
+                norm_res = posixpath.normpath(res_fwd)
+                norm_root = posixpath.normpath(root_fwd)
+                if ".." in norm_res.split("/"):
+                    return True
+                return not (norm_res == norm_root or norm_res.startswith(norm_root + "/"))
+            norm_root = os.path.normpath(os.path.abspath(allowed_root))
+            norm_res = os.path.normpath(os.path.abspath(resolved))
+            try:
+                common = os.path.commonpath([norm_root, norm_res])
+                return os.path.normcase(common) != os.path.normcase(norm_root)
+            except ValueError:
                 return True
-            norm_res = posixpath.normpath(res_fwd)
-            norm_root = posixpath.normpath(root_fwd)
-            if ".." in norm_res.split("/"):
-                return True
-            return not (norm_res == norm_root or norm_res.startswith(norm_root + "/"))
 
 
         def test_formal_spec_rejects_discrepancy():
             payload = {payload_literal}
+            fn = _resolve_target_fn()
             try:
-                res = {invoke_expr}
+                res = _invoke_repro(fn, payload, {allowed_root!r})
             except Exception:
                 return
             if res is None or res is False:
@@ -1839,13 +1988,29 @@ def pair_with_patch_delta_reproducer(
     mod_filename = resolved_file.name if resolved_file is not None else "diff_target_mod.py"
     if not mod_filename.endswith(".py"):
         mod_filename = "diff_target_mod.py"
-    mod_stem = Path(mod_filename).stem
+
+    pkg_parts: List[str] = []
+    top_pkg_dir: Optional[Path] = None
+    if resolved_file is not None and resolved_file.suffix == ".py" and (resolved_file.parent / "__init__.py").is_file():
+        pkg_parts = [resolved_file.stem]
+        cur_pkg = resolved_file.parent
+        while (cur_pkg / "__init__.py").is_file():
+            pkg_parts.insert(0, cur_pkg.name)
+            top_pkg_dir = cur_pkg
+            cur_pkg = cur_pkg.parent
+
+    mod_import_path = ".".join(pkg_parts) if len(pkg_parts) > 1 else Path(mod_filename).stem
+    rel_target_path = (
+        resolved_file.relative_to(top_pkg_dir.parent).as_posix()
+        if (resolved_file is not None and top_pkg_dir is not None and len(pkg_parts) > 1)
+        else mod_filename
+    )
 
     test_code = (
         reproducer_code
         if reproducer_code is not None
         else _synthesize_reproducer_test(
-            mod_stem,
+            mod_import_path,
             sym,
             discrepancy,
             payload,
@@ -1855,14 +2020,23 @@ def pair_with_patch_delta_reproducer(
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_repro_"))
     try:
-        target_copy = tmp_dir / mod_filename
-        target_copy.write_text(orig_src, encoding="utf-8")
+        if top_pkg_dir is not None and len(pkg_parts) > 1:
+            shutil.copytree(
+                top_pkg_dir,
+                tmp_dir / top_pkg_dir.name,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "node_modules"),
+            )
+            target_copy = tmp_dir / Path(rel_target_path)
+            target_copy.write_text(orig_src, encoding="utf-8")
+        else:
+            target_copy = tmp_dir / mod_filename
+            target_copy.write_text(orig_src, encoding="utf-8")
         # Materialize standalone test_diff_repro.py in isolated temp dir
         (tmp_dir / "test_diff_repro.py").write_text(test_code, encoding="utf-8")
 
         finding = discrepancy.to_finding()
-        finding["file_path"] = mod_filename
-        finding["file"] = mod_filename
+        finding["file_path"] = rel_target_path
+        finding["file"] = rel_target_path
         finding["function_name"] = sym
         finding["symbol"] = sym
 
@@ -1870,7 +2044,7 @@ def pair_with_patch_delta_reproducer(
             finding,
             test_code,
             repo_path=tmp_dir,
-            patched_files={mod_filename: effective_patched},
+            patched_files={rel_target_path: effective_patched},
             timeout=timeout,
         )
         discrepancy.patch_delta_certified = bool(delta_res.patch_delta_certified)
@@ -1900,6 +2074,101 @@ def _infer_suite_for_callable(fn: Callable[..., Any]) -> str:
     return SUITE_RFC9112
 
 
+def _fuzz_http_endpoint(
+    url: str,
+    suites: Sequence[str],
+    *,
+    timeout: Optional[float] = None,
+) -> Tuple[int, List[DiffDiscrepancy], str]:
+    """
+    Replays spec-rejected inputs against an authorized or loopback HTTP endpoint
+    (`http://127.0.0.1:...`, `http://localhost:...`, or explicitly `authorized=True`).
+    A 2xx response to a spec-rejected payload emits a `DiffDiscrepancy`.
+    """
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    cases_executed = 0
+    discrepancies: List[DiffDiscrepancy] = []
+    any_connected = False
+
+    for suite_name in suites:
+        if suite_name == SUITE_CRYPTO_HACL:
+            continue
+        cases = get_suite_cases(suite_name)
+        for case in cases:
+            cases_executed += 1
+            accepted = False
+            resp_summary = ""
+            try:
+                if suite_name == SUITE_RFC9112 and parsed.scheme.lower() == "http":
+                    raw_req = case.payload if isinstance(case.payload, (bytes, bytearray)) else str(case.payload).encode("latin-1", errors="replace")
+                    with socket.create_connection((host, port), timeout=timeout) as sock:
+                        any_connected = True
+                        sock.settimeout(timeout)
+                        sock.sendall(raw_req)
+                        raw_resp = sock.recv(1024)
+                    first_line = raw_resp.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+                    m_sc = re.match(r"^HTTP/\d+\.\d+\s+(\d{3})", first_line)
+                    sc = int(m_sc.group(1)) if m_sc else 0
+                    resp_summary = first_line[:240]
+                    if 200 <= sc < 300:
+                        accepted = True
+                elif suite_name == SUITE_JWT_OIDC:
+                    req = urllib.request.Request(
+                        url,
+                        headers={"Authorization": f"Bearer {case.payload}"},
+                        method="GET",
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        any_connected = True
+                        sc = int(getattr(resp, "status", 0) or 0)
+                        body = resp.read(256).decode("utf-8", errors="replace")
+                        resp_summary = f"HTTP {sc}: {body[:200]}"
+                        if 200 <= sc < 300:
+                            accepted = True
+                elif suite_name == SUITE_PATH_URI:
+                    sep = "&" if "?" in url else "?"
+                    probe_url = f"{url}{sep}path={urllib.parse.quote(str(case.payload), safe='')}"
+                    req = urllib.request.Request(probe_url, method="GET")
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        any_connected = True
+                        sc = int(getattr(resp, "status", 0) or 0)
+                        body = resp.read(256).decode("utf-8", errors="replace")
+                        resp_summary = f"HTTP {sc}: {body[:200]}"
+                        if 200 <= sc < 300:
+                            accepted = True
+            except urllib.error.HTTPError:
+                any_connected = True
+                accepted = False
+            except OSError:
+                accepted = False
+
+            if accepted:
+                discrepancies.append(
+                    DiffDiscrepancy(
+                        suite=case.suite,
+                        case_id=case.case_id,
+                        spec_origin=case.spec_origin,
+                        cwe=case.cwe,
+                        severity=case.severity,
+                        title=f"[{case.suite}] Spec-rejected input '{case.case_id}' accepted by {url}",
+                        target_file=url,
+                        target_symbol=f"HTTP:{parsed.path or '/'}",
+                        payload_repr=repr(case.payload),
+                        spec_verdict=case.spec_verdict,
+                        target_verdict="accept",
+                        target_output=resp_summary,
+                        epistemic_status="PROVEN_RUNTIME",
+                        poe_level=3,
+                        independent_oracle_id="formal_spec_diff_fuzzer",
+                    )
+                )
+
+    status = "completed" if any_connected else "endpoint_unreachable"
+    return cases_executed, discrepancies, status
+
+
 def run_formal_diff_fuzzer(
     target: Union[str, Path, Callable[..., Any]],
     *,
@@ -1912,7 +2181,7 @@ def run_formal_diff_fuzzer(
 ) -> FormalDiffFuzzReport:
     """
     Runs RFCHunt's formal-spec differential fuzzer against a local callable,
-    `target_parsers` mapping, or local repository/file path.
+    `target_parsers` mapping, local repository/file path, or loopback/authorized HTTP URL.
     """
     t0 = time.monotonic()
     target_label = getattr(target, "__name__", None) or str(target)
@@ -1977,16 +2246,24 @@ def run_formal_diff_fuzzer(
             cases_executed += len(cases)
             discrepancies.extend(discs)
     else:
-        tpath = Path(str(target))
-        if tpath.exists():
-            cases_executed, discrepancies, status = scan_repo_with_diff_fuzzer(
-                tpath,
-                suites=active_suites,
-                allowed_root=allowed_root,
+        raw_t = str(target or "").strip()
+        if re.match(r"^https?://", raw_t, re.IGNORECASE):
+            cases_executed, discrepancies, status = _fuzz_http_endpoint(
+                raw_t,
+                active_suites,
                 timeout=timeout,
             )
         else:
-            status = "target_not_found"
+            tpath = Path(raw_t)
+            if tpath.exists():
+                cases_executed, discrepancies, status = scan_repo_with_diff_fuzzer(
+                    tpath,
+                    suites=active_suites,
+                    allowed_root=allowed_root,
+                    timeout=timeout,
+                )
+            else:
+                status = "target_not_found"
 
     certified_count = 0
     if verify_patch_delta and discrepancies:

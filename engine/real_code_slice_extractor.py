@@ -1565,14 +1565,85 @@ def transpile_c_crypto_to_fstar(
     args_sig = " ".join(f"({pname}: {ptype})" for pname, ptype in scalar_params) or "(x: FStar.UInt32.t)"
     spec_comment = f"(* HACL* reference spec: {hacl_spec} *)\n" if hacl_spec else ""
 
-    # Derive explicit mathematical specification check from common C integer-width/TLV/const-time patterns
+    # Inspect actual C signature + body so untranslated statements or signed/unsigned narrowing
+    # NEVER produce a vacuous F* refutation.
+    brace_l = slice_art.code.find("{")
+    brace_r = slice_art.code.rfind("}")
+    sig_head_raw = slice_art.code[:brace_l] if brace_l != -1 else ""
+    sig_ret_clean = re.sub(r"\b(?:static|inline|extern|const|volatile|register)\b", "", sig_head_raw.split("(", 1)[0]).strip()
+    ret_is_signed_narrow = bool(
+        re.search(r"\b(?:int|int32_t|int16_t|int8_t|int64_t|ssize_t|short|long)\b", sig_ret_clean)
+        and "unsigned" not in sig_ret_clean
+    )
+    raw_c_body = slice_art.code[brace_l + 1 : brace_r] if (brace_l != -1 and brace_r > brace_l) else ""
+    clean_c_body = re.sub(r"//[^\r\n]*", "", raw_c_body)
+    clean_c_body = re.sub(r"/\*.*?\*/", "", clean_c_body, flags=re.DOTALL).strip()
+
+    param_types: Dict[str, str] = dict(scalar_params)
     code_l = slice_art.code.lower()
+    body_faithfully_lowered = False
+    untranslated_note = ""
+
+    m_ret_ident = re.match(r"^return\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$", clean_c_body)
+    m_ret_binop = re.match(
+        r"^return\s+([A-Za-z_][A-Za-z0-9_]*)\s*([+\-*])\s*([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$",
+        clean_c_body,
+    )
+
     if "tag" in code_l or "hmac" in code_l or "memcmp" in code_l or "ct_" in code_l:
         body_expr = "  (b: bool{b = true || b = false})"
         impl_expr = "  false"
         prop_lemma = (
             f"val verify_{fn_fstar}_const_time : {args_sig} -> Lemma (ensures True)\n"
             f"let verify_{fn_fstar}_const_time {' '.join(p for p, _ in scalar_params) or 'x'} = ()"
+        )
+        body_faithfully_lowered = False
+        untranslated_note = "(* NOTE: C const-time body requires explicit timing obligation; missing_obligations=1 *)"
+    elif m_ret_ident and m_ret_ident.group(1) in param_types and not ret_is_signed_narrow:
+        ret_p = m_ret_ident.group(1)
+        ret_t = param_types[ret_p]
+        body_expr = "  nat"
+        if "UInt32" in ret_t:
+            impl_expr = f"  FStar.UInt32.v {ret_p}"
+            body_faithfully_lowered = True
+        elif "UInt64" in ret_t:
+            impl_expr = f"  FStar.UInt64.v {ret_p}"
+            body_faithfully_lowered = True
+        elif "UInt16" in ret_t:
+            impl_expr = f"  FStar.UInt16.v {ret_p}"
+            body_faithfully_lowered = True
+        elif "UInt8" in ret_t:
+            impl_expr = f"  FStar.UInt8.v {ret_p}"
+            body_faithfully_lowered = True
+        elif ret_t == "nat":
+            impl_expr = f"  {ret_p}"
+            body_faithfully_lowered = True
+        else:
+            impl_expr = "  0"
+            body_faithfully_lowered = False
+        prop_lemma = (
+            f"val check_{fn_fstar}_bounds : {args_sig} -> Lemma\n"
+            f"  (ensures (let r = {fn_fstar} {' '.join(p for p, _ in scalar_params) or 'x'} in r >= 0))\n"
+            f"let check_{fn_fstar}_bounds {' '.join(p for p, _ in scalar_params) or 'x'} = ()"
+        )
+    elif (
+        m_ret_binop
+        and not ret_is_signed_narrow
+        and m_ret_binop.group(1) in param_types
+        and m_ret_binop.group(3) in param_types
+        and param_types[m_ret_binop.group(1)] == param_types[m_ret_binop.group(3)]
+        and param_types[m_ret_binop.group(1)] in ("FStar.UInt32.t", "FStar.UInt64.t")
+    ):
+        lhs, op, rhs = m_ret_binop.group(1), m_ret_binop.group(2), m_ret_binop.group(3)
+        umod = "FStar.UInt32" if param_types[lhs] == "FStar.UInt32.t" else "FStar.UInt64"
+        op_fn = {"+": "add", "-": "sub", "*": "mul"}[op]
+        body_expr = f"  {param_types[lhs]}"
+        impl_expr = f"  {umod}.{op_fn} {lhs} {rhs}"
+        body_faithfully_lowered = True
+        prop_lemma = (
+            f"val check_{fn_fstar}_no_overflow : {args_sig} -> Lemma\n"
+            f"  (ensures ({umod}.v ({fn_fstar} {' '.join(p for p, _ in scalar_params)}) >= 0))\n"
+            f"let check_{fn_fstar}_no_overflow {' '.join(p for p, _ in scalar_params)} = ()"
         )
     else:
         int_params = [p for p, t in scalar_params if "UInt" in t or "Int" in t or t == "nat"]
@@ -1586,8 +1657,10 @@ def transpile_c_crypto_to_fstar(
             f"  (ensures (let r = {fn_fstar} {' '.join(p for p, _ in scalar_params) or 'x'} in r >= 0))\n"
             f"let check_{fn_fstar}_bounds {' '.join(p for p, _ in scalar_params) or 'x'} = ()"
         )
+        body_faithfully_lowered = False
+        untranslated_note = "(* NOTE: C body contains untranslated operations; missing_obligations=1 *)"
 
-    fstar_src = "\n".join([
+    fstar_lines = [
         "module RFCHuntSlice",
         "",
         "open FStar.Mul",
@@ -1597,14 +1670,21 @@ def transpile_c_crypto_to_fstar(
         "",
         f"(* Grounded C slice sha256={slice_art.slice_sha256[:16]} from {slice_art.source_file}:{slice_art.start_line}-{slice_art.end_line} *)",
         f"(* Security property: {sec_prop} *)",
-        spec_comment.rstrip(),
+    ]
+    if spec_comment.rstrip():
+        fstar_lines.append(spec_comment.rstrip())
+    if untranslated_note:
+        fstar_lines.append(untranslated_note)
+    fstar_lines.extend([
         f"let {fn_fstar} {args_sig} : Tot ({body_expr.strip()}) =",
         impl_expr,
         "",
         prop_lemma,
         "",
-    ]).strip() + "\n"
+    ])
+    fstar_src = "\n".join(fstar_lines).strip() + "\n"
 
+    missing_obs = 0 if (body_faithfully_lowered and "ensures True" not in fstar_src) else 1
     return CodeSliceArtifact(
         slice_grounded=True,
         language="c",
@@ -1616,11 +1696,11 @@ def transpile_c_crypto_to_fstar(
         code=slice_art.code,
         caller_guards=list(slice_art.caller_guards),
         parameters=list(slice_art.parameters),
-        transpilation_status="transpiled",
+        transpilation_status="transpiled" if body_faithfully_lowered else "partial_lowering_missing_obligations",
         prover_target="fstar",
         prover_source=fstar_src,
         security_property=sec_prop,
-        missing_obligations=1 if "ensures True" in fstar_src else 0,
+        missing_obligations=missing_obs,
     )
 
 
@@ -1642,6 +1722,14 @@ def build_grounded_prover_artifact(
 
     if lang in _NATIVE_FORMAL_LANG_TO_PROVER:
         native_prover = _NATIVE_FORMAL_LANG_TO_PROVER[lang]
+        native_missing = 0
+        try:
+            from engine.formal_signal_shield import _has_vacuous_proof_obligations
+
+            if _has_vacuous_proof_obligations(native_prover, slice_art.code, finding=finding):
+                native_missing = 1
+        except ImportError:
+            native_missing = 0
         return CodeSliceArtifact(
             slice_grounded=True,
             language=lang,
@@ -1657,6 +1745,7 @@ def build_grounded_prover_artifact(
             prover_target=native_prover,
             prover_source=slice_art.code,
             security_property=slice_art.security_property,
+            missing_obligations=native_missing,
         )
 
     if lang == "rust":

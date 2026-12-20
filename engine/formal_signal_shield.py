@@ -31,29 +31,196 @@ from engine.epistemic_state import EpistemicStatus
 
 _BOUNDED_PROVERS: frozenset[str] = frozenset({"kani", "cbmc", "kani_bmc", "cbmc_bmc"})
 _CBMC_ASSUME_FALSE_RX = re.compile(r"\b__CPROVER_assume\s*\(\s*(?:0|false)\s*\)", re.IGNORECASE)
-_DAFNY_ENSURES_RX = re.compile(r"^\s*ensures\s+(.+?)\s*;?\s*$", re.MULTILINE)
-_DAFNY_ASSERT_RX = re.compile(r"^\s*assert\s+(.+?)\s*;\s*$", re.MULTILINE)
+_DAFNY_ENSURES_RX = re.compile(
+    r"\bensures\s+(.+?)(?=(?:\s*(?:\brequires\b|\bensures\b|\bmodifies\b|\bdecreases\b|\breads\b)|[;{\r\n]|$))",
+    re.MULTILINE,
+)
+_DAFNY_ASSERT_RX = re.compile(r"\bassert\s+(.+?)\s*;", re.MULTILINE)
+_VERUS_ENSURES_RX = re.compile(
+    r"\bensures\s+(.+?)(?=(?:\s*(?:\brequires\b|\bensures\b|\brecommends\b|\bdecreases\b)|[{;]|$))",
+    re.DOTALL,
+)
+_VERUS_ASSERT_RX = re.compile(r"\bassert\s*\((.+?)\)\s*;", re.DOTALL)
+_FSTAR_ENSURES_RX = re.compile(r"\bensures\s+(.+?)(?=(?:\s*\b(?:requires|decreases)\b|\r?\n\s*(?:let|val|type|and)\b|$))", re.DOTALL)
+_FSTAR_ASSERT_RX = re.compile(r"\bassert\s*\((.+?)\)", re.DOTALL)
+_LEAN_THM_RX = re.compile(
+    r"\b(?:theorem|lemma|example)\b(?:\s+[A-Za-z0-9_.']+)?(?:\s*(?:\([^)]*\)|\{[^}]*\}|\[[^\]]*\]))*\s*:\s*(.+?)\s*(?::=|\bwhere\b)",
+    re.DOTALL,
+)
+_ROCQ_THM_RX = re.compile(
+    r"\b(?:Theorem|Lemma|Proposition|Corollary|Fact|Remark)\b(?:\s+[A-Za-z0-9_.']+)?(?:\s*(?:\([^)]*\)|\{[^}]*\}))*\s*:\s*(.+?)\.",
+    re.DOTALL,
+)
+_ISABELLE_THM_RX = re.compile(
+    r"\b(?:lemma|theorem|corollary|proposition)\b[^\"]*\"([^\"]+)\"",
+    re.DOTALL,
+)
+_REFL_CMP_RX = re.compile(
+    r"^([A-Za-z0-9_.\-]+)\s*(?:==|=|===|<=|>=|<=>|<==>)\s*([A-Za-z0-9_.\-]+)$"
+)
+_ARITH_OP_RX = re.compile(r"(?:\+|\-|\*|/|%|<<|>>|\[[^\]]+\])")
 
 
-def _has_vacuous_proof_obligations(prover: str, proof_source: str) -> bool:
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    # Trim any unmatched outer closing parens captured from enclosing `(ensures (...))`
+    while s.endswith(")") and s.count(")") > s.count("("):
+        s = s[:-1].strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _is_tautological_expr(raw_expr: str) -> bool:
+    """Returns True if an obligation expression is syntactically trivial/tautological."""
+    # Strip line and block comments
+    cleaned = re.sub(r"//[^\r\n]*", "", str(raw_expr or ""))
+    cleaned = re.sub(r"--[^\r\n]*", "", cleaned)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"\(\*.*?\*\)", "", cleaned, flags=re.DOTALL)
+    cleaned = cleaned.strip().rstrip(",;").strip()
+    cleaned = _strip_outer_parens(cleaned)
+    if not cleaned:
+        return True
+
+    low = re.sub(r"\s+", " ", cleaned).strip().lower()
+    if low in ("true", "!false", "not false", "¬false", "¬ false", "tt", "()"):
+        return True
+
+    # Strip F* / Lean / Rocq lambda/quantifier prefixes like `fun _ -> True` or `forall x, True`
+    m_fun = re.match(r"^(?:fun|λ)\s+[^->]+->\s*(.+)$", cleaned, flags=re.DOTALL)
+    if m_fun:
+        return _is_tautological_expr(m_fun.group(1))
+    m_forall = re.match(r"^(?:forall|∀)\s+[^,:]+[,:]\s*(.+)$", cleaned, flags=re.DOTALL)
+    if m_forall:
+        return _is_tautological_expr(m_forall.group(1))
+
+    # Disjunction with literal `true` (e.g. `true || P`, `P || true`, `True \/ P`)
+    if re.search(r"(?:^|(?:\|\||\\/|∨|\bor\b)\s*)true(?:\s*(?:\|\||\\/|∨|\bor\b)|$)", low):
+        if "||" in low or "\\/" in low or "∨" in low or re.search(r"\bor\b", low):
+            return True
+
+    # Implication concluding literal `true` (e.g. `P ==> true`, `P -> True`)
+    m_imp = re.search(r"(?:==>|->|→)\s*([^=->→]+)$", cleaned)
+    if m_imp and _is_tautological_expr(m_imp.group(1)):
+        return True
+
+    # Reflexive comparison: `x == x`, `x = x`, `x >= x`, `x <= x`, `1 == 1`
+    m_refl = _REFL_CMP_RX.match(cleaned)
+    if m_refl and m_refl.group(1).strip() == m_refl.group(2).strip():
+        return True
+
+    # Conjunction where every conjunct is tautological
+    if "&&" in cleaned or "/\\" in cleaned or "∧" in cleaned:
+        parts = re.split(r"&&|/\\|∧", cleaned)
+        if parts and all(_is_tautological_expr(p) for p in parts):
+            return True
+
+    return False
+
+
+def _has_vacuous_proof_obligations(
+    prover: str,
+    proof_source: str,
+    finding: Optional[Mapping[str, Any]] = None,
+) -> bool:
     """Returns True if `proof_source` has no non-trivial security postcondition/assertion (Theorem 14)."""
     src = str(proof_source or "").strip()
     if not src:
         return False
     norm = _normalize_prover_id(prover)
+
     if norm == "dafny":
-        clauses = [
-            re.sub(r"//.*$", "", m.group(1)).strip().rstrip(";").strip()
-            for m in _DAFNY_ENSURES_RX.finditer(src)
-        ] + [
-            re.sub(r"//.*$", "", m.group(1)).strip().rstrip(";").strip()
-            for m in _DAFNY_ASSERT_RX.finditer(src)
+        clauses = [m.group(1) for m in _DAFNY_ENSURES_RX.finditer(src)] + [
+            m.group(1) for m in _DAFNY_ASSERT_RX.finditer(src)
         ]
-        non_trivial = [c for c in clauses if c and c.lower() not in ("true", "(true)")]
+        non_trivial = [c for c in clauses if not _is_tautological_expr(c)]
         return len(non_trivial) == 0
+
+    if norm == "verus":
+        raw_clauses: list[str] = []
+        for m in _VERUS_ENSURES_RX.finditer(src):
+            for part in m.group(1).split(","):
+                if part.strip():
+                    raw_clauses.append(part)
+        for m in _VERUS_ASSERT_RX.finditer(src):
+            raw_clauses.append(m.group(1))
+        non_trivial = [c for c in raw_clauses if not _is_tautological_expr(c)]
+        if non_trivial:
+            return False
+        # Verus implicitly proves machine-integer overflow and slice bounds ONLY for
+        # arithmetic/memory bug classes when the function body actually contains arithmetic/indexing.
+        fdict = finding or {}
+        blob = " ".join(
+            str(fdict.get(k) or "") for k in ("bug_class", "cwe", "cwe_id", "title", "category")
+        ).lower()
+        is_overflow_or_bounds = any(
+            tok in blob
+            for tok in (
+                "arithmetic_overflow",
+                "memory_corruption",
+                "large_allocation_oom",
+                "overflow",
+                "underflow",
+                "out-of-bounds",
+                "bounds",
+                "cwe-190",
+                "cwe-191",
+                "cwe-119",
+                "cwe-125",
+                "cwe-787",
+            )
+        )
+        body_m = re.search(r"fn\s+[^{]+\{(.+)\}", src, re.DOTALL)
+        if is_overflow_or_bounds and body_m and _ARITH_OP_RX.search(body_m.group(1)):
+            return False
+        return True
+
     if norm == "fstar_hacl":
-        if "ensures True" in src and "ensures (" not in src:
+        if "missing_obligations=1" in src or "untranslated" in src.lower():
             return True
+        clauses = [m.group(1) for m in _FSTAR_ENSURES_RX.finditer(src)] + [
+            m.group(1) for m in _FSTAR_ASSERT_RX.finditer(src)
+        ]
+        non_trivial: list[str] = []
+        is_nat_stub_zero = bool(re.search(r":\s*Tot\s*\(?\s*nat\s*\)?\s*=\s*0\b", src))
+        for c in clauses:
+            if _is_tautological_expr(c):
+                continue
+            # Catch vacuous `let r = fn ... in r >= 0` when fn returns `Tot nat = 0`
+            if is_nat_stub_zero and re.search(r"\bin\s+[A-Za-z_][A-Za-z0-9_]*\s*>=\s*0\b", c):
+                continue
+            non_trivial.append(c)
+        return len(non_trivial) == 0
+
+    if norm == "lean4_ecosystem":
+        goals = [m.group(1) for m in _LEAN_THM_RX.finditer(src)]
+        non_trivial = [g for g in goals if not _is_tautological_expr(g)]
+        return len(non_trivial) == 0
+
+    if norm == "rocq_mathcomp":
+        goals = [m.group(1) for m in _ROCQ_THM_RX.finditer(src)]
+        non_trivial = [g for g in goals if not _is_tautological_expr(g)]
+        return len(non_trivial) == 0
+
+    if norm == "isabelle_hol":
+        goals = [m.group(1) for m in _ISABELLE_THM_RX.finditer(src)]
+        non_trivial = [g for g in goals if not _is_tautological_expr(g)]
+        return len(non_trivial) == 0
+
     return False
 
 
@@ -346,7 +513,7 @@ def evaluate_finding_signal_shield(
             0,
             int(fr.get("missing_obligations") or prov.get("missing_obligations") or 0),
         )
-        if _has_vacuous_proof_obligations(prover, proof_source):
+        if _has_vacuous_proof_obligations(prover, proof_source, finding=finding_dict):
             missing_obligations = max(1, missing_obligations)
         if "guard_discharged" in fr:
             guard_discharged = bool(fr.get("guard_discharged"))
@@ -503,7 +670,7 @@ def evaluate_finding_signal_shield(
                 )
             ),
         )
-        if _has_vacuous_proof_obligations(prover, proof_source):
+        if _has_vacuous_proof_obligations(prover, proof_source, finding=finding_dict):
             missing_obligations = max(1, missing_obligations)
         if "guard_discharged" in run_res:
             guard_discharged = bool(run_res.get("guard_discharged"))

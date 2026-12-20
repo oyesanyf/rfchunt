@@ -2019,7 +2019,11 @@ class TerminatorMCPServer:
                         },
                         "template": {"type": "string"},
                         "params": {"type": "object", "default": {}},
-                        "timeout_ms": {"type": "integer", "default": 3000},
+                        "timeout_ms": {
+                            "type": "integer",
+                            "default": 0,
+                            "description": "Optional Z3 solver timeout in milliseconds (0 or omitted = unbounded / zero step timeout)",
+                        },
                     },
                     "required": ["technique", "template"],
                 },
@@ -5757,7 +5761,12 @@ class TerminatorMCPServer:
             technique = self._parse_strict_str(args, "technique", "", allow_empty=False)
             template = self._parse_strict_str(args, "template", "", allow_empty=False)
             params = args.get("params") if isinstance(args.get("params"), dict) else {}
-            timeout_ms = min(5000, max(200, int(args.get("timeout_ms", 3000) or 3000)))
+            raw_timeout_ms = args.get("timeout_ms")
+            if raw_timeout_ms is None or raw_timeout_ms == "":
+                timeout_ms = None
+            else:
+                parsed_tms = int(raw_timeout_ms)
+                timeout_ms = max(200, parsed_tms) if parsed_tms > 0 else None
             res = ProofOracleSuite.run_oracle(
                 technique=technique,
                 template=template,

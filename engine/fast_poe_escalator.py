@@ -521,7 +521,7 @@ def _pick_candidates(mod, src_text: str):
                 return matched
     except SyntaxError:
         pass
-    return fns[:6]
+    return fns
 
 
 def _invoke_flex(fn, args_variants):
@@ -1951,7 +1951,8 @@ def escalate_candidates_fast(
                     "params": f.get("proof_oracle_params") if isinstance(f.get("proof_oracle_params"), dict) else None,
                 }
                 if budget is not None:
-                    oracle_kwargs["timeout_ms"] = 1500
+                    rem_z3 = max(0.2, budget - (time.monotonic() - t0))
+                    oracle_kwargs["timeout_ms"] = max(200, int(rem_z3 * 1000))
                 p_res = ProofOracleSuite.run_oracle(tech, tmpl, **oracle_kwargs)
                 report.z3_checked_count += 1
                 f["proof_oracle"] = p_res.to_dict() if hasattr(p_res, "to_dict") else {}
@@ -2064,12 +2065,14 @@ def escalate_candidates_fast(
                     if not provers_to_try:
                         continue
 
+                    executed_slice_provers: set[str] = set()
                     for chosen_prover in provers_to_try:
                         if _budget_exhausted():
                             break
                         # Upgrade 1: Prefer real-code slice extraction when local source file exists and no custom mock/override.
-                        # If slicing is ungrounded (e.g. dynamic/unsupported syntax), fall back to `run_prover_callable`
-                        # while keeping `slice_grounded=False` so Theorem 13 Signal Shield still blocks synthetic refutations.
+                        # If slicing is ungrounded (or lowers to a dialect that already ran for this finding), fall back
+                        # to `run_prover_callable(chosen_prover, ...)` while keeping `slice_grounded=False` so Theorem 13
+                        # Signal Shield still blocks synthetic refutations and no prover runs redundantly twice.
                         p_res = None
                         used_ungrounded_fallback = False
                         if (
@@ -2084,17 +2087,24 @@ def escalate_candidates_fast(
                                 if cand_fp.is_file():
                                     try:
                                         from engine.formal_prover_suite import extract_and_verify_real_slice
+                                        from engine.real_code_slice_extractor import build_grounded_prover_artifact
 
-                                        slice_res = extract_and_verify_real_slice(
-                                            f,
-                                            repo_root=repo_path,
-                                            prover=chosen_prover,
-                                            allow_synthetic_template=False,
-                                        )
-                                        if getattr(slice_res, "slice_grounded", False):
-                                            p_res = slice_res
-                                        else:
+                                        pre_art = build_grounded_prover_artifact(f, repo_root=repo_path, prover=chosen_prover)
+                                        art_target = str(pre_art.prover_target or "").strip().lower()
+                                        if pre_art.slice_grounded and art_target and art_target in executed_slice_provers:
                                             used_ungrounded_fallback = True
+                                        else:
+                                            slice_res = extract_and_verify_real_slice(
+                                                f,
+                                                repo_root=repo_path,
+                                                prover=chosen_prover,
+                                                allow_synthetic_template=False,
+                                            )
+                                            if getattr(slice_res, "slice_grounded", False):
+                                                p_res = slice_res
+                                                executed_slice_provers.add(str(getattr(slice_res, "tool", art_target or chosen_prover) or "").strip().lower())
+                                            else:
+                                                used_ungrounded_fallback = True
                                     except ImportError:
                                         p_res = None
                         if p_res is None:
