@@ -51,6 +51,8 @@ _EXT_TO_LANGUAGE: Dict[str, str] = {
     ".rs": "rust",
     ".ts": "typescript",
     ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
     ".js": "javascript",
     ".jsx": "javascript",
     ".mjs": "javascript",
@@ -79,17 +81,21 @@ _NATIVE_FORMAL_LANG_TO_PROVER: Dict[str, str] = {
     "dafny": "dafny",
 }
 
+_JS_TS_SKIP_METHODS = frozenset({"if", "else", "for", "while", "switch", "catch", "with", "return", "constructor"})
+
 _FUNC_SIG_PATTERNS: Dict[str, re.Pattern[str]] = {
     "rust": re.compile(
         r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+\"[^\"]+\"\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^\{;]+))?\s*\{"
     ),
     "typescript": re.compile(
-        r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^\{;]+))?\s*\{"
-        r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)(?:\s*:\s*([^=>{]+))?\s*=>\s*\{"
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^\{;]+))?\s*\{"
+        r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;]+)?=\s*(?:async\s+)?\(([^)]*)\)(?:\s*:\s*([^=>{]+))?\s*=>\s*\{"
+        r"|^\s*(?:(?:public|private|protected|static|override|readonly|async)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^\{;]+))?\s*\{"
     ),
     "javascript": re.compile(
-        r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{"
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{"
         r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{"
+        r"|^\s*(?:(?:static|async)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{"
     ),
     "go": re.compile(
         r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*([^{]+))?\s*\{"
@@ -500,9 +506,24 @@ def _extract_brace_language_slice(
         m = sig_rx.match(candidate)
         if not m:
             continue
-        if language in ("typescript", "javascript"):
-            fn_name = m.group(1) or m.group(4) or ""
-            param_str = m.group(2) if m.group(1) else (m.group(5) or "")
+        if language == "typescript":
+            if m.group(1):
+                fn_name, param_str = m.group(1), m.group(2) or ""
+            elif m.group(4):
+                fn_name, param_str = m.group(4), m.group(5) or ""
+            else:
+                fn_name, param_str = m.group(7) or "", m.group(8) or ""
+            if fn_name in _JS_TS_SKIP_METHODS:
+                continue
+        elif language == "javascript":
+            if m.group(1):
+                fn_name, param_str = m.group(1), m.group(2) or ""
+            elif m.group(3):
+                fn_name, param_str = m.group(3), m.group(4) or ""
+            else:
+                fn_name, param_str = m.group(5) or "", m.group(6) or ""
+            if fn_name in _JS_TS_SKIP_METHODS:
+                continue
         elif language in ("csharp", "c"):
             fn_name = m.group(2) or ""
             param_str = m.group(3) or ""
@@ -1277,9 +1298,14 @@ def _translate_c_like_simple_to_dafny(slice_art: CodeSliceArtifact, bug_class: s
 
     dafny_body: List[str] = []
     ret_type = "bool" if re.search(r"\breturn\s+(?:true|false)\b", body) else (
-        "string" if re.search(r'\breturn\s+"[^"]*"', body) else "int"
+        "string" if re.search(r"""\breturn\s+(?:"[^"]*"|'[^']*')""", body) else "int"
     )
-    for raw_stmt in [s.strip() for s in body.split(";") if s.strip()]:
+    norm_body = re.sub(
+        r"\bif\s*\(([^)]+)\)\s*\{\s*return\s+([^;{}]+);\s*\}",
+        r"if (\1) return \2;",
+        body,
+    )
+    for raw_stmt in [s.strip() for s in norm_body.split(";") if s.strip()]:
         m_if_ret = re.match(r"^if\s*\(([^)]+)\)\s*return\s+(.+)$", raw_stmt)
         if m_if_ret:
             cond = m_if_ret.group(1).strip().replace("===", "==").replace("!==", "!=").replace("'", '"')
@@ -1292,7 +1318,10 @@ def _translate_c_like_simple_to_dafny(slice_art: CodeSliceArtifact, bug_class: s
             dafny_body.append(f"  res := {rval};")
             dafny_body.append("  return;")
             continue
-        m_var = re.match(r"^(?:const|let|var|int|bool|string)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::?=)\s*(.+)$", raw_stmt)
+        m_var = re.match(
+            r"^(?:const|let|var|int|bool|string)?\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[A-Za-z0-9_<>\[\]| ]+)?\s*(?::?=)\s*(.+)$",
+            raw_stmt,
+        )
         if m_var:
             vname, vexpr = m_var.group(1), m_var.group(2).strip().replace("'", '"')
             dafny_body.append(f"  var {vname} := {vexpr};")
@@ -1303,9 +1332,15 @@ def _translate_c_like_simple_to_dafny(slice_art: CodeSliceArtifact, bug_class: s
     default_res = "false" if ret_type == "bool" else ('""' if ret_type == "string" else "0")
     ens_lines: List[str] = []
     if bug_class == "authz_access_control" and ret_type == "bool":
-        role_params = [n for n, t in params if t == "string" and "role" in n.lower()]
+        role_params = [
+            n for n, t in params if t == "string" and any(k in n.lower() for k in ("role", "actor", "user"))
+        ]
         if role_params:
             ens_lines.append(f'  ensures {role_params[0]} != "admin" ==> !res')
+        else:
+            admin_flags = [n for n, t in params if t == "bool" and "admin" in n.lower()]
+            if admin_flags:
+                ens_lines.append(f"  ensures !{admin_flags[0]} ==> !res")
     elif bug_class in ("arithmetic_overflow", "memory_corruption", "large_allocation_oom") and ret_type == "int":
         ens_lines.append("  ensures res >= 0")
 

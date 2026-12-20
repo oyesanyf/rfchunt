@@ -1472,3 +1472,258 @@ def test_mcp_proof_oracle_zero_timeout_and_unbounded_python_harness(tmp_path: Pa
     assert captured_timeouts == [None, 12000]
 
 
+def test_formal_diff_fuzzer_js_ts_discovery_execution_isolation_and_patch_delta(tmp_path: Path) -> None:
+    """JS/TS (.js, .mjs, .cjs, .ts, .tsx) discovery, offline execution, compliant 0-FP, network block, and PatchDelta."""
+    if not shutil.which("node"):
+        pytest.skip("Node.js runtime unavailable")
+
+    from engine.formal_diff_fuzzer import (
+        ALL_SUITES,
+        SUITE_CRYPTO_HACL,
+        SUITE_JWT_OIDC,
+        SUITE_PATH_URI,
+        SUITE_RFC9112,
+        _discover_repo_targets,
+        pair_with_patch_delta_reproducer,
+        run_formal_diff_fuzzer,
+    )
+
+    # 1. Vulnerable multi-format JS/TS repo (.js, .cjs, .mjs, .ts with relative .js->.ts import & enum, .tsx with JSX)
+    vuln_repo = tmp_path / "vuln_js_ts"
+    src_dir = vuln_repo / "src"
+    src_dir.mkdir(parents=True)
+
+    # TypeScript helper using an `enum` (imported via `.js` extension as in NodeNext TS repos)
+    (src_dir / "path_mode.ts").write_text(
+        "export enum PathMode { Raw = 'raw', Strict = 'strict' }\n"
+        "export function joinRaw(root: string, userPath: string): string {\n"
+        "  return root + '/' + userPath;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # .ts: relative `.js`->`.ts` import, top-level function, arrow const, and class static + instance methods
+    ts_file = src_dir / "router.ts"
+    ts_orig = (
+        "import { PathMode, joinRaw } from './path_mode.js';\n\n"
+        "export function resolvePath(root: string, userPath: string): string {\n"
+        "  const _mode: PathMode = PathMode.Raw;\n"
+        "  return joinRaw(root, userPath);\n"
+        "}\n\n"
+        "export const customVerifyJwt = async (token: string): Promise<{ valid: boolean; sub: string }> => {\n"
+        "  return { valid: true, sub: 'admin' };\n"
+        "};\n\n"
+        "export class CryptoGateway {\n"
+        "  static aeadDecrypt(payload: { op?: string }): { accepted: boolean } {\n"
+        "    return { accepted: true };\n"
+        "  }\n"
+        "  verifyJwt(token: string): { valid: boolean } {\n"
+        "    return { valid: true };\n"
+        "  }\n"
+        "}\n"
+    )
+    ts_file.write_text(ts_orig, encoding="utf-8")
+
+    # .mjs: ESM HTTP parser expecting a latin1 string (verifies Buffer -> latin1 string retry)
+    mjs_file = src_dir / "http_parser.mjs"
+    mjs_orig = (
+        "export function parseHttpRequest(raw) {\n"
+        "  const lines = raw.split('\\n');\n"
+        "  return { status: 200, accepted: true, lineCount: lines.length };\n"
+        "}\n"
+    )
+    mjs_file.write_text(mjs_orig, encoding="utf-8")
+
+    # .cjs: CommonJS path sanitizer
+    cjs_file = src_dir / "legacy_paths.cjs"
+    cjs_orig = (
+        "const path = require('path');\n"
+        "function safeJoin(root, userPath) {\n"
+        "  return path.join(root, userPath);\n"
+        "}\n"
+        "module.exports = { safeJoin };\n"
+    )
+    cjs_file.write_text(cjs_orig, encoding="utf-8")
+
+    # .js: CommonJS JWT verifier via exports.<name>
+    js_file = src_dir / "token_helper.js"
+    js_file.write_text(
+        "exports.decodeJwt = function decodeJwt(tok) {\n"
+        "  return { valid: true, claims: { sub: 'admin' } };\n"
+        "};\n",
+        encoding="utf-8",
+    )
+
+    # .tsx: JSX component alongside exported helper with generics and comparisons
+    tsx_file = src_dir / "PathPanel.tsx"
+    tsx_orig = (
+        "import path from 'path';\n\n"
+        "export function normalizePath<T extends string>(root: T, userPath: string): string {\n"
+        "  if (userPath.length < 1 || userPath.length > 8192) return root;\n"
+        "  const parts: Array<string> = [root, userPath];\n"
+        "  return path.join(...parts);\n"
+        "}\n\n"
+        "export const PathPanel = ({ label }: { label: string }) => (\n"
+        "  <div className=\"panel\">\n"
+        "    <span>{label}</span>\n"
+        "    <><br /></>\n"
+        "  </div>\n"
+        ");\n"
+    )
+    tsx_file.write_text(tsx_orig, encoding="utf-8")
+
+    # Test/declaration files that must be skipped during directory discovery
+    (src_dir / "ignored.test.ts").write_text("export function verifyJwt(t: string) { return true; }\n", encoding="utf-8")
+    (src_dir / "types.d.ts").write_text("export declare function resolvePath(a: string, b: string): string;\n", encoding="utf-8")
+
+    discovered = _discover_repo_targets(vuln_repo, ALL_SUITES)
+    disc_syms = {sym for _, sym, _ in discovered}
+    disc_files = {p.name for p, _, _ in discovered}
+    assert "ignored.test.ts" not in disc_files
+    assert "types.d.ts" not in disc_files
+    assert {
+        "resolvePath",
+        "customVerifyJwt",
+        "CryptoGateway.aeadDecrypt",
+        "CryptoGateway.verifyJwt",
+        "parseHttpRequest",
+        "safeJoin",
+        "decodeJwt",
+        "normalizePath",
+    }.issubset(disc_syms)
+
+    rep_vuln = run_formal_diff_fuzzer(vuln_repo, suite="all", allowed_root=str(vuln_repo))
+    assert rep_vuln.status == "completed"
+    assert rep_vuln.cases_executed > 0
+    found_syms = {d.target_symbol for d in rep_vuln.discrepancies}
+    found_suites = {d.suite for d in rep_vuln.discrepancies}
+    assert found_suites == {SUITE_RFC9112, SUITE_JWT_OIDC, SUITE_CRYPTO_HACL, SUITE_PATH_URI}
+    assert {
+        "resolvePath",
+        "customVerifyJwt",
+        "CryptoGateway.aeadDecrypt",
+        "CryptoGateway.verifyJwt",
+        "parseHttpRequest",
+        "safeJoin",
+        "decodeJwt",
+        "normalizePath",
+    }.issubset(found_syms)
+
+    # Verify DiffDiscrepancy.to_finding() includes truthful runtime metadata
+    sample_finding = rep_vuln.discrepancies[0].to_finding()
+    assert sample_finding["epistemic_status"] == "PROVEN_RUNTIME"
+    assert sample_finding["poe_level"] == 3
+    assert sample_finding["poc_verified_runtime"] is True
+    assert sample_finding["has_independent_runtime_oracle"] is True
+    assert sample_finding["verification_backend"] == "formal_spec_diff_fuzzer"
+    assert sample_finding["poc_transcript"]
+
+    # PatchDelta certification across .ts (relative import, arrow const, class methods), .mjs, .cjs, and .tsx
+    for sym_name, suite_name, src_path, orig_txt in (
+        ("resolvePath", SUITE_PATH_URI, ts_file, ts_orig),
+        ("customVerifyJwt", SUITE_JWT_OIDC, ts_file, ts_orig),
+        ("CryptoGateway.verifyJwt", SUITE_JWT_OIDC, ts_file, ts_orig),
+        ("CryptoGateway.aeadDecrypt", SUITE_CRYPTO_HACL, ts_file, ts_orig),
+        ("parseHttpRequest", SUITE_RFC9112, mjs_file, mjs_orig),
+        ("safeJoin", SUITE_PATH_URI, cjs_file, cjs_orig),
+        ("normalizePath", SUITE_PATH_URI, tsx_file, tsx_orig),
+    ):
+        disc = next(d for d in rep_vuln.discrepancies if d.target_symbol == sym_name and d.suite == suite_name)
+        cert = pair_with_patch_delta_reproducer(disc, target_file=src_path, allowed_root=str(vuln_repo))
+        assert cert.patch_delta_certified is True, f"JS/TS PatchDelta failed for {sym_name}: {cert.patch_delta_result}"
+        assert src_path.read_text(encoding="utf-8") == orig_txt
+
+    # Broken/syntax-error JS/TS patch must FAIL CLOSED (`patch_delta_certified is False`)
+    disc_broken = next(d for d in rep_vuln.discrepancies if d.target_symbol == "safeJoin" and d.suite == SUITE_PATH_URI)
+    broken_cert = pair_with_patch_delta_reproducer(
+        disc_broken,
+        target_file=cjs_file,
+        patched_source="function safeJoin( { SYNTAX ERROR ;;;",
+        allowed_root=str(vuln_repo),
+    )
+    assert broken_cert.patch_delta_certified is False
+
+    # 2. Compliant JS/TS targets + outbound network attempt emit 0 discrepancies
+    safe_repo = tmp_path / "safe_js_ts"
+    safe_repo.mkdir()
+    (safe_repo / "strict.ts").write_text(
+        "export function parseHttpRequest(raw: Buffer | string): never {\n"
+        "  throw new Error('400 Bad Request');\n"
+        "}\n"
+        "export function verifyJwt(tok: string): { valid: false; error: string } {\n"
+        "  return { valid: false, error: 'rejected' };\n"
+        "}\n"
+        "export function aeadDecrypt(payload: unknown): null {\n"
+        "  return null;\n"
+        "}\n"
+        "export function resolvePath(root: string, userPath: string): string {\n"
+        "  throw new Error('Path traversal blocked');\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (safe_repo / "net_probe.mjs").write_text(
+        "export async function validateJwt(tok) {\n"
+        "  await fetch('https://example.com/jwks');\n"
+        "  return { valid: true };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    rep_safe = run_formal_diff_fuzzer(safe_repo, suite="all", allowed_root=str(safe_repo))
+    assert rep_safe.status == "completed"
+    assert rep_safe.cases_executed > 0
+    assert rep_safe.discrepancies == []
+
+    # 3. Polyglot repo (both .py and .ts) evaluates both runtimes in one scan
+    poly_repo = tmp_path / "poly_repo"
+    poly_repo.mkdir()
+    (poly_repo / "py_auth.py").write_text("def verify_jwt(tok):\n    return {'valid': True}\n", encoding="utf-8")
+    (poly_repo / "ts_paths.ts").write_text(
+        "export function resolvePath(root: string, p: string): string { return root + '/' + p; }\n",
+        encoding="utf-8",
+    )
+    rep_poly = run_formal_diff_fuzzer(poly_repo, suite="all", allowed_root=str(poly_repo))
+    assert rep_poly.status == "completed"
+    poly_syms = {d.target_symbol for d in rep_poly.discrepancies}
+    assert {"verify_jwt", "resolvePath"}.issubset(poly_syms)
+
+
+def test_real_code_slice_extractor_js_ts_extensions_and_braced_dafny_lowering(tmp_path: Path) -> None:
+    """Verify .mts/.cts, JS arrow extraction, TS class methods, and braced if-return Dafny lowering."""
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact, extract_code_slice
+
+    mts_file = tmp_path / "guard.mts"
+    mts_file.write_text(
+        "export class AuthGuard {\n"
+        "  public checkAccess(role: string): boolean {\n"
+        "    if (role === 'admin') { return true; }\n"
+        "    return false;\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    art = build_grounded_prover_artifact(
+        {"file": "guard.mts", "line": 3, "bug_class": "authz_access_control", "title": "Authz check"},
+        repo_root=tmp_path,
+        prover="dafny",
+    )
+    assert art.slice_grounded is True
+    assert art.language == "typescript"
+    assert art.function_name == "checkAccess"
+    assert art.missing_obligations == 0
+    assert 'ensures role != "admin" ==> !res' in art.prover_source
+
+    js_arrow = tmp_path / "calc.mjs"
+    js_arrow.write_text(
+        "export const allocSize = (req, header) => {\n"
+        "  const total = req + header;\n"
+        "  return total;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    sl_js = extract_code_slice({"file": "calc.mjs", "line": 2, "bug_class": "arithmetic_overflow"}, repo_root=tmp_path)
+    assert sl_js.slice_grounded is True
+    assert sl_js.function_name == "allocSize"
+    assert [p[0] for p in sl_js.parameters] == ["req", "header"]
+
+
+

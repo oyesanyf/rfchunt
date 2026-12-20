@@ -102,6 +102,21 @@ _SKIP_DIRS = frozenset({
     "venv",
     "__pycache__",
     "tests",
+    "test",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "fixtures",
+    "coverage",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "storybook-static",
+    "out",
+    "vendor",
+    "benchmarks",
+    "bench",
     "runs",
     "reports",
     "dist",
@@ -111,12 +126,19 @@ _SKIP_DIRS = frozenset({
     ".mypy_cache",
 })
 
+_PYTHON_EXTS = frozenset({".py"})
+_JS_TS_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
+
 _LOCAL_EXTS = frozenset({
     ".py",
     ".js",
+    ".jsx",
     ".ts",
+    ".tsx",
     ".mjs",
     ".cjs",
+    ".mts",
+    ".cts",
     ".json",
     ".txt",
     ".md",
@@ -315,6 +337,17 @@ class DiffDiscrepancy:
     reproducer_code: str = ""
 
     def to_finding(self) -> Dict[str, Any]:
+        is_proven_rt = str(self.epistemic_status or "").strip().upper() == "PROVEN_RUNTIME"
+        evidence_txt = (
+            f"Formal-spec differential fuzzer ({self.spec_origin}) observed "
+            f"{self.target_symbol} accepting spec-rejected input '{self.case_id}' "
+            f"(output: {self.target_output[:200]})."
+        )
+        poc_out = f"{self.target_symbol}({self.payload_repr[:180]}) -> {self.target_output[:200]}"
+        poc_tx = (
+            f"[{self.independent_oracle_id}] suite={self.suite} case={self.case_id} "
+            f"spec={self.spec_verdict} target={self.target_verdict} output={self.target_output[:240]}"
+        )
         return {
             "finding_id": f"DIFF-{self.suite}-{self.case_id}",
             "rule_id": f"formal_diff_{self.case_id}",
@@ -334,7 +367,17 @@ class DiffDiscrepancy:
             "payload_repr": self.payload_repr,
             "epistemic_status": self.epistemic_status,
             "poe_level": self.poe_level,
+            "poc_verified": is_proven_rt,
+            "poc_verified_runtime": is_proven_rt,
+            "runtime_poe_verified": is_proven_rt,
+            "has_independent_runtime_oracle": is_proven_rt,
             "independent_oracle_id": self.independent_oracle_id,
+            "independent_oracles": [self.independent_oracle_id],
+            "verification_backend": self.independent_oracle_id,
+            "disposition": "CONFIRMED" if is_proven_rt else "UNCONFIRMED",
+            "evidence": evidence_txt,
+            "poc_output": poc_out,
+            "poc_transcript": poc_tx,
             "patch_delta_certified": self.patch_delta_certified,
             "patch_delta_result": self.patch_delta_result,
             "reproducer_code": self.reproducer_code,
@@ -1333,8 +1376,303 @@ _SUITE_FUNCTION_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (SUITE_RFC9112, re.compile(r"(?:^|_)(?:parse_http|parse_request|parse_headers|http_parse)", re.IGNORECASE)),
     (SUITE_JWT_OIDC, re.compile(r"(?:^|_)(?:verify_jwt|decode_jwt|validate_jwt|parse_jwt|verify_token)", re.IGNORECASE)),
     (SUITE_CRYPTO_HACL, re.compile(r"(?:^|_)(?:decrypt|verify_tag|aead_decrypt|unpad|pkcs7_unpad|x25519|dh_exchange)", re.IGNORECASE)),
-    (SUITE_PATH_URI, re.compile(r"(?:^|_)(?:resolve_path|safe_join|normalize_path|sanitize_path|join_safe)", re.IGNORECASE)),
+    (
+        SUITE_PATH_URI,
+        re.compile(
+            r"(?:^|_)(?:resolve_path|safe_join|normalize_path|sanitize_path|join_safe|resolve_safe_path|safe_resolve)",
+            re.IGNORECASE,
+        ),
+    ),
 )
+
+_JS_TS_CONTROL_KEYWORDS = frozenset({
+    "if",
+    "else",
+    "for",
+    "while",
+    "do",
+    "switch",
+    "case",
+    "catch",
+    "try",
+    "finally",
+    "return",
+    "throw",
+    "new",
+    "typeof",
+    "delete",
+    "void",
+    "yield",
+    "await",
+    "constructor",
+    "super",
+    "get",
+    "set",
+    "function",
+    "class",
+})
+
+_JS_TS_FUNC_DECL_RX = re.compile(
+    r"^\s*(export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^\r\n]*?>)?\s*\("
+)
+_JS_TS_VAR_FN_RX = re.compile(
+    r"^\s*(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^\r\n=]*?)?=\s*"
+    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^\r\n]*?>\s*)?\([^)]*\)\s*(?::[^\r\n]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+)
+_JS_TS_CJS_PROP_RX = re.compile(
+    r"^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*="
+)
+_JS_TS_CLASS_DECL_RX = re.compile(
+    r"^\s*(export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
+)
+_JS_TS_CLASS_METHOD_RX = re.compile(
+    r"^\s*(?:(public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?(?:readonly\s+)?(?:async\s+)?"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^\r\n]*?>)?\s*\("
+)
+_JS_TS_CLASS_FIELD_FN_RX = re.compile(
+    r"^\s*(?:(public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?(?:readonly\s+)?"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^\r\n=]*?)?=\s*"
+    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^\r\n]*?>\s*)?\([^)]*\)\s*(?::[^\r\n]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+)
+_JS_TS_OBJ_METHOD_RX = re.compile(
+    r"^\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{"
+)
+_JS_TS_OBJ_PROP_FN_RX = re.compile(
+    r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*"
+    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^\r\n]*?>\s*)?\([^)]*\)\s*(?::[^\r\n]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+)
+
+
+def _camel_to_snake(name: str) -> str:
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+
+
+def _match_symbol_suites(name: str, allowed_suites: set[str]) -> List[str]:
+    norm = _camel_to_snake(name)
+    matched: List[str] = []
+    for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
+        if suite_name in allowed_suites and (rx.search(name) or rx.search(norm)):
+            matched.append(suite_name)
+    return matched
+
+
+def _is_js_ts_skipped_file(fname: str) -> bool:
+    low = fname.lower()
+    if low.endswith((".d.ts", ".d.mts", ".d.cts", ".min.js", ".min.mjs", ".min.cjs", ".bundle.js")):
+        return True
+    if any(tok in low for tok in (".test.", ".spec.", ".stories.", ".e2e.")):
+        return True
+    return False
+
+
+def _strip_js_ts_comments_and_strings(src: str) -> str:
+    """
+    Replaces JS/TS comments and string literal bodies with spaces while preserving
+    newlines so brace-depth tracking and declaration regexes stay linear and safe.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append(" ")
+            out.append(" ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_JS_TS_PREFILTER_RX = re.compile(
+    r"(?:parse_?http|parse_?request|parse_?headers|http_?parse|"
+    r"verify_?jwt|decode_?jwt|validate_?jwt|parse_?jwt|verify_?token|"
+    r"decrypt|verify_?tag|aead_?decrypt|unpad|pkcs7_?unpad|x25519|dh_?exchange|"
+    r"resolve_?path|safe_?join|normalize_?path|sanitize_?path|join_?safe|resolve_?safe_?path|safe_?resolve)",
+    re.IGNORECASE,
+)
+
+
+def _discover_js_ts_targets_in_file(
+    js_path: Path,
+    allowed_suites: set[str],
+) -> List[Tuple[Path, str, str]]:
+    try:
+        raw_src = js_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    if not _JS_TS_PREFILTER_RX.search(raw_src):
+        return []
+
+    cleaned = _strip_js_ts_comments_and_strings(raw_src)
+    lines = cleaned.splitlines()
+
+    # Collect re-exported / CJS-exported root identifiers across the file
+    reexported_roots: set[str] = set()
+    alias_exports: List[str] = []
+    has_cjs_exports = bool(re.search(r"\b(?:module\.)?exports\b", cleaned))
+    for m_exp in re.finditer(r"\bexport\s*\{([^}]*)\}", cleaned, flags=re.DOTALL):
+        for item in m_exp.group(1).split(","):
+            tok = re.sub(r"^\s*type\s+", "", item).strip()
+            if not tok:
+                continue
+            if " as " in tok:
+                orig_n, alias_n = [p.strip() for p in tok.split(" as ", 1)]
+                if orig_n:
+                    reexported_roots.add(orig_n)
+                if alias_n and alias_n != "default":
+                    alias_exports.append(alias_n)
+            else:
+                reexported_roots.add(tok)
+    for m_def in re.finditer(r"\bexport\s+default\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", cleaned):
+        reexported_roots.add(m_def.group(1))
+    for m_cjs_obj in re.finditer(r"\bmodule\.exports\s*=\s*\{([^}]*)\}", cleaned, flags=re.DOTALL):
+        for item in m_cjs_obj.group(1).split(","):
+            part = item.strip()
+            if not part:
+                continue
+            if ":" in part:
+                k_name, v_name = [p.strip() for p in part.split(":", 1)]
+                if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", k_name):
+                    reexported_roots.add(k_name)
+                if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", v_name):
+                    reexported_roots.add(v_name)
+            elif re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", part):
+                reexported_roots.add(part)
+    for m_cjs_id in re.finditer(r"\bmodule\.exports\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b", cleaned):
+        reexported_roots.add(m_cjs_id.group(1))
+
+    # Candidate entries: (symbol_name, leaf_name, is_exported)
+    candidates: List[Tuple[str, str, bool]] = []
+    depth = 0
+    active_class: Optional[str] = None
+    active_class_exported = False
+    class_depth = 0
+    in_cjs_exports_obj = False
+    cjs_obj_depth = 0
+
+    for line in lines:
+        stripped = line.strip()
+        line_open = line.count("{")
+        line_close = line.count("}")
+
+        if depth == 0 and stripped:
+            if not re.match(r"^(?:export\s+)?(?:declare|interface|type)\b", stripped):
+                m_cls = _JS_TS_CLASS_DECL_RX.match(line)
+                if m_cls:
+                    cname = m_cls.group(2)
+                    if not cname.startswith("_"):
+                        active_class = cname
+                        active_class_exported = bool(m_cls.group(1)) or (cname in reexported_roots)
+                        class_depth = 1
+                else:
+                    if re.match(r"^\s*module\.exports\s*=\s*\{", line):
+                        in_cjs_exports_obj = True
+                        cjs_obj_depth = 1
+                    m_fn = _JS_TS_FUNC_DECL_RX.match(line)
+                    if m_fn:
+                        fname = m_fn.group(2)
+                        is_exp = bool(m_fn.group(1)) or (fname in reexported_roots)
+                        candidates.append((fname, fname, is_exp))
+                    else:
+                        m_var = _JS_TS_VAR_FN_RX.match(line)
+                        if m_var:
+                            vname = m_var.group(2)
+                            is_exp = bool(m_var.group(1)) or (vname in reexported_roots)
+                            candidates.append((vname, vname, is_exp))
+                        else:
+                            m_cjs = _JS_TS_CJS_PROP_RX.match(line)
+                            if m_cjs:
+                                pname = m_cjs.group(1)
+                                candidates.append((pname, pname, True))
+        elif active_class is not None and depth == class_depth and stripped:
+            if not re.match(r"^(?:abstract|declare)\b", stripped):
+                m_meth = _JS_TS_CLASS_METHOD_RX.match(line)
+                if m_meth:
+                    vis = (m_meth.group(1) or "").strip()
+                    mname = m_meth.group(2)
+                    if vis not in ("private", "protected") and mname not in _JS_TS_CONTROL_KEYWORDS:
+                        candidates.append((f"{active_class}.{mname}", mname, active_class_exported))
+                else:
+                    m_fld = _JS_TS_CLASS_FIELD_FN_RX.match(line)
+                    if m_fld:
+                        vis = (m_fld.group(1) or "").strip()
+                        mname = m_fld.group(2)
+                        if vis not in ("private", "protected") and mname not in _JS_TS_CONTROL_KEYWORDS:
+                            candidates.append((f"{active_class}.{mname}", mname, active_class_exported))
+        elif in_cjs_exports_obj and depth == cjs_obj_depth and stripped:
+            m_om = _JS_TS_OBJ_METHOD_RX.match(line)
+            if m_om and m_om.group(1) not in _JS_TS_CONTROL_KEYWORDS:
+                oname = m_om.group(1)
+                candidates.append((oname, oname, True))
+            else:
+                m_op = _JS_TS_OBJ_PROP_FN_RX.match(line)
+                if m_op and m_op.group(1) not in _JS_TS_CONTROL_KEYWORDS:
+                    oname = m_op.group(1)
+                    candidates.append((oname, oname, True))
+
+        depth = max(0, depth + line_open - line_close)
+        if active_class is not None and depth < class_depth:
+            active_class = None
+            active_class_exported = False
+            class_depth = 0
+        if in_cjs_exports_obj and depth < cjs_obj_depth:
+            in_cjs_exports_obj = False
+            cjs_obj_depth = 0
+
+    for alias_n in alias_exports:
+        if alias_n and not alias_n.startswith("_"):
+            candidates.append((alias_n, alias_n, True))
+
+    found: List[Tuple[Path, str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+    for sym, leaf, is_exp in candidates:
+        if not leaf or leaf.startswith(("_", "#")):
+            continue
+        root_sym = sym.split(".", 1)[0]
+        if not (is_exp or root_sym in reexported_roots or (has_cjs_exports and f"exports.{root_sym}" in cleaned)):
+            continue
+        for suite_name in _match_symbol_suites(leaf, allowed_suites):
+            key = (sym, suite_name)
+            if key not in seen:
+                seen.add(key)
+                found.append((js_path, sym, suite_name))
+    return found
 
 
 def _discover_repo_targets(
@@ -1342,24 +1680,35 @@ def _discover_repo_targets(
     suites: Sequence[str],
 ) -> List[Tuple[Path, str, str]]:
     """
-    Discovers candidate `(file_path, symbol_name, suite)` tuples in Python files
-    under `root` using lightweight AST inspection.
+    Discovers candidate `(file_path, symbol_name, suite)` tuples across both
+    Python (`.py`) and JavaScript/TypeScript (`.js`, `.mjs`, `.cjs`, `.ts`,
+    `.tsx`, `.mts`, `.cts`) files under `root`.
     """
     allowed_suites = set(suites)
     targets: List[Tuple[Path, str, str]] = []
 
+    py_files: List[Path] = []
+    js_files: List[Path] = []
+
     if root.is_file():
-        py_files = [root] if root.suffix == ".py" else []
+        suf = root.suffix.lower()
+        if suf in _PYTHON_EXTS:
+            py_files = [root]
+        elif suf in _JS_TS_EXTS:
+            js_files = [root]
     else:
-        py_files = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
             for fname in sorted(filenames):
-                if not fname.endswith(".py"):
-                    continue
-                if fname.startswith("test_") or fname.endswith("_test.py"):
-                    continue
-                py_files.append(Path(dirpath) / fname)
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in _PYTHON_EXTS:
+                    if fname.startswith("test_") or fname.endswith("_test.py"):
+                        continue
+                    py_files.append(Path(dirpath) / fname)
+                elif ext in _JS_TS_EXTS:
+                    if _is_js_ts_skipped_file(fname):
+                        continue
+                    js_files.append(Path(dirpath) / fname)
 
     for py_path in py_files:
         try:
@@ -1372,17 +1721,18 @@ def _discover_repo_targets(
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if node.name.startswith("_"):
                     continue
-                for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
-                    if suite_name in allowed_suites and rx.search(node.name):
-                        targets.append((py_path, node.name, suite_name))
+                for suite_name in _match_symbol_suites(node.name, allowed_suites):
+                    targets.append((py_path, node.name, suite_name))
             elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
                 for sub in node.body:
                     if not isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) or sub.name.startswith("_"):
                         continue
                     qual = f"{node.name}.{sub.name}"
-                    for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
-                        if suite_name in allowed_suites and rx.search(sub.name):
-                            targets.append((py_path, qual, suite_name))
+                    for suite_name in _match_symbol_suites(sub.name, allowed_suites):
+                        targets.append((py_path, qual, suite_name))
+
+    for js_path in js_files:
+        targets.extend(_discover_js_ts_targets_in_file(js_path, allowed_suites))
 
     return targets
 
@@ -1522,24 +1872,807 @@ if __name__ == "__main__":
 '''
 
 
-def scan_repo_with_diff_fuzzer(
-    repo_root: Union[str, Path],
-    *,
-    suites: Optional[Sequence[str]] = None,
-    allowed_root: str = "/srv/public",
-    timeout: Optional[float] = None,
-) -> Tuple[int, List[DiffDiscrepancy], str]:
-    """
-    Scans `repo_root` for candidate HTTP/JWT/Crypto/Path functions and tests
-    them in an isolated child Python process (zero network, shell=False,
-    CREATE_NO_WINDOW) without mutating the repository.
-    """
-    root_path = Path(repo_root).resolve()
-    active_suites = list(suites) if suites else list(ALL_SUITES)
-    discovered = _discover_repo_targets(root_path, active_suites)
-    if not discovered:
-        return 0, [], "no_matching_targets"
+_NODE_PERMISSION_FLAG_CACHE: Dict[str, bool] = {}
 
+
+def _node_supports_permission_flag(node_bin: str) -> bool:
+    if node_bin in _NODE_PERMISSION_FLAG_CACHE:
+        return _NODE_PERMISSION_FLAG_CACHE[node_bin]
+    try:
+        proc = _run_silent_subprocess(
+            [node_bin, "--permission", "-e", ""],
+            timeout=None,
+        )
+        supported = proc.returncode == 0
+    except OSError:
+        supported = False
+    _NODE_PERMISSION_FLAG_CACHE[node_bin] = supported
+    return supported
+
+
+def _serialize_for_node(obj: Any) -> Any:
+    if isinstance(obj, (bytes, bytearray)):
+        return {
+            "__rfchunt_type__": "bytes",
+            "b64": base64.b64encode(bytes(obj)).decode("ascii"),
+        }
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _serialize_for_node(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_serialize_for_node(v) for v in obj]
+    return obj
+
+
+def _deserialize_from_node(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        if obj.get("__rfchunt_type__") == "bytes" and isinstance(obj.get("b64"), str):
+            try:
+                return base64.b64decode(obj["b64"].encode("ascii"))
+            except ValueError:
+                return b""
+        return {k: _deserialize_from_node(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_deserialize_from_node(v) for v in obj]
+    return obj
+
+
+def _collect_node_module_dirs(root_path: Path, target_files: Sequence[Path]) -> List[str]:
+    dirs: List[str] = []
+    search_root = root_path.parent if root_path.is_file() else root_path
+    seen: set[str] = set()
+    for tf in target_files:
+        cur = tf.parent
+        while True:
+            nm = cur / "node_modules"
+            if nm.is_dir():
+                s_nm = str(nm.resolve())
+                if s_nm not in seen:
+                    seen.add(s_nm)
+                    dirs.append(s_nm)
+            if cur == search_root or cur.parent == cur:
+                break
+            cur = cur.parent
+    root_nm = search_root / "node_modules"
+    if root_nm.is_dir():
+        s_nm = str(root_nm.resolve())
+        if s_nm not in seen:
+            seen.add(s_nm)
+            dirs.append(s_nm)
+    return dirs
+
+
+_ISOLATED_NODE_RUNNER_CODE = r'''
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const moduleApi = require('module');
+const { pathToFileURL, fileURLToPath } = require('url');
+const net = require('net');
+const tls = require('tls');
+const http = require('http');
+const https = require('https');
+const dgram = require('dgram');
+const dns = require('dns');
+
+function _blockNet() {
+  throw new Error('rfchunt_offline_isolation: network disabled');
+}
+
+// Synchronous defense-in-depth network isolation (in addition to Node --permission without --allow-net)
+try { net.Socket.prototype.connect = _blockNet; } catch (_) {}
+try { net.connect = _blockNet; net.createConnection = _blockNet; } catch (_) {}
+try { tls.connect = _blockNet; } catch (_) {}
+try { http.request = _blockNet; http.get = _blockNet; } catch (_) {}
+try { https.request = _blockNet; https.get = _blockNet; } catch (_) {}
+try { dgram.createSocket = _blockNet; } catch (_) {}
+try {
+  dns.lookup = _blockNet;
+  dns.resolve = _blockNet;
+  dns.resolve4 = _blockNet;
+  dns.resolve6 = _blockNet;
+  if (dns.promises) {
+    dns.promises.lookup = async () => _blockNet();
+    dns.promises.resolve = async () => _blockNet();
+  }
+} catch (_) {}
+try { globalThis.fetch = async () => _blockNet(); } catch (_) {}
+try {
+  globalThis.WebSocket = class OfflineBlockedWebSocket {
+    constructor() { _blockNet(); }
+  };
+} catch (_) {}
+
+process.on('unhandledRejection', () => {});
+
+function lowerTsEnums(src) {
+  return src.replace(
+    /\b(export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{([^}]*)\}/g,
+    (_, exp, name, body) => {
+      const clean = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\r\n]*/g, '');
+      let nextNum = 0;
+      const entries = [];
+      for (const raw of clean.split(',')) {
+        const part = raw.trim();
+        if (!part) continue;
+        const eq = part.indexOf('=');
+        if (eq !== -1) {
+          const k = part.slice(0, eq).trim();
+          const v = part.slice(eq + 1).trim();
+          const num = Number(v);
+          if (!Number.isNaN(num) && /^-?\d+$/.test(v)) nextNum = num + 1;
+          entries.push(JSON.stringify(k) + ': ' + v);
+        } else {
+          entries.push(JSON.stringify(part) + ': ' + (nextNum++));
+        }
+      }
+      return (exp || '') + 'const ' + name + ' = {' + entries.join(', ') + '};';
+    }
+  );
+}
+
+function lowerTsParamProps(src) {
+  return src.replace(
+    /\bconstructor\s*\(([^)]*)\)\s*\{/g,
+    (full, paramsRaw) => {
+      if (!/\b(?:public|private|protected|readonly)\b/.test(paramsRaw)) {
+        return full;
+      }
+      const parts = [];
+      let cur = '';
+      let depth = 0;
+      for (const ch of paramsRaw) {
+        if (ch === '<' || ch === '(' || ch === '[' || ch === '{') depth++;
+        else if (ch === '>' || ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+        if (ch === ',' && depth === 0) {
+          parts.push(cur);
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim()) parts.push(cur);
+      const cleanParams = [];
+      const assigns = [];
+      for (const part of parts) {
+        const m = part.match(/^\s*(?:(?:public|private|protected|readonly)\s+)+([A-Za-z_$][A-Za-z0-9_$]*)([\s\S]*)$/);
+        if (m) {
+          cleanParams.push(m[1] + m[2]);
+          assigns.push('this.' + m[1] + ' = ' + m[1] + ';');
+        } else {
+          cleanParams.push(part);
+        }
+      }
+      return 'constructor(' + cleanParams.join(', ') + ') { ' + assigns.join(' ');
+    }
+  );
+}
+
+function stripJsxFromTsx(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  let lastSigTok = '';
+
+  const isIdentChar = (c) => /[A-Za-z0-9_$]/.test(c);
+  const canStartJsx = (tok) => (
+    tok === '' || tok === 'return' || tok === '=>' || tok === '(' || tok === '[' ||
+    tok === '{' || tok === ',' || tok === ';' || tok === '?' || tok === ':' ||
+    tok === '=' || tok === '!' || tok === '&&' || tok === '||' || tok === '??'
+  );
+
+  function skipString(idx, quote) {
+    idx++;
+    while (idx < n) {
+      if (src[idx] === '\\') { idx += 2; continue; }
+      if (quote === '`' && src[idx] === '$' && src[idx + 1] === '{') {
+        idx = skipBalancedBraces(idx + 1);
+        continue;
+      }
+      if (src[idx] === quote) return idx + 1;
+      idx++;
+    }
+    return n;
+  }
+
+  function skipRegex(idx) {
+    idx++;
+    let inClass = false;
+    while (idx < n) {
+      const ch = src[idx];
+      if (ch === '\\') { idx += 2; continue; }
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) {
+        idx++;
+        while (idx < n && /[a-z]/i.test(src[idx])) idx++;
+        return idx;
+      } else if (ch === '\n') {
+        return idx;
+      }
+      idx++;
+    }
+    return n;
+  }
+
+  function skipBalancedBraces(idx) {
+    let depth = 0;
+    while (idx < n) {
+      const ch = src[idx];
+      if (ch === "'" || ch === '"' || ch === '`') { idx = skipString(idx, ch); continue; }
+      if (ch === '/' && src[idx + 1] === '/') {
+        while (idx < n && src[idx] !== '\n') idx++;
+        continue;
+      }
+      if (ch === '/' && src[idx + 1] === '*') {
+        idx += 2;
+        while (idx < n && !(src[idx] === '*' && src[idx + 1] === '/')) idx++;
+        idx += 2;
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') { depth--; if (depth === 0) return idx + 1; }
+      idx++;
+    }
+    return n;
+  }
+
+  function skipJsxElement(startIdx) {
+    let idx = startIdx + 1;
+    let tagName = '';
+    if (src[idx] === '>') {
+      idx++;
+    } else {
+      const tagStart = idx;
+      while (idx < n && /[A-Za-z0-9_$.-]/.test(src[idx])) idx++;
+      tagName = src.slice(tagStart, idx);
+      if (!tagName) return -1;
+      let probe = idx;
+      while (probe < n && /\s/.test(src[probe])) probe++;
+      if (src.slice(probe).startsWith('extends ') || src[probe] === ',') return -1;
+      if (src[probe] === '>' && src[probe + 1] === '(') return -1;
+      let selfClosing = false;
+      while (idx < n) {
+        const ch = src[idx];
+        if (ch === "'" || ch === '"' || ch === '`') { idx = skipString(idx, ch); continue; }
+        if (ch === '{') { idx = skipBalancedBraces(idx); continue; }
+        if (ch === '/' && src[idx + 1] === '>') { selfClosing = true; idx += 2; break; }
+        if (ch === '>') { idx++; break; }
+        idx++;
+      }
+      if (selfClosing) return idx;
+    }
+    let depth = 1;
+    while (idx < n && depth > 0) {
+      const ch = src[idx];
+      if (ch === '{') { idx = skipBalancedBraces(idx); continue; }
+      if (ch === '<') {
+        if (src[idx + 1] === '/') {
+          idx += 2;
+          while (idx < n && src[idx] !== '>') idx++;
+          idx++;
+          depth--;
+          continue;
+        }
+        const nestedEnd = skipJsxElement(idx);
+        if (nestedEnd > idx) { idx = nestedEnd; continue; }
+      }
+      idx++;
+    }
+    return idx;
+  }
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      const s = i;
+      while (i < n && src[i] !== '\n') i++;
+      out += src.slice(s, i);
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const s = i;
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i += 2;
+      out += src.slice(s, i);
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = skipString(i, ch);
+      out += src.slice(i, end);
+      lastSigTok = 'STR';
+      i = end;
+      continue;
+    }
+    if (ch === '/' && canStartJsx(lastSigTok)) {
+      const end = skipRegex(i);
+      out += src.slice(i, end);
+      lastSigTok = 'REGEX';
+      i = end;
+      continue;
+    }
+    if (ch === '<' && canStartJsx(lastSigTok)) {
+      const nextCh = src[i + 1] || '';
+      if (nextCh === '>' || /[A-Za-z_$]/.test(nextCh)) {
+        const end = skipJsxElement(i);
+        if (end > i) {
+          out += 'null';
+          lastSigTok = 'NULL';
+          i = end;
+          continue;
+        }
+      }
+    }
+    if (/\s/.test(ch)) {
+      out += ch;
+      i++;
+      continue;
+    }
+    if (isIdentChar(ch)) {
+      const s = i;
+      while (i < n && isIdentChar(src[i])) i++;
+      const tok = src.slice(s, i);
+      out += tok;
+      lastSigTok = tok;
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (two === '=>' || two === '&&' || two === '||' || two === '??') {
+      out += two;
+      lastSigTok = two;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    lastSigTok = ch;
+    i++;
+  }
+  return out;
+}
+
+function loadRepoTypeScript(repoRoot) {
+  if (!repoRoot) return null;
+  try {
+    const req = moduleApi.createRequire(path.join(repoRoot, 'package.json'));
+    const tsMod = req('typescript');
+    if (tsMod && typeof tsMod.transpileModule === 'function') return tsMod;
+  } catch (_) {}
+  return null;
+}
+
+function registerTsHooks(repoRoot) {
+  if (typeof moduleApi.registerHooks !== 'function') return;
+  const tsCompiler = loadRepoTypeScript(repoRoot);
+  moduleApi.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL && (specifier.startsWith('./') || specifier.startsWith('../'))) {
+        try {
+          const parentDir = path.dirname(fileURLToPath(context.parentURL));
+          const rawTarget = path.resolve(parentDir, specifier);
+          const candidates = [rawTarget];
+          if (rawTarget.endsWith('.js')) {
+            const stem = rawTarget.slice(0, -3);
+            candidates.push(stem + '.ts', stem + '.tsx', stem + '.mts');
+          } else if (rawTarget.endsWith('.mjs')) {
+            const stem = rawTarget.slice(0, -4);
+            candidates.push(stem + '.mts', stem + '.ts');
+          } else if (rawTarget.endsWith('.cjs')) {
+            const stem = rawTarget.slice(0, -4);
+            candidates.push(stem + '.cts', stem + '.ts');
+          } else {
+            for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs']) {
+              candidates.push(rawTarget + ext);
+            }
+            for (const ext of ['.ts', '.tsx', '.mts', '.js', '.mjs', '.cjs']) {
+              candidates.push(path.join(rawTarget, 'index' + ext));
+            }
+          }
+          for (const c of candidates) {
+            if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+              return { url: pathToFileURL(c).href, shortCircuit: true };
+            }
+          }
+        } catch (_) {}
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.startsWith('file://') && /\.(?:ts|tsx|mts|cts)$/i.test(url)) {
+        const fp = fileURLToPath(url);
+        const low = fp.toLowerCase();
+        const isTsx = low.endsWith('.tsx');
+        const raw = fs.readFileSync(fp, 'utf8');
+        const hasEsm = /\b(?:import|export)\b/.test(raw);
+        const hasCjs = /\b(?:module\.exports|exports\.[A-Za-z_$])\b/.test(raw);
+        const fmt = low.endsWith('.cts')
+          ? 'commonjs'
+          : (low.endsWith('.mts') ? 'module' : (hasCjs && !hasEsm ? 'commonjs' : 'module'));
+        let out = null;
+        if (tsCompiler && (isTsx || /\benum\b/.test(raw))) {
+          try {
+            out = tsCompiler.transpileModule(raw, {
+              fileName: fp,
+              compilerOptions: {
+                module: fmt === 'commonjs' ? tsCompiler.ModuleKind.CommonJS : tsCompiler.ModuleKind.ESNext,
+                target: tsCompiler.ScriptTarget.ES2022,
+                jsx: isTsx ? tsCompiler.JsxEmit.Preserve : undefined,
+              },
+            }).outputText;
+            if (isTsx) out = stripJsxFromTsx(out);
+          } catch (_) {
+            out = null;
+          }
+        }
+        if (out === null && typeof moduleApi.stripTypeScriptTypes === 'function') {
+          const baseSrc = isTsx ? stripJsxFromTsx(raw) : raw;
+          try {
+            out = moduleApi.stripTypeScriptTypes(baseSrc, { mode: 'strip' });
+          } catch (_) {
+            const lowered = lowerTsParamProps(lowerTsEnums(baseSrc));
+            out = moduleApi.stripTypeScriptTypes(lowered, { mode: 'strip' });
+          }
+        }
+        if (out !== null) {
+          return { format: fmt, source: out, shortCircuit: true };
+        }
+      }
+      return nextLoad(url, context);
+    },
+  });
+}
+
+function deserializePayload(obj) {
+  if (obj && typeof obj === 'object') {
+    if (obj.__rfchunt_type__ === 'bytes' && typeof obj.b64 === 'string') {
+      return Buffer.from(obj.b64, 'base64');
+    }
+    if (Array.isArray(obj)) {
+      return obj.map(deserializePayload);
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = deserializePayload(v);
+    }
+    return out;
+  }
+  return obj;
+}
+
+function serializeResult(val, seen) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'boolean' || typeof val === 'number' || typeof val === 'string') return val;
+  if (typeof val === 'bigint') return Number(val);
+  if (Buffer.isBuffer(val)) {
+    return { __rfchunt_type__: 'bytes', b64: val.toString('base64') };
+  }
+  if (ArrayBuffer.isView(val)) {
+    return {
+      __rfchunt_type__: 'bytes',
+      b64: Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('base64'),
+    };
+  }
+  if (val instanceof Error) {
+    return { error: val.message || String(val) };
+  }
+  if (typeof val === 'object') {
+    const bag = seen || new WeakSet();
+    if (bag.has(val)) return '[Circular]';
+    bag.add(val);
+    if (Array.isArray(val)) {
+      return val.slice(0, 64).map((x) => serializeResult(x, bag));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (typeof v === 'function' || typeof v === 'symbol') continue;
+      out[k] = serializeResult(v, bag);
+    }
+    return out;
+  }
+  return String(val);
+}
+
+function extractParamNames(fn) {
+  if (typeof fn !== 'function') return [];
+  const src = Function.prototype.toString.call(fn)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\r\n]*/g, '');
+  const mParen = src.match(/^(?:async\s+)?(?:function\b[^(]*|[A-Za-z_$][A-Za-z0-9_$]*\s*)?\(([^)]*)\)/);
+  if (mParen) {
+    const inner = mParen[1].trim();
+    if (!inner) return [];
+    const names = [];
+    let cur = '';
+    let depth = 0;
+    for (const ch of inner) {
+      if (ch === '(' || ch === '[' || ch === '{' || ch === '<') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}' || ch === '>') depth = Math.max(0, depth - 1);
+      if (ch === ',' && depth === 0) {
+        names.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) names.push(cur.trim());
+    return names.map((p) => {
+      const cleaned = p.replace(/^\.\.\./, '').split('=')[0].split(':')[0].trim();
+      return cleaned;
+    }).filter(Boolean);
+  }
+  const mArrowSingle = src.match(/^(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>/);
+  if (mArrowSingle) return [mArrowSingle[1]];
+  return [];
+}
+
+async function loadModule(absPath) {
+  const ext = path.extname(absPath).toLowerCase();
+  const fileUrl = pathToFileURL(absPath).href;
+  if (ext === '.cjs' || ext === '.cts') {
+    try {
+      return require(absPath);
+    } catch (_) {
+      return await import(fileUrl);
+    }
+  }
+  try {
+    return await import(fileUrl);
+  } catch (esmErr) {
+    try {
+      return require(absPath);
+    } catch (_) {
+      throw esmErr;
+    }
+  }
+}
+
+function resolveSymbol(mod, sym) {
+  if (!mod || (typeof mod !== 'object' && typeof mod !== 'function')) return null;
+  const parts = String(sym || '').split('.');
+  if (parts.length === 1) {
+    const name = parts[0];
+    if (typeof mod[name] === 'function') {
+      return { fn: mod[name], thisArg: mod, params: extractParamNames(mod[name]) };
+    }
+    if (mod.default && typeof mod.default === 'object' && typeof mod.default[name] === 'function') {
+      return { fn: mod.default[name], thisArg: mod.default, params: extractParamNames(mod.default[name]) };
+    }
+    if (typeof mod === 'function' && (mod.name === name || name === 'default')) {
+      return { fn: mod, thisArg: null, params: extractParamNames(mod) };
+    }
+    if (typeof mod.default === 'function' && (mod.default.name === name || name === 'default')) {
+      return { fn: mod.default, thisArg: null, params: extractParamNames(mod.default) };
+    }
+    return null;
+  }
+  const [clsName, methName] = parts;
+  let cls = mod[clsName];
+  if (!cls && mod.default) {
+    if (mod.default.name === clsName) cls = mod.default;
+    else if (typeof mod.default === 'object' && mod.default[clsName]) cls = mod.default[clsName];
+  }
+  if (!cls) return null;
+  if (typeof cls[methName] === 'function') {
+    return { fn: cls[methName], thisArg: cls, params: extractParamNames(cls[methName]) };
+  }
+  if (typeof cls === 'function' && cls.prototype && typeof cls.prototype[methName] === 'function') {
+    let inst = null;
+    try { inst = new cls(); } catch (_) {
+      try { inst = Object.create(cls.prototype); } catch (_) { inst = null; }
+    }
+    if (inst) {
+      return { fn: cls.prototype[methName], thisArg: inst, params: extractParamNames(cls.prototype[methName]) };
+    }
+  }
+  if (typeof cls === 'function') {
+    try {
+      const inst = new cls();
+      if (inst && typeof inst[methName] === 'function') {
+        return { fn: inst[methName], thisArg: inst, params: extractParamNames(inst[methName]) };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+function callCrypto(resolved, payload) {
+  const { fn, thisArg, params } = resolved;
+  if (!params.length || params.length === 1) {
+    const p0 = (params[0] || '').toLowerCase();
+    if (['', 'case', 'case_payload', 'payload', 'data', 'inp', 'req', 'request', 'opts', 'options'].includes(p0)) {
+      return fn.call(thisArg, payload);
+    }
+  }
+  const keyMap = {
+    key: payload.key,
+    k: payload.key,
+    nonce: payload.nonce,
+    iv: payload.nonce,
+    ciphertext: payload.ciphertext,
+    ct: payload.ciphertext,
+    aad: payload.aad !== undefined ? payload.aad : Buffer.alloc(0),
+    tag: payload.tag,
+    mac: payload.tag,
+    public_key: payload.public_key,
+    publickey: payload.public_key,
+    pub: payload.public_key,
+    pubkey: payload.public_key,
+    private_key: payload.private_key,
+    privatekey: payload.private_key,
+    priv: payload.private_key,
+    privkey: payload.private_key,
+    padded_block: payload.padded_block,
+    paddedblock: payload.padded_block,
+    padded: payload.padded_block,
+    block: payload.padded_block,
+    data: payload.padded_block || payload.buffer || payload.ciphertext,
+    buffer: payload.buffer,
+    buf: payload.buffer,
+    length: payload.length,
+    len: payload.length,
+    n: payload.length,
+  };
+  const args = [];
+  for (const pname of params) {
+    const low = pname.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(keyMap, low) && keyMap[low] !== undefined) {
+      args.push(keyMap[low]);
+    } else {
+      return fn.call(thisArg, payload);
+    }
+  }
+  return fn.apply(thisArg, args);
+}
+
+async function invokeCase(resolved, suite, payload, allowedRoot) {
+  const { fn, thisArg, params } = resolved;
+  const invokeOnce = async (argList) => {
+    let out = fn.apply(thisArg, argList);
+    if (out && typeof out.then === 'function') {
+      out = await out;
+    }
+    return out;
+  };
+  try {
+    let res;
+    if (suite === 'path_uri_normalization') {
+      const arity = params.length || fn.length || 1;
+      if (arity >= 2) {
+        const p0 = (params[0] || '').toLowerCase();
+        if (/(?:root|base|dir|allowed)/.test(p0)) {
+          res = await invokeOnce([allowedRoot, payload]);
+        } else {
+          res = await invokeOnce([payload, allowedRoot]);
+        }
+      } else {
+        res = await invokeOnce([payload]);
+      }
+    } else if (suite === 'crypto_hacl_bounds' && payload && typeof payload === 'object' && !Buffer.isBuffer(payload)) {
+      let out = callCrypto(resolved, payload);
+      if (out && typeof out.then === 'function') out = await out;
+      res = out;
+    } else if (suite === 'rfc9112_http_framing' && Buffer.isBuffer(payload)) {
+      try {
+        res = await invokeOnce([payload]);
+      } catch (bufErr) {
+        if (bufErr && bufErr.name === 'TypeError') {
+          res = await invokeOnce([payload.toString('latin1')]);
+        } else {
+          throw bufErr;
+        }
+      }
+    } else {
+      res = await invokeOnce([payload]);
+    }
+    return { outcome: 'return', value: serializeResult(res) };
+  } catch (err) {
+    const errName = (err && err.name) ? String(err.name) : 'Error';
+    const errMsg = (err && err.message) ? String(err.message) : String(err);
+    if (errName === 'TypeError') {
+      return { outcome: 'signature_error', error_name: errName, error_message: errMsg.slice(0, 300) };
+    }
+    return { outcome: 'exception', error_name: errName, error_message: errMsg.slice(0, 300) };
+  }
+}
+
+async function main() {
+  const jobPath = process.argv[2];
+  const outPath = process.argv[3];
+  const job = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
+  registerTsHooks(job.repo_root || '');
+
+  const modCache = new Map();
+  const evaluations = [];
+  let casesExecuted = 0;
+
+  for (const target of (job.targets || [])) {
+    const fpath = target.file_path;
+    const sym = target.symbol;
+    const suite = target.suite;
+    const allowedRoot = job.allowed_root || '/srv/public';
+    const suiteCases = (job.suite_cases && job.suite_cases[suite]) || [];
+
+    let modEntry = modCache.get(fpath);
+    if (!modEntry) {
+      try {
+        const mod = await loadModule(fpath);
+        modEntry = { ok: true, mod };
+      } catch (loadErr) {
+        modEntry = { ok: false, error: (loadErr && loadErr.message) ? String(loadErr.message) : String(loadErr) };
+      }
+      modCache.set(fpath, modEntry);
+    }
+
+    if (!modEntry.ok) {
+      evaluations.push({
+        file_path: fpath,
+        symbol: sym,
+        suite,
+        status: 'load_error',
+        error: modEntry.error.slice(0, 300),
+        cases: [],
+      });
+      continue;
+    }
+
+    const resolved = resolveSymbol(modEntry.mod, sym);
+    if (!resolved) {
+      evaluations.push({
+        file_path: fpath,
+        symbol: sym,
+        suite,
+        status: 'symbol_not_found',
+        error: 'Symbol not exported or not callable: ' + sym,
+        cases: [],
+      });
+      continue;
+    }
+
+    const caseResults = [];
+    for (const c of suiteCases) {
+      const payload = deserializePayload(c.payload);
+      const r = await invokeCase(resolved, suite, payload, allowedRoot);
+      casesExecuted += 1;
+      caseResults.push({
+        case_id: c.case_id,
+        ...r,
+      });
+    }
+    evaluations.push({
+      file_path: fpath,
+      symbol: sym,
+      suite,
+      status: 'evaluated',
+      cases: caseResults,
+    });
+  }
+
+  fs.writeFileSync(
+    outPath,
+    JSON.stringify({ cases_executed: casesExecuted, evaluations }),
+    'utf8'
+  );
+  process.exit(0);
+}
+
+main().catch((err) => {
+  try {
+    process.stderr.write(String(err && err.stack ? err.stack : err) + '\n');
+  } catch (_) {}
+  process.exit(1);
+});
+'''
+
+
+def _run_isolated_python_fuzzer(
+    py_targets: Sequence[Tuple[Path, str, str]],
+    *,
+    root_path: Path,
+    allowed_root: str,
+    timeout: Optional[float],
+) -> Tuple[int, List[DiffDiscrepancy], str]:
     fuzzer_repo_root = str(Path(__file__).resolve().parent.parent)
     tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_iso_"))
     try:
@@ -1554,7 +2687,7 @@ def scan_repo_with_diff_fuzzer(
             "allowed_root": allowed_root,
             "targets": [
                 {"file_path": str(fpath), "symbol": sym, "suite": suite_name}
-                for fpath, sym, suite_name in discovered
+                for fpath, sym, suite_name in py_targets
             ],
         }
         job_file.write_text(json.dumps(job_payload), encoding="utf-8")
@@ -1572,12 +2705,184 @@ def scan_repo_with_diff_fuzzer(
 
         data = json.loads(out_file.read_text(encoding="utf-8"))
         discrepancies = [DiffDiscrepancy(**row) for row in data.get("discrepancies", [])]
-        # Populate payload cache for downstream PatchDeltaReproducerVerifier pairing
-        for suite_name in active_suites:
-            get_suite_cases(suite_name)
         return int(data.get("cases_executed", 0)), discrepancies, "completed"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _run_isolated_node_fuzzer(
+    js_targets: Sequence[Tuple[Path, str, str]],
+    *,
+    root_path: Path,
+    active_suites: Sequence[str],
+    allowed_root: str,
+    timeout: Optional[float],
+) -> Tuple[int, List[DiffDiscrepancy], str]:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return 0, [], "node_runtime_unavailable"
+
+    suite_cases_map: Dict[str, List[DiffSpecCase]] = {}
+    suite_cases_by_id: Dict[Tuple[str, str], DiffSpecCase] = {}
+    serialized_suites: Dict[str, List[Dict[str, Any]]] = {}
+    needed_suites = sorted({suite_name for _, _, suite_name in js_targets})
+    for suite_name in needed_suites:
+        cases = get_suite_cases(suite_name)
+        suite_cases_map[suite_name] = cases
+        serialized_suites[suite_name] = [
+            {"case_id": c.case_id, "payload": _serialize_for_node(c.payload)}
+            for c in cases
+        ]
+        for c in cases:
+            suite_cases_by_id[(suite_name, c.case_id)] = c
+
+    read_root = (root_path.parent if root_path.is_file() else root_path).resolve()
+    node_mod_dirs = _collect_node_module_dirs(root_path, [fp for fp, _, _ in js_targets])
+    tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_node_iso_")).resolve()
+    try:
+        job_file = tmp_dir / "job.json"
+        out_file = tmp_dir / "out.json"
+        runner_file = tmp_dir / "isolated_node_runner.cjs"
+        runner_file.write_text(_ISOLATED_NODE_RUNNER_CODE, encoding="utf-8")
+
+        job_payload = {
+            "repo_root": str(read_root),
+            "allowed_root": allowed_root,
+            "suite_cases": serialized_suites,
+            "targets": [
+                {"file_path": str(fpath.resolve()), "symbol": sym, "suite": suite_name}
+                for fpath, sym, suite_name in js_targets
+            ],
+        }
+        job_file.write_text(json.dumps(job_payload), encoding="utf-8")
+
+        cmd: List[str] = [node_bin]
+        if _node_supports_permission_flag(node_bin):
+            cmd.extend([
+                "--permission",
+                f"--allow-fs-read={read_root}",
+                f"--allow-fs-read={tmp_dir}",
+                f"--allow-fs-write={tmp_dir}",
+            ])
+            for nm_dir in node_mod_dirs:
+                cmd.append(f"--allow-fs-read={nm_dir}")
+        cmd.extend([str(runner_file), str(job_file), str(out_file)])
+
+        env = os.environ.copy()
+        if node_mod_dirs:
+            existing_np = env.get("NODE_PATH", "")
+            env["NODE_PATH"] = os.pathsep.join(
+                node_mod_dirs + ([existing_np] if existing_np else [])
+            )
+        env.setdefault("NODE_NO_WARNINGS", "1")
+
+        proc = _run_silent_subprocess(
+            cmd,
+            cwd=tmp_dir,
+            env=env,
+            timeout=timeout,
+        )
+        if proc.returncode != 0 or not out_file.is_file():
+            return 0, [], f"isolated_node_runner_error:{(proc.stderr or proc.stdout or '')[:300]}"
+
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        discrepancies: List[DiffDiscrepancy] = []
+        for ev in data.get("evaluations", []):
+            if ev.get("status") != "evaluated":
+                continue
+            fpath = str(ev.get("file_path") or "")
+            sym = str(ev.get("symbol") or "")
+            suite_name = str(ev.get("suite") or "")
+            for cr in ev.get("cases", []):
+                if cr.get("outcome") != "return":
+                    continue
+                case_id = str(cr.get("case_id") or "")
+                case = suite_cases_by_id.get((suite_name, case_id))
+                if case is None:
+                    continue
+                val = _deserialize_from_node(cr.get("value"))
+                verdict, output = _classify_target_result(val, case=case, allowed_root=allowed_root)
+                if verdict == "accept":
+                    discrepancies.append(
+                        DiffDiscrepancy(
+                            suite=case.suite,
+                            case_id=case.case_id,
+                            spec_origin=case.spec_origin,
+                            cwe=case.cwe,
+                            severity=case.severity,
+                            title=f"[{case.suite}] Spec-rejected input '{case.case_id}' accepted by {sym}",
+                            target_file=fpath,
+                            target_symbol=sym,
+                            payload_repr=repr(case.payload),
+                            spec_verdict=case.spec_verdict,
+                            target_verdict="accept",
+                            target_output=output,
+                            epistemic_status="PROVEN_RUNTIME",
+                            poe_level=3,
+                            independent_oracle_id="formal_spec_diff_fuzzer",
+                        )
+                    )
+        return int(data.get("cases_executed", 0)), discrepancies, "completed"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def scan_repo_with_diff_fuzzer(
+    repo_root: Union[str, Path],
+    *,
+    suites: Optional[Sequence[str]] = None,
+    allowed_root: str = "/srv/public",
+    timeout: Optional[float] = None,
+) -> Tuple[int, List[DiffDiscrepancy], str]:
+    """
+    Scans `repo_root` for candidate Python and JavaScript/TypeScript
+    HTTP/JWT/Crypto/Path functions and tests them in isolated offline child
+    subprocesses (Python & Node.js with zero network, shell=False,
+    CREATE_NO_WINDOW, zero default timeout) without mutating the repository.
+    """
+    root_path = Path(repo_root).resolve()
+    active_suites = list(suites) if suites else list(ALL_SUITES)
+    discovered = _discover_repo_targets(root_path, active_suites)
+    if not discovered:
+        return 0, [], "no_matching_targets"
+
+    py_targets = [t for t in discovered if t[0].suffix.lower() in _PYTHON_EXTS]
+    js_targets = [t for t in discovered if t[0].suffix.lower() in _JS_TS_EXTS]
+
+    total_cases = 0
+    all_discrepancies: List[DiffDiscrepancy] = []
+    statuses: List[str] = []
+
+    if py_targets:
+        py_cases, py_discs, py_status = _run_isolated_python_fuzzer(
+            py_targets,
+            root_path=root_path,
+            allowed_root=allowed_root,
+            timeout=timeout,
+        )
+        total_cases += py_cases
+        all_discrepancies.extend(py_discs)
+        statuses.append(py_status)
+
+    if js_targets:
+        js_cases, js_discs, js_status = _run_isolated_node_fuzzer(
+            js_targets,
+            root_path=root_path,
+            active_suites=active_suites,
+            allowed_root=allowed_root,
+            timeout=timeout,
+        )
+        total_cases += js_cases
+        all_discrepancies.extend(js_discs)
+        statuses.append(js_status)
+
+    # Populate payload cache for downstream PatchDeltaReproducerVerifier pairing
+    for suite_name in active_suites:
+        get_suite_cases(suite_name)
+
+    if any(s == "completed" for s in statuses):
+        return total_cases, all_discrepancies, "completed"
+    return total_cases, all_discrepancies, statuses[0] if statuses else "no_matching_targets"
 
 
 # =============================================================================
@@ -1936,6 +3241,589 @@ def _synthesize_reproducer_test(
     )
 
 
+def _synthesize_js_ts_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy) -> str:
+    """
+    Produces a patched copy of a JS/TS module (`orig_source`) wrapping
+    `discrepancy.target_symbol` (top-level function, arrow const, CJS export,
+    or dotted `ClassName.methodName`) with a pure zero-import ECMAScript
+    formal-spec rejection guard for `discrepancy.suite`.
+    """
+    sym = discrepancy.target_symbol
+    suite = discrepancy.suite
+    safe_sym = re.sub(r"[^A-Za-z0-9_]", "_", sym)
+    guard_fn_name = f"__rfchunt_guard_check_{safe_sym}"
+    orig_fn_name = f"__rfchunt_orig_{safe_sym}"
+    wrap_fn_name = f"__rfchunt_wrap_{safe_sym}"
+
+    if suite == SUITE_RFC9112:
+        guard_fn_src = textwrap.dedent(f'''\
+            function {guard_fn_name}(..._rfchuntArgs) {{
+              const rawHttp = _rfchuntArgs.length ? _rfchuntArgs[0] : "";
+              const raw = typeof rawHttp === "string"
+                ? rawHttp
+                : (typeof Buffer !== "undefined" && Buffer.isBuffer(rawHttp)
+                  ? rawHttp.toString("latin1")
+                  : (ArrayBuffer.isView(rawHttp)
+                    ? Buffer.from(rawHttp.buffer, rawHttp.byteOffset, rawHttp.byteLength).toString("latin1")
+                    : String(rawHttp || "")));
+              if (!raw) throw new Error("RFC 9112 violation: empty request");
+              const idxCrlf = raw.indexOf("\\r\\n\\r\\n");
+              const idxLf = raw.indexOf("\\n\\n");
+              if (idxLf !== -1 && (idxCrlf === -1 || idxLf < idxCrlf)) {{
+                throw new Error("RFC 9112 §2.2 violation: bare LF terminator");
+              }}
+              const head = idxCrlf !== -1 ? raw.slice(0, idxCrlf) : raw;
+              for (let i = 0; i < head.length; i++) {{
+                const code = head.charCodeAt(i);
+                if (code === 10 && (i === 0 || head.charCodeAt(i - 1) !== 13)) {{
+                  throw new Error("RFC 9112 §2.2 violation: bare LF");
+                }}
+                if (code === 13 && (i + 1 >= head.length || head.charCodeAt(i + 1) !== 10)) {{
+                  throw new Error("RFC 9112 §2.2 violation: bare CR");
+                }}
+              }}
+              const lines = head.split("\\r\\n").slice(1);
+              const cls = [];
+              const tes = [];
+              for (const ln of lines) {{
+                if (!ln) continue;
+                if (ln[0] === " " || ln[0] === "\\t") {{
+                  throw new Error("RFC 9112 §5.2 violation: obs-fold");
+                }}
+                const colon = ln.indexOf(":");
+                if (colon <= 0) {{
+                  throw new Error("RFC 9112 §5 violation: missing colon");
+                }}
+                const rawName = ln.slice(0, colon);
+                if (/[ \\t\\x0b\\x0c]/.test(rawName)) {{
+                  throw new Error("RFC 9112 §5.1 violation: whitespace before colon");
+                }}
+                const name = rawName.toLowerCase();
+                const val = ln.slice(colon + 1).replace(/^[ \\t]+|[ \\t]+$/g, "");
+                if (name === "content-length") {{
+                  if (!val) throw new Error("RFC 9112 §6.2 violation: empty Content-Length");
+                  for (const part of val.split(",")) {{
+                    const p = part.replace(/^[ \\t]+|[ \\t]+$/g, "");
+                    if (!/^[0-9]+$/.test(p)) {{
+                      throw new Error("RFC 9112 §6.2 violation: invalid Content-Length");
+                    }}
+                    cls.push(Number(p));
+                  }}
+                }} else if (name === "transfer-encoding") {{
+                  const toks = val.split(",").map((t) => t.replace(/^[ \\t]+|[ \\t]+$/g, "").toLowerCase()).filter(Boolean);
+                  if (!toks.length) {{
+                    throw new Error("RFC 9112 §6.1 violation: empty Transfer-Encoding");
+                  }}
+                  tes.push(...toks);
+                }}
+              }}
+              if (tes.length && cls.length) {{
+                throw new Error("RFC 9112 §6.3 violation: CL+TE conflict");
+              }}
+              const chunkedCount = tes.filter((t) => t === "chunked").length;
+              if (chunkedCount > 1 || (chunkedCount === 1 && tes[tes.length - 1] !== "chunked")) {{
+                throw new Error("RFC 9112 §6.3 violation: invalid Transfer-Encoding sequence");
+              }}
+              if (new Set(cls).size > 1) {{
+                throw new Error("RFC 9112 §6.3 violation: conflicting Content-Length headers");
+              }}
+            }}
+        ''')
+    elif suite == SUITE_JWT_OIDC:
+        guard_fn_src = textwrap.dedent(f'''\
+            function {guard_fn_name}(..._rfchuntArgs) {{
+              const token = String(_rfchuntArgs.length ? (_rfchuntArgs[0] ?? "") : "");
+              const parts = token.split(".");
+              if (parts.length !== 3 || !parts[2]) {{
+                throw new Error("RFC 7519 violation: invalid or unsigned JWT");
+              }}
+              const dec = (seg) => Buffer.from(seg, "base64url").toString("utf8");
+              const hdr = JSON.parse(dec(parts[0]));
+              const alg = String((hdr && hdr.alg) || "");
+              if (!alg || alg.toLowerCase() === "none") {{
+                throw new Error("RFC 8725 violation: alg=none rejected");
+              }}
+              const kid = String((hdr && hdr.kid) || "");
+              if (kid.includes("..") || kid.includes("/") || kid.includes("\\\\")) {{
+                throw new Error("RFC 8725 violation: unsafe kid path");
+              }}
+              if (hdr && hdr.crit) {{
+                throw new Error("RFC 7515 §4.1.11 violation: unhandled crit header");
+              }}
+              const rawPayload = dec(parts[1]);
+              const seenKeys = new Set();
+              const keyRx = /"((?:\\\\.|[^"\\\\])*)"\\s*:/g;
+              let km;
+              while ((km = keyRx.exec(rawPayload)) !== null) {{
+                if (seenKeys.has(km[1])) {{
+                  throw new Error("RFC 7519 violation: duplicate claim key " + km[1]);
+                }}
+                seenKeys.add(km[1]);
+              }}
+              const claims = JSON.parse(rawPayload);
+              const now = Math.floor(Date.now() / 1000);
+              if (claims && claims.exp !== undefined && Number(claims.exp) <= now) {{
+                throw new Error("RFC 7519 §4.1.4 violation: token expired");
+              }}
+              if (claims && claims.nbf !== undefined && Number(claims.nbf) > now) {{
+                throw new Error("RFC 7519 §4.1.5 violation: token not yet valid");
+              }}
+              if (alg.toUpperCase() === "HS256") {{
+                throw new Error("RFC 8725 violation: untrusted HS256 verification");
+              }}
+            }}
+        ''')
+    elif suite == SUITE_CRYPTO_HACL:
+        guard_fn_src = textwrap.dedent(f'''\
+            function {guard_fn_name}(..._rfchuntArgs) {{
+              const first = _rfchuntArgs.length === 1 && _rfchuntArgs[0] && typeof _rfchuntArgs[0] === "object" && !Buffer.isBuffer(_rfchuntArgs[0])
+                ? _rfchuntArgs[0]
+                : null;
+              if (first) {{
+                const op = String(first.op || "");
+                const isAllZero = (buf) => buf && buf.length > 0 && Array.prototype.every.call(buf, (b) => b === 0);
+                if (op === "aead_decrypt") {{
+                  const tag = first.tag || Buffer.alloc(0);
+                  const nonce = first.nonce || Buffer.alloc(0);
+                  if (tag.length < 16 || isAllZero(tag)) {{
+                    throw new Error("HACL* AEAD bound violation: invalid or zero tag");
+                  }}
+                  if (nonce.length < 12) {{
+                    throw new Error("HACL* AEAD bound violation: short nonce");
+                  }}
+                }} else if (op === "x25519_dh") {{
+                  const pub = first.public_key || Buffer.alloc(0);
+                  if (pub.length !== 32 || isAllZero(pub)) {{
+                    throw new Error("HACL* Curve25519 violation: all-zero low-order public key");
+                  }}
+                }} else if (op === "pkcs7_unpad") {{
+                  const blk = first.padded_block || Buffer.alloc(0);
+                  const pad = blk.length ? blk[blk.length - 1] : 0;
+                  let ok = blk.length > 0 && pad > 0 && pad <= blk.length;
+                  for (let i = 0; ok && i < pad; i++) {{
+                    if (blk[blk.length - 1 - i] !== pad) ok = false;
+                  }}
+                  if (!ok) throw new Error("PKCS#7 padding bound violation");
+                }} else if (op === "length_slice") {{
+                  const length = Number(first.length || 0);
+                  const buf = first.buffer || Buffer.alloc(0);
+                  if (length < 0 || length > buf.length) {{
+                    throw new Error("Integer slice bound violation");
+                  }}
+                }}
+              }}
+              throw new Error("HACL* formal crypto bound rejected invalid input");
+            }}
+        ''')
+    else:  # SUITE_PATH_URI
+        guard_fn_src = textwrap.dedent(f'''\
+            function {guard_fn_name}(..._rfchuntArgs) {{
+              for (const arg of _rfchuntArgs) {{
+                if (typeof arg !== "string") continue;
+                if (arg.includes("\\u0000")) {{
+                  throw new Error("Path confinement violation: NUL byte");
+                }}
+                let dec1 = arg;
+                let dec2 = arg;
+                try {{ dec1 = decodeURIComponent(arg); }} catch (_) {{}}
+                try {{ dec2 = decodeURIComponent(dec1); }} catch (_) {{}}
+                const normed = dec2.normalize("NFKC");
+                for (const cand of [arg, dec1, dec2, normed]) {{
+                  const fwd = cand.replace(/\\\\/g, "/");
+                  if (fwd.startsWith("//") || cand.startsWith("/\\\\")) {{
+                    throw new Error("Path confinement violation: authority prefix");
+                  }}
+                  const parts = fwd.split("/").map((p) => p.trim()).filter(Boolean);
+                  if (parts.includes("..")) {{
+                    throw new Error("Path confinement violation: traversal segment");
+                  }}
+                }}
+              }}
+            }}
+        ''')
+
+    # 1. Dotted class method `ClassName.methodName`
+    if "." in sym:
+        cls_name, meth_name = sym.split(".", 1)
+        patch_tail = textwrap.dedent(f'''
+            // --- RFCHunt Formal Spec Guard ({suite}) ---
+            {guard_fn_src.rstrip()}
+            if (typeof {cls_name} === "function") {{
+              if (typeof {cls_name}[{meth_name!r}] === "function") {{
+                const {orig_fn_name} = {cls_name}[{meth_name!r}];
+                {cls_name}[{meth_name!r}] = function(..._rfchuntArgs) {{
+                  {guard_fn_name}(..._rfchuntArgs);
+                  return {orig_fn_name}.apply(this, _rfchuntArgs);
+                }};
+              }} else if ({cls_name}.prototype && typeof {cls_name}.prototype[{meth_name!r}] === "function") {{
+                const {orig_fn_name} = {cls_name}.prototype[{meth_name!r}];
+                {cls_name}.prototype[{meth_name!r}] = function(..._rfchuntArgs) {{
+                  {guard_fn_name}(..._rfchuntArgs);
+                  return {orig_fn_name}.apply(this, _rfchuntArgs);
+                }};
+              }}
+            }}
+        ''')
+        return orig_source.rstrip() + "\n\n" + patch_tail.lstrip("\n")
+
+    esc_sym = re.escape(sym)
+
+    # 2. `export default [async] function sym(`
+    m_def_fn = re.search(
+        rf"(^[ \t]*)export\s+default\s+(async\s+)?function(\s*\*?\s*){esc_sym}\b",
+        orig_source,
+        flags=re.MULTILINE,
+    )
+    if m_def_fn:
+        async_kw = m_def_fn.group(2) or ""
+        star_sp = m_def_fn.group(3)
+        patched_src = (
+            orig_source[: m_def_fn.start()]
+            + f"{m_def_fn.group(1)}{async_kw}function{star_sp}{orig_fn_name}"
+            + orig_source[m_def_fn.end() :]
+        )
+        tail = textwrap.dedent(f'''
+            // --- RFCHunt Formal Spec Guard ({suite}) ---
+            {guard_fn_src.rstrip()}
+            function {sym}(..._rfchuntArgs) {{
+              {guard_fn_name}(..._rfchuntArgs);
+              return {orig_fn_name}.apply(this, _rfchuntArgs);
+            }}
+            export default {sym};
+        ''')
+        return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+    # 3. `export [async] function sym(`
+    m_exp_fn = re.search(
+        rf"(^[ \t]*)export\s+(async\s+)?function(\s*\*?\s*){esc_sym}\b",
+        orig_source,
+        flags=re.MULTILINE,
+    )
+    if m_exp_fn:
+        async_kw = m_exp_fn.group(2) or ""
+        star_sp = m_exp_fn.group(3)
+        patched_src = (
+            orig_source[: m_exp_fn.start()]
+            + f"{m_exp_fn.group(1)}{async_kw}function{star_sp}{orig_fn_name}"
+            + orig_source[m_exp_fn.end() :]
+        )
+        tail = textwrap.dedent(f'''
+            // --- RFCHunt Formal Spec Guard ({suite}) ---
+            {guard_fn_src.rstrip()}
+            export function {sym}(..._rfchuntArgs) {{
+              {guard_fn_name}(..._rfchuntArgs);
+              return {orig_fn_name}.apply(this, _rfchuntArgs);
+            }}
+        ''')
+        return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+    # 4. `export (const|let|var) sym`
+    m_exp_var = re.search(
+        rf"(^[ \t]*)export\s+(const|let|var)\s+{esc_sym}\b",
+        orig_source,
+        flags=re.MULTILINE,
+    )
+    if m_exp_var:
+        patched_src = (
+            orig_source[: m_exp_var.start()]
+            + f"{m_exp_var.group(1)}const {orig_fn_name}"
+            + orig_source[m_exp_var.end() :]
+        )
+        tail = textwrap.dedent(f'''
+            // --- RFCHunt Formal Spec Guard ({suite}) ---
+            {guard_fn_src.rstrip()}
+            export const {sym} = (..._rfchuntArgs) => {{
+              {guard_fn_name}(..._rfchuntArgs);
+              return {orig_fn_name}(..._rfchuntArgs);
+            }};
+        ''')
+        return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+    # 5. ESM `export { ... sym ... }` re-export of local declaration
+    if re.search(r"\bexport\s*\{", orig_source):
+        m_loc_fn = re.search(
+            rf"(^[ \t]*)(async\s+)?function(\s*\*?\s*){esc_sym}\b",
+            orig_source,
+            flags=re.MULTILINE,
+        )
+        if m_loc_fn:
+            async_kw = m_loc_fn.group(2) or ""
+            star_sp = m_loc_fn.group(3)
+            patched_src = (
+                orig_source[: m_loc_fn.start()]
+                + f"{m_loc_fn.group(1)}{async_kw}function{star_sp}{orig_fn_name}"
+                + orig_source[m_loc_fn.end() :]
+            )
+            tail = textwrap.dedent(f'''
+                // --- RFCHunt Formal Spec Guard ({suite}) ---
+                {guard_fn_src.rstrip()}
+                function {sym}(..._rfchuntArgs) {{
+                  {guard_fn_name}(..._rfchuntArgs);
+                  return {orig_fn_name}.apply(this, _rfchuntArgs);
+                }}
+            ''')
+            return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+        patched_src = re.sub(
+            rf"(\bexport\s*\{{[^}}]*?)\b{esc_sym}\b(?:\s+as\s+{esc_sym}\b)?",
+            rf"\1{wrap_fn_name} as {sym}",
+            orig_source,
+            count=1,
+            flags=re.DOTALL,
+        )
+        tail = textwrap.dedent(f'''
+            // --- RFCHunt Formal Spec Guard ({suite}) ---
+            {guard_fn_src.rstrip()}
+            function {wrap_fn_name}(..._rfchuntArgs) {{
+              {guard_fn_name}(..._rfchuntArgs);
+              return {sym}(..._rfchuntArgs);
+            }}
+        ''')
+        return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+    # 6. CommonJS (`module.exports` / `exports`)
+    cjs_tail = textwrap.dedent(f'''
+        // --- RFCHunt Formal Spec Guard ({suite}) ---
+        {guard_fn_src.rstrip()}
+        if (typeof module !== "undefined" && module.exports) {{
+          if (typeof module.exports === "function" && (module.exports.name === {sym!r} || !module.exports.name)) {{
+            const {orig_fn_name} = module.exports;
+            module.exports = function(..._rfchuntArgs) {{
+              {guard_fn_name}(..._rfchuntArgs);
+              return {orig_fn_name}.apply(this, _rfchuntArgs);
+            }};
+          }} else if (typeof module.exports[{sym!r}] === "function") {{
+            const {orig_fn_name} = module.exports[{sym!r}];
+            module.exports[{sym!r}] = function(..._rfchuntArgs) {{
+              {guard_fn_name}(..._rfchuntArgs);
+              return {orig_fn_name}.apply(this, _rfchuntArgs);
+            }};
+          }}
+        }}
+    ''')
+    return orig_source.rstrip() + "\n\n" + cjs_tail.lstrip("\n")
+
+
+def _synthesize_js_ts_reproducer_test(
+    rel_target_path: str,
+    symbol: str,
+    discrepancy: DiffDiscrepancy,
+    payload: Any,
+    *,
+    allowed_root: str = "/srv/public",
+) -> str:
+    fuzzer_repo_root = str(Path(__file__).resolve().parent.parent)
+    serialized_payload = _serialize_for_node(payload)
+    node_bin_cached = shutil.which("node") or ""
+    node_has_perm = _node_supports_permission_flag(node_bin_cached) if node_bin_cached else False
+    return textwrap.dedent(
+        f'''\
+        """Auto-generated JS/TS formal-spec differential reproducer ({discrepancy.suite}/{discrepancy.case_id})."""
+
+        import json
+        import os
+        import shutil
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        FUZZER_REPO_ROOT = {fuzzer_repo_root!r}
+        if FUZZER_REPO_ROOT not in sys.path:
+            sys.path.insert(0, FUZZER_REPO_ROOT)
+
+        from engine.formal_diff_fuzzer import (
+            _ISOLATED_NODE_RUNNER_CODE,
+            _classify_target_result,
+            _deserialize_from_node,
+            _run_silent_subprocess,
+            DiffSpecCase,
+        )
+
+        TARGET_REL = {rel_target_path!r}
+        TARGET_SYMBOL = {symbol!r}
+        SUITE_NAME = {discrepancy.suite!r}
+        CASE_ID = {discrepancy.case_id!r}
+        ALLOWED_ROOT = {allowed_root!r}
+        SERIALIZED_PAYLOAD = {serialized_payload!r}
+        NODE_HAS_PERMISSION_FLAG = {node_has_perm!r}
+
+
+        def test_formal_spec_rejects_discrepancy():
+            workspace = Path(__file__).resolve().parent
+            target_path = (workspace / TARGET_REL).resolve()
+            assert target_path.is_file(), f"Missing JS/TS target file: {{target_path}}"
+            node_bin = shutil.which("node")
+            assert node_bin, "Node.js runtime required for JS/TS differential reproducer"
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_js_repro_")).resolve()
+            try:
+                runner = tmp_dir / "runner.cjs"
+                job_file = tmp_dir / "job.json"
+                out_file = tmp_dir / "out.json"
+                runner.write_text(_ISOLATED_NODE_RUNNER_CODE, encoding="utf-8")
+                job_file.write_text(
+                    json.dumps(
+                        {{
+                            "repo_root": str(workspace),
+                            "allowed_root": ALLOWED_ROOT,
+                            "suite_cases": {{
+                                SUITE_NAME: [{{"case_id": CASE_ID, "payload": SERIALIZED_PAYLOAD}}]
+                            }},
+                            "targets": [
+                                {{"file_path": str(target_path), "symbol": TARGET_SYMBOL, "suite": SUITE_NAME}}
+                            ],
+                        }}
+                    ),
+                    encoding="utf-8",
+                )
+
+                cmd = [node_bin]
+                if NODE_HAS_PERMISSION_FLAG:
+                    cmd.extend([
+                        "--permission",
+                        f"--allow-fs-read={{workspace}}",
+                        f"--allow-fs-read={{tmp_dir}}",
+                        f"--allow-fs-write={{tmp_dir}}",
+                    ])
+                cmd.extend([str(runner), str(job_file), str(out_file)])
+                env = os.environ.copy()
+                env.setdefault("NODE_NO_WARNINGS", "1")
+                proc = _run_silent_subprocess(cmd, cwd=tmp_dir, env=env, timeout=None)
+                if proc.returncode != 0 or not out_file.is_file():
+                    raise RuntimeError(
+                        f"Isolated Node reproducer failed (rc={{proc.returncode}}): {{(proc.stderr or proc.stdout)[:300]}}"
+                    )
+
+                data = json.loads(out_file.read_text(encoding="utf-8"))
+                evals = data.get("evaluations") or []
+                if not evals:
+                    raise RuntimeError("No evaluation returned by isolated Node reproducer")
+                ev = evals[0]
+                if ev.get("status") != "evaluated":
+                    raise RuntimeError(
+                        f"JS/TS target {{TARGET_SYMBOL}} failed to load/resolve ({{ev.get('status')}}): {{ev.get('error')}}"
+                    )
+                case_rows = ev.get("cases") or []
+                if not case_rows:
+                    raise RuntimeError("No case result returned by isolated Node reproducer")
+                row = case_rows[0]
+                if row.get("outcome") in ("exception", "signature_error"):
+                    return
+                raw_val = _deserialize_from_node(row.get("value"))
+                spec_case = DiffSpecCase(
+                    suite=SUITE_NAME,
+                    case_id=CASE_ID,
+                    spec_origin={discrepancy.spec_origin!r},
+                    spec_verdict={discrepancy.spec_verdict!r},
+                    cwe={discrepancy.cwe!r},
+                    severity={discrepancy.severity!r},
+                    description="PatchDelta reproducer case",
+                    payload=_deserialize_from_node(SERIALIZED_PAYLOAD),
+                    expected_behavior="Must reject spec-rejected input.",
+                )
+                verdict, output = _classify_target_result(raw_val, case=spec_case, allowed_root=ALLOWED_ROOT)
+                assert verdict != "accept", (
+                    f"Target {{TARGET_SYMBOL}} accepted spec-rejected payload ({{CASE_ID}}): {{output}}"
+                )
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        '''
+    )
+
+
+def _prepare_js_ts_patch_delta_workspace(
+    resolved_file: Path,
+    orig_src: str,
+    tmp_dir: Path,
+) -> str:
+    """
+    Copies a bounded JS/TS workspace containing `resolved_file` and its local
+    relative imports into `tmp_dir`, returning `rel_target_path` (POSIX).
+    """
+    temp_root = Path(tempfile.gettempdir()).resolve()
+
+    def _count_bounded(dir_path: Path, limit: int = 250) -> int:
+        count = 0
+        for _, dirnames, filenames in os.walk(dir_path):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+            count += len(filenames)
+            if count > limit:
+                return count
+        return count
+
+    copy_root: Optional[Path] = None
+    cur = resolved_file.parent
+    for _ in range(4):
+        if cur == temp_root or cur.parent == cur:
+            break
+        if (cur / "package.json").is_file() and _count_bounded(cur) <= 250:
+            copy_root = cur
+            break
+        cur = cur.parent
+
+    if copy_root is None and resolved_file.parent != temp_root and _count_bounded(resolved_file.parent) <= 250:
+        copy_root = resolved_file.parent
+
+    if copy_root is not None:
+        shutil.copytree(
+            copy_root,
+            tmp_dir,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(
+                ".git", "node_modules", "dist", "build", "target", "__pycache__", ".pytest_cache", "runs", "reports", ".next", "coverage"
+            ),
+        )
+        rel_target = resolved_file.relative_to(copy_root).as_posix()
+        (tmp_dir / Path(rel_target)).write_text(orig_src, encoding="utf-8")
+        return rel_target
+
+    # Fallback for huge monorepos or bare temp-root files: copy target + local relative-imported files
+    collected: set[Path] = set()
+    queue: List[Path] = [resolved_file]
+    rel_import_rx = re.compile(
+        r"""(?:from\s+|require\s*\(\s*|import\s*\(\s*|import\s+)['"](\.\.?/[^'"]+)['"]"""
+    )
+    while queue and len(collected) < 128:
+        fpath = queue.pop()
+        if fpath in collected or not fpath.is_file():
+            continue
+        collected.add(fpath)
+        try:
+            txt = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in rel_import_rx.finditer(txt):
+            spec = m.group(1)
+            raw = (fpath.parent / spec).resolve()
+            cands = [raw]
+            if raw.suffix == ".js":
+                cands.extend([raw.with_suffix(".ts"), raw.with_suffix(".tsx"), raw.with_suffix(".mts")])
+            elif raw.suffix == ".mjs":
+                cands.extend([raw.with_suffix(".mts"), raw.with_suffix(".ts")])
+            elif raw.suffix == ".cjs":
+                cands.extend([raw.with_suffix(".cts"), raw.with_suffix(".ts")])
+            else:
+                for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"):
+                    cands.append(Path(str(raw) + ext))
+                for ext in (".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"):
+                    cands.append(raw / f"index{ext}")
+            for cand in cands:
+                if cand.is_file() and cand not in collected:
+                    queue.append(cand)
+                    break
+
+    common_root = Path(os.path.commonpath([str(p.parent) for p in collected])).resolve()
+    for src_f in collected:
+        rel_f = src_f.relative_to(common_root)
+        dst_f = tmp_dir / rel_f
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        if src_f == resolved_file:
+            dst_f.write_text(orig_src, encoding="utf-8")
+        else:
+            shutil.copy2(src_f, dst_f)
+    return resolved_file.relative_to(common_root).as_posix()
+
+
 def pair_with_patch_delta_reproducer(
     discrepancy: DiffDiscrepancy,
     target_file: Optional[Union[str, Path]] = None,
@@ -1951,6 +3839,8 @@ def pair_with_patch_delta_reproducer(
     strictly inside an isolated `tempfile.TemporaryDirectory` (never modifying the
     original repository), attaches `patch_delta_certified`, `patch_delta_result`,
     and `reproducer_code`, and returns the updated `DiffDiscrepancy`.
+    Supports both Python (`.py`) and JS/TS (`.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`,
+    `.mts`, `.cts`) targets.
     """
     payload = _recover_payload(discrepancy)
     sym = discrepancy.target_symbol or "target_fn"
@@ -1964,6 +3854,55 @@ def pair_with_patch_delta_reproducer(
         cand = Path(discrepancy.target_file)
         if cand.is_file():
             resolved_file = cand.resolve()
+
+    is_js_ts = resolved_file is not None and resolved_file.suffix.lower() in _JS_TS_EXTS
+
+    if is_js_ts and resolved_file is not None:
+        orig_src = (
+            unpatched_source
+            if unpatched_source is not None
+            else resolved_file.read_text(encoding="utf-8", errors="replace")
+        )
+        effective_patched = (
+            patched_source
+            if patched_source is not None
+            else _synthesize_js_ts_guard_patch(orig_src, discrepancy)
+        )
+        tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_repro_js_")).resolve()
+        try:
+            rel_target_path = _prepare_js_ts_patch_delta_workspace(resolved_file, orig_src, tmp_dir)
+            test_code = (
+                reproducer_code
+                if reproducer_code is not None
+                else _synthesize_js_ts_reproducer_test(
+                    rel_target_path,
+                    sym,
+                    discrepancy,
+                    payload,
+                    allowed_root=allowed_root,
+                )
+            )
+            (tmp_dir / "test_diff_repro.py").write_text(test_code, encoding="utf-8")
+
+            finding = discrepancy.to_finding()
+            finding["file_path"] = rel_target_path
+            finding["file"] = rel_target_path
+            finding["function_name"] = sym
+            finding["symbol"] = sym
+
+            delta_res = PatchDeltaReproducerVerifier.verify_patch_delta(
+                finding,
+                test_code,
+                repo_path=tmp_dir,
+                patched_files={rel_target_path: effective_patched},
+                timeout=timeout,
+            )
+            discrepancy.patch_delta_certified = bool(delta_res.patch_delta_certified)
+            discrepancy.patch_delta_result = delta_res.to_dict()
+            discrepancy.reproducer_code = test_code
+            return discrepancy
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if unpatched_source is not None:
         orig_src = unpatched_source
@@ -2061,8 +4000,9 @@ def pair_with_patch_delta_reproducer(
 
 def _infer_suite_for_callable(fn: Callable[..., Any]) -> str:
     name = getattr(fn, "__name__", "")
+    norm = _camel_to_snake(name)
     for suite_name, rx in _SUITE_FUNCTION_PATTERNS:
-        if rx.search(name):
+        if rx.search(name) or rx.search(norm):
             return suite_name
     low = name.lower()
     if any(k in low for k in ("jwt", "oidc", "token")):
