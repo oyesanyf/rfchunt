@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from urllib import error as urllib_error
@@ -1730,21 +1731,185 @@ def _resolve_loopback_ollama_base(ollama_endpoint: Optional[str] = None) -> Opti
     return f"{parsed.scheme}://{host}:{port}"
 
 
+_LLM_SYNTHESIS_LOCK = threading.Lock()
+_LLM_SYNTHESIS_CACHE: Dict[Tuple[str, str, int, str, str], Optional[Tuple[str, str, Dict[str, Any]]]] = {}
+_LLM_SYNTHESIS_CACHE_MAX = 512
+
+_CODE_START_LINE_RX = re.compile(
+    r"^\s*(?:#!|import\s+\S|from\s+\S+\s+import\b|def\s+[A-Za-z_]\w*\s*\(|"
+    r"async\s+def\s+[A-Za-z_]\w*\s*\(|class\s+[A-Za-z_]\w*|"
+    r"(?:export\s+)?(?:async\s+)?function\s+[A-Za-z_$]|"
+    r"(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$]|import\s*[\{*]|"
+    r"try\s*:|if\s+__name__\s*==)"
+)
+
+_JSON_PRINT_LINE_RX = re.compile(
+    r'^([ \t]*)print\s*\(\s*[fF]?(["\'])JSON:\s*(\{.*\})\2\s*\)\s*;?\s*$'
+)
+
+
+def _ensure_import_json(code: str) -> str:
+    if re.search(r"^\s*(?:import\s+json\b|from\s+json\s+import\b)", code, flags=re.MULTILINE):
+        return code
+    lines = code.splitlines()
+    insert_at = 0
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("#!") or s.startswith("# -*-") or s.startswith("from __future__"):
+            insert_at = idx + 1
+            continue
+        break
+    lines.insert(insert_at, "import json")
+    return "\n".join(lines)
+
+
+def _repair_json_print_lines(code: str) -> str:
+    """Repairs unescaped nested quotes in `print("JSON: {"reproduced": ...}")` lines."""
+    lines = code.splitlines()
+    changed = False
+    used_json = False
+    new_lines: List[str] = []
+    for ln in lines:
+        m = _JSON_PRINT_LINE_RX.match(ln)
+        if m:
+            try:
+                ast.parse(ln.strip())
+                new_lines.append(ln)
+                continue
+            except SyntaxError:
+                pass
+            indent, outer_q, inner_dict = m.group(1), m.group(2), m.group(3).strip()
+            repaired_ln: Optional[str] = None
+            try:
+                parsed_json = json.loads(inner_dict)
+                repaired_ln = f'{indent}print("JSON: " + json.dumps({repr(parsed_json)}))'
+                used_json = True
+            except Exception:
+                norm_dict = re.sub(r":\s*true\b", ": True", inner_dict)
+                norm_dict = re.sub(r":\s*false\b", ": False", norm_dict)
+                norm_dict = re.sub(r":\s*null\b", ": None", norm_dict)
+                cand = f'{indent}print("JSON: " + json.dumps({norm_dict}))'
+                try:
+                    ast.parse(cand.strip())
+                    repaired_ln = cand
+                    used_json = True
+                except SyntaxError:
+                    alt_q = "'" if outer_q == '"' else '"'
+                    if alt_q not in inner_dict:
+                        cand_alt = f"{indent}print({alt_q}JSON: {inner_dict}{alt_q})"
+                        try:
+                            ast.parse(cand_alt.strip())
+                            repaired_ln = cand_alt
+                        except SyntaxError:
+                            repaired_ln = None
+            if repaired_ln is not None:
+                new_lines.append(repaired_ln)
+                changed = True
+                continue
+        new_lines.append(ln)
+    if not changed:
+        return code
+    out = "\n".join(new_lines)
+    if used_json:
+        out = _ensure_import_json(out)
+    return out
+
+
+def _attempt_deterministic_python_syntax_repair(code: str) -> str:
+    """
+    Lightweight 1-shot syntax repair for LLM-generated Python harnesses:
+      1. Strips stray trailing fences/prose.
+      2. Repairs nested-quote `print("JSON: {...}")` lines.
+      3. Closes/strips a truncated final line caused by token caps when valid
+         preceding statements exist.
+    """
+    cur = _repair_json_print_lines(code).strip()
+    try:
+        ast.parse(cur)
+        return cur
+    except SyntaxError:
+        pass
+
+    lines = cur.splitlines()
+    # Trim trailing incomplete lines/fences (up to 5 lines) if remaining parses cleanly
+    for trim in range(1, min(6, len(lines))):
+        cand = "\n".join(lines[:-trim]).strip()
+        if not cand:
+            break
+        cand = _repair_json_print_lines(cand)
+        try:
+            ast.parse(cand)
+            return cand
+        except SyntaxError:
+            continue
+
+    # Try balancing unclosed quotes / parens on a truncated final print("JSON: ...") line
+    if lines:
+        last = lines[-1]
+        if "JSON:" in last and last.lstrip().startswith("print("):
+            for suffix in ('"}))', '"}))', '"))', '")', "'))", "')"):
+                cand = "\n".join(lines[:-1] + [last + suffix]).strip()
+                cand = _repair_json_print_lines(cand)
+                try:
+                    ast.parse(cand)
+                    return cand
+                except SyntaxError:
+                    continue
+    return cur
+
+
 def _extract_harness_code_from_llm(raw_text: str) -> str:
     txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    # Strip closed <think>...</think> reasoning blocks first
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.DOTALL | re.IGNORECASE).strip()
+    # Handle unclosed <think>... if a code fence follows or strip leading <think> tag
+    if re.match(r"^\s*<think>", txt, flags=re.IGNORECASE):
+        m_fence_after = re.search(r"```", txt)
+        if m_fence_after:
+            txt = txt[m_fence_after.start():].strip()
+        else:
+            txt = re.sub(r"^\s*<think>\s*", "", txt, flags=re.IGNORECASE).strip()
     if not txt:
         return ""
     if txt.startswith("{"):
         try:
             obj = json.loads(txt)
             if isinstance(obj, dict) and isinstance(obj.get("script"), str):
-                return obj["script"].strip()
+                return _repair_json_print_lines(obj["script"].strip())
         except Exception:
             pass
-    m_fence = re.search(r"```(?:python|py|javascript|js|typescript|ts)?\s*\n(.*?)```", txt, re.DOTALL | re.IGNORECASE)
+    m_fence = re.search(
+        r"```(?:python|py|javascript|js|typescript|ts|mjs|mts)?[ \t]*\r?\n(.*?)```",
+        txt,
+        re.DOTALL | re.IGNORECASE,
+    )
     if m_fence:
-        return m_fence.group(1).strip()
-    return txt
+        code = m_fence.group(1).strip()
+    else:
+        m_open_fence = re.search(
+            r"```(?:python|py|javascript|js|typescript|ts|mjs|mts)?[ \t]*\r?\n(.*)$",
+            txt,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if m_open_fence:
+            code = m_open_fence.group(1).strip()
+        else:
+            code = txt
+
+    lines = code.splitlines()
+    while lines and lines[-1].strip().startswith("```"):
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and not _CODE_START_LINE_RX.match(lines[0]) and not lines[0].lstrip().startswith("#"):
+        for idx, ln in enumerate(lines):
+            if _CODE_START_LINE_RX.match(ln):
+                lines = lines[idx:]
+                break
+    cleaned = "\n".join(lines).strip()
+    return _repair_json_print_lines(cleaned)
 
 
 def synthesize_safe_unit_reproducer(
@@ -1789,6 +1954,25 @@ def synthesize_safe_unit_reproducer(
     if not base_url:
         return None
 
+    rule_key = str(finding.get("rule_id") or finding.get("bug_class") or "")
+    dedup_key = (str(repo_root), rel_file, line_no, rule_key, base_url)
+    with _LLM_SYNTHESIS_LOCK:
+        if dedup_key in _LLM_SYNTHESIS_CACHE:
+            cached = _LLM_SYNTHESIS_CACHE[dedup_key]
+            if cached is None:
+                return None
+            return cached[0], cached[1], dict(cached[2])
+
+    def _store_cache(val: Optional[Tuple[str, str, Dict[str, Any]]]) -> Optional[Tuple[str, str, Dict[str, Any]]]:
+        with _LLM_SYNTHESIS_LOCK:
+            if len(_LLM_SYNTHESIS_CACHE) >= _LLM_SYNTHESIS_CACHE_MAX:
+                oldest_key = next(iter(_LLM_SYNTHESIS_CACHE))
+                _LLM_SYNTHESIS_CACHE.pop(oldest_key, None)
+            _LLM_SYNTHESIS_CACHE[dedup_key] = val
+        if val is None:
+            return None
+        return val[0], val[1], dict(val[2])
+
     opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
     chosen_model = ""
     try:
@@ -1810,10 +1994,10 @@ def synthesize_safe_unit_reproducer(
         if not chosen_model and models:
             chosen_model = models[0]
     except Exception:
-        return None
+        return _store_cache(None)
 
     if not chosen_model:
-        return None
+        return _store_cache(None)
 
     safe_title = sanitize_for_llm_prompt(str(finding.get("title") or ""), max_chars=240, source="finding_title")
     safe_cwe = sanitize_for_llm_prompt(str(finding.get("cwe") or finding.get("cwe_id") or ""), max_chars=64, source="cwe")
@@ -1821,11 +2005,16 @@ def synthesize_safe_unit_reproducer(
     safe_ev = sanitize_for_llm_prompt(str(finding.get("evidence") or finding.get("summary") or ""), max_chars=500, source="evidence")
     safe_code = sanitize_for_llm_prompt(snippet, max_chars=3500, source=rel_file)
 
+    if lang == "python":
+        output_fmt = 'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "..."}))'
+    else:
+        output_fmt = 'console.log("JSON: " + JSON.stringify({reproduced: true, guard_blocked: false, evidence: "..."}))'
+
     sys_prompt = (
         "You emit ONLY a minimal offline non-destructive unit test script in a single code block. "
         "No network requests, no shell commands, no file deletions, no external libraries. "
         "Import the local target file from workspace, call the target function with a harmless boundary canary, "
-        "and print exactly one line: JSON: {\"reproduced\": bool, \"guard_blocked\": bool, \"evidence\": str}."
+        f"and emit exactly one result line: {output_fmt}."
     )
     user_prompt = (
         f"Language: {lang}\n"
@@ -1843,7 +2032,7 @@ def synthesize_safe_unit_reproducer(
             "model": chosen_model,
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.1, "num_ctx": 4096},
+            "options": {"temperature": 0.1, "num_ctx": 4096, "num_predict": 768},
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
@@ -1861,15 +2050,46 @@ def synthesize_safe_unit_reproducer(
             chat_data = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw_content = str(((chat_data.get("message") or {}).get("content")) or chat_data.get("response") or "")
     except (urllib_error.URLError, OSError, ValueError, TimeoutError):
-        return None
+        return _store_cache(None)
 
     script = _extract_harness_code_from_llm(raw_content)
     safe_ok, violations = validate_generated_harness_safety(script, language=lang)
+    if not safe_ok and lang == "python" and violations and all(v.startswith("python_syntax_error:") for v in violations):
+        failing_excerpt = ""
+        try:
+            ast.parse(script)
+        except SyntaxError as syn_exc:
+            s_lines = script.splitlines()
+            err_idx = max(0, min(len(s_lines) - 1, int(syn_exc.lineno or 1) - 1)) if s_lines else 0
+            failing_excerpt = (s_lines[err_idx] if s_lines else "")[:120]
+        repaired = _attempt_deterministic_python_syntax_repair(script)
+        if repaired != script:
+            rep_ok, rep_violations = validate_generated_harness_safety(repaired, language=lang)
+            if rep_ok:
+                script = repaired
+                safe_ok = True
+                violations = []
+            else:
+                logger.warning(
+                    "Rejected unsafe LLM-synthesized POE harness for %s after syntax repair (%s) excerpt=%r",
+                    rel_file,
+                    rep_violations,
+                    failing_excerpt,
+                )
+                return _store_cache(None)
+        else:
+            logger.warning(
+                "Rejected unsafe LLM-synthesized POE harness for %s: %s excerpt=%r",
+                rel_file,
+                violations,
+                failing_excerpt,
+            )
+            return _store_cache(None)
     if not safe_ok:
         logger.warning("Rejected unsafe LLM-synthesized POE harness for %s: %s", rel_file, violations)
-        return None
+        return _store_cache(None)
 
-    return lang, script, {"llm_model": chosen_model, "language": lang, "file_path": rel_file}
+    return _store_cache((lang, script, {"llm_model": chosen_model, "language": lang, "file_path": rel_file}))
 
 
 def _safe_worker_cap(requested: int, total_items: int) -> int:

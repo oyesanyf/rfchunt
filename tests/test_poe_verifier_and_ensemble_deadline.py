@@ -330,3 +330,151 @@ def test_compute_isolated_worker_timeout_accounts_for_ensemble_retries(
 
     ns_max = SimpleNamespace(max_repos=10, ensemble_timeout_sec=3600.0, step_timeout_sec=1800.0, ensemble_retries=1)
     assert ah.compute_isolated_worker_timeout_sec(ns_max) == 21600.0
+
+
+def test_extract_harness_code_from_llm_handles_think_unclosed_fences_prose_and_nested_quotes() -> None:
+    import ast
+    from engine.poe_container_verifier import (
+        _attempt_deterministic_python_syntax_repair,
+        _extract_harness_code_from_llm,
+        validate_generated_harness_safety,
+    )
+
+    # 1. Closed <think>...</think> + closed fence
+    raw1 = "<think>let me reason about setup.py</think>\n```python\nimport json\nprint('JSON: ' + json.dumps({'reproduced': True}))\n```\n"
+    ex1 = _extract_harness_code_from_llm(raw1)
+    assert ex1.startswith("import json")
+    assert "<think>" not in ex1
+    assert "```" not in ex1
+
+    # 2. Unclosed <think> + unclosed ```python fence truncated at EOF
+    raw2 = "<think>still thinking...\n```python\nimport sys\nprint('JSON: {\"reproduced\": false}')\n"
+    ex2 = _extract_harness_code_from_llm(raw2)
+    assert ex2.startswith("import sys")
+    assert "<think>" not in ex2
+    assert "```" not in ex2
+
+    # 3. Leading non-code prose + trailing backticks + nested-quote `print("JSON: {...}")`
+    raw3 = (
+        "Here is a minimal offline test script:\n\n"
+        "import os\n"
+        "val = 'ok'\n"
+        'print("JSON: {"reproduced": True, "guard_blocked": False, "evidence": "ok"}")\n'
+        "```\n"
+    )
+    ex3 = _extract_harness_code_from_llm(raw3)
+    assert "Here is a minimal" not in ex3
+    assert "```" not in ex3
+    ast.parse(ex3)
+    ok3, viols3 = validate_generated_harness_safety(ex3, language="python")
+    assert ok3 is True, f"Unexpected violations: {viols3}"
+
+    # 4. Truncated trailing fragment repaired deterministically
+    truncated = (
+        "import json\n"
+        'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "ok"}))\n'
+        'extra = "unterminated string literal\n'
+    )
+    rep = _attempt_deterministic_python_syntax_repair(truncated)
+    ast.parse(rep)
+
+
+def test_synthesize_safe_unit_reproducer_num_predict_prompt_repair_and_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    from engine import poe_container_verifier as pcv
+
+    repo = tmp_path / "chiavdf_like"
+    repo.mkdir()
+    (repo / "setup.py").write_text(
+        "def build_ext(arg):\n    return str(arg)\n",
+        encoding="utf-8",
+    )
+
+    chat_requests: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: Any = None) -> _FakeResp:
+            url = str(getattr(req, "full_url", req))
+            if url.endswith("/api/tags"):
+                return _FakeResp({"models": [{"name": "huihui_ai/foundation-sec-abliterated:8b"}]})
+            body = json.loads(req.data.decode("utf-8"))
+            chat_requests.append(body)
+            return _FakeResp(
+                {
+                    "message": {
+                        "content": (
+                            "<think>checking setup.py</think>\n"
+                            "```python\n"
+                            "import setup\n"
+                            "res = setup.build_ext('canary')\n"
+                            'print("JSON: {"reproduced": True, "guard_blocked": False, "evidence": "canary"}")\n'
+                        )
+                    }
+                }
+            )
+
+    monkeypatch.setattr(pcv.urllib_request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+    with pcv._LLM_SYNTHESIS_LOCK:
+        pcv._LLM_SYNTHESIS_CACHE.clear()
+
+    finding = {
+        "finding_id": "F-SETUP-1",
+        "rule_id": "PY-SETUP-TEST",
+        "file_path": "setup.py",
+        "line": 1,
+        "function_name": "build_ext",
+        "cwe": "CWE-20",
+        "title": "Unchecked arg in build_ext",
+    }
+
+    res1 = pcv.synthesize_safe_unit_reproducer(
+        finding,
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    )
+    assert res1 is not None
+    lang1, script1, meta1 = res1
+    assert lang1 == "python"
+    ast.parse(script1)
+    assert len(chat_requests) == 1
+    assert chat_requests[0]["options"]["num_predict"] == 768
+    assert "json.dumps(" in chat_requests[0]["messages"][0]["content"]
+    assert meta1["llm_model"] == "huihui_ai/foundation-sec-abliterated:8b"
+
+    # Repeat call for exact same (repo_root, rel_file, line_no, rule_id) must be deduplicated
+    finding_dup = dict(finding, finding_id="F-SETUP-2")
+    res2 = pcv.synthesize_safe_unit_reproducer(
+        finding_dup,
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    )
+    assert res2 is not None
+    assert res2[1] == script1
+    assert len(chat_requests) == 1
+
+    # Different rule_id triggers a fresh synthesis call
+    finding_diff = dict(finding, finding_id="F-SETUP-3", rule_id="PY-SETUP-OTHER")
+    res3 = pcv.synthesize_safe_unit_reproducer(
+        finding_diff,
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    )
+    assert res3 is not None
+    assert len(chat_requests) == 2
+
