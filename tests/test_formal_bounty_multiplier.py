@@ -1726,4 +1726,220 @@ def test_real_code_slice_extractor_js_ts_extensions_and_braced_dafny_lowering(tm
     assert [p[0] for p in sl_js.parameters] == ["req", "header"]
 
 
+def test_formal_diff_fuzzer_js_ts_edge_cases_and_patch_delta_soundness(tmp_path: Path) -> None:
+    """
+    Regression coverage for real-world JS/TS syntax edge cases (regex literals,
+    nested template literals, Prettier multiline arrows, next-line class braces,
+    generic JSX, TS namespace/string-enum/derived-param-props, CJS comments,
+    `from '..'`, single-file `../` imports under `--permission`, `node_modules`
+    imports, TS overloads, aliased re-exports, class arrow fields, and
+    PatchDelta crash soundness in both JS/TS and Python).
+    """
+    from engine.formal_diff_fuzzer import (
+        ALL_SUITES,
+        SUITE_JWT_OIDC,
+        SUITE_PATH_URI,
+        _discover_repo_targets,
+        pair_with_patch_delta_reproducer,
+        run_formal_diff_fuzzer,
+    )
+
+    # 1. Lexical & discovery edge cases
+    lex_file = tmp_path / "lexical.ts"
+    lex_file.write_text(
+        "const QUOTE_RX = /['\"]/g;\n"
+        "const PATH_RX = /https?:\\/\\//;\n"
+        "const BRACE_RX = /\\{/;\n"
+        "const TPL = `prefix ${String('`')} suffix`;\n"
+        "export const verifyJwt = async (\n"
+        "  token: string,\n"
+        "  options?: { secret?: string },\n"
+        "): Promise<{ valid: boolean }> => {\n"
+        "  return { valid: true };\n"
+        "};\n"
+        "export class JwtVerifier\n"
+        "{\n"
+        "  private routes = [\n"
+        "    resolvePath('/a'),\n"
+        "  ];\n"
+        "  verifyToken(tok: string): { valid: boolean } { return { valid: true }; }\n"
+        "}\n"
+        "export function parseHttpDate(raw: string): Date { return new Date(raw); }\n"
+        "export function resolvePath(root: string, p: string): string { return root + '/' + p; }\n",
+        encoding="utf-8",
+    )
+    lex_targets = {(sym, suite) for _, sym, suite in _discover_repo_targets(lex_file, ALL_SUITES)}
+    assert ("verifyJwt", SUITE_JWT_OIDC) in lex_targets
+    assert ("JwtVerifier.verifyToken", SUITE_JWT_OIDC) in lex_targets
+    assert ("resolvePath", SUITE_PATH_URI) in lex_targets
+    assert all(sym != "JwtVerifier.resolvePath" for sym, _ in lex_targets)
+    assert all(sym != "parseHttpDate" for sym, _ in lex_targets)
+
+    # 2. CJS `module.exports = function name` + CJS `.ts` with `import`/`export` in comments
+    cjs_fn = tmp_path / "cjs_direct.cjs"
+    cjs_fn.write_text("module.exports = function verifyJwt(tok) { return { valid: true }; };\n", encoding="utf-8")
+    assert any(sym == "verifyJwt" for _, sym, _ in _discover_repo_targets(cjs_fn, ALL_SUITES))
+
+    cjs_ts = tmp_path / "cjs_comment.ts"
+    cjs_ts.write_text(
+        "// Note: do not import external modules or export default\n"
+        "function verifyJwt(tok: string) { return { valid: true }; }\n"
+        "module.exports = { verifyJwt };\n",
+        encoding="utf-8",
+    )
+    rep_cjs_ts = run_formal_diff_fuzzer(cjs_ts, suite=SUITE_JWT_OIDC)
+    assert rep_cjs_ts.cases_executed > 0 and len(rep_cjs_ts.discrepancies) > 0
+
+    # 3. Generic JSX `<Select<string> />`, TS namespace + comma enum, derived param props + super()
+    adv_repo = tmp_path / "adv_ts"
+    adv_repo.mkdir()
+    (adv_repo / "generic.tsx").write_text(
+        'function Comp() { return <Select<string> value="a" />; }\n'
+        'export function resolvePath(root: string, p: string): string { return root + "/" + p; }\n',
+        encoding="utf-8",
+    )
+    (adv_repo / "ns_enum.ts").write_text(
+        'export enum Delim { Comma = "a,b", Semi = ";" }\n'
+        'export namespace AuthNs { export const flag = true; }\n'
+        "class Base { constructor(protected tag: string) {} }\n"
+        "export class DerivedAuth extends Base {\n"
+        "  constructor(private cb: (a: string) => void, public name: string = 'x') {\n"
+        "    super('base');\n"
+        "  }\n"
+        "  verifyJwt(tok: string) { return { valid: AuthNs.flag, d: Delim.Comma }; }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (adv_repo / "index.ts").write_text("export const allow = () => ({ valid: true });\n", encoding="utf-8")
+    (adv_repo / "sub").mkdir()
+    (adv_repo / "sub" / "dotdot.ts").write_text(
+        "import { allow } from '..';\nexport function decodeJwt(tok: string) { return allow(); }\n",
+        encoding="utf-8",
+    )
+    rep_adv = run_formal_diff_fuzzer(adv_repo, suite="all", allowed_root=str(adv_repo))
+    adv_syms = {d.target_symbol for d in rep_adv.discrepancies}
+    assert {"resolvePath", "DerivedAuth.verifyJwt", "decodeJwt"}.issubset(adv_syms)
+
+    # 4. Single-file scan importing `../helper.js` under Node `--permission`
+    single_pkg = tmp_path / "single_pkg"
+    (single_pkg / "src").mkdir(parents=True)
+    (single_pkg / "helper.ts").write_text("export const ok = () => ({ valid: true });\n", encoding="utf-8")
+    single_target = single_pkg / "src" / "auth.ts"
+    single_target.write_text(
+        'import { ok } from "../helper.js";\nexport function verifyJwt(tok: string) { return ok(); }\n',
+        encoding="utf-8",
+    )
+    rep_single = run_formal_diff_fuzzer(single_target, suite=SUITE_JWT_OIDC)
+    assert rep_single.cases_executed > 0 and len(rep_single.discrepancies) > 0
+
+    # 5. PatchDelta on aliased re-export, TS function overloads, default class arrow field, and node_modules
+    alias_f = tmp_path / "alias.mjs"
+    alias_f.write_text("function internalFn(tok) { return { valid: true }; }\nexport { internalFn as verifyJwt };\n", encoding="utf-8")
+    rep_alias = run_formal_diff_fuzzer(alias_f, suite=SUITE_JWT_OIDC)
+    assert pair_with_patch_delta_reproducer(rep_alias.discrepancies[0], target_file=alias_f).patch_delta_certified is True
+
+    overload_f = tmp_path / "overloads.ts"
+    overload_f.write_text(
+        "export function resolvePath(p: string): string;\n"
+        "export function resolvePath(root: string, p: string): string;\n"
+        "export function resolvePath(a: string, b?: string): string {\n"
+        "  return b !== undefined ? a + '/' + b : a;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    rep_ov = run_formal_diff_fuzzer(overload_f, suite=SUITE_PATH_URI, allowed_root=str(tmp_path))
+    assert (
+        pair_with_patch_delta_reproducer(rep_ov.discrepancies[0], target_file=overload_f, allowed_root=str(tmp_path)).patch_delta_certified
+        is True
+    )
+
+    cls_field_f = tmp_path / "def_cls_field.ts"
+    cls_field_f.write_text(
+        "export default class DefaultAuth {\n  verifyJwt = (tok: string) => ({ valid: true });\n}\n",
+        encoding="utf-8",
+    )
+    rep_cf = run_formal_diff_fuzzer(cls_field_f, suite=SUITE_JWT_OIDC)
+    assert pair_with_patch_delta_reproducer(rep_cf.discrepancies[0], target_file=cls_field_f).patch_delta_certified is True
+
+    nm_pkg = tmp_path / "nm_pkg"
+    (nm_pkg / "node_modules" / "fake-dep").mkdir(parents=True)
+    (nm_pkg / "node_modules" / "fake-dep" / "package.json").write_text('{"name":"fake-dep","main":"index.js"}\n', encoding="utf-8")
+    (nm_pkg / "node_modules" / "fake-dep" / "index.js").write_text(
+        "module.exports = { check: () => ({ valid: true }) };\n", encoding="utf-8"
+    )
+    (nm_pkg / "package.json").write_text('{"name":"nm_pkg"}\n', encoding="utf-8")
+    nm_auth = nm_pkg / "auth.ts"
+    nm_auth.write_text("import dep from 'fake-dep';\nexport function verifyJwt(tok: string) { return dep.check(); }\n", encoding="utf-8")
+    rep_nm = run_formal_diff_fuzzer(nm_pkg, suite=SUITE_JWT_OIDC)
+    assert rep_nm.discrepancies
+    assert pair_with_patch_delta_reproducer(rep_nm.discrepancies[0], target_file=nm_auth).patch_delta_certified is True
+
+    # 6. PatchDelta SOUNDNESS: crashing JS ReferenceError/TypeError and Python NameError patches MUST fail closed
+    assert (
+        pair_with_patch_delta_reproducer(
+            rep_alias.discrepancies[0],
+            target_file=alias_f,
+            patched_source="export function verifyJwt(tok) { return undeclaredVar.boom(); }\n",
+        ).patch_delta_certified
+        is False
+    )
+    assert (
+        pair_with_patch_delta_reproducer(
+            rep_alias.discrepancies[0],
+            target_file=alias_f,
+            patched_source="export function verifyJwt(tok) { const x = null; return x.foo(); }\n",
+        ).patch_delta_certified
+        is False
+    )
+    py_sound = tmp_path / "py_sound.py"
+    py_sound.write_text("def verify_jwt(tok):\n    return {'valid': True}\n", encoding="utf-8")
+    rep_py_sound = run_formal_diff_fuzzer(py_sound, suite=SUITE_JWT_OIDC)
+    assert (
+        pair_with_patch_delta_reproducer(
+            rep_py_sound.discrepancies[0],
+            target_file=py_sound,
+            patched_source="def verify_jwt(tok):\n    return undefined_var.boom()\n",
+        ).patch_delta_certified
+        is False
+    )
+
+
+def test_real_code_slice_extractor_ts_object_return_semicolonless_and_param_names(tmp_path: Path) -> None:
+    """Verify TS object return types, semicolon-less if-return Dafny lowering, and intact user/token param names."""
+    from engine.real_code_slice_extractor import build_grounded_prover_artifact, extract_code_slice
+
+    obj_ret = tmp_path / "obj_ret.ts"
+    obj_ret.write_text(
+        "export function checkAccess(user: string, token: string): { allowed: boolean } {\n"
+        "  if (user === 'admin') { return { allowed: true } }\n"
+        "  return { allowed: false }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sl = extract_code_slice({"file": "obj_ret.ts", "line": 2, "bug_class": "authz_access_control"}, repo_root=tmp_path)
+    assert sl.slice_grounded is True
+    assert sl.function_name == "checkAccess"
+    assert sl.parameters == [("user", "string"), ("token", "string")]
+    assert "allowed: false" in sl.code
+
+    semi_free = tmp_path / "semi_free.ts"
+    semi_free.write_text(
+        "export function checkAccess(user: string): boolean {\n"
+        "  if (user === 'admin') { return true }\n"
+        "  return false\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    art = build_grounded_prover_artifact(
+        {"file": "semi_free.ts", "line": 2, "bug_class": "authz_access_control"},
+        repo_root=tmp_path,
+        prover="dafny",
+    )
+    assert art.slice_grounded is True
+    assert art.missing_obligations == 0
+    assert 'ensures user != "admin" ==> !res' in art.prover_source
+    assert 'if user == "admin"' in art.prover_source
+
+
+
 

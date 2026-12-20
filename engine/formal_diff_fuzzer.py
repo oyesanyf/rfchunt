@@ -1373,7 +1373,14 @@ def _evaluate_callable_against_suite(
 # =============================================================================
 
 _SUITE_FUNCTION_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    (SUITE_RFC9112, re.compile(r"(?:^|_)(?:parse_http|parse_request|parse_headers|http_parse)", re.IGNORECASE)),
+    (
+        SUITE_RFC9112,
+        re.compile(
+            r"(?:^|_)(?:parse_http(?!_(?:date|time|version|url|uri|cookie|range|auth|cache|accept))|"
+            r"parse_request(?!_(?:url|uri|id|query|params|body|json|cookies))|parse_headers|http_parse)",
+            re.IGNORECASE,
+        ),
+    ),
     (SUITE_JWT_OIDC, re.compile(r"(?:^|_)(?:verify_jwt|decode_jwt|validate_jwt|parse_jwt|verify_token)", re.IGNORECASE)),
     (SUITE_CRYPTO_HACL, re.compile(r"(?:^|_)(?:decrypt|verify_tag|aead_decrypt|unpad|pkcs7_unpad|x25519|dh_exchange)", re.IGNORECASE)),
     (
@@ -1410,17 +1417,62 @@ _JS_TS_CONTROL_KEYWORDS = frozenset({
     "set",
     "function",
     "class",
+    "async",
+})
+
+_JS_TS_REGEX_PREFIX_TOKS = frozenset({
+    "",
+    "(",
+    "[",
+    "{",
+    ",",
+    ";",
+    ":",
+    "?",
+    "=",
+    "!",
+    "&",
+    "|",
+    "^",
+    "~",
+    "+",
+    "-",
+    "*",
+    "%",
+    "<",
+    ">",
+    "return",
+    "case",
+    "throw",
+    "typeof",
+    "void",
+    "delete",
+    "in",
+    "instanceof",
+    "of",
+    "new",
+    "await",
+    "yield",
+    "else",
+    "do",
+    "=>",
 })
 
 _JS_TS_FUNC_DECL_RX = re.compile(
     r"^\s*(export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^\r\n]*?>)?\s*\("
 )
-_JS_TS_VAR_FN_RX = re.compile(
-    r"^\s*(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^\r\n=]*?)?=\s*"
-    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^\r\n]*?>\s*)?\([^)]*\)\s*(?::[^\r\n]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+_JS_TS_VAR_ASSIGN_RX = re.compile(
+    r"^\s*(export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^\r\n=]*?)?=\s*(.*)$"
+)
+_JS_TS_RHS_FN_RX = re.compile(
+    r"^(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^>]*?>\s*)?\([^)]*\)\s*(?::[^=>]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)",
+    re.DOTALL,
 )
 _JS_TS_CJS_PROP_RX = re.compile(
     r"^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*="
+)
+_JS_TS_CJS_FUNC_RX = re.compile(
+    r"^\s*module\.exports\s*=\s*(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
 )
 _JS_TS_CLASS_DECL_RX = re.compile(
     r"^\s*(export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
@@ -1429,17 +1481,15 @@ _JS_TS_CLASS_METHOD_RX = re.compile(
     r"^\s*(?:(public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?(?:readonly\s+)?(?:async\s+)?"
     r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^\r\n]*?>)?\s*\("
 )
-_JS_TS_CLASS_FIELD_FN_RX = re.compile(
+_JS_TS_CLASS_FIELD_ASSIGN_RX = re.compile(
     r"^\s*(?:(public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?(?:readonly\s+)?"
-    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^\r\n=]*?)?=\s*"
-    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^\r\n]*?>\s*)?\([^)]*\)\s*(?::[^\r\n]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^\r\n=]*?)?=\s*(.*)$"
 )
-_JS_TS_OBJ_METHOD_RX = re.compile(
-    r"^\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{"
+_JS_TS_OBJ_METHOD_START_RX = re.compile(
+    r"^\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
 )
-_JS_TS_OBJ_PROP_FN_RX = re.compile(
-    r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*"
-    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^\r\n]*?>\s*)?\([^)]*\)\s*(?::[^\r\n]*?)?=>|(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+_JS_TS_OBJ_PROP_ASSIGN_RX = re.compile(
+    r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*(.*)$"
 )
 
 
@@ -1468,12 +1518,154 @@ def _is_js_ts_skipped_file(fname: str) -> bool:
 
 def _strip_js_ts_comments_and_strings(src: str) -> str:
     """
-    Replaces JS/TS comments and string literal bodies with spaces while preserving
-    newlines so brace-depth tracking and declaration regexes stay linear and safe.
+    Linear-time JS/TS lexical stripper that replaces comments, string literals,
+    regex literals, and template literals (including nested `${...}` expressions)
+    with spaces while preserving exact newlines so brace/paren/bracket depth
+    tracking and declaration regexes stay sound on real-world JS/TS code.
     """
     out: List[str] = []
-    i = 0
     n = len(src)
+
+    def _skip_template(start_idx: int) -> int:
+        # Consume opening backtick and replace entire template (including nested ${...})
+        # with spaces/newlines so no quotes/backticks/braces leak into outer structure.
+        out.append(" ")
+        j = start_idx + 1
+        while j < n:
+            c = src[j]
+            if c == "\\" and j + 1 < n:
+                out.append(" ")
+                out.append("\n" if src[j + 1] == "\n" else " ")
+                j += 2
+                continue
+            if c == "$" and j + 1 < n and src[j + 1] == "{":
+                out.append(" ")
+                out.append(" ")
+                j = _skip_balanced_expr_in_template(j + 2)
+                continue
+            if c == "`":
+                out.append(" ")
+                return j + 1
+            out.append("\n" if c == "\n" else " ")
+            j += 1
+        return n
+
+    def _skip_balanced_expr_in_template(start_idx: int) -> int:
+        depth = 1
+        j = start_idx
+        last_tok = "{"
+        while j < n and depth > 0:
+            c = src[j]
+            nxt = src[j + 1] if j + 1 < n else ""
+            if c == "/" and nxt == "/":
+                while j < n and src[j] != "\n":
+                    out.append(" ")
+                    j += 1
+                continue
+            if c == "/" and nxt == "*":
+                out.append(" ")
+                out.append(" ")
+                j += 2
+                while j < n:
+                    if src[j] == "*" and j + 1 < n and src[j + 1] == "/":
+                        out.append(" ")
+                        out.append(" ")
+                        j += 2
+                        break
+                    out.append("\n" if src[j] == "\n" else " ")
+                    j += 1
+                continue
+            if c in ("'", '"'):
+                q = c
+                out.append(" ")
+                j += 1
+                while j < n:
+                    sc = src[j]
+                    if sc == "\\" and j + 1 < n:
+                        out.append(" ")
+                        out.append("\n" if src[j + 1] == "\n" else " ")
+                        j += 2
+                        continue
+                    out.append("\n" if sc == "\n" else " ")
+                    j += 1
+                    if sc == q:
+                        break
+                last_tok = "STR"
+                continue
+            if c == "`":
+                j = _skip_template(j)
+                last_tok = "STR"
+                continue
+            if c == "/" and last_tok in _JS_TS_REGEX_PREFIX_TOKS:
+                end_rx = _try_scan_regex(j)
+                if end_rx > j:
+                    for k in range(j, end_rx):
+                        out.append("\n" if src[k] == "\n" else " ")
+                    j = end_rx
+                    last_tok = "REGEX"
+                    continue
+            if c == "{":
+                depth += 1
+                out.append(" ")
+                last_tok = "{"
+                j += 1
+                continue
+            if c == "}":
+                depth -= 1
+                out.append(" ")
+                last_tok = "}"
+                j += 1
+                continue
+            if c.isspace():
+                out.append("\n" if c == "\n" else " ")
+                j += 1
+                continue
+            if c.isalnum() or c in ("_", "$"):
+                s0 = j
+                while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                    out.append(" ")
+                    j += 1
+                last_tok = src[s0:j]
+                continue
+            if c == "=" and nxt == ">":
+                out.append(" ")
+                out.append(" ")
+                last_tok = "=>"
+                j += 2
+                continue
+            out.append(" ")
+            last_tok = c
+            j += 1
+        return j
+
+    def _try_scan_regex(start_idx: int) -> int:
+        # Attempt to scan a JS/TS regex literal `/.../flags` starting at `start_idx`.
+        # Returns end index if valid single-line regex literal, else -1.
+        j = start_idx + 1
+        in_class = False
+        while j < n:
+            rc = src[j]
+            if rc == "\\" and j + 1 < n:
+                if src[j + 1] in ("\n", "\r"):
+                    return -1
+                j += 2
+                continue
+            if rc in ("\n", "\r"):
+                return -1
+            if rc == "[":
+                in_class = True
+            elif rc == "]":
+                in_class = False
+            elif rc == "/" and not in_class:
+                j += 1
+                while j < n and src[j].isalpha():
+                    j += 1
+                return j
+            j += 1
+        return -1
+
+    i = 0
+    last_sig_tok = ""
     while i < n:
         ch = src[i]
         nxt = src[i + 1] if i + 1 < n else ""
@@ -1495,7 +1687,7 @@ def _strip_js_ts_comments_and_strings(src: str) -> str:
                 out.append("\n" if src[i] == "\n" else " ")
                 i += 1
             continue
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"'):
             quote = ch
             out.append(quote)
             i += 1
@@ -1512,10 +1704,173 @@ def _strip_js_ts_comments_and_strings(src: str) -> str:
                     break
                 out.append("\n" if c == "\n" else " ")
                 i += 1
+            last_sig_tok = "STR"
+            continue
+        if ch == "`":
+            i = _skip_template(i)
+            last_sig_tok = "STR"
+            continue
+        if ch == "/" and last_sig_tok in _JS_TS_REGEX_PREFIX_TOKS:
+            end_rx = _try_scan_regex(i)
+            if end_rx > i:
+                out.append(" ")
+                for _ in range(i + 1, end_rx):
+                    out.append(" ")
+                i = end_rx
+                last_sig_tok = "REGEX"
+                continue
+        if ch.isspace():
+            out.append(ch)
+            i += 1
+            continue
+        if ch.isalnum() or ch in ("_", "$"):
+            s0 = i
+            while i < n and (src[i].isalnum() or src[i] in ("_", "$")):
+                out.append(src[i])
+                i += 1
+            last_sig_tok = src[s0:i]
+            continue
+        if ch == "=" and nxt == ">":
+            out.append("=")
+            out.append(">")
+            last_sig_tok = "=>"
+            i += 2
             continue
         out.append(ch)
+        last_sig_tok = ch
         i += 1
     return "".join(out)
+
+
+def _join_sig_window(lines: Sequence[str], start_idx: int, max_lines: int = 12) -> str:
+    """Joins a small lookahead window of lines for multiline arrow/method detection."""
+    end_idx = min(len(lines), start_idx + max_lines)
+    return "\n".join(lines[start_idx:end_idx])
+
+
+def _looks_like_js_ts_fn_rhs(rhs_window: str) -> bool:
+    """Returns True if the RHS of an assignment/property starts a function or arrow."""
+    s = rhs_window.lstrip()
+    if not s:
+        return False
+    if re.match(r"^(?:async\s+)?function\b", s):
+        return True
+    if re.match(r"^(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*=>", s):
+        return True
+    # Check `[async] [<T>] (...) [: RetType] =>` allowing balanced parens/types across lines
+    m_pre = re.match(r"^(?:async\s+)?(?:<[^>]*?>\s*)?\(", s, flags=re.DOTALL)
+    if not m_pre:
+        return False
+    idx = m_pre.end() - 1
+    p_depth = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth -= 1
+            if p_depth == 0:
+                idx += 1
+                break
+        idx += 1
+    if p_depth != 0:
+        return False
+    # After closing ')', skip optional TS return type annotation (with balanced {}, <>, (), [])
+    b_depth = 0
+    a_depth = 0
+    sq_depth = 0
+    par_depth = 0
+    while idx < n:
+        ch = s[idx]
+        nxt = s[idx + 1] if idx + 1 < n else ""
+        if b_depth == 0 and a_depth == 0 and sq_depth == 0 and par_depth == 0:
+            if ch == "=" and nxt == ">":
+                return True
+            if ch in (";", ","):
+                return False
+            if ch == "{" and ":" not in s[m_pre.end() : idx]:
+                return False
+        if ch == "{":
+            b_depth += 1
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+        elif ch == "<":
+            a_depth += 1
+        elif ch == ">":
+            a_depth = max(0, a_depth - 1)
+        elif ch == "[":
+            sq_depth += 1
+        elif ch == "]":
+            sq_depth = max(0, sq_depth - 1)
+        elif ch == "(":
+            par_depth += 1
+        elif ch == ")":
+            par_depth = max(0, par_depth - 1)
+        idx += 1
+    return False
+
+
+def _looks_like_method_signature(sig_window: str) -> bool:
+    """
+    Distinguishes a true class/object method declaration `name(params)[: Ret] {`
+    from a call expression `name(arg1, arg2),` inside a field initializer or decorator.
+    """
+    lp = sig_window.find("(")
+    if lp == -1:
+        return False
+    p_depth = 0
+    idx = lp
+    n = len(sig_window)
+    while idx < n:
+        ch = sig_window[idx]
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth -= 1
+            if p_depth == 0:
+                idx += 1
+                break
+        idx += 1
+    if p_depth != 0:
+        return False
+    tail = sig_window[idx:].lstrip()
+    if not tail:
+        return False
+    if tail.startswith("{"):
+        return True
+    if tail.startswith(":"):
+        # TS return type annotation followed by opening `{` before `;` at top level
+        b_depth = 0
+        a_depth = 0
+        sq_depth = 0
+        par_depth = 0
+        for j, ch in enumerate(tail[1:], start=1):
+            if b_depth == 0 and a_depth == 0 and sq_depth == 0 and par_depth == 0:
+                if ch == ";":
+                    return False
+                if ch == "{":
+                    # Distinguish `{ prop: type } {` (object return type) from body `{`
+                    # Either way a `{` after `:` in a class member indicates a method signature
+                    return True
+            if ch == "{":
+                b_depth += 1
+            elif ch == "}":
+                b_depth = max(0, b_depth - 1)
+            elif ch == "<":
+                a_depth += 1
+            elif ch == ">":
+                a_depth = max(0, a_depth - 1)
+            elif ch == "[":
+                sq_depth += 1
+            elif ch == "]":
+                sq_depth = max(0, sq_depth - 1)
+            elif ch == "(":
+                par_depth += 1
+            elif ch == ")":
+                par_depth = max(0, par_depth - 1)
+        return False
+    return False
 
 
 _JS_TS_PREFILTER_RX = re.compile(
@@ -1553,14 +1908,16 @@ def _discover_js_ts_targets_in_file(
                 continue
             if " as " in tok:
                 orig_n, alias_n = [p.strip() for p in tok.split(" as ", 1)]
-                if orig_n:
+                if orig_n and orig_n not in _JS_TS_CONTROL_KEYWORDS:
                     reexported_roots.add(orig_n)
-                if alias_n and alias_n != "default":
+                if alias_n and alias_n != "default" and alias_n not in _JS_TS_CONTROL_KEYWORDS:
                     alias_exports.append(alias_n)
-            else:
+            elif tok not in _JS_TS_CONTROL_KEYWORDS:
                 reexported_roots.add(tok)
     for m_def in re.finditer(r"\bexport\s+default\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", cleaned):
-        reexported_roots.add(m_def.group(1))
+        ident = m_def.group(1)
+        if ident not in _JS_TS_CONTROL_KEYWORDS:
+            reexported_roots.add(ident)
     for m_cjs_obj in re.finditer(r"\bmodule\.exports\s*=\s*\{([^}]*)\}", cleaned, flags=re.DOTALL):
         for item in m_cjs_obj.group(1).split(","):
             part = item.strip()
@@ -1568,85 +1925,135 @@ def _discover_js_ts_targets_in_file(
                 continue
             if ":" in part:
                 k_name, v_name = [p.strip() for p in part.split(":", 1)]
-                if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", k_name):
+                if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", k_name) and k_name not in _JS_TS_CONTROL_KEYWORDS:
                     reexported_roots.add(k_name)
-                if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", v_name):
+                if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", v_name) and v_name not in _JS_TS_CONTROL_KEYWORDS:
                     reexported_roots.add(v_name)
-            elif re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", part):
+            elif re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", part) and part not in _JS_TS_CONTROL_KEYWORDS:
                 reexported_roots.add(part)
     for m_cjs_id in re.finditer(r"\bmodule\.exports\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b", cleaned):
-        reexported_roots.add(m_cjs_id.group(1))
+        ident = m_cjs_id.group(1)
+        if ident not in _JS_TS_CONTROL_KEYWORDS:
+            reexported_roots.add(ident)
 
     # Candidate entries: (symbol_name, leaf_name, is_exported)
     candidates: List[Tuple[str, str, bool]] = []
     depth = 0
+    paren_depth = 0
+    bracket_depth = 0
     active_class: Optional[str] = None
     active_class_exported = False
     class_depth = 0
+    pending_class: Optional[Tuple[str, bool]] = None
     in_cjs_exports_obj = False
     cjs_obj_depth = 0
+    pending_cjs_obj = False
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         stripped = line.strip()
         line_open = line.count("{")
         line_close = line.count("}")
+        line_popen = line.count("(")
+        line_pclose = line.count(")")
+        line_bopen = line.count("[")
+        line_bclose = line.count("]")
 
-        if depth == 0 and stripped:
-            if not re.match(r"^(?:export\s+)?(?:declare|interface|type)\b", stripped):
+        if depth == 0 and paren_depth == 0 and bracket_depth == 0 and stripped:
+            if pending_class is not None and line_open > 0:
+                active_class, active_class_exported = pending_class
+                class_depth = 1
+                pending_class = None
+            elif pending_cjs_obj and line_open > 0:
+                in_cjs_exports_obj = True
+                cjs_obj_depth = 1
+                pending_cjs_obj = False
+
+            if not stripped.startswith("@") and not re.match(r"^(?:export\s+)?(?:declare|interface|type)\b", stripped):
                 m_cls = _JS_TS_CLASS_DECL_RX.match(line)
                 if m_cls:
                     cname = m_cls.group(2)
                     if not cname.startswith("_"):
-                        active_class = cname
-                        active_class_exported = bool(m_cls.group(1)) or (cname in reexported_roots)
-                        class_depth = 1
+                        is_cls_exp = bool(m_cls.group(1)) or (cname in reexported_roots)
+                        if line_open > 0:
+                            active_class = cname
+                            active_class_exported = is_cls_exp
+                            class_depth = 1
+                        else:
+                            pending_class = (cname, is_cls_exp)
                 else:
                     if re.match(r"^\s*module\.exports\s*=\s*\{", line):
                         in_cjs_exports_obj = True
                         cjs_obj_depth = 1
-                    m_fn = _JS_TS_FUNC_DECL_RX.match(line)
-                    if m_fn:
-                        fname = m_fn.group(2)
-                        is_exp = bool(m_fn.group(1)) or (fname in reexported_roots)
-                        candidates.append((fname, fname, is_exp))
+                    elif re.match(r"^\s*module\.exports\s*=\s*$", line):
+                        pending_cjs_obj = True
+
+                    m_cjs_fn = _JS_TS_CJS_FUNC_RX.match(line)
+                    if m_cjs_fn:
+                        fname = m_cjs_fn.group(1)
+                        candidates.append((fname, fname, True))
                     else:
-                        m_var = _JS_TS_VAR_FN_RX.match(line)
-                        if m_var:
-                            vname = m_var.group(2)
-                            is_exp = bool(m_var.group(1)) or (vname in reexported_roots)
-                            candidates.append((vname, vname, is_exp))
+                        m_fn = _JS_TS_FUNC_DECL_RX.match(line)
+                        if m_fn:
+                            fname = m_fn.group(2)
+                            is_exp = bool(m_fn.group(1)) or (fname in reexported_roots)
+                            candidates.append((fname, fname, is_exp))
                         else:
-                            m_cjs = _JS_TS_CJS_PROP_RX.match(line)
-                            if m_cjs:
-                                pname = m_cjs.group(1)
-                                candidates.append((pname, pname, True))
-        elif active_class is not None and depth == class_depth and stripped:
-            if not re.match(r"^(?:abstract|declare)\b", stripped):
-                m_meth = _JS_TS_CLASS_METHOD_RX.match(line)
-                if m_meth:
-                    vis = (m_meth.group(1) or "").strip()
-                    mname = m_meth.group(2)
-                    if vis not in ("private", "protected") and mname not in _JS_TS_CONTROL_KEYWORDS:
+                            m_var = _JS_TS_VAR_ASSIGN_RX.match(line)
+                            if m_var:
+                                vname = m_var.group(2)
+                                rhs_head = m_var.group(3)
+                                rhs_win = rhs_head + "\n" + _join_sig_window(lines, line_idx + 1, max_lines=10)
+                                if _looks_like_js_ts_fn_rhs(rhs_win):
+                                    is_exp = bool(m_var.group(1)) or (vname in reexported_roots)
+                                    candidates.append((vname, vname, is_exp))
+                            else:
+                                m_cjs = _JS_TS_CJS_PROP_RX.match(line)
+                                if m_cjs:
+                                    pname = m_cjs.group(1)
+                                    candidates.append((pname, pname, True))
+        elif active_class is not None and depth == class_depth and paren_depth == 0 and bracket_depth == 0 and stripped:
+            if not stripped.startswith("@") and not re.match(r"^(?:abstract|declare)\b", stripped):
+                m_fld = _JS_TS_CLASS_FIELD_ASSIGN_RX.match(line)
+                if m_fld:
+                    vis = (m_fld.group(1) or "").strip()
+                    mname = m_fld.group(2)
+                    rhs_win = m_fld.group(3) + "\n" + _join_sig_window(lines, line_idx + 1, max_lines=10)
+                    if (
+                        vis not in ("private", "protected")
+                        and mname not in _JS_TS_CONTROL_KEYWORDS
+                        and _looks_like_js_ts_fn_rhs(rhs_win)
+                    ):
                         candidates.append((f"{active_class}.{mname}", mname, active_class_exported))
                 else:
-                    m_fld = _JS_TS_CLASS_FIELD_FN_RX.match(line)
-                    if m_fld:
-                        vis = (m_fld.group(1) or "").strip()
-                        mname = m_fld.group(2)
-                        if vis not in ("private", "protected") and mname not in _JS_TS_CONTROL_KEYWORDS:
+                    m_meth = _JS_TS_CLASS_METHOD_RX.match(line)
+                    if m_meth:
+                        vis = (m_meth.group(1) or "").strip()
+                        mname = m_meth.group(2)
+                        sig_win = _join_sig_window(lines, line_idx, max_lines=10)
+                        if (
+                            vis not in ("private", "protected")
+                            and mname not in _JS_TS_CONTROL_KEYWORDS
+                            and _looks_like_method_signature(sig_win)
+                        ):
                             candidates.append((f"{active_class}.{mname}", mname, active_class_exported))
-        elif in_cjs_exports_obj and depth == cjs_obj_depth and stripped:
-            m_om = _JS_TS_OBJ_METHOD_RX.match(line)
-            if m_om and m_om.group(1) not in _JS_TS_CONTROL_KEYWORDS:
-                oname = m_om.group(1)
-                candidates.append((oname, oname, True))
-            else:
-                m_op = _JS_TS_OBJ_PROP_FN_RX.match(line)
-                if m_op and m_op.group(1) not in _JS_TS_CONTROL_KEYWORDS:
-                    oname = m_op.group(1)
+        elif in_cjs_exports_obj and depth == cjs_obj_depth and paren_depth == 0 and bracket_depth == 0 and stripped:
+            m_op = _JS_TS_OBJ_PROP_ASSIGN_RX.match(line)
+            if m_op and m_op.group(1) not in _JS_TS_CONTROL_KEYWORDS:
+                oname = m_op.group(1)
+                rhs_win = m_op.group(2) + "\n" + _join_sig_window(lines, line_idx + 1, max_lines=10)
+                if _looks_like_js_ts_fn_rhs(rhs_win):
                     candidates.append((oname, oname, True))
+            else:
+                m_om = _JS_TS_OBJ_METHOD_START_RX.match(line)
+                if m_om and m_om.group(1) not in _JS_TS_CONTROL_KEYWORDS:
+                    oname = m_om.group(1)
+                    sig_win = _join_sig_window(lines, line_idx, max_lines=10)
+                    if _looks_like_method_signature(sig_win):
+                        candidates.append((oname, oname, True))
 
         depth = max(0, depth + line_open - line_close)
+        paren_depth = max(0, paren_depth + line_popen - line_pclose)
+        bracket_depth = max(0, bracket_depth + line_bopen - line_bclose)
         if active_class is not None and depth < class_depth:
             active_class = None
             active_class_exported = False
@@ -1918,20 +2325,88 @@ def _deserialize_from_node(obj: Any) -> Any:
     return obj
 
 
+def _resolve_js_read_root(root_path: Path, target_files: Sequence[Path]) -> Path:
+    """
+    Computes the safe read-only root for Node `--permission --allow-fs-read`.
+    When `root_path` is a directory, returns `root_path.resolve()`.
+    When `root_path` is a single file, widens safely to its enclosing package/repo
+    root (containing `package.json`, `tsconfig.json`, or `.git`) or referenced
+    relative `../` import ancestor without ever widening to `%TEMP%`, home, or
+    drive root.
+    """
+    resolved_root = root_path.resolve()
+    if resolved_root.is_dir():
+        return resolved_root
+
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    home_root = Path.home().resolve()
+    forbidden = {temp_root, home_root, resolved_root.anchor and Path(resolved_root.anchor).resolve()}
+
+    def _is_safe_dir(d: Path) -> bool:
+        try:
+            rd = d.resolve()
+        except OSError:
+            return False
+        if rd == rd.parent or rd in forbidden:
+            return False
+        return rd.is_dir()
+
+    base = resolved_root.parent
+    candidate_roots: List[Path] = [base]
+
+    # Walk up (bounded) for package.json / tsconfig.json / .git
+    cur = base
+    for _ in range(6):
+        if not _is_safe_dir(cur):
+            break
+        if (cur / "package.json").is_file() or (cur / "tsconfig.json").is_file() or (cur / ".git").exists():
+            candidate_roots.append(cur)
+            break
+        cur = cur.parent
+
+    # Also inspect static relative `../` imports in target files so single-file scans succeed
+    rel_up_rx = re.compile(r"""(?:from\s+|require\s*\(\s*|import\s*\(\s*|import\s+)['"](\.\.(?:/[^'"]*)?)['"]""")
+    for tf in target_files:
+        try:
+            txt = tf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in rel_up_rx.finditer(txt):
+            spec = m.group(1)
+            try:
+                target_parent = (tf.parent / spec).resolve().parent
+            except OSError:
+                continue
+            if _is_safe_dir(target_parent):
+                candidate_roots.append(target_parent)
+
+    try:
+        common = Path(os.path.commonpath([str(p) for p in candidate_roots])).resolve()
+        if _is_safe_dir(common):
+            return common
+    except ValueError:
+        pass
+    return base
+
+
 def _collect_node_module_dirs(root_path: Path, target_files: Sequence[Path]) -> List[str]:
     dirs: List[str] = []
-    search_root = root_path.parent if root_path.is_file() else root_path
+    search_root = _resolve_js_read_root(root_path, target_files)
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    home_root = Path.home().resolve()
     seen: set[str] = set()
     for tf in target_files:
-        cur = tf.parent
-        while True:
+        cur = tf.parent.resolve()
+        for _ in range(10):
+            if cur == temp_root or cur == home_root or cur.parent == cur:
+                break
             nm = cur / "node_modules"
             if nm.is_dir():
                 s_nm = str(nm.resolve())
                 if s_nm not in seen:
                     seen.add(s_nm)
                     dirs.append(s_nm)
-            if cur == search_root or cur.parent == cur:
+            if cur == search_root:
                 break
             cur = cur.parent
     root_nm = search_root / "node_modules"
@@ -1956,12 +2431,18 @@ const http = require('http');
 const https = require('https');
 const dgram = require('dgram');
 const dns = require('dns');
+const childProcess = require('child_process');
 
 function _blockNet() {
   throw new Error('rfchunt_offline_isolation: network disabled');
 }
 
-// Synchronous defense-in-depth network isolation (in addition to Node --permission without --allow-net)
+function _blockProc() {
+  throw new Error('rfchunt_offline_isolation: child_process disabled');
+}
+
+// Synchronous defense-in-depth network & child-process isolation
+// (in addition to Node --permission without --allow-net / --allow-child-process)
 try { net.Socket.prototype.connect = _blockNet; } catch (_) {}
 try { net.connect = _blockNet; net.createConnection = _blockNet; } catch (_) {}
 try { tls.connect = _blockNet; } catch (_) {}
@@ -1984,70 +2465,284 @@ try {
     constructor() { _blockNet(); }
   };
 } catch (_) {}
+try {
+  childProcess.exec = _blockProc;
+  childProcess.execSync = _blockProc;
+  childProcess.execFile = _blockProc;
+  childProcess.execFileSync = _blockProc;
+  childProcess.spawn = _blockProc;
+  childProcess.spawnSync = _blockProc;
+  childProcess.fork = _blockProc;
+} catch (_) {}
 
 process.on('unhandledRejection', () => {});
 
-function lowerTsEnums(src) {
-  return src.replace(
-    /\b(export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{([^}]*)\}/g,
-    (_, exp, name, body) => {
-      const clean = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\r\n]*/g, '');
-      let nextNum = 0;
-      const entries = [];
-      for (const raw of clean.split(',')) {
-        const part = raw.trim();
-        if (!part) continue;
-        const eq = part.indexOf('=');
-        if (eq !== -1) {
-          const k = part.slice(0, eq).trim();
-          const v = part.slice(eq + 1).trim();
-          const num = Number(v);
-          if (!Number.isNaN(num) && /^-?\d+$/.test(v)) nextNum = num + 1;
-          entries.push(JSON.stringify(k) + ': ' + v);
-        } else {
-          entries.push(JSON.stringify(part) + ': ' + (nextNum++));
-        }
-      }
-      return (exp || '') + 'const ' + name + ' = {' + entries.join(', ') + '};';
+function stripJsCommentsAndStrings(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const nxt = src[i + 1] || '';
+    if (ch === '/' && nxt === '/') {
+      while (i < n && src[i] !== '\n') { out += ' '; i++; }
+      continue;
     }
-  );
+    if (ch === '/' && nxt === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < n) { out += '  '; i += 2; }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      out += ' ';
+      i++;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          out += src[i + 1] === '\n' ? ' \n' : '  ';
+          i += 2;
+          continue;
+        }
+        const c = src[i];
+        out += c === '\n' ? '\n' : ' ';
+        i++;
+        if (c === q) break;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function splitTopLevelCommas(body) {
+  const parts = [];
+  let cur = '';
+  let depth = 0;
+  let i = 0;
+  const n = body.length;
+  while (i < n) {
+    const ch = body[i];
+    const nxt = body[i + 1] || '';
+    if (ch === '/' && nxt === '/') {
+      while (i < n && body[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && nxt === '*') {
+      i += 2;
+      while (i < n && !(body[i] === '*' && body[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      cur += ch;
+      i++;
+      while (i < n) {
+        if (body[i] === '\\' && i + 1 < n) { cur += body[i] + body[i + 1]; i += 2; continue; }
+        cur += body[i];
+        if (body[i] === q) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{' || ch === '<') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}' || ch === '>') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+    i++;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+
+function findMatchingDelim(src, openIdx, openCh, closeCh) {
+  let depth = 0;
+  let i = openIdx;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const nxt = src[i + 1] || '';
+    if (ch === '/' && nxt === '/') {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && nxt === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) { i += 2; continue; }
+        if (src[i] === q) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function lowerTsEnums(src) {
+  const rx = /(^|[^\w$])(declare\s+)?(export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{/gm;
+  let out = '';
+  let lastIdx = 0;
+  let m;
+  while ((m = rx.exec(src)) !== null) {
+    const isDeclare = Boolean(m[2]);
+    if (isDeclare) continue;
+    const openBrace = m.index + m[0].length - 1;
+    const closeBrace = findMatchingDelim(src, openBrace, '{', '}');
+    if (closeBrace === -1) continue;
+    const prefix = m[1] || '';
+    const exp = m[3] || '';
+    const name = m[4];
+    const body = src.slice(openBrace + 1, closeBrace);
+    let nextNum = 0;
+    const entries = [];
+    for (const rawPart of splitTopLevelCommas(body)) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      if (eq !== -1) {
+        const k = part.slice(0, eq).trim().replace(/^['"]|['"]$/g, '');
+        const v = part.slice(eq + 1).trim();
+        const num = Number(v);
+        if (!Number.isNaN(num) && /^-?\d+$/.test(v)) nextNum = num + 1;
+        entries.push(JSON.stringify(k) + ': ' + v);
+      } else {
+        const k = part.replace(/^['"]|['"]$/g, '');
+        entries.push(JSON.stringify(k) + ': ' + (nextNum++));
+      }
+    }
+    out += src.slice(lastIdx, m.index) + prefix + exp + 'const ' + name + ' = {' + entries.join(', ') + '};';
+    lastIdx = closeBrace + 1;
+    rx.lastIndex = lastIdx;
+  }
+  out += src.slice(lastIdx);
+  return out;
+}
+
+function lowerTsNamespaces(src) {
+  const rx = /(^|[^\w$])(declare\s+)?(export\s+)?namespace\s+([A-Za-z_$][A-Za-z0-9_$.]*)\s*\{/gm;
+  let out = '';
+  let lastIdx = 0;
+  let m;
+  while ((m = rx.exec(src)) !== null) {
+    if (m[2]) continue;
+    const openBrace = m.index + m[0].length - 1;
+    const closeBrace = findMatchingDelim(src, openBrace, '{', '}');
+    if (closeBrace === -1) continue;
+    const prefix = m[1] || '';
+    const exp = m[3] || '';
+    const nsName = m[4].split('.')[0];
+    let body = src.slice(openBrace + 1, closeBrace);
+    const exportsToAttach = [];
+    body = body.replace(
+      /(^[ \t]*)export\s+(?:(async\s+)?function(\s*\*?\s*)([A-Za-z_$][A-Za-z0-9_$]*)|(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)|class\s+([A-Za-z_$][A-Za-z0-9_$]*))/gm,
+      (_, indent, asyncKw, starSp, fnName, varKind, varName, clsName) => {
+        if (fnName) {
+          exportsToAttach.push(fnName);
+          return indent + (asyncKw || '') + 'function' + starSp + fnName;
+        }
+        if (varName) {
+          exportsToAttach.push(varName);
+          return indent + varKind + ' ' + varName;
+        }
+        if (clsName) {
+          exportsToAttach.push(clsName);
+          return indent + 'class ' + clsName;
+        }
+        return _;
+      }
+    );
+    const attach = exportsToAttach.map((k) => `${nsName}.${k} = ${k};`).join(' ');
+    const lowered =
+      `${exp}const ${nsName} = {}; (function (${nsName}) { ${body} ${attach} })(${nsName});`;
+    out += src.slice(lastIdx, m.index) + prefix + lowered;
+    lastIdx = closeBrace + 1;
+    rx.lastIndex = lastIdx;
+  }
+  out += src.slice(lastIdx);
+  return out;
 }
 
 function lowerTsParamProps(src) {
-  return src.replace(
-    /\bconstructor\s*\(([^)]*)\)\s*\{/g,
-    (full, paramsRaw) => {
-      if (!/\b(?:public|private|protected|readonly)\b/.test(paramsRaw)) {
-        return full;
+  const rx = /\bconstructor\s*\(/g;
+  let out = '';
+  let lastIdx = 0;
+  let m;
+  while ((m = rx.exec(src)) !== null) {
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingDelim(src, openParen, '(', ')');
+    if (closeParen === -1) continue;
+    let bodyStart = closeParen + 1;
+    while (bodyStart < src.length && /\s/.test(src[bodyStart])) bodyStart++;
+    if (src[bodyStart] !== '{') continue;
+    const paramsRaw = src.slice(openParen + 1, closeParen);
+    if (!/\b(?:public|private|protected|readonly)\b/.test(paramsRaw)) continue;
+    const bodyEnd = findMatchingDelim(src, bodyStart, '{', '}');
+    if (bodyEnd === -1) continue;
+
+    const parts = splitTopLevelCommas(paramsRaw);
+    const cleanParams = [];
+    const assigns = [];
+    for (const part of parts) {
+      const pm = part.match(/^\s*(?:(?:public|private|protected|readonly)\s+)+([A-Za-z_$][A-Za-z0-9_$]*)([\s\S]*)$/);
+      if (pm) {
+        cleanParams.push(pm[1] + pm[2]);
+        assigns.push('this.' + pm[1] + ' = ' + pm[1] + ';');
+      } else {
+        cleanParams.push(part);
       }
-      const parts = [];
-      let cur = '';
-      let depth = 0;
-      for (const ch of paramsRaw) {
-        if (ch === '<' || ch === '(' || ch === '[' || ch === '{') depth++;
-        else if (ch === '>' || ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
-        if (ch === ',' && depth === 0) {
-          parts.push(cur);
-          cur = '';
-        } else {
-          cur += ch;
-        }
-      }
-      if (cur.trim()) parts.push(cur);
-      const cleanParams = [];
-      const assigns = [];
-      for (const part of parts) {
-        const m = part.match(/^\s*(?:(?:public|private|protected|readonly)\s+)+([A-Za-z_$][A-Za-z0-9_$]*)([\s\S]*)$/);
-        if (m) {
-          cleanParams.push(m[1] + m[2]);
-          assigns.push('this.' + m[1] + ' = ' + m[1] + ';');
-        } else {
-          cleanParams.push(part);
-        }
-      }
-      return 'constructor(' + cleanParams.join(', ') + ') { ' + assigns.join(' ');
     }
-  );
+    if (!assigns.length) continue;
+
+    let bodySrc = src.slice(bodyStart + 1, bodyEnd);
+    const assignChunk = ' ' + assigns.join(' ') + ' ';
+    const superMatch = /\bsuper\s*\(/.exec(bodySrc);
+    if (superMatch) {
+      const supOpen = superMatch.index + superMatch[0].length - 1;
+      const supClose = findMatchingDelim(bodySrc, supOpen, '(', ')');
+      if (supClose !== -1) {
+        let insPos = supClose + 1;
+        while (insPos < bodySrc.length && /[ \t]/.test(bodySrc[insPos])) insPos++;
+        if (bodySrc[insPos] === ';') insPos++;
+        else bodySrc = bodySrc.slice(0, insPos) + ';' + bodySrc.slice(insPos), insPos++;
+        bodySrc = bodySrc.slice(0, insPos) + assignChunk + bodySrc.slice(insPos);
+      } else {
+        bodySrc = assignChunk + bodySrc;
+      }
+    } else {
+      bodySrc = assignChunk + bodySrc;
+    }
+
+    out += src.slice(lastIdx, m.index) + 'constructor(' + cleanParams.join(', ') + ') {' + bodySrc + '}';
+    lastIdx = bodyEnd + 1;
+    rx.lastIndex = lastIdx;
+  }
+  out += src.slice(lastIdx);
+  return out;
 }
 
 function stripJsxFromTsx(src) {
@@ -2097,11 +2792,25 @@ function stripJsxFromTsx(src) {
     return n;
   }
 
-  function skipBalancedBraces(idx) {
+  function skipBalancedAngles(idx) {
     let depth = 0;
     while (idx < n) {
       const ch = src[idx];
       if (ch === "'" || ch === '"' || ch === '`') { idx = skipString(idx, ch); continue; }
+      if (ch === '{') { idx = skipBalancedBraces(idx); continue; }
+      if (ch === '<') depth++;
+      else if (ch === '>') { depth--; if (depth === 0) return idx + 1; }
+      idx++;
+    }
+    return n;
+  }
+
+  function skipBalancedBraces(idx) {
+    let depth = 0;
+    let tok = '{';
+    while (idx < n) {
+      const ch = src[idx];
+      if (ch === "'" || ch === '"' || ch === '`') { idx = skipString(idx, ch); tok = 'STR'; continue; }
       if (ch === '/' && src[idx + 1] === '/') {
         while (idx < n && src[idx] !== '\n') idx++;
         continue;
@@ -2112,8 +2821,14 @@ function stripJsxFromTsx(src) {
         idx += 2;
         continue;
       }
-      if (ch === '{') depth++;
-      else if (ch === '}') { depth--; if (depth === 0) return idx + 1; }
+      if (ch === '/' && canStartJsx(tok)) {
+        idx = skipRegex(idx);
+        tok = 'REGEX';
+        continue;
+      }
+      if (ch === '{') { depth++; tok = '{'; }
+      else if (ch === '}') { depth--; tok = '}'; if (depth === 0) return idx + 1; }
+      else if (!/\s/.test(ch)) { tok = ch; }
       idx++;
     }
     return n;
@@ -2133,6 +2848,10 @@ function stripJsxFromTsx(src) {
       while (probe < n && /\s/.test(src[probe])) probe++;
       if (src.slice(probe).startsWith('extends ') || src[probe] === ',') return -1;
       if (src[probe] === '>' && src[probe + 1] === '(') return -1;
+      // Handle generic JSX elements like `<Select<string> value="a" />`
+      if (src[idx] === '<') {
+        idx = skipBalancedAngles(idx);
+      }
       let selfClosing = false;
       while (idx < n) {
         const ch = src[idx];
@@ -2233,51 +2952,126 @@ function stripJsxFromTsx(src) {
   return out;
 }
 
-function loadRepoTypeScript(repoRoot) {
-  if (!repoRoot) return null;
-  try {
-    const req = moduleApi.createRequire(path.join(repoRoot, 'package.json'));
-    const tsMod = req('typescript');
-    if (tsMod && typeof tsMod.transpileModule === 'function') return tsMod;
-  } catch (_) {}
+function loadRepoTypeScript(repoRoot, nodeModuleDirs) {
+  const roots = [];
+  if (repoRoot) roots.push(path.join(repoRoot, 'package.json'));
+  for (const nm of (nodeModuleDirs || [])) {
+    roots.push(path.join(nm, '_rfchunt_anchor.cjs'));
+  }
+  for (const anchor of roots) {
+    try {
+      const req = moduleApi.createRequire(anchor);
+      const tsMod = req('typescript');
+      if (tsMod && typeof tsMod.transpileModule === 'function') return tsMod;
+    } catch (_) {}
+  }
   return null;
 }
 
-function registerTsHooks(repoRoot) {
-  if (typeof moduleApi.registerHooks !== 'function') return;
-  const tsCompiler = loadRepoTypeScript(repoRoot);
+function detectTsModuleFormat(fp, raw) {
+  const low = fp.toLowerCase();
+  if (low.endsWith('.cts')) return 'commonjs';
+  if (low.endsWith('.mts')) return 'module';
+  const stripped = stripJsCommentsAndStrings(raw);
+  const hasRuntimeEsm = /(?:^|[;\n])\s*(?:import\s+(?!type\b)(?:[\w*{]|['"])|export\s+(?!type\b)(?:default\b|const\b|let\b|var\b|function\b|async\s+function\b|class\b|enum\b|namespace\b|\{|\*))/m.test(stripped);
+  const hasCjs = /\b(?:module\.exports|exports\.[A-Za-z_$])\b/.test(stripped);
+  return (hasCjs && !hasRuntimeEsm) ? 'commonjs' : 'module';
+}
+
+function registerTsHooks(repoRoot, nodeModuleDirs) {
+  const tsCompiler = loadRepoTypeScript(repoRoot, nodeModuleDirs);
+  const nmDirs = Array.isArray(nodeModuleDirs) ? nodeModuleDirs : [];
+
+  if (typeof moduleApi.registerHooks !== 'function') {
+    if (tsCompiler && require.extensions) {
+      for (const ext of ['.ts', '.tsx', '.mts', '.cts']) {
+        require.extensions[ext] = (mod, filename) => {
+          const raw = fs.readFileSync(filename, 'utf8');
+          const isTsx = filename.toLowerCase().endsWith('.tsx');
+          let out = tsCompiler.transpileModule(raw, {
+            fileName: filename,
+            compilerOptions: {
+              module: tsCompiler.ModuleKind.CommonJS,
+              target: tsCompiler.ScriptTarget.ES2022,
+              jsx: isTsx ? tsCompiler.JsxEmit.Preserve : undefined,
+            },
+          }).outputText;
+          if (isTsx) out = stripJsxFromTsx(out);
+          mod._compile(out, filename);
+        };
+      }
+    }
+    return;
+  }
+
   moduleApi.registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (context.parentURL && (specifier.startsWith('./') || specifier.startsWith('../'))) {
+      const isRel = (
+        specifier === '.' ||
+        specifier === '..' ||
+        specifier.startsWith('./') ||
+        specifier.startsWith('../')
+      );
+      if (context.parentURL && isRel) {
         try {
           const parentDir = path.dirname(fileURLToPath(context.parentURL));
           const rawTarget = path.resolve(parentDir, specifier);
-          const candidates = [rawTarget];
-          if (rawTarget.endsWith('.js')) {
-            const stem = rawTarget.slice(0, -3);
-            candidates.push(stem + '.ts', stem + '.tsx', stem + '.mts');
-          } else if (rawTarget.endsWith('.mjs')) {
-            const stem = rawTarget.slice(0, -4);
-            candidates.push(stem + '.mts', stem + '.ts');
-          } else if (rawTarget.endsWith('.cjs')) {
-            const stem = rawTarget.slice(0, -4);
-            candidates.push(stem + '.cts', stem + '.ts');
-          } else {
+          const candidates = [];
+          if (specifier === '.' || specifier === '..') {
             for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs']) {
-              candidates.push(rawTarget + ext);
-            }
-            for (const ext of ['.ts', '.tsx', '.mts', '.js', '.mjs', '.cjs']) {
               candidates.push(path.join(rawTarget, 'index' + ext));
+            }
+          } else {
+            candidates.push(rawTarget);
+            if (rawTarget.endsWith('.js')) {
+              const stem = rawTarget.slice(0, -3);
+              candidates.push(stem + '.ts', stem + '.tsx', stem + '.mts');
+            } else if (rawTarget.endsWith('.mjs')) {
+              const stem = rawTarget.slice(0, -4);
+              candidates.push(stem + '.mts', stem + '.ts');
+            } else if (rawTarget.endsWith('.cjs')) {
+              const stem = rawTarget.slice(0, -4);
+              candidates.push(stem + '.cts', stem + '.ts');
+            } else {
+              for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs']) {
+                candidates.push(rawTarget + ext);
+              }
+              for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs']) {
+                candidates.push(path.join(rawTarget, 'index' + ext));
+              }
             }
           }
           for (const c of candidates) {
-            if (fs.existsSync(c) && fs.statSync(c).isFile()) {
-              return { url: pathToFileURL(c).href, shortCircuit: true };
-            }
+            try {
+              if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+                return { url: pathToFileURL(c).href, shortCircuit: true };
+              }
+            } catch (_) {}
           }
         } catch (_) {}
       }
-      return nextResolve(specifier, context);
+      try {
+        return nextResolve(specifier, context);
+      } catch (origErr) {
+        if (
+          nmDirs.length &&
+          !isRel &&
+          !specifier.startsWith('node:') &&
+          !specifier.startsWith('file:') &&
+          !path.isAbsolute(specifier)
+        ) {
+          for (const nmDir of nmDirs) {
+            try {
+              const req = moduleApi.createRequire(path.join(nmDir, '_rfchunt_anchor.cjs'));
+              const resolvedPath = req.resolve(specifier);
+              if (resolvedPath && fs.existsSync(resolvedPath)) {
+                return { url: pathToFileURL(resolvedPath).href, shortCircuit: true };
+              }
+            } catch (_) {}
+          }
+        }
+        throw origErr;
+      }
     },
     load(url, context, nextLoad) {
       if (url.startsWith('file://') && /\.(?:ts|tsx|mts|cts)$/i.test(url)) {
@@ -2285,13 +3079,10 @@ function registerTsHooks(repoRoot) {
         const low = fp.toLowerCase();
         const isTsx = low.endsWith('.tsx');
         const raw = fs.readFileSync(fp, 'utf8');
-        const hasEsm = /\b(?:import|export)\b/.test(raw);
-        const hasCjs = /\b(?:module\.exports|exports\.[A-Za-z_$])\b/.test(raw);
-        const fmt = low.endsWith('.cts')
-          ? 'commonjs'
-          : (low.endsWith('.mts') ? 'module' : (hasCjs && !hasEsm ? 'commonjs' : 'module'));
+        const fmt = detectTsModuleFormat(fp, raw);
         let out = null;
-        if (tsCompiler && (isTsx || /\benum\b/.test(raw))) {
+        const needsCompiler = isTsx || /\b(?:enum|namespace)\b/.test(raw) || /(?:^|\n)\s*@/.test(raw);
+        if (tsCompiler && needsCompiler) {
           try {
             out = tsCompiler.transpileModule(raw, {
               fileName: fp,
@@ -2299,6 +3090,7 @@ function registerTsHooks(repoRoot) {
                 module: fmt === 'commonjs' ? tsCompiler.ModuleKind.CommonJS : tsCompiler.ModuleKind.ESNext,
                 target: tsCompiler.ScriptTarget.ES2022,
                 jsx: isTsx ? tsCompiler.JsxEmit.Preserve : undefined,
+                experimentalDecorators: true,
               },
             }).outputText;
             if (isTsx) out = stripJsxFromTsx(out);
@@ -2311,8 +3103,29 @@ function registerTsHooks(repoRoot) {
           try {
             out = moduleApi.stripTypeScriptTypes(baseSrc, { mode: 'strip' });
           } catch (_) {
-            const lowered = lowerTsParamProps(lowerTsEnums(baseSrc));
-            out = moduleApi.stripTypeScriptTypes(lowered, { mode: 'strip' });
+            try {
+              const lowered = lowerTsNamespaces(lowerTsParamProps(lowerTsEnums(baseSrc)));
+              out = moduleApi.stripTypeScriptTypes(lowered, { mode: 'strip' });
+            } catch (stripErr) {
+              if (tsCompiler) {
+                try {
+                  out = tsCompiler.transpileModule(raw, {
+                    fileName: fp,
+                    compilerOptions: {
+                      module: fmt === 'commonjs' ? tsCompiler.ModuleKind.CommonJS : tsCompiler.ModuleKind.ESNext,
+                      target: tsCompiler.ScriptTarget.ES2022,
+                      jsx: isTsx ? tsCompiler.JsxEmit.Preserve : undefined,
+                      experimentalDecorators: true,
+                    },
+                  }).outputText;
+                  if (isTsx) out = stripJsxFromTsx(out);
+                } catch (_) {
+                  throw stripErr;
+                }
+              } else {
+                throw stripErr;
+              }
+            }
           }
         }
         if (out !== null) {
@@ -2450,8 +3263,14 @@ function resolveSymbol(mod, sym) {
   const [clsName, methName] = parts;
   let cls = mod[clsName];
   if (!cls && mod.default) {
-    if (mod.default.name === clsName) cls = mod.default;
-    else if (typeof mod.default === 'object' && mod.default[clsName]) cls = mod.default[clsName];
+    if (
+      typeof mod.default === 'function' &&
+      (mod.default.name === clsName || !mod.default.name || mod.default.__rfchuntClassName === clsName)
+    ) {
+      cls = mod.default;
+    } else if (typeof mod.default === 'object' && mod.default[clsName]) {
+      cls = mod.default[clsName];
+    }
   }
   if (!cls) return null;
   if (typeof cls[methName] === 'function') {
@@ -2581,7 +3400,7 @@ async function main() {
   const jobPath = process.argv[2];
   const outPath = process.argv[3];
   const job = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
-  registerTsHooks(job.repo_root || '');
+  registerTsHooks(job.repo_root || '', job.node_module_dirs || []);
 
   const modCache = new Map();
   const evaluations = [];
@@ -2736,8 +3555,9 @@ def _run_isolated_node_fuzzer(
         for c in cases:
             suite_cases_by_id[(suite_name, c.case_id)] = c
 
-    read_root = (root_path.parent if root_path.is_file() else root_path).resolve()
-    node_mod_dirs = _collect_node_module_dirs(root_path, [fp for fp, _, _ in js_targets])
+    target_file_list = [fp for fp, _, _ in js_targets]
+    read_root = _resolve_js_read_root(root_path, target_file_list)
+    node_mod_dirs = _collect_node_module_dirs(root_path, target_file_list)
     tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_node_iso_")).resolve()
     try:
         job_file = tmp_dir / "job.json"
@@ -2747,6 +3567,7 @@ def _run_isolated_node_fuzzer(
 
         job_payload = {
             "repo_root": str(read_root),
+            "node_module_dirs": node_mod_dirs,
             "allowed_root": allowed_root,
             "suite_cases": serialized_suites,
             "targets": [
@@ -3205,6 +4026,33 @@ def _synthesize_reproducer_test(
             fn = _resolve_target_fn()
             try:
                 res = _invoke_repro(fn, payload, {allowed_root!r})
+            except (
+                NameError,
+                UnboundLocalError,
+                AttributeError,
+                ImportError,
+                SyntaxError,
+                ZeroDivisionError,
+                RecursionError,
+            ) as crash_exc:
+                raise RuntimeError(
+                    f"Broken target/patch crashed with {{type(crash_exc).__name__}}: {{crash_exc}}"
+                ) from crash_exc
+            except TypeError as type_exc:
+                msg = str(type_exc)
+                if any(
+                    tok in msg
+                    for tok in (
+                        "not callable",
+                        "not subscriptable",
+                        "missing ",
+                        "positional argument",
+                        "NoneType",
+                        "unexpected keyword",
+                    )
+                ):
+                    raise RuntimeError(f"Broken target/patch crashed with TypeError: {{msg}}") from type_exc
+                return
             except Exception:
                 return
             if res is None or res is False:
@@ -3442,45 +4290,133 @@ def _synthesize_js_ts_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy
             }}
         ''')
 
-    # 1. Dotted class method `ClassName.methodName`
+    # 1. Dotted class method `ClassName.methodName` (static, prototype, AND instance arrow fields)
     if "." in sym:
         cls_name, meth_name = sym.split(".", 1)
-        patch_tail = textwrap.dedent(f'''
-            // --- RFCHunt Formal Spec Guard ({suite}) ---
-            {guard_fn_src.rstrip()}
-            if (typeof {cls_name} === "function") {{
-              if (typeof {cls_name}[{meth_name!r}] === "function") {{
-                const {orig_fn_name} = {cls_name}[{meth_name!r}];
-                {cls_name}[{meth_name!r}] = function(..._rfchuntArgs) {{
-                  {guard_fn_name}(..._rfchuntArgs);
-                  return {orig_fn_name}.apply(this, _rfchuntArgs);
-                }};
-              }} else if ({cls_name}.prototype && typeof {cls_name}.prototype[{meth_name!r}] === "function") {{
-                const {orig_fn_name} = {cls_name}.prototype[{meth_name!r}];
-                {cls_name}.prototype[{meth_name!r}] = function(..._rfchuntArgs) {{
-                  {guard_fn_name}(..._rfchuntArgs);
-                  return {orig_fn_name}.apply(this, _rfchuntArgs);
-                }};
+        esc_cls = re.escape(cls_name)
+        orig_cls_name = f"__rfchunt_orig_cls_{safe_sym}"
+        wrap_cls_name = f"__rfchunt_wrap_cls_{safe_sym}"
+
+        def _build_class_proxy_block(target_cls_expr: str) -> str:
+            return textwrap.dedent(f'''\
+                if (typeof {target_cls_expr} === "function") {{
+                  if (typeof {target_cls_expr}[{meth_name!r}] === "function") {{
+                    const {orig_fn_name} = {target_cls_expr}[{meth_name!r}];
+                    {target_cls_expr}[{meth_name!r}] = function(..._rfchuntArgs) {{
+                      {guard_fn_name}(..._rfchuntArgs);
+                      return {orig_fn_name}.apply(this, _rfchuntArgs);
+                    }};
+                  }} else if ({target_cls_expr}.prototype && typeof {target_cls_expr}.prototype[{meth_name!r}] === "function") {{
+                    const {orig_fn_name} = {target_cls_expr}.prototype[{meth_name!r}];
+                    const __rfchuntProtoWrap_{safe_sym} = function(..._rfchuntArgs) {{
+                      {guard_fn_name}(..._rfchuntArgs);
+                      return {orig_fn_name}.apply(this, _rfchuntArgs);
+                    }};
+                    __rfchuntProtoWrap_{safe_sym}.__rfchuntGuarded = true;
+                    {target_cls_expr}.prototype[{meth_name!r}] = __rfchuntProtoWrap_{safe_sym};
+                  }}
+                }}
+                const {wrap_cls_name} = typeof {target_cls_expr} === "function"
+                  ? new Proxy({target_cls_expr}, {{
+                      construct(target, argArray, newTarget) {{
+                        const inst = Reflect.construct(target, argArray, newTarget);
+                        if (inst && typeof inst[{meth_name!r}] === "function" && !inst[{meth_name!r}].__rfchuntGuarded) {{
+                          const __rfchuntInstOrig = inst[{meth_name!r}];
+                          const __rfchuntInstWrap = function(..._rfchuntArgs) {{
+                            {guard_fn_name}(..._rfchuntArgs);
+                            return __rfchuntInstOrig.apply(this, _rfchuntArgs);
+                          }};
+                          __rfchuntInstWrap.__rfchuntGuarded = true;
+                          inst[{meth_name!r}] = __rfchuntInstWrap;
+                        }}
+                        return inst;
+                      }},
+                    }})
+                  : {target_cls_expr};
+                try {{ Object.defineProperty({target_cls_expr}, "__rfchuntClassName", {{ value: {cls_name!r}, configurable: true }}); }} catch (_) {{}}
+            ''')
+
+        m_def_cls = re.search(
+            rf"(^[ \t]*)export\s+default\s+(abstract\s+)?class\s+{esc_cls}\b",
+            orig_source,
+            flags=re.MULTILINE,
+        )
+        if m_def_cls:
+            abs_kw = m_def_cls.group(2) or ""
+            patched_src = (
+                orig_source[: m_def_cls.start()]
+                + f"{m_def_cls.group(1)}{abs_kw}class {orig_cls_name}"
+                + orig_source[m_def_cls.end() :]
+            )
+            tail = (
+                f"// --- RFCHunt Formal Spec Guard ({suite}) ---\n"
+                f"{guard_fn_src.rstrip()}\n"
+                f"{_build_class_proxy_block(orig_cls_name).rstrip()}\n"
+                f"const {cls_name} = {wrap_cls_name};\n"
+                f"export default {cls_name};\n"
+            )
+            return patched_src.rstrip() + "\n\n" + tail
+
+        m_exp_cls = re.search(
+            rf"(^[ \t]*)export\s+(abstract\s+)?class\s+{esc_cls}\b",
+            orig_source,
+            flags=re.MULTILINE,
+        )
+        if m_exp_cls:
+            abs_kw = m_exp_cls.group(2) or ""
+            patched_src = (
+                orig_source[: m_exp_cls.start()]
+                + f"{m_exp_cls.group(1)}{abs_kw}class {orig_cls_name}"
+                + orig_source[m_exp_cls.end() :]
+            )
+            tail = (
+                f"// --- RFCHunt Formal Spec Guard ({suite}) ---\n"
+                f"{guard_fn_src.rstrip()}\n"
+                f"{_build_class_proxy_block(orig_cls_name).rstrip()}\n"
+                f"export const {cls_name} = {wrap_cls_name};\n"
+            )
+            return patched_src.rstrip() + "\n\n" + tail
+
+        patched_src = orig_source
+        if re.search(rf"\bexport\s*\{{[^}}]*\b{esc_cls}\b", patched_src, flags=re.DOTALL):
+            patched_src = re.sub(
+                rf"(\bexport\s*\{{[^}}]*?)\b{esc_cls}\b(?:\s+as\s+{esc_cls}\b)?",
+                rf"\1{wrap_cls_name} as {cls_name}",
+                patched_src,
+                count=1,
+                flags=re.DOTALL,
+            )
+        cjs_rebind = textwrap.dedent(f'''\
+            if (typeof module !== "undefined" && module.exports) {{
+              if (module.exports === {cls_name}) {{
+                module.exports = {wrap_cls_name};
+              }} else if (module.exports && module.exports[{cls_name!r}] === {cls_name}) {{
+                module.exports[{cls_name!r}] = {wrap_cls_name};
               }}
             }}
         ''')
-        return orig_source.rstrip() + "\n\n" + patch_tail.lstrip("\n")
+        tail = (
+            f"// --- RFCHunt Formal Spec Guard ({suite}) ---\n"
+            f"{guard_fn_src.rstrip()}\n"
+            f"{_build_class_proxy_block(cls_name).rstrip()}\n"
+            f"{cjs_rebind.rstrip()}\n"
+        )
+        return patched_src.rstrip() + "\n\n" + tail
 
     esc_sym = re.escape(sym)
 
-    # 2. `export default [async] function sym(`
+    # 2. `export default [async] function sym(` (including TS function overloads)
     m_def_fn = re.search(
         rf"(^[ \t]*)export\s+default\s+(async\s+)?function(\s*\*?\s*){esc_sym}\b",
         orig_source,
         flags=re.MULTILINE,
     )
     if m_def_fn:
-        async_kw = m_def_fn.group(2) or ""
-        star_sp = m_def_fn.group(3)
-        patched_src = (
-            orig_source[: m_def_fn.start()]
-            + f"{m_def_fn.group(1)}{async_kw}function{star_sp}{orig_fn_name}"
-            + orig_source[m_def_fn.end() :]
+        patched_src = re.sub(
+            rf"(^[ \t]*)export\s+(?:default\s+)?(async\s+)?function(\s*\*?\s*){esc_sym}\b",
+            rf"\1\2function\3{orig_fn_name}",
+            orig_source,
+            flags=re.MULTILINE,
         )
         tail = textwrap.dedent(f'''
             // --- RFCHunt Formal Spec Guard ({suite}) ---
@@ -3493,19 +4429,18 @@ def _synthesize_js_ts_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy
         ''')
         return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
 
-    # 3. `export [async] function sym(`
+    # 3. `export [async] function sym(` (including TS function overloads)
     m_exp_fn = re.search(
         rf"(^[ \t]*)export\s+(async\s+)?function(\s*\*?\s*){esc_sym}\b",
         orig_source,
         flags=re.MULTILINE,
     )
     if m_exp_fn:
-        async_kw = m_exp_fn.group(2) or ""
-        star_sp = m_exp_fn.group(3)
-        patched_src = (
-            orig_source[: m_exp_fn.start()]
-            + f"{m_exp_fn.group(1)}{async_kw}function{star_sp}{orig_fn_name}"
-            + orig_source[m_exp_fn.end() :]
+        patched_src = re.sub(
+            rf"(^[ \t]*)export\s+(async\s+)?function(\s*\*?\s*){esc_sym}\b",
+            rf"\1\2function\3{orig_fn_name}",
+            orig_source,
+            flags=re.MULTILINE,
         )
         tail = textwrap.dedent(f'''
             // --- RFCHunt Formal Spec Guard ({suite}) ---
@@ -3524,9 +4459,10 @@ def _synthesize_js_ts_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy
         flags=re.MULTILINE,
     )
     if m_exp_var:
+        var_kw = m_exp_var.group(2)
         patched_src = (
             orig_source[: m_exp_var.start()]
-            + f"{m_exp_var.group(1)}const {orig_fn_name}"
+            + f"{m_exp_var.group(1)}{var_kw} {orig_fn_name}"
             + orig_source[m_exp_var.end() :]
         )
         tail = textwrap.dedent(f'''
@@ -3539,20 +4475,80 @@ def _synthesize_js_ts_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy
         ''')
         return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
 
-    # 5. ESM `export { ... sym ... }` re-export of local declaration
+    # 5. ESM `export { ... sym ... }` / `export { local as sym }` / barrel `export { ... } from '...'`
     if re.search(r"\bexport\s*\{", orig_source):
+        # 5a. Barrel re-export: `export { [local as] sym } from '...'`
+        m_barrel = re.search(
+            rf"\bexport\s*\{{([^}}]*)\}}\s*from\s*(['\"][^'\"]+['\"])",
+            orig_source,
+            flags=re.DOTALL,
+        )
+        if m_barrel:
+            clause = m_barrel.group(1)
+            mod_spec = m_barrel.group(2)
+            items = [it.strip() for it in clause.split(",") if it.strip()]
+            matched_local: Optional[str] = None
+            kept_items: List[str] = []
+            for it in items:
+                it_clean = re.sub(r"^type\s+", "", it).strip()
+                if " as " in it_clean:
+                    l_name, a_name = [p.strip() for p in it_clean.split(" as ", 1)]
+                    if a_name == sym:
+                        matched_local = l_name
+                        continue
+                elif it_clean == sym:
+                    matched_local = sym
+                    continue
+                kept_items.append(it)
+            if matched_local is not None:
+                repl_stmt = f"export {{ {', '.join(kept_items)} }} from {mod_spec}" if kept_items else ""
+                patched_src = orig_source[: m_barrel.start()] + repl_stmt + orig_source[m_barrel.end() :]
+                tail = textwrap.dedent(f'''
+                    // --- RFCHunt Formal Spec Guard ({suite}) ---
+                    import {{ {matched_local} as {orig_fn_name} }} from {mod_spec};
+                    {guard_fn_src.rstrip()}
+                    export function {sym}(..._rfchuntArgs) {{
+                      {guard_fn_name}(..._rfchuntArgs);
+                      return {orig_fn_name}.apply(this, _rfchuntArgs);
+                    }}
+                ''')
+                return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+        # 5b. Local aliased export `export { localName as sym }`
+        m_alias_exp = re.search(
+            rf"(\bexport\s*\{{[^}}]*?)([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+{esc_sym}\b",
+            orig_source,
+            flags=re.DOTALL,
+        )
+        if m_alias_exp:
+            local_target = m_alias_exp.group(2)
+            patched_src = (
+                orig_source[: m_alias_exp.start()]
+                + f"{m_alias_exp.group(1)}{wrap_fn_name} as {sym}"
+                + orig_source[m_alias_exp.end() :]
+            )
+            tail = textwrap.dedent(f'''
+                // --- RFCHunt Formal Spec Guard ({suite}) ---
+                {guard_fn_src.rstrip()}
+                function {wrap_fn_name}(..._rfchuntArgs) {{
+                  {guard_fn_name}(..._rfchuntArgs);
+                  return {local_target}(..._rfchuntArgs);
+                }}
+            ''')
+            return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
+
+        # 5c. Local function declaration exported via `export { sym }`
         m_loc_fn = re.search(
             rf"(^[ \t]*)(async\s+)?function(\s*\*?\s*){esc_sym}\b",
             orig_source,
             flags=re.MULTILINE,
         )
         if m_loc_fn:
-            async_kw = m_loc_fn.group(2) or ""
-            star_sp = m_loc_fn.group(3)
-            patched_src = (
-                orig_source[: m_loc_fn.start()]
-                + f"{m_loc_fn.group(1)}{async_kw}function{star_sp}{orig_fn_name}"
-                + orig_source[m_loc_fn.end() :]
+            patched_src = re.sub(
+                rf"(^[ \t]*)(async\s+)?function(\s*\*?\s*){esc_sym}\b",
+                rf"\1\2function\3{orig_fn_name}",
+                orig_source,
+                flags=re.MULTILINE,
             )
             tail = textwrap.dedent(f'''
                 // --- RFCHunt Formal Spec Guard ({suite}) ---
@@ -3564,6 +4560,7 @@ def _synthesize_js_ts_guard_patch(orig_source: str, discrepancy: DiffDiscrepancy
             ''')
             return patched_src.rstrip() + "\n\n" + tail.lstrip("\n")
 
+        # 5d. Local const/let/var exported via `export { sym }`
         patched_src = re.sub(
             rf"(\bexport\s*\{{[^}}]*?)\b{esc_sym}\b(?:\s+as\s+{esc_sym}\b)?",
             rf"\1{wrap_fn_name} as {sym}",
@@ -3611,17 +4608,20 @@ def _synthesize_js_ts_reproducer_test(
     payload: Any,
     *,
     allowed_root: str = "/srv/public",
+    node_module_dirs: Optional[Sequence[str]] = None,
 ) -> str:
     fuzzer_repo_root = str(Path(__file__).resolve().parent.parent)
     serialized_payload = _serialize_for_node(payload)
     node_bin_cached = shutil.which("node") or ""
     node_has_perm = _node_supports_permission_flag(node_bin_cached) if node_bin_cached else False
+    nm_dirs_list = [str(d) for d in (node_module_dirs or []) if d]
     return textwrap.dedent(
         f'''\
         """Auto-generated JS/TS formal-spec differential reproducer ({discrepancy.suite}/{discrepancy.case_id})."""
 
         import json
         import os
+        import re
         import shutil
         import sys
         import tempfile
@@ -3646,6 +4646,13 @@ def _synthesize_js_ts_reproducer_test(
         ALLOWED_ROOT = {allowed_root!r}
         SERIALIZED_PAYLOAD = {serialized_payload!r}
         NODE_HAS_PERMISSION_FLAG = {node_has_perm!r}
+        NODE_MODULE_DIRS = {nm_dirs_list!r}
+        _JS_CRASH_TYPE_RX = re.compile(
+            r"(?:is not a function|is not defined|is not iterable|is not a constructor|"
+            r"cannot read propert|cannot set propert|cannot destructure|"
+            r"assignment to constant|null is not an object|undefined is not an object)",
+            re.IGNORECASE,
+        )
 
 
         def test_formal_spec_rejects_discrepancy():
@@ -3665,6 +4672,7 @@ def _synthesize_js_ts_reproducer_test(
                     json.dumps(
                         {{
                             "repo_root": str(workspace),
+                            "node_module_dirs": list(NODE_MODULE_DIRS),
                             "allowed_root": ALLOWED_ROOT,
                             "suite_cases": {{
                                 SUITE_NAME: [{{"case_id": CASE_ID, "payload": SERIALIZED_PAYLOAD}}]
@@ -3685,8 +4693,15 @@ def _synthesize_js_ts_reproducer_test(
                         f"--allow-fs-read={{tmp_dir}}",
                         f"--allow-fs-write={{tmp_dir}}",
                     ])
+                    for nm_dir in NODE_MODULE_DIRS:
+                        cmd.append(f"--allow-fs-read={{nm_dir}}")
                 cmd.extend([str(runner), str(job_file), str(out_file)])
                 env = os.environ.copy()
+                if NODE_MODULE_DIRS:
+                    existing_np = env.get("NODE_PATH", "")
+                    env["NODE_PATH"] = os.pathsep.join(
+                        list(NODE_MODULE_DIRS) + ([existing_np] if existing_np else [])
+                    )
                 env.setdefault("NODE_NO_WARNINGS", "1")
                 proc = _run_silent_subprocess(cmd, cwd=tmp_dir, env=env, timeout=None)
                 if proc.returncode != 0 or not out_file.is_file():
@@ -3707,7 +4722,18 @@ def _synthesize_js_ts_reproducer_test(
                 if not case_rows:
                     raise RuntimeError("No case result returned by isolated Node reproducer")
                 row = case_rows[0]
-                if row.get("outcome") in ("exception", "signature_error"):
+                outcome = row.get("outcome")
+                if outcome in ("exception", "signature_error"):
+                    err_name = str(row.get("error_name") or "")
+                    err_msg = str(row.get("error_message") or "")
+                    if err_name in ("ReferenceError", "SyntaxError", "EvalError", "InternalError"):
+                        raise RuntimeError(
+                            f"Broken JS/TS target/patch crashed with {{err_name}}: {{err_msg}}"
+                        )
+                    if (outcome == "signature_error" or err_name == "TypeError") and _JS_CRASH_TYPE_RX.search(err_msg):
+                        raise RuntimeError(
+                            f"Broken JS/TS target/patch crashed with TypeError: {{err_msg}}"
+                        )
                     return
                 raw_val = _deserialize_from_node(row.get("value"))
                 spec_case = DiffSpecCase(
@@ -3781,7 +4807,7 @@ def _prepare_js_ts_patch_delta_workspace(
     collected: set[Path] = set()
     queue: List[Path] = [resolved_file]
     rel_import_rx = re.compile(
-        r"""(?:from\s+|require\s*\(\s*|import\s*\(\s*|import\s+)['"](\.\.?/[^'"]+)['"]"""
+        r"""(?:from\s+|require\s*\(\s*|import\s*\(\s*|import\s+)['"](\.\.?(?:/[^'"]*)?)['"]"""
     )
     while queue and len(collected) < 128:
         fpath = queue.pop()
@@ -3868,6 +4894,7 @@ def pair_with_patch_delta_reproducer(
             if patched_source is not None
             else _synthesize_js_ts_guard_patch(orig_src, discrepancy)
         )
+        node_mod_dirs = _collect_node_module_dirs(resolved_file, [resolved_file])
         tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_repro_js_")).resolve()
         try:
             rel_target_path = _prepare_js_ts_patch_delta_workspace(resolved_file, orig_src, tmp_dir)
@@ -3880,6 +4907,7 @@ def pair_with_patch_delta_reproducer(
                     discrepancy,
                     payload,
                     allowed_root=allowed_root,
+                    node_module_dirs=node_mod_dirs,
                 )
             )
             (tmp_dir / "test_diff_repro.py").write_text(test_code, encoding="utf-8")

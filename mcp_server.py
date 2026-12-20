@@ -700,9 +700,10 @@ class TerminatorMCPServer:
 
         rfchunt_root = Path(__file__).resolve().parent
         if os.environ.get("PYTEST_CURRENT_TEST"):
-            pytest_temp_root = Path(os.path.normcase(str((rfchunt_root.parent / ".pytest_temp").resolve(strict=False))))
-            if out_cmp != pytest_temp_root and out_cmp.is_relative_to(pytest_temp_root):
-                return safe_res
+            for pytest_temp_cand in (rfchunt_root / ".pytest_temp", rfchunt_root.parent / ".pytest_temp"):
+                pytest_temp_root = Path(os.path.normcase(str(pytest_temp_cand.resolve(strict=False))))
+                if out_cmp != pytest_temp_root and out_cmp.is_relative_to(pytest_temp_root):
+                    return safe_res
 
         for allowed_sub in ExecutionPolicy.ALLOWED_WRITE_SUBDIRS:
             allowed_dir = Path(os.path.normcase(str((rfchunt_root / allowed_sub).resolve(strict=False))))

@@ -88,9 +88,9 @@ _FUNC_SIG_PATTERNS: Dict[str, re.Pattern[str]] = {
         r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+\"[^\"]+\"\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^\{;]+))?\s*\{"
     ),
     "typescript": re.compile(
-        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^\{;]+))?\s*\{"
-        r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;]+)?=\s*(?:async\s+)?\(([^)]*)\)(?:\s*:\s*([^=>{]+))?\s*=>\s*\{"
-        r"|^\s*(?:(?:public|private|protected|static|override|readonly|async)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*([^\{;]+))?\s*\{"
+        r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*((?:[^{;]|\{[^{}]*\})+))?\s*\{"
+        r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=;]+)?=\s*(?:async\s+)?\(([^)]*)\)(?:\s*:\s*((?:[^{=>]|\{[^{}]*\})+))?\s*=>\s*\{"
+        r"|^\s*(?:(?:public|private|protected|static|override|readonly|async)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*((?:[^{;]|\{[^{}]*\})+))?\s*\{"
     ),
     "javascript": re.compile(
         r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{"
@@ -380,11 +380,13 @@ def _extract_python_slice(
     )
 
 
-def _find_matching_brace(lines: List[str], open_line_idx: int) -> int:
+def _find_matching_brace(lines: List[str], open_line_idx: int, start_col: int = 0) -> int:
     depth = 0
     seen_open = False
     for idx in range(open_line_idx, len(lines)):
         line = lines[idx]
+        if idx == open_line_idx and start_col > 0:
+            line = line[start_col:]
         # Strip simple string/char literals and // line comments for brace balancing
         cleaned = re.sub(r"//.*$", "", line)
         cleaned = re.sub(r'"(?:\\.|[^"])*"', '""', cleaned)
@@ -428,10 +430,14 @@ def _parse_c_like_params(param_str: str, language: str) -> List[Tuple[str, str]]
         if language in ("rust", "typescript"):
             if ":" in part:
                 pname, ptype = part.split(":", 1)
-                pname_clean = pname.strip().lstrip("mut ").strip()
+                pname_clean = re.sub(
+                    r"^(?:mut|readonly|public|private|protected)\s+",
+                    "",
+                    pname.strip(),
+                ).rstrip("?").strip()
                 params.append((pname_clean, ptype.strip()))
             else:
-                params.append((part.split("=")[0].strip(), "any"))
+                params.append((part.split("=")[0].rstrip("?").strip(), "any"))
         elif language == "javascript":
             pname = part.split("=")[0].strip()
             params.append((pname, "any"))
@@ -534,7 +540,8 @@ def _extract_brace_language_slice(
             param_str = m.group(2) or ""
 
         start_ln = idx + 1
-        end_ln = _find_matching_brace(lines, brace_search_idx)
+        body_open_col = (m.end() - 1) if brace_search_idx == idx else 0
+        end_ln = _find_matching_brace(lines, brace_search_idx, start_col=body_open_col)
         if start_ln <= target_line <= end_ln and fn_name:
             matches.append((start_ln, end_ln, fn_name, param_str))
 
@@ -1301,11 +1308,17 @@ def _translate_c_like_simple_to_dafny(slice_art: CodeSliceArtifact, bug_class: s
         "string" if re.search(r"""\breturn\s+(?:"[^"]*"|'[^']*')""", body) else "int"
     )
     norm_body = re.sub(
-        r"\bif\s*\(([^)]+)\)\s*\{\s*return\s+([^;{}]+);\s*\}",
+        r"\bif\s*\(([^)]+)\)\s*\{\s*return\s+([^;{}]+?)\s*;?\s*\}",
         r"if (\1) return \2;",
         body,
     )
-    for raw_stmt in [s.strip() for s in norm_body.split(";") if s.strip()]:
+    raw_stmts = [
+        s.strip()
+        for chunk in norm_body.split(";")
+        for s in chunk.splitlines()
+        if s.strip()
+    ]
+    for raw_stmt in raw_stmts:
         m_if_ret = re.match(r"^if\s*\(([^)]+)\)\s*return\s+(.+)$", raw_stmt)
         if m_if_ret:
             cond = m_if_ret.group(1).strip().replace("===", "==").replace("!==", "!=").replace("'", '"')
