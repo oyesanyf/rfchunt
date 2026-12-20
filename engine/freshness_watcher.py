@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -900,6 +901,31 @@ class FreshnessWatcher:
 
         from engine.program_eligibility_db import get_program_policy_weight
 
+        elig_meta_by_handle: dict[str, Any] = {}
+        if eligibility_db is not None:
+            try:
+                for rec in eligibility_db.list_all():
+                    elig_meta_by_handle[str(getattr(rec, "handle", "") or "").strip().lower()] = rec
+            except Exception:  # noqa: BLE001
+                elig_meta_by_handle = {}
+
+        def _cand_tier_prefix(cand: FreshCandidate, policy_w: float) -> tuple[int, int, int, int]:
+            rec = elig_meta_by_handle.get(str(cand.program or "").strip().lower())
+            offers_b = getattr(rec, "offers_bounties", None) if rec is not None else None
+            is_vdp_flag = getattr(rec, "is_vdp", None) if rec is not None else None
+            fast_pay = bool(getattr(rec, "fast_payments", False)) if rec is not None else False
+            bounty_tier_low = str(cand.bounty_tier or "").strip().lower()
+            if is_vdp_flag is None and ("vdp" in bounty_tier_low or "disclosure" in bounty_tier_low):
+                is_vdp_flag = True
+            return compute_target_priority_tiers(
+                cand.program,
+                repo_slug=cand.repo,
+                policy_weight=policy_w,
+                offers_bounties=offers_b,
+                is_vdp=is_vdp_flag,
+                fast_payments=fast_pay,
+            )
+
         if ml_rank and all_candidates:
             try:
                 from engine.ml_diff_and_recon_ranker import CommitDiffRanker
@@ -912,7 +938,7 @@ class FreshnessWatcher:
                     scored_pairs.append((float(s_res.get("ml_priority_score", 0.0)), policy_w, cand))
                 scored_pairs.sort(
                     key=lambda pair: (
-                        1 if pair[1] < 1.0 else 0,
+                        *_cand_tier_prefix(pair[2], pair[1]),
                         -(pair[0] * pair[1]),
                         -(pair[2].surface_score * pair[1]),
                         pair[2].age_hours,
@@ -922,7 +948,7 @@ class FreshnessWatcher:
             except Exception:  # noqa: BLE001
                 all_candidates.sort(
                     key=lambda c: (
-                        1 if get_program_policy_weight(c.program) < 1.0 else 0,
+                        *_cand_tier_prefix(c, get_program_policy_weight(c.program)),
                         -(c.surface_score * get_program_policy_weight(c.program)),
                         c.age_hours,
                     )
@@ -930,7 +956,7 @@ class FreshnessWatcher:
         else:
             all_candidates.sort(
                 key=lambda c: (
-                    1 if get_program_policy_weight(c.program) < 1.0 else 0,
+                    *_cand_tier_prefix(c, get_program_policy_weight(c.program)),
                     -(c.surface_score * get_program_policy_weight(c.program)),
                     c.age_hours,
                 )
@@ -1191,6 +1217,602 @@ def resolve_changed_sibling_paths(
                 _add(f"{parent}/*")
 
     return siblings
+
+
+PRIORITY_CASH_BBP_PROGRAMS: frozenset[str] = frozenset(
+    {
+        "common_codes",
+        "anthropic",
+        "crypto",
+        "vercel",
+        "coinbase",
+        "shopify",
+    }
+)
+
+SATURATED_MONOREPO_SLUGS: frozenset[str] = frozenset(
+    {
+        "spotify/backstage",
+        "vercel/vercel",
+        "vercel/next.js",
+        "cloudflare/workerd",
+        "chromium/chromium",
+        "llvm/llvm-project",
+        "kubernetes/kubernetes",
+    }
+)
+
+_MONOREPO_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "vendor",
+        "_vendor",
+        "dist",
+        "build",
+        "target",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".tox",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".next",
+        ".turbo",
+    }
+)
+
+_WORKSPACE_MANIFEST_FILES: tuple[str, ...] = (
+    "pnpm-workspace.yaml",
+    "lerna.json",
+    "nx.json",
+    "turbo.json",
+    "rush.json",
+    "yarn.lock",
+)
+
+_ROOT_CONTEXT_MANIFESTS: tuple[str, ...] = (
+    "package.json",
+    "tsconfig.json",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "Makefile",
+)
+
+_CODE_EXTS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".java",
+        ".kt",
+        ".swift",
+        ".rb",
+        ".php",
+        ".cs",
+        ".sol",
+        ".yaml",
+        ".yml",
+    }
+)
+
+_JS_IMPORT_RX = re.compile(
+    r"""(?:import\s+(?:[^'"]+?\s+from\s+)?|export\s+[^'"]+?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+_PY_FROM_IMPORT_RX = re.compile(r"^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\s+([A-Za-z0-9_,\s*]+)", re.MULTILINE)
+_PY_IMPORT_RX = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)", re.MULTILINE)
+_RS_MOD_RX = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;", re.MULTILINE)
+_RS_USE_CRATE_RX = re.compile(r"\buse\s+(?:crate|super|self)::([A-Za-z0-9_:]+)", re.MULTILINE)
+_C_INCLUDE_RX = re.compile(r'^\s*#include\s+"([^"]+)"', re.MULTILINE)
+
+
+def is_priority_cash_bbp_program(program: str) -> bool:
+    """Returns True for open fast-paying cash BBP anchors prioritized ahead of VDP/saturated monorepos."""
+    return str(program or "").strip().lower() in PRIORITY_CASH_BBP_PROGRAMS
+
+
+def is_saturated_monorepo_slug(repo_slug: str) -> bool:
+    """Returns True for known saturated giant monorepos that should use diff-scoped scans & lower queue tier."""
+    norm = str(repo_slug or "").strip().lower().replace("__", "/")
+    if norm.startswith("https://github.com/"):
+        norm = norm[len("https://github.com/") :]
+    norm = norm.strip("/")
+    return norm in SATURATED_MONOREPO_SLUGS
+
+
+def compute_target_priority_tiers(
+    program: str,
+    *,
+    repo_slug: str = "",
+    policy_weight: float = 1.0,
+    offers_bounties: bool | None = None,
+    is_vdp: bool | None = None,
+    fast_payments: bool = False,
+    is_saturated_monorepo: bool | None = None,
+) -> tuple[int, int, int, int]:
+    """
+    Returns `(saturated_rank, vdp_rank, is_deprioritized, cash_bbp_tier)` where lower sorts first:
+      - Open fast-paying cash BBPs (`common_codes`, `anthropic`, `crypto`, `vercel`, `coinbase`, `shopify`)
+        and paid cash BBPs rank ahead of VDPs (`vdp_rank=1`) and saturated giant monorepos (`saturated_rank=1`).
+      - Preserves policy weight ordering (`is_deprioritized`) within the same tier.
+    """
+    prog_low = str(program or "").strip().lower()
+    in_priority_cash = prog_low in PRIORITY_CASH_BBP_PROGRAMS
+    sat_rank = 1 if (is_saturated_monorepo is True or is_saturated_monorepo_slug(repo_slug)) else 0
+
+    if is_vdp is True:
+        vdp_rank = 0 if in_priority_cash else 1
+    elif offers_bounties is False and not in_priority_cash:
+        vdp_rank = 1
+    elif is_vdp is None and offers_bounties is None and not in_priority_cash:
+        vdp_rank = 1 if (prog_low == "vdp" or prog_low.endswith(("_vdp", "-vdp", "-disclosure", "_disclosure"))) else 0
+    else:
+        vdp_rank = 0
+
+    is_dep = 1 if float(policy_weight) < 1.0 else 0
+    if in_priority_cash or (offers_bounties is True and vdp_rank == 0 and fast_payments):
+        cash_tier = 0
+    elif offers_bounties is True and vdp_rank == 0:
+        cash_tier = 1
+    else:
+        cash_tier = 2
+    return (sat_rank, vdp_rank, is_dep, cash_tier)
+
+
+def detect_giant_monorepo(
+    repo_path: str | Path,
+    *,
+    repo_slug: str = "",
+    file_count_threshold: int = 3000,
+) -> dict[str, Any]:
+    """
+    Fast, deterministic detector for giant monorepos (`spotify/backstage`, `vercel/vercel`,
+    `cloudflare/workerd`, or repos exceeding `file_count_threshold` files / multi-container workspaces).
+    Stops counting once `file_count_threshold` is reached for O(threshold) latency.
+    """
+    root = Path(repo_path)
+    threshold = max(50, int(file_count_threshold))
+    saturated_slug = is_saturated_monorepo_slug(repo_slug or root.name.replace("__", "/"))
+    if not root.is_dir():
+        return {
+            "is_giant_monorepo": bool(saturated_slug),
+            "is_saturated_slug": bool(saturated_slug),
+            "file_count_sampled": 0,
+            "file_count_threshold": threshold,
+            "exceeds_file_threshold": False,
+            "container_dirs": [],
+            "has_workspace_manifest": False,
+        }
+
+    container_dirs = [
+        d for d in _MONOREPO_CONTAINERS if (root / d).is_dir()
+    ]
+    has_workspace_manifest = any((root / mf).is_file() for mf in _WORKSPACE_MANIFEST_FILES)
+    if not has_workspace_manifest:
+        pkg_json = root / "package.json"
+        if pkg_json.is_file():
+            try:
+                raw_pkg = pkg_json.read_text(encoding="utf-8", errors="ignore")[:16384]
+                if '"workspaces"' in raw_pkg:
+                    has_workspace_manifest = True
+            except OSError:
+                pass
+        cargo_toml = root / "Cargo.toml"
+        if not has_workspace_manifest and cargo_toml.is_file():
+            try:
+                raw_cargo = cargo_toml.read_text(encoding="utf-8", errors="ignore")[:16384]
+                if "[workspace]" in raw_cargo:
+                    has_workspace_manifest = True
+            except OSError:
+                pass
+
+    file_count = 0
+    exceeds_threshold = False
+    for _r, dirs, filenames in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _MONOREPO_SKIP_DIRS]
+        file_count += len(filenames)
+        if file_count >= threshold:
+            exceeds_threshold = True
+            break
+
+    is_giant = bool(
+        exceeds_threshold
+        or saturated_slug
+        or (len(container_dirs) >= 2 and has_workspace_manifest and file_count >= max(200, threshold // 4))
+    )
+    return {
+        "is_giant_monorepo": is_giant,
+        "is_saturated_slug": bool(saturated_slug),
+        "file_count_sampled": file_count,
+        "file_count_threshold": threshold,
+        "exceeds_file_threshold": exceeds_threshold,
+        "container_dirs": container_dirs,
+        "has_workspace_manifest": has_workspace_manifest,
+    }
+
+
+def collect_fresh_commit_changed_files(
+    repo_path: str | Path,
+    *,
+    max_commits: int = 10,
+    lookback_days: int = 14,
+) -> list[str]:
+    """
+    Extracts sanitized repo-relative changed files from recent local git commits using
+    silent `CREATE_NO_WINDOW` / `shell=False` execution with zero fixed timeout.
+    Handles both full clones (`git log --since=...`) and `--depth 1` shallow clones
+    (`git diff-tree --no-commit-id --name-only -r HEAD`).
+    """
+    root = Path(repo_path)
+    if not root.is_dir() or not (root / ".git").exists():
+        return []
+
+    from engine.host_containment import silent_subprocess_run
+
+    n_commits = max(1, int(max_commits))
+    days = max(1, int(lookback_days))
+    lp_args = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GIT_ASKPASS"] = ""
+
+    candidate_cmds = [
+        ["git", *lp_args, "-C", str(root), "log", "--name-only", "--pretty=format:", "-n", str(n_commits), f"--since={days}.days"],
+        ["git", *lp_args, "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        ["git", *lp_args, "-C", str(root), "log", "--name-only", "--pretty=format:", "-n", str(n_commits)],
+    ]
+
+    raw_paths: list[str] = []
+    for cmd in candidate_cmds:
+        try:
+            proc = silent_subprocess_run(
+                cmd,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=None,
+            )
+        except OSError:
+            return []
+        if proc.returncode != 0:
+            continue
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if lines:
+            raw_paths = lines
+            break
+
+    code_files: list[str] = []
+    other_files: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        clean = _sanitize_safe_rel_path(raw, repo_root=root)
+        if clean is None or clean in seen:
+            continue
+        cand_p = root / clean
+        if not cand_p.is_file():
+            continue
+        seen.add(clean)
+        if cand_p.suffix.lower() in _CODE_EXTS:
+            code_files.append(clean)
+        else:
+            other_files.append(clean)
+
+    return code_files if code_files else other_files
+
+
+def _resolve_import_candidate(root: Path, source_file: Path, raw_spec: str) -> list[str]:
+    """Resolves a local relative/module import spec from `source_file` to existing repo-relative files."""
+    spec = str(raw_spec or "").strip()
+    if not spec:
+        return []
+    resolved_root = root.resolve()
+    candidates: list[Path] = []
+    src_dir = source_file.parent
+    ext_low = source_file.suffix.lower()
+
+    if ext_low in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+        if spec.startswith((".", "/")):
+            base = (root / spec.lstrip("/")) if spec.startswith("/") else (src_dir / spec)
+            for sfx in ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+                candidates.append(Path(str(base) + sfx))
+            for idx_name in ("index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs"):
+                candidates.append(base / idx_name)
+    elif ext_low == ".py":
+        if spec.startswith("."):
+            dots = len(spec) - len(spec.lstrip("."))
+            mod_tail = spec[dots:]
+            base_dir = src_dir
+            for _ in range(max(0, dots - 1)):
+                base_dir = base_dir.parent
+            if mod_tail:
+                rel_parts = Path(*mod_tail.split("."))
+                candidates.append(base_dir / f"{rel_parts}.py")
+                candidates.append(base_dir / rel_parts / "__init__.py")
+            else:
+                candidates.append(base_dir / "__init__.py")
+        else:
+            rel_parts = Path(*spec.split("."))
+            candidates.append(root / f"{rel_parts}.py")
+            candidates.append(root / rel_parts / "__init__.py")
+            candidates.append(root / "src" / f"{rel_parts}.py")
+            candidates.append(root / "src" / rel_parts / "__init__.py")
+    elif ext_low == ".rs":
+        rel_parts = Path(*[p for p in spec.split("::") if p])
+        if str(rel_parts):
+            for base_dir in (src_dir, root / "src"):
+                candidates.append(base_dir / f"{rel_parts}.rs")
+                candidates.append(base_dir / rel_parts / "mod.rs")
+    elif ext_low in (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp"):
+        candidates.append(src_dir / spec)
+        candidates.append(root / spec)
+        candidates.append(root / "include" / spec)
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            res = cand.resolve()
+            if not res.is_file() or not res.is_relative_to(resolved_root):
+                continue
+            rel = res.relative_to(resolved_root).as_posix()
+            if rel not in seen:
+                seen.add(rel)
+                found.append(rel)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def extract_local_dependency_files(
+    repo_path: str | Path,
+    changed_files: Sequence[str],
+    *,
+    max_hops: int = 1,
+) -> list[str]:
+    """
+    Statically extracts the local dependency slice (direct imports/includes + same-directory
+    local callers) for `changed_files` within `repo_path`.
+    """
+    root = Path(repo_path)
+    if not root.is_dir():
+        return []
+    resolved_root = root.resolve()
+
+    seed_files: list[str] = []
+    seed_set: set[str] = set()
+    for raw in changed_files or ():
+        clean = _sanitize_safe_rel_path(raw, repo_root=root)
+        if clean and (root / clean).is_file() and clean not in seed_set:
+            seed_set.add(clean)
+            seed_files.append(clean)
+    if not seed_files:
+        return []
+
+    deps: list[str] = []
+    seen_all: set[str] = set(seed_set)
+    frontier = list(seed_files)
+
+    for _hop in range(max(1, int(max_hops))):
+        next_frontier: list[str] = []
+        for rel_fp in frontier:
+            src_p = root / rel_fp
+            try:
+                text = src_p.read_text(encoding="utf-8", errors="ignore")[:131072]
+            except OSError:
+                continue
+            ext_low = src_p.suffix.lower()
+            raw_specs: list[str] = []
+            if ext_low in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+                raw_specs.extend(_JS_IMPORT_RX.findall(text))
+            elif ext_low == ".py":
+                for mod, names in _PY_FROM_IMPORT_RX.findall(text):
+                    raw_specs.append(mod)
+                    for nm in names.split(","):
+                        nm_clean = nm.strip().split(" as ")[0].strip()
+                        if nm_clean and nm_clean != "*":
+                            raw_specs.append(f"{mod}.{nm_clean}" if not mod.endswith(".") else f"{mod}{nm_clean}")
+                raw_specs.extend(_PY_IMPORT_RX.findall(text))
+            elif ext_low == ".rs":
+                raw_specs.extend(_RS_MOD_RX.findall(text))
+                raw_specs.extend(_RS_USE_CRATE_RX.findall(text))
+            elif ext_low in (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp"):
+                raw_specs.extend(_C_INCLUDE_RX.findall(text))
+
+            for spec in raw_specs:
+                for target_rel in _resolve_import_candidate(root, src_p, spec):
+                    if target_rel not in seen_all:
+                        seen_all.add(target_rel)
+                        deps.append(target_rel)
+                        next_frontier.append(target_rel)
+
+            # Lightweight reverse-caller discovery within the same directory (imports changed module stem)
+            stem = src_p.stem
+            if stem and len(stem) >= 3 and src_p.parent.is_dir():
+                for sib in sorted(src_p.parent.iterdir()):
+                    if not sib.is_file() or sib.suffix.lower() not in _CODE_EXTS:
+                        continue
+                    try:
+                        sib_res = sib.resolve()
+                        if not sib_res.is_relative_to(resolved_root):
+                            continue
+                        sib_rel = sib_res.relative_to(resolved_root).as_posix()
+                    except (OSError, ValueError):
+                        continue
+                    if sib_rel in seen_all:
+                        continue
+                    try:
+                        sib_txt = sib.read_text(encoding="utf-8", errors="ignore")[:32768]
+                    except OSError:
+                        continue
+                    if stem in sib_txt and any(
+                        tok in sib_txt for tok in ("import ", "require(", "from ", "#include", "mod ", "use ")
+                    ):
+                        seen_all.add(sib_rel)
+                        deps.append(sib_rel)
+                        next_frontier.append(sib_rel)
+
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    return deps
+
+
+def build_diff_dependency_slice(
+    repo_path: str | Path,
+    changed_files: Sequence[str] = (),
+    *,
+    repo_slug: str = "",
+    max_hops: int = 1,
+    file_count_threshold: int = 3000,
+    collect_git_if_empty: bool = True,
+) -> dict[str, Any]:
+    """
+    Builds a deterministic fresh-commit diff + dependency slice for a repository.
+    For giant monorepos with recent commits, sets `diff_scope_recommended=True` so
+    all tools/provers scan recently changed files + their dependency slice FIRST
+    before full-tree fallback (zero tool skips, zero timeouts).
+    """
+    root = Path(repo_path)
+    monorepo_info = detect_giant_monorepo(
+        root,
+        repo_slug=repo_slug,
+        file_count_threshold=file_count_threshold,
+    )
+
+    norm_changed: list[str] = []
+    seen: set[str] = set()
+    for raw in changed_files or ():
+        clean = _sanitize_safe_rel_path(raw, repo_root=root if root.is_dir() else None)
+        if clean and clean not in seen and (not root.is_dir() or (root / clean).is_file()):
+            seen.add(clean)
+            norm_changed.append(clean)
+
+    git_discovered: list[str] = []
+    if collect_git_if_empty and not norm_changed and root.is_dir():
+        git_discovered = collect_fresh_commit_changed_files(root)
+        for cf in git_discovered:
+            if cf not in seen:
+                seen.add(cf)
+                norm_changed.append(cf)
+
+    dep_files = extract_local_dependency_files(root, norm_changed, max_hops=max_hops) if (root.is_dir() and norm_changed) else []
+    raw_siblings = resolve_changed_sibling_paths(norm_changed, repo_path=root if root.is_dir() else None, max_siblings=64) if norm_changed else []
+    sibling_files: list[str] = []
+    dep_set = set(dep_files)
+    for sib in raw_siblings:
+        if sib not in seen and sib not in dep_set and (not root.is_dir() or (root / sib).is_file()):
+            sibling_files.append(sib)
+
+    priority_files: list[str] = []
+    seen_prio: set[str] = set()
+    for bucket in (norm_changed, dep_files, sibling_files):
+        for rel in bucket:
+            if rel not in seen_prio:
+                seen_prio.add(rel)
+                priority_files.append(rel)
+
+    return {
+        "changed_files": norm_changed,
+        "git_discovered_files": git_discovered,
+        "dependency_files": dep_files,
+        "sibling_files": sibling_files,
+        "priority_files": priority_files,
+        "monorepo_info": monorepo_info,
+        "is_giant_monorepo": bool(monorepo_info["is_giant_monorepo"]),
+        "diff_scope_recommended": bool(monorepo_info["is_giant_monorepo"] and priority_files),
+    }
+
+
+def materialize_diff_slice_workspace(
+    repo_path: str | Path,
+    priority_files: Sequence[str],
+    dest_dir: str | Path,
+) -> dict[str, Any]:
+    """
+    Materializes `priority_files` (plus root & enclosing package manifests for analyzer context)
+    into `dest_dir`, preserving exact repo-relative paths while blocking path traversal and
+    symlinks escaping `repo_path`.
+    """
+    root = Path(repo_path).resolve()
+    dest = Path(dest_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    copied: list[str] = []
+    manifests_copied: list[str] = []
+    seen: set[str] = set()
+
+    def _copy_rel(rel_path: str, *, is_manifest: bool = False) -> None:
+        clean = _sanitize_safe_rel_path(rel_path, repo_root=root)
+        if clean is None or clean in seen:
+            return
+        src_p = (root / clean).resolve()
+        if not src_p.is_file() or not src_p.is_relative_to(root):
+            return
+        dst_p = (dest / clean).resolve()
+        if not dst_p.is_relative_to(dest):
+            return
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_p, dst_p)
+        seen.add(clean)
+        if is_manifest:
+            manifests_copied.append(clean)
+        else:
+            copied.append(clean)
+
+    pkg_dirs: set[Path] = set()
+    for rel in priority_files or ():
+        clean = _sanitize_safe_rel_path(rel, repo_root=root)
+        if clean is None:
+            continue
+        _copy_rel(clean, is_manifest=False)
+        cur_parent = (root / clean).parent
+        while cur_parent != root and cur_parent.is_relative_to(root):
+            pkg_dirs.add(cur_parent)
+            cur_parent = cur_parent.parent
+
+    for mf in _ROOT_CONTEXT_MANIFESTS:
+        if (root / mf).is_file():
+            _copy_rel(mf, is_manifest=True)
+    for pdir in sorted(pkg_dirs):
+        for mf in _ROOT_CONTEXT_MANIFESTS:
+            cand = pdir / mf
+            if cand.is_file():
+                try:
+                    rel_mf = cand.relative_to(root).as_posix()
+                    _copy_rel(rel_mf, is_manifest=True)
+                except ValueError:
+                    continue
+
+    return {
+        "workspace_dir": str(dest),
+        "files_copied": len(copied),
+        "manifest_files_copied": len(manifests_copied),
+        "relative_files": copied,
+        "manifest_files": manifests_copied,
+    }
 
 
 class AsyncFreshnessPoller:

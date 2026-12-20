@@ -1419,34 +1419,50 @@ def validate_and_stage_hackerone_draft(
             ticket_registered = False
 
         try:
+            from engine.hackerone_porter import (
+                is_valid_ready_submit_entry,
+                prune_stale_ready_to_click_submit_md,
+            )
+
             eff_ready_md = (
                 Path(ready_submit_md_path)
                 if ready_submit_md_path is not None and str(ready_submit_md_path).strip()
                 else (RFCHUNT_ROOT / "out" / "autonomous_hunt" / "READY_TO_CLICK_SUBMIT.md")
             )
-            eff_ready_md.parent.mkdir(parents=True, exist_ok=True)
-            existing_md = eff_ready_md.read_text(encoding="utf-8", errors="replace") if eff_ready_md.is_file() else ""
-            placeholder = "- *(No new QA-verified findings ready to submit in this cycle.)*"
-            if placeholder in existing_md:
-                existing_md = existing_md.replace(placeholder, "").rstrip()
-            if not existing_md.strip():
-                existing_md = (
-                    "# Ready To Review & Click Submit\n\n"
-                    "> Every item below passed PoC/corroboration gating, secret/PHI redaction, and quality checks.\n"
-                    "> **Draft-Only HITL:** Final submission is **always manual** — manual review & manual Submit click only.\n"
-                )
-            h1_new_url = f"https://hackerone.com/{handle_clean.lower()}/reports/new"
-            entry_marker = f"`{eff_report_id}`"
-            entry_block = (
-                f"- **[{severity_rating}] `{handle_clean}` — {title_clean}** ({entry_marker}, `{weakness_clean}`)\n"
-                f"  - Draft-Only HITL (manual review & manual Submit click only): {h1_new_url}\n"
-                f"  - Staged Markdown: `{md_dest}`\n"
+            entry_ok, _entry_reason = is_valid_ready_submit_entry(
+                {
+                    "markdown_path": str(md_dest),
+                    "attachment_zip_path": attachment_zip_path_str,
+                },
+                ready_md_path=eff_ready_md,
+                allow_same_temp_workspace=True,
             )
-            if attachment_zip_path_str:
-                entry_block += f"  - Verification Archive (.zip): `{attachment_zip_path_str}`\n"
-            if entry_marker not in existing_md:
-                sep = "\n" if existing_md.endswith("\n") else "\n\n"
-                eff_ready_md.write_text(existing_md + sep + entry_block, encoding="utf-8")
+            if entry_ok:
+                eff_ready_md.parent.mkdir(parents=True, exist_ok=True)
+                if eff_ready_md.is_file():
+                    prune_stale_ready_to_click_submit_md(eff_ready_md, write=True)
+                existing_md = eff_ready_md.read_text(encoding="utf-8", errors="replace") if eff_ready_md.is_file() else ""
+                placeholder = "- *(No new QA-verified findings ready to submit in this cycle.)*"
+                if placeholder in existing_md:
+                    existing_md = existing_md.replace(placeholder, "").rstrip()
+                if not existing_md.strip():
+                    existing_md = (
+                        "# Ready To Review & Click Submit\n\n"
+                        "> Every item below passed PoC/corroboration gating, secret/PHI redaction, and quality checks.\n"
+                        "> **Draft-Only HITL:** Final submission is **always manual** — manual review & manual Submit click only.\n"
+                    )
+                h1_new_url = f"https://hackerone.com/{handle_clean.lower()}/reports/new"
+                entry_marker = f"`{eff_report_id}`"
+                entry_block = (
+                    f"- **[{severity_rating}] `{handle_clean}` — {title_clean}** ({entry_marker}, `{weakness_clean}`)\n"
+                    f"  - Draft-Only HITL (manual review & manual Submit click only): {h1_new_url}\n"
+                    f"  - Staged Markdown: `{md_dest}`\n"
+                )
+                if attachment_zip_path_str:
+                    entry_block += f"  - Verification Archive (.zip): `{attachment_zip_path_str}`\n"
+                if entry_marker not in existing_md:
+                    sep = "\n" if existing_md.endswith("\n") else "\n\n"
+                    eff_ready_md.write_text(existing_md + sep + entry_block, encoding="utf-8")
         except Exception:  # noqa: BLE001, S110
             pass
 

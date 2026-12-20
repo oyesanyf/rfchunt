@@ -1902,20 +1902,62 @@ class ProgramEligibilityDB:
         trial_reports_remaining: int | None = None,
         source: str = "update",
         now: datetime | None = None,
+        allow_zero_overwrite: bool = False,
+        reevaluate_programs: bool = False,
     ) -> AccountSignalState:
         cur = self.get_account_state()
-        eff_est = cur.signal_established if signal_established is None else bool(signal_established)
-        eff_sig = cur.signal_score if signal_score is None else float(signal_score)
+        has_established_nonzero_sig = bool(
+            cur.signal_established
+            and cur.signal_score is not None
+            and abs(float(cur.signal_score)) > 1e-6
+        )
+
+        incoming_sig: float | None = None
+        if signal_score is not None and not isinstance(signal_score, bool):
+            cand_sig = float(signal_score)
+            # Reject stale/default 0.0 fallback clobbering an established non-zero live Signal
+            # unless the caller explicitly sets `allow_zero_overwrite=True`.
+            if not allow_zero_overwrite and has_established_nonzero_sig and abs(cand_sig) <= 1e-9:
+                incoming_sig = None
+            else:
+                incoming_sig = cand_sig
+
+        if signal_established is None:
+            eff_est = cur.signal_established
+        elif (
+            not allow_zero_overwrite
+            and has_established_nonzero_sig
+            and signal_established is False
+            and incoming_sig is None
+        ):
+            eff_est = True
+        else:
+            eff_est = bool(signal_established)
+
+        eff_sig = cur.signal_score if incoming_sig is None else incoming_sig
         if eff_sig is not None and signal_established is None:
             eff_est = True
-        eff_rep = cur.reputation_score if reputation_score is None else float(reputation_score)
+
+        incoming_rep: float | None = None
+        if reputation_score is not None and not isinstance(reputation_score, bool):
+            cand_rep = float(reputation_score)
+            if (
+                not allow_zero_overwrite
+                and cur.reputation_score is not None
+                and abs(float(cur.reputation_score)) > 1e-6
+                and abs(cand_rep) <= 1e-9
+            ):
+                incoming_rep = None
+            else:
+                incoming_rep = cand_rep
+        eff_rep = cur.reputation_score if incoming_rep is None else incoming_rep
         eff_trials = cur.trial_reports_remaining if trial_reports_remaining is None else max(0, int(trial_reports_remaining))
 
         eff_prev = cur.previous_signal_score
         eff_peak = cur.signal_peak_score
         sig_changed = False
-        if signal_score is not None:
-            new_sig = float(signal_score)
+        if incoming_sig is not None:
+            new_sig = float(incoming_sig)
             if cur.signal_score is not None and abs(new_sig - float(cur.signal_score)) > 1e-6:
                 eff_prev = float(cur.signal_score)
                 sig_changed = True
@@ -1950,7 +1992,81 @@ class ProgramEligibilityDB:
                     """,
                     (eff_sig, eff_prev, delta, str(source or "update")[:64], ts_iso),
                 )
+        if reevaluate_programs and eff_sig is not None:
+            self.reevaluate_signal_eligibility(signal_score=eff_sig, now=now)
         return self.get_account_state()
+
+    def reevaluate_signal_eligibility(
+        self,
+        signal_score: float | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """
+        Re-evaluates open `BLOCKED_SIGNAL` programs against live `signal_score` (defaulting to
+        persisted `account_state.signal_score`) and unlocks every open program where
+        `signal_required <= eff_sig`.
+        """
+        acct = self.get_account_state()
+        eff_sig = float(signal_score) if signal_score is not None else acct.signal_score
+        if eff_sig is None:
+            return {
+                "signal_score": None,
+                "evaluated": 0,
+                "unlocked": 0,
+                "still_blocked": 0,
+                "unlocked_handles": [],
+            }
+
+        ref_now = _utc_now(now)
+        ts_iso = ref_now.isoformat()
+        next_iso = (ref_now + timedelta(hours=DEFAULT_RECHECK_HOURS["UNLOCKED"])).isoformat()
+        unlocked_handles: list[str] = []
+        still_blocked = 0
+
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                """
+                SELECT handle, signal_required, signal_established_required, submission_state, notes
+                FROM program_eligibility
+                WHERE status = 'BLOCKED_SIGNAL'
+                  AND lower(coalesce(submission_state, 'open')) = 'open'
+                ORDER BY handle ASC
+                """
+            ).fetchall()
+            for row in rows:
+                req = row["signal_required"]
+                if req is not None and float(req) <= eff_sig:
+                    handle = str(row["handle"])
+                    note_tag = f"Re-evaluated UNLOCKED for live Signal {eff_sig:.2f} >= {float(req):.2f}"
+                    prev_notes = str(row["notes"] or "").strip()
+                    new_notes = (
+                        prev_notes
+                        if note_tag in prev_notes
+                        else (f"{prev_notes} | {note_tag}" if prev_notes else note_tag)
+                    )
+                    conn.execute(
+                        """
+                        UPDATE program_eligibility
+                        SET status = 'UNLOCKED',
+                            last_checked_utc = ?,
+                            next_recheck_utc = ?,
+                            notes = ?
+                        WHERE handle = ?
+                        """,
+                        (ts_iso, next_iso, new_notes[:1000], handle),
+                    )
+                    unlocked_handles.append(handle)
+                else:
+                    still_blocked += 1
+
+        return {
+            "signal_score": eff_sig,
+            "evaluated": len(unlocked_handles) + still_blocked,
+            "unlocked": len(unlocked_handles),
+            "still_blocked": still_blocked,
+            "unlocked_handles": unlocked_handles,
+        }
 
     def get_signal_history(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """Returns recent Signal score transitions (newest first) for drop detection & trend auditing."""
@@ -2043,7 +2159,9 @@ class ProgramEligibilityDB:
             signal_score=eff_sig,
             reputation_score=eff_rep,
             trial_reports_remaining=eff_trials,
+            source="rl_json_sync",
             now=now,
+            allow_zero_overwrite=False,
         )
 
     def evaluate_target_capability(

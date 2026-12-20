@@ -695,6 +695,393 @@ def _detect_bounty_platform(hunt_url: str) -> str:
     return "hackerone"
 
 
+def parse_private_invitation_expiry_utc(raw_expires: str) -> Optional[datetime]:
+    """
+    Parses HackerOne private-invitation expiry strings (e.g.
+    `Mon, Dec 28, 2026 @ 09:35AM`, `Dec 28, 2026 09:35 AM`, or ISO-8601)
+    into a timezone-aware UTC `datetime`, or returns `None` when unparseable.
+    """
+    s = str(raw_expires or "").strip()
+    if not s:
+        return None
+    norm_iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(norm_iso)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
+    cleaned = re.sub(r"\s*@\s*", " ", s)
+    cleaned = re.sub(r"\s+(?:UTC|GMT)$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    for fmt in (
+        "%a, %b %d, %Y %I:%M%p",
+        "%a, %b %d, %Y %I:%M %p",
+        "%b %d, %Y %I:%M%p",
+        "%b %d, %Y %I:%M %p",
+        "%a, %d %b %Y %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+    ):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_invitation_token(url_or_token: str) -> str:
+    raw = str(url_or_token or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r"/invitations/([A-Za-z0-9_-]{8,})", raw)
+    if m:
+        return m.group(1).lower()
+    if re.fullmatch(r"[A-Za-z0-9_-]{8,}", raw):
+        return raw.lower()
+    return ""
+
+
+def reconcile_private_invitations(
+    cached_invites: Sequence[Dict[str, Any]],
+    *,
+    live_pending_invites: Optional[Sequence[Dict[str, Any]]] = None,
+    live_verified: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Reconciles cached private-program invitations against expiry timestamps and, when
+    `live_verified=True`, against an authoritative live HackerOne pending-invitations list
+    (including `[]` when live HackerOne confirms 0 pending invitations).
+
+    Safety invariants:
+      - Always read-only / local-only (`nda_local_only=True`, `auto_accept_forbidden=True`).
+      - When `live_verified=False`, unexpired cached invites are preserved (fail-closed)
+        while provably expired invites (`expires_at < now`) are pruned.
+    """
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    unexpired: List[Dict[str, Any]] = []
+    expired_pruned: List[Dict[str, Any]] = []
+    for item in cached_invites or ():
+        if not isinstance(item, dict):
+            continue
+        exp_dt = parse_private_invitation_expiry_utc(str(item.get("expires_at") or ""))
+        if exp_dt is not None and exp_dt < ref_now:
+            expired_pruned.append(dict(item))
+            continue
+        unexpired.append(dict(item))
+
+    if not live_verified:
+        return {
+            "private_invitations": unexpired,
+            "expired_pruned": expired_pruned,
+            "expired_pruned_count": len(expired_pruned),
+            "reconciled_absent": [],
+            "reconciled_absent_count": 0,
+            "live_reconciled": False,
+            "nda_local_only": True,
+            "auto_accept_forbidden": True,
+        }
+
+    live_tokens: set[str] = set()
+    live_handles: set[str] = set()
+    live_urls: set[str] = set()
+    normalized_live: List[Dict[str, Any]] = []
+    for lv in live_pending_invites or ():
+        if not isinstance(lv, dict):
+            continue
+        inv_url = str(lv.get("invitation_url") or lv.get("url") or "").strip()
+        tok = _extract_invitation_token(str(lv.get("token") or inv_url))
+        handle = str(lv.get("program_handle") or lv.get("handle") or "").strip().lower()
+        if tok:
+            live_tokens.add(tok)
+        if inv_url:
+            live_urls.add(inv_url.rstrip("/").lower())
+        if handle:
+            live_handles.add(handle)
+        norm_lv = dict(lv)
+        norm_lv.setdefault("source_platform", "hackerone")
+        norm_lv.setdefault("status", "pending_review")
+        norm_lv["nda_local_only"] = True
+        norm_lv["auto_accept_forbidden"] = True
+        normalized_live.append(norm_lv)
+
+    active: List[Dict[str, Any]] = []
+    reconciled_absent: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for inv in unexpired:
+        plat = str(inv.get("source_platform") or "hackerone").strip().lower()
+        inv_url = str(inv.get("invitation_url") or "").strip().rstrip("/").lower()
+        tok = _extract_invitation_token(str(inv.get("token") or inv_url))
+        handle = str(inv.get("program_handle") or "").strip().lower()
+        if plat == "hackerone":
+            matched = bool(
+                (tok and tok in live_tokens)
+                or (inv_url and inv_url in live_urls)
+                or (handle and handle in live_handles and not live_tokens and not live_urls)
+            )
+            if not matched:
+                reconciled_absent.append(inv)
+                continue
+        dedup_k = tok or inv_url or f"{plat}:{handle}"
+        if dedup_k and dedup_k in seen_keys:
+            continue
+        if dedup_k:
+            seen_keys.add(dedup_k)
+        active.append(inv)
+
+    for lv in normalized_live:
+        inv_url = str(lv.get("invitation_url") or lv.get("url") or "").strip().rstrip("/").lower()
+        tok = _extract_invitation_token(str(lv.get("token") or inv_url))
+        handle = str(lv.get("program_handle") or lv.get("handle") or "").strip().lower()
+        dedup_k = tok or inv_url or f"hackerone:{handle}"
+        if dedup_k and dedup_k in seen_keys:
+            continue
+        if dedup_k:
+            seen_keys.add(dedup_k)
+        active.append(lv)
+
+    return {
+        "private_invitations": active,
+        "expired_pruned": expired_pruned,
+        "expired_pruned_count": len(expired_pruned),
+        "reconciled_absent": reconciled_absent,
+        "reconciled_absent_count": len(reconciled_absent),
+        "live_reconciled": True,
+        "nda_local_only": True,
+        "auto_accept_forbidden": True,
+    }
+
+
+_PYTEST_FUNC_DIR_RX = re.compile(r"^test_[a-z0-9_]+\d+$", re.IGNORECASE)
+_TEMP_SEGMENT_PREFIXES: Tuple[str, ...] = (
+    "pytest-of-",
+    "pytest-current",
+    "pytest-",
+    "rfchunt_gate",
+    "rfchunt_swarm_",
+    "rfchunt_verify_",
+    "rfchunt_test_",
+)
+
+
+def is_temp_or_pytest_artifact_path(path: Union[str, Path]) -> bool:
+    """
+    Returns True if `path` lives inside an OS temp directory (`tempfile.gettempdir()`,
+    `AppData/Local/Temp`, `/tmp`, `/var/tmp`) or a pytest temporary artifact directory.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    norm = raw.replace("\\", "/")
+    low = norm.lower()
+    if (
+        "/appdata/local/temp/" in low
+        or low.endswith("/appdata/local/temp")
+        or low.startswith(("/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/folders/"))
+        or "/tmp/pytest-" in low
+    ):
+        return True
+
+    parts = [seg.lower() for seg in norm.split("/") if seg]
+    for seg in parts:
+        if any(seg.startswith(pref) for pref in _TEMP_SEGMENT_PREFIXES):
+            return True
+        if _PYTEST_FUNC_DIR_RX.match(seg):
+            return True
+
+    try:
+        sys_tmp = Path(tempfile.gettempdir()).resolve()
+        cand_res = Path(raw).resolve(strict=False)
+        if cand_res == sys_tmp or cand_res.is_relative_to(sys_tmp):
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _share_isolated_temp_workspace(artifact_path: Path, ready_md_path: Path) -> bool:
+    """
+    Allows temp-dir staged artifacts ONLY when `ready_md_path` itself lives inside the
+    same isolated temp/pytest workspace (never when `ready_md_path` is in production).
+    """
+    if not is_temp_or_pytest_artifact_path(ready_md_path):
+        return False
+    try:
+        art_res = artifact_path.resolve(strict=False)
+        ready_res = ready_md_path.resolve(strict=False)
+        if art_res.is_relative_to(ready_res.parent):
+            return True
+        common = Path(os.path.commonpath([str(art_res), str(ready_res)]))
+        sys_tmp = Path(tempfile.gettempdir()).resolve()
+        if common == sys_tmp or not common.is_relative_to(sys_tmp):
+            return False
+        rel_parts = [p.lower() for p in common.relative_to(sys_tmp).parts if p]
+        # Require at least 2 nested levels under OS temp (e.g. basetemp/<test_case>) so
+        # sibling/leaked pytest temp runs never cross-pollinate each other.
+        if len(rel_parts) < 2:
+            return False
+        if rel_parts[-1].startswith(("pytest-of-", "pytest-current")):
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def is_valid_ready_submit_entry(
+    entry: Dict[str, Any],
+    *,
+    ready_md_path: Optional[Union[str, Path]] = None,
+    allow_same_temp_workspace: bool = True,
+) -> Tuple[bool, str]:
+    """
+    Validates that a `READY_TO_CLICK_SUBMIT.md` candidate entry points to real, existing
+    `.md` (and optional `.zip`) artifacts on disk that do not live inside a temp/pytest dir.
+    """
+    if not isinstance(entry, dict):
+        return False, "invalid_entry_type"
+    md_raw = str(entry.get("markdown_path") or entry.get("staged_markdown") or "").strip()
+    if not md_raw or md_raw.startswith("[dry-run]"):
+        return False, "missing_markdown_path"
+    md_p = Path(md_raw)
+    if not md_p.is_file():
+        return False, "missing_markdown_file_on_disk"
+
+    if is_temp_or_pytest_artifact_path(md_p):
+        if not (
+            allow_same_temp_workspace
+            and ready_md_path is not None
+            and _share_isolated_temp_workspace(md_p, Path(ready_md_path))
+        ):
+            return False, "temp_or_pytest_artifact_path"
+
+    zip_raw = str(
+        entry.get("attachment_zip_path")
+        or entry.get("verification_archive")
+        or entry.get("zip_path")
+        or ""
+    ).strip()
+    if zip_raw:
+        zip_p = Path(zip_raw)
+        if not zip_p.is_file():
+            return False, "missing_verification_archive_on_disk"
+        if is_temp_or_pytest_artifact_path(zip_p):
+            if not (
+                allow_same_temp_workspace
+                and ready_md_path is not None
+                and _share_isolated_temp_workspace(zip_p, Path(ready_md_path))
+            ):
+                return False, "temp_or_pytest_archive_path"
+
+    return True, "ok"
+
+
+_READY_MD_STAGED_RX = re.compile(r"(?:Staged\s+Markdown:\s*|draft:\s*)`([^`]+)`", re.IGNORECASE)
+_READY_MD_ZIP_RX = re.compile(r"Verification\s+Archive\s*\(\.zip\):\s*`([^`]+)`", re.IGNORECASE)
+
+
+def prune_stale_ready_to_click_submit_md(
+    ready_md_path: Union[str, Path],
+    *,
+    write: bool = True,
+    allow_same_temp_workspace: bool = True,
+) -> Dict[str, Any]:
+    """
+    Audits an existing `READY_TO_CLICK_SUBMIT.md` and prunes any bullet entry whose staged
+    `.md` or `.zip` artifact lives in a temp/pytest directory or no longer exists on disk.
+    """
+    p = Path(ready_md_path)
+    if not p.is_file():
+        return {
+            "path": str(p),
+            "exists": False,
+            "kept_count": 0,
+            "pruned_count": 0,
+            "pruned_reasons": [],
+            "rewritten": False,
+        }
+
+    raw_text = p.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines()
+    header_lines: List[str] = []
+    blocks: List[List[str]] = []
+    cur_block: Optional[List[str]] = None
+
+    for ln in lines:
+        if ln.startswith("- "):
+            if cur_block is not None:
+                blocks.append(cur_block)
+            cur_block = [ln]
+        elif cur_block is not None and (ln.startswith("  ") or ln.startswith("\t")):
+            cur_block.append(ln)
+        else:
+            if cur_block is not None:
+                blocks.append(cur_block)
+                cur_block = None
+            header_lines.append(ln)
+    if cur_block is not None:
+        blocks.append(cur_block)
+
+    placeholder = "- *(No new QA-verified findings ready to submit in this cycle.)*"
+    kept_blocks: List[List[str]] = []
+    pruned_reasons: List[str] = []
+
+    for blk in blocks:
+        blk_text = "\n".join(blk)
+        if blk[0].strip() == placeholder:
+            continue
+        m_md = _READY_MD_STAGED_RX.search(blk_text)
+        m_zip = _READY_MD_ZIP_RX.search(blk_text)
+        entry_dict: Dict[str, Any] = {
+            "markdown_path": m_md.group(1).strip() if m_md else "",
+            "attachment_zip_path": m_zip.group(1).strip() if m_zip else "",
+        }
+        ok, reason = is_valid_ready_submit_entry(
+            entry_dict,
+            ready_md_path=p,
+            allow_same_temp_workspace=allow_same_temp_workspace,
+        )
+        if ok:
+            kept_blocks.append(blk)
+        else:
+            pruned_reasons.append(reason)
+
+    while header_lines and not header_lines[-1].strip():
+        header_lines.pop()
+    if not header_lines:
+        header_lines = [
+            "# Ready To Review & Click Submit",
+            "",
+            "> Every item below passed PoC/corroboration gating, secret/PHI redaction, and strict QA checks.",
+            "> Final submission is **always manual** — open each link, review, and click **Submit report**.",
+        ]
+
+    out_lines = list(header_lines) + [""]
+    if kept_blocks:
+        for blk in kept_blocks:
+            out_lines.extend(blk)
+    else:
+        out_lines.append(placeholder)
+    new_text = "\n".join(out_lines) + "\n"
+    rewritten = new_text != raw_text
+    if write and rewritten:
+        p.write_text(new_text, encoding="utf-8")
+
+    return {
+        "path": str(p),
+        "exists": True,
+        "kept_count": len(kept_blocks),
+        "pruned_count": len(pruned_reasons),
+        "pruned_reasons": pruned_reasons,
+        "rewritten": rewritten,
+    }
+
+
 def extract_unlocked_programs_and_repos_from_page_data(
     *,
     hunt_url: str,
@@ -706,6 +1093,10 @@ def extract_unlocked_programs_and_repos_from_page_data(
     page_links: Optional[Sequence[str]] = None,
     eligibility_db_path: Optional[Union[str, Path]] = None,
     draft_tracker_db_path: Optional[Union[str, Path]] = None,
+    live_reports: Optional[Sequence[Dict[str, Any]]] = None,
+    live_drafts_verified: bool = False,
+    live_pending_invitations: Optional[Sequence[Dict[str, Any]]] = None,
+    live_pending_invitations_verified: bool = False,
 ) -> Dict[str, Any]:
     """
     Deterministic parser & SQLite WAL persister for authenticated `/browser` hunt captures.
@@ -713,7 +1104,7 @@ def extract_unlocked_programs_and_repos_from_page_data(
     Processes live or snapshot browser captures of:
       1. Authenticated researcher identity + Signal/Impact/Reputation (`/current_user.json`)
       2. Account cooldown probe (`/reports/<id>.json` -> `can_submit_draft?`)
-      3. Inbox open/triaged/draft counts
+      3. Inbox open/triaged/draft counts (plus safe live-draft reconciliation)
       4. Discovered bug bounty programs, Signal eligibility gates, RoE policies, and
          in-scope `github.com/<owner>/<repo>` targets.
 
@@ -723,11 +1114,11 @@ def extract_unlocked_programs_and_repos_from_page_data(
     validated_url = validate_bug_hunt_url(hunt_url)
     platform = _detect_bounty_platform(validated_url)
 
-    # 1. Extract researcher identity & live Signal score
+    # 1. Extract researcher identity, live Signal score & Reputation (never confuse percentile for Signal)
     user_dict = current_user if isinstance(current_user, dict) else {}
     auth_user = str(user_dict.get("username") or user_dict.get("handle") or user_dict.get("name") or "").strip()
     signal_score: Optional[float] = None
-    for sig_key in ("signal", "signal_score", "signal_percentile"):
+    for sig_key in ("signal", "signal_score"):
         raw_sig = user_dict.get(sig_key)
         if raw_sig is not None and not isinstance(raw_sig, bool):
             try:
@@ -735,13 +1126,29 @@ def extract_unlocked_programs_and_repos_from_page_data(
                 break
             except (TypeError, ValueError):
                 pass
+    reputation_score: Optional[float] = None
+    for rep_key in ("reputation", "reputation_score"):
+        raw_rep = user_dict.get(rep_key)
+        if raw_rep is not None and not isinstance(raw_rep, bool):
+            try:
+                reputation_score = float(raw_rep)
+                break
+            except (TypeError, ValueError):
+                pass
 
-    # 2. Parse cooldown probe (`/reports/<id>.json`) & persist into DraftSubmitTrackerDB
+    # 2. Parse cooldown probe (`/reports/<id>.json`) & persist/reconcile into DraftSubmitTrackerDB
     cooldown_outcome: Dict[str, Any] = {}
     cooldown_cleared = False
     cooldown_status = "UNKNOWN"
+    draft_reconciliation: Dict[str, Any] = {"reconciled": False, "reason": "not_run"}
+    tracker_obj = None
+    if draft_tracker_db_path is not None:
+        from engine.draft_submit_checker import DraftSubmitTrackerDB
+
+        tracker_obj = DraftSubmitTrackerDB(draft_tracker_db_path)
+
     if isinstance(probe_report, dict) and probe_report:
-        from engine.draft_submit_checker import DraftSubmitTrackerDB, parse_hackerone_report_json
+        from engine.draft_submit_checker import parse_hackerone_report_json
 
         outcome = parse_hackerone_report_json(int(probe_report_id), probe_report, http_status=200)
         cooldown_outcome = outcome.to_dict()
@@ -755,11 +1162,10 @@ def extract_unlocked_programs_and_repos_from_page_data(
         else:
             cooldown_status = outcome.readiness
 
-        if draft_tracker_db_path is not None:
-            tracker = DraftSubmitTrackerDB(draft_tracker_db_path)
-            tracker.seed_default_queue()
-            tracker.apply_probe_outcome(outcome)
-            tracker.record_check_run(
+        if tracker_obj is not None:
+            tracker_obj.seed_default_queue()
+            tracker_obj.apply_probe_outcome(outcome)
+            tracker_obj.record_check_run(
                 probe_report_id=int(probe_report_id),
                 account_status=cooldown_status,
                 ready_count=1 if cooldown_cleared else 0,
@@ -768,17 +1174,60 @@ def extract_unlocked_programs_and_repos_from_page_data(
                 source="browser_hunt",
             )
 
+    eff_live_drafts_verified = bool(live_drafts_verified) or (
+        isinstance(inbox_counts, dict)
+        and "draft_reports" in inbox_counts
+        and isinstance(inbox_counts.get("draft_reports"), int)
+        and not isinstance(inbox_counts.get("draft_reports"), bool)
+    )
+    if tracker_obj is not None and eff_live_drafts_verified:
+        live_draft_ids = [
+            int(r["id"])
+            for r in (live_reports or ())
+            if isinstance(r, dict)
+            and r.get("id") is not None
+            and (
+                str(r.get("state") or "").strip().lower() == "draft"
+                or str(r.get("substate") or "").strip().lower() == "editing"
+            )
+        ]
+        draft_reconciliation = tracker_obj.reconcile_live_drafts(
+            live_draft_ids,
+            live_reports=list(live_reports) if live_reports is not None else None,
+            live_verified=True,
+            source="hackerone_browser_live",
+        )
+
     # 3. Parse discovered programs, Signal eligibility, RoE, and in-scope repos
     elig_db = None
     if eligibility_db_path is not None:
         from engine.program_eligibility_db import ProgramEligibilityDB
 
         elig_db = ProgramEligibilityDB(db_path=eligibility_db_path)
-        if signal_score is not None:
-            elig_db.update_account_state(
-                signal_established=(signal_score >= 0.0),
+        cur_acct = elig_db.get_account_state()
+        if signal_score is not None or reputation_score is not None:
+            # Never allow a missing/0.0 fallback to overwrite an established non-zero live Signal.
+            sig_est_arg: Optional[bool] = None
+            if signal_score is not None and abs(signal_score) > 1e-9:
+                sig_est_arg = signal_score >= 0.0
+            elif signal_score is not None and not cur_acct.signal_established:
+                sig_est_arg = signal_score >= 0.0
+            updated_acct = elig_db.update_account_state(
+                signal_established=sig_est_arg,
                 signal_score=signal_score,
+                reputation_score=reputation_score,
+                source="hackerone_browser_live",
+                allow_zero_overwrite=False,
+                reevaluate_programs=True,
             )
+            if updated_acct.signal_score is not None:
+                signal_score = updated_acct.signal_score
+            if updated_acct.reputation_score is not None and reputation_score is None:
+                reputation_score = updated_acct.reputation_score
+        elif cur_acct.signal_established and cur_acct.signal_score is not None:
+            signal_score = cur_acct.signal_score
+            if reputation_score is None:
+                reputation_score = cur_acct.reputation_score
 
     unlocked_programs: List[Dict[str, Any]] = []
     blocked_programs: List[Dict[str, Any]] = []
@@ -855,11 +1304,15 @@ def extract_unlocked_programs_and_repos_from_page_data(
         if signal_score is None and sig_modal is not None and sig_modal.get("researcher_signal") is not None:
             signal_score = float(sig_modal["researcher_signal"])
             if elig_db is not None:
-                elig_db.update_account_state(
-                    signal_established=(signal_score >= 0.0),
+                updated_modal_acct = elig_db.update_account_state(
+                    signal_established=(signal_score >= 0.0 if abs(signal_score) > 1e-9 else None),
                     signal_score=signal_score,
                     trial_reports_remaining=(0 if sig_modal.get("no_trial_reports_left") else None),
+                    source="hackerone_signal_modal",
+                    allow_zero_overwrite=False,
                 )
+                if updated_modal_acct.signal_score is not None:
+                    signal_score = updated_modal_acct.signal_score
 
         low_policy = policy_text.lower()
         explicit_signal_blocked = bool(card.get("signal_blocked", False)) or (sig_modal is not None) or (
@@ -966,10 +1419,14 @@ def extract_unlocked_programs_and_repos_from_page_data(
         "platform": platform,
         "authenticated_user": auth_user,
         "signal_score": signal_score,
+        "reputation_score": reputation_score,
         "cooldown_status": cooldown_status,
         "cooldown_cleared": cooldown_cleared,
         "cooldown_probe": cooldown_outcome,
         "inbox_counts": dict(inbox_counts or {}),
+        "draft_reconciliation": draft_reconciliation,
+        "live_pending_invitations": list(live_pending_invitations or []),
+        "live_pending_invitations_verified": bool(live_pending_invitations_verified),
         "unlocked_programs": unlocked_programs,
         "unlocked_programs_count": len(unlocked_programs),
         "blocked_programs": blocked_programs,
@@ -3536,7 +3993,8 @@ class HackerOneApiClient:
 
         try:
             acct_state = eff_db.get_account_state()
-            signal_score = float(getattr(acct_state, "signal_score", 0.0) or 0.0)
+            raw_acct_sig = getattr(acct_state, "signal_score", None)
+            signal_score = float(raw_acct_sig) if raw_acct_sig is not None else 0.0
         except Exception:
             signal_score = 0.0
 
@@ -6537,6 +6995,9 @@ class HackerOneComputerUsePorter:
         probe_report: Dict[str, Any] = {}
         inbox_counts: Dict[str, Any] = {}
         live_reports: List[Dict[str, Any]] = []
+        bugs_fetch_verified = False
+        live_pending_invitations: List[Dict[str, Any]] = []
+        live_pending_invitations_verified = False
         program_cards: List[Dict[str, Any]] = []
         page_links: List[str] = []
         logged_in = False
@@ -6614,19 +7075,19 @@ class HackerOneComputerUsePorter:
                                 }
                             } catch (e) {}
                             try {
+                                const r = await fetch('/current_user.json', {credentials: 'same-origin'});
+                                if (r.ok) {
+                                    const d = await r.json();
+                                    if (d && (d.username || d.id)) return d;
+                                }
+                            } catch (e) {}
+                            try {
                                 const br = await fetch('/bugs.json?subject=user&limit=1', {credentials: 'same-origin'});
                                 if (br.ok) {
                                     const bj = await br.json();
                                     if (bj && typeof bj === 'object' && ('reports' in bj || 'count' in bj)) {
                                         return {username: 'authenticated_hackerone_session'};
                                     }
-                                }
-                            } catch (e) {}
-                            try {
-                                const r = await fetch('/current_user.json', {credentials: 'same-origin'});
-                                if (r.ok) {
-                                    const d = await r.json();
-                                    if (d && (d.username || d.id)) return d;
                                 }
                             } catch (e) {}
                             const hasInbox = !!document.querySelector('a[href="/bugs"], a[href="/inbox"], [data-testid="topbar-inbox"]');
@@ -6797,18 +7258,24 @@ class HackerOneComputerUsePorter:
                     except Exception:
                         probe_report = {}
 
+                    bugs_fetch_verified = False
+                    live_pending_invitations: List[Dict[str, Any]] = []
+                    live_pending_invitations_verified = False
                     try:
-                        bugs_data = api_page.evaluate(
+                        bugs_payload = api_page.evaluate(
                             """async () => {
                                 const all = [];
                                 const seen = new Set();
+                                let okAny = false;
                                 for (const pg of [1, 2]) {
                                     try {
                                         const url = `/bugs.json?subject=user&report_id=0&view=all&substates[]=new&substates[]=triaged&substates[]=needs-more-info&substates[]=editing&substates[]=resolved&substates[]=informative&substates[]=duplicate&substates[]=not-applicable&text_query=&program_states[]=2&program_states[]=3&program_states[]=4&program_states[]=5&sort_type=latest_activity&sort_direction=descending&limit=100&page=${pg}`;
                                         const r = await fetch(url, {credentials: 'same-origin'});
                                         if (!r.ok) break;
                                         const d = await r.json();
-                                        const arr = Array.isArray(d?.reports) ? d.reports : [];
+                                        if (!d || typeof d !== 'object' || !Array.isArray(d.reports)) break;
+                                        okAny = true;
+                                        const arr = d.reports;
                                         for (const item of arr) {
                                             if (item && item.id && !seen.has(item.id)) {
                                                 seen.add(item.id);
@@ -6826,11 +7293,12 @@ class HackerOneComputerUsePorter:
                                         if (arr.length < 100) break;
                                     } catch (e) { break; }
                                 }
-                                return all;
+                                return {ok: okAny, reports: all};
                             }"""
                         )
-                        if isinstance(bugs_data, list):
-                            live_reports = [x for x in bugs_data if isinstance(x, dict)]
+                        if isinstance(bugs_payload, dict) and bugs_payload.get("ok") is True and isinstance(bugs_payload.get("reports"), list):
+                            bugs_fetch_verified = True
+                            live_reports = [x for x in bugs_payload["reports"] if isinstance(x, dict)]
                             inbox_counts = {
                                 "total_visible": len(live_reports),
                                 "draft_reports": sum(
@@ -6851,6 +7319,60 @@ class HackerOneComputerUsePorter:
                     except Exception:
                         inbox_counts = {}
                         live_reports = []
+                        bugs_fetch_verified = False
+
+                    # Read-only authenticated check for live HackerOne pending invitations (`auto_accept_forbidden=True`)
+                    try:
+                        inv_payload = api_page.evaluate(
+                            """async () => {
+                                const csrf = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+                                try {
+                                    const gr = await fetch('/graphql', {
+                                        method: 'POST',
+                                        credentials: 'same-origin',
+                                        headers: {
+                                            'content-type': 'application/json',
+                                            ...(csrf ? {'x-csrf-token': csrf} : {}),
+                                        },
+                                        body: JSON.stringify({
+                                            query: '{ me { pending_program_invitations { total_count edges { node { id token expires_at team { handle name } } } } } }'
+                                        }),
+                                    });
+                                    if (gr.ok) {
+                                        const gj = await gr.json();
+                                        const invConn = gj?.data?.me?.pending_program_invitations;
+                                        if (invConn && typeof invConn === 'object') {
+                                            const edges = Array.isArray(invConn.edges) ? invConn.edges : [];
+                                            const items = edges.map(e => {
+                                                const n = e?.node || {};
+                                                const tok = n.token || '';
+                                                return {
+                                                    source_platform: 'hackerone',
+                                                    program_handle: n.team?.handle || '',
+                                                    program_name: n.team?.name || n.team?.handle || '',
+                                                    token: tok,
+                                                    invitation_url: tok ? `https://hackerone.com/invitations/${tok}` : '',
+                                                    expires_at: n.expires_at || '',
+                                                    status: 'pending_review',
+                                                    nda_local_only: true,
+                                                    auto_accept_forbidden: true,
+                                                };
+                                            });
+                                            return {ok: true, invitations: items};
+                                        }
+                                    }
+                                } catch (e) {}
+                                return {ok: false, invitations: []};
+                            }"""
+                        )
+                        if isinstance(inv_payload, dict) and inv_payload.get("ok") is True and isinstance(inv_payload.get("invitations"), list):
+                            live_pending_invitations_verified = True
+                            live_pending_invitations = [
+                                x for x in inv_payload["invitations"] if isinstance(x, dict)
+                            ]
+                    except Exception:
+                        live_pending_invitations = []
+                        live_pending_invitations_verified = False
 
                 # Phase 3: Discover unlocked programs, scopes, and in-scope GitHub repositories
                 if page is None:
@@ -7002,6 +7524,12 @@ class HackerOneComputerUsePorter:
             page_links=page_links,
             eligibility_db_path=eligibility_db_path,
             draft_tracker_db_path=draft_tracker_db_path,
+            live_reports=live_reports,
+            live_drafts_verified=(bugs_fetch_verified if platform == "hackerone" else False),
+            live_pending_invitations=(live_pending_invitations if platform == "hackerone" else []),
+            live_pending_invitations_verified=(
+                live_pending_invitations_verified if platform == "hackerone" else False
+            ),
         )
         return {
             **base_meta,

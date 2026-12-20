@@ -170,6 +170,12 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
         argv.append("--no-isolate-cycle-process")
     if getattr(ns, "force_qa_rescan", False):
         argv.append("--force-qa-rescan")
+    if getattr(ns, "no_monorepo_diff_first", False):
+        argv.append("--no-monorepo-diff-first")
+    if getattr(ns, "monorepo_full_tree_fallback", False):
+        argv.append("--monorepo-full-tree-fallback")
+    if getattr(ns, "signal_score", None) is not None:
+        argv.extend(["--signal-score", str(float(ns.signal_score))])
 
     explicit_clone = bool(getattr(ns, "clone_unlocked", False)) or any(
         str(c or "").strip() == "__AUTO_UNLOCKED__" for c in (getattr(ns, "clone_specs", None) or [])
@@ -313,6 +319,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--isolate-cycle-process", action="store_true", default=False, help="Spawn each --watch LangGraph cycle inside an isolated subprocess for full OS heap reclamation.")
     p.add_argument("--no-isolate-cycle-process", action="store_true", default=False, help="Run --watch cycles in-process instead of isolated worker subprocesses.")
     p.add_argument("--force-qa-rescan", action="store_true", default=False, help="Bypass SHA-256 unchanged-draft QA cache (`draft_qa_cache.json`) and re-evaluate all legacy drafts.")
+    p.add_argument("--no-monorepo-diff-first", action="store_true", default=False, help="Disable fresh-commit diff+dependency-slice-first prioritization for giant monorepos and scan the full tree immediately.")
+    p.add_argument("--monorepo-full-tree-fallback", action="store_true", default=False, help="After running the Pass 1 diff+dependency-slice scan on a giant monorepo, also run full-tree fallback in the same cycle.")
+    p.add_argument("--signal-score", type=float, default=None, help="Optional explicit HackerOne Signal score override (default: hydrate from ProgramEligibilityDB without 0.0 clobber).")
     p.add_argument("--headless-only", action="store_true", default=False, help="Do not open browser, stage drafts, or launch Chrome; write READY_TO_CLICK_SUBMIT.md only.")
     p.add_argument("--model", default=None, help="Explicit abliterated Ollama model override.")
     p.add_argument("--out", default="out/autonomous_hunt", help="Output directory (default: out/autonomous_hunt).")

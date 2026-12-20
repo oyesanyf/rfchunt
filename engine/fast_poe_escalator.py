@@ -81,6 +81,8 @@ class FastPoEEscalationReport:
     evidence_ladder_checked_count: int = 0
     promoted_rule_ids: List[str] = field(default_factory=list)
     refuted_rule_ids: List[str] = field(default_factory=list)
+    signal_shield_suppressed_fp: int = 0
+    formal_handoff_promoted: int = 0
     elapsed_sec: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1867,6 +1869,7 @@ def escalate_candidates_fast(
     candidates: Sequence[Dict[str, Any]],
     *,
     repo_path: Optional[Union[str, Path]] = None,
+    repo_root: Optional[Union[str, Path]] = None,
     scan_profile: str = "hackerone",
     max_candidates: Optional[int] = None,
     max_workers: int = 1,
@@ -1894,6 +1897,8 @@ def escalate_candidates_fast(
     Zero step/loop timeout when `time_budget_sec=None` (honors explicit positive caller override).
     """
     t0 = time.monotonic()
+    if repo_path is None and repo_root is not None:
+        repo_path = repo_root
     cap: Optional[int] = max(1, int(max_candidates)) if (max_candidates is not None and int(max_candidates) > 0) else None
     budget: Optional[float] = None if time_budget_sec is None else max(2.0, float(time_budget_sec))
     eff_pause_sentinel: Optional[Path] = (
@@ -2147,6 +2152,7 @@ def escalate_candidates_fast(
                                             oracle_id="formal_signal_shield",
                                         )
                                         report.refuted_fp_count += 1
+                                        report.signal_shield_suppressed_fp += 1
                                         report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
                                         break
                                 except ImportError:
@@ -2453,6 +2459,13 @@ def escalate_candidates_fast(
             except Exception as exc:
                 logger.debug("EvidenceVerifiers ladder stage failed: %s", exc)
 
+    report.signal_shield_suppressed_fp = max(
+        int(report.signal_shield_suppressed_fp),
+        sum(1 for c in selected if bool(c.get("formal_signal_shield_refuted"))),
+    )
+    report.formal_handoff_promoted = sum(
+        1 for c in selected if bool(c.get("formal_handoff_proof"))
+    )
     report.unconfirmed_count = max(
         0,
         report.evaluated_count - report.promoted_runtime_count - report.refuted_fp_count,

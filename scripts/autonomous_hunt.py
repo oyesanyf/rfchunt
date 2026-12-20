@@ -70,6 +70,10 @@ from engine.hackerone_porter import (
     DEFAULT_BUG_HUNT_URL,
     HackerOneComputerUsePorter,
     HackerOnePorter,
+    is_temp_or_pytest_artifact_path,
+    is_valid_ready_submit_entry,
+    prune_stale_ready_to_click_submit_md,
+    reconcile_private_invitations,
     validate_bug_hunt_url,
     validate_hackerone_url,
 )
@@ -1598,16 +1602,38 @@ def compute_watchlist_sort_key(
     already_done: bool,
     orig_idx: int,
     env: Mapping[str, str] | None = None,
-) -> tuple[int, int, int, float, int]:
-    """Ranks non-deprioritized fresh targets ahead of policy-deprioritized OSS programs."""
+    repo_slug: str = "",
+    offers_bounties: bool | None = None,
+    is_vdp: bool | None = None,
+    fast_payments: bool = False,
+    is_saturated_monorepo: bool | None = None,
+) -> tuple[int, int, int, int, int, int, float, int]:
+    """
+    Ranks open, fast-paying cash BBPs (`common_codes`, `anthropic`, `crypto`, `vercel`,
+    `coinbase`, `shopify`) and non-deprioritized paid targets ahead of VDP and saturated
+    giant monorepos (`spotify/backstage`, `vercel/vercel`, `cloudflare/workerd`), while
+    preserving policy-weight ordering within the same tier.
+    """
+    from engine.freshness_watcher import compute_target_priority_tiers
     from engine.program_eligibility_db import get_program_policy_weight
 
     weight = get_program_policy_weight(program, env=env)
-    is_dep = 1 if weight < 1.0 else 0
+    sat_rank, vdp_rank, is_dep, cash_tier = compute_target_priority_tiers(
+        program,
+        repo_slug=repo_slug,
+        policy_weight=weight,
+        offers_bounties=offers_bounties,
+        is_vdp=is_vdp,
+        fast_payments=fast_payments,
+        is_saturated_monorepo=is_saturated_monorepo,
+    )
     return (
         1 if in_cooldown else 0,
         1 if already_done else 0,
+        sat_rank,
+        vdp_rank,
         is_dep,
+        cash_tier,
         -(float(fresh_score) * weight),
         orig_idx,
     )
@@ -2065,10 +2091,18 @@ def check_program_eligibility(
         status = str(getattr(rec, "status", "UNLOCKED")).upper()
         if status == "UNLOCKED":
             return True, "unlocked"
-        if status == "BLOCKED_SIGNAL" and signal_score is not None:
+        eff_sig = signal_score
+        if eff_sig is None:
+            try:
+                acct = db.get_account_state()
+                if acct.signal_established and acct.signal_score is not None:
+                    eff_sig = float(acct.signal_score)
+            except Exception:  # noqa: BLE001
+                eff_sig = None
+        if status == "BLOCKED_SIGNAL" and eff_sig is not None:
             req_sig = getattr(rec, "signal_required", None)
-            if req_sig is not None and float(signal_score) >= float(req_sig):
-                return True, f"unlocked_by_live_signal:{float(signal_score):.2f}>={float(req_sig):.2f}"
+            if req_sig is not None and float(eff_sig) >= float(req_sig):
+                return True, f"unlocked_by_live_signal:{float(eff_sig):.2f}>={float(req_sig):.2f}"
         return False, f"blocked_by_eligibility_db:{status}"
     except Exception as exc:  # noqa: BLE001
         return True, f"eligibility_db_unavailable:{exc}"
@@ -2496,8 +2530,13 @@ def _run_stage3_poe_escalation(
         elif _ACTIVE_PAUSE_SENTINEL is not None:
             eff_pause_sentinel = _ACTIVE_PAUSE_SENTINEL
 
+        repo_root_str = str(target_dir.resolve())
+        for cand in candidates:
+            cand.setdefault("repo_path", repo_root_str)
+            cand.setdefault("repo_root", repo_root_str)
+
         poe_kwargs: dict[str, Any] = {
-            "repo_path": str(target_dir),
+            "repo_path": repo_root_str,
             "scan_profile": "hackerone",
             "max_candidates": eff_max_candidates,
             "max_workers": 1,
@@ -2506,14 +2545,17 @@ def _run_stage3_poe_escalation(
         }
         try:
             sig = inspect.signature(escalate_candidates_fast)
-            accepts_pause = (
-                "pause_sentinel" in sig.parameters
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            )
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            accepts_pause = "pause_sentinel" in sig.parameters or has_varkw
             if accepts_pause and eff_pause_sentinel is not None:
                 poe_kwargs["pause_sentinel"] = eff_pause_sentinel
+            if "repo_root" in sig.parameters or has_varkw:
+                poe_kwargs["repo_root"] = repo_root_str
+            if "enable_formal_provers" in sig.parameters or has_varkw:
+                poe_kwargs["enable_formal_provers"] = True
+            if "enable_signal_shield" in sig.parameters or has_varkw:
+                poe_kwargs["enable_signal_shield"] = True
             if formal_roi:
-                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                 for rk in ("formal_roi_profile", "preferred_provers", "skip_heavy_provers"):
                     if rk in formal_roi and (rk in sig.parameters or has_varkw):
                         poe_kwargs[rk] = formal_roi[rk]
@@ -2552,11 +2594,19 @@ def _run_stage3_poe_escalation(
             else:
                 os.environ["RFCHUNT_PAUSE_SENTINEL"] = prev_pause_env
         promoted: list[dict[str, Any]] = []
+        shield_suppressed_cnt = 0
+        handoff_promoted_cnt = 0
         for cand in candidates:
+            if bool(cand.get("formal_signal_shield_refuted")):
+                shield_suppressed_cnt += 1
+            if bool(cand.get("formal_handoff_proof")):
+                handoff_promoted_cnt += 1
             ep = str(cand.get("epistemic_status") or "").strip().upper()
             if ep == "PROVEN_RUNTIME" and bool(cand.get("poc_verified_runtime", False)):
                 rec = dict(cand)
                 rec["poc_verified"] = True
+                rec.setdefault("repo_path", repo_root_str)
+                rec.setdefault("repo_root", repo_root_str)
                 promoted.append(rec)
         if promoted:
             out_file = target_out_dir / "poe_escalated_findings.json"
@@ -2566,6 +2616,15 @@ def _run_stage3_poe_escalation(
                 encoding="utf-8",
             )
         rep_dict = poe_rep.to_dict() if hasattr(poe_rep, "to_dict") else dict(poe_rep)
+        rep_dict["signal_shield_suppressed_fp"] = max(
+            int(rep_dict.get("signal_shield_suppressed_fp") or 0),
+            shield_suppressed_cnt,
+        )
+        rep_dict["formal_handoff_promoted"] = max(
+            int(rep_dict.get("formal_handoff_promoted") or 0),
+            handoff_promoted_cnt,
+        )
+        rep_dict["repo_root"] = repo_root_str
         rep_dict.setdefault("persisted_promoted_count", len(promoted))
         return rep_dict
     except Exception as exc:  # noqa: BLE001
@@ -2905,6 +2964,33 @@ def _extract_scope_hosts_for_har(rec: Any) -> list[str]:
     return hosts
 
 
+def _remap_slice_workspace_paths(
+    ens_out_dir: Path,
+    slice_workspace: Path,
+    real_repo_root: Path,
+) -> None:
+    """
+    Rewrites any absolute `slice_workspace` path references in Stage 3 outputs
+    (`ensemble_report.json`, `results.sarif`) back to `real_repo_root` so downstream
+    PoE escalation, Signal Shield, and QA always reference real repository files.
+    """
+    ws_str = str(slice_workspace.resolve())
+    ws_posix = ws_str.replace("\\", "/")
+    real_str = str(real_repo_root.resolve())
+    real_posix = real_str.replace("\\", "/")
+    for rel_name in ("ensemble_report.json", "results.sarif"):
+        out_p = ens_out_dir / rel_name
+        if not out_p.is_file():
+            continue
+        try:
+            raw = out_p.read_text(encoding="utf-8", errors="replace")
+            updated = raw.replace(ws_str, real_str).replace(ws_posix, real_posix)
+            if updated != raw:
+                out_p.write_text(updated, encoding="utf-8")
+        except OSError:
+            continue
+
+
 def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
     args = ctx["args"]
     out_root: Path = ctx["out_root"]
@@ -2914,6 +3000,43 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
     steps: list[dict[str, Any]] = ctx["steps"]
     targets_to_audit: list[tuple[str, Path]] = ctx["targets_to_audit"]
     target_repo_slug_by_path: dict[str, str] = ctx["target_repo_slug_by_path"]
+
+    # Hydrate established account Signal/Reputation from ProgramEligibilityDB when
+    # `--signal-score` was not explicitly supplied so defaults never clobber live Signal.
+    explicit_sig_arg = getattr(args, "signal_score", None)
+    ctx["signal_score_authoritative"] = bool(
+        explicit_sig_arg is not None and abs(float(explicit_sig_arg)) > 1e-9
+    )
+    persisted_acct_snapshot: dict[str, Any] = {
+        "signal_score": float(explicit_sig_arg) if explicit_sig_arg is not None else None,
+        "signal_established": False,
+        "reputation_score": None,
+    }
+    try:
+        from engine.program_eligibility_db import resolve_eligibility_db_path as _s0_res_elig
+
+        _s0_elig_p = _s0_res_elig(getattr(args, "eligibility_db", None))
+        if _s0_elig_p.is_file():
+            _s0_db = ProgramEligibilityDB(db_path=_s0_elig_p)
+            _s0_acct = _s0_db.get_account_state()
+            persisted_acct_snapshot = {
+                "signal_score": _s0_acct.signal_score,
+                "signal_established": bool(_s0_acct.signal_established),
+                "reputation_score": _s0_acct.reputation_score,
+            }
+            if explicit_sig_arg is None and _s0_acct.signal_score is not None:
+                args.signal_score = float(_s0_acct.signal_score)
+            elif (
+                explicit_sig_arg is not None
+                and abs(float(explicit_sig_arg)) <= 1e-9
+                and _s0_acct.signal_established
+                and _s0_acct.signal_score is not None
+                and abs(float(_s0_acct.signal_score)) > 1e-6
+            ):
+                args.signal_score = float(_s0_acct.signal_score)
+    except Exception:  # noqa: BLE001
+        pass
+    ctx["account_state_snapshot"] = persisted_acct_snapshot
 
     # Stage 0A: Interactive Browser Hunt Session (opens --hunt-url, waits for human login/2FA/CAPTCHA,
     # syncs inbox/cooldown `can_submit_draft?`/Signal, discovers unlocked programs & GitHub repos)
@@ -2976,7 +3099,28 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
         live_sig = browser_hunt_session.get("signal_score")
         if live_sig is not None and not isinstance(live_sig, bool):
             try:
-                args.signal_score = float(live_sig)
+                parsed_live_sig = float(live_sig)
+                prev_sig = getattr(args, "signal_score", None)
+                prev_est = bool((ctx.get("account_state_snapshot") or {}).get("signal_established", False))
+                if not (
+                    abs(parsed_live_sig) <= 1e-9
+                    and prev_est
+                    and prev_sig is not None
+                    and abs(float(prev_sig)) > 1e-6
+                ):
+                    args.signal_score = parsed_live_sig
+                    ctx["signal_score_authoritative"] = True
+                    ctx["account_state_snapshot"]["signal_score"] = parsed_live_sig
+                    if parsed_live_sig >= 0.0:
+                        ctx["account_state_snapshot"]["signal_established"] = True
+            except (TypeError, ValueError):
+                pass
+        live_rep = browser_hunt_session.get("reputation_score")
+        if live_rep is not None and not isinstance(live_rep, bool):
+            try:
+                parsed_live_rep = float(live_rep)
+                if abs(parsed_live_rep) > 1e-9 or ctx["account_state_snapshot"].get("reputation_score") is None:
+                    ctx["account_state_snapshot"]["reputation_score"] = parsed_live_rep
             except (TypeError, ValueError):
                 pass
 
@@ -3299,9 +3443,21 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             dedup_db_obj = ctx.get("dedup_db")
             force_rescan_flag = bool(getattr(args, "force_rescan", False))
             now_dt = datetime.now(UTC)
+            wl_elig_meta: dict[str, Any] = {}
+            try:
+                from engine.program_eligibility_db import resolve_eligibility_db_path as _wl_res_elig
 
-            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, float, int]:
+                _wl_ep = _wl_res_elig(args.eligibility_db)
+                if _wl_ep.is_file():
+                    for _rec in ProgramEligibilityDB(db_path=_wl_ep).list_all():
+                        wl_elig_meta[str(_rec.handle or "").strip().lower()] = _rec
+            except Exception:  # noqa: BLE001
+                wl_elig_meta = {}
+
+            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, int, int, int, float, int]:
                 orig_idx, item = pair
+                prog_raw = str(item.get("program") or "")
+                prog_low = prog_raw.strip().lower()
                 slug = str(item.get("repo") or "").strip()
                 slug_low = slug.lower()
                 in_cd = 0
@@ -3319,7 +3475,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     if cached_dir.is_dir():
                         try:
                             done_flag, _, _, _ = dedup_db_obj.is_target_processed(
-                                str(item.get("program") or "generic"),
+                                prog_raw or "generic",
                                 cached_dir,
                                 repo_slug=slug,
                             )
@@ -3327,13 +3483,18 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                                 already_done = 1
                         except Exception:  # noqa: BLE001
                             already_done = 0
+                rec_meta = wl_elig_meta.get(prog_low)
                 return compute_watchlist_sort_key(
-                    str(item.get("program") or ""),
+                    prog_raw,
                     fresh_scores.get(slug_low, 0.0),
                     in_cooldown=bool(in_cd),
                     already_done=bool(already_done),
                     orig_idx=orig_idx,
                     env=env,
+                    repo_slug=slug,
+                    offers_bounties=(getattr(rec_meta, "offers_bounties", None) if rec_meta is not None else None),
+                    is_vdp=(getattr(rec_meta, "is_vdp", None) if rec_meta is not None else None),
+                    fast_payments=(bool(getattr(rec_meta, "fast_payments", False)) if rec_meta is not None else False),
                 )
 
             wl_items = [it for _, it in sorted(enumerate(wl_items), key=_wl_sort_key)]
@@ -3467,7 +3628,22 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             except (ImportError, OSError, ValueError):
                 rl_demoted_programs = set()
 
-            discovered_local: list[tuple[int, str, Path]] = []
+            from engine.freshness_watcher import compute_target_priority_tiers
+            from engine.program_eligibility_db import (
+                get_program_policy_weight as _loc_policy_w,
+                resolve_eligibility_db_path as _loc_res_elig,
+            )
+
+            loc_elig_meta: dict[str, Any] = {}
+            try:
+                _loc_ep = _loc_res_elig(args.eligibility_db)
+                if _loc_ep.is_file():
+                    for _rec in ProgramEligibilityDB(db_path=_loc_ep).list_all():
+                        loc_elig_meta[str(_rec.handle or "").strip().lower()] = _rec
+            except Exception:  # noqa: BLE001
+                loc_elig_meta = {}
+
+            discovered_local: list[tuple[tuple[int, int, int, int, int], str, Path]] = []
             for prog_dir in sorted(cand_tdir.iterdir()):
                 if not prog_dir.is_dir() or prog_dir.name.startswith("."):
                     continue
@@ -3482,13 +3658,31 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 )
                 if not eligible:
                     continue
-                priority = 1 if prog_name in rl_demoted_programs else 0
+                rl_dem = 1 if prog_name in rl_demoted_programs else 0
+                rec_m = loc_elig_meta.get(prog_name)
+                pw = _loc_policy_w(prog_name, env=env)
                 if (prog_dir / ".git").exists():
-                    discovered_local.append((priority, prog_name, prog_dir.resolve()))
+                    tiers = compute_target_priority_tiers(
+                        prog_name,
+                        repo_slug=prog_dir.name.replace("__", "/"),
+                        policy_weight=pw,
+                        offers_bounties=(getattr(rec_m, "offers_bounties", None) if rec_m is not None else None),
+                        is_vdp=(getattr(rec_m, "is_vdp", None) if rec_m is not None else None),
+                        fast_payments=(bool(getattr(rec_m, "fast_payments", False)) if rec_m is not None else False),
+                    )
+                    discovered_local.append(((rl_dem, *tiers), prog_name, prog_dir.resolve()))
                 else:
                     for sub_repo in sorted(prog_dir.iterdir()):
                         if sub_repo.is_dir() and not sub_repo.name.startswith(".") and (sub_repo / ".git").exists():
-                            discovered_local.append((priority, prog_name, sub_repo.resolve()))
+                            tiers = compute_target_priority_tiers(
+                                prog_name,
+                                repo_slug=f"{prog_name}/{sub_repo.name}",
+                                policy_weight=pw,
+                                offers_bounties=(getattr(rec_m, "offers_bounties", None) if rec_m is not None else None),
+                                is_vdp=(getattr(rec_m, "is_vdp", None) if rec_m is not None else None),
+                                fast_payments=(bool(getattr(rec_m, "fast_payments", False)) if rec_m is not None else False),
+                            )
+                            discovered_local.append(((rl_dem, *tiers), prog_name, sub_repo.resolve()))
 
             discovered_local.sort(key=lambda item: (item[0], item[1], item[2].name.lower()))
             local_budget = max(1, int(args.max_repos))
@@ -3601,6 +3795,11 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         target_dir: Path,
         repo_slug_hint: str,
     ) -> dict[str, Any]:
+        from engine.freshness_watcher import (
+            build_diff_dependency_slice,
+            materialize_diff_slice_workspace,
+        )
+
         t_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{idx}_{prog}_{target_dir.name}")[:64]
         t_out = cycle_dir / t_slug
         target_bb = blackboard_db if getattr(args, "blackboard_db", None) else str(t_out / "blackboard.sqlite3")
@@ -3625,22 +3824,76 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             except (OSError, ValueError):
                 continue
 
+        diff_slice = build_diff_dependency_slice(
+            target_dir_resolved,
+            target_changed_files,
+            repo_slug=slug_low,
+            max_hops=1,
+            collect_git_if_empty=(not args.dry_run and not args.embedded),
+        )
+        effective_changed_files = list(diff_slice.get("changed_files") or target_changed_files)
+        priority_files = list(diff_slice.get("priority_files") or effective_changed_files)
+        is_giant_monorepo = bool(diff_slice.get("is_giant_monorepo", False))
+        use_monorepo_diff_first = (
+            bool(diff_slice.get("diff_scope_recommended", False))
+            and not bool(getattr(args, "no_monorepo_diff_first", False))
+            and not args.embedded
+        )
+
         changed_files_path: Path | None = None
-        if target_changed_files and not args.dry_run:
+        if priority_files and not args.dry_run:
             changed_files_path = t_out / "fresh_changed_files.json"
             changed_files_path.parent.mkdir(parents=True, exist_ok=True)
             changed_files_path.write_text(
-                json.dumps({"repo": slug_low, "changed_files": target_changed_files}, indent=2),
+                json.dumps(
+                    {
+                        "repo": slug_low,
+                        "changed_files": effective_changed_files,
+                        "dependency_files": list(diff_slice.get("dependency_files") or []),
+                        "sibling_files": list(diff_slice.get("sibling_files") or []),
+                        "priority_files": priority_files,
+                        "is_giant_monorepo": is_giant_monorepo,
+                        "diff_scope_first": use_monorepo_diff_first,
+                    },
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
+
+        diff_slice_workspace: Path | None = None
+        slice_mat_meta: dict[str, Any] = {}
+        if use_monorepo_diff_first and priority_files and not args.dry_run:
+            cand_ws = t_out / "diff_slice_workspace"
+            slice_mat_meta = materialize_diff_slice_workspace(target_dir_resolved, priority_files, cand_ws)
+            if int(slice_mat_meta.get("files_copied") or 0) > 0:
+                diff_slice_workspace = cand_ws
+            else:
+                use_monorepo_diff_first = False
+
+        monorepo_diff_scope: dict[str, Any] = {
+            "is_giant_monorepo": is_giant_monorepo,
+            "mode": (
+                "diff_slice_first"
+                if use_monorepo_diff_first
+                else ("full_tree_fallback_no_fresh_diff" if is_giant_monorepo else "standard_full_tree")
+            ),
+            "changed_files_count": len(effective_changed_files),
+            "dependency_files_count": len(diff_slice.get("dependency_files") or []),
+            "sibling_files_count": len(diff_slice.get("sibling_files") or []),
+            "priority_files_count": len(priority_files),
+            "full_tree_fallback_executed": (not use_monorepo_diff_first) and (not bool(args.dry_run)),
+        }
 
         return {
             "t_slug": t_slug,
             "t_out": t_out,
             "target_bb": target_bb,
             "ooda_should_resume": ooda_should_resume,
-            "target_changed_files": target_changed_files,
+            "target_changed_files": effective_changed_files,
+            "priority_files": priority_files,
             "changed_files_path": changed_files_path,
+            "diff_slice_workspace": diff_slice_workspace,
+            "monorepo_diff_scope": monorepo_diff_scope,
         }
 
     def _audit_single_target(
@@ -3717,6 +3970,21 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         ooda_should_resume = prep["ooda_should_resume"]
         target_changed_files = prep["target_changed_files"]
         changed_files_path = prep["changed_files_path"]
+        diff_slice_workspace: Path | None = prep.get("diff_slice_workspace")
+        monorepo_diff_scope: dict[str, Any] = dict(
+            prep.get("monorepo_diff_scope")
+            or {
+                "is_giant_monorepo": False,
+                "mode": "standard_full_tree",
+                "changed_files_count": len(target_changed_files),
+                "dependency_files_count": 0,
+                "sibling_files_count": 0,
+                "priority_files_count": len(target_changed_files),
+                "full_tree_fallback_executed": True,
+            }
+        )
+        eff_sig_cli = getattr(args, "signal_score", None)
+        eff_sig_str = str(float(eff_sig_cli) if eff_sig_cli is not None else 0.0)
 
         # Stage 2: Fast 3-Stage OODA Funnel (Loop 3 + Loop 4 Auto-PoC Gate)
         ooda_timeout_sec, ooda_max_dur_sec = compute_stage2_fast_ooda_timeout(
@@ -3736,7 +4004,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "--blackboard-db",
             target_bb,
             "--signal-score",
-            str(args.signal_score),
+            eff_sig_str,
             "--max-duration",
             str(ooda_max_dur_sec),
             "--out",
@@ -3770,6 +4038,8 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         local_steps.append(ooda_res)
 
         # Stage 3: Exhaustive Multi-Engine Violation & Security Audit (`--all --ensemble` + SARIF)
+        # For giant monorepos with fresh commits, scans recently changed files + their dependency
+        # slice FIRST (all tools/provers enabled, zero timeouts/skips) before optional full-tree fallback.
         ens_res: dict[str, Any] | None = None
         if not args.skip_ensemble:
             ens_out_dir = t_out / "ensemble_audit"
@@ -3782,12 +4052,17 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 embedded=bool(args.embedded),
                 env=env,
             )
+            ens_scan_target = (
+                diff_slice_workspace
+                if (diff_slice_workspace is not None and diff_slice_workspace.is_dir())
+                else target_dir
+            )
             ens_cmd = [
                 sys.executable,
                 str(RFCHUNT_ROOT / "rfc_hunt_swarm.py"),
                 "ensemble-audit",
                 "--target",
-                str(target_dir),
+                str(ens_scan_target),
                 "--program",
                 prog,
                 "--all",
@@ -3809,6 +4084,8 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 str(ens_max_dur_sec),
                 "--json",
             ]
+            if changed_files_path is not None and not args.dry_run:
+                ens_cmd.extend(["--changed-files-file", str(changed_files_path)])
             if args.cpu_workers:
                 ens_cmd.extend(["--cpu-workers", str(args.cpu_workers)])
             if args.embedded:
@@ -3917,9 +4194,31 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 ens_res["retry_history"] = ens_retry_history
             local_steps.append(ens_res)
 
+            if diff_slice_workspace is not None and not args.dry_run:
+                _remap_slice_workspace_paths(ens_out_dir, diff_slice_workspace, target_dir)
+                shutil.rmtree(diff_slice_workspace, ignore_errors=True)
+                if bool(getattr(args, "monorepo_full_tree_fallback", False)):
+                    fallback_cmd = [
+                        str(target_dir) if tok == str(diff_slice_workspace) else tok
+                        for tok in ens_cmd
+                    ]
+                    fb_res = run_step(
+                        f"stage3_ensemble_audit_full_tree_fallback:{t_slug}",
+                        fallback_cmd,
+                        cwd=RFCHUNT_ROOT,
+                        env=env,
+                        timeout_sec=(float(ens_timeout_sec) if ens_timeout_sec is not None else None),
+                        dry_run=args.dry_run,
+                    )
+                    local_steps.append(fb_res)
+                    monorepo_diff_scope["full_tree_fallback_executed"] = True
+                    monorepo_diff_scope["mode"] = "diff_slice_then_full_tree"
+
+        real_repo_root_str = str(target_dir.resolve())
         t_res: dict[str, Any] = {
             "program": prog,
             "target": str(target_dir),
+            "repo_root": real_repo_root_str,
             "eligibility": elig_reason,
             "fast_ooda_status": ooda_res["status"],
             "ensemble_audit_status": ens_res["status"] if ens_res else "skipped",
@@ -3929,9 +4228,11 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             "formal_roi_score": roi_meta["formal_roi_score"],
             "preferred_provers": list(roi_meta["preferred_provers"]),
             "skip_heavy_provers": bool(roi_meta["skip_heavy_provers"]),
+            "monorepo_diff_scope": monorepo_diff_scope,
             "signal_shield_suppressed_fp": 0,
             "formal_handoff_promoted": 0,
             "formal_diff_fuzzer_discrepancies": 0,
+            "formal_diff_fuzzer_patch_delta_certified": 0,
         }
 
         # Stage 3.25: Fast Behavioral + Multi-Prover PoE Escalation (offline-safe, non-destructive, unbounded)
@@ -3940,7 +4241,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         if not args.dry_run and not args.embedded and not bool(getattr(args, "no_poe_escalation", False)):
             poe_esc = _run_stage3_poe_escalation(
                 t_out,
-                target_dir=target_dir,
+                target_dir=target_dir.resolve(),
                 env=env,
                 fresh_changed_files=target_changed_files,
                 pause_sentinel=(ctx.get("pause_sentinel") or (out_root / ".pause_scheduled_hunt")),
@@ -3952,7 +4253,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 poe_esc.get("formal_handoff_promoted") or poe_esc.get("handoff_promoted_count") or 0
             )
 
-        # Stage 3.3: Formal-Spec Differential Fuzzer (offline-only, zero-timeout, non-fatal)
+        # Stage 3.3: Formal-Spec Differential Fuzzer (offline-only, zero-timeout, PatchDelta certified)
         # Replays formal-spec rejected inputs against local parsers/verifiers and emits
         # PROVEN_RUNTIME discrepancies for Stage 3.5 drafting when found.
         if not args.dry_run and not args.embedded and target_dir.exists():
@@ -3960,27 +4261,47 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 from engine.formal_diff_fuzzer import run_formal_diff_fuzzer
 
                 diff_rep = run_formal_diff_fuzzer(
-                    target_dir,
+                    target_dir.resolve(),
                     suite="all",
-                    verify_patch_delta=False,
+                    verify_patch_delta=True,
                     authorized=False,
-                    allowed_root=str(target_dir),
+                    allowed_root=real_repo_root_str,
                     timeout=None,
                 )
-                diff_findings = [d.to_finding() for d in diff_rep.discrepancies]
+                diff_findings = []
+                for disc in diff_rep.discrepancies:
+                    df = disc.to_finding()
+                    df.setdefault("repo_path", real_repo_root_str)
+                    df.setdefault("repo_root", real_repo_root_str)
+                    diff_findings.append(df)
+                pd_certified_cnt = sum(
+                    1
+                    for disc in diff_rep.discrepancies
+                    if bool(getattr(disc, "patch_delta_certified", False))
+                )
                 t_res["formal_diff_fuzzer"] = {
                     "status": diff_rep.status,
+                    "repo_root": real_repo_root_str,
+                    "suite": "all",
+                    "verify_patch_delta": True,
                     "cases_executed": int(diff_rep.cases_executed),
                     "discrepancies_count": len(diff_findings),
+                    "patch_delta_certified_count": pd_certified_cnt,
                 }
                 t_res["formal_diff_fuzzer_discrepancies"] = len(diff_findings)
+                t_res["formal_diff_fuzzer_patch_delta_certified"] = pd_certified_cnt
                 if diff_findings:
                     (t_out / "formal_diff_fuzzer_findings.json").write_text(
                         json.dumps({"findings": diff_findings, "report": diff_rep.to_dict()}, indent=2, default=str),
                         encoding="utf-8",
                     )
             except Exception as exc:  # noqa: BLE001
-                t_res["formal_diff_fuzzer"] = {"status": f"warning:{str(exc)[:200]}", "discrepancies_count": 0}
+                t_res["formal_diff_fuzzer"] = {
+                    "status": f"warning:{str(exc)[:200]}",
+                    "repo_root": real_repo_root_str,
+                    "discrepancies_count": 0,
+                    "patch_delta_certified_count": 0,
+                }
 
         # Stage 3.5: Auto-Port verified findings into QA-checked, secret/PHI-redacted HackerOne drafts
         # Uses shared persistent `submission_ledger.json` + SQLite `HuntDedupDB` to prevent duplicate drafts!
@@ -3989,6 +4310,10 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
         duplicates_skipped_in_port = 0
         if not args.dry_run:
             verified_findings = extract_verified_findings_from_cycle(t_out)
+            for vf in verified_findings:
+                if isinstance(vf, dict):
+                    vf.setdefault("repo_path", real_repo_root_str)
+                    vf.setdefault("repo_root", real_repo_root_str)
             verified_count = len(verified_findings)
             handoff_vf_count = sum(
                 1
@@ -4011,7 +4336,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     use_browser=False,
                     submit_api=False,
                     dry_run=False,
-                    repo_path=target_dir,
+                    repo_path=target_dir.resolve(),
                     enforce_eligibility=(not args.allow_blocked and prog != "generic"),
                 )
                 ported_count = int(port_res.get("eligible_drafts_count") or 0)
@@ -4024,7 +4349,12 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                     if isinstance(rj, dict) and "duplicate" in str(rj.get("reason") or "").lower()
                 )
                 t_res["ported_drafts_count"] = ported_count
-                t_res["ported_drafts"] = list(port_res.get("drafts") or [])
+                ported_list = list(port_res.get("drafts") or [])
+                for pd_item in ported_list:
+                    if isinstance(pd_item, dict):
+                        pd_item.setdefault("repo_path", real_repo_root_str)
+                        pd_item.setdefault("repo_root", real_repo_root_str)
+                t_res["ported_drafts"] = ported_list
                 t_res["duplicates_skipped"] = duplicates_skipped_in_port
 
             # Stage 3.6: Tier-1 Local Candidate Triage Drafts (strictly local, zero HackerOne API / Signal risk)
@@ -4736,13 +5066,20 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
         else [cycle_dir, RFCHUNT_ROOT / "reports" / "hackerone"]
     )
     program_by_draft_path: dict[str, str] = {}
+    repo_root_by_draft_path: dict[str, str] = {}
     for tr in per_target_results:
         prog_h = str(tr.get("program") or "").strip()
+        tr_repo_root = str(tr.get("repo_root") or tr.get("target") or "").strip()
         for d_item in tr.get("ported_drafts") or []:
             if isinstance(d_item, dict):
                 mp = str(d_item.get("markdown_path") or "").strip()
-                if mp and not mp.startswith("[dry-run]") and prog_h:
-                    program_by_draft_path[str(Path(mp).resolve())] = prog_h
+                if mp and not mp.startswith("[dry-run]"):
+                    resolved_mp = str(Path(mp).resolve())
+                    if prog_h:
+                        program_by_draft_path[resolved_mp] = prog_h
+                    eff_rr = str(d_item.get("repo_root") or d_item.get("repo_path") or tr_repo_root).strip()
+                    if eff_rr:
+                        repo_root_by_draft_path[resolved_mp] = eff_rr
 
     seen_md: set[Path] = set()
     qa_status_by_path: dict[str, str] = {}
@@ -4834,16 +5171,18 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                     qa_cmd.append("--no-verify-sources")
                 t_qa = time.monotonic()
                 try:
+                    qa_snap: dict[str, Any] = {
+                        "id": md_idx + 1,
+                        "title": md_path.stem,
+                        "team_handle": eff_prog,
+                        "state": "Draft",
+                        "vulnerability_information": md_text,
+                    }
+                    draft_rr = repo_root_by_draft_path.get(resolved_md_str, "")
+                    if draft_rr:
+                        qa_snap["repo_root"] = draft_rr
                     qa_summary_res = qa_checker.audit_snapshots(
-                        [
-                            {
-                                "id": md_idx + 1,
-                                "title": md_path.stem,
-                                "team_handle": eff_prog,
-                                "state": "Draft",
-                                "vulnerability_information": md_text,
-                            }
-                        ],
+                        [qa_snap],
                         verify_sources=not bool(args.embedded),
                         out_md=str(cycle_dir / "cycle_qa_audit.md"),
                         out_edit_queue=str(cycle_dir / "cycle_qa_edit_queue.json"),
@@ -4935,11 +5274,22 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
         )
         from engine.signal_optimizer import SignalOptimizer
 
-        elig_p = resolve_eligibility_db_path()
+        elig_p = resolve_eligibility_db_path(getattr(args, "eligibility_db", None))
         elig_db_live = ProgramEligibilityDB(db_path=elig_p) if (elig_p.is_file() or not args.dry_run) else None
         raw_sig_arg = getattr(args, "signal_score", None)
-        if elig_db_live is not None and raw_sig_arg is not None and not args.dry_run:
-            elig_db_live.update_account_state(signal_score=float(raw_sig_arg), source="autonomous_hunt")
+        sig_is_auth = bool(ctx.get("signal_score_authoritative", False))
+        if (
+            elig_db_live is not None
+            and raw_sig_arg is not None
+            and not args.dry_run
+            and (sig_is_auth or abs(float(raw_sig_arg)) > 1e-9)
+        ):
+            elig_db_live.update_account_state(
+                signal_score=float(raw_sig_arg),
+                source="autonomous_hunt",
+                allow_zero_overwrite=False,
+                reevaluate_programs=True,
+            )
         rl_state_live = load_gmail_h1_rl_state()
         acct_sig_live = SignalOptimizer.build_account_state_from_sources(
             signal_score=float(raw_sig_arg) if raw_sig_arg is not None else None,
@@ -5180,9 +5530,10 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                             )
             from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 
+            eff_repo_p = d_item.get("repo_path") or d_item.get("repo_root") or repo_root_by_draft_path.get(resolved_md) or None
             r3_ready_chk = evaluate_taint_and_runtime_poc_gate(
                 d_item,
-                repo_path=d_item.get("repo_path") or None,
+                repo_path=eff_repo_p,
                 file_path=str(d_item.get("file_path") or ""),
                 line_number=int(d_item.get("line_number") or 0),
                 poc_transcript=str(d_item.get("poc_transcript") or ""),
@@ -5191,6 +5542,16 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
                 entry["stage_status"] = str(r3_ready_chk["rejection_code"])
                 entry["blocked_reason"] = str(r3_ready_chk["reason"])
                 continue
+            if not args.dry_run:
+                art_ok, art_reason = is_valid_ready_submit_entry(
+                    entry,
+                    ready_md_path=out_root / "READY_TO_CLICK_SUBMIT.md",
+                    allow_same_temp_workspace=True,
+                )
+                if not art_ok:
+                    entry["stage_status"] = f"blocked_invalid_artifact:{art_reason}"
+                    entry["blocked_reason"] = art_reason
+                    continue
             ready_to_click_submit.append(entry)
 
     # Stage 5C.2: Quant Economics (Bellman/Kelly Signal-Barrier Control + Dual-Track Brief)
@@ -5210,7 +5571,15 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
         q_elig_p = _q_resolve_elig_path(getattr(args, "eligibility_db", None))
         q_elig_db = _QEligDB(db_path=q_elig_p) if (q_elig_p.is_file() or not args.dry_run) else None
         q_rl_state = _q_load_rl()
-        q_sig_val = float(getattr(args, "signal_score", 0.0) or 0.0)
+        _q_raw_sig = getattr(args, "signal_score", None)
+        if _q_raw_sig is None and q_elig_db is not None:
+            try:
+                _q_acct = q_elig_db.get_account_state()
+                if _q_acct.signal_score is not None:
+                    _q_raw_sig = float(_q_acct.signal_score)
+            except Exception:  # noqa: BLE001
+                _q_raw_sig = None
+        q_sig_val = float(_q_raw_sig) if _q_raw_sig is not None else 0.0
         q_stats_all = q_rl_state.get("program_stats") if isinstance(q_rl_state.get("program_stats"), dict) else {}
         q_priv_handles = [
             str(inv.get("program_handle") or "").strip().lower()
@@ -5424,9 +5793,9 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         except Exception as exc:  # noqa: BLE001
             local_leads_summary["error"] = str(exc)[:200]
 
-    all_priv_invites_for_summary = list(email_sync_summary.get("private_invitations") or [])
+    all_priv_invites_raw = list(email_sync_summary.get("private_invitations") or [])
     if (
-        not all_priv_invites_for_summary
+        not all_priv_invites_raw
         and str(email_sync_summary.get("status") or "") == "skipped"
         and (out_root / "private_invitations_inbox.json").is_file()
     ):
@@ -5435,11 +5804,35 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
                 (out_root / "private_invitations_inbox.json").read_text(encoding="utf-8", errors="replace")
             )
             if isinstance(_existing_inbox, dict) and isinstance(_existing_inbox.get("private_invitations"), list):
-                all_priv_invites_for_summary = [
+                all_priv_invites_raw = [
                     x for x in _existing_inbox["private_invitations"] if isinstance(x, dict)
                 ]
         except (OSError, json.JSONDecodeError, ValueError):
             pass
+
+    live_inv_verified = bool(browser_hunt_session.get("live_pending_invitations_verified", False))
+    live_inv_list = (
+        list(browser_hunt_session.get("live_pending_invitations") or [])
+        if live_inv_verified
+        else None
+    )
+    invite_reconcile = reconcile_private_invitations(
+        all_priv_invites_raw,
+        live_pending_invites=live_inv_list,
+        live_verified=live_inv_verified,
+    )
+    all_priv_invites_for_summary = list(invite_reconcile["private_invitations"])
+    active_invite_keys = {
+        str(inv.get("invitation_url") or inv.get("message_id") or inv.get("program_handle") or "").strip().lower()
+        for inv in all_priv_invites_for_summary
+    }
+    new_priv_invites_reconciled = [
+        inv
+        for inv in (email_sync_summary.get("new_private_invitations") or [])
+        if isinstance(inv, dict)
+        and str(inv.get("invitation_url") or inv.get("message_id") or inv.get("program_handle") or "").strip().lower()
+        in active_invite_keys
+    ]
     expiring_priv_invites = _find_expiring_private_invites(all_priv_invites_for_summary, within_days=7)
 
     signal_shield_suppressed_fp_total = sum(
@@ -5461,6 +5854,40 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         for tr in per_target_results
         if isinstance(tr, Mapping)
     )
+    formal_diff_fuzzer_discrepancies_total = sum(
+        int(
+            tr.get("formal_diff_fuzzer_discrepancies")
+            or (tr.get("formal_diff_fuzzer") or {}).get("discrepancies_count")
+            or 0
+        )
+        for tr in per_target_results
+        if isinstance(tr, Mapping)
+    )
+    formal_diff_fuzzer_patch_delta_total = sum(
+        int(
+            tr.get("formal_diff_fuzzer_patch_delta_certified")
+            or (tr.get("formal_diff_fuzzer") or {}).get("patch_delta_certified_count")
+            or 0
+        )
+        for tr in per_target_results
+        if isinstance(tr, Mapping)
+    )
+
+    ready_md_target_path = out_root / "READY_TO_CLICK_SUBMIT.md"
+    if not args.dry_run:
+        ready_to_click_submit = [
+            item
+            for item in ready_to_click_submit
+            if is_valid_ready_submit_entry(
+                item,
+                ready_md_path=ready_md_target_path,
+                allow_same_temp_workspace=True,
+            )[0]
+        ]
+
+    acct_state_out = dict(ctx.get("account_state_snapshot") or {})
+    if getattr(args, "signal_score", None) is not None and acct_state_out.get("signal_score") is None:
+        acct_state_out["signal_score"] = float(args.signal_score)
 
     summary: dict[str, Any] = {
         "schema": "rfchunt.autonomous_hunt_cycle.v1",
@@ -5468,8 +5895,11 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         "started_utc": cycle_started,
         "finished_utc": utc_now_iso(),
         "dry_run": bool(args.dry_run),
+        "account_state": acct_state_out,
         "signal_shield_suppressed_fp": signal_shield_suppressed_fp_total,
         "formal_handoff_promoted": formal_handoff_promoted_total,
+        "formal_diff_fuzzer_discrepancies": formal_diff_fuzzer_discrepancies_total,
+        "formal_diff_fuzzer_patch_delta_certified": formal_diff_fuzzer_patch_delta_total,
         "queued_targets": list(ctx.get("queued_targets") or []),
         "langgraph": {
             "engine": str(state.get("graph_engine") or "langgraph"),
@@ -5484,6 +5914,7 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         "swarm_enabled": swarm_enabled,
         "swarm_workers": eff_swarm_workers,
         "auto_submit_forbidden": True,
+        "auto_accept_forbidden": True,
         "captcha_bypass_forbidden": True,
         "anti_junk_guard_enabled": True,
         "modelfusion_endpoint": mf_endpoint,
@@ -5526,10 +5957,13 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
             "read_only": True,
             "events_parsed": int(email_sync_summary.get("events_parsed", 0) or 0),
             "new_events_ingested": int(email_sync_summary.get("new_events_ingested", 0) or 0),
-            "private_invitations_count": int(email_sync_summary.get("private_invitations_count", 0) or 0),
-            "new_private_invitations_count": int(email_sync_summary.get("new_private_invitations_count", 0) or 0),
-            "new_private_invitations": list(email_sync_summary.get("new_private_invitations") or []),
-            "private_invitations": list(email_sync_summary.get("private_invitations") or []),
+            "private_invitations_count": len(all_priv_invites_for_summary),
+            "new_private_invitations_count": len(new_priv_invites_reconciled),
+            "new_private_invitations": new_priv_invites_reconciled,
+            "private_invitations": all_priv_invites_for_summary,
+            "live_reconciled": bool(invite_reconcile["live_reconciled"]),
+            "reconciled_absent_count": int(invite_reconcile["reconciled_absent_count"]),
+            "expired_pruned_count": int(invite_reconcile["expired_pruned_count"]),
             "expiring_soon_count": len(expiring_priv_invites),
             "expiring_soon_invites": expiring_priv_invites,
         },
@@ -5577,7 +6011,7 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         (out_root / "latest_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
         all_priv_invites = list(all_priv_invites_for_summary)
-        new_priv_invites = list(email_sync_summary.get("new_private_invitations") or [])
+        new_priv_invites = list(new_priv_invites_reconciled)
         (out_root / "private_invitations_inbox.json").write_text(
             json.dumps(
                 {
@@ -5585,6 +6019,9 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
                     "cycle_number": cycle_num,
                     "nda_local_only": True,
                     "auto_accept_forbidden": True,
+                    "live_reconciled": bool(invite_reconcile["live_reconciled"]),
+                    "reconciled_absent_count": int(invite_reconcile["reconciled_absent_count"]),
+                    "expired_pruned_count": int(invite_reconcile["expired_pruned_count"]),
                     "new_count": len(new_priv_invites),
                     "total_count": len(all_priv_invites),
                     "new_private_invitations": new_priv_invites,
@@ -5765,6 +6202,8 @@ def _stage_reclaim_and_defer(ctx: dict[str, Any], state: dict[str, Any]) -> dict
         "dry_run": bool(args.dry_run),
         "signal_shield_suppressed_fp": signal_shield_suppressed_fp_total,
         "formal_handoff_promoted": formal_handoff_promoted_total,
+        "formal_diff_fuzzer_discrepancies": 0,
+        "formal_diff_fuzzer_patch_delta_certified": 0,
         "queued_targets": list(ctx.get("queued_targets") or []),
         "deferred_memory_pressure": True,
         "pressure_reason": str(state.get("pressure_reason") or "critical_ram_pressure"),
@@ -5777,6 +6216,7 @@ def _stage_reclaim_and_defer(ctx: dict[str, Any], state: dict[str, Any]) -> dict
         "browser_used": False,
         "browser_hunt_enabled": False,
         "auto_submit_forbidden": True,
+        "auto_accept_forbidden": True,
         "captcha_bypass_forbidden": True,
         "anti_junk_guard_enabled": True,
         "modelfusion_reachable": False,
@@ -6108,7 +6548,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mark-seen", action="store_true", default=False, help="Mark polled commit SHAs as seen in SQLite.")
     p.add_argument("--quorum", type=int, default=2, help="Minimum corroborating engines for ensemble-audit (default: 2).")
     p.add_argument("--cpu-workers", type=int, default=None, help="Bounded ProcessPoolExecutor worker count (2..8).")
-    p.add_argument("--signal-score", type=float, default=0.0, help="Current HackerOne Signal score for two-lane scheduling.")
+    p.add_argument(
+        "--signal-score",
+        type=float,
+        default=None,
+        help="Optional explicit HackerOne Signal score override (default: hydrate established live Signal from ProgramEligibilityDB without 0.0 clobber).",
+    )
+    p.add_argument(
+        "--no-monorepo-diff-first",
+        action="store_true",
+        default=False,
+        help="Disable fresh-commit diff+dependency-slice-first prioritization for giant monorepos and scan the full tree immediately.",
+    )
+    p.add_argument(
+        "--monorepo-full-tree-fallback",
+        action="store_true",
+        default=False,
+        help="After running the Pass 1 diff+dependency-slice scan on a giant monorepo, also run full-tree fallback in the same cycle (always automatic when diff slice is empty).",
+    )
     p.add_argument("--eligibility-db", default=None, help="Optional ProgramEligibilityDB SQLite path.")
     p.add_argument("--sync-public-directory", action="store_true", default=False, help="Sync public HackerOne Directory (sorted newest-first) before ML ranking.")
     p.add_argument("--from-eligibility-db", action="store_true", default=False, help="Derive freshness-watch & clone targets dynamically from UNLOCKED programs in ProgramEligibilityDB.")

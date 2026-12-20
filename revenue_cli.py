@@ -279,6 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ens.add_argument("--gha-only", dest="gha_only", action="store_true", default=False, help="Run only GitHub Actions engines (zizmor, actionlint, gha_agent, gha_llm).")
     p_ens.add_argument("--no-external-scanners", dest="no_external_scanners", action="store_true", default=False, help="Skip external scanner binaries (e.g., semgrep) and run local in-process engines only.")
     p_ens.add_argument("--disabled-tools", dest="disabled_tools", default="", help="Comma-separated scanner/engine IDs to skip during ensemble-audit.")
+    p_ens.add_argument("--changed-files-file", dest="changed_files_file", default=None, help="Optional JSON file listing repo-relative fresh-commit changed & dependency-slice priority files to scan first.")
     p_ens.add_argument("--max-duration", dest="max_duration", type=float, default=None, help="Optional soft wall-clock duration budget in seconds so ensemble-audit flushes completed findings cleanly before an outer timeout.")
     p_ens.add_argument("--out", default="out/ensemble_audit", help="Output directory for JSON/MD/SARIF.")
     p_ens.add_argument("--sarif-out", default=None, help="Optional explicit file path for SARIF 2.1.0 output.")
@@ -1248,6 +1249,10 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
                     _seen_cached_keys.add(dkey)
                     cached_findings.append(ef_obj)
         orch.skip_engines = set(_disabled_tools_set)
+        _ens_cf_arg = getattr(args, "changed_files_file", None)
+        _prev_prio_env = os.environ.get("RFCHUNT_PRIORITY_FILES_JSON")
+        if _ens_cf_arg and str(_ens_cf_arg).strip() and Path(str(_ens_cf_arg).strip()).is_file():
+            os.environ["RFCHUNT_PRIORITY_FILES_JSON"] = str(Path(str(_ens_cf_arg).strip()).resolve())
         if (
             bool(getattr(args, "all", False))
             and findings is None
@@ -1495,16 +1500,22 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             if _ens_deadline is not None
             else None
         )
-        rep = orch.run(
-            args.target,
-            findings,
-            all_scan_summary=all_scan_summary,
-            out_dir=args.out,
-            package_client_name=args.package_client,
-            refresh_stix=not offline_mode,
-            max_duration_sec=_run_budget,
-            cached_findings=(cached_findings if findings is None else None),
-        )
+        try:
+            rep = orch.run(
+                args.target,
+                findings,
+                all_scan_summary=all_scan_summary,
+                out_dir=args.out,
+                package_client_name=args.package_client,
+                refresh_stix=not offline_mode,
+                max_duration_sec=_run_budget,
+                cached_findings=(cached_findings if findings is None else None),
+            )
+        finally:
+            if _prev_prio_env is None:
+                os.environ.pop("RFCHUNT_PRIORITY_FILES_JSON", None)
+            else:
+                os.environ["RFCHUNT_PRIORITY_FILES_JSON"] = _prev_prio_env
         if (
             (bb_db_arg or skip_bb_flag)
             and findings is None
@@ -1611,7 +1622,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
             cf_path = Path(str(cf_arg).strip())
             raw_cf = json.loads(cf_path.read_text(encoding="utf-8"))
             if isinstance(raw_cf, dict):
-                raw_cf = raw_cf.get("changed_files") or raw_cf.get("files") or []
+                raw_cf = raw_cf.get("priority_files") or raw_cf.get("changed_files") or raw_cf.get("files") or []
             if isinstance(raw_cf, list):
                 changed_files = [
                     item.strip()

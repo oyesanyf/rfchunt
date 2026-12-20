@@ -589,6 +589,125 @@ class DraftSubmitTrackerDB:
                 updated += int(cur.rowcount or 0)
         return updated
 
+    def reconcile_live_drafts(
+        self,
+        live_draft_ids: Sequence[int] = (),
+        *,
+        live_reports: Optional[Sequence[Dict[str, Any]]] = None,
+        live_verified: bool = False,
+        source: str = "hackerone_live",
+        now: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Safely reconciles local `tracked_drafts` against an authoritative live HackerOne
+        saved-drafts snapshot (including an empty `live_draft_ids=[]` list when live H1
+        confirms 0 saved drafts).
+
+        Fail-closed invariant: when `live_verified` is False (offline / auth failed / skipped),
+        zero rows are modified so transient network/auth issues can never wipe tracked drafts.
+        Absent ghost drafts are transitioned to `state='ReconciledAbsent'` (rather than deleted)
+        so audit history is preserved and `seed_default_queue()` (`INSERT OR IGNORE`) will never
+        resurrect them as active `Draft` rows.
+        """
+        ts = now or _utc_now_iso()
+        before_drafts = self.list_drafts(only_drafts=True)
+        if not live_verified:
+            return {
+                "reconciled": False,
+                "reason": "live_source_unverified",
+                "active_drafts_before": len(before_drafts),
+                "active_drafts_after": len(before_drafts),
+                "reconciled_absent_count": 0,
+                "updated_from_live_count": 0,
+                "reconciled_report_ids": [],
+            }
+
+        live_draft_id_set: set[int] = set()
+        for raw_id in live_draft_ids or ():
+            try:
+                live_draft_id_set.add(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+
+        live_report_by_id: Dict[int, Dict[str, Any]] = {}
+        for item in live_reports or ():
+            if not isinstance(item, dict):
+                continue
+            raw_rid = item.get("id") or item.get("report_id")
+            try:
+                rid_int = int(raw_rid)
+            except (TypeError, ValueError):
+                continue
+            live_report_by_id[rid_int] = item
+            st_low = str(item.get("state") or "").strip().lower()
+            sub_low = str(item.get("substate") or "").strip().lower()
+            if st_low == "draft" or sub_low == "editing":
+                live_draft_id_set.add(rid_int)
+
+        reconciled_ids: List[int] = []
+        updated_from_live_count = 0
+        reconciled_absent_count = 0
+
+        with self._connect() as conn:
+            for d in before_drafts:
+                if d.report_id in live_draft_id_set:
+                    continue
+                live_item = live_report_by_id.get(d.report_id)
+                if live_item is not None:
+                    new_state = str(live_item.get("state") or "Closed").strip() or "Closed"
+                    if new_state.lower() == "draft":
+                        new_state = "ReconciledAbsent"
+                    new_substate = str(live_item.get("substate") or "synced_live").strip() or "synced_live"
+                    note_txt = f"Synced live state ({new_state}/{new_substate}) from {source} at {ts}"
+                    updated_from_live_count += 1
+                else:
+                    new_state = "ReconciledAbsent"
+                    new_substate = "reconciled_absent_on_h1"
+                    note_txt = f"Reconciled absent on live HackerOne ({source}) at {ts}"
+                    reconciled_absent_count += 1
+                conn.execute(
+                    """
+                    UPDATE tracked_drafts
+                    SET state = ?,
+                        substate = ?,
+                        can_submit_draft = 0,
+                        last_checked_utc = ?,
+                        notes = ?
+                    WHERE report_id = ?
+                    """,
+                    (new_state, new_substate, ts, note_txt, d.report_id),
+                )
+                reconciled_ids.append(d.report_id)
+
+            conn.execute(
+                """
+                INSERT INTO check_history (
+                    checked_at_utc, probe_report_id, account_status,
+                    ready_count, locked_count, http_status, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    0,
+                    "LIVE_DRAFTS_EMPTY" if not live_draft_id_set else "LIVE_DRAFTS_SYNCED",
+                    0,
+                    0,
+                    200,
+                    str(source or "hackerone_live")[:64],
+                ),
+            )
+
+        after_drafts = self.list_drafts(only_drafts=True)
+        return {
+            "reconciled": True,
+            "reason": "ok",
+            "active_drafts_before": len(before_drafts),
+            "active_drafts_after": len(after_drafts),
+            "reconciled_absent_count": reconciled_absent_count,
+            "updated_from_live_count": updated_from_live_count,
+            "reconciled_report_ids": reconciled_ids,
+        }
+
     def list_drafts(self, only_drafts: bool = True) -> List[TrackedDraft]:
         sql = "SELECT * FROM tracked_drafts"
         if only_drafts:

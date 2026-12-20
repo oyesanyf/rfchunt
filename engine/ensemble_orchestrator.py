@@ -655,16 +655,69 @@ def _is_offline_or_test_env() -> bool:
     )
 
 
+def _load_priority_target_files(target_root: Path) -> list[Path]:
+    """Loads repo-relative fresh-commit & dependency-slice priority files from `RFCHUNT_PRIORITY_FILES_JSON`."""
+    raw_env = str(os.environ.get("RFCHUNT_PRIORITY_FILES_JSON") or "").strip()
+    if not raw_env:
+        return []
+    p_json = Path(raw_env)
+    if not p_json.is_file():
+        return []
+    try:
+        doc = json.loads(p_json.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    if isinstance(doc, dict):
+        items = doc.get("priority_files") or doc.get("changed_files") or doc.get("files") or []
+    elif isinstance(doc, list):
+        items = doc
+    else:
+        return []
+    resolved_root = target_root.resolve()
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for rel in items:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        rel_norm = rel.strip().replace("\\", "/")
+        while rel_norm.startswith("./"):
+            rel_norm = rel_norm[2:]
+        if not rel_norm or os.path.isabs(rel_norm) or Path(rel_norm).is_absolute():
+            continue
+        try:
+            cand = (resolved_root / rel_norm).resolve()
+            if cand.is_file() and cand.is_relative_to(resolved_root) and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
 def _walk_target_files(target_root: Path, *, max_files: int = 2000) -> list[Path]:
-    """Bounded deterministic file walk excluding build artifacts, caches, and provisioned tool dirs."""
+    """Bounded deterministic file walk prioritizing fresh-commit diff/dependency slice files first."""
     if target_root.is_file():
         return [target_root]
     skip_lower = {d.lower() for d in DEFAULT_SKIP_DIRS}
     files: list[Path] = []
+    seen: set[Path] = set()
+    for prio_p in _load_priority_target_files(target_root):
+        files.append(prio_p)
+        seen.add(prio_p)
+        if len(files) >= max_files:
+            return files
     for root, dirs, filenames in os.walk(target_root):
         dirs[:] = sorted(d for d in dirs if d.lower() not in skip_lower and not d.startswith(".pytest_"))
         for fname in sorted(filenames):
-            files.append(Path(root) / fname)
+            cand = Path(root) / fname
+            try:
+                cand_res = cand.resolve()
+            except OSError:
+                cand_res = cand
+            if cand_res in seen:
+                continue
+            seen.add(cand_res)
+            files.append(cand)
             if len(files) >= max_files:
                 return files
     return files
