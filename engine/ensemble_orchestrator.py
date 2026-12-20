@@ -3564,8 +3564,6 @@ class ProofOracleSuiteAdapter:
     def run(
         cls,
         findings: list[dict[str, Any]],
-        *,
-        max_findings: int = 25,
     ) -> dict[str, Any]:
         from engine.proof_oracle_suite import ProofOracleSuite
 
@@ -3574,7 +3572,7 @@ class ProofOracleSuiteAdapter:
         proven_count = 0
         refuted_count = 0
         checked = 0
-        for f in findings[:max_findings]:
+        for f in findings:
             if not isinstance(f, dict):
                 continue
             checked += 1
@@ -3639,7 +3637,6 @@ class FormalProverSuiteAdapter:
         findings: list[dict[str, Any]],
         *,
         repo_path: str,
-        max_findings: int = 10,
     ) -> dict[str, Any]:
         from engine.formal_prover_suite import run_formal_prover
 
@@ -3648,7 +3645,7 @@ class FormalProverSuiteAdapter:
         unresolved = 0
         proven = 0
         refuted = 0
-        for f in findings[:max_findings]:
+        for f in findings:
             if not isinstance(f, dict):
                 continue
             prover = cls._pick_prover(f, repo_path)
@@ -7824,7 +7821,7 @@ class EnsembleOrchestrator:
                     if isinstance(f, dict):
                         all_findings.append(f)
 
-        if all_findings and (deadline is None or (deadline - time.monotonic()) >= 10.0):
+        if all_findings:
             try:
                 scanner_results["proof_oracle_suite"] = ProofOracleSuiteAdapter.run(all_findings)
             except (ImportError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
