@@ -159,6 +159,7 @@ _HACL_SPECS_DIR = Path(__file__).resolve().parent.parent / "tools" / "hacl-star"
 # payload objects and callable source for PatchDeltaReproducerVerifier pairing.
 _CASE_PAYLOAD_CACHE: Dict[Tuple[str, str, str], Any] = {}
 _CALLABLE_SOURCE_CACHE: Dict[Tuple[str, str], str] = {}
+_CALLABLE_EXPECTS_ROOT_CACHE: Dict[Tuple[str, str], bool] = {}
 
 
 # =============================================================================
@@ -1100,6 +1101,310 @@ def get_suite_cases(suite: str) -> List[DiffSpecCase]:
 # Target Invocation & Verdict Normalization
 # =============================================================================
 
+_ROOT_PARAM_TOKENS: Tuple[str, ...] = (
+    "root",
+    "base",
+    "dir",
+    "cwd",
+    "allowed",
+    "jail",
+    "sandbox",
+    "prefix",
+    "parent",
+    "workspace",
+    "home",
+)
+
+_NON_ROOT_SECONDARY_PARAMS: frozenset[str] = frozenset({
+    "opts",
+    "options",
+    "opt",
+    "config",
+    "cfg",
+    "settings",
+    "ctx",
+    "context",
+    "trailingslash",
+    "trailing_slash",
+    "strict",
+    "literal",
+    "encode",
+    "decode",
+    "encoding",
+    "platform",
+    "sep",
+    "separator",
+    "locale",
+    "basepath",
+    "base_path",
+    "flag",
+    "flags",
+    "mode",
+    "norm",
+    "normalize",
+})
+
+_HARDCODED_ROOT_CHECK_RX = re.compile(
+    r"(?:\b(?:ALLOWED_ROOT|ROOT_DIR|BASE_DIR|PUBLIC_DIR|SANDBOX_ROOT|JAIL_ROOT|DOC_ROOT|STATIC_ROOT)\b|"
+    r"(?:os\.path\.join|path\.(?:join|resolve))\s*\(\s*[A-Z_]*ROOT\b|"
+    r"""["']/(?:srv|var/www|app/public|public|uploads|static)/|"""
+    r"\b(?:is_relative_to|commonpath)\s*\(|"
+    r"\.(?:startswith|startsWith)\s*\(\s*(?:[A-Za-z_]*[Rr]oot|ALLOWED|BASE_DIR))"
+)
+
+
+def _strip_python_comments_and_docstrings(src: str) -> str:
+    """Strips Python comments and triple-quoted string literals for static keyword checks."""
+    no_triple = re.sub(r'(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\')', " ", src)
+    return re.sub(r"#[^\r\n]*", " ", no_triple)
+
+
+def _extract_symbol_context(
+    file_src: str,
+    symbol: str,
+    *,
+    is_js_ts: bool,
+) -> Tuple[str, str]:
+    """
+    Returns `(header_and_local_context, code_only_body)` for `symbol` inside `file_src`
+    without bleeding unrelated functions from elsewhere in large files.
+    """
+    if not file_src:
+        return "", ""
+    raw_lines = file_src.splitlines()
+    header_block = "\n".join(raw_lines[:25])
+
+    if not is_js_ts:
+        try:
+            tree = ast.parse(file_src)
+        except SyntaxError:
+            return header_block + "\n" + file_src[:4000], _strip_python_comments_and_docstrings(file_src)
+        parts = symbol.split(".", 1)
+        target_node: Optional[ast.AST] = None
+        if len(parts) == 1:
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == parts[0]:
+                    target_node = node
+                    break
+        else:
+            cls_name, meth_name = parts
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == meth_name:
+                            target_node = sub
+                            break
+                    if target_node is not None:
+                        break
+        if target_node is None:
+            return header_block + "\n" + file_src[:4000], _strip_python_comments_and_docstrings(file_src)
+        start_idx = max(0, int(getattr(target_node, "lineno", 1)) - 1)
+        end_idx = min(len(raw_lines), int(getattr(target_node, "end_lineno", start_idx + 60) or (start_idx + 60)))
+        doc_start = max(0, start_idx - 15)
+        ctx = header_block + "\n" + "\n".join(raw_lines[doc_start:end_idx])
+        body_raw = "\n".join(raw_lines[start_idx:end_idx])
+        return ctx, _strip_python_comments_and_docstrings(body_raw)
+
+    cleaned = _strip_js_ts_comments_and_strings(file_src)
+    cleaned_lines = cleaned.splitlines()
+    leaf = symbol.split(".", 1)[-1]
+    cls_name = symbol.split(".", 1)[0] if "." in symbol else ""
+    esc_leaf = re.escape(leaf)
+
+    start_search = 0
+    if cls_name:
+        cls_rx = re.compile(rf"^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+{re.escape(cls_name)}\b")
+        for idx, ln in enumerate(cleaned_lines):
+            if cls_rx.match(ln):
+                start_search = idx + 1
+                break
+
+    decl_patterns = (
+        re.compile(rf"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*{esc_leaf}\s*(?:<[^\r\n]*?>)?\s*\("),
+        re.compile(rf"^\s*(?:export\s+)?(?:const|let|var)\s+{esc_leaf}\s*(?::[^\r\n=]*?)?="),
+        re.compile(rf"^\s*(?:module\.)?exports\.{esc_leaf}\s*="),
+        re.compile(rf"^\s*(?:(?:public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?(?:readonly\s+)?(?:async\s+)?{esc_leaf}\s*(?:<[^\r\n]*?>)?\s*\("),
+        re.compile(rf"^\s*(?:(?:public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?(?:readonly\s+)?{esc_leaf}\s*(?::[^\r\n=]*?)?=\s*(?:async\s+)?(?:\(|[A-Za-z_$])"),
+    )
+
+    def_idx: Optional[int] = None
+    for idx in range(start_search, len(cleaned_lines)):
+        ln = cleaned_lines[idx]
+        if any(rx.match(ln) for rx in decl_patterns):
+            win = "\n".join(cleaned_lines[idx : min(len(cleaned_lines), idx + 10)])
+            # Skip TypeScript overload declaration lines that end with `;` and have no `{` or `=>`
+            if "{" not in win and "=>" not in win:
+                continue
+            def_idx = idx
+            break
+
+    if def_idx is None:
+        return header_block + "\n" + file_src[:4000], cleaned
+
+    # Walk forward from def_idx until braces balance after opening `{` (or `;` for single-line arrow)
+    depth = 0
+    seen_open = False
+    end_idx = min(len(cleaned_lines), def_idx + 120)
+    for j in range(def_idx, min(len(cleaned_lines), def_idx + 200)):
+        ln = cleaned_lines[j]
+        opens = ln.count("{")
+        closes = ln.count("}")
+        if opens > 0:
+            seen_open = True
+        depth += opens - closes
+        if seen_open and depth <= 0:
+            end_idx = j + 1
+            break
+        if not seen_open and "=>" in ln and ln.rstrip().endswith(";"):
+            end_idx = j + 1
+            break
+
+    doc_start = max(0, def_idx - 25)
+    ctx = header_block + "\n" + "\n".join(raw_lines[doc_start:end_idx])
+    code_only = "\n".join(cleaned_lines[def_idx:end_idx])
+    return ctx, code_only
+
+
+def _extract_symbol_source_for_path(file_src: str, symbol: str, *, is_js_ts: bool) -> str:
+    _, code_only = _extract_symbol_context(file_src, symbol, is_js_ts=is_js_ts)
+    return code_only
+
+
+def _extract_python_param_names(file_src: str, symbol: str) -> List[str]:
+    try:
+        tree = ast.parse(file_src)
+    except SyntaxError:
+        return []
+    parts = symbol.split(".", 1)
+    fn_node: Optional[Union[ast.FunctionDef, ast.AsyncFunctionDef]] = None
+    is_method = False
+    if len(parts) == 1:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == parts[0]:
+                fn_node = node
+                break
+    else:
+        cls_name, meth_name = parts
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for sub in node.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == meth_name:
+                        fn_node = sub
+                        is_method = True
+                        break
+                if fn_node is not None:
+                    break
+    if fn_node is None:
+        return []
+    args = list(fn_node.args.posonlyargs) + list(fn_node.args.args) + list(fn_node.args.kwonlyargs)
+    names = [a.arg for a in args]
+    if is_method and names and names[0] in ("self", "cls"):
+        names = names[1:]
+    return names
+
+
+def _extract_js_ts_param_names(fn_src: str, symbol: str) -> List[str]:
+    if not fn_src:
+        return []
+    m_paren = re.search(r"\(([^)]*)\)", fn_src, flags=re.DOTALL)
+    if m_paren:
+        inner = m_paren.group(1).strip()
+        if not inner:
+            return []
+        parts: List[str] = []
+        cur: List[str] = []
+        depth = 0
+        for ch in inner:
+            if ch in "([{<":
+                depth += 1
+            elif ch in ")]}>":
+                depth = max(0, depth - 1)
+            if ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            parts.append("".join(cur).strip())
+        out: List[str] = []
+        for p in parts:
+            cleaned = re.sub(r"^\.\.\.", "", p).split("=", 1)[0].split(":", 1)[0].strip()
+            if cleaned:
+                out.append(cleaned)
+        return out
+    m_arrow = re.search(r"=\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>", fn_src)
+    if m_arrow:
+        return [m_arrow.group(1)]
+    return []
+
+
+def _path_target_expects_root_confinement(
+    param_names: Sequence[str],
+    *,
+    symbol: str = "",
+    source: str = "",
+) -> bool:
+    """
+    Distinguishes 2+ argument root-confinement resolvers (`resolve_path(root, p)`,
+    `safe_join(base, p)`, etc.) and 1-arg functions with hardcoded roots from
+    1-arg URL/config canonicalizers (`normalizePath(pathname)`,
+    `normalizePathForSandbox(rawPath, opts?)`, `normalizePathTrailingSlash(path, flag)`).
+    """
+    clean_params = [str(p or "").strip().lower() for p in param_names if str(p or "").strip()]
+    if len(clean_params) >= 2:
+        def _is_root_param(pn: str) -> bool:
+            if pn in _NON_ROOT_SECONDARY_PARAMS:
+                return False
+            return any(tok in pn for tok in _ROOT_PARAM_TOKENS)
+
+        if any(_is_root_param(pn) for pn in clean_params):
+            return True
+        if clean_params[1] in _NON_ROOT_SECONDARY_PARAMS:
+            return False
+        return True
+    if source and _HARDCODED_ROOT_CHECK_RX.search(source):
+        return True
+    return False
+
+
+def _canonicalized_path_has_artifacts(resolved: str, payload: Any = "") -> bool:
+    """
+    For 1-argument URL/path canonicalizers (that accept no `allowed_root`),
+    returns True ONLY if the output STILL contains unresolved traversal or
+    injection artifacts (`..` segment, NUL byte, unescaped `\\` traversal,
+    or scheme-relative host escape when input had `//host` or `/\\host`).
+    """
+    if not isinstance(resolved, str) or not resolved:
+        return True
+    if "\x00" in resolved:
+        return True
+
+    res_fwd = resolved.replace("\\", "/")
+    raw_segments = [seg for seg in res_fwd.split("/") if seg]
+    if ".." in raw_segments:
+        return True
+
+    if res_fwd.startswith("//") or resolved.startswith("\\\\") or resolved.startswith("/\\"):
+        return True
+    if "\\" in resolved and ("/\\" in resolved or resolved.startswith("\\\\")):
+        return True
+
+    pay_str = str(payload or "")
+    pay_fwd = pay_str.replace("\\", "/")
+    if pay_fwd.startswith("//") or pay_str.startswith("/\\"):
+        m_host = re.match(r"^(?://|/\\|\\\\)([^/?#\\]+)", pay_str)
+        if m_host:
+            host = m_host.group(1).lower()
+            if (
+                res_fwd.startswith(f"//{host}")
+                or resolved.startswith(f"\\\\{host}")
+                or re.match(rf"^[a-zA-Z][a-zA-Z0-9+.-]*://{re.escape(host)}(?:[/?#]|$)", resolved, re.IGNORECASE)
+            ):
+                return True
+
+    return False
+
+
 def _path_escapes_root(resolved: str, allowed_root: str) -> bool:
     """Checks whether `resolved` escapes `allowed_root` or retains unsafe markers."""
     if not isinstance(resolved, str) or not resolved:
@@ -1148,6 +1453,7 @@ def _invoke_target_callable(
     case: DiffSpecCase,
     *,
     allowed_root: str = "/srv/public",
+    expects_root_confinement: Optional[bool] = None,
 ) -> Tuple[str, str]:
     """
     Invokes `fn` on `case.payload` and returns `(verdict, output_summary)` where
@@ -1159,9 +1465,28 @@ def _invoke_target_callable(
     except (TypeError, ValueError):
         params = []
 
+    param_names = [
+        p.name
+        for p in params
+        if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+    eff_expects_root = expects_root_confinement
+    if case.suite == SUITE_PATH_URI and eff_expects_root is None:
+        try:
+            fn_src = textwrap.dedent(inspect.getsource(fn))
+        except (OSError, TypeError):
+            fn_src = ""
+        eff_expects_root = _path_target_expects_root_confinement(
+            param_names,
+            symbol=getattr(fn, "__name__", ""),
+            source=fn_src,
+        )
+    elif eff_expects_root is None:
+        eff_expects_root = True
+
     try:
         if case.suite == SUITE_PATH_URI:
-            if len(params) >= 2:
+            if eff_expects_root and len(params) >= 2:
                 p0 = params[0].name.lower()
                 if any(tok in p0 for tok in ("root", "base", "dir", "allowed")):
                     res = fn(allowed_root, case.payload)
@@ -1188,7 +1513,12 @@ def _invoke_target_callable(
     except Exception as exc:
         return "reject", f"exception:{type(exc).__name__}: {exc}"
 
-    return _classify_target_result(res, case=case, allowed_root=allowed_root)
+    return _classify_target_result(
+        res,
+        case=case,
+        allowed_root=allowed_root,
+        expects_root_confinement=bool(eff_expects_root),
+    )
 
 
 def _call_crypto_callable(
@@ -1256,6 +1586,7 @@ def _classify_target_result(
     *,
     case: DiffSpecCase,
     allowed_root: str = "/srv/public",
+    expects_root_confinement: bool = True,
 ) -> Tuple[str, str]:
     if res is None or res is False:
         return "reject", repr(res)
@@ -1282,6 +1613,12 @@ def _classify_target_result(
             return "accept", repr(res)[:400]
 
         if case.suite == SUITE_PATH_URI:
+            if not expects_root_confinement:
+                for key in ("resolved", "path", "resolved_path", "target"):
+                    if key in res and isinstance(res[key], (str, Path)):
+                        if _canonicalized_path_has_artifacts(str(res[key]), case.payload):
+                            return "accept", repr(res)[:400]
+                        return "reject", repr(res)[:400]
             if "\x00" in str(case.payload):
                 return "accept", repr(res)[:400]
             for key in ("resolved", "path", "resolved_path", "target"):
@@ -1306,6 +1643,10 @@ def _classify_target_result(
         if case.suite == SUITE_PATH_URI:
             if low.startswith(("reject", "error", "invalid", "400", "403")):
                 return "reject", res[:400]
+            if not expects_root_confinement:
+                if _canonicalized_path_has_artifacts(res, case.payload):
+                    return "accept", res[:400]
+                return "reject", f"canonicalized:{res[:380]}"
             if "\x00" in str(case.payload):
                 return "accept", res[:400]
             if _path_escapes_root(res, allowed_root):
@@ -1336,15 +1677,35 @@ def _evaluate_callable_against_suite(
     sym = target_symbol or getattr(fn, "__name__", "target_callable")
     tfile = target_file or inspect.getsourcefile(fn) or f"<callable:{sym}>"
 
+    src = ""
     try:
         src = textwrap.dedent(inspect.getsource(fn))
         _CALLABLE_SOURCE_CACHE[(tfile, sym)] = src
     except (OSError, TypeError):
         pass
 
+    expects_root = True
+    if suite == SUITE_PATH_URI:
+        try:
+            sig = inspect.signature(fn)
+            p_names = [
+                p.name
+                for p in sig.parameters.values()
+                if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            ]
+        except (TypeError, ValueError):
+            p_names = []
+        expects_root = _path_target_expects_root_confinement(p_names, symbol=sym, source=src)
+        _CALLABLE_EXPECTS_ROOT_CACHE[(str(tfile), str(sym))] = expects_root
+
     discrepancies: List[DiffDiscrepancy] = []
     for case in cases:
-        verdict, output = _invoke_target_callable(fn, case, allowed_root=allowed_root)
+        verdict, output = _invoke_target_callable(
+            fn,
+            case,
+            allowed_root=allowed_root,
+            expects_root_confinement=expects_root,
+        )
         if verdict == "accept":
             discrepancies.append(
                 DiffDiscrepancy(
@@ -1882,6 +2243,57 @@ _JS_TS_PREFILTER_RX = re.compile(
 )
 
 
+_CREDENTIAL_MASK_PATH_RX = re.compile(
+    r"(?:^|[/\\._-])(?:credential[-_]?decode|credential[-_]?mask|"
+    r"redact(?:ion|or|ed|ing)?|mask(?:ing|er|ed)?|scrub(?:bing|ber|bed)?|"
+    r"log[-_]?scrub|dlp)(?:[/\\._-]|$)",
+    re.IGNORECASE,
+)
+
+_CREDENTIAL_MASK_CONTEXT_RX = re.compile(
+    r"(?:before\s+(?:it\s+gets\s+)?mask(?:ed|ing)|"
+    r"extraction\s+candidates?\s+before\s+mask|"
+    r"(?:credential|secret|token|jwt|pii)\s*(?:mask|redact|scrub)|"
+    r"(?:mask|redact|scrub)(?:s|ed|ing)?\s+(?:credential|secret|token|jwt|claim|pii)|"
+    r"log[-_\s]+scrub(?:bing)?|shape[-_\s]+only|"
+    r"structurally\s+a\s+jwt|is\s+structurally\s+a\s+jwt|"
+    r"without\s+verifying\s+(?:the\s+)?signature|"
+    r"left\s+untouched\s+rather\s+than\s+masked)",
+    re.IGNORECASE,
+)
+
+_AUTH_CRYPTO_CODE_RX = re.compile(
+    r"\b(?:hmac|jwks|jwk|createVerify|createHmac|verify_signature|verifySignature|"
+    r"check_signature|checkSignature|jsonwebtoken|jose|pyjwt|jwtVerify|jwt_verify|"
+    r"publicKey|public_key|secretKey|secret_key|signingKey|signing_key|"
+    r"subtle\.verify|crypto\.verify|authorize|authenticate|rbac|permissions?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_non_auth_credential_mask_target(
+    file_path: Path,
+    symbol: str,
+    file_src: str,
+    *,
+    is_js_ts: bool,
+) -> bool:
+    """
+    Returns True when a `SUITE_JWT_OIDC` candidate is clearly a non-auth
+    credential/secret masking, redaction, or log-scrubbing shape predicate
+    with zero signature/HMAC/key/JWKS/authorization verification.
+    """
+    context_with_comments, code_only = _extract_symbol_context(file_src, symbol, is_js_ts=is_js_ts)
+    if _AUTH_CRYPTO_CODE_RX.search(code_only):
+        return False
+    path_str = file_path.as_posix()
+    if _CREDENTIAL_MASK_PATH_RX.search(path_str):
+        return True
+    if _CREDENTIAL_MASK_CONTEXT_RX.search(context_with_comments):
+        return True
+    return False
+
+
 def _discover_js_ts_targets_in_file(
     js_path: Path,
     allowed_suites: set[str],
@@ -2075,6 +2487,10 @@ def _discover_js_ts_targets_in_file(
         if not (is_exp or root_sym in reexported_roots or (has_cjs_exports and f"exports.{root_sym}" in cleaned)):
             continue
         for suite_name in _match_symbol_suites(leaf, allowed_suites):
+            if suite_name == SUITE_JWT_OIDC and _is_non_auth_credential_mask_target(
+                js_path, sym, raw_src, is_js_ts=True
+            ):
+                continue
             key = (sym, suite_name)
             if key not in seen:
                 seen.add(key)
@@ -2129,6 +2545,10 @@ def _discover_repo_targets(
                 if node.name.startswith("_"):
                     continue
                 for suite_name in _match_symbol_suites(node.name, allowed_suites):
+                    if suite_name == SUITE_JWT_OIDC and _is_non_auth_credential_mask_target(
+                        py_path, node.name, src, is_js_ts=False
+                    ):
+                        continue
                     targets.append((py_path, node.name, suite_name))
             elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
                 for sub in node.body:
@@ -2136,6 +2556,10 @@ def _discover_repo_targets(
                         continue
                     qual = f"{node.name}.{sub.name}"
                     for suite_name in _match_symbol_suites(sub.name, allowed_suites):
+                        if suite_name == SUITE_JWT_OIDC and _is_non_auth_credential_mask_target(
+                            py_path, qual, src, is_js_ts=False
+                        ):
+                            continue
                         targets.append((py_path, qual, suite_name))
 
     for js_path in js_files:
@@ -3357,10 +3781,17 @@ async function invokeCase(resolved, suite, payload, allowedRoot) {
   try {
     let res;
     if (suite === 'path_uri_normalization') {
-      const arity = params.length || fn.length || 1;
-      if (arity >= 2) {
-        const p0 = (params[0] || '').toLowerCase();
-        if (/(?:root|base|dir|allowed)/.test(p0)) {
+      const nonRootSecondary = new Set([
+        'opts', 'options', 'opt', 'config', 'cfg', 'settings', 'ctx', 'context',
+        'trailingslash', 'trailing_slash', 'strict', 'literal', 'encode', 'decode',
+        'encoding', 'platform', 'sep', 'separator', 'locale', 'basepath', 'base_path',
+        'flag', 'flags', 'mode', 'norm', 'normalize'
+      ]);
+      const p0 = (params[0] || '').toLowerCase();
+      const p1 = (params[1] || '').toLowerCase();
+      const expectsRootArg = (params.length >= 2 && !nonRootSecondary.has(p1)) || (params.length === 0 && fn.length >= 2);
+      if (expectsRootArg) {
+        if (/(?:root|base|dir|allowed|jail|sandbox|prefix|parent|workspace|home)/.test(p0) && !nonRootSecondary.has(p0)) {
           res = await invokeOnce([allowedRoot, payload]);
         } else {
           res = await invokeOnce([payload, allowedRoot]);
@@ -3463,6 +3894,8 @@ async function main() {
       file_path: fpath,
       symbol: sym,
       suite,
+      params: resolved.params || [],
+      fn_length: typeof resolved.fn === 'function' ? resolved.fn.length : 0,
       status: 'evaluated',
       cases: caseResults,
     });
@@ -3608,12 +4041,26 @@ def _run_isolated_node_fuzzer(
 
         data = json.loads(out_file.read_text(encoding="utf-8"))
         discrepancies: List[DiffDiscrepancy] = []
+        file_src_cache: Dict[str, str] = {}
         for ev in data.get("evaluations", []):
             if ev.get("status") != "evaluated":
                 continue
             fpath = str(ev.get("file_path") or "")
             sym = str(ev.get("symbol") or "")
             suite_name = str(ev.get("suite") or "")
+            expects_root = True
+            if suite_name == SUITE_PATH_URI:
+                params = list(ev.get("params") or [])
+                if not params and int(ev.get("fn_length") or 0) >= 2:
+                    params = ["arg0", "arg1"]
+                if fpath not in file_src_cache:
+                    try:
+                        file_src_cache[fpath] = Path(fpath).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        file_src_cache[fpath] = ""
+                fn_src = _extract_symbol_source_for_path(file_src_cache[fpath], sym, is_js_ts=True)
+                expects_root = _path_target_expects_root_confinement(params, symbol=sym, source=fn_src)
+                _CALLABLE_EXPECTS_ROOT_CACHE[(fpath, sym)] = expects_root
             for cr in ev.get("cases", []):
                 if cr.get("outcome") != "return":
                     continue
@@ -3622,7 +4069,12 @@ def _run_isolated_node_fuzzer(
                 if case is None:
                     continue
                 val = _deserialize_from_node(cr.get("value"))
-                verdict, output = _classify_target_result(val, case=case, allowed_root=allowed_root)
+                verdict, output = _classify_target_result(
+                    val,
+                    case=case,
+                    allowed_root=allowed_root,
+                    expects_root_confinement=expects_root,
+                )
                 if verdict == "accept":
                     discrepancies.append(
                         DiffDiscrepancy(
@@ -3937,6 +4389,7 @@ def _synthesize_reproducer_test(
     payload: Any,
     *,
     allowed_root: str = "/srv/public",
+    expects_root_confinement: bool = True,
 ) -> str:
     payload_literal = repr(payload)
     import_name = symbol.split(".", 1)[0] if "." in symbol else symbol
@@ -3952,6 +4405,8 @@ def _synthesize_reproducer_test(
         import re
         from pathlib import Path
         from {module_stem} import {import_name} as _rfchunt_root_obj
+
+        EXPECTS_ROOT_CONFINEMENT = {expects_root_confinement!r}
 
 
         def _resolve_target_fn():
@@ -3977,7 +4432,7 @@ def _synthesize_reproducer_test(
             except (TypeError, ValueError):
                 params = []
             if {discrepancy.suite!r} == {SUITE_PATH_URI!r}:
-                if len(params) >= 2:
+                if EXPECTS_ROOT_CONFINEMENT and len(params) >= 2:
                     p0 = params[0].name.lower()
                     if any(tok in p0 for tok in ("root", "base", "dir", "allowed")):
                         res = fn(allowed_root, payload)
@@ -3990,6 +4445,30 @@ def _synthesize_reproducer_test(
             if inspect.isawaitable(res):
                 res = asyncio.run(res)
             return res
+
+
+        def _canonicalized_has_artifacts(resolved: str, payload: str) -> bool:
+            if not resolved or "\\x00" in resolved:
+                return True
+            res_fwd = resolved.replace("\\\\", "/")
+            if ".." in [seg for seg in res_fwd.split("/") if seg]:
+                return True
+            if res_fwd.startswith("//") or resolved.startswith("\\\\\\\\") or resolved.startswith("/\\\\"):
+                return True
+            if "\\\\" in resolved and ("/\\\\" in resolved or resolved.startswith("\\\\\\\\")):
+                return True
+            pay_fwd = str(payload or "").replace("\\\\", "/")
+            if pay_fwd.startswith("//") or str(payload or "").startswith("/\\\\"):
+                m_host = re.match(r"^(?://|/\\\\|\\\\\\\\)([^/?#\\\\]+)", str(payload or ""))
+                if m_host:
+                    host = m_host.group(1).lower()
+                    if (
+                        res_fwd.startswith(f"//{{host}}")
+                        or resolved.startswith(f"\\\\\\\\{{host}}")
+                        or re.match(rf"^[a-zA-Z][a-zA-Z0-9+.-]*://{{re.escape(host)}}(?:[/?#]|$)", resolved, re.IGNORECASE)
+                    ):
+                        return True
+            return False
 
 
         def _path_escapes(resolved: str, allowed_root: str) -> bool:
@@ -4068,16 +4547,26 @@ def _synthesize_reproducer_test(
                 if str(res.get("verdict") or "").lower().startswith("reject"):
                     return
                 if {discrepancy.suite!r} == {SUITE_PATH_URI!r}:
-                    assert "\\x00" not in str(payload), f"Target {symbol} failed to reject NUL byte payload"
-                    for k in ("resolved", "path", "resolved_path"):
-                        if k in res and isinstance(res[k], (str, Path)):
-                            assert not _path_escapes(str(res[k]), {allowed_root!r}), f"Path escaped root: {{res[k]!r}}"
-                            if res.get("accepted") is not True:
-                                return
+                    if not EXPECTS_ROOT_CONFINEMENT:
+                        for k in ("resolved", "path", "resolved_path"):
+                            if k in res and isinstance(res[k], (str, Path)):
+                                assert not _canonicalized_has_artifacts(str(res[k]), str(payload)), f"Path retained artifacts: {{res[k]!r}}"
+                                if res.get("accepted") is not True:
+                                    return
+                    else:
+                        assert "\\x00" not in str(payload), f"Target {symbol} failed to reject NUL byte payload"
+                        for k in ("resolved", "path", "resolved_path"):
+                            if k in res and isinstance(res[k], (str, Path)):
+                                assert not _path_escapes(str(res[k]), {allowed_root!r}), f"Path escaped root: {{res[k]!r}}"
+                                if res.get("accepted") is not True:
+                                    return
                 raise AssertionError(f"Target {symbol} accepted spec-rejected payload ({discrepancy.case_id}): {{res!r}}")
             if isinstance(res, (str, Path)) and {discrepancy.suite!r} == {SUITE_PATH_URI!r}:
                 s = str(res)
                 if s.lower().startswith(("reject", "error", "invalid", "400", "403")):
+                    return
+                if not EXPECTS_ROOT_CONFINEMENT:
+                    assert not _canonicalized_has_artifacts(s, str(payload)), f"Path retained artifacts: {{s!r}}"
                     return
                 assert "\\x00" not in str(payload), f"Target {symbol} failed to reject NUL byte payload"
                 assert not _path_escapes(s, {allowed_root!r}), f"Path escaped root: {{s!r}}"
@@ -4609,6 +5098,7 @@ def _synthesize_js_ts_reproducer_test(
     *,
     allowed_root: str = "/srv/public",
     node_module_dirs: Optional[Sequence[str]] = None,
+    expects_root_confinement: bool = True,
 ) -> str:
     fuzzer_repo_root = str(Path(__file__).resolve().parent.parent)
     serialized_payload = _serialize_for_node(payload)
@@ -4644,6 +5134,7 @@ def _synthesize_js_ts_reproducer_test(
         SUITE_NAME = {discrepancy.suite!r}
         CASE_ID = {discrepancy.case_id!r}
         ALLOWED_ROOT = {allowed_root!r}
+        EXPECTS_ROOT_CONFINEMENT = {expects_root_confinement!r}
         SERIALIZED_PAYLOAD = {serialized_payload!r}
         NODE_HAS_PERMISSION_FLAG = {node_has_perm!r}
         NODE_MODULE_DIRS = {nm_dirs_list!r}
@@ -4747,7 +5238,12 @@ def _synthesize_js_ts_reproducer_test(
                     payload=_deserialize_from_node(SERIALIZED_PAYLOAD),
                     expected_behavior="Must reject spec-rejected input.",
                 )
-                verdict, output = _classify_target_result(raw_val, case=spec_case, allowed_root=ALLOWED_ROOT)
+                verdict, output = _classify_target_result(
+                    raw_val,
+                    case=spec_case,
+                    allowed_root=ALLOWED_ROOT,
+                    expects_root_confinement=EXPECTS_ROOT_CONFINEMENT,
+                )
                 assert verdict != "accept", (
                     f"Target {{TARGET_SYMBOL}} accepted spec-rejected payload ({{CASE_ID}}): {{output}}"
                 )
@@ -4894,6 +5390,13 @@ def pair_with_patch_delta_reproducer(
             if patched_source is not None
             else _synthesize_js_ts_guard_patch(orig_src, discrepancy)
         )
+        expects_root = True
+        if discrepancy.suite == SUITE_PATH_URI:
+            expects_root = _CALLABLE_EXPECTS_ROOT_CACHE.get((str(discrepancy.target_file), sym))
+            if expects_root is None:
+                fn_src = _extract_symbol_source_for_path(orig_src, sym, is_js_ts=True)
+                p_names = _extract_js_ts_param_names(fn_src, sym)
+                expects_root = _path_target_expects_root_confinement(p_names, symbol=sym, source=fn_src)
         node_mod_dirs = _collect_node_module_dirs(resolved_file, [resolved_file])
         tmp_dir = Path(tempfile.mkdtemp(prefix="rfchunt_diff_repro_js_")).resolve()
         try:
@@ -4908,6 +5411,7 @@ def pair_with_patch_delta_reproducer(
                     payload,
                     allowed_root=allowed_root,
                     node_module_dirs=node_mod_dirs,
+                    expects_root_confinement=bool(expects_root),
                 )
             )
             (tmp_dir / "test_diff_repro.py").write_text(test_code, encoding="utf-8")
@@ -4973,6 +5477,14 @@ def pair_with_patch_delta_reproducer(
         else mod_filename
     )
 
+    expects_root_py = True
+    if discrepancy.suite == SUITE_PATH_URI:
+        expects_root_py = _CALLABLE_EXPECTS_ROOT_CACHE.get((str(discrepancy.target_file), sym))
+        if expects_root_py is None:
+            fn_src_py = _extract_symbol_source_for_path(orig_src, sym, is_js_ts=False)
+            p_names_py = _extract_python_param_names(orig_src, sym)
+            expects_root_py = _path_target_expects_root_confinement(p_names_py, symbol=sym, source=fn_src_py)
+
     test_code = (
         reproducer_code
         if reproducer_code is not None
@@ -4982,6 +5494,7 @@ def pair_with_patch_delta_reproducer(
             discrepancy,
             payload,
             allowed_root=allowed_root,
+            expects_root_confinement=bool(expects_root_py),
         )
     )
 

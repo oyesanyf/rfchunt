@@ -3326,7 +3326,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                             "status": "skipped_ineligible",
                             "exit_code": 0,
                             "duration_sec": 0.0,
-                            "command": ["git", "clone", spec.https_url],
+                            "command": ["git", *(["-c", "core.longpaths=true"] if os.name == "nt" else []), "clone", spec.https_url],
                             "stdout_tail": c_reason,
                         }
                     )
@@ -3347,7 +3347,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                         ),
                         "exit_code": 0 if cres.status != "failed" else 1,
                         "duration_sec": 0.0,
-                        "command": ["git", "clone", "--depth", "1", spec.https_url, cres.local_path],
+                        "command": ["git", *(["-c", "core.longpaths=true"] if os.name == "nt" else []), "clone", "--depth", "1", spec.https_url, cres.local_path],
                         "stdout_tail": cres.status,
                         "stderr_tail": cres.error,
                     }

@@ -2145,6 +2145,174 @@ def test_fast_poe_skips_throwaway_synthetic_provers_on_ungrounded_cpp_and_memoiz
     assert grounded_cands[1]["epistemic_status"] == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
 
 
+def test_formal_diff_fuzzer_one_arg_url_canonicalizer_no_fp_while_two_arg_resolver_still_certified(
+    tmp_path: Path,
+) -> None:
+    """1-arg URL canonicalizer clamping `..` at `/` must emit 0 FPs, while 2-arg confinement escape still triggers PROVEN_RUNTIME + PatchDelta."""
+    from engine.formal_diff_fuzzer import SUITE_PATH_URI, pair_with_patch_delta_reproducer, run_formal_diff_fuzzer
+
+    # 1. Clean 1-arg Python URL pathname canonicalizer (clamps `..` at `/`, strips NUL, normalizes `\` and `//`)
+    py_canon = tmp_path / "url_canon.py"
+    py_canon.write_text(
+        "def normalize_path(pathname: str) -> str:\n"
+        '    clean = str(pathname or "").replace("\\\\", "/").replace("\\x00", "")\n'
+        '    parts = []\n'
+        '    for seg in clean.split("/"):\n'
+        '        if not seg or seg == ".":\n'
+        '            continue\n'
+        '        if seg == "..":\n'
+        '            if parts:\n'
+        '                parts.pop()\n'
+        '        else:\n'
+        '            parts.append(seg)\n'
+        '    return "/" + "/".join(parts)\n',
+        encoding="utf-8",
+    )
+    rep_py_canon = run_formal_diff_fuzzer(py_canon, suite=SUITE_PATH_URI, allowed_root="/srv/public")
+    assert rep_py_canon.status == "completed"
+    assert rep_py_canon.discrepancies == []
+
+    # 2. Clean 1-arg JS/TS URL pathname canonicalizer (e.g. `normalizePath("/../../etc/passwd") -> "/etc/passwd"`)
+    if shutil.which("node"):
+        ts_canon = tmp_path / "url_canon.ts"
+        ts_canon.write_text(
+            "export function normalizePath(pathname: string): string {\n"
+            "  const clean = pathname.replace(/\\\\/g, '/').replace(/\\u0000/g, '');\n"
+            "  const resolved: string[] = [];\n"
+            "  for (const seg of clean.split('/')) {\n"
+            "    if (!seg || seg === '.') continue;\n"
+            "    if (seg === '..') { resolved.pop(); } else { resolved.push(seg); }\n"
+            "  }\n"
+            "  return '/' + resolved.join('/');\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_ts_canon = run_formal_diff_fuzzer(ts_canon, suite=SUITE_PATH_URI, allowed_root="/srv/public")
+        assert rep_ts_canon.status == "completed"
+        assert rep_ts_canon.discrepancies == []
+
+    # 3. 1-arg function returning raw `../../` traversal MUST still be caught & PatchDelta-certified
+    raw_1arg = tmp_path / "raw_1arg.py"
+    raw_1arg.write_text(
+        "def normalize_path(pathname: str) -> str:\n"
+        "    return pathname\n",
+        encoding="utf-8",
+    )
+    rep_raw = run_formal_diff_fuzzer(raw_1arg, suite=SUITE_PATH_URI, allowed_root="/srv/public")
+    assert rep_raw.discrepancies
+    raw_cert = pair_with_patch_delta_reproducer(
+        rep_raw.discrepancies[0],
+        target_file=raw_1arg,
+        allowed_root="/srv/public",
+    )
+    assert raw_cert.patch_delta_certified is True
+
+    # 4. Vulnerable 2-arg `resolve_path(root, user_path)` escaping `root` MUST still trigger PROVEN_RUNTIME + PatchDelta
+    vuln_2arg = tmp_path / "vuln_resolver.py"
+    vuln_2arg.write_text(
+        "import os\n"
+        "def resolve_path(root: str, user_path: str) -> str:\n"
+        "    return os.path.join(root, user_path)\n",
+        encoding="utf-8",
+    )
+    rep_vuln = run_formal_diff_fuzzer(vuln_2arg, suite=SUITE_PATH_URI, allowed_root="/srv/public")
+    assert rep_vuln.discrepancies
+    assert all(d.epistemic_status == "PROVEN_RUNTIME" for d in rep_vuln.discrepancies)
+    cert_2arg = pair_with_patch_delta_reproducer(
+        rep_vuln.discrepancies[0],
+        target_file=vuln_2arg,
+        allowed_root="/srv/public",
+    )
+    assert cert_2arg.patch_delta_certified is True
+
+
+def test_formal_diff_fuzzer_skips_credential_masker_predicate_while_flagging_real_auth_jwt(
+    tmp_path: Path,
+) -> None:
+    """Credential-masking `credential-decode.ts::verifyJwt` must emit 0 FPs while vulnerable `auth/jwt.ts::verifyJwt` triggers CWE-347 + PatchDelta."""
+    if not shutil.which("node"):
+        pytest.skip("Node.js runtime unavailable")
+
+    from engine.formal_diff_fuzzer import SUITE_JWT_OIDC, _discover_repo_targets, pair_with_patch_delta_reproducer, run_formal_diff_fuzzer
+
+    mask_file = tmp_path / "src" / "sandbox" / "credential-decode.ts"
+    mask_file.parent.mkdir(parents=True)
+    mask_file.write_text(
+        "/**\n"
+        " * Pure helper: verification predicate confirming a candidate is structurally\n"
+        " * a JWT before it gets masked.\n"
+        " */\n"
+        "function decodeSegment(seg: string): unknown {\n"
+        "  try { return JSON.parse(Buffer.from(seg, 'base64url').toString('utf8')); } catch { return undefined; }\n"
+        "}\n"
+        "export function verifyJwt(candidate: string): boolean {\n"
+        "  const parts = candidate.split('.');\n"
+        "  if (parts.length !== 3) return false;\n"
+        "  const header = decodeSegment(parts[0]!);\n"
+        "  if (typeof header !== 'object' || header === null || !('alg' in header)) return false;\n"
+        "  return decodeSegment(parts[1]!) !== undefined;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    assert _discover_repo_targets(mask_file, [SUITE_JWT_OIDC]) == []
+    rep_mask = run_formal_diff_fuzzer(mask_file, suite=SUITE_JWT_OIDC)
+    assert rep_mask.discrepancies == []
+
+    auth_file = tmp_path / "src" / "auth" / "jwt.ts"
+    auth_file.parent.mkdir(parents=True)
+    auth_file.write_text(
+        "export function verifyJwt(token: string): { valid: boolean; claims?: unknown } {\n"
+        "  const parts = token.split('.');\n"
+        "  if (parts.length < 2) return { valid: false };\n"
+        "  const hdr = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8'));\n"
+        "  if (String(hdr.alg || '').toLowerCase() === 'none') {\n"
+        "    return { valid: true, claims: JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) };\n"
+        "  }\n"
+        "  return { valid: true };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    discovered_auth = _discover_repo_targets(auth_file, [SUITE_JWT_OIDC])
+    assert any(sym == "verifyJwt" for _, sym, _ in discovered_auth)
+
+    rep_auth = run_formal_diff_fuzzer(auth_file, suite=SUITE_JWT_OIDC)
+    assert rep_auth.status == "completed"
+    alg_none = next(d for d in rep_auth.discrepancies if d.case_id == "jwt_alg_none")
+    assert alg_none.cwe == "CWE-347"
+    assert alg_none.epistemic_status == "PROVEN_RUNTIME"
+
+    cert = pair_with_patch_delta_reproducer(alg_none, target_file=auth_file)
+    assert cert.patch_delta_certified is True
+
+
+def test_sync_watchlist_repo_passes_core_longpaths_true(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sync_watchlist_repo must pass `-c core.longpaths=true` to `git clone` on Windows."""
+    import scripts.autonomous_hunt as ah
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run_step(label: str, argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        captured_cmds.append([str(a) for a in argv])
+        return {"label": label, "status": "ok", "exit_code": 0, "duration_sec": 0.1, "stdout_tail": "", "stderr_tail": ""}
+
+    monkeypatch.setattr(ah.os, "name", "nt")
+    monkeypatch.setattr(ah, "run_step", _fake_run_step)
+
+    cache_dir = tmp_path / "repos_cache"
+    _repo_dir, res = ah.sync_watchlist_repo("Chia-Network/chia-blockchain", cache_dir, env={})
+    assert res["status"] == "ok"
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert cmd[:5] == ["git", "-c", "core.longpaths=true", "clone", "--depth"]
+    assert "https://github.com/Chia-Network/chia-blockchain.git" in cmd
+
+
+
 
 
 
