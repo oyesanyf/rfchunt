@@ -1,0 +1,53 @@
+FROM ocaml/opam:debian-12-ocaml-5.1
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive
+ENV RUSTUP_HOME=/opt/rustup
+ENV CARGO_HOME=/opt/cargo
+ENV PATH="/opt/cargo/bin:/usr/local/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    build-essential \
+    pkg-config \
+    m4 \
+    libgmp-dev \
+    libssl-dev \
+    cmake \
+    python3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+
+WORKDIR /opt/aeneas-build
+RUN git clone --depth 1 https://github.com/AeneasVerif/aeneas.git /opt/aeneas-build/aeneas
+
+WORKDIR /opt/aeneas-build/aeneas
+RUN chown -R opam:opam /opt/aeneas-build /opt/rustup /opt/cargo
+
+USER opam
+RUN eval "$(opam env)" \
+    && opam repo set-url default https://opam.ocaml.org \
+    && opam update \
+    && opam install -y ./src --deps-only --with-test \
+    && git clone --recurse-submodules https://github.com/AeneasVerif/charon.git charon \
+    && (cd charon && git checkout "$(tail -1 ../charon-pin)" && git submodule update --init --recursive) \
+    && opam install -y ./charon --deps-only --with-test \
+    && make setup-charon \
+    && eval "$(opam env)" \
+    && make
+
+USER root
+RUN set -e; \
+    CHARON_BIN="$(find /opt/aeneas-build -type f -name charon -executable | head -n 1)"; \
+    CHARON_DRV="$(find /opt/aeneas-build -type f -name charon-driver -executable | head -n 1)"; \
+    AENEAS_BIN="$(find /opt/aeneas-build -type f -name aeneas -executable | head -n 1)"; \
+    test -n "$CHARON_BIN" && ln -sf "$CHARON_BIN" /usr/local/bin/charon; \
+    if [ -n "$CHARON_DRV" ]; then ln -sf "$CHARON_DRV" /usr/local/bin/charon-driver; fi; \
+    test -n "$AENEAS_BIN" && ln -sf "$AENEAS_BIN" /usr/local/bin/aeneas; \
+    test -x /usr/local/bin/charon && test -x /usr/local/bin/aeneas; \
+    test -d /opt/aeneas-build/aeneas/backends/lean
+
+WORKDIR /work

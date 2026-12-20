@@ -2274,6 +2274,153 @@ from engine.cli_cmd_scanners import (
     cmd_fast_ooda,
 )
 
+_ORIG_BUILD_SWARM_PARSER = build_swarm_parser
+_ORIG_CMD_SETUP = cmd_setup
+
+
+def _attach_formal_stack_flag(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    if "--formal-stack" not in getattr(parser, "_option_string_actions", {}):
+        parser.add_argument(
+            "--formal-stack",
+            dest="formal_stack",
+            action="store_true",
+            default=False,
+            help=(
+                "Include the multi-prover formal verification stack (Lean 4 ecosystem/SciLean, "
+                "Rocq+MathComp, Isabelle/HOL, F*+HACL*, Dafny, Verus, Kani, Aeneas+Charon) "
+                "during setup. Example: `python rfc_hunt_swarm.py setup --formal-stack`"
+            ),
+        )
+    return parser
+
+
+def build_swarm_parser() -> argparse.ArgumentParser:
+    return _attach_formal_stack_flag(_ORIG_BUILD_SWARM_PARSER())
+
+
+def cmd_setup(args):
+    """Setup command wrapper adding `--formal-stack` multi-prover provisioning."""
+    if not bool(getattr(args, "formal_stack", False)):
+        return _ORIG_CMD_SETUP(args)
+
+    from engine.cli_render import render_json, render_kv_panel, render_table
+    from engine.tool_provisioner import TOOL_CATALOG, ToolProvisioner
+
+    as_json = bool(getattr(args, "as_json", False))
+    plain = bool(getattr(args, "plain", False))
+    status_only = bool(getattr(args, "tool_status", False)) and not bool(getattr(args, "install_tools", False))
+    include_docker = bool(getattr(args, "include_docker", True))
+    include_models = bool(getattr(args, "include_models", True))
+    force_install = bool(getattr(args, "force_install", False))
+    raw_tools = getattr(args, "tools", None)
+    tool_ids = _parse_csv_list(raw_tools) if raw_tools else None
+
+    trace_fn = (
+        (lambda msg: print(msg, file=sys.stderr, flush=True))
+        if as_json
+        else (lambda msg: print(msg, flush=True))
+    )
+    prov = ToolProvisioner(on_trace=None if status_only else trace_fn)
+
+    formal_stack_payload: Any = None
+    if status_only:
+        statuses = prov.check_all_statuses(tool_ids=tool_ids)
+        payload: Dict[str, Any] = {
+            "offline_or_test_mode": prov.is_offline_or_blocked(),
+            "total": len(statuses),
+            "installed_count": sum(1 for s in statuses.values() if s.installed),
+            "tools": {k: v.to_dict() for k, v in statuses.items()},
+        }
+        try:
+            from engine.tool_provisioner import FORMAL_VERIFICATION_TOOL_IDS as _FORMAL_IDS
+        except ImportError:
+            _FORMAL_IDS = (
+                "z3_solver", "lean4", "formal_papers", "scilean", "dafny",
+                "verus", "kani", "aeneas_charon", "rocq_mathcomp", "isabelle_hol", "fstar_hacl",
+            )
+        spec_map = {spec.tool_id: spec for spec in TOOL_CATALOG}
+        formal_ids = [
+            tid
+            for tid in (tool_ids or list(_FORMAL_IDS))
+            if tid in spec_map and (include_docker or spec_map[tid].category != "docker")
+        ]
+        f_statuses = prov.check_all_statuses(tool_ids=formal_ids or None)
+        formal_stack_payload = {
+            "status": "status_only",
+            "total": len(f_statuses),
+            "installed_count": sum(1 for s in f_statuses.values() if s.installed),
+            "tools": {k: v.to_dict() for k, v in f_statuses.items()},
+        }
+    else:
+        ea_sig = inspect.signature(prov.ensure_all)
+        ea_kwargs: Dict[str, Any] = {
+            "tool_ids": tool_ids,
+            "include_docker": include_docker,
+            "include_models": include_models,
+            "force": force_install,
+        }
+        if "include_formal_stack" in ea_sig.parameters:
+            ea_kwargs["include_formal_stack"] = True
+        payload = prov.ensure_all(**ea_kwargs)
+        if hasattr(prov, "ensure_formal_verification_stack") and "include_formal_stack" not in ea_sig.parameters:
+            fs_sig = inspect.signature(prov.ensure_formal_verification_stack)
+            fs_kwargs = {}
+            if "tool_ids" in fs_sig.parameters and tool_ids is not None:
+                fs_kwargs["tool_ids"] = tool_ids
+            elif "tools" in fs_sig.parameters and tool_ids is not None:
+                fs_kwargs["tools"] = tool_ids
+            if "include_docker" in fs_sig.parameters:
+                fs_kwargs["include_docker"] = include_docker
+            if "force" in fs_sig.parameters:
+                fs_kwargs["force"] = force_install
+            formal_stack_payload = prov.ensure_formal_verification_stack(**fs_kwargs)
+
+    if isinstance(payload, dict):
+        payload["include_formal_stack"] = True
+        if formal_stack_payload is not None:
+            payload["formal_verification_stack"] = formal_stack_payload
+
+    if as_json:
+        render_json(payload)
+        return payload
+
+    render_kv_panel(
+        "RFCHunt Dynamic Tool Provisioner (+ Formal Stack)",
+        {
+            "Installed / Ready": f"{payload.get('installed_count', 0)}/{payload.get('total', 0)}",
+            "Newly Installed": payload.get("newly_installed_count", 0),
+            "Local Bin Dir": payload.get("bin_dir", str(prov.bin_dir)),
+            "Formal Stack": "Requested (--formal-stack)",
+            "Mode": "Status Only" if status_only else ("Offline/Test Skipped" if payload.get("offline_or_test_skipped") else "Dynamic Install Complete"),
+        },
+        plain=plain,
+    )
+    rows = []
+    for tid, info in (payload.get("tools") or {}).items():
+        state = "READY" if info.get("installed") else "MISSING"
+        rows.append([
+            tid,
+            info.get("category", ""),
+            state,
+            info.get("method", ""),
+            str(info.get("path_or_source") or info.get("error") or info.get("detail") or "")[:64],
+        ])
+    render_table(
+        "Integrated RFCHunt Toolchain Status",
+        ["Tool ID", "Category", "State", "Method", "Location / Detail"],
+        rows,
+        as_json=False,
+        plain=plain,
+    )
+    return payload
+
+
+import engine.cli_parser as _cli_parser_mod  # noqa: E402
+import engine.cli_dispatcher as _cli_dispatcher_mod  # noqa: E402
+
+_cli_parser_mod.build_swarm_parser = build_swarm_parser
+_cli_dispatcher_mod.build_swarm_parser = build_swarm_parser
+
 if __name__ == "__main__":
     _cli_argv = sys.argv[1:]
     _has_hunt_flag = any(t == "--hunt" for t in _cli_argv)

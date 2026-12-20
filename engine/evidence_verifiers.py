@@ -57,6 +57,18 @@ class VerifierClass(str, Enum):
     BOUNDED_MODEL_CHECKER = "bounded_model_checker"
     DYNAMIC_RUNTIME_PBT = "dynamic_runtime_pbt"
     KERNEL_FAULT_INJECTION = "kernel_fault_injection"
+    FORMAL_THEOREM_PROVER = "formal_theorem_prover"
+
+
+FORMAL_PROVER_TOOL_IDS: Tuple[str, ...] = (
+    "lean4_ecosystem",
+    "rocq_mathcomp",
+    "isabelle_hol",
+    "fstar_hacl",
+    "dafny",
+    "verus",
+    "aeneas_charon",
+)
 
 
 class VerifierOutcomeStatus(str, Enum):
@@ -176,6 +188,62 @@ TOOL_METADATA: Dict[str, Dict[str, Any]] = {
         "binary": "psalm",
         "purpose": "Static type & taint analysis for PHP (findings still require runtime validation).",
     },
+    "lean4_ecosystem": {
+        "language": "lean4",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "lean4_kernel",
+        "budget_profile": "formal_papers_lean_core",
+        "binary": "lean",
+        "purpose": "Lean 4 v4.36.0 kernel theorem prover with PaperLib & SciLean scientific computing verification.",
+    },
+    "rocq_mathcomp": {
+        "language": "rocq",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "rocq_kernel",
+        "budget_profile": "docker_runtime",
+        "binary": "rocq",
+        "purpose": "Rocq / Coq + MathComp dependent-type theorem prover for compiler, parser, and algebraic invariants.",
+    },
+    "isabelle_hol": {
+        "language": "isabelle",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "isabelle_hol_kernel",
+        "budget_profile": "docker_runtime",
+        "binary": "isabelle",
+        "purpose": "Isabelle/HOL + Archive of Formal Proofs (AFP) LCF-kernel protocol and systems verification.",
+    },
+    "fstar_hacl": {
+        "language": "fstar",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "fstar_smt_kernel",
+        "budget_profile": "docker_runtime",
+        "binary": "fstar.exe",
+        "purpose": "F* + Z3 + HACL* / Low* cryptographic and constant-time systems verification.",
+    },
+    "dafny": {
+        "language": "dafny",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "dafny_boogie_z3",
+        "budget_profile": "coyote",
+        "binary": "dafny",
+        "purpose": "Dafny SMT/Boogie verification-aware language checking pre/postconditions and loop invariants.",
+    },
+    "verus": {
+        "language": "rust",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "verus_smt_rust",
+        "budget_profile": "miri",
+        "binary": "verus",
+        "purpose": "Verus linear-ghost-type Rust SMT verifier proving memory, bounds, and arithmetic invariants.",
+    },
+    "aeneas_charon": {
+        "language": "rust",
+        "verifier_class": VerifierClass.FORMAL_THEOREM_PROVER.value,
+        "oracle_id": "aeneas_lean4_kernel",
+        "budget_profile": "docker_runtime",
+        "binary": "aeneas",
+        "purpose": "Charon MIR->LLBC + Aeneas LLBC->Lean 4 functional translation and kernel proof checking.",
+    },
 }
 
 
@@ -207,6 +275,10 @@ def derive_verifier_epistemic_status(
     if vc == VerifierClass.STATIC_TRIAGE.value:
         return EpistemicStatus.UNRESOLVED.value
     if vc == VerifierClass.BOUNDED_MODEL_CHECKER.value:
+        if out == VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value and bool(preconditions_valid):
+            return EpistemicStatus.PROVEN_STATIC_INVARIANT.value
+        return EpistemicStatus.UNRESOLVED.value
+    if vc == VerifierClass.FORMAL_THEOREM_PROVER.value:
         if out == VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value and bool(preconditions_valid):
             return EpistemicStatus.PROVEN_STATIC_INVARIANT.value
         return EpistemicStatus.UNRESOLVED.value
@@ -436,6 +508,14 @@ def detect_finding_language(
         "dotnet": "csharp",
         ".net": "csharp",
         "php": "php",
+        "lean": "lean4",
+        "lean4": "lean4",
+        "rocq": "rocq",
+        "coq": "rocq",
+        "isabelle": "isabelle",
+        "fstar": "fstar",
+        "f*": "fstar",
+        "dafny": "dafny",
     }
     blob = " ".join(
         [
@@ -468,6 +548,16 @@ def detect_finding_language(
         return "csharp"
     if ext == ".php":
         return "php"
+    if ext == ".lean":
+        return "lean4"
+    if ext == ".v":
+        return "rocq"
+    if ext == ".thy":
+        return "isabelle"
+    if ext in (".fst", ".fsti"):
+        return "fstar"
+    if ext == ".dfy":
+        return "dafny"
 
     if _KERNEL_CTX_RX.search(blob):
         return "c_kernel"
@@ -534,12 +624,35 @@ def _check_tool_locally_available(tool_name: str) -> Tuple[bool, str]:
         # Static C error-path audit + fault-injection harness generation always works natively;
         # live debugfs injection requires Linux root/VM.
         return True, "native_harness_and_trace_verifier"
+    if tool_name in FORMAL_PROVER_TOOL_IDS:
+        try:
+            from engine.formal_prover_suite import discover_prover_runtime
+
+            rt = discover_prover_runtime(tool_name)
+            if isinstance(rt, dict):
+                avail = bool(rt.get("available") or rt.get("installed"))
+                loc = str(rt.get("path_or_source") or rt.get("location") or rt.get("detail") or rt.get("mode") or "")
+            else:
+                avail = bool(getattr(rt, "available", False) or getattr(rt, "installed", False))
+                loc = str(
+                    getattr(rt, "path_or_source", "")
+                    or getattr(rt, "location", "")
+                    or getattr(rt, "detail", "")
+                    or getattr(rt, "mode", "")
+                    or ""
+                )
+            return avail, (loc or (tool_name if avail else f"{tool_name} runtime not available"))
+        except ImportError:
+            pass
     meta = TOOL_METADATA.get(tool_name, {})
     binary = str(meta.get("binary") or tool_name)
     repo_root = Path(__file__).resolve().parent.parent
     local_cand = repo_root / "bin" / (f"{binary}.exe" if os.name == "nt" else binary)
     if local_cand.is_file():
         return True, str(local_cand)
+    tools_bin_cand = repo_root / "tools" / "bin" / (f"{binary}.exe" if os.name == "nt" else binary)
+    if tools_bin_cand.is_file():
+        return True, str(tools_bin_cand)
     which_path = shutil.which(binary)
     if which_path:
         if tool_name == "miri":
@@ -559,16 +672,56 @@ def _check_tool_locally_available(tool_name: str) -> Tuple[bool, str]:
                 except Exception:
                     return False, "unable to verify rustup miri component"
         return True, which_path
+    if tool_name == "kani" and os.environ.get("RFCHUNT_OFFLINE") != "1":
+        docker_bin = shutil.which("docker")
+        if docker_bin:
+            try:
+                from engine.tool_provisioner import KANI_DOCKER_IMAGE
+
+                p_img = silent_subprocess_run(
+                    [docker_bin, "image", "inspect", KANI_DOCKER_IMAGE, "--format", "{{.Id}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=None,
+                )
+                if p_img.returncode == 0 and (p_img.stdout or "").strip():
+                    return True, f"docker:{KANI_DOCKER_IMAGE}"
+            except Exception:
+                pass
     return False, f"binary '{binary}' not found on PATH or repo bin/"
 
 
-def _safe_budget_check(profile: str, resources: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _safe_budget_check(
+    profile: str,
+    resources: Optional[Dict[str, Any]] = None,
+    *,
+    docker_daemon: Optional[bool] = None,
+) -> Dict[str, Any]:
     try:
         from engine.ensemble_orchestrator import evaluate_resource_budget
 
-        return evaluate_resource_budget(profile, resources=resources)
+        return evaluate_resource_budget(profile, resources=resources, docker_daemon=docker_daemon)
     except Exception as exc:
         return {"profile": profile, "eligible": True, "reasons": [], "note": str(exc)}
+
+
+_CRYPTO_CT_BUFFER_PROTO_RX = re.compile(
+    r"\b(?:crypto|constant[- ]time|side[- ]channel|timing\s+leak|aead|chacha|poly1305|aes|gcm|sha|hmac|hkdf|"
+    r"ecdh|x25519|ed25519|ml[- ]?kem|kyber|dilithium|tls|handshake|protocol|buffer|framing|nonce)\b",
+    re.IGNORECASE,
+)
+_COMPILER_ALGEBRA_PARSER_RX = re.compile(
+    r"\b(?:compiler|parser|ast|lexer|algebraic|monoid|associativ|commutativ|equivalence|soundness|round[- ]?trip|deserializ)\b",
+    re.IGNORECASE,
+)
+_SCIENTIFIC_ML_RX = re.compile(
+    r"\b(?:scilean|autodiff|gradient|tensor|matrix|floating[- ]?point|numerical|nan|inf|divergence|scientific_ml)\b",
+    re.IGNORECASE,
+)
+_FORMAL_SPEC_CUE_RX = re.compile(
+    r"\b(?:verus|aeneas|charon|dafny|lean4|rocq|isabelle|fstar|formal_domain|invariant|precondition|postcondition|contract|spec)\b",
+    re.IGNORECASE,
+)
 
 
 def plan_verification_ladder(
@@ -576,6 +729,7 @@ def plan_verification_ladder(
     *,
     repo_path: Optional[Union[str, Path]] = None,
     resources: Optional[Dict[str, Any]] = None,
+    include_formal_provers: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Returns the recommended ordered verification ladder for a finding based on
@@ -583,6 +737,22 @@ def plan_verification_ladder(
     """
     lang = detect_finding_language(finding, repo_path=repo_path)
     bug_class = detect_bug_class(finding)
+    blob = " ".join(
+        [
+            str(finding.get("file_path") or finding.get("file") or ""),
+            str(finding.get("title") or ""),
+            str(finding.get("description") or "")[:1500],
+            str(finding.get("formal_domain") or ""),
+            str(finding.get("cwe") or ""),
+        ]
+    )
+    formal_domain = str(finding.get("formal_domain") or "").strip().lower()
+    want_formal_ext = bool(
+        include_formal_provers is True
+        or finding.get("include_formal_provers")
+        or formal_domain
+        or _FORMAL_SPEC_CUE_RX.search(blob)
+    )
 
     if lang in ("c_kernel", "c_cpp"):
         if bug_class == "arithmetic_overflow":
@@ -597,6 +767,12 @@ def plan_verification_ladder(
         else:
             ladder = ["smatch", "cbmc", "syzkaller_kasan"] if lang == "c_kernel" else ["cbmc", "smatch"]
             rationale = "C/Kernel claim: static value tracking + bounded C model checking + sanitizer reproducer."
+        if _CRYPTO_CT_BUFFER_PROTO_RX.search(blob) or formal_domain == "crypto_protocol":
+            if "fstar_hacl" not in ladder:
+                ladder.append("fstar_hacl")
+        if _COMPILER_ALGEBRA_PARSER_RX.search(blob):
+            if "rocq_mathcomp" not in ladder:
+                ladder.append("rocq_mathcomp")
     elif lang == "python":
         ladder = ["hypothesis"]
         rationale = "Python claim: Hypothesis property-based input generation & counterexample shrinking against actual code."
@@ -616,19 +792,70 @@ def plan_verification_ladder(
     elif lang == "rust":
         if bug_class in ("ub_unsafe_memory", "memory_corruption"):
             ladder = ["miri", "kani"]
-            rationale = "Rust unsafe/memory claim: Miri UB detection followed by Kani bounded model checking (Z3 fallback)."
+            if include_formal_provers is True or (include_formal_provers is None and want_formal_ext):
+                ladder.extend(["verus", "aeneas_charon"])
+            rationale = "Rust unsafe/memory claim: Miri UB detection followed by Kani bounded model checking (Z3 fallback) and Verus/Aeneas formal proofs."
         else:
             ladder = ["kani", "miri"]
-            rationale = "Rust invariant claim: Kani bounded model checking (Z3 fallback) plus Miri UB execution."
+            if include_formal_provers is not False:
+                ladder.extend(["verus", "aeneas_charon"])
+            rationale = "Rust invariant claim: Kani bounded model checking (Z3 fallback), Miri UB execution, and Verus/Aeneas functional proofs."
     elif lang == "csharp":
         ladder = ["coyote"]
-        rationale = "C#/.NET claim: Microsoft Coyote systematic concurrency schedule exploration & deterministic replay."
+        if include_formal_provers is True or (
+            include_formal_provers is None and (bug_class != "concurrency_race" or want_formal_ext)
+        ):
+            ladder.append("dafny")
+        rationale = "C#/.NET claim: Microsoft Coyote systematic concurrency schedule exploration & deterministic replay (plus Dafny contract verification)."
     elif lang == "php":
         ladder = ["psalm"]
         rationale = "PHP claim: Psalm static type/taint analysis (findings still require live runtime validation)."
+    elif lang == "lean4":
+        ladder = ["lean4_ecosystem"]
+        rationale = "Lean 4 formal verification claim: kernel-checked Lean 4 + PaperLib/SciLean proof verification."
+    elif lang == "rocq":
+        ladder = ["rocq_mathcomp"]
+        rationale = "Rocq / Coq formal verification claim: dependent-type & MathComp proof verification."
+    elif lang == "isabelle":
+        ladder = ["isabelle_hol"]
+        rationale = "Isabelle/HOL formal verification claim: LCF-kernel & AFP session verification."
+    elif lang == "fstar":
+        ladder = ["fstar_hacl"]
+        rationale = "F* / HACL* formal verification claim: SMT-backed effectful & constant-time verification."
+    elif lang == "dafny":
+        ladder = ["dafny"]
+        rationale = "Dafny formal verification claim: Boogie + Z3 pre/postcondition and invariant checking."
     else:
         ladder = ["hypothesis"]
         rationale = "Default property-based verification ladder."
+
+    # Append matching formal prover when finding targets a formal/protocol/numerical-ML spec
+    fp_lower = str(finding.get("file_path") or finding.get("file") or "").strip().lower()
+    ext_prover_map = {
+        ".lean": "lean4_ecosystem",
+        ".v": "rocq_mathcomp",
+        ".thy": "isabelle_hol",
+        ".fst": "fstar_hacl",
+        ".fsti": "fstar_hacl",
+        ".dfy": "dafny",
+    }
+    ext_match = ext_prover_map.get(Path(fp_lower).suffix) if fp_lower else None
+    if ext_match and ext_match not in ladder:
+        ladder.append(ext_match)
+    if (formal_domain == "scientific_ml" or _SCIENTIFIC_ML_RX.search(blob)) and "lean4_ecosystem" not in ladder:
+        ladder.append("lean4_ecosystem")
+    if formal_domain == "crypto_protocol":
+        for p_id in ("fstar_hacl", "isabelle_hol"):
+            if p_id not in ladder:
+                ladder.append(p_id)
+
+    formal_provers_for_finding: List[str] = [t for t in ladder if t in FORMAL_PROVER_TOOL_IDS]
+    if lang == "rust":
+        for p_id in ("verus", "aeneas_charon"):
+            if p_id not in formal_provers_for_finding:
+                formal_provers_for_finding.append(p_id)
+    elif lang == "csharp" and "dafny" not in formal_provers_for_finding:
+        formal_provers_for_finding.append("dafny")
 
     steps: List[Dict[str, Any]] = []
     for tool in ladder:
@@ -653,6 +880,7 @@ def plan_verification_ladder(
         "language": lang,
         "bug_class": bug_class,
         "recommended_tools": ladder,
+        "formal_provers": formal_provers_for_finding,
         "rationale": rationale,
         "epistemic_policy": (
             "Require a reproducer, failing test, or precise valid-precondition counterexample before escalating. "
@@ -1953,6 +2181,51 @@ class RustKaniVerifier:
         )
 
     @classmethod
+    def _audit_kani_sources(
+        cls,
+        finding: Dict[str, Any],
+        harness: str,
+        repo_path: Optional[Union[str, Path]],
+    ) -> Tuple[Dict[str, Any], str]:
+        from engine.formal_prover_suite import audit_formal_proof_integrity
+
+        candidates: List[Tuple[str, str]] = []
+        custom_src = str(finding.get("proof_source") or "").strip()
+        if custom_src:
+            candidates.append(("proof_source.rs", custom_src))
+        candidates.append(("kani_harness.rs", harness))
+
+        if repo_path:
+            root = Path(repo_path)
+            if root.is_dir():
+                skip_dirs = {"target", ".git", "node_modules", ".venv", "venv", "__pycache__"}
+                rs_count = 0
+                for dirpath, dirs, filenames in os.walk(root):
+                    dirs[:] = sorted(d for d in dirs if d.lower() not in skip_dirs)
+                    for fn in sorted(filenames):
+                        if not fn.lower().endswith(".rs"):
+                            continue
+                        fp = Path(dirpath) / fn
+                        try:
+                            txt = fp.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        candidates.append((str(fp), txt))
+                        rs_count += 1
+                        if rs_count >= 200:
+                            break
+                    if rs_count >= 200:
+                        break
+
+        last_clean: Dict[str, Any] = {"clean": True, "prover": "kani", "violations": [], "violation_count": 0}
+        for label, src_text in candidates:
+            audit = audit_formal_proof_integrity("kani", src_text, file_path=label)
+            if not audit.get("clean", True):
+                return audit, src_text
+            last_clean = audit
+        return last_clean, harness
+
+    @classmethod
     def verify(
         cls,
         finding: Dict[str, Any],
@@ -1969,12 +2242,42 @@ class RustKaniVerifier:
         bug_class = detect_bug_class(finding)
         harness = cls.synthesize_harness(finding, unwind=unwind)
 
+        audit, flagged_src = cls._audit_kani_sources(finding, harness, repo_path)
+        if not audit.get("clean", True):
+            tokens = ", ".join(str(v.get("token") or "") for v in (audit.get("violations") or [])[:5])
+            return EvidenceVerificationResult(
+                tool="kani",
+                language="rust",
+                bug_class=bug_class,
+                verifier_class=VerifierClass.BOUNDED_MODEL_CHECKER.value,
+                status=VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id="kani_bmc",
+                preconditions_validated=False,
+                reproducer_code=flagged_src,
+                evidence=(
+                    f"Kani anti-cheat proof integrity audit rejected input "
+                    f"({audit.get('violation_count', 0)} violation(s): {tokens})."
+                ),
+                confidence_note="Kani harnesses/targets containing `kani::assume(false)`, `#[kani::stub]`, or Trojan Bidi stay UNRESOLVED.",
+                elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                provenance={"anti_cheat": audit},
+            )
+
         if captured_output:
             combined = captured_output
             cmd = ["cargo", "kani", "--default-unwind", str(unwind)]
         else:
-            budget = _safe_budget_check("kani", resources=resources)
             avail, loc = _check_tool_locally_available("kani")
+            use_docker_kani = bool(avail and str(loc).startswith("docker:"))
+            budget = _safe_budget_check(
+                "kani",
+                resources=resources,
+                docker_daemon=(True if (use_docker_kani and resources is None) else None),
+            )
+            if use_docker_kani and subprocess_runner is None and not (repo_path and Path(repo_path).is_dir()):
+                avail = False
+                loc = "Kani Docker image requires a valid repository directory to mount"
             if (not budget.get("eligible", True) or not avail) and subprocess_runner is None:
                 reason = (
                     f"Kani gated by live resource budget: {', '.join(budget.get('reasons') or [])}"
@@ -2019,11 +2322,34 @@ class RustKaniVerifier:
                     evidence=reason,
                     elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
                 )
-            cmd = ["cargo", "kani", "--default-unwind", str(max(1, int(unwind)))]
-            env = os.environ.copy()
-            env["CARGO_BUILD_JOBS"] = "1"
-            env["CARGO_INCREMENTAL"] = "0"
-            proc = _run_cmd(cmd, cwd=repo_path, env=env, timeout=timeout, subprocess_runner=subprocess_runner)
+            if use_docker_kani:
+                from engine.tool_provisioner import KANI_DOCKER_IMAGE
+
+                docker_bin = shutil.which("docker") or "docker"
+                image_ref = str(loc).split("docker:", 1)[1] or KANI_DOCKER_IMAGE
+                mount_src = str(Path(repo_path).resolve()) if repo_path else str(Path.cwd().resolve())
+                cmd = [
+                    docker_bin,
+                    "run",
+                    "--rm",
+                    "--network=none",
+                    "-v",
+                    f"{mount_src}:/work",
+                    "-w",
+                    "/work",
+                    image_ref,
+                    "cargo",
+                    "kani",
+                    "--default-unwind",
+                    str(max(1, int(unwind))),
+                ]
+                proc = _run_cmd(cmd, cwd=repo_path, timeout=timeout, subprocess_runner=subprocess_runner)
+            else:
+                cmd = ["cargo", "kani", "--default-unwind", str(max(1, int(unwind)))]
+                env = os.environ.copy()
+                env["CARGO_BUILD_JOBS"] = "1"
+                env["CARGO_INCREMENTAL"] = "0"
+                proc = _run_cmd(cmd, cwd=repo_path, env=env, timeout=timeout, subprocess_runner=subprocess_runner)
             combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
 
         if _KANI_FAIL_RX.search(combined):
@@ -2528,6 +2854,61 @@ def run_evidence_verifier(
         return MicrosoftCoyoteVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
     if selected == "psalm":
         return PsalmVerifier.verify(finding, repo_path=repo_path, captured_output=captured_output, subprocess_runner=subprocess_runner)
+    if selected in FORMAL_PROVER_TOOL_IDS:
+        meta = TOOL_METADATA.get(selected, {})
+        try:
+            from engine.formal_prover_suite import run_formal_prover
+
+            prover_res = run_formal_prover(
+                selected,
+                finding,
+                repo_path=repo_path,
+                captured_output=captured_output,
+                resources=resources,
+                subprocess_runner=subprocess_runner,
+            )
+            if isinstance(prover_res, EvidenceVerificationResult):
+                return prover_res
+            res_d = prover_res.to_dict() if hasattr(prover_res, "to_dict") else (dict(prover_res) if isinstance(prover_res, dict) else {})
+            status_val = str(res_d.get("status") or VerifierOutcomeStatus.UNCONFIRMED_NOT_REPRODUCED.value)
+            pre_valid = bool(res_d.get("preconditions_validated", True))
+            ep_val = str(
+                res_d.get("epistemic_status")
+                or derive_verifier_epistemic_status(
+                    verifier_class=VerifierClass.FORMAL_THEOREM_PROVER.value,
+                    outcome=status_val,
+                    preconditions_valid=pre_valid,
+                )
+            )
+            return EvidenceVerificationResult(
+                tool=selected,
+                language=str(res_d.get("language") or meta.get("language") or plan["language"]),
+                bug_class=str(res_d.get("bug_class") or plan["bug_class"]),
+                verifier_class=VerifierClass.FORMAL_THEOREM_PROVER.value,
+                status=status_val,
+                epistemic_status=ep_val,
+                independent_oracle_id=str(res_d.get("independent_oracle_id") or meta.get("oracle_id") or selected),
+                preconditions_validated=pre_valid,
+                counterexample=dict(res_d.get("counterexample") or {}),
+                reproducer_code=str(res_d.get("reproducer_code") or ""),
+                command=list(res_d.get("command") or []),
+                evidence=str(res_d.get("evidence") or ""),
+                confidence_note=str(res_d.get("confidence_note") or ""),
+                fallback_used=str(res_d.get("fallback_used") or ""),
+                elapsed_ms=float(res_d.get("elapsed_ms") or 0.0),
+                provenance=dict(res_d.get("provenance") or {}),
+            )
+        except ImportError as exc:
+            return EvidenceVerificationResult(
+                tool=selected,
+                language=str(meta.get("language") or plan["language"]),
+                bug_class=plan["bug_class"],
+                verifier_class=VerifierClass.FORMAL_THEOREM_PROVER.value,
+                status=VerifierOutcomeStatus.SKIPPED_TOOL_UNAVAILABLE.value,
+                epistemic_status=EpistemicStatus.UNRESOLVED.value,
+                independent_oracle_id=str(meta.get("oracle_id") or selected),
+                evidence=f"formal_prover_suite module unavailable ({exc}).",
+            )
 
     return EvidenceVerificationResult(
         tool=selected or "unknown",
@@ -2801,6 +3182,7 @@ def verify_findings_with_evidence_ladder(
 __all__ = [
     "CBMCVerifier",
     "EvidenceVerificationResult",
+    "FORMAL_PROVER_TOOL_IDS",
     "FastCheckVerifier",
     "GoFuzzRaceVerifier",
     "HypothesisVerifier",

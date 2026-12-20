@@ -1624,11 +1624,7 @@ def cmd_setup(args):
 
     as_json = bool(getattr(args, "as_json", False))
     plain = bool(getattr(args, "plain", False))
-    status_only = bool(getattr(args, "tool_status", False)) and not (
-        bool(getattr(args, "install_tools", False))
-        or getattr(args, "command", None) in ("setup", "install-tools", "install")
-        or getattr(args, "mode", None) in ("setup", "install-tools", "install")
-    )
+    status_only = bool(getattr(args, "tool_status", False)) and not bool(getattr(args, "install_tools", False))
     include_docker = bool(getattr(args, "include_docker", True))
     include_models = bool(getattr(args, "include_models", True))
     raw_tools = getattr(args, "tools", None)

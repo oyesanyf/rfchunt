@@ -280,6 +280,27 @@ ELAN_INIT_SH_URLS: Tuple[str, ...] = (
 )
 LEAN4_PINNED_TOOLCHAIN: str = "leanprover/lean4:v4.36.0"
 FORMAL_PAPERS_REPO_URL: str = "https://github.com/google-deepmind/formal-papers.git"
+SCILEAN_REPO_URL: str = "https://github.com/lecopivo/SciLean.git"
+HACL_STAR_REPO_URL: str = "https://github.com/hacl-star/hacl-star.git"
+AFP_REPO_URL: str = "https://github.com/isabelle-prover/mirror-afp-devel.git"
+AFP_TARBALL_URL: str = "https://www.isa-afp.org/release/afp-current.tar.gz"
+DAFNY_GITHUB_REPO: str = "dafny-lang/dafny"
+VERUS_GITHUB_REPO: str = "verus-lang/verus"
+KANI_DOCKER_IMAGE: str = "rfchunt-kani:latest"
+AENEAS_CHARON_DOCKER_IMAGE: str = "rfchunt-aeneas-charon:latest"
+ROCQ_MATHCOMP_DOCKER_IMAGE: str = "mathcomp/mathcomp:2.6.0-rocq-prover-9.0"
+ROCQ_MATHCOMP_FALLBACK_IMAGES: Tuple[str, ...] = (
+    "mathcomp/mathcomp:latest-rocq-prover-9.0",
+    "mathcomp/mathcomp:latest-rocq-prover-9.3",
+    "mathcomp/mathcomp:latest-coq-8.20",
+)
+ISABELLE_HOL_DOCKER_IMAGE: str = "makarius/isabelle:latest"
+ISABELLE_HOL_FALLBACK_IMAGES: Tuple[str, ...] = (
+    "makarius/isabelle:Isabelle2026",
+    "makarius/isabelle:Isabelle2025",
+    "makarius/isabelle:Isabelle2024",
+)
+FSTAR_DOCKER_IMAGE: str = "fstarlang/fstar:latest"
 
 
 @dataclass(frozen=True)
@@ -503,6 +524,70 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         required_for_core=False,
         default_in_setup=False,
     ),
+    ToolSpec(
+        "scilean",
+        "SciLean Lean 4 Scientific Computing Library",
+        "repo",
+        "Lean 4 scientific computing, tensor, and automatic differentiation library under tools/scilean/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "dafny",
+        "Dafny Verification-Aware Language",
+        "binary",
+        "Native Dafny SMT/Boogie verifier under tools/dafny/ or tools/dotnet/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "verus",
+        "Verus Rust SMT Verifier",
+        "binary",
+        "Native Verus linear-ghost-type Rust SMT verifier under tools/verus/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "kani",
+        "Kani Rust Bounded Model Checker",
+        "docker",
+        "Kani Rust bounded model checker — native cargo-kani or rfchunt-kani:latest Docker image from docker/Dockerfile.kani",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "aeneas_charon",
+        "Aeneas & Charon Rust-to-Lean 4 Verifier",
+        "docker",
+        "Charon MIR->LLBC + Aeneas LLBC->Lean 4 translator — native charon/aeneas or rfchunt-aeneas-charon:latest Docker image",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "rocq_mathcomp",
+        "Rocq / Coq + MathComp Theorem Prover",
+        "docker",
+        "Rocq/Coq + MathComp + Opam/Dune — native rocq/coqc+dune or mathcomp/mathcomp Docker image",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "isabelle_hol",
+        "Isabelle/HOL + Archive of Formal Proofs (AFP)",
+        "docker",
+        "Isabelle/HOL + AFP + isabelle build — native isabelle or makarius/isabelle Docker image + tools/afp/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
+    ToolSpec(
+        "fstar_hacl",
+        "F* + Z3 + HACL* / Low* Crypto Verifier",
+        "docker",
+        "F* + Z3 + HACL* + Low* — native fstar.exe or fstarlang/fstar Docker image + tools/hacl-star/",
+        required_for_core=False,
+        default_in_setup=False,
+    ),
     # 8 Money-Making Tools (Workstream R5 / M7)
     ToolSpec(
         "owasp_zap",
@@ -693,6 +778,20 @@ MONEY_TOOLKIT_HEAVY_TOOL_IDS: Tuple[str, ...] = (
 )
 
 MONEY_TOOLKIT_TOOL_IDS: Tuple[str, ...] = MONEY_TOOLKIT_LIGHT_TOOL_IDS + MONEY_TOOLKIT_HEAVY_TOOL_IDS
+
+FORMAL_VERIFICATION_TOOL_IDS: Tuple[str, ...] = (
+    "z3_solver",
+    "lean4",
+    "formal_papers",
+    "scilean",
+    "dafny",
+    "verus",
+    "kani",
+    "aeneas_charon",
+    "rocq_mathcomp",
+    "isabelle_hol",
+    "fstar_hacl",
+)
 
 ALL_TOOL_IDS: Tuple[str, ...] = tuple(spec.tool_id for spec in TOOL_CATALOG)
 ENSEMBLE_FREE_TOOL_IDS: Tuple[str, ...] = (
@@ -1096,6 +1195,12 @@ class ToolProvisioner:
         self.cloudflare_skill_root = self.tools_dir / "cloudflare-security-audit-skill"
         self.bumblebee_root = self.tools_dir / "bumblebee"
         self.formal_papers_root = self.tools_dir / "formal-papers"
+        self.scilean_root = self.tools_dir / "scilean"
+        self.dafny_dir = self.tools_dir / "dafny"
+        self.dotnet_tools_dir = self.tools_dir / "dotnet"
+        self.verus_dir = self.tools_dir / "verus"
+        self.afp_root = self.tools_dir / "afp"
+        self.hacl_star_root = self.tools_dir / "hacl-star"
         self.wordlists_dir = self.tools_dir / "wordlists"
         self.mobile_frida_venv = self.tools_dir / "mobile-frida-venv"
         self.on_trace = on_trace
@@ -1114,6 +1219,9 @@ class ToolProvisioner:
             elan_bin_dir,
             Path.home() / ".elan" / "bin",
             self.tools_dir / "codeql",
+            self.dafny_dir,
+            self.dotnet_tools_dir,
+            self.verus_dir,
             frida_venv_bin,
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
@@ -1181,6 +1289,9 @@ class ToolProvisioner:
             py_bin_dir / ("Scripts" if os.name == "nt" else "bin"),
             py_bin_dir,
             self.tools_dir / "codeql",
+            self.dafny_dir,
+            self.dotnet_tools_dir,
+            self.verus_dir,
             frida_venv_bin,
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
@@ -2016,6 +2127,224 @@ class ToolProvisioner:
                         f"tools/formal-papers not cloned (adapted zero-Mathlib PaperLib core active at {adapted_root})"
                         if has_adapted
                         else f"Not cloned at {fp_root}"
+                    )
+                ),
+            )
+
+        if tool_id == "scilean":
+            sl_root = self.scilean_root
+            has_lake = (sl_root / "lakefile.toml").is_file() or (sl_root / "lakefile.lean").is_file()
+            has_src = (sl_root / "SciLean.lean").is_file() or (sl_root / "SciLean").is_dir()
+            has_repo = has_lake and has_src
+            lib_dir = sl_root / ".lake" / "build" / "lib"
+            mathlib_lib_dir = sl_root / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib"
+            has_scilean_oleans = lib_dir.is_dir() and any(lib_dir.rglob("*.olean"))
+            has_mathlib_oleans = mathlib_lib_dir.is_dir() and any(mathlib_lib_dir.rglob("*.olean"))
+            has_cache = has_scilean_oleans or has_mathlib_oleans
+            installed = bool(has_repo and has_cache)
+            return ToolStatus(
+                tool_id="scilean",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(sl_root) if installed else None,
+                method="git_repo_with_cache" if installed else ("git_repo_no_cache" if has_repo else "missing"),
+                detail=(
+                    f"SciLean ready at {sl_root} (scilean_oleans={'ok' if has_scilean_oleans else 'none'}, mathlib_oleans={'ok' if has_mathlib_oleans else 'none'})"
+                    if has_repo
+                    else f"SciLean not cloned at {sl_root}"
+                ),
+            )
+
+        if tool_id == "dafny":
+            exe_name = "dafny.exe" if os.name == "nt" else "dafny"
+            cands = [
+                self.dafny_dir / exe_name,
+                self.dafny_dir / "dafny" / exe_name,
+                self.dotnet_tools_dir / exe_name,
+            ]
+            found = next((p for p in cands if p.is_file()), None) or self.find_binary("dafny")
+            if found is None:
+                w = shutil.which("dafny")
+                found = Path(w) if w else None
+            if found is None and (self.dafny_dir / "Dafny.dll").is_file():
+                found = self.dafny_dir / "Dafny.dll"
+            return ToolStatus(
+                tool_id="dafny",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=found is not None,
+                path_or_source=str(found) if found else None,
+                method="binary" if found else "missing",
+                detail=f"Dafny ready at {found}" if found else "Dafny not installed under tools/dafny/ or tools/dotnet/",
+            )
+
+        if tool_id == "verus":
+            exe_name = "verus.exe" if os.name == "nt" else "verus"
+            cands = [self.verus_dir / exe_name]
+            if self.verus_dir.is_dir():
+                cands.extend(sorted(self.verus_dir.glob(f"*/{exe_name}")))
+            found = next((p for p in cands if p.is_file()), None) or self.find_binary("verus")
+            if found is None:
+                w = shutil.which("verus")
+                found = Path(w) if w else None
+            return ToolStatus(
+                tool_id="verus",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=found is not None,
+                path_or_source=str(found) if found else None,
+                method="binary" if found else "missing",
+                detail=f"Verus ready at {found}" if found else "Verus not installed under tools/verus/",
+            )
+
+        if tool_id == "kani":
+            native = self.find_binary("cargo-kani") or (Path(shutil.which("cargo-kani")) if shutil.which("cargo-kani") else None)
+            img_id = (
+                self._docker_image_id(KANI_DOCKER_IMAGE)
+                if (native is None and allow_probes and not self.is_offline_or_blocked())
+                else None
+            )
+            installed = bool(native is not None or img_id)
+            return ToolStatus(
+                tool_id="kani",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(native) if native else (KANI_DOCKER_IMAGE if img_id else None),
+                version=img_id[:16] if img_id else None,
+                method="native" if native else ("docker" if img_id else "missing"),
+                detail=(
+                    f"Kani native ready at {native}"
+                    if native
+                    else (f"Kani Docker image {KANI_DOCKER_IMAGE} ready" if img_id else "Kani not installed (native cargo-kani or rfchunt-kani:latest missing)")
+                ),
+            )
+
+        if tool_id == "aeneas_charon":
+            charon_bin = self.find_binary("charon") or (Path(shutil.which("charon")) if shutil.which("charon") else None)
+            aeneas_bin = self.find_binary("aeneas") or (Path(shutil.which("aeneas")) if shutil.which("aeneas") else None)
+            native_ok = bool(charon_bin and aeneas_bin)
+            img_id = (
+                self._docker_image_id(AENEAS_CHARON_DOCKER_IMAGE)
+                if (not native_ok and allow_probes and not self.is_offline_or_blocked())
+                else None
+            )
+            installed = bool(native_ok or img_id)
+            return ToolStatus(
+                tool_id="aeneas_charon",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(aeneas_bin) if native_ok else (AENEAS_CHARON_DOCKER_IMAGE if img_id else None),
+                version=img_id[:16] if img_id else None,
+                method="native" if native_ok else ("docker" if img_id else "missing"),
+                detail=(
+                    f"Charon ({charon_bin}) + Aeneas ({aeneas_bin}) ready"
+                    if native_ok
+                    else (
+                        f"Aeneas+Charon Docker image {AENEAS_CHARON_DOCKER_IMAGE} ready"
+                        if img_id
+                        else "Aeneas/Charon not installed (native or rfchunt-aeneas-charon:latest missing)"
+                    )
+                ),
+            )
+
+        if tool_id == "rocq_mathcomp":
+            rocq_bin = (
+                self.find_binary("rocq")
+                or self.find_binary("coqc")
+                or (Path(shutil.which("rocq")) if shutil.which("rocq") else None)
+                or (Path(shutil.which("coqc")) if shutil.which("coqc") else None)
+            )
+            img_ref: Optional[str] = None
+            img_id: Optional[str] = None
+            if rocq_bin is None and allow_probes and not self.is_offline_or_blocked():
+                for cand_img in (ROCQ_MATHCOMP_DOCKER_IMAGE, *ROCQ_MATHCOMP_FALLBACK_IMAGES):
+                    found_id = self._docker_image_id(cand_img)
+                    if found_id:
+                        img_ref = cand_img
+                        img_id = found_id
+                        break
+            installed = bool(rocq_bin is not None or img_id)
+            return ToolStatus(
+                tool_id="rocq_mathcomp",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(rocq_bin) if rocq_bin else img_ref,
+                version=img_id[:16] if img_id else None,
+                method="native" if rocq_bin else ("docker" if img_id else "missing"),
+                detail=(
+                    f"Rocq/Coq ready at {rocq_bin}"
+                    if rocq_bin
+                    else (f"Rocq/MathComp Docker image {img_ref} ready" if img_id else "Rocq/MathComp not installed")
+                ),
+            )
+
+        if tool_id == "isabelle_hol":
+            isa_bin = self.find_binary("isabelle") or (Path(shutil.which("isabelle")) if shutil.which("isabelle") else None)
+            afp_ready = (self.afp_root / "thys").is_dir()
+            img_ref: Optional[str] = None
+            img_id: Optional[str] = None
+            if isa_bin is None and allow_probes and not self.is_offline_or_blocked():
+                for cand_img in (ISABELLE_HOL_DOCKER_IMAGE, *ISABELLE_HOL_FALLBACK_IMAGES):
+                    found_id = self._docker_image_id(cand_img)
+                    if found_id:
+                        img_ref = cand_img
+                        img_id = found_id
+                        break
+            runtime_ok = bool(isa_bin is not None or img_id)
+            installed = bool(runtime_ok and afp_ready)
+            return ToolStatus(
+                tool_id="isabelle_hol",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(isa_bin) if isa_bin else img_ref,
+                version=img_id[:16] if img_id else None,
+                method="native" if isa_bin else ("docker" if img_id else "missing"),
+                detail=(
+                    f"Isabelle ready at {isa_bin} (afp={'ok' if afp_ready else 'missing'})"
+                    if isa_bin
+                    else (
+                        f"Isabelle Docker image {img_ref} ready (afp={'ok' if afp_ready else 'missing'})"
+                        if img_id
+                        else f"Isabelle/HOL not installed (afp={'ok' if afp_ready else 'missing'})"
+                    )
+                ),
+            )
+
+        if tool_id == "fstar_hacl":
+            fstar_bin = (
+                self.find_binary("fstar.exe")
+                or self.find_binary("fstar")
+                or (Path(shutil.which("fstar.exe")) if shutil.which("fstar.exe") else None)
+                or (Path(shutil.which("fstar")) if shutil.which("fstar") else None)
+            )
+            hacl_ready = (self.hacl_star_root / "Makefile").is_file() or (self.hacl_star_root / "code").is_dir()
+            img_id = (
+                self._docker_image_id(FSTAR_DOCKER_IMAGE)
+                if (fstar_bin is None and allow_probes and not self.is_offline_or_blocked())
+                else None
+            )
+            runtime_ok = bool(fstar_bin is not None or img_id)
+            installed = bool(runtime_ok and hacl_ready)
+            return ToolStatus(
+                tool_id="fstar_hacl",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=installed,
+                path_or_source=str(fstar_bin) if fstar_bin else (FSTAR_DOCKER_IMAGE if img_id else None),
+                version=img_id[:16] if img_id else None,
+                method="native" if fstar_bin else ("docker" if img_id else "missing"),
+                detail=(
+                    f"F* ready at {fstar_bin} (hacl_star={'ok' if hacl_ready else 'missing'})"
+                    if fstar_bin
+                    else (
+                        f"F* Docker image {FSTAR_DOCKER_IMAGE} ready (hacl_star={'ok' if hacl_ready else 'missing'})"
+                        if img_id
+                        else f"F* not installed (hacl_star={'ok' if hacl_ready else 'missing'})"
                     )
                 ),
             )
@@ -3724,6 +4053,735 @@ class ToolProvisioner:
         )
 
     # ------------------------------------------------------------------
+    # Multi-Prover Formal Verification Stack Installers (Workstream B1)
+    # ------------------------------------------------------------------
+
+    def _safe_extract_zip_preserving_layout(self, zip_bytes: bytes, dest_dir: Path) -> None:
+        """Extracts zip bytes into `dest_dir` preserving side-by-side layout with strict Zip-Slip checks."""
+        dest_resolved = dest_dir.resolve()
+        dest_resolved.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            for info in zf.infolist():
+                member_name = info.filename
+                if not _validate_archive_member_name(member_name):
+                    raise ValueError(f"Unsafe zip member rejected (zip-slip guard): {member_name!r}")
+                target = (dest_resolved / member_name.replace("\\", "/")).resolve()
+                if not (target == dest_resolved or target.is_relative_to(dest_resolved)):
+                    raise ValueError(f"Zip member escapes destination directory: {member_name!r}")
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if os.name != "nt" and target.suffix == "":
+                        try:
+                            target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+                        except OSError:
+                            pass
+
+    def _safe_extract_targz_preserving_layout(
+        self,
+        archive_bytes: bytes,
+        dest_dir: Path,
+        *,
+        strip_top_dir: bool = True,
+    ) -> None:
+        """Extracts `.tar.gz` bytes into `dest_dir` with Zip-Slip and symlink containment checks."""
+        dest_resolved = dest_dir.resolve()
+        dest_resolved.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                raw_name = member.name.lstrip("./")
+                if not raw_name:
+                    continue
+                if not _validate_archive_member_name(raw_name):
+                    raise ValueError(f"Unsafe tar member rejected (zip-slip guard): {member.name!r}")
+                if member.issym() or member.islnk():
+                    # Reject symlinks/hardlinks that could escape dest_dir
+                    raise ValueError(f"Unsafe link member rejected in tar archive: {member.name!r}")
+                norm = raw_name.replace("\\", "/")
+                if strip_top_dir and "/" in norm:
+                    norm = norm.split("/", 1)[1]
+                elif strip_top_dir:
+                    continue
+                if not norm:
+                    continue
+                target = (dest_resolved / norm).resolve()
+                if not (target == dest_resolved or target.is_relative_to(dest_resolved)):
+                    raise ValueError(f"Tar member escapes destination directory: {member.name!r}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with fobj, open(target, "wb") as dst:
+                        shutil.copyfileobj(fobj, dst)
+
+    def _download_verified_github_release_zip(
+        self,
+        repo_slug: str,
+        tool_id: str,
+    ) -> Tuple[bytes, str, str, str]:
+        """Fetches latest GitHub release archive for host OS/arch and verifies SHA-256 when manifest exists."""
+        release = self._http_get_json(f"https://api.github.com/repos/{repo_slug}/releases/latest")
+        assets = release.get("assets") or []
+        asset = _select_release_asset(assets, preferred_exts=(".zip", ".tar.gz", ".tgz"))
+        if not asset or not asset.get("browser_download_url"):
+            raise FileNotFoundError(f"No matching OS/arch archive asset in {repo_slug} ({release.get('tag_name')})")
+        asset_name = str(asset["name"])
+        tag_name = str(release.get("tag_name") or "")
+        self._trace(f"[*] Downloading {tool_id} ({tag_name}) from {repo_slug}: {asset_name}")
+        archive_bytes = self._http_download_bytes(str(asset["browser_download_url"]))
+        checksum_note = "sha256_unlisted"
+        checksum_asset = next(
+            (
+                a
+                for a in assets
+                if any(tok in str(a.get("name", "")).lower() for tok in ("checksum", "sha256"))
+                and str(a.get("browser_download_url", ""))
+            ),
+            None,
+        )
+        if checksum_asset:
+            try:
+                csum_txt = self._http_download_bytes(str(checksum_asset["browser_download_url"])).decode(
+                    "utf-8", errors="replace"
+                )
+                ok_sum, checksum_note = _verify_sha256_against_manifest(archive_bytes, asset_name, csum_txt)
+                if not ok_sum:
+                    raise ValueError(checksum_note)
+            except ValueError:
+                raise
+            except Exception as exc:
+                checksum_note = f"checksum fetch skipped ({exc})"
+        return archive_bytes, asset_name, tag_name, checksum_note
+
+    def _flatten_single_subdir(self, target_dir: Path, expected_file: str) -> Path:
+        """Flattens a single nested wrapper directory (e.g. `dafny/` or `verus-x86_64-win/`) in-place."""
+        if (target_dir / expected_file).is_file():
+            return target_dir
+        subdirs = [d for d in target_dir.iterdir() if d.is_dir()]
+        if len(subdirs) == 1 and (subdirs[0] / expected_file).is_file():
+            inner = subdirs[0]
+            for item in list(inner.iterdir()):
+                dst = target_dir / item.name
+                if not dst.exists():
+                    shutil.move(str(item), str(dst))
+            try:
+                inner.rmdir()
+            except OSError:
+                pass
+        return target_dir
+
+    def _install_scilean(self) -> ToolStatus:
+        """Shallow-clones `lecopivo/SciLean` into `tools/scilean/` and fetches prebuilt `.olean` cache cleanly."""
+        from engine.formal_verifier import find_lake_binary
+
+        spec_name = "SciLean Lean 4 Scientific Computing Library"
+        sl_dir = self.scilean_root
+        has_repo = ((sl_dir / "lakefile.toml").is_file() or (sl_dir / "lakefile.lean").is_file()) and (
+            (sl_dir / "SciLean.lean").is_file() or (sl_dir / "SciLean").is_dir()
+        )
+        if self.is_offline_or_blocked():
+            st = self.check_tool_status("scilean", allow_probes=False)
+            st.method = "offline_skipped"
+            st.detail = "Skipped SciLean clone/cache fetch under offline/test guard"
+            return st
+        installed_now = False
+        errors: List[str] = []
+        if not has_repo:
+            if sl_dir.exists():
+                self._trace(f"[*] Removing incomplete SciLean directory at {sl_dir}...")
+                shutil.rmtree(sl_dir, ignore_errors=True)
+            git_bin = shutil.which("git")
+            if not git_bin:
+                return ToolStatus(
+                    tool_id="scilean",
+                    display_name=spec_name,
+                    category="repo",
+                    installed=False,
+                    method="git_missing",
+                    error="git executable not found",
+                )
+            sl_dir.parent.mkdir(parents=True, exist_ok=True)
+            self._trace(f"[*] Cloning {SCILEAN_REPO_URL} (--depth 1) into {sl_dir}...")
+            proc = _run_quiet_subprocess([git_bin, "clone", "--depth", "1", SCILEAN_REPO_URL, str(sl_dir)])
+            has_repo = proc.returncode == 0 and (
+                (sl_dir / "lakefile.toml").is_file() or (sl_dir / "lakefile.lean").is_file()
+            ) and ((sl_dir / "SciLean.lean").is_file() or (sl_dir / "SciLean").is_dir())
+            if has_repo:
+                installed_now = True
+            else:
+                return ToolStatus(
+                    tool_id="scilean",
+                    display_name=spec_name,
+                    category="repo",
+                    installed=False,
+                    path_or_source=str(sl_dir),
+                    method="failed",
+                    error=(proc.stderr or proc.stdout or f"git clone exit {proc.returncode}")[-240:],
+                )
+
+        def _has_olean_tree(base: Path) -> bool:
+            return base.is_dir() and any(base.rglob("*.olean"))
+
+        lib_dir = sl_dir / ".lake" / "build" / "lib"
+        mathlib_lib_dir = sl_dir / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib"
+        cache_ok = _has_olean_tree(lib_dir) or _has_olean_tree(mathlib_lib_dir)
+        cache_note = "prebuilt_cache_ok" if cache_ok else "cache_not_fetched"
+        lake_bin = find_lake_binary(self.repo_root)
+        if not cache_ok and lake_bin is not None:
+            self._trace("[*] Fetching prebuilt Mathlib/SciLean .olean cache via `lake exe cache get` (never building Mathlib from source)...")
+            p_cache = _run_quiet_subprocess([str(lake_bin), "exe", "cache", "get"], cwd=sl_dir)
+            if p_cache.returncode == 0:
+                cache_note = "prebuilt_cache_ok"
+            else:
+                cache_note = f"cache_get_rc={p_cache.returncode}"
+                errors.append((p_cache.stderr or p_cache.stdout)[-180:])
+            cache_ok = _has_olean_tree(lib_dir) or _has_olean_tree(mathlib_lib_dir)
+        return ToolStatus(
+            tool_id="scilean",
+            display_name=spec_name,
+            category="repo",
+            installed=bool(has_repo and cache_ok),
+            path_or_source=str(sl_dir) if (has_repo and cache_ok) else None,
+            method="git_repo_prebuilt_cache" if cache_ok else "git_repo_no_cache",
+            detail=f"SciLean ready at {sl_dir} ({cache_note})" if cache_ok else f"SciLean cloned at {sl_dir} but .olean cache missing ({cache_note})",
+            installed_now=installed_now,
+            error="; ".join(errors) if (not cache_ok and errors) else None,
+        )
+
+    def _install_dafny(self) -> ToolStatus:
+        """Installs native Dafny from `dafny-lang/dafny` GitHub releases into `tools/dafny/` (or `dotnet tool install`)."""
+        spec_name = "Dafny Verification-Aware Language"
+        if self.is_offline_or_blocked():
+            st = self.check_tool_status("dafny", allow_probes=False)
+            st.method = "offline_skipped"
+            st.detail = "Skipped Dafny network install under offline/test guard"
+            return st
+
+        exe_name = "dafny.exe" if os.name == "nt" else "dafny"
+        errors: List[str] = []
+        try:
+            archive_bytes, asset_name, tag_name, checksum_note = self._download_verified_github_release_zip(
+                DAFNY_GITHUB_REPO, "dafny"
+            )
+            if asset_name.lower().endswith(".zip"):
+                self._safe_extract_zip_preserving_layout(archive_bytes, self.dafny_dir)
+            elif asset_name.lower().endswith((".tar.gz", ".tgz")):
+                self._safe_extract_targz_preserving_layout(archive_bytes, self.dafny_dir, strip_top_dir=False)
+            else:
+                raise ValueError(f"Unsupported Dafny release archive format: {asset_name!r}")
+            self._flatten_single_subdir(self.dafny_dir, exe_name)
+            register_process_bin_dir(self.dafny_dir)
+            found = self.dafny_dir / exe_name
+            if not found.is_file():
+                found = self.find_binary("dafny") or (self.dafny_dir / "Dafny.dll")
+            if found and Path(found).exists():
+                register_process_bin_dir(Path(found).parent)
+                return ToolStatus(
+                    tool_id="dafny",
+                    display_name=spec_name,
+                    category="binary",
+                    installed=True,
+                    path_or_source=str(found),
+                    version=tag_name,
+                    method="github_release",
+                    detail=f"Installed Dafny into {self.dafny_dir} ({checksum_note})",
+                    installed_now=True,
+                )
+            errors.append("Dafny executable not found after archive extraction")
+        except Exception as exc:
+            errors.append(f"github_release: {exc}")
+
+        dotnet_bin = shutil.which("dotnet")
+        if dotnet_bin:
+            self.dotnet_tools_dir.mkdir(parents=True, exist_ok=True)
+            self._trace(f"[*] Falling back to `dotnet tool install --tool-path {self.dotnet_tools_dir} dafny`...")
+            proc = _run_quiet_subprocess(
+                [dotnet_bin, "tool", "install", "--tool-path", str(self.dotnet_tools_dir), "dafny"]
+            )
+            if proc.returncode == 0 or (self.dotnet_tools_dir / exe_name).is_file():
+                register_process_bin_dir(self.dotnet_tools_dir)
+                cand = self.dotnet_tools_dir / exe_name
+                return ToolStatus(
+                    tool_id="dafny",
+                    display_name=spec_name,
+                    category="binary",
+                    installed=cand.is_file(),
+                    path_or_source=str(cand) if cand.is_file() else str(self.dotnet_tools_dir),
+                    method="dotnet_tool",
+                    detail=f"Installed Dafny via dotnet tool into {self.dotnet_tools_dir}",
+                    installed_now=True,
+                )
+            errors.append(f"dotnet_tool: {(proc.stderr or proc.stdout)[-200:]}")
+
+        return ToolStatus(
+            tool_id="dafny",
+            display_name=spec_name,
+            category="binary",
+            installed=False,
+            method="failed",
+            error="; ".join(errors) or "Unable to install Dafny",
+        )
+
+    def _install_verus(self) -> ToolStatus:
+        """Installs native Verus from `verus-lang/verus` GitHub releases into `tools/verus/` preserving side-by-side binaries."""
+        spec_name = "Verus Rust SMT Verifier"
+        if self.is_offline_or_blocked():
+            st = self.check_tool_status("verus", allow_probes=False)
+            st.method = "offline_skipped"
+            st.detail = "Skipped Verus network install under offline/test guard"
+            return st
+
+        exe_name = "verus.exe" if os.name == "nt" else "verus"
+        try:
+            archive_bytes, asset_name, tag_name, checksum_note = self._download_verified_github_release_zip(
+                VERUS_GITHUB_REPO, "verus"
+            )
+            if asset_name.lower().endswith(".zip"):
+                self._safe_extract_zip_preserving_layout(archive_bytes, self.verus_dir)
+            elif asset_name.lower().endswith((".tar.gz", ".tgz")):
+                self._safe_extract_targz_preserving_layout(archive_bytes, self.verus_dir, strip_top_dir=False)
+            else:
+                raise ValueError(f"Unsupported Verus release archive format: {asset_name!r}")
+            self._flatten_single_subdir(self.verus_dir, exe_name)
+            register_process_bin_dir(self.verus_dir)
+            found = self.verus_dir / exe_name
+            if not found.is_file() and self.verus_dir.is_dir():
+                nested = sorted(self.verus_dir.glob(f"*/{exe_name}"))
+                if nested:
+                    found = nested[0]
+                    register_process_bin_dir(found.parent)
+            if found.is_file():
+                return ToolStatus(
+                    tool_id="verus",
+                    display_name=spec_name,
+                    category="binary",
+                    installed=True,
+                    path_or_source=str(found),
+                    version=tag_name,
+                    method="github_release",
+                    detail=f"Installed Verus + Z3 + vstd side-by-side at {found.parent} ({checksum_note})",
+                    installed_now=True,
+                )
+            return ToolStatus(
+                tool_id="verus",
+                display_name=spec_name,
+                category="binary",
+                installed=False,
+                path_or_source=str(self.verus_dir),
+                method="failed",
+                error=f"{exe_name} not found inside Verus archive {asset_name}",
+            )
+        except Exception as exc:
+            return ToolStatus(
+                tool_id="verus",
+                display_name=spec_name,
+                category="binary",
+                installed=False,
+                method="failed",
+                error=str(exc),
+            )
+
+    def _install_kani(self) -> ToolStatus:
+        """Uses native `cargo-kani` if present, or resource-gated builds `rfchunt-kani:latest` from `docker/Dockerfile.kani`."""
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+
+        spec_name = "Kani Rust Bounded Model Checker"
+        native = self.find_binary("cargo-kani") or (Path(shutil.which("cargo-kani")) if shutil.which("cargo-kani") else None)
+        if native is not None:
+            return ToolStatus(
+                tool_id="kani",
+                display_name=spec_name,
+                category="docker",
+                installed=True,
+                path_or_source=str(native),
+                method="already_installed",
+                detail=f"Native cargo-kani already installed at {native}",
+            )
+        if self.is_offline_or_blocked():
+            return ToolStatus(
+                tool_id="kani",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="offline_skipped",
+                detail="Skipped Kani Docker build under offline/test guard",
+            )
+        docker_bin = self._docker_available()
+        docker_ok = bool(docker_bin and self._docker_daemon_responsive())
+        budget = evaluate_resource_budget("kani", docker_daemon=docker_ok, target_path=str(self.repo_root))
+        if not docker_ok or not budget.get("eligible", True):
+            reasons = list(budget.get("reasons") or [])
+            if not docker_ok and "docker_daemon_unavailable" not in reasons:
+                reasons.append("docker_daemon_unavailable" if docker_bin else "docker_cli_missing")
+            return ToolStatus(
+                tool_id="kani",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="resource_gated",
+                detail=f"Kani Docker build gated ({', '.join(reasons)})",
+            )
+        dockerfile = self.repo_root / "docker" / "Dockerfile.kani"
+        if not dockerfile.is_file():
+            return ToolStatus(
+                tool_id="kani",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="dockerfile_missing",
+                error=f"Dockerfile not found at {dockerfile}",
+            )
+        self._trace(f"[*] Building Docker image {KANI_DOCKER_IMAGE} from {dockerfile}...")
+        proc = _run_quiet_subprocess(
+            [str(docker_bin), "build", "-t", KANI_DOCKER_IMAGE, "-f", str(dockerfile), "."],
+            cwd=self.repo_root,
+        )
+        img_id = self._docker_image_id(KANI_DOCKER_IMAGE)
+        if proc.returncode == 0 or img_id:
+            return ToolStatus(
+                tool_id="kani",
+                display_name=spec_name,
+                category="docker",
+                installed=True,
+                path_or_source=KANI_DOCKER_IMAGE,
+                version=img_id[:16] if img_id else None,
+                method="docker_build",
+                detail=f"Built {KANI_DOCKER_IMAGE}",
+                installed_now=True,
+            )
+        return ToolStatus(
+            tool_id="kani",
+            display_name=spec_name,
+            category="docker",
+            installed=False,
+            method="docker_build_failed",
+            error=(proc.stderr or proc.stdout or f"docker build exited {proc.returncode}")[-240:],
+        )
+
+    def _install_aeneas_charon(self) -> ToolStatus:
+        """Uses native `charon`+`aeneas` if present, or resource-gated builds `rfchunt-aeneas-charon:latest`."""
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+
+        spec_name = "Aeneas & Charon Rust-to-Lean 4 Verifier"
+        charon_bin = self.find_binary("charon") or (Path(shutil.which("charon")) if shutil.which("charon") else None)
+        aeneas_bin = self.find_binary("aeneas") or (Path(shutil.which("aeneas")) if shutil.which("aeneas") else None)
+        if charon_bin and aeneas_bin:
+            return ToolStatus(
+                tool_id="aeneas_charon",
+                display_name=spec_name,
+                category="docker",
+                installed=True,
+                path_or_source=str(aeneas_bin),
+                method="already_installed",
+                detail=f"Native charon ({charon_bin}) & aeneas ({aeneas_bin}) already installed",
+            )
+        if self.is_offline_or_blocked():
+            return ToolStatus(
+                tool_id="aeneas_charon",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="offline_skipped",
+                detail="Skipped Aeneas/Charon Docker build under offline/test guard",
+            )
+        docker_bin = self._docker_available()
+        docker_ok = bool(docker_bin and self._docker_daemon_responsive())
+        budget = evaluate_resource_budget("aeneas_charon", docker_daemon=docker_ok, target_path=str(self.repo_root))
+        if not docker_ok or not budget.get("eligible", True):
+            reasons = list(budget.get("reasons") or [])
+            if not docker_ok:
+                reasons.append("docker_daemon_unavailable" if docker_bin else "docker_cli_missing")
+            return ToolStatus(
+                tool_id="aeneas_charon",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="resource_gated",
+                detail=f"Aeneas/Charon Docker build gated ({', '.join(reasons)})",
+            )
+        dockerfile = self.repo_root / "docker" / "Dockerfile.aeneas-charon"
+        if not dockerfile.is_file():
+            return ToolStatus(
+                tool_id="aeneas_charon",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="dockerfile_missing",
+                error=f"Dockerfile not found at {dockerfile}",
+            )
+        self._trace(f"[*] Building Docker image {AENEAS_CHARON_DOCKER_IMAGE} from {dockerfile}...")
+        proc = _run_quiet_subprocess(
+            [str(docker_bin), "build", "-t", AENEAS_CHARON_DOCKER_IMAGE, "-f", str(dockerfile), "."],
+            cwd=self.repo_root,
+        )
+        img_id = self._docker_image_id(AENEAS_CHARON_DOCKER_IMAGE)
+        if proc.returncode == 0 or img_id:
+            return ToolStatus(
+                tool_id="aeneas_charon",
+                display_name=spec_name,
+                category="docker",
+                installed=True,
+                path_or_source=AENEAS_CHARON_DOCKER_IMAGE,
+                version=img_id[:16] if img_id else None,
+                method="docker_build",
+                detail=f"Built {AENEAS_CHARON_DOCKER_IMAGE}",
+                installed_now=True,
+            )
+        return ToolStatus(
+            tool_id="aeneas_charon",
+            display_name=spec_name,
+            category="docker",
+            installed=False,
+            method="docker_build_failed",
+            error=(proc.stderr or proc.stdout or f"docker build exited {proc.returncode}")[-240:],
+        )
+
+    def _install_rocq_mathcomp(self) -> ToolStatus:
+        """Uses native `rocq`/`coqc` if present, or resource-gated pulls `mathcomp/mathcomp` Docker image."""
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+
+        spec_name = "Rocq / Coq + MathComp Theorem Prover"
+        rocq_bin = (
+            self.find_binary("rocq")
+            or self.find_binary("coqc")
+            or (Path(shutil.which("rocq")) if shutil.which("rocq") else None)
+            or (Path(shutil.which("coqc")) if shutil.which("coqc") else None)
+        )
+        if rocq_bin is not None:
+            return ToolStatus(
+                tool_id="rocq_mathcomp",
+                display_name=spec_name,
+                category="docker",
+                installed=True,
+                path_or_source=str(rocq_bin),
+                method="already_installed",
+                detail=f"Native Rocq/Coq already installed at {rocq_bin}",
+            )
+        if self.is_offline_or_blocked():
+            return ToolStatus(
+                tool_id="rocq_mathcomp",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="offline_skipped",
+                detail="Skipped Rocq/MathComp Docker pull under offline/test guard",
+            )
+        docker_bin = self._docker_available()
+        docker_ok = bool(docker_bin and self._docker_daemon_responsive())
+        budget = evaluate_resource_budget("rocq_mathcomp", docker_daemon=docker_ok, target_path=str(self.repo_root))
+        if not docker_ok or not budget.get("eligible", True):
+            reasons = list(budget.get("reasons") or [])
+            if not docker_ok:
+                reasons.append("docker_daemon_unavailable" if docker_bin else "docker_cli_missing")
+            return ToolStatus(
+                tool_id="rocq_mathcomp",
+                display_name=spec_name,
+                category="docker",
+                installed=False,
+                method="resource_gated",
+                detail=f"Rocq/MathComp Docker pull gated ({', '.join(reasons)})",
+            )
+        last_err = ""
+        for image_ref in (ROCQ_MATHCOMP_DOCKER_IMAGE, *ROCQ_MATHCOMP_FALLBACK_IMAGES):
+            res = self._install_docker_image(image_ref, "rocq_mathcomp", spec_name)
+            if res.installed:
+                return res
+            last_err = res.error or res.detail or ""
+        return ToolStatus(
+            tool_id="rocq_mathcomp",
+            display_name=spec_name,
+            category="docker",
+            installed=False,
+            method="docker_pull_failed",
+            error=last_err or "Failed to pull Rocq/MathComp Docker image",
+        )
+
+    def _install_isabelle_hol(self) -> ToolStatus:
+        """Pulls `makarius/isabelle` Docker image (when not native) and populates `tools/afp/` (`thys/`)."""
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+
+        spec_name = "Isabelle/HOL + Archive of Formal Proofs (AFP)"
+        if self.is_offline_or_blocked():
+            st = self.check_tool_status("isabelle_hol", allow_probes=False)
+            st.method = "offline_skipped"
+            st.detail = "Skipped Isabelle/AFP install under offline/test guard"
+            return st
+
+        isa_bin = self.find_binary("isabelle") or (Path(shutil.which("isabelle")) if shutil.which("isabelle") else None)
+        runtime_ok = isa_bin is not None
+        runtime_src: Optional[str] = str(isa_bin) if isa_bin else None
+        runtime_ver: Optional[str] = None
+        runtime_method = "already_installed" if isa_bin else "missing"
+        installed_now = False
+        errors: List[str] = []
+
+        if not runtime_ok:
+            docker_bin = self._docker_available()
+            docker_ok = bool(docker_bin and self._docker_daemon_responsive())
+            if docker_ok:
+                for image_ref in (ISABELLE_HOL_DOCKER_IMAGE, *ISABELLE_HOL_FALLBACK_IMAGES):
+                    img_id = self._docker_image_id(image_ref)
+                    if img_id:
+                        runtime_ok = True
+                        runtime_src = image_ref
+                        runtime_ver = img_id[:16]
+                        runtime_method = "docker"
+                        break
+            if not runtime_ok:
+                budget = evaluate_resource_budget("isabelle_hol", docker_daemon=docker_ok, target_path=str(self.repo_root))
+                if not docker_ok or not budget.get("eligible", True):
+                    reasons = list(budget.get("reasons") or [])
+                    if not docker_ok:
+                        reasons.append("docker_daemon_unavailable" if docker_bin else "docker_cli_missing")
+                    runtime_method = "resource_gated"
+                    errors.append(f"Isabelle Docker pull gated ({', '.join(reasons)})")
+                else:
+                    for image_ref in (ISABELLE_HOL_DOCKER_IMAGE, *ISABELLE_HOL_FALLBACK_IMAGES):
+                        res = self._install_docker_image(image_ref, "isabelle_hol", spec_name)
+                        if res.installed:
+                            runtime_ok = True
+                            runtime_src = image_ref
+                            runtime_ver = res.version
+                            runtime_method = "docker_pull"
+                            installed_now = True
+                            break
+                        errors.append(res.error or f"docker pull failed for {image_ref}")
+
+        # Populate tools/afp/ (thys/) via shallow git clone or afp-current.tar.gz fallback
+        afp_thys = self.afp_root / "thys"
+        if not afp_thys.is_dir():
+            if self.afp_root.exists():
+                self._trace(f"[*] Removing incomplete AFP directory at {self.afp_root}...")
+                shutil.rmtree(self.afp_root, ignore_errors=True)
+            git_bin = shutil.which("git")
+            cloned = False
+            if git_bin:
+                self.afp_root.parent.mkdir(parents=True, exist_ok=True)
+                self._trace(f"[*] Cloning AFP mirror ({AFP_REPO_URL}) into {self.afp_root}...")
+                p_afp = _run_quiet_subprocess([git_bin, "clone", "--depth", "1", AFP_REPO_URL, str(self.afp_root)])
+                cloned = p_afp.returncode == 0 and afp_thys.is_dir()
+                if cloned:
+                    installed_now = True
+                else:
+                    errors.append(f"afp git clone exit {p_afp.returncode}: {(p_afp.stderr or '')[-160:]}")
+            if not cloned:
+                try:
+                    self._trace(f"[*] Downloading AFP tarball from {AFP_TARBALL_URL}...")
+                    tar_bytes = self._http_download_bytes(AFP_TARBALL_URL)
+                    self._safe_extract_targz_preserving_layout(tar_bytes, self.afp_root, strip_top_dir=True)
+                    if afp_thys.is_dir():
+                        installed_now = True
+                except Exception as exc:
+                    errors.append(f"afp tarball failed: {exc}")
+
+        afp_ok = afp_thys.is_dir()
+        overall_ok = bool(runtime_ok and afp_ok)
+        return ToolStatus(
+            tool_id="isabelle_hol",
+            display_name=spec_name,
+            category="docker",
+            installed=overall_ok,
+            path_or_source=runtime_src if overall_ok else None,
+            version=runtime_ver,
+            method=runtime_method,
+            detail=f"Isabelle runtime={'ok' if runtime_ok else 'missing'} ({runtime_src or 'none'}), AFP thys={'ok' if afp_ok else 'missing'}",
+            installed_now=installed_now,
+            error="; ".join(errors) if (not overall_ok and errors) else None,
+        )
+
+    def _install_fstar_hacl(self) -> ToolStatus:
+        """Pulls `fstarlang/fstar:latest` (when not native) and shallow-clones `hacl-star/hacl-star` into `tools/hacl-star/`."""
+        from engine.ensemble_orchestrator import evaluate_resource_budget
+
+        spec_name = "F* + Z3 + HACL* / Low* Crypto Verifier"
+        if self.is_offline_or_blocked():
+            st = self.check_tool_status("fstar_hacl", allow_probes=False)
+            st.method = "offline_skipped"
+            st.detail = "Skipped F*/HACL* install under offline/test guard"
+            return st
+
+        fstar_bin = (
+            self.find_binary("fstar.exe")
+            or self.find_binary("fstar")
+            or (Path(shutil.which("fstar.exe")) if shutil.which("fstar.exe") else None)
+            or (Path(shutil.which("fstar")) if shutil.which("fstar") else None)
+        )
+        runtime_ok = fstar_bin is not None
+        runtime_src: Optional[str] = str(fstar_bin) if fstar_bin else None
+        runtime_ver: Optional[str] = None
+        runtime_method = "already_installed" if fstar_bin else "missing"
+        installed_now = False
+        errors: List[str] = []
+
+        if not runtime_ok:
+            docker_bin = self._docker_available()
+            docker_ok = bool(docker_bin and self._docker_daemon_responsive())
+            if docker_ok:
+                img_id = self._docker_image_id(FSTAR_DOCKER_IMAGE)
+                if img_id:
+                    runtime_ok = True
+                    runtime_src = FSTAR_DOCKER_IMAGE
+                    runtime_ver = img_id[:16]
+                    runtime_method = "docker"
+            if not runtime_ok:
+                budget = evaluate_resource_budget("fstar_hacl", docker_daemon=docker_ok, target_path=str(self.repo_root))
+                if not docker_ok or not budget.get("eligible", True):
+                    reasons = list(budget.get("reasons") or [])
+                    if not docker_ok:
+                        reasons.append("docker_daemon_unavailable" if docker_bin else "docker_cli_missing")
+                    runtime_method = "resource_gated"
+                    errors.append(f"F* Docker pull gated ({', '.join(reasons)})")
+                else:
+                    res = self._install_docker_image(FSTAR_DOCKER_IMAGE, "fstar_hacl", spec_name)
+                    if res.installed:
+                        runtime_ok = True
+                        runtime_src = FSTAR_DOCKER_IMAGE
+                        runtime_ver = res.version
+                        runtime_method = "docker_pull"
+                        installed_now = True
+                    elif res.error:
+                        errors.append(res.error)
+
+        # Shallow-clone hacl-star/hacl-star into tools/hacl-star/
+        hacl_ready = (self.hacl_star_root / "Makefile").is_file() or (self.hacl_star_root / "code").is_dir()
+        if not hacl_ready:
+            if self.hacl_star_root.exists():
+                self._trace(f"[*] Removing incomplete HACL* directory at {self.hacl_star_root}...")
+                shutil.rmtree(self.hacl_star_root, ignore_errors=True)
+            git_bin = shutil.which("git")
+            if git_bin:
+                self.hacl_star_root.parent.mkdir(parents=True, exist_ok=True)
+                self._trace(f"[*] Cloning {HACL_STAR_REPO_URL} (--depth 1) into {self.hacl_star_root}...")
+                p_hacl = _run_quiet_subprocess([git_bin, "clone", "--depth", "1", HACL_STAR_REPO_URL, str(self.hacl_star_root)])
+                if p_hacl.returncode == 0 and ((self.hacl_star_root / "Makefile").is_file() or (self.hacl_star_root / "code").is_dir()):
+                    hacl_ready = True
+                    installed_now = True
+                else:
+                    errors.append(f"hacl-star clone exit {p_hacl.returncode}: {(p_hacl.stderr or '')[-160:]}")
+            else:
+                errors.append("git executable missing for hacl-star clone")
+
+        overall_ok = bool(runtime_ok and hacl_ready)
+        return ToolStatus(
+            tool_id="fstar_hacl",
+            display_name=spec_name,
+            category="docker",
+            installed=overall_ok,
+            path_or_source=runtime_src if overall_ok else None,
+            version=runtime_ver,
+            method=runtime_method,
+            detail=f"F* runtime={'ok' if runtime_ok else 'missing'} ({runtime_src or 'none'}), hacl-star={'ok' if hacl_ready else 'missing'}",
+            installed_now=installed_now,
+            error="; ".join(errors) if (not overall_ok and errors) else None,
+        )
+
+    # ------------------------------------------------------------------
     # 8 Money-Making Tools Provisioners (Workstream R5 / M7)
     # ------------------------------------------------------------------
 
@@ -4299,6 +5357,22 @@ class ToolProvisioner:
             res = self._install_openpipe_art()
         elif tool_id == "formal_papers":
             res = self._install_formal_papers()
+        elif tool_id == "scilean":
+            res = self._install_scilean()
+        elif tool_id == "dafny":
+            res = self._install_dafny()
+        elif tool_id == "verus":
+            res = self._install_verus()
+        elif tool_id == "kani":
+            res = self._install_kani()
+        elif tool_id == "aeneas_charon":
+            res = self._install_aeneas_charon()
+        elif tool_id == "rocq_mathcomp":
+            res = self._install_rocq_mathcomp()
+        elif tool_id == "isabelle_hol":
+            res = self._install_isabelle_hol()
+        elif tool_id == "fstar_hacl":
+            res = self._install_fstar_hacl()
         else:
             res = current
 
@@ -4312,6 +5386,7 @@ class ToolProvisioner:
         tool_ids: Optional[Sequence[str]] = None,
         include_docker: bool = True,
         include_models: bool = True,
+        include_formal_stack: bool = False,
         auto_fix_docker: bool = True,
         force: bool = False,
         max_workers: Optional[int] = None,
@@ -4321,15 +5396,27 @@ class ToolProvisioner:
         needed by RFCHunt using bounded parallelism and safe dependency ordering.
         """
         t0 = time.monotonic()
+        formal_set = set(FORMAL_VERIFICATION_TOOL_IDS)
         if tool_ids is not None:
             requested = [tid for tid in tool_ids if include_models or tid != "ollama_models"]
+            if include_formal_stack:
+                spec_map = {s.tool_id: s for s in TOOL_CATALOG}
+                for ftid in FORMAL_VERIFICATION_TOOL_IDS:
+                    if ftid not in requested and (
+                        include_docker or spec_map.get(ftid) is None or spec_map[ftid].category != "docker"
+                    ):
+                        requested.append(ftid)
             if "ollama_models" in requested and "ollama" not in requested:
                 requested.insert(0, "ollama")
         else:
             requested = [
                 spec.tool_id
                 for spec in TOOL_CATALOG
-                if (spec.default_in_setup or (include_docker and spec.category == "docker"))
+                if (
+                    spec.default_in_setup
+                    or (include_formal_stack and spec.tool_id in formal_set)
+                    or (include_docker and spec.category == "docker" and spec.tool_id not in formal_set)
+                )
                 and (include_models or spec.tool_id != "ollama_models")
                 and (include_docker or spec.category != "docker")
             ]
@@ -4438,6 +5525,38 @@ class ToolProvisioner:
             force=force,
         )
 
+    def ensure_formal_verification_stack(
+        self,
+        *,
+        tool_ids: Optional[Sequence[str]] = None,
+        include_docker: bool = True,
+        parallel: bool = True,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Checks and provisions the multi-prover formal verification stack
+        (Z3, Lean 4, formal-papers, SciLean, Dafny, Verus, Kani, Aeneas/Charon,
+        Rocq/MathComp, Isabelle/HOL+AFP, F*+HACL*).
+        """
+        spec_map = {s.tool_id: s for s in TOOL_CATALOG}
+        base_ids = list(tool_ids or FORMAL_VERIFICATION_TOOL_IDS)
+        selected = [
+            tid
+            for tid in base_ids
+            if include_docker or spec_map.get(tid) is None or spec_map[tid].category != "docker"
+        ]
+        summary = self.ensure_all(
+            tool_ids=selected,
+            include_docker=include_docker,
+            include_models=False,
+            auto_fix_docker=include_docker,
+            force=force,
+            max_workers=None if parallel else 1,
+        )
+        summary["toolkit"] = "formal_verification_stack"
+        summary["include_docker"] = bool(include_docker)
+        return summary
+
 
 _DEFAULT_PROVISIONER: Optional[ToolProvisioner] = None
 _DEFAULT_LOCK = threading.Lock()
@@ -4464,6 +5583,7 @@ def ensure_all_tools(
     tool_ids: Optional[Sequence[str]] = None,
     include_docker: bool = True,
     include_models: bool = True,
+    include_formal_stack: bool = False,
     auto_fix_docker: bool = True,
     allow_in_tests: bool = False,
     force: bool = False,
@@ -4472,6 +5592,7 @@ def ensure_all_tools(
         tool_ids=tool_ids,
         include_docker=include_docker,
         include_models=include_models,
+        include_formal_stack=include_formal_stack,
         auto_fix_docker=auto_fix_docker,
         force=force,
     )
@@ -4525,5 +5646,22 @@ def ensure_money_toolkit(
 ) -> Dict[str, Any]:
     return get_tool_provisioner(allow_in_tests=allow_in_tests, on_trace=on_trace).ensure_money_toolkit(
         include_heavy=include_heavy,
+        force=force,
+    )
+
+
+def ensure_formal_verification_stack(
+    *,
+    tool_ids: Optional[Sequence[str]] = None,
+    include_docker: bool = True,
+    parallel: bool = True,
+    allow_in_tests: bool = False,
+    force: bool = False,
+    on_trace: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    return get_tool_provisioner(allow_in_tests=allow_in_tests, on_trace=on_trace).ensure_formal_verification_stack(
+        tool_ids=tool_ids,
+        include_docker=include_docker,
+        parallel=parallel,
         force=force,
     )

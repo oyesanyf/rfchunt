@@ -720,6 +720,70 @@ def _tail_join(chunks: deque[str], limit: int = 2000) -> str:
     return joined[-limit:] if len(joined) > limit else joined
 
 
+def _probe_free_vram_mb() -> float:
+    """Safely probes runtime free VRAM in MB from `ollama_manager.get_runtime_system_resources()`."""
+    try:
+        from ollama_manager import get_runtime_system_resources
+
+        res = get_runtime_system_resources()
+        raw = res.get("free_vram_mb", 0.0) if isinstance(res, Mapping) else getattr(res, "free_vram_mb", 0.0)
+        return max(0.0, float(raw or 0.0))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def resolve_cpu_safe_cycle_model(
+    requested_model: str | None,
+    ollama_tags: Sequence[str],
+    *,
+    free_vram_mb: float | None = None,
+    force_heavy_on_cpu: bool = False,
+) -> tuple[str | None, str | None]:
+    """
+    Selects a CPU-safe local Ollama security model for the cycle when `free_vram_mb <= 0.0`,
+    downshifting >=20B/heavy MoE tags (e.g. `glm-4.7-flash`) to a compact <=9B security model
+    unless `force_heavy_on_cpu=True` or `RFCHUNT_FORCE_HEAVY_CPU_MODEL=1`.
+    """
+    from engine.gha_llm_verifier import (
+        is_compact_cpu_model,
+        is_heavy_cpu_bottleneck_model,
+        select_preferred_ollama_security_model,
+    )
+
+    eff_force = bool(force_heavy_on_cpu) or os.environ.get("RFCHUNT_FORCE_HEAVY_CPU_MODEL", "").strip() == "1"
+    eff_vram = _probe_free_vram_mb() if free_vram_mb is None else max(0.0, float(free_vram_mb))
+    req = (requested_model or "").strip() or None
+    if not ollama_tags:
+        return (req, None)
+
+    if eff_vram > 0.0:
+        if req:
+            return (req, None)
+        primary, _ = select_preferred_ollama_security_model(ollama_tags, free_vram_mb=eff_vram)
+        return (primary or None, None)
+
+    if req:
+        if not eff_force and is_heavy_cpu_bottleneck_model(req):
+            primary, _ = select_preferred_ollama_security_model(
+                ollama_tags,
+                explicit_model=req,
+                free_vram_mb=0.0,
+                prefer_compact_on_cpu=True,
+            )
+            if primary and primary != req:
+                return (primary, f"cpu_only_downshift_from:{req}")
+        return (req, None)
+
+    primary, _ = select_preferred_ollama_security_model(
+        ollama_tags,
+        free_vram_mb=0.0,
+        prefer_compact_on_cpu=True,
+    )
+    if primary:
+        return (primary, "cpu_only_auto_selected_compact_security_model" if is_compact_cpu_model(primary) else None)
+    return (None, None)
+
+
 def build_process_env(
     *,
     modelfusion_endpoint: str,
@@ -745,14 +809,7 @@ def build_process_env(
         env["LOCAL_MODEL"] = clean_model
         env["RFCHUNT_OLLAMA_MODEL"] = clean_model
     if "RFCHUNT_DISABLE_FUSION" not in env or "USE_MODEL_FUSION" not in env:
-        free_vram_mb = 0.0
-        try:
-            from ollama_manager import get_runtime_system_resources
-
-            free_vram_mb = float(getattr(get_runtime_system_resources(), "free_vram_mb", 0.0) or 0.0)
-        except Exception:  # noqa: BLE001
-            free_vram_mb = 0.0
-        if free_vram_mb <= 0.0:
+        if _probe_free_vram_mb() <= 0.0:
             env.setdefault("RFCHUNT_DISABLE_FUSION", "1")
             env.setdefault("USE_MODEL_FUSION", "0")
     return env
@@ -3517,10 +3574,11 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             ooda_cmd.extend(["--eligibility-db", args.eligibility_db])
         if args.embedded:
             ooda_cmd.append("--embedded")
+        eff_model = ctx.get("effective_model", getattr(args, "model", None))
         if args.no_llm:
             ooda_cmd.append("--no-llm")
-        if args.model:
-            ooda_cmd.extend(["--model", args.model])
+        if eff_model:
+            ooda_cmd.extend(["--model", eff_model])
 
         ooda_res = run_step(
             f"stage2_fast_ooda:{t_slug}",
@@ -3540,7 +3598,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             ens_timeout_sec, ens_max_dur_sec = compute_stage3_ensemble_timeout(
                 getattr(args, "ensemble_timeout_sec", None),
                 base_step_timeout_sec=getattr(args, "step_timeout_sec", None),
-                model=args.model,
+                model=eff_model,
                 no_llm=bool(args.no_llm),
                 embedded=bool(args.embedded),
                 env=env,
@@ -3580,8 +3638,8 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 ens_cmd.append("--no-llm")
             if args.no_external_scanners:
                 ens_cmd.append("--no-external-scanners")
-            if args.model:
-                ens_cmd.extend(["--model", args.model])
+            if eff_model:
+                ens_cmd.extend(["--model", eff_model])
 
             env_retries_raw = str(env.get("RFCHUNT_STAGE3_ENSEMBLE_RETRIES") or "").strip()
             raw_ens_retries = getattr(args, "ensemble_retries", None)
@@ -5152,6 +5210,8 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
         "ollama_endpoint": ollama_endpoint,
         "ollama_models_count": len(ollama_tags),
         "installed_abliterated_models": abliterated_tags,
+        "effective_model": ctx.get("effective_model", getattr(args, "model", None)),
+        "model_downshift_reason": ctx.get("model_downshift_reason"),
         "ml_program_selection": {
             "pareto_knee_winner": ml_program_selection.get("pareto_knee_winner"),
             "preset": ml_program_selection.get("preset"),
@@ -5485,20 +5545,31 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         t for t in ollama_tags
         if any(k in t.lower() for k in ("abliterat", "obliterat", "foundation-sec"))
     ]
+    req_model = getattr(args, "model", None)
+    effective_model, model_downshift_reason = (
+        (req_model, None)
+        if (args.embedded or args.dry_run)
+        else resolve_cpu_safe_cycle_model(req_model, ollama_tags)
+    )
 
     env = build_process_env(
         modelfusion_endpoint=mf_endpoint,
         ollama_endpoint=ollama_endpoint,
         use_modelfusion=mf_reachable and not args.no_modelfusion,
-        model_override=args.model,
+        model_override=effective_model,
         offline=args.embedded,
     )
     env["RFCHUNT_OUT_DIR"] = str(out_root)
     env["RFCHUNT_PAUSE_SENTINEL"] = str(pause_sentinel_path)
     env["RFCHUNT_PROGRESS_LOG"] = "0" if (args.json_out or args.dry_run) else "1"
+    model_banner = (
+        f"{effective_model} (cpu-only from {req_model or 'auto'})"
+        if model_downshift_reason
+        else (effective_model or "auto")
+    )
     _emit_progress(
         f"=== Cycle #{cycle_num} started | modelfusion={'UP' if mf_reachable else 'OLLAMA_DIRECT'} "
-        f"| model={args.model or 'auto'} | max_repos={args.max_repos} "
+        f"| model={model_banner} | max_repos={args.max_repos} "
         f"| fusion={'off' if env.get('RFCHUNT_DISABLE_FUSION') == '1' else 'on'} ===",
         enabled=env["RFCHUNT_PROGRESS_LOG"] == "1",
     )
@@ -5573,6 +5644,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         "mf_reachable": mf_reachable,
         "ollama_tags": ollama_tags,
         "abliterated_tags": abliterated_tags,
+        "effective_model": effective_model,
+        "model_downshift_reason": model_downshift_reason,
         "dedup_db_path": dedup_db_path,
         "dedup_db": dedup_db,
         "shared_ledger_path": shared_ledger_path,

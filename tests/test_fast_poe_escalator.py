@@ -187,3 +187,50 @@ def test_ide_setup_script_creates_tasks_and_mcp_snippet_without_global_mutation(
     assert "rfchunt" in json.loads(snippet_p.read_text(encoding="utf-8"))["mcpServers"]
     assert (ws / ".env.local").is_file()
     assert "HACKERONE_API_USERNAME" in (ws / ".env.local").read_text(encoding="utf-8")
+
+
+def test_fast_poe_escalator_stage3_reads_independent_oracle_id(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def handle(x): return x\n", encoding="utf-8")
+
+    cand: Dict[str, Any] = {
+        "rule_id": "HYP-IND-1",
+        "title": "Unchecked path join",
+        "severity": "HIGH",
+        "cwe": "CWE-22",
+        "file_path": str(repo / "app.py"),
+        "line_number": 1,
+        "epistemic_status": EpistemicStatus.UNRESOLVED.value,
+    }
+
+    def _ladder_with_independent_oracle_id(findings: List[Dict[str, Any]], **_kw: Any) -> Dict[str, Any]:
+        # Mirrors EvidenceVerificationResult.to_dict() which exposes `independent_oracle_id`,
+        # NOT `oracle_id` (`tool` alone would be `"hypothesis"` rather than `"hypothesis_pbt"`).
+        return {
+            "results": [
+                {
+                    "rule_id": "HYP-IND-1",
+                    "tool": "hypothesis",
+                    "independent_oracle_id": "hypothesis_pbt",
+                    "status": "reproduced_counterexample",
+                    "evidence": "Falsifying example: '../escape'",
+                }
+            ]
+        }
+
+    rep = escalate_candidates_fast(
+        [cand],
+        repo_path=repo,
+        enable_proof_oracle=False,
+        enable_formal_provers=False,
+        enable_poe_sandbox=False,
+        enable_behavioral_reproducer=False,
+        enable_evidence_ladder=True,
+        evidence_ladder_fn=_ladder_with_independent_oracle_id,
+        free_ram_probe_fn=lambda: 8.0,
+    )
+    assert rep.evidence_ladder_checked_count == 1
+    assert rep.promoted_runtime_count == 1
+    assert cand["epistemic_status"] == EpistemicStatus.PROVEN_RUNTIME.value
+    assert "hypothesis_pbt" in cand["independent_oracles"]

@@ -26,6 +26,9 @@ public section
     7. large_allocation_alone_never_proven_runtime
     8. large_allocation_alone_never_bounty_eligible
     9. patch_delta_requires_prefixed_failure_and_valid_preconditions
+   10. formal_prover_counterexample_never_proven_runtime
+   11. formal_prover_counterexample_caps_at_static_invariant
+   12. formal_prover_incomplete_or_missing_obligations_stays_unresolved
 -/
 
 namespace RFCHunt.EvidenceVerifier
@@ -44,6 +47,7 @@ inductive VerifierClass where
   | boundedModelChecker -- CBMC, Kani (bounded counterexample -> static invariant)
   | dynamicRuntimePbt   -- Hypothesis, fast-check, Jazzer, Go fuzz/race, Miri, Coyote, syzkaller+KASAN
   | kernelFaultInjection -- failslab / fail_page_alloc error-path verification
+  | formalTheoremProver -- Lean 4 (Mathlib/CSLib/SciLean/PaperLib), Rocq/MathComp, Isabelle/HOL+AFP, F*/HACL*, Dafny, Verus, Charon+Aeneas
   deriving DecidableEq, Repr
 
 /-- Normalized outcome emitted by `engine/evidence_verifiers.py`. -/
@@ -128,6 +132,14 @@ def deriveVerifierEpistemic (x : VerifierGateInput) : EpistemicState :=
             else
               EpistemicState.unresolved
           | _ => EpistemicState.unresolved
+      | VerifierClass.formalTheoremProver =>
+        match x.outcome with
+        | VerifierOutcome.staticCounterexample =>
+          if x.preconditionsValid then
+            EpistemicState.provenStaticInvariant
+          else
+            EpistemicState.unresolved
+        | _ => EpistemicState.unresolved
 
 /--
   Canonical HackerOne submission routing rule for verified evidence outcomes,
@@ -251,5 +263,40 @@ theorem patch_delta_requires_prefixed_failure_and_valid_preconditions
   cases hf : p.failedBeforeFix <;>
   cases hp : p.passedAfterFix <;>
   simp_all
+
+/-- Theorem 10: Formal theorem provers (Lean 4, Rocq, Isabelle, F*, Dafny, Verus, Aeneas) NEVER promote directly to PROVEN_RUNTIME without runtime execution. -/
+theorem formal_prover_counterexample_never_proven_runtime
+    (x : VerifierGateInput)
+    (h : x.vClass = VerifierClass.formalTheoremProver) :
+    deriveVerifierEpistemic x ≠ EpistemicState.provenRuntime := by
+  unfold deriveVerifierEpistemic
+  cases x.outcome <;> simp [h]
+  all_goals
+    split <;> try simp
+    split <;> simp
+
+/-- Theorem 11: A valid formal prover counterexample with zero missing obligations caps cleanly at PROVEN_STATIC_INVARIANT. -/
+theorem formal_prover_counterexample_caps_at_static_invariant
+    (x : VerifierGateInput)
+    (hc : x.vClass = VerifierClass.formalTheoremProver)
+    (ho : x.outcome = VerifierOutcome.staticCounterexample)
+    (hp : x.preconditionsValid = true)
+    (hm : x.missingObligations = 0) :
+    deriveVerifierEpistemic x = EpistemicState.provenStaticInvariant := by
+  simp [deriveVerifierEpistemic, hc, ho, hp, hm]
+
+/-- Theorem 12: Formal theorem prover results with missing obligations, incomplete outcomes, or invalid preconditions stay strictly UNRESOLVED (unless explicitly refuted). -/
+theorem formal_prover_incomplete_or_missing_obligations_stays_unresolved
+    (x : VerifierGateInput)
+    (hc : x.vClass = VerifierClass.formalTheoremProver)
+    (hnr : x.outcome ≠ VerifierOutcome.refutedExplicitGuard)
+    (hinc : x.missingObligations > 0 ∨ x.outcome ≠ VerifierOutcome.staticCounterexample ∨ x.preconditionsValid = false) :
+    deriveVerifierEpistemic x = EpistemicState.unresolved := by
+  unfold deriveVerifierEpistemic
+  cases ho : x.outcome <;> simp_all
+  · intro hm
+    rcases hinc with hgt | hp
+    · exact absurd hm (Nat.ne_of_gt hgt)
+    · exact hp
 
 end RFCHunt.EvidenceVerifier

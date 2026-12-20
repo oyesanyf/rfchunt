@@ -3845,6 +3845,50 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "bb_multi_prover_verify",
+        "description": (
+            "Run or check multi-prover formal verification across Lean 4 ecosystem (SciLean/mathlib), "
+            "Rocq + MathComp, Isabelle/HOL, F* + HACL*, Dafny, Verus, Kani, and Aeneas + Charon."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "finding": {
+                    "type": "object",
+                    "default": {},
+                    "description": "Finding dictionary to formally validate",
+                },
+                "repo_path": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional repository path for context/source resolution",
+                },
+                "provers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": [
+                            "lean4_ecosystem",
+                            "rocq_mathcomp",
+                            "isabelle_hol",
+                            "fstar_hacl",
+                            "dafny",
+                            "verus",
+                            "kani",
+                            "aeneas_charon",
+                        ],
+                    },
+                    "description": "Optional explicit subset of formal provers to execute",
+                },
+                "status_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, report multi-prover installation and readiness status without running proofs",
+                },
+            },
+        },
+    },
+    {
         "name": "bb_run_all_scan",
         "description": "Invoke RFCHunt's full `--all` (optionally `--all --ensemble --embedded`) unified security audit pipeline on an authorized local repository or target (shell=False, optional in-process embedded mode, dry-run, and Lean 4 formal verification).",
         "inputSchema": {
@@ -4715,6 +4759,73 @@ class BugBountyMCPServer:
                     if isinstance(cand, dict)
                 ]
             return payload
+
+        if name == "bb_multi_prover_verify":
+            status_only = _parse_strict_bool_arg(args.get("status_only", False), field_name="status_only")
+            raw_finding = args.get("finding")
+            if raw_finding is not None and not isinstance(raw_finding, dict):
+                raise TypeError("finding must be an object.")
+            finding = dict(raw_finding) if isinstance(raw_finding, dict) else {}
+
+            raw_repo = str(args.get("repo_path") or "").strip()
+            if "\x00" in raw_repo:
+                raise ValueError("Invalid repo_path containing NUL byte.")
+            repo_path: str | None = raw_repo or None
+
+            raw_provers = args.get("provers")
+            provers: list[str] | None = None
+            if raw_provers is not None:
+                if not isinstance(raw_provers, list) or not all(isinstance(x, str) for x in raw_provers):
+                    raise TypeError("provers must be a list of formal prover ID strings.")
+                allowed_provers = {
+                    "lean4_ecosystem",
+                    "rocq_mathcomp",
+                    "isabelle_hol",
+                    "fstar_hacl",
+                    "dafny",
+                    "verus",
+                    "kani",
+                    "aeneas_charon",
+                }
+                provers = [str(x).strip().lower() for x in raw_provers if str(x).strip()]
+                unknown = [p for p in provers if p not in allowed_provers]
+                if unknown:
+                    raise ValueError(f"Unsupported formal prover ID(s): {', '.join(unknown)}")
+
+            try:
+                from engine.formal_prover_suite import (
+                    get_multi_prover_status,
+                    validate_finding_with_formal_provers,
+                )
+            except ImportError as exc:
+                return {
+                    "status": "formal_prover_suite_not_available",
+                    "error": str(exc),
+                }
+
+            if status_only:
+                st_res = get_multi_prover_status()
+                st_payload = st_res.to_dict() if hasattr(st_res, "to_dict") else st_res
+                return {
+                    "status": "completed",
+                    "status_only": True,
+                    "multi_prover_status": st_payload,
+                }
+
+            sig = inspect.signature(validate_finding_with_formal_provers)
+            call_kwargs: dict[str, Any] = {}
+            if "repo_path" in sig.parameters:
+                call_kwargs["repo_path"] = repo_path
+            if "provers" in sig.parameters and provers is not None:
+                call_kwargs["provers"] = provers
+            with _suppress_stdout_to_stderr():
+                res = validate_finding_with_formal_provers(finding, **call_kwargs)
+            res_payload = res.to_dict() if hasattr(res, "to_dict") else res
+            return {
+                "status": "completed",
+                "status_only": False,
+                "result": res_payload,
+            }
 
         if name == "bb_run_all_scan":
             extra_flags_raw = args.get("extra_flags")

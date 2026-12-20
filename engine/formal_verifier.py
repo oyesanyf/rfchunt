@@ -827,6 +827,8 @@ def run_formal_verification_suite(
     reports_dir: Optional[Path] = None,
     findings_count: int = 0,
     use_native_binary: Optional[bool] = None,
+    include_multi_prover: bool = True,
+    provers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Runs BOTH Z3 SMT automated verification AND Lean 4 formal proof checking and persists JSON report."""
     t0 = time.monotonic()
@@ -839,12 +841,27 @@ def run_formal_verification_suite(
     )
     all_findings = list(z3_res.get("findings") or []) + list(lean_res.get("findings") or [])
     fp_audit = lean_res.get("formal_papers_audit") or {}
+
+    lean4_library_catalog: Dict[str, Any] = {}
+    multi_prover_status: Dict[str, Any] = {"enabled": False}
+    if include_multi_prover:
+        from engine.formal_prover_suite import Lean4LibraryCatalog, get_multi_prover_status
+
+        repo_root = Path(__file__).resolve().parent.parent
+        lean4_library_catalog = Lean4LibraryCatalog.discover(repo_root=repo_root)
+        multi_prover_status = get_multi_prover_status(repo_root=repo_root)
+        multi_prover_status["enabled"] = True
+        if provers is not None:
+            multi_prover_status["selected_provers"] = list(provers)
+
     payload: Dict[str, Any] = {
         "target_path": str(Path(target_path).resolve()),
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "z3_smt": z3_res,
         "lean4": lean_res,
         "formal_papers_audit": fp_audit,
+        "lean4_library_catalog": lean4_library_catalog,
+        "multi_prover_status": multi_prover_status,
         "axiom_dependencies": list(lean_res.get("axiom_dependencies") or []),
         "axioms_used": list(lean_res.get("axioms_used") or []),
         "kernel_check": lean_res.get("kernel_check") or {},

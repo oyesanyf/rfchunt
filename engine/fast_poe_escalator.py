@@ -75,6 +75,7 @@ class FastPoEEscalationReport:
     refuted_fp_count: int = 0
     unconfirmed_count: int = 0
     z3_checked_count: int = 0
+    formal_prover_checked_count: int = 0
     poe_sandbox_checked_count: int = 0
     behavioral_reproducer_checked_count: int = 0
     evidence_ladder_checked_count: int = 0
@@ -108,7 +109,7 @@ def _apply_static_invariant_promotion(
     finding["z3_status"] = "sat"
     finding["z3_witness"] = dict(witness or {})
     finding["independent_oracles"] = existing_oracles
-    if rationale and not finding.get("counterexample_witness"):
+    if (rationale or witness) and not finding.get("counterexample_witness"):
         finding["counterexample_witness"] = json.dumps(witness, ensure_ascii=True)[:500]
     attach_epistemic_metadata(
         finding,
@@ -1659,6 +1660,45 @@ class BehavioralSandboxReproducer:
         return {"status": "unconfirmed", "reproduced": False, "guard_blocked": False}
 
 
+_FORMAL_CRYPTO_PROTOCOL_RX = re.compile(
+    r"\b(?:crypto|constant[- ]time|side[- ]channel|aead|chacha|poly1305|aes|gcm|hmac|hkdf|"
+    r"ecdh|x25519|ed25519|ml[- ]?kem|kyber|dilithium|tls|handshake|key[- ]?exchange|protocol)\b",
+    re.IGNORECASE,
+)
+
+
+def _select_formal_prover_candidates(finding: Dict[str, Any]) -> List[str]:
+    explicit = str(finding.get("formal_prover") or finding.get("prover_tool") or "").strip().lower()
+    if explicit:
+        return [explicit]
+    fp = str(finding.get("file_path") or finding.get("file") or "").strip().lower()
+    ext = Path(fp).suffix if fp else ""
+    if ext == ".lean":
+        return ["lean4_ecosystem"]
+    if ext == ".v":
+        return ["rocq_mathcomp"]
+    if ext == ".thy":
+        return ["isabelle_hol"]
+    if ext in (".fst", ".fsti"):
+        return ["fstar_hacl"]
+    if ext == ".dfy":
+        return ["dafny"]
+    if ext == ".rs":
+        return ["verus", "aeneas_charon"]
+    formal_domain = str(finding.get("formal_domain") or "").strip().lower()
+    if formal_domain == "scientific_ml":
+        return ["lean4_ecosystem"]
+    if formal_domain == "crypto_protocol":
+        return ["fstar_hacl", "isabelle_hol"]
+    blob = " ".join(
+        str(finding.get(k) or "")
+        for k in ("title", "description", "category", "threat_category", "rule_id")
+    )
+    if _FORMAL_CRYPTO_PROTOCOL_RX.search(blob):
+        return ["fstar_hacl", "isabelle_hol"]
+    return []
+
+
 def escalate_candidates_fast(
     candidates: Sequence[Dict[str, Any]],
     *,
@@ -1669,11 +1709,13 @@ def escalate_candidates_fast(
     time_budget_sec: Optional[float] = None,
     min_free_ram_gb: float = 1.5,
     enable_proof_oracle: bool = True,
+    enable_formal_provers: Optional[bool] = None,
     enable_poe_sandbox: bool = True,
     enable_behavioral_reproducer: bool = True,
     enable_evidence_ladder: bool = True,
     enable_llm_harness: Optional[bool] = None,
     poe_verifier: Optional[Any] = None,
+    formal_prover_fn: Optional[Callable[..., Any]] = None,
     evidence_ladder_fn: Optional[Callable[..., Any]] = None,
     free_ram_probe_fn: Optional[Callable[[], float]] = None,
     pause_sentinel: Optional[Union[str, Path]] = None,
@@ -1764,6 +1806,97 @@ def escalate_candidates_fast(
                     )
         except Exception as exc:
             logger.debug("ProofOracleSuite stage failed: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Stage 1.5: Multi-Prover Formal Verification Suite (when applicable)
+    # ------------------------------------------------------------------
+    eff_formal_provers = (
+        bool(enable_formal_provers)
+        if enable_formal_provers is not None
+        else bool(formal_prover_fn is not None or enable_proof_oracle)
+    )
+    still_pending_formal = [
+        f
+        for f in selected
+        if str(f.get("epistemic_status") or "").strip().upper()
+        not in (EpistemicStatus.PROVEN_RUNTIME.value, EpistemicStatus.REFUTED.value)
+    ]
+    if eff_formal_provers and still_pending_formal and not _budget_exhausted():
+        try:
+            run_prover_callable: Optional[Callable[..., Any]] = formal_prover_fn
+            discover_fn: Optional[Callable[[str], Any]] = None
+            if run_prover_callable is None:
+                try:
+                    from engine.formal_prover_suite import discover_prover_runtime, run_formal_prover
+
+                    run_prover_callable = run_formal_prover
+                    discover_fn = discover_prover_runtime
+                except ImportError:
+                    run_prover_callable = None
+
+            if run_prover_callable is not None:
+                for f in still_pending_formal:
+                    if _budget_exhausted():
+                        break
+                    prover_cands = _select_formal_prover_candidates(f)
+                    if not prover_cands:
+                        continue
+                    chosen_prover: Optional[str] = None
+                    if enable_formal_provers is True or formal_prover_fn is not None or f.get("captured_output"):
+                        chosen_prover = prover_cands[0]
+                    elif discover_fn is not None:
+                        for pc in prover_cands:
+                            try:
+                                rt = discover_fn(pc)
+                                is_avail = (
+                                    bool(rt.get("available") or rt.get("installed"))
+                                    if isinstance(rt, dict)
+                                    else bool(getattr(rt, "available", False) or getattr(rt, "installed", False))
+                                )
+                                if is_avail:
+                                    chosen_prover = pc
+                                    break
+                            except Exception:
+                                continue
+                    if not chosen_prover:
+                        continue
+
+                    p_res = run_prover_callable(
+                        chosen_prover,
+                        f,
+                        repo_path=repo_path,
+                    )
+                    report.formal_prover_checked_count += 1
+                    fp_dict = (
+                        p_res.to_dict()
+                        if hasattr(p_res, "to_dict")
+                        else (dict(p_res) if isinstance(p_res, dict) else {})
+                    )
+                    f["formal_prover_result"] = fp_dict
+                    fp_status = str(fp_dict.get("status") or "").strip().lower()
+                    fp_oracle = str(
+                        fp_dict.get("independent_oracle_id") or fp_dict.get("oracle_id") or chosen_prover
+                    ).strip()
+                    if fp_status == "refuted_explicit_guard":
+                        _apply_refutation(
+                            f,
+                            reason=f"formal_prover_refuted:{fp_oracle}:{str(fp_dict.get('evidence') or '')[:140]}",
+                            oracle_id=fp_oracle,
+                        )
+                        report.refuted_fp_count += 1
+                        report.refuted_rule_ids.append(str(f.get("rule_id") or ""))
+                    elif fp_status == "static_counterexample":
+                        witness = dict(fp_dict.get("counterexample") or {})
+                        _apply_static_invariant_promotion(
+                            f,
+                            oracle_id=fp_oracle,
+                            witness=witness,
+                            rationale=str(fp_dict.get("evidence") or "formal_prover_counterexample"),
+                        )
+                        if fp_dict.get("reproducer_code") and not f.get("reproducer_test_code"):
+                            f["reproducer_test_code"] = str(fp_dict["reproducer_code"])
+        except Exception as exc:
+            logger.debug("FormalProverSuite stage failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Stage 2: PoEContainerVerifier (Docker or local isolated sandbox) WITH WRITE-BACK
@@ -1952,7 +2085,9 @@ def escalate_candidates_fast(
                 for idx_l, l_res in enumerate(l_results):
                     l_dict = l_res.to_dict() if hasattr(l_res, "to_dict") else (dict(l_res) if isinstance(l_res, dict) else {})
                     l_status = str(l_dict.get("status") or "").strip().lower()
-                    l_oracle = str(l_dict.get("oracle_id") or l_dict.get("tool") or "").strip().lower()
+                    l_oracle = str(
+                        l_dict.get("independent_oracle_id") or l_dict.get("oracle_id") or l_dict.get("tool") or ""
+                    ).strip().lower()
                     l_rule = str(l_dict.get("rule_id") or l_dict.get("finding_id") or "")
                     target_cand: Optional[Dict[str, Any]] = None
                     if l_rule and by_rule.get(l_rule):
@@ -1988,6 +2123,13 @@ def escalate_candidates_fast(
                         )
                         report.refuted_fp_count += 1
                         report.refuted_rule_ids.append(str(target_cand.get("rule_id") or ""))
+                    elif l_status == "static_counterexample":
+                        _apply_static_invariant_promotion(
+                            target_cand,
+                            oracle_id=l_oracle or "formal_theorem_prover",
+                            witness=dict(l_dict.get("counterexample") or {}),
+                            rationale=str(l_dict.get("evidence") or "evidence_ladder_static_counterexample"),
+                        )
             except Exception as exc:
                 logger.debug("EvidenceVerifiers ladder stage failed: %s", exc)
 

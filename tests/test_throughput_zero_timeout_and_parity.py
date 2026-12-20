@@ -1078,6 +1078,7 @@ def test_unbounded_http_probe_guard_lock_and_sse_pause_cancellation(
             "huihui_ai/glm-4.7-flash-abliterated:latest"
         ]
     finally:
+        ocg._SHARED_GUARD = None
         srv.shutdown()
         srv.server_close()
 
@@ -1507,3 +1508,209 @@ def test_stage_audit_targets_zero_timeout_and_mts_python_cmdi_poe(
         assert evaluate_taint_and_runtime_poc_gate(c_mts_safe, repo_path=repo)["passed"] is False
         assert c_ts_echo.get("poc_verified_runtime") is not True
         assert evaluate_taint_and_runtime_poc_gate(c_ts_echo, repo_path=repo)["passed"] is False
+
+
+def test_fast_ooda_skips_stage3_llm_on_low_info_only_and_runs_on_high(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import engine.ollama_concurrency_guard as ocg
+    from engine.ensemble_orchestrator import EnsembleOrchestrator
+    from engine.ollama_concurrency_guard import get_shared_ollama_guard
+
+    chat_calls: list[dict[str, Any]] = []
+
+    class _LoopbackOllamaHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps(
+                {"models": [{"name": "huihui_ai/foundation-sec-abliterated:8b"}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                chat_calls.append(json.loads(raw.decode("utf-8", errors="ignore")))
+            except ValueError:
+                chat_calls.append({})
+            payload_str = json.dumps({"findings": [], "confirmed_chains": [], "summary": "reviewed"})
+            body = json.dumps(
+                {
+                    "message": {"content": payload_str},
+                    "choices": [{"message": {"content": payload_str}}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackOllamaHandler)
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    ep_url = f"http://127.0.0.1:{srv.server_port}"
+
+    try:
+        monkeypatch.setenv("OLLAMA_HOST", ep_url)
+        monkeypatch.setenv("OLLAMA_ENDPOINT", ep_url)
+        monkeypatch.setenv("RFCHUNT_ENV_LOCAL", str(tmp_path / "missing.env.local"))
+        monkeypatch.setenv("RFCHUNT_OLLAMA_LOCK_PATH", str(tmp_path / "test_fast_ooda_ollama.lock"))
+        monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+        monkeypatch.delenv("RFCHUNT_LLM_MODEL", raising=False)
+        ocg._SHARED_GUARD = None
+        get_shared_ollama_guard().reset()
+
+        # 1. LOW-only repo (Dockerfile FROM alpine:latest -> AI-INFRA-K8S-004 LOW)
+        low_repo = tmp_path / "low_only_repo"
+        (low_repo / "docker").mkdir(parents=True)
+        (low_repo / "docker" / "Dockerfile").write_text("FROM alpine:latest\nRUN echo ok\n", encoding="utf-8")
+
+        orch_low = EnsembleOrchestrator(
+            reports_dir=str(tmp_path / "out_low"),
+            embedded=False,
+            enable_llm_verify=True,
+            no_external_scanners=True,
+            model="huihui_ai/foundation-sec-abliterated:8b",
+        )
+        res_low = orch_low.run_fast_parallel_ooda(
+            low_repo,
+            program="slack",
+            blackboard_db=":memory:",
+            max_cpu_workers=1,
+            max_duration_sec=30.0,
+        )
+        assert len(chat_calls) == 0
+        assert res_low["stage3"]["status"] == "skipped_low_severity_only"
+        assert res_low["stage3"]["candidates_evaluated"] == 0
+        assert res_low["stage3"]["skipped_low_severity_count"] >= 1
+        assert res_low["stage1_production_count"] >= 1
+        assert any("Dockerfile" in str(f.get("file_path") or "") for f in res_low["stage1"]["findings"])
+
+        # 2. HIGH + LOW repo -> Stage 3 LLM runs ONLY on HIGH candidate (and skips LOW if in stage2_selected[:5])
+        mixed_repo = tmp_path / "mixed_repo"
+        (mixed_repo / "docker").mkdir(parents=True)
+        (mixed_repo / "src").mkdir(parents=True)
+        (mixed_repo / "docker" / "Dockerfile").write_text("FROM alpine:latest\nRUN echo ok\n", encoding="utf-8")
+        (mixed_repo / "src" / "loader.py").write_text(
+            "import pickle\ndef load_blob(data: bytes):\n    return pickle.loads(data)\n",
+            encoding="utf-8",
+        )
+
+        orch_mixed = EnsembleOrchestrator(
+            reports_dir=str(tmp_path / "out_mixed"),
+            embedded=False,
+            enable_llm_verify=True,
+            no_external_scanners=True,
+            model="huihui_ai/foundation-sec-abliterated:8b",
+        )
+        res_mixed = orch_mixed.run_fast_parallel_ooda(
+            mixed_repo,
+            program="slack",
+            blackboard_db=":memory:",
+            max_cpu_workers=1,
+            max_duration_sec=30.0,
+        )
+        assert len(chat_calls) >= 1
+        assert (chat_calls[0].get("options") or {}).get("num_predict") == 1024
+        assert res_mixed["stage3"]["status"] == "completed"
+        assert res_mixed["stage3"]["candidates_evaluated"] >= 1
+        assert res_mixed["stage3"]["skipped_low_severity_count"] >= 1
+    finally:
+        ocg._SHARED_GUARD = None
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cpu_only_model_selection_prefers_foundation_sec_8b_and_honors_gpu_or_force_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ollama_manager
+    from engine.gha_llm_verifier import select_preferred_ollama_security_model
+    from scripts import autonomous_hunt as ah
+
+    installed = [
+        "huihui_ai/glm-4.7-flash-abliterated:latest",
+        "moondream:latest",
+        "huihui_ai/foundation-sec-abliterated:8b",
+        "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M",
+    ]
+    monkeypatch.delenv("RFCHUNT_FORCE_HEAVY_CPU_MODEL", raising=False)
+
+    # 1. CPU-only with requested_model=None -> foundation-sec-abliterated:8b
+    sel_auto, rsn_auto = ah.resolve_cpu_safe_cycle_model(None, installed, free_vram_mb=0.0)
+    assert sel_auto == "huihui_ai/foundation-sec-abliterated:8b"
+    assert rsn_auto == "cpu_only_auto_selected_compact_security_model"
+
+    p_auto, _fb_auto = select_preferred_ollama_security_model(
+        installed, free_ram_gb=32.0, free_vram_mb=0.0, prefer_compact_on_cpu=True
+    )
+    assert p_auto == "huihui_ai/foundation-sec-abliterated:8b"
+
+    # 2. CPU-only with explicit glm-4.7-flash-abliterated:latest -> downshifts to 8b
+    sel_ds, rsn_ds = ah.resolve_cpu_safe_cycle_model(
+        "huihui_ai/glm-4.7-flash-abliterated:latest", installed, free_vram_mb=0.0
+    )
+    assert sel_ds == "huihui_ai/foundation-sec-abliterated:8b"
+    assert rsn_ds == "cpu_only_downshift_from:huihui_ai/glm-4.7-flash-abliterated:latest"
+
+    p_ds, fb_ds = select_preferred_ollama_security_model(
+        installed,
+        explicit_model="huihui_ai/glm-4.7-flash-abliterated:latest",
+        free_ram_gb=32.0,
+        free_vram_mb=0.0,
+        prefer_compact_on_cpu=True,
+    )
+    assert p_ds == "huihui_ai/foundation-sec-abliterated:8b"
+    assert "huihui_ai/glm-4.7-flash-abliterated:latest" in fb_ds
+
+    # 3. CPU-only with force_heavy_on_cpu=True OR RFCHUNT_FORCE_HEAVY_CPU_MODEL=1 -> keeps heavy model
+    sel_force, rsn_force = ah.resolve_cpu_safe_cycle_model(
+        "huihui_ai/glm-4.7-flash-abliterated:latest", installed, free_vram_mb=0.0, force_heavy_on_cpu=True
+    )
+    assert sel_force == "huihui_ai/glm-4.7-flash-abliterated:latest"
+    assert rsn_force is None
+
+    monkeypatch.setenv("RFCHUNT_FORCE_HEAVY_CPU_MODEL", "1")
+    sel_env, rsn_env = ah.resolve_cpu_safe_cycle_model(
+        "huihui_ai/glm-4.7-flash-abliterated:latest", installed, free_vram_mb=0.0
+    )
+    assert sel_env == "huihui_ai/glm-4.7-flash-abliterated:latest"
+    assert rsn_env is None
+    monkeypatch.delenv("RFCHUNT_FORCE_HEAVY_CPU_MODEL", raising=False)
+
+    # 4. GPU host (free_vram_mb=24576.0) -> keeps explicit glm-4.7-flash-abliterated:latest
+    sel_gpu, rsn_gpu = ah.resolve_cpu_safe_cycle_model(
+        "huihui_ai/glm-4.7-flash-abliterated:latest", installed, free_vram_mb=24576.0
+    )
+    assert sel_gpu == "huihui_ai/glm-4.7-flash-abliterated:latest"
+    assert rsn_gpu is None
+
+    # 5. CPU-only with Gemma-4-12B (12B < 20B) -> kept verbatim
+    sel_12b, rsn_12b = ah.resolve_cpu_safe_cycle_model(
+        "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M", installed, free_vram_mb=0.0
+    )
+    assert sel_12b == "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M"
+    assert rsn_12b is None
+
+    # 6. CPU-only with ONLY heavy + vision-only moondream -> keeps heavy (never picks moondream)
+    sel_no8b, rsn_no8b = ah.resolve_cpu_safe_cycle_model(
+        "huihui_ai/glm-4.7-flash-abliterated:latest",
+        ["huihui_ai/glm-4.7-flash-abliterated:latest", "moondream:latest"],
+        free_vram_mb=0.0,
+    )
+    assert sel_no8b == "huihui_ai/glm-4.7-flash-abliterated:latest"
+    assert rsn_no8b is None
+
+    # 7. _probe_free_vram_mb handles dict return value from get_runtime_system_resources()
+    monkeypatch.setattr(ollama_manager, "get_runtime_system_resources", lambda: {"free_vram_mb": 24576.0})
+    assert ah._probe_free_vram_mb() == pytest.approx(24576.0)
+

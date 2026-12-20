@@ -1,0 +1,21 @@
+FROM rust:1.85-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    python3 \
+    git \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# kani-verifier v0.68.0 pulls home@0.5.12 which requires rustc >= 1.88; keep rust:1.85-slim-bookworm base and upgrade toolchain via rustup
+RUN rustup update stable --no-self-update \
+    && rustup default stable \
+    && cargo install --locked kani-verifier \
+    && cargo kani setup
+
+WORKDIR /work

@@ -488,7 +488,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             force=force,
         )
 
-        tools_map: Dict[str, Dict[str, Any]] = summary.get("tools", {})
+        raw_tools_map: Dict[str, Dict[str, Any]] = dict(summary.get("tools") or {})
+        for spec in TOOL_CATALOG:
+            if spec.tool_id not in raw_tools_map:
+                raw_tools_map[spec.tool_id] = prov.check_tool_status(
+                    spec.tool_id,
+                    allow_probes=not prov.is_offline_or_blocked(),
+                ).to_dict()
+        tools_map: Dict[str, Dict[str, Any]] = {
+            spec.tool_id: raw_tools_map[spec.tool_id]
+            for spec in TOOL_CATALOG
+            if spec.tool_id in raw_tools_map
+        }
+        summary["tools"] = tools_map
+        summary["total"] = len(tools_map)
+        summary["installed_count"] = sum(1 for v in tools_map.values() if v.get("installed"))
+
         if not json_stream:
             print("\n=== Final Provisioning Report ===", flush=True)
         for spec in TOOL_CATALOG:

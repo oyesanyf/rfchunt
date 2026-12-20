@@ -1141,6 +1141,51 @@ class TerminatorMCPServer:
                 },
             },
             {
+                "name": "run_multi_prover_validation",
+                "description": (
+                    "[Multi-Prover Formal Verification Suite] Validates a security or protocol finding across "
+                    "Lean 4 ecosystem (SciLean/mathlib), Rocq + MathComp, Isabelle/HOL, F* + HACL*, Dafny, "
+                    "Verus, Kani, and Aeneas + Charon, or reports multi-prover availability status."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "finding": {
+                            "type": "object",
+                            "default": {},
+                            "description": "Finding dictionary to formally validate",
+                        },
+                        "repo_path": {
+                            "type": "string",
+                            "default": "",
+                            "description": "Optional repository path for context/source resolution",
+                        },
+                        "provers": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "lean4_ecosystem",
+                                    "rocq_mathcomp",
+                                    "isabelle_hol",
+                                    "fstar_hacl",
+                                    "dafny",
+                                    "verus",
+                                    "kani",
+                                    "aeneas_charon",
+                                ],
+                            },
+                            "description": "Optional explicit subset of formal provers to execute",
+                        },
+                        "status_only": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "If true, report multi-prover installation and readiness status without running proofs",
+                        },
+                    },
+                },
+            },
+            {
                 "name": "run_stride_threat_model",
                 "description": "[Dynamic Per-Component STRIDE, MITRE ATT&CK, Zero Trust & Attack Trees] Generates component-grounded STRIDE scenarios, MITRE ATT&CK mappings, Zero Trust recommendations, Security Requirements, Attack Trees, SVG/Mermaid diagrams, and 5-section Markdown/HTML/JSON reports.",
                 "inputSchema": {
@@ -1600,6 +1645,7 @@ class TerminatorMCPServer:
                         "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of tool IDs (core: aiscan, raptor, httpx, katana, nuclei, artex, rea_agents, semgrep, python_deps, ollama, ollama_models, rfc_cache; M7 money toolkit: interactsh_client, subfinder, dnsx, naabu, alterx, gau, anew, notify, bbscope, ffuf, kiterunner, x8, arjun, h2_single_packet, smap, dalfox, owasp_zap, frida_tools, objection, playwright_dom)"},
                         "include_docker": {"type": "boolean", "default": True, "description": "Include Docker container images (danielcuthbert/raptor:latest, projectdiscovery/*)"},
                         "include_models": {"type": "boolean", "default": True, "description": "Include Ollama abliterated ModelFusion models"},
+                        "include_formal_stack": {"type": "boolean", "default": False, "description": "Include multi-prover formal verification stack (lean4_ecosystem, scilean, dafny, verus, kani, aeneas_charon, rocq_mathcomp, isabelle_hol, fstar_hacl)"},
                         "force": {"type": "boolean", "default": False, "description": "Re-install even if already cached"},
                     },
                 },
@@ -1928,14 +1974,48 @@ class TerminatorMCPServer:
                 "description": (
                     "[Multi-Language Evidence-Producing Verifier] Runs a targeted language-appropriate verifier "
                     "(hypothesis, fast_check, cbmc, smatch, syzkaller_kasan, kernel_fault_injection, go_fuzz_native, "
-                    "go_race_detector, miri, kani, jazzer, coyote, psalm) under strict Lean 4 epistemic ceilings "
+                    "go_race_detector, miri, kani, jazzer, coyote, psalm, lean4_ecosystem, rocq_mathcomp, isabelle_hol, "
+                    "fstar_hacl, dafny, verus, aeneas_charon) under strict Lean 4 epistemic ceilings "
                     "(non-reproduction stays UNRESOLVED rather than falsely labeled REFUTED; static triage caps below PROVEN_RUNTIME)."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "finding": {"type": "object"},
-                        "tool": {"type": "string", "default": ""},
+                        "tool": {
+                            "type": "string",
+                            "default": "",
+                            "enum": [
+                                "",
+                                "hypothesis",
+                                "fast_check",
+                                "cbmc",
+                                "smatch",
+                                "syzkaller_kasan",
+                                "kernel_fault_injection",
+                                "go_fuzz_native",
+                                "go_race_detector",
+                                "miri",
+                                "kani",
+                                "jazzer",
+                                "coyote",
+                                "psalm",
+                                "lean4_ecosystem",
+                                "rocq_mathcomp",
+                                "isabelle_hol",
+                                "fstar_hacl",
+                                "dafny",
+                                "verus",
+                                "aeneas_charon",
+                            ],
+                            "description": (
+                                "Optional explicit verifier or formal prover ID (empty string auto-selects via "
+                                "plan_language_verification_ladder). Supported: hypothesis, fast_check, cbmc, smatch, "
+                                "syzkaller_kasan, kernel_fault_injection, go_fuzz_native, go_race_detector, miri, kani, "
+                                "jazzer, coyote, psalm, lean4_ecosystem, rocq_mathcomp, isabelle_hol, fstar_hacl, "
+                                "dafny, verus, aeneas_charon."
+                            ),
+                        },
                         "folder": {"type": "string", "default": ""},
                         "repo_path": {"type": "string", "default": ""},
                         "captured_output": {"type": "string", "default": ""},
@@ -3992,6 +4072,79 @@ class TerminatorMCPServer:
                     tool_name="run_formal_verification",
                 )
 
+        elif name == "run_multi_prover_validation":
+            self._reject_shell_execution(args)
+            import inspect as _inspect
+
+            status_only = bool(self._parse_strict_bool(args, "status_only", False))
+            raw_finding = args.get("finding")
+            if raw_finding is not None and not isinstance(raw_finding, dict):
+                raise ValueError("Parameter 'finding' must be an object.")
+            finding = dict(raw_finding) if isinstance(raw_finding, dict) else {}
+
+            repo_path = self._parse_strict_str(args, "repo_path", "", allow_empty=True) or None
+            if repo_path is not None and "\x00" in repo_path:
+                raise ValueError("Invalid repo_path containing NUL byte.")
+
+            raw_provers = args.get("provers")
+            provers: Optional[List[str]] = None
+            if raw_provers is not None:
+                if not isinstance(raw_provers, list) or not all(isinstance(x, str) for x in raw_provers):
+                    raise ValueError("'provers' must be a list of formal prover ID strings.")
+                allowed_provers = {
+                    "lean4_ecosystem",
+                    "rocq_mathcomp",
+                    "isabelle_hol",
+                    "fstar_hacl",
+                    "dafny",
+                    "verus",
+                    "kani",
+                    "aeneas_charon",
+                }
+                provers = [str(x).strip().lower() for x in raw_provers if str(x).strip()]
+                unknown = [p for p in provers if p not in allowed_provers]
+                if unknown:
+                    raise ValueError(f"Unsupported formal prover ID(s): {', '.join(unknown)}")
+
+            try:
+                from engine.formal_prover_suite import (
+                    get_multi_prover_status,
+                    validate_finding_with_formal_provers,
+                )
+            except ImportError as exc:
+                return {
+                    "status": "formal_prover_suite_not_available",
+                    "error": str(exc),
+                }
+
+            if status_only:
+                st_res = get_multi_prover_status()
+                st_payload = st_res.to_dict() if hasattr(st_res, "to_dict") else st_res
+                return {
+                    "status": "completed",
+                    "status_only": True,
+                    "multi_prover_status": st_payload,
+                }
+
+            sig = _inspect.signature(validate_finding_with_formal_provers)
+            call_kwargs: Dict[str, Any] = {}
+            if "repo_path" in sig.parameters:
+                call_kwargs["repo_path"] = repo_path
+            if "provers" in sig.parameters and provers is not None:
+                call_kwargs["provers"] = provers
+            with _suppress_stdout_to_stderr():
+                res = validate_finding_with_formal_provers(finding, **call_kwargs)
+            res_payload = res.to_dict() if hasattr(res, "to_dict") else res
+            return self._attach_formal_papers(
+                {
+                    "status": "completed",
+                    "status_only": False,
+                    "result": res_payload,
+                },
+                target_root=repo_path,
+                tool_name="run_multi_prover_validation",
+            )
+
         elif name == "run_stride_threat_model":
             self._reject_shell_execution(args)
             TargetAuthorizationGate.check_rate_limit()
@@ -5070,11 +5223,13 @@ class TerminatorMCPServer:
 
         elif name == "rfchunt_provision_tools":
             self._reject_shell_execution(args)
+            import inspect as _inspect
             from engine.tool_provisioner import MONEY_TOOLKIT_TOOL_IDS, TOOL_CATALOG, ToolProvisioner
 
             install_missing = bool(self._parse_strict_bool(args, "install_missing", False))
             include_docker = bool(self._parse_strict_bool(args, "include_docker", True))
             include_models = bool(self._parse_strict_bool(args, "include_models", True))
+            include_formal_stack = bool(self._parse_strict_bool(args, "include_formal_stack", False))
             force = bool(self._parse_strict_bool(args, "force", False))
             raw_tools = args.get("tools")
             tool_ids: Optional[List[str]] = None
@@ -5098,27 +5253,70 @@ class TerminatorMCPServer:
                         effective_ids.append(m7_id)
 
             if install_missing and not prov.is_offline_or_blocked():
-                res = prov.ensure_all(
-                    tool_ids=effective_ids,
-                    include_docker=include_docker,
-                    include_models=include_models,
-                    force=force,
-                )
+                ensure_all_sig = _inspect.signature(prov.ensure_all)
+                ensure_all_kwargs: Dict[str, Any] = {
+                    "tool_ids": effective_ids,
+                    "include_docker": include_docker,
+                    "include_models": include_models,
+                    "force": force,
+                }
+                if include_formal_stack and "include_formal_stack" in ensure_all_sig.parameters:
+                    ensure_all_kwargs["include_formal_stack"] = True
+                res = prov.ensure_all(**ensure_all_kwargs)
+                if include_formal_stack and hasattr(prov, "ensure_formal_verification_stack") and "include_formal_stack" not in ensure_all_sig.parameters:
+                    formal_sig = _inspect.signature(prov.ensure_formal_verification_stack)
+                    formal_kwargs: Dict[str, Any] = {}
+                    if "tool_ids" in formal_sig.parameters and tool_ids is not None:
+                        formal_kwargs["tool_ids"] = tool_ids
+                    elif "tools" in formal_sig.parameters and tool_ids is not None:
+                        formal_kwargs["tools"] = tool_ids
+                    if "include_docker" in formal_sig.parameters:
+                        formal_kwargs["include_docker"] = include_docker
+                    if "force" in formal_sig.parameters:
+                        formal_kwargs["force"] = force
+                    formal_res = prov.ensure_formal_verification_stack(**formal_kwargs)
+                    if isinstance(res, dict):
+                        res["formal_verification_stack"] = formal_res
                 if isinstance(res, dict):
                     res.setdefault("tools_dir", str(getattr(prov, "tools_dir", "")))
                     res.setdefault("bin_dir", str(getattr(prov, "bin_dir", "")))
                     res.setdefault("money_toolkit_tool_ids", list(MONEY_TOOLKIT_TOOL_IDS))
+                    res.setdefault("include_formal_stack", include_formal_stack)
                 return res
             statuses = prov.check_all_statuses(tool_ids=effective_ids)
-            return {
+            out_payload: Dict[str, Any] = {
                 "offline_or_test_mode": prov.is_offline_or_blocked(),
                 "total": len(statuses),
                 "installed_count": sum(1 for s in statuses.values() if s.installed),
                 "tools_dir": str(getattr(prov, "tools_dir", "")),
                 "bin_dir": str(getattr(prov, "bin_dir", "")),
                 "money_toolkit_tool_ids": list(MONEY_TOOLKIT_TOOL_IDS),
+                "include_formal_stack": include_formal_stack,
                 "tools": {k: v.to_dict() for k, v in statuses.items()},
             }
+            if include_formal_stack:
+                try:
+                    from engine.tool_provisioner import FORMAL_VERIFICATION_TOOL_IDS as _FORMAL_IDS
+                except ImportError:
+                    _FORMAL_IDS = (
+                        "z3_solver", "lean4", "formal_papers", "scilean", "dafny",
+                        "verus", "kani", "aeneas_charon", "rocq_mathcomp", "isabelle_hol", "fstar_hacl",
+                    )
+                spec_map = {spec.tool_id: spec for spec in TOOL_CATALOG}
+                formal_check_ids = [
+                    tid
+                    for tid in (tool_ids or list(_FORMAL_IDS))
+                    if tid in spec_map and (include_docker or spec_map[tid].category != "docker")
+                ]
+                f_statuses = prov.check_all_statuses(tool_ids=formal_check_ids or None)
+                out_payload["formal_verification_stack"] = {
+                    "offline_or_test_mode": prov.is_offline_or_blocked(),
+                    "status_only": True,
+                    "total": len(f_statuses),
+                    "installed_count": sum(1 for s in f_statuses.values() if s.installed),
+                    "tools": {k: v.to_dict() for k, v in f_statuses.items()},
+                }
+            return out_payload
 
         elif name == "inject_blackboard_hint":
             self._reject_shell_execution(args)

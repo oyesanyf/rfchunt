@@ -36,6 +36,8 @@ REVENUE_SUBCOMMANDS = {
     "package-audit",
     "bugbounty-mcp",
     "lean-verify",
+    "provision-formal",
+    "formal-validate",
     "ensemble-audit",
     "fast-ooda",
     "atlas-llm-eval",
@@ -96,6 +98,78 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_lean = sub.add_parser("lean-verify", help="Audit and kernel-check RFCHunt's Lean 4 formal proofs.")
     p_lean.add_argument("--lean-dir", default="formal/lean4", help="Path to Lean 4 project directory.")
+
+    p_prov_formal = sub.add_parser(
+        "provision-formal",
+        help="Check or provision RFCHunt's multi-prover formal verification stack (Lean 4 ecosystem, SciLean, Rocq+MathComp, Isabelle/HOL, F*+HACL*, Dafny, Verus, Kani, Aeneas+Charon).",
+    )
+    p_prov_formal.add_argument(
+        "--tools",
+        action="append",
+        default=None,
+        help="Optional formal tool ID(s) (repeatable or comma-separated).",
+    )
+    p_prov_formal.add_argument(
+        "--status-only",
+        action="store_true",
+        default=False,
+        help="Report formal stack installation status without installing.",
+    )
+    p_prov_formal.add_argument(
+        "--no-docker",
+        "--no-docker-tools",
+        dest="include_docker",
+        action="store_false",
+        default=True,
+        help="Skip Docker-backed formal prover images.",
+    )
+    p_prov_formal.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Force reinstall/re-verify cached formal tools.",
+    )
+    p_prov_formal.add_argument(
+        "--json",
+        dest="json_out",
+        action="store_true",
+        default=False,
+        help="Print JSON output to stdout.",
+    )
+
+    p_formal_val = sub.add_parser(
+        "formal-validate",
+        help="Validate a target repository or finding JSON using auto-routed or explicit multi-prover formal verification.",
+    )
+    p_formal_val.add_argument(
+        "--target",
+        default=None,
+        help="Optional target repository directory or source file path.",
+    )
+    p_formal_val.add_argument(
+        "--finding-json",
+        default=None,
+        help="JSON string or path to a JSON file containing a finding dict (or {'findings': [...]}).",
+    )
+    p_formal_val.add_argument(
+        "--prover",
+        action="append",
+        default=None,
+        help="Explicit formal prover ID(s) (repeatable or comma-separated: lean4_ecosystem, rocq_mathcomp, isabelle_hol, fstar_hacl, dafny, verus, kani, aeneas_charon).",
+    )
+    p_formal_val.add_argument(
+        "--status-only",
+        action="store_true",
+        default=False,
+        help="Report multi-prover availability status without running proofs.",
+    )
+    p_formal_val.add_argument(
+        "--json",
+        dest="json_out",
+        action="store_true",
+        default=False,
+        help="Print JSON output to stdout.",
+    )
 
     p_ens = sub.add_parser("ensemble-audit", help="Run exhaustive Stage 0-5 --all --ensemble --proxy audit (exhaustive multi-engine fan-out by default).")
     p_ens.add_argument("--target", "--repo", dest="target", required=True, help="Target repository directory or workflow YAML file.")
@@ -577,6 +651,192 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
         rep = verify_lean_workspace(args.lean_dir)
         print(json.dumps(rep.to_dict(), indent=2))
         return 0 if rep.status in ("machine_checked", "static_audited_lean_not_installed") else 1
+
+    if args.command == "provision-formal":
+        import inspect as _inspect
+        from engine.tool_provisioner import TOOL_CATALOG, ToolProvisioner
+        try:
+            from engine.tool_provisioner import FORMAL_VERIFICATION_TOOL_IDS
+        except ImportError:
+            FORMAL_VERIFICATION_TOOL_IDS = (
+                "z3_solver", "lean4", "formal_papers", "scilean", "dafny",
+                "verus", "kani", "aeneas_charon", "rocq_mathcomp", "isabelle_hol", "fstar_hacl",
+            )
+
+        raw_tools: list[str] = []
+        for item in (args.tools or []):
+            for part in str(item).split(","):
+                tok = part.strip()
+                if tok:
+                    raw_tools.append(tok)
+        tool_ids = raw_tools or None
+        status_only = bool(getattr(args, "status_only", False))
+        include_docker = bool(getattr(args, "include_docker", True))
+        force = bool(getattr(args, "force", False))
+        json_out = bool(getattr(args, "json_out", False))
+
+        trace_fn = (
+            (lambda msg: print(msg, file=sys.stderr, flush=True))
+            if json_out
+            else (lambda msg: print(msg, flush=True))
+        )
+        prov = ToolProvisioner(on_trace=None if status_only else trace_fn)
+        payload: dict[str, Any]
+        if status_only:
+            spec_map = {spec.tool_id: spec for spec in TOOL_CATALOG}
+            base_ids = list(tool_ids or FORMAL_VERIFICATION_TOOL_IDS)
+            selected_ids = [
+                tid
+                for tid in base_ids
+                if tid in spec_map and (include_docker or spec_map[tid].category != "docker")
+            ]
+            statuses = prov.check_all_statuses(tool_ids=selected_ids or None)
+            payload = {
+                "offline_or_test_mode": prov.is_offline_or_blocked(),
+                "status_only": True,
+                "total": len(statuses),
+                "installed_count": sum(1 for s in statuses.values() if s.installed),
+                "tools_dir": str(getattr(prov, "tools_dir", "")),
+                "bin_dir": str(getattr(prov, "bin_dir", "")),
+                "tools": {k: v.to_dict() for k, v in statuses.items()},
+            }
+        elif hasattr(prov, "ensure_formal_verification_stack"):
+            sig = _inspect.signature(prov.ensure_formal_verification_stack)
+            call_kwargs: dict[str, Any] = {}
+            if "tool_ids" in sig.parameters and tool_ids is not None:
+                call_kwargs["tool_ids"] = tool_ids
+            elif "tools" in sig.parameters and tool_ids is not None:
+                call_kwargs["tools"] = tool_ids
+            if "include_docker" in sig.parameters:
+                call_kwargs["include_docker"] = include_docker
+            if "force" in sig.parameters:
+                call_kwargs["force"] = force
+            res = prov.ensure_formal_verification_stack(**call_kwargs)
+            payload = res.to_dict() if hasattr(res, "to_dict") else (dict(res) if isinstance(res, dict) else {"result": res})
+        else:
+            known_catalog = {spec.tool_id for spec in TOOL_CATALOG}
+            candidate_ids = [tid for tid in (tool_ids or FORMAL_VERIFICATION_TOOL_IDS) if tid in known_catalog]
+            if prov.is_offline_or_blocked():
+                statuses = prov.check_all_statuses(tool_ids=candidate_ids or None)
+                payload = {
+                    "status": "completed",
+                    "offline_or_test_mode": True,
+                    "total": len(statuses),
+                    "installed_count": sum(1 for s in statuses.values() if s.installed),
+                    "tools": {k: v.to_dict() for k, v in statuses.items()},
+                }
+            else:
+                payload = prov.ensure_all(
+                    tool_ids=candidate_ids or None,
+                    include_docker=include_docker,
+                    include_models=False,
+                    force=force,
+                )
+
+        if json_out:
+            print(json.dumps(payload, indent=2, default=str))
+        else:
+            print(
+                f"[+] Formal stack ({'status' if status_only else 'provision'}): "
+                f"{payload.get('installed_count', 0)}/{payload.get('total', 0)} ready"
+            )
+            print(json.dumps(payload, indent=2, default=str))
+        return 0
+
+    if args.command == "formal-validate":
+        import inspect as _inspect
+
+        json_out = bool(getattr(args, "json_out", False))
+        status_only = bool(getattr(args, "status_only", False))
+
+        raw_provers: list[str] = []
+        for item in (args.prover or []):
+            for part in str(item).split(","):
+                tok = part.strip().lower()
+                if tok:
+                    raw_provers.append(tok)
+        provers: list[str] | None = raw_provers or None
+
+        try:
+            from engine.formal_prover_suite import (
+                get_multi_prover_status,
+                validate_finding_with_formal_provers,
+            )
+        except ImportError as exc:
+            err_payload = {
+                "status": "formal_prover_suite_not_available",
+                "error": str(exc),
+            }
+            print(json.dumps(err_payload, indent=2))
+            return 1
+
+        if status_only:
+            st_res = get_multi_prover_status()
+            st_payload = st_res.to_dict() if hasattr(st_res, "to_dict") else st_res
+            print(json.dumps({"status": "completed", "status_only": True, "multi_prover_status": st_payload}, indent=2, default=str))
+            return 0
+
+        repo_path: str | None = None
+        target_str = str(args.target).strip() if getattr(args, "target", None) else ""
+        if target_str:
+            t_path = Path(target_str).resolve(strict=False)
+            repo_path = str(t_path if t_path.is_dir() else t_path.parent)
+
+        findings_list: list[dict[str, Any]] = []
+        if getattr(args, "finding_json", None):
+            raw_fj = str(args.finding_json).strip()
+            fj_path = Path(raw_fj)
+            if fj_path.is_file():
+                parsed_fj = json.loads(fj_path.read_text(encoding="utf-8"))
+            else:
+                parsed_fj = json.loads(raw_fj)
+            if isinstance(parsed_fj, dict) and isinstance(parsed_fj.get("findings"), list):
+                findings_list = [dict(x) for x in parsed_fj["findings"] if isinstance(x, dict)]
+            elif isinstance(parsed_fj, list):
+                findings_list = [dict(x) for x in parsed_fj if isinstance(x, dict)]
+            elif isinstance(parsed_fj, dict):
+                findings_list = [dict(parsed_fj)]
+            else:
+                print(
+                    json.dumps(
+                        {
+                            "status": "error",
+                            "error": f"Invalid --finding-json top-level type {type(parsed_fj).__name__}: expected JSON object or array.",
+                        },
+                        indent=2,
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            default_finding: dict[str, Any] = {}
+            if target_str:
+                default_finding["file_path"] = target_str
+                default_finding["title"] = f"Formal validation for {Path(target_str).name or target_str}"
+            findings_list = [default_finding]
+
+        sig = _inspect.signature(validate_finding_with_formal_provers)
+        results_out: list[Any] = []
+        for fd in findings_list:
+            if target_str and "file_path" not in fd:
+                fd["file_path"] = target_str
+            call_kwargs = {}
+            if "repo_path" in sig.parameters:
+                call_kwargs["repo_path"] = repo_path
+            if "provers" in sig.parameters and provers is not None:
+                call_kwargs["provers"] = provers
+            res = validate_finding_with_formal_provers(fd, **call_kwargs)
+            results_out.append(res.to_dict() if hasattr(res, "to_dict") else res)
+
+        out_payload: dict[str, Any] = {
+            "status": "completed",
+            "target": target_str or None,
+            "provers": provers,
+            "count": len(results_out),
+            "result": results_out[0] if len(results_out) == 1 else results_out,
+        }
+        print(json.dumps(out_payload, indent=2, default=str))
+        return 0
 
     if args.command == "ensemble-audit":
         if bool(getattr(args, "dry_run", False)):

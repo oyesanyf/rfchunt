@@ -33,6 +33,8 @@ from engine.ollama_concurrency_guard import (
     OllamaConcurrencyGuard,
     get_shared_ollama_guard,
     is_pause_or_stop_requested,
+    is_vision_only_model,
+    parse_model_param_billions,
 )
 from engine.paid_model_provider import (
     PaidModelClient,
@@ -46,6 +48,7 @@ from ollama_manager import (
     HEALTH_PROBE_MAX_TIMEOUT_SEC,
     OllamaLifecycleManager,
     get_free_memory_gb,
+    get_free_vram_mb,
     is_embedding_model,
 )
 
@@ -215,26 +218,72 @@ ABLITERATED_GLM_FUSION_CATALOG: tuple[dict[str, Any], ...] = (
 )
 
 
+_HEAVY_CPU_BOTTLENECK_TOKENS: tuple[str, ...] = (
+    "glm-4.7-flash",
+    "glm-5",
+    "70b",
+    "72b",
+    "32b",
+    "30b",
+    "27b",
+    "26b",
+    "405b",
+    "432b",
+    "671b",
+    "744b",
+    "755b",
+)
+
+_COMPACT_CPU_TOKENS: tuple[str, ...] = (
+    "foundation-sec",
+    "8b",
+    "7b",
+    "9b",
+    "3b",
+    "1.5b",
+    "2b",
+    "4b",
+)
+
+
+def is_heavy_cpu_bottleneck_model(tag: str) -> bool:
+    """Returns True for >=20B or heavy MoE tags (e.g. glm-4.7-flash) that stall CPU-only hosts."""
+    tl = str(tag or "").strip().lower()
+    if not tl:
+        return False
+    params = parse_model_param_billions(tl)
+    if params is not None and params >= 20.0:
+        return True
+    return any(tok in tl for tok in _HEAVY_CPU_BOTTLENECK_TOKENS)
+
+
+def is_compact_cpu_model(tag: str) -> bool:
+    """Returns True for generative non-vision <=9B/compact security models fast on CPU-only hosts."""
+    tl = str(tag or "").strip().lower()
+    if not tl or is_embedding_model(tl) or is_vision_only_model(tl):
+        return False
+    if is_heavy_cpu_bottleneck_model(tl):
+        return False
+    params = parse_model_param_billions(tl)
+    if params is not None and params <= 9.0:
+        return True
+    return any(tok in tl for tok in _COMPACT_CPU_TOKENS)
+
+
 def select_preferred_ollama_security_model(
     tags: Sequence[str],
     *,
     explicit_model: str | None = None,
     free_ram_gb: float | None = None,
+    free_vram_mb: float | None = None,
+    prefer_compact_on_cpu: bool = False,
 ) -> tuple[str, list[str]]:
     """
     Selects the best security / abliterated generative Ollama model from `tags`,
     excluding embedding models. Returns `(primary_model, fallback_models)`.
     """
     generative = OllamaLifecycleManager.filter_generative_tags(tags)
-    if explicit_model and explicit_model.strip():
-        exp = explicit_model.strip()
-        if not is_embedding_model(exp):
-            fallbacks = [t for t in generative if t != exp]
-            return exp, fallbacks
-
-    if not generative:
-        return "", []
-
+    eff_vram = float(get_free_vram_mb()) if free_vram_mb is None else max(0.0, float(free_vram_mb))
     ram = get_free_memory_gb() if free_ram_gb is None else float(free_ram_gb)
 
     def _fits_ram(tag: str) -> bool:
@@ -246,22 +295,43 @@ def select_preferred_ollama_security_model(
     def _rank(tag: str) -> tuple[int, str]:
         tl = tag.lower()
         fits = 0 if _fits_ram(tag) else 10
+        cpu_pen = 6 if (eff_vram <= 0.0 and is_heavy_cpu_bottleneck_model(tag)) else 0
         is_abl = ("abliterat" in tl) or ("obliterat" in tl)
         if is_abl and any(k in tl for k in ("foundation-sec", "cisco", "penclaw", "cyber-glp-77")):
-            return (fits + 0, tl)
+            return (fits + cpu_pen + 0, tl)
         if is_abl and any(k in tl for k in ("glm-5.3", "glm-4.7", "gemma-4-12b")):
-            return (fits + 1, tl)
+            return (fits + cpu_pen + 1, tl)
         if is_abl and any(k in tl for k in ("glm-4-9b", "longwriter-glm4", "deepseek-r1")):
-            return (fits + 2, tl)
+            return (fits + cpu_pen + 2, tl)
         if is_abl:
-            return (fits + 3, tl)
+            return (fits + cpu_pen + 3, tl)
         if "foundation-sec" in tl or "sec" in tl or "cyber" in tl:
-            return (fits + 4, tl)
+            return (fits + cpu_pen + 4, tl)
         if "qwen2.5" in tl:
-            return (fits + 5, tl)
+            return (fits + cpu_pen + 5, tl)
         if "deepseek" in tl or "glm" in tl or "gemma" in tl:
-            return (fits + 6, tl)
-        return (fits + 7, tl)
+            return (fits + cpu_pen + 6, tl)
+        return (fits + cpu_pen + 7, tl)
+
+    if explicit_model and explicit_model.strip():
+        exp = explicit_model.strip()
+        if not is_embedding_model(exp):
+            if (
+                prefer_compact_on_cpu
+                and eff_vram <= 0.0
+                and os.environ.get("RFCHUNT_FORCE_HEAVY_CPU_MODEL", "").strip() != "1"
+                and is_heavy_cpu_bottleneck_model(exp)
+            ):
+                compact_gen = [t for t in generative if is_compact_cpu_model(t)]
+                if compact_gen:
+                    best_compact = sorted(compact_gen, key=_rank)[0]
+                    fallbacks = list(dict.fromkeys(t for t in [exp, *generative] if t != best_compact))
+                    return best_compact, fallbacks
+            fallbacks = [t for t in generative if t != exp]
+            return exp, fallbacks
+
+    if not generative:
+        return "", []
 
     ranked = sorted(generative, key=_rank)
     return ranked[0], ranked[1:]
@@ -437,7 +507,11 @@ def resolve_gha_llm_backend(
     if tags is None:
         return GhaLlmResolution(backend="disabled", status="skipped_unreachable", endpoint=ep_url)
 
-    primary, fallbacks = select_preferred_ollama_security_model(tags, explicit_model=explicit_model)
+    primary, fallbacks = select_preferred_ollama_security_model(
+        tags,
+        explicit_model=explicit_model,
+        prefer_compact_on_cpu=True,
+    )
     if not primary:
         return GhaLlmResolution(
             backend="disabled",
@@ -571,6 +645,7 @@ def _call_ollama_chat(
             "temperature": 0.1,
             "repeat_penalty": 1.15,
             "num_ctx": _resolve_ollama_num_ctx(),
+            "num_predict": 1024,
         },
         "messages": [
             {"role": "system", "content": system_prompt},
