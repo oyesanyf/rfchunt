@@ -1670,7 +1670,7 @@ def test_cpu_only_model_selection_prefers_foundation_sec_8b_and_honors_gpu_or_fo
         prefer_compact_on_cpu=True,
     )
     assert p_ds == "huihui_ai/foundation-sec-abliterated:8b"
-    assert "huihui_ai/glm-4.7-flash-abliterated:latest" in fb_ds
+    assert "huihui_ai/glm-4.7-flash-abliterated:latest" not in fb_ds
 
     # 3. CPU-only with force_heavy_on_cpu=True OR RFCHUNT_FORCE_HEAVY_CPU_MODEL=1 -> keeps heavy model
     sel_force, rsn_force = ah.resolve_cpu_safe_cycle_model(

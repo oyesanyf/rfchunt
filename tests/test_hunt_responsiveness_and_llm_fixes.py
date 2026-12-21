@@ -954,3 +954,67 @@ def test_all_five_ollama_selectors_avoid_heavy_glm47_on_cpu_only_while_honoring_
     assert adr._select_compact_ollama_model(installed_tags) == gemma12
     monkeypatch.delenv("RFCHUNT_OLLAMA_MODEL", raising=False)
 
+
+def test_gha_select_preferred_ollama_security_model_excludes_heavy_fallbacks_on_cpu_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine.gha_llm_verifier import select_preferred_ollama_security_model
+
+    installed_tags = [
+        "huihui_ai/glm-4.7-flash-abliterated:latest",
+        "moondream:latest",
+        "huihui_ai/foundation-sec-abliterated:8b",
+        "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M",
+    ]
+    heavy_glm = "huihui_ai/glm-4.7-flash-abliterated:latest"
+    compact_sec = "huihui_ai/foundation-sec-abliterated:8b"
+    gemma12 = "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M"
+
+    monkeypatch.delenv("RFCHUNT_FORCE_HEAVY_CPU_MODEL", raising=False)
+
+    # 1. Explicit compact primary on CPU-only MUST exclude heavy GLM-4.7 from fallbacks
+    pri_cpu_exp, fb_cpu_exp = select_preferred_ollama_security_model(
+        installed_tags,
+        explicit_model=compact_sec,
+        free_ram_gb=32.0,
+        free_vram_mb=0.0,
+        prefer_compact_on_cpu=True,
+    )
+    assert pri_cpu_exp == compact_sec
+    assert heavy_glm not in fb_cpu_exp
+    assert fb_cpu_exp == [gemma12]
+
+    # 2. Auto selection on CPU-only MUST exclude heavy GLM-4.7 from fallbacks
+    pri_cpu_auto, fb_cpu_auto = select_preferred_ollama_security_model(
+        installed_tags,
+        free_ram_gb=32.0,
+        free_vram_mb=0.0,
+        prefer_compact_on_cpu=True,
+    )
+    assert pri_cpu_auto == compact_sec
+    assert heavy_glm not in fb_cpu_auto
+    assert fb_cpu_auto == [gemma12]
+
+    # 3. GPU host preserves heavy GLM-4.7 in fallbacks
+    pri_gpu, fb_gpu = select_preferred_ollama_security_model(
+        installed_tags,
+        explicit_model=compact_sec,
+        free_ram_gb=32.0,
+        free_vram_mb=16384.0,
+        prefer_compact_on_cpu=True,
+    )
+    assert pri_gpu == compact_sec
+    assert heavy_glm in fb_gpu
+
+    # 4. RFCHUNT_FORCE_HEAVY_CPU_MODEL=1 preserves heavy GLM-4.7 in fallbacks
+    monkeypatch.setenv("RFCHUNT_FORCE_HEAVY_CPU_MODEL", "1")
+    pri_force, fb_force = select_preferred_ollama_security_model(
+        installed_tags,
+        explicit_model=compact_sec,
+        free_ram_gb=32.0,
+        free_vram_mb=0.0,
+        prefer_compact_on_cpu=True,
+    )
+    assert pri_force == compact_sec
+    assert heavy_glm in fb_force
+

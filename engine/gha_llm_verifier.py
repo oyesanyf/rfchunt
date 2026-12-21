@@ -313,6 +313,20 @@ def select_preferred_ollama_security_model(
             return (fits + cpu_pen + 6, tl)
         return (fits + cpu_pen + 7, tl)
 
+    skip_heavy_fallbacks = (
+        prefer_compact_on_cpu
+        and eff_vram <= 0.0
+        and os.environ.get("RFCHUNT_FORCE_HEAVY_CPU_MODEL", "").strip() != "1"
+    )
+
+    def _cpu_safe_fallbacks(pool: Sequence[str], primary: str) -> list[str]:
+        candidates = [
+            t
+            for t in dict.fromkeys(pool)
+            if t != primary and not (skip_heavy_fallbacks and is_heavy_cpu_bottleneck_model(t))
+        ]
+        return sorted(candidates, key=_rank)
+
     if explicit_model and explicit_model.strip():
         exp = explicit_model.strip()
         if not is_embedding_model(exp):
@@ -325,16 +339,15 @@ def select_preferred_ollama_security_model(
                 compact_gen = [t for t in generative if is_compact_cpu_model(t)]
                 if compact_gen:
                     best_compact = sorted(compact_gen, key=_rank)[0]
-                    fallbacks = list(dict.fromkeys(t for t in [exp, *generative] if t != best_compact))
-                    return best_compact, fallbacks
-            fallbacks = [t for t in generative if t != exp]
-            return exp, fallbacks
+                    return best_compact, _cpu_safe_fallbacks([exp, *generative], best_compact)
+            return exp, _cpu_safe_fallbacks(generative, exp)
 
     if not generative:
         return "", []
 
     ranked = sorted(generative, key=_rank)
-    return ranked[0], ranked[1:]
+    primary = ranked[0]
+    return primary, _cpu_safe_fallbacks(ranked, primary)
 
 
 def _is_explicit_ollama_model(explicit_model: str | None, paid_cfg: PaidModelConfig) -> bool:
