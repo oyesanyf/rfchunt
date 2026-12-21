@@ -1858,6 +1858,52 @@ def _attempt_deterministic_python_syntax_repair(code: str) -> str:
     return cur
 
 
+_NON_PROD_SYNTH_SEGMENTS: frozenset[str] = frozenset({
+    "vendors",
+    "vendor",
+    "third_party",
+    "node_modules",
+    "tests",
+    "test",
+    "__tests__",
+    "spec",
+    "specs",
+    "fixtures",
+    "__fixtures__",
+    "examples",
+    "example",
+    "samples",
+    "docs",
+    "benchmarks",
+    "benchmark",
+    "fuzz",
+    "fuzzing",
+    "clvm-fuzzing",
+    "testdata",
+})
+
+
+def _is_non_production_synthesis_path(rel_file: str) -> bool:
+    """
+    Returns True for non-production vendor/test/fuzz/benchmark/example/generator
+    files that should not burn LLM synthesis cycles during Stage 2.5 PoE.
+    """
+    norm = str(rel_file or "").replace("\\", "/").strip().strip("/")
+    if not norm:
+        return True
+    parts = [p.lower() for p in norm.split("/") if p]
+    if any(seg in _NON_PROD_SYNTH_SEGMENTS for seg in parts[:-1]):
+        return True
+    base = parts[-1]
+    if base in _NON_PROD_SYNTH_SEGMENTS:
+        return True
+    if base.startswith(("test_", "benchmark", "bench_", "fuzz_")):
+        return True
+    if base.startswith("generate-") and base.endswith(("-tests.py", "_tests.py")):
+        return True
+    return False
+
+
 def _extract_harness_code_from_llm(raw_text: str) -> str:
     txt = str(raw_text or "").strip()
     if not txt:
@@ -1877,7 +1923,7 @@ def _extract_harness_code_from_llm(raw_text: str) -> str:
         try:
             obj = json.loads(txt)
             if isinstance(obj, dict) and isinstance(obj.get("script"), str):
-                return _repair_json_print_lines(obj["script"].strip())
+                txt = obj["script"].strip()
         except Exception:
             pass
     m_fence = re.search(
@@ -1918,6 +1964,7 @@ def synthesize_safe_unit_reproducer(
     repo_path: Union[str, Path],
     ollama_endpoint: Optional[str] = None,
     timeout_sec: Optional[float] = None,
+    allow_non_production: bool = False,
 ) -> Optional[Tuple[str, str, Dict[str, Any]]]:
     """
     Uses the local loopback Ollama endpoint (`127.0.0.1:11434`) to synthesize a minimal
@@ -1929,6 +1976,8 @@ def synthesize_safe_unit_reproducer(
     raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
     rel_file = _normalize_relative_file_path(raw_file, repo_path)
     if not rel_file:
+        return None
+    if not allow_non_production and _is_non_production_synthesis_path(rel_file):
         return None
     repo_root = Path(repo_path).resolve()
     target = (repo_root / rel_file).resolve()
@@ -2007,13 +2056,20 @@ def synthesize_safe_unit_reproducer(
 
     if lang == "python":
         output_fmt = 'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "..."}))'
+        import_guidance = (
+            'Load the target file via importlib.util.spec_from_file_location("target", '
+            f'os.path.join(os.environ.get("RFCHUNT_POE_WORKSPACE", "."), {rel_file!r})) '
+            "(never write `import` with hyphens or `.py`)."
+        )
     else:
         output_fmt = 'console.log("JSON: " + JSON.stringify({reproduced: true, guard_blocked: false, evidence: "..."}))'
+        import_guidance = "Import the local target file from RFCHUNT_POE_WORKSPACE (or current directory)."
 
     sys_prompt = (
-        "You emit ONLY a minimal offline non-destructive unit test script in a single code block. "
+        'Return JSON matching {"script": "..."} where `script` is ONLY a minimal offline '
+        "non-destructive unit test script (no conversational prose). "
         "No network requests, no shell commands, no file deletions, no external libraries. "
-        "Import the local target file from workspace, call the target function with a harmless boundary canary, "
+        f"{import_guidance} Call the target function with a harmless boundary canary, "
         f"and emit exactly one result line: {output_fmt}."
     )
     user_prompt = (
@@ -2032,6 +2088,11 @@ def synthesize_safe_unit_reproducer(
             "model": chosen_model,
             "stream": False,
             "think": False,
+            "format": {
+                "type": "object",
+                "properties": {"script": {"type": "string"}},
+                "required": ["script"],
+            },
             "options": {"temperature": 0.1, "num_ctx": 4096, "num_predict": 768},
             "messages": [
                 {"role": "system", "content": sys_prompt},

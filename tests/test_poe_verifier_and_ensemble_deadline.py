@@ -478,3 +478,133 @@ def test_synthesize_safe_unit_reproducer_num_predict_prompt_repair_and_dedup(
     assert res3 is not None
     assert len(chat_requests) == 2
 
+
+def test_is_non_production_synthesis_path_skips_fuzz_test_vendor_with_zero_ollama_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine import poe_container_verifier as pcv
+
+    # Non-production paths must be skipped
+    for bad_rel in (
+        "vendors/lib/helper.py",
+        "tests/unit/test_auth.py",
+        "clvm-fuzzing/benchmark-clvm-fuzzer.py",
+        "tools/generate-keccak-tests.py",
+        "benchmarks/perf_suite.py",
+        "examples/demo_client.py",
+    ):
+        assert pcv._is_non_production_synthesis_path(bad_rel) is True, bad_rel
+
+    # Production paths must be allowed
+    for prod_rel in (
+        "src/auth.py",
+        "packages/gui/src/electron/preloadDialog.ts",
+        "setup.py",
+    ):
+        assert pcv._is_non_production_synthesis_path(prod_rel) is False, prod_rel
+
+    repo = tmp_path / "clvm_like"
+    for bad_rel in (
+        "vendors/helper.py",
+        "tests/test_sample.py",
+        "clvm-fuzzing/benchmark-clvm-fuzzer.py",
+        "tools/generate-keccak-tests.py",
+    ):
+        p = repo / bad_rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("def run():\n    return 1\n", encoding="utf-8")
+
+    def _forbid_ollama(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Ollama must NOT be called for non-production paths")
+
+    monkeypatch.setattr(pcv.urllib_request, "build_opener", _forbid_ollama)
+    with pcv._LLM_SYNTHESIS_LOCK:
+        pcv._LLM_SYNTHESIS_CACHE.clear()
+
+    for bad_rel in (
+        "vendors/helper.py",
+        "tests/test_sample.py",
+        "clvm-fuzzing/benchmark-clvm-fuzzer.py",
+        "tools/generate-keccak-tests.py",
+    ):
+        out = pcv.synthesize_safe_unit_reproducer(
+            {"file_path": bad_rel, "line": 1, "rule_id": "R-NONPROD"},
+            repo_path=repo,
+            ollama_endpoint="http://127.0.0.1:11434",
+        )
+        assert out is None
+
+
+def test_synthesize_safe_unit_reproducer_enforces_json_schema_and_spec_from_file_location(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    from engine import poe_container_verifier as pcv
+
+    repo = tmp_path / "hyphen_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "my-handler.py").write_text(
+        "def handle(x):\n    return str(x)\n",
+        encoding="utf-8",
+    )
+
+    chat_requests: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: Any = None) -> _FakeResp:
+            url = str(getattr(req, "full_url", req))
+            if url.endswith("/api/tags"):
+                return _FakeResp({"models": [{"name": "huihui_ai/foundation-sec-abliterated:8b"}]})
+            body = json.loads(req.data.decode("utf-8"))
+            chat_requests.append(body)
+            script_src = (
+                "import importlib.util, json, os\n"
+                'p = os.path.join(os.environ.get("RFCHUNT_POE_WORKSPACE", "."), "src/my-handler.py")\n'
+                'spec = importlib.util.spec_from_file_location("target", p)\n'
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                'res = mod.handle("canary")\n'
+                'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": res}))\n'
+            )
+            return _FakeResp({"message": {"content": json.dumps({"script": script_src})}})
+
+    monkeypatch.setattr(pcv.urllib_request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+    with pcv._LLM_SYNTHESIS_LOCK:
+        pcv._LLM_SYNTHESIS_CACHE.clear()
+
+    res = pcv.synthesize_safe_unit_reproducer(
+        {"file_path": "src/my-handler.py", "line": 1, "rule_id": "R-HYPHEN", "function_name": "handle"},
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    )
+    assert res is not None
+    lang, script, _meta = res
+    assert lang == "python"
+    ast.parse(script)
+    assert "importlib.util.spec_from_file_location" in script
+    assert len(chat_requests) == 1
+    req_body = chat_requests[0]
+    assert req_body["format"] == {
+        "type": "object",
+        "properties": {"script": {"type": "string"}},
+        "required": ["script"],
+    }
+    assert req_body["options"]["num_predict"] == 768
+    assert "importlib.util.spec_from_file_location" in req_body["messages"][0]["content"]
+
+
