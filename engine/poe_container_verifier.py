@@ -2213,6 +2213,8 @@ def synthesize_safe_unit_reproducer(
             "try:\n"
             f'    res = mod.{fn_call_hint}("canary")\n'
             '    print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": str(res)[:160]}))\n'
+            "except (ImportError, ModuleNotFoundError, AttributeError, NameError, TypeError) as env_exc:\n"
+            '    print("JSON: " + json.dumps({"reproduced": False, "guard_blocked": False, "evidence": str(env_exc)[:160]}))\n'
             "except Exception as exc:\n"
             '    print("JSON: " + json.dumps({"reproduced": False, "guard_blocked": True, "evidence": str(exc)[:160]}))'
         )
@@ -2334,6 +2336,175 @@ def _safe_worker_cap(requested: int, total_items: int) -> int:
     except Exception:
         pass
     return workers
+
+
+_PYTHON_MISSING_DEP_STUB_PREAMBLE = """
+# --- rfchunt: pure-stdlib fallback stub finder for missing third-party packages ---
+import importlib.abc as _rfchunt_abc
+import importlib.util as _rfchunt_iutil
+import os as _rfchunt_os
+import sys as _rfchunt_sys
+import types as _rfchunt_types
+
+def _rfchunt_install_missing_dep_stub():
+    _ws = _rfchunt_os.environ.get("RFCHUNT_POE_WORKSPACE", "").strip()
+    if _ws and _ws not in _rfchunt_sys.path:
+        _rfchunt_sys.path.insert(0, _ws)
+
+    class _StubInstance:
+        def __init__(self, name="stub"):
+            self._name = name
+        def __getattr__(self, item):
+            if item.startswith("__") and item.endswith("__"):
+                raise AttributeError(item)
+            return _make_stub_type(f"{self._name}.{item}")
+        def __call__(self, *args, **kwargs):
+            if len(args) == 1 and not kwargs and callable(args[0]) and not isinstance(args[0], (_StubBase, _StubMeta, _StubInstance)):
+                if getattr(args[0], "__module__", "builtins") != "builtins":
+                    return args[0]
+            return _StubInstance(self._name)
+        def __getitem__(self, item):
+            return self
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        def __iter__(self):
+            return iter(())
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            raise StopAsyncIteration
+        def __or__(self, other):
+            return self
+        def __bool__(self):
+            return False
+
+    class _StubMeta(type):
+        def __getattr__(cls, item):
+            if item.startswith("__") and item.endswith("__"):
+                raise AttributeError(item)
+            return _make_stub_type(f"{cls.__name__}.{item}")
+        def __getitem__(cls, item):
+            return cls
+        def __call__(cls, *args, **kwargs):
+            if len(args) == 1 and not kwargs and callable(args[0]) and not isinstance(args[0], (_StubBase, _StubMeta, _StubInstance)):
+                if getattr(args[0], "__module__", "builtins") != "builtins":
+                    return args[0]
+            return _StubInstance(cls.__name__)
+        def __or__(cls, other):
+            return cls
+
+    class _StubBase(metaclass=_StubMeta):
+        def __init__(self, *args, **kwargs):
+            pass
+        def __getattr__(self, item):
+            if item.startswith("__") and item.endswith("__"):
+                raise AttributeError(item)
+            return _make_stub_type(f"{type(self).__name__}.{item}")
+
+    _stub_type_cache = {}
+    def _make_stub_type(name):
+        t = _stub_type_cache.get(name)
+        if t is None:
+            t = _StubMeta(str(name), (_StubBase,), {})
+            _stub_type_cache[name] = t
+        return t
+
+    class _StubModule(_rfchunt_types.ModuleType):
+        def __getattr__(self, item):
+            if item.startswith("__") and item.endswith("__"):
+                raise AttributeError(item)
+            val = _make_stub_type(f"{self.__name__}.{item}")
+            self.__dict__[item] = val
+            return val
+
+    class _StubLoader(_rfchunt_abc.Loader):
+        def create_module(self, spec):
+            mod = _StubModule(spec.name)
+            mod.__path__ = []
+            return mod
+        def exec_module(self, module):
+            return None
+
+    class _MissingDepFinder(_rfchunt_abc.MetaPathFinder):
+        def __init__(self):
+            self._busy = False
+            self._loader = _StubLoader()
+        def find_spec(self, fullname, path=None, target=None):
+            if self._busy or fullname == "target":
+                return None
+            top = fullname.split(".", 1)[0]
+            if _ws:
+                if _rfchunt_os.path.isfile(_rfchunt_os.path.join(_ws, top + ".py")) or _rfchunt_os.path.isdir(_rfchunt_os.path.join(_ws, top)):
+                    return None
+            self._busy = True
+            try:
+                for finder in _rfchunt_sys.meta_path:
+                    if finder is self:
+                        continue
+                    try:
+                        if finder.find_spec(fullname, path, target) is not None:
+                            return None
+                    except Exception:
+                        continue
+                return _rfchunt_iutil.spec_from_loader(fullname, self._loader, is_package=True)
+            finally:
+                self._busy = False
+
+    if not any(type(f).__name__ == "_MissingDepFinder" for f in _rfchunt_sys.meta_path):
+        _rfchunt_sys.meta_path.append(_MissingDepFinder())
+
+_rfchunt_install_missing_dep_stub()
+# --- end rfchunt stub preamble ---
+""".lstrip("\n")
+
+
+def _prepend_python_missing_dep_stub_preamble(script_code: str) -> str:
+    """Inserts `_PYTHON_MISSING_DEP_STUB_PREAMBLE` cleanly after any shebang/encoding/`__future__` header."""
+    lines = str(script_code or "").splitlines(keepends=True)
+    insert_at = 0
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if idx == 0 and s.startswith("#!"):
+            insert_at = idx + 1
+            continue
+        if idx <= 1 and s.startswith("#") and "coding" in s:
+            insert_at = idx + 1
+            continue
+        if not s or s.startswith("#") or s.startswith("from __future__ "):
+            insert_at = idx + 1
+            continue
+        break
+    return "".join(lines[:insert_at]) + _PYTHON_MISSING_DEP_STUB_PREAMBLE + "".join(lines[insert_at:])
+
+
+_HARNESS_ENV_ERROR_MARKERS: Tuple[str, ...] = (
+    "no module named",
+    "modulenotfounderror",
+    "importerror",
+    "cannot import name",
+    "has no attribute",
+    "attributeerror",
+    "nameerror",
+    "missing 1 required positional",
+    "positional argument",
+    "unexpected keyword argument",
+    "syntaxerror",
+    "indentationerror",
+)
+
+
+def _is_harness_env_error_evidence(ev: str) -> bool:
+    """Returns True when evidence describes a harness/import/signature error rather than a security guard."""
+    low = str(ev or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _HARNESS_ENV_ERROR_MARKERS)
 
 
 class ContainerPOEVerifier:
@@ -2867,7 +3038,22 @@ class ContainerPOEVerifier:
         )
         if repo_path is not None and mode == "docker_network_none":
             repo_host = str(Path(repo_path).resolve()).replace("\\", "/")
-            cmd.extend(["-v", f"{repo_host}:/workspace:ro", "-w", "/workspace"])
+            cmd.extend(
+                [
+                    "-v",
+                    f"{repo_host}:/workspace:ro",
+                    "-w",
+                    "/workspace",
+                    "-e",
+                    "PYTHONPATH=/workspace",
+                    "-e",
+                    "RFCHUNT_POE_WORKSPACE=/workspace",
+                    "-e",
+                    "PYTHONDONTWRITEBYTECODE=1",
+                    "-e",
+                    "RFCHUNT_OFFLINE=1",
+                ]
+            )
 
         cmd.extend([chosen_image, "python3", "/poe/verify_poe.py"])
 
@@ -2915,7 +3101,7 @@ class ContainerPOEVerifier:
         try:
             if lang == "python":
                 script_file = harness_tmp / "verify_poe.py"
-                script_file.write_text(script_code, encoding="utf-8")
+                script_file.write_text(_prepend_python_missing_dep_stub_preamble(script_code), encoding="utf-8")
                 use_docker = bool(docker_ok and img_ok)
                 cmd = [] if use_docker else [sys.executable, "-I", str(script_file)]
             else:
@@ -2977,6 +3163,8 @@ class ContainerPOEVerifier:
                 if proc.returncode == 0 and bool(parsed.get("reproduced", False)) and ev:
                     repro_hits += 1
                 elif proc.returncode == 0 and (bool(parsed.get("guard_blocked", False)) or bool(parsed.get("refuted", False))):
+                    if _is_harness_env_error_evidence(ev):
+                        return None
                     guard_hits += 1
                 else:
                     return None
@@ -3597,6 +3785,28 @@ class ContainerPOEVerifier:
         run_indices = [idx for idx in eligible_ranked if idx in selected_indices]
         workers = 1 if use_local_fallback else _safe_worker_cap(max_workers, len(run_indices))
 
+        total_run = len(run_indices)
+        completed_run = 0
+        last_hb_ts = time.monotonic()
+
+        def _maybe_emit_progress() -> None:
+            nonlocal last_hb_ts
+            now_ts = time.monotonic()
+            due_count = len(finding_list) >= 10 and completed_run > 0 and (completed_run % 10 == 0 or completed_run == total_run)
+            due_time = (now_ts - last_hb_ts) >= 30.0
+            if not (due_count or due_time):
+                return
+            last_hb_ts = now_ts
+            cur_vals = list(ordered_results.values())
+            v_now = sum(1 for r in cur_vals if r.verified and r.poe_level == int(POELevel.VERIFIED_EXPLOIT))
+            f_now = sum(1 for r in cur_vals if r.false_positive)
+            u_now = sum(1 for r in cur_vals if r.status == "unconfirmed")
+            print(
+                f"[RFCHunt] [{task_id}] stage3.25 docker PoE progress: "
+                f"{completed_run}/{total_run} (verified={v_now}, refuted={f_now}, unconfirmed={u_now})",
+                flush=True,
+            )
+
         if workers <= 1:
             for idx in run_indices:
                 ordered_results[idx] = self.verify_finding(
@@ -3607,6 +3817,8 @@ class ContainerPOEVerifier:
                     min_severities=allowed_sevs,
                     docker_ready_cache=cache,
                 )
+                completed_run += 1
+                _maybe_emit_progress()
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = {
@@ -3624,6 +3836,8 @@ class ContainerPOEVerifier:
                 for fut in as_completed(futs):
                     idx = futs[fut]
                     ordered_results[idx] = fut.result()
+                    completed_run += 1
+                    _maybe_emit_progress()
 
         final_results = [ordered_results[i] for i in range(len(finding_list))]
         verified_cnt = sum(1 for r in final_results if r.verified and r.poe_level == int(POELevel.VERIFIED_EXPLOIT))

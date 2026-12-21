@@ -835,3 +835,115 @@ def test_simulator_skip_static_secret_skip_and_tight_requests_regex(
     assert coder_models_seen == ["qwen2.5-coder:7b"]
 
 
+def test_docker_workspace_env_missing_dep_stub_and_env_error_early_return(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+    from engine import poe_container_verifier as pcv
+
+    repo = tmp_path / "dep_repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "service.py").write_text(
+        "import nonexistent_third_party_pkg_xyz\n"
+        "from nonexistent_third_party_pkg_xyz.sub import Decorator, BaseCls\n"
+        "\n"
+        "class SubModel(BaseCls):\n"
+        "    pass\n"
+        "\n"
+        "@Decorator\n"
+        "def run_action(user_val):\n"
+        "    return 'VULN:' + str(user_val)\n",
+        encoding="utf-8",
+    )
+
+    harness_dir = tmp_path / "harness"
+    harness_dir.mkdir()
+    verifier = pcv.ContainerPOEVerifier(docker_bin="docker", enable_llm_harness=True)
+
+    # 1. build_docker_command includes workspace env vars and passes validate_poe_docker_command
+    cmd = verifier.build_docker_command(harness_dir, mode="docker_network_none", repo_path=repo)
+    assert "-e" in cmd
+    assert "PYTHONPATH=/workspace" in cmd
+    assert "RFCHUNT_POE_WORKSPACE=/workspace" in cmd
+    assert "PYTHONDONTWRITEBYTECODE=1" in cmd
+    assert "RFCHUNT_OFFLINE=1" in cmd
+    ok_cmd, reason_cmd = pcv.validate_poe_docker_command(cmd, mode="docker_network_none")
+    assert ok_cmd is True, reason_cmd
+
+    # 2. Executing a local Python harness with _PYTHON_MISSING_DEP_STUB_PREAMBLE reaches the real target function
+    user_harness = (
+        "import importlib.util, json, os\n"
+        'p = os.path.join(os.environ.get("RFCHUNT_POE_WORKSPACE", "."), "pkg/service.py")\n'
+        'spec = importlib.util.spec_from_file_location("target", p)\n'
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        'out = mod.run_action("canary")\n'
+        'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": out}))\n'
+    )
+    ok_safe, viols_safe = pcv.validate_generated_harness_safety(user_harness, language="python")
+    assert ok_safe is True and viols_safe == []
+    runner_script = tmp_path / "verify_poe.py"
+    runner_script.write_text(pcv._prepend_python_missing_dep_stub_preamble(user_harness), encoding="utf-8")
+    env = {"RFCHUNT_POE_WORKSPACE": str(repo), "PYTHONPATH": str(repo)}
+    proc = subprocess.run(
+        [sys.executable, "-I", str(runner_script)],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    parsed = pcv.parse_poe_container_output(proc.stdout)
+    assert parsed is not None
+    assert parsed["reproduced"] is True
+    assert parsed["evidence"] == "VULN:canary"
+
+    # 3. _try_llm_unit_reproducer returns None on Trial #1 (1 call, NOT 3!) for harness/env errors
+    for err_ev in (
+        "No module named 'foo'",
+        "target_fn() missing 1 required positional argument: 'x'",
+    ):
+        call_count = 0
+
+        def _fake_synth(*_a: Any, **_kw: Any) -> tuple[str, str, dict[str, Any]]:
+            return (
+                "python",
+                "import json\nprint('JSON: ' + json.dumps({'reproduced': False, 'guard_blocked': True, 'evidence': 'stub'}))\n",
+                {"file_path": "pkg/service.py"},
+            )
+
+        def _fake_local_run(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal call_count
+            call_count += 1
+            return subprocess.CompletedProcess(
+                args=["python"],
+                returncode=0,
+                stdout="JSON: " + json.dumps({"reproduced": False, "guard_blocked": True, "evidence": err_ev}),
+                stderr="",
+            )
+
+        monkeypatch.setattr(pcv, "synthesize_safe_unit_reproducer", _fake_synth)
+        monkeypatch.setattr(verifier, "_run_local_sandbox_subprocess", _fake_local_run)
+        res = verifier._try_llm_unit_reproducer(
+            finding={"file_path": "pkg/service.py", "line": 8, "rule_id": "R-ENV"},
+            finding_id="R-ENV",
+            title="Test env error",
+            orig_sev="HIGH",
+            existing_poe=1,
+            repo_path=repo,
+            docker_ok=False,
+            docker_info="no docker",
+            img_ok=False,
+            img_info="no image",
+            db=None,
+            task_id="t1",
+            t0=0.0,
+        )
+        assert res is None
+        assert call_count == 1
+
+
