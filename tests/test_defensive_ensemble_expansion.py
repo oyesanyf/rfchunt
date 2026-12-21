@@ -1319,6 +1319,55 @@ def handle_unsafe(req):
     assert is_non_production_noise("src/auth.py", rule_id="PARITY-SIBLING-GUARD-001") is False
 
 
+def test_parity_auditor_skips_generic_ui_lifecycle_callbacks_keeps_security_handlers(
+    tmp_path: Path,
+) -> None:
+    pkg_a = tmp_path / "packages" / "ui-a" / "src"
+    pkg_b = tmp_path / "packages" / "ui-b" / "src"
+    pkg_a.mkdir(parents=True)
+    pkg_b.mkdir(parents=True)
+
+    (pkg_a / "dialog.ts").write_text(
+        """export function handleClose(label: string) {
+  return escapeHtml(label);
+}
+export function resolve(val: string) {
+  return encodeURIComponent(val);
+}
+export function validatePath(p: string) {
+  return fs.realpathSync(p);
+}
+export function verifyToken(tok: string) {
+  return verifySignature(tok, "secret");
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_b / "dialog.ts").write_text(
+        """export function handleClose(label: string) {
+  return label;
+}
+export function resolve(val: string) {
+  return val;
+}
+export function validatePath(p: string) {
+  return p;
+}
+export function verifyToken(tok: string) {
+  return tok;
+}
+""",
+        encoding="utf-8",
+    )
+
+    findings = audit_parity_and_invariants(tmp_path)
+    sib = [f for f in findings if f["rule_id"] == "PARITY-SIBLING-GUARD-001"]
+    flagged_fns = {f["metadata"]["function"] for f in sib}
+    assert "handleClose" not in flagged_fns
+    assert "resolve" not in flagged_fns
+    assert flagged_fns == {"validatePath", "verifyToken"}
+
+
 # ---------------------------------------------------------------------------
 # 6. OllamaConcurrencyGuard & gha_llm_verifier.py OOM Downshift + Circuit Breaker
 # ---------------------------------------------------------------------------

@@ -193,6 +193,42 @@ _NON_FN_KEYWORDS: frozenset[str] = frozenset(
     {"if", "for", "while", "switch", "catch", "else", "return", "try", "class"}
 )
 
+_GENERIC_UI_LIFECYCLE_NORMS: frozenset[str] = frozenset(
+    {
+        "resolve",
+        "reject",
+        "handleclose",
+        "onclose",
+        "handlecancel",
+        "oncancel",
+        "handleopen",
+        "onopen",
+        "handletoggle",
+        "ontoggle",
+        "handleclick",
+        "onclick",
+        "handlechange",
+        "onchange",
+        "cleanup",
+        "dispose",
+        "destroy",
+        "reset",
+        "clear",
+        "close",
+        "render",
+        "mount",
+        "unmount",
+        "tostring",
+        "valueof",
+        "equals",
+        "hashcode",
+        "clone",
+        "constructor",
+        "setup",
+        "teardown",
+    }
+)
+
 
 def is_non_production_noise(
     file_path: str,
@@ -641,7 +677,12 @@ def audit_parity_and_invariants(
     # 1. Sibling package / SDK parity
     sibling_groups: dict[tuple[str, str], list[_ExtractedFunction]] = {}
     for fn in all_funcs:
-        if fn.group_root and fn.pkg_name and not fn.non_production_noise:
+        if (
+            fn.group_root
+            and fn.pkg_name
+            and not fn.non_production_noise
+            and fn.norm_name not in _GENERIC_UI_LIFECYCLE_NORMS
+        ):
             sibling_groups.setdefault((fn.group_root, fn.norm_name), []).append(fn)
 
     for (group_root, _norm_name), fns in sibling_groups.items():
