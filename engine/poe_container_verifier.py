@@ -1942,11 +1942,13 @@ def _is_non_production_synthesis_path(rel_file: str) -> bool:
         if seg.endswith(("_example", "_examples", "-example", "-examples", "-tests", "_tests")):
             return True
     base = parts[-1]
-    if base in _NON_PROD_SYNTH_SEGMENTS or base in ("setup.py", "conftest.py", "noxfile.py"):
+    if base in _NON_PROD_SYNTH_SEGMENTS or base in ("setup.py", "conftest.py", "noxfile.py", "bump-version.py", "bump_version.py"):
         return True
     if base.startswith(("test_", "benchmark", "bench_", "fuzz_")):
         return True
     if base.startswith("generate-") and base.endswith(("-tests.py", "_tests.py")):
+        return True
+    if base.startswith("generate_") and base.endswith(("_stubs.py", "_tests.py")):
         return True
     return False
 
@@ -1971,7 +1973,53 @@ def _extract_harness_code_from_llm(raw_text: str) -> str:
             obj = json.loads(txt)
             if isinstance(obj, dict) and isinstance(obj.get("script"), str):
                 txt = obj["script"].strip()
-        except Exception:
+        except json.JSONDecodeError:
+            m_partial = re.search(r'"script"\s*:\s*"(.*)', txt, flags=re.DOTALL)
+            if m_partial:
+                raw_body = m_partial.group(1)
+                chars: List[str] = []
+                i = 0
+                n_raw = len(raw_body)
+                _esc_map = {
+                    "n": "\n",
+                    "r": "\r",
+                    "t": "\t",
+                    "b": "\b",
+                    "f": "\f",
+                    '"': '"',
+                    "\\": "\\",
+                    "/": "/",
+                }
+                while i < n_raw:
+                    ch = raw_body[i]
+                    if ch == '"':
+                        break
+                    if ch == "\\":
+                        if i + 1 >= n_raw:
+                            break
+                        nxt = raw_body[i + 1]
+                        if nxt in _esc_map:
+                            chars.append(_esc_map[nxt])
+                            i += 2
+                            continue
+                        if nxt == "u":
+                            if i + 6 > n_raw:
+                                break
+                            try:
+                                chars.append(chr(int(raw_body[i + 2:i + 6], 16)))
+                                i += 6
+                                continue
+                            except ValueError:
+                                pass
+                        chars.append(nxt)
+                        i += 2
+                        continue
+                    chars.append(ch)
+                    i += 1
+                recovered = "".join(chars).strip()
+                if recovered:
+                    txt = recovered
+        except (TypeError, ValueError):
             pass
     m_fence = re.search(
         r"```(?:python|py|javascript|js|typescript|ts|mjs|mts)?[ \t]*\r?\n(.*?)```",

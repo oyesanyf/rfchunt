@@ -688,4 +688,22 @@ def test_attempt_deterministic_python_syntax_repair_indents_body_and_rejects_mis
     )
     assert res is None
 
+    # 3. Skip bump-version.py and generate_type_stubs.py as non-production paths
+    assert pcv._is_non_production_synthesis_path("scripts/bump-version.py") is True
+    assert pcv._is_non_production_synthesis_path("bump_version.py") is True
+    assert pcv._is_non_production_synthesis_path("tools/generate_type_stubs.py") is True
+    assert pcv._is_non_production_synthesis_path("generator-tests/case1.py") is True
+
+    # 4. Recover truncated JSON {"script": "..."} including trailing lone backslash cleanly
+    truncated_json = (
+        '{\n  "script": "import json\\n'
+        'res = \\"ok\\"\\n'
+        'print(\\"JSON: \\" + json.dumps({\\"reproduced\\": True, \\"guard_blocked\\": False, \\"evidence\\": res}))\\n\\'
+    )
+    extracted = pcv._extract_harness_code_from_llm(truncated_json)
+    assert extracted.startswith("import json")
+    assert '"script"' not in extracted
+    repaired_trunc = pcv._attempt_deterministic_python_syntax_repair(extracted)
+    ast.parse(repaired_trunc)
+
 

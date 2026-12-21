@@ -2237,13 +2237,27 @@ _POE_NON_PROD_DIR_SEGMENTS: frozenset[str] = frozenset({
 
 
 def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> bool:
-    """Filters low-signal workflow hygiene, lockfiles, and non-production paths from Stage 3.25."""
+    """Filters low-signal workflow hygiene, lockfiles, synthetic Lean collisions, and non-production paths from Stage 3.25."""
     try:
-        from engine.local_triage_drafter import is_low_signal_workflow_hygiene_rule
-    except Exception:  # noqa: BLE001
+        from engine.local_triage_drafter import (
+            _is_synthetic_lean_framing_collision,
+            is_low_signal_workflow_hygiene_rule,
+        )
+    except ImportError:
         is_low_signal_workflow_hygiene_rule = lambda _r: False  # noqa: E731
+        _is_synthetic_lean_framing_collision = lambda _c: False  # noqa: E731
 
     if rid and is_low_signal_workflow_hygiene_rule(rid):
+        return True
+
+    collision_probe = dict(item)
+    if fp and not collision_probe.get("file_path"):
+        collision_probe["file_path"] = fp
+    if not collision_probe.get("engines"):
+        extracted_engines = _extract_candidate_engines(item)
+        if extracted_engines:
+            collision_probe["engines"] = extracted_engines
+    if _is_synthetic_lean_framing_collision(collision_probe):
         return True
 
     fp_low = str(fp or "").strip().lower()
@@ -2269,17 +2283,19 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
     for seg in dir_segments:
         if seg in _POE_NON_PROD_DIR_SEGMENTS:
             return True
-        if seg.endswith(("_example", "_examples", "-example", "-examples")):
+        if seg.endswith(("_example", "_examples", "-example", "-examples", "-tests", "_tests")):
             return True
 
     basename = parts[-1] if parts else ""
-    if basename in ("setup.py", "conftest.py", "noxfile.py"):
+    if basename in ("setup.py", "conftest.py", "noxfile.py", "bump-version.py", "bump_version.py"):
         return True
     if basename.startswith("test_") and basename.endswith(".py"):
         return True
     if basename.endswith(("_test.py", "_test.go", ".test.ts", ".test.js", ".spec.ts", ".spec.js")):
         return True
     if basename.startswith("generate-") and basename.endswith("-tests.py"):
+        return True
+    if basename.startswith("generate_") and basename.endswith(("_stubs.py", "_tests.py")):
         return True
 
     if basename.endswith((".html", ".md", ".txt", ".rst")) and (

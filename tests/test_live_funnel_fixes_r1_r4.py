@@ -777,6 +777,11 @@ def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter
         ("web/app.spec.ts", "R1", "Bug"),
         ("web/app.spec.js", "R1", "Bug"),
         ("tools/generate-keccak-tests.py", "R1", "Bug"),
+        ("tools/generate_type_stubs.py", "R1", "Bug"),
+        ("generator-tests/case1.py", "R1", "Bug"),
+        ("quality-string-tests/case2.py", "R1", "Bug"),
+        ("scripts/bump-version.py", "R1", "Bug"),
+        ("scripts/bump_version.py", "R1", "Bug"),
         ("docs_site/index.html", "PHI-HIPAA-PAN", "Exposed HIPAA PHI (PAN) in html"),
         ("notes/readme.md", "LEAN-HTTP-FRAMING", "Lean 4 http_framing issue"),
         ("out/report.txt", "PAN-SCAN", "Matched PHI (PAN) token"),
@@ -784,6 +789,23 @@ def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter
     ]
     for fp, rid, title in non_prod_cases:
         assert ah._is_low_signal_poe_candidate({"title": title}, fp, rid) is True, (fp, rid, title)
+
+    # Synthetic Lean 4 http_framing collisions on non-HTTP files are filtered, while real HTTP parsers stay eligible
+    assert ah._is_low_signal_poe_candidate(
+        {"title": "Lean 4 http_framing counterexample on struct_stream", "engines": ["lean4", "aiscan"]},
+        "chia_rs/struct_stream.py",
+        "LEAN-HTTP_FRAMING",
+    ) is True
+    assert ah._is_low_signal_poe_candidate(
+        {"title": "Lean 4 http_framing counterexample on sized_byte_class", "engines": ["lean4", "mantis"]},
+        "chia/types/sized_byte_class.py",
+        "LEAN-HTTP_FRAMING",
+    ) is True
+    assert ah._is_low_signal_poe_candidate(
+        {"title": "Lean 4 http_framing counterexample on header parse", "engines": ["lean4", "aiscan"]},
+        "src/http_parser.py",
+        "LEAN-HTTP_FRAMING",
+    ) is False
 
     prod_cases = [
         ("src/auth/verify.py", "PY-AUTH-1", "Auth bypass"),
