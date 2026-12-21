@@ -2816,7 +2816,8 @@ class LocalDiffSecurityReviewer:
             from model_adapter import ModelFusionAdapter
 
             eff_force_ollama = bool((not hybrid_panel) or is_force_ollama_active())
-            with ModelFusionAdapter(use_fusion=False, force_ollama=eff_force_ollama) as adapter:
+            pref_ollama = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip() or "auto"
+            with ModelFusionAdapter(preferred_model=pref_ollama, use_fusion=False, force_ollama=eff_force_ollama) as adapter:
                 mode_used = "hybrid_or_cloud" if (not eff_force_ollama and not getattr(adapter, "using_ollama", True)) else "local_ollama"
                 sys_inst = (
                     "You are a defensive AppSec code reviewer analyzing a git diff. "

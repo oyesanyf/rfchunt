@@ -1338,6 +1338,44 @@ def mutate_rule_pack_deterministic(
     return cand, f"no-op baseline verification on {target_rule.rule_id}"
 
 
+def _select_compact_ollama_model(
+    models: Sequence[str],
+    *,
+    explicit_model: str | None = None,
+) -> str:
+    """Selects an explicit model, `RFCHUNT_OLLAMA_MODEL`, or a compact <=12B generative model ahead of heavy/vision tags."""
+    if explicit_model:
+        return explicit_model
+    if not models:
+        return ""
+    _skip_toks = ("moondream", "llava", "embed", "nomic", "minilm", "bge-")
+    _heavy_toks = ("glm-4.7", "glm-5", "26b", "27b", "30b", "32b", "70b", "72b", "strix-deepseek")
+    generative = [m for m in models if not any(t in m.lower() for t in _skip_toks)]
+    env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+    if env_model:
+        env_low = env_model.lower()
+        for m in generative or models:
+            ml = m.lower()
+            if ml == env_low or ml.startswith(env_low + ":") or env_low.startswith(ml + ":"):
+                return m
+    compact = [m for m in generative if not any(h in m.lower() for h in _heavy_toks)]
+    pool = compact or generative or list(models)
+    for pref in (
+        "huihui_ai/foundation-sec-abliterated:8b",
+        "fenkohq/foundation-sec-8b:latest",
+        "foundation-sec",
+        "qwen2.5:7b",
+        "qwen2.5:3b",
+        "qwen2.5:1.5b",
+        "glm4:9b",
+        "gemma",
+    ):
+        for m in pool:
+            if m.lower() == pref or pref in m.lower():
+                return m
+    return pool[0]
+
+
 def probe_local_ollama(timeout_secs: float = OLLAMA_PROBE_TIMEOUT_SECS) -> tuple[bool, list[str]]:
     """
     Probes loopback Ollama (`http://127.0.0.1:11434/api/tags`) with a strict 400ms timeout.
@@ -1372,7 +1410,7 @@ def propose_rule_mutation_ollama(
     if not online or not models:
         return None
 
-    chosen_model = model or models[0]
+    chosen_model = _select_compact_ollama_model(models, explicit_model=model)
     target_cwe = None
     if metrics.fn_case_ids:
         for p in CVE_PATCHED_PAIRS:
@@ -1563,7 +1601,7 @@ def propose_contrastive_inv_dom(
             llm_dom = propose_rule_mutation_ollama(
                 pack,
                 metrics,
-                model=ollama_model or models[0],
+                model=_select_compact_ollama_model(models, explicit_model=ollama_model),
                 probe_timeout_secs=min(float(OLLAMA_PROBE_TIMEOUT_SECS), 0.40),
             )
             if llm_dom is not None:

@@ -80,13 +80,30 @@ def _probe_local_llm_focus(
             if int(resp.status) != 200:
                 return False, [], "local_ollama_unreachable"
             tags = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            models = [str(m.get("name") or "") for m in (tags.get("models") or []) if isinstance(m, dict)]
+            models = [str(m.get("name") or "") for m in (tags.get("models") or []) if isinstance(m, dict) and m.get("name")]
             if not models:
                 return False, [], "no_local_models_loaded"
-            chosen = next(
-                (m for m in models if any(k in m.lower() for k in ("foundation-sec", "abliterat", "qwen", "gemma"))),
-                models[0],
-            )
+            _skip_toks = ("moondream", "llava", "embed", "nomic", "minilm", "bge-")
+            _heavy_toks = ("glm-4.7", "glm-5", "26b", "27b", "30b", "32b", "70b", "72b", "strix-deepseek")
+            generative = [m for m in models if not any(t in m.lower() for t in _skip_toks)]
+            env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+            chosen = ""
+            if env_model:
+                env_low = env_model.lower()
+                chosen = next(
+                    (
+                        m for m in (generative or models)
+                        if m.lower() == env_low or m.lower().startswith(env_low + ":") or env_low.startswith(m.lower() + ":")
+                    ),
+                    "",
+                )
+            if not chosen:
+                compact = [m for m in generative if not any(h in m.lower() for h in _heavy_toks)]
+                pool = compact or generative or models
+                chosen = next(
+                    (m for pref in ("foundation-sec", "qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "glm4:9b", "gemma", "qwen") for m in pool if pref in m.lower()),
+                    pool[0],
+                )
     except Exception:  # noqa: BLE001
         return False, [], "local_llm_probe_offline"
 

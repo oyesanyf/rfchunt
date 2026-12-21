@@ -790,3 +790,167 @@ def test_freshness_watcher_handles_403_without_headers(tmp_path: Path, monkeypat
         assert payload is None and hit is False and "HTTP 403" in (err or "")
     finally:
         watcher.close()
+
+
+def test_all_five_ollama_selectors_avoid_heavy_glm47_on_cpu_only_while_honoring_explicit_and_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import ollama_manager
+    from engine import atlas_llm_evaluator as ale
+    from engine import autoresearch_detector_ratchet as adr
+    from engine import ensemble_orchestrator as eo
+    from engine import program_flag_orchestrator as pfo
+    from model_adapter import ModelFusionAdapter
+
+    installed_tags = [
+        "huihui_ai/glm-4.7-flash-abliterated:latest",
+        "moondream:latest",
+        "huihui_ai/foundation-sec-abliterated:8b",
+        "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M",
+    ]
+    heavy_glm = "huihui_ai/glm-4.7-flash-abliterated:latest"
+    compact_sec = "huihui_ai/foundation-sec-abliterated:8b"
+    gemma12 = "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M"
+
+    monkeypatch.delenv("RFCHUNT_OLLAMA_MODEL", raising=False)
+    monkeypatch.delenv("RFCHUNT_OFFLINE", raising=False)
+    monkeypatch.setattr(ollama_manager, "get_free_vram_mb", lambda **_kw: 0.0)
+    monkeypatch.setattr(ModelFusionAdapter, "_fetch_available_tags", lambda self: list(installed_tags))
+    monkeypatch.setattr(
+        ollama_manager.OllamaLifecycleManager,
+        "ensure_panel_models_installed",
+        staticmethod(lambda **kw: list(kw.get("available_tags") or [])),
+    )
+
+    # 1. ModelFusionAdapter._resolve_model & _run_panel_fusion on CPU-only
+    adapter_auto = ModelFusionAdapter(preferred_model="auto", use_fusion=False, force_ollama=True)
+    assert adapter_auto.active_model == compact_sec
+
+    adapter_gemma2 = ModelFusionAdapter(preferred_model="gemma2:2b", use_fusion=False, force_ollama=True)
+    assert adapter_gemma2.active_model == compact_sec
+
+    # Explicit request for heavy GLM-4.7 MUST still be honored
+    adapter_explicit = ModelFusionAdapter(preferred_model=heavy_glm, use_fusion=False, force_ollama=True)
+    assert adapter_explicit.active_model == heavy_glm
+
+    # RFCHUNT_OLLAMA_MODEL override honored when preferred is auto/gemma2:2b
+    monkeypatch.setenv("RFCHUNT_OLLAMA_MODEL", gemma12)
+    adapter_env = ModelFusionAdapter(preferred_model="auto", use_fusion=False, force_ollama=True)
+    assert adapter_env.active_model == gemma12
+    monkeypatch.delenv("RFCHUNT_OLLAMA_MODEL", raising=False)
+
+    # Panel on CPU-only excludes heavy GLM-4.7 (both primary panel and rescue)
+    cpu_queried: list[str] = []
+    adapter_panel_cpu = ModelFusionAdapter(preferred_model="auto", use_fusion=True, force_ollama=True)
+    adapter_panel_cpu.free_vram_mb = 0.0
+    monkeypatch.setattr(
+        adapter_panel_cpu,
+        "_query_ollama",
+        lambda model, *_a, **_kw: (cpu_queried.append(model), [])[1],
+    )
+    adapter_panel_cpu._run_panel_fusion("sys", "prompt")
+    assert cpu_queried
+    assert heavy_glm not in cpu_queried
+    assert compact_sec in cpu_queried
+
+    # Panel on GPU (>= 14 GB VRAM) preserves full GLM-4.7 support
+    gpu_queried: list[str] = []
+    adapter_panel_gpu = ModelFusionAdapter(preferred_model=gemma12, use_fusion=True, force_ollama=True)
+    adapter_panel_gpu.free_vram_mb = 16384.0
+    monkeypatch.setattr(
+        adapter_panel_gpu,
+        "_query_ollama",
+        lambda model, *_a, **_kw: (gpu_queried.append(model), [])[1],
+    )
+    adapter_panel_gpu._run_panel_fusion("sys", "prompt")
+    assert heavy_glm in gpu_queried
+
+    # 2. LocalDiffSecurityReviewer passes preferred_model="auto" (or RFCHUNT_OLLAMA_MODEL)
+    repo = tmp_path / "diff_repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(eo.shutil, "which", lambda cmd: "git" if cmd == "git" else None)
+    monkeypatch.setattr(
+        eo,
+        "_run_safe_subprocess",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=0,
+            stdout="diff --git a/src/app.py b/src/app.py\n+eval(user_input)\n",
+            stderr="",
+        ),
+    )
+    seen_diff_models: list[str] = []
+    monkeypatch.setattr(
+        ModelFusionAdapter,
+        "generate_json",
+        lambda self, *_a, **_kw: (seen_diff_models.append(self.active_model), [])[1],
+    )
+    monkeypatch.setattr(eo, "_is_offline_or_test_env", lambda: False)
+    monkeypatch.setenv("RFCHUNT_FORCE_OLLAMA", "1")
+    eo.LocalDiffSecurityReviewer.run(str(repo), offline=False)
+    assert seen_diff_models == [compact_sec]
+
+    # 3. program_flag_orchestrator._probe_local_llm_focus
+    seen_pfo_models: list[str] = []
+
+    class _FakePfoResp:
+        def __init__(self, body: dict, status: int = 200) -> None:
+            self.status = status
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakePfoResp":
+            return self
+
+        def __exit__(self, *_a) -> None:
+            return None
+
+    def _fake_pfo_urlopen(req, timeout=None):
+        url = str(getattr(req, "full_url", req))
+        if url.endswith("/api/tags"):
+            return _FakePfoResp({"models": [{"name": t} for t in installed_tags]})
+        body = json.loads(req.data.decode("utf-8"))
+        seen_pfo_models.append(body["model"])
+        return _FakePfoResp({"response": json.dumps({"focus_surfaces": ["jwt_auth_parity"], "rationale": "ok"})})
+
+    monkeypatch.setattr(pfo.urllib.request, "urlopen", _fake_pfo_urlopen)
+    ok_pfo, _focus, _note = pfo._probe_local_llm_focus("acme", "python service")
+    assert ok_pfo is True
+    assert seen_pfo_models == [compact_sec]
+
+    # 4. atlas_llm_evaluator._probe_ollama_model
+    class _FakeHttpxClient:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeHttpxClient":
+            return self
+
+        def __exit__(self, *_a) -> None:
+            return None
+
+        def get(self, url: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: {"models": [{"name": t} for t in installed_tags]},
+            )
+
+    monkeypatch.setattr(ale.httpx, "Client", _FakeHttpxClient)
+    atlas_target = ale.LLMTargetAdapter(target="ollama")
+    assert atlas_target._probe_ollama_model("http://127.0.0.1:11434") == compact_sec
+    atlas_explicit = ale.LLMTargetAdapter(target="ollama", model=heavy_glm)
+    assert atlas_explicit._probe_ollama_model("http://127.0.0.1:11434") == heavy_glm
+
+    # 5. autoresearch_detector_ratchet._select_compact_ollama_model & propose_rule_mutation_ollama
+    assert adr._select_compact_ollama_model(installed_tags) == compact_sec
+    assert adr._select_compact_ollama_model(installed_tags, explicit_model=heavy_glm) == heavy_glm
+    monkeypatch.setenv("RFCHUNT_OLLAMA_MODEL", gemma12)
+    assert adr._select_compact_ollama_model(installed_tags) == gemma12
+    monkeypatch.delenv("RFCHUNT_OLLAMA_MODEL", raising=False)
+

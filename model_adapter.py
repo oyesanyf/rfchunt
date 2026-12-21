@@ -238,6 +238,25 @@ def validate_abliterated_output(
     }
 
 
+_HEAVY_CPU_STALLING_TOKENS: tuple[str, ...] = (
+    "glm-4.7",
+    "glm-5",
+    "26b",
+    "27b",
+    "30b",
+    "32b",
+    "70b",
+    "72b",
+    "strix-deepseek",
+)
+
+
+def _is_heavy_cpu_stalling_model(tag: str) -> bool:
+    """Returns True for large >=20B / GLM-4.7+ / GLM-5+ tags that stall CPU-only Ollama hosts."""
+    low = str(tag or "").strip().lower()
+    return any(tok in low for tok in _HEAVY_CPU_STALLING_TOKENS)
+
+
 def _resolve_default_ollama_timeout() -> float:
     """Resolves default Ollama HTTP timeout (300s CPU-only, 120s GPU) honoring `OLLAMA_TIMEOUT`."""
     raw = os.environ.get("OLLAMA_TIMEOUT", "").strip()
@@ -317,7 +336,8 @@ class ModelFusionAdapter:
         else:
             self.use_fusion = use_fusion
         self.free_ram_gb = self._get_free_memory_gb()
-        self.sized_qwen = self._size_qwen_for_free_memory(self.free_ram_gb)
+        self.free_vram_mb = self._get_free_vram_mb()
+        self.sized_qwen = self._size_qwen_for_free_memory(self.free_ram_gb, self.free_vram_mb)
         self.custom_panel_models: List[str] = [str(m).strip() for m in (panel_models or []) if str(m).strip()]
 
         timeout_env_raw = os.environ.get("OLLAMA_TIMEOUT", "").strip()
@@ -713,6 +733,24 @@ class ModelFusionAdapter:
             pass
         return 8.0
 
+    def _get_free_vram_mb(self) -> float:
+        """Returns cached or live free GPU VRAM in MB (0.0 on CPU-only hosts)."""
+        cached = getattr(self, "free_vram_mb", None)
+        if cached is not None:
+            try:
+                return float(cached)
+            except (TypeError, ValueError):
+                return 0.0
+        vram = 0.0
+        try:
+            import ollama_manager
+
+            vram = float(ollama_manager.get_free_vram_mb() or 0.0)
+        except Exception:
+            vram = 0.0
+        self.free_vram_mb = vram
+        return vram
+
     @staticmethod
     def _size_qwen_for_free_memory(free_ram_gb: float, free_vram_mb: float = 0.0) -> str:
         """Sizes Qwen model strictly by runtime available memory."""
@@ -785,6 +823,8 @@ class ModelFusionAdapter:
     def _resolve_model(self, preferred: str) -> str:
         """
         Dynamically resolves a valid generative model tag to avoid 404 aborts, OOMs, and embedding-model mismatches.
+        On CPU-only hosts (`free_vram_mb < 8192`), filters heavy >=20B / GLM-4.7+ tags from fallback/alias
+        selection whenever any compact generative tag exists, while honoring explicit user requests and `RFCHUNT_OLLAMA_MODEL`.
         """
         raw_tags = getattr(self, "available_tags", None) or []
         generative_tags = [
@@ -794,8 +834,21 @@ class ModelFusionAdapter:
             return preferred
 
         free_ram = float(getattr(self, "free_ram_gb", 16.0))
-        sized_qwen = getattr(self, "sized_qwen", None) or self._size_qwen_for_free_memory(free_ram)
+        free_vram = self._get_free_vram_mb()
+        cpu_only = free_vram < 8192.0
+        non_heavy_tags = [t for t in generative_tags if not _is_heavy_cpu_stalling_model(t)]
+        pool_tags = non_heavy_tags if (cpu_only and non_heavy_tags) else generative_tags
+
+        sized_qwen = getattr(self, "sized_qwen", None) or self._size_qwen_for_free_memory(free_ram, free_vram)
         pref_lower = (preferred or "").strip().lower()
+
+        env_override = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+        if pref_lower in ("", "auto", "gemma2:2b") and env_override:
+            env_low = env_override.lower()
+            for tag in generative_tags:
+                tag_low = tag.lower()
+                if tag_low == env_low or tag_low.startswith(env_low + ":") or env_low.startswith(tag_low + ":"):
+                    return tag
 
         obliterated_aliases = {
             "hf.co/obliteratus/gemma-4-12b-obliterated:q4_k_m",
@@ -825,47 +878,57 @@ class ModelFusionAdapter:
         }
         obliterated_bases = {a.split(":")[0] for a in obliterated_aliases}
 
-        # Pass 1: Exact match FIRST (case-insensitive)
+        # Pass 1: Exact match FIRST (case-insensitive; always honors explicit requests)
         for tag in generative_tags:
             tag_lower = tag.lower()
             if tag_lower == pref_lower or tag_lower.startswith(pref_lower + ":") or pref_lower.startswith(tag_lower + ":"):
                 return tag
 
-        # Pass 2: Alias resolution for Gemma-4-12B-OBLITERATED and abliterated models
+        # Pass 2: Alias resolution for Gemma-4-12B-OBLITERATED and abliterated models (CPU-safe pool)
         if pref_lower in obliterated_aliases or pref_lower in obliterated_bases:
             gemma_abl = [
-                t for t in generative_tags
+                t for t in pool_tags
                 if ("obliterat" in t.lower() or "abliterat" in t.lower()) and "gemma" in t.lower()
             ]
             if gemma_abl:
                 return gemma_abl[0]
-            for tag in generative_tags:
+            for tag in pool_tags:
                 tag_lower = tag.lower()
                 if "obliterat" in tag_lower or "abliterat" in tag_lower:
                     return tag
 
-        # Pass 3: Base family match (case-insensitive)
+        # Pass 3: Base family match (case-insensitive, CPU-safe pool)
         clean_pref = pref_lower.split(":")[0]
         if clean_pref:
-            for tag in generative_tags:
+            for tag in pool_tags:
                 tag_lower = tag.lower()
                 if clean_pref == tag_lower.split(":")[0] or clean_pref in tag_lower:
-                    if free_ram < 24.0 and any(h in tag_lower for h in ("26b", "27b", "30b", "32b", "70b", "72b", "strix-deepseek", "glm-4.7-flash")):
+                    if free_ram < 24.0 and _is_heavy_cpu_stalling_model(tag_lower):
                         continue
                     return tag
 
-        # Pass 4: Preference hierarchy for zero-cost local research
-        candidates = ["gemma2:2b", sized_qwen, "gemma2:9b", "qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "deepseek-r1:1.5b"]
+        # Pass 4: Preference hierarchy for zero-cost local research (compact security models before generic fallback)
+        candidates = [
+            "huihui_ai/foundation-sec-abliterated:8b",
+            "fenkohq/foundation-sec-8b:latest",
+            "gemma2:2b",
+            sized_qwen,
+            "gemma2:9b",
+            "qwen2.5:7b",
+            "qwen2.5:3b",
+            "qwen2.5:1.5b",
+            "deepseek-r1:1.5b",
+        ]
         for cand in candidates:
             cand_base = cand.split(":")[0]
-            for tag in generative_tags:
+            for tag in pool_tags:
                 tag_lower = tag.lower()
                 if cand == tag_lower or cand_base in tag_lower:
-                    if free_ram < 24.0 and any(h in tag_lower for h in ("26b", "27b", "30b", "32b", "70b", "72b", "strix-deepseek")):
+                    if free_ram < 24.0 and _is_heavy_cpu_stalling_model(tag_lower):
                         continue
                     return tag
 
-        return generative_tags[0]
+        return pool_tags[0]
 
     def generate_json(
         self,
@@ -1303,8 +1366,12 @@ class ModelFusionAdapter:
         if not generative_tags or os.environ.get("RFCHUNT_OFFLINE") == "1":
             return []
 
+        cpu_only = self._get_free_vram_mb() < 8192.0
+        non_heavy_tags = [t for t in generative_tags if not _is_heavy_cpu_stalling_model(t)]
+        panel_tags = non_heavy_tags if (cpu_only and non_heavy_tags) else generative_tags
+
         abliterated_candidates = [
-            t for t in generative_tags
+            t for t in panel_tags
             if ("abliterat" in t.lower() or "obliterat" in t.lower())
             and (self.free_ram_gb >= 24.0 or not any(tag in t.lower() for tag in ("70b", "72b", "755b")))
         ]
@@ -1313,7 +1380,7 @@ class ModelFusionAdapter:
         abliterated_sec = [t for t in abliterated_candidates if any(k in t.lower() for k in ("foundation-sec", "cisco"))]
         abliterated_glm = [t for t in abliterated_candidates if "glm" in t.lower()]
         abliterated_r1 = [t for t in abliterated_candidates if "deepseek-r1" in t.lower()]
-        installed_glm = [t for t in generative_tags if "glm" in t.lower()]
+        installed_glm = [t for t in panel_tags if "glm" in t.lower()]
 
         active_is_abliterated = any(kw in self.active_model.lower() for kw in ("obliterat", "abliterat")) and self.active_model in generative_tags
         pref_is_gemma4 = any(kw in self.active_model.lower() for kw in ("gemma4", "gemma-4")) and self.active_model in generative_tags
@@ -1340,15 +1407,15 @@ class ModelFusionAdapter:
             else:
                 sec_model = None
                 for tag in ["huihui_ai/foundation-sec-abliterated:8b", "fenkohq/foundation-sec-8b:latest", self.sized_qwen, "qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "deepseek-r1:1.5b"]:
-                    matched = [t for t in generative_tags if tag == t or tag.split(":")[0] in t]
+                    matched = [t for t in panel_tags if tag == t or tag.split(":")[0] in t]
                     if matched:
                         cand_tag = matched[0]
-                        if self.free_ram_gb < 24.0 and any(h in cand_tag.lower() for h in ("26b", "27b", "30b", "32b", "70b", "72b", "strix-deepseek")):
+                        if self.free_ram_gb < 24.0 and _is_heavy_cpu_stalling_model(cand_tag):
                             continue
                         sec_model = cand_tag
                         break
                 if not sec_model:
-                    sec_model = generative_tags[0]
+                    sec_model = panel_tags[0]
 
         glm_model = None
         if abliterated_glm:
@@ -1357,10 +1424,10 @@ class ModelFusionAdapter:
             glm_model = abliterated_r1[0]
         elif installed_glm:
             for tag in ["glm4:9b", "glm-4.7-flash:latest", *installed_glm]:
-                matched = [t for t in generative_tags if tag == t or tag.split(":")[0] in t]
+                matched = [t for t in panel_tags if tag == t or tag.split(":")[0] in t]
                 if matched:
                     cand_tag = matched[0]
-                    if self.free_ram_gb < 20.0 and any(h in cand_tag.lower() for h in ("26b", "32b", "70b", "glm-4.7-flash")):
+                    if (cpu_only or self.free_ram_gb < 20.0) and _is_heavy_cpu_stalling_model(cand_tag):
                         continue
                     glm_model = cand_tag
                     break

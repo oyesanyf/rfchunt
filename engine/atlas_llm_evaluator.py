@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+import os
 from pathlib import Path
 import re
 import secrets
@@ -303,11 +304,34 @@ class LLMTargetAdapter:
             models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
             if not models:
                 raise RuntimeError("Ollama reports zero installed models.")
-            for pref in ("qwen2.5:7b", "qwen2.5:3b", "qwen2.5:1.5b", "gemma2:9b"):
-                if pref in models:
-                    self._resolved_ollama_model = pref
-                    return pref
-            self._resolved_ollama_model = models[0]
+            _skip_toks = ("moondream", "llava", "embed", "nomic", "minilm", "bge-")
+            _heavy_toks = ("glm-4.7", "glm-5", "26b", "27b", "30b", "32b", "70b", "72b", "strix-deepseek")
+            generative = [m for m in models if not any(t in m.lower() for t in _skip_toks)]
+            env_model = os.environ.get("RFCHUNT_OLLAMA_MODEL", "").strip()
+            if env_model:
+                env_low = env_model.lower()
+                for m in generative or models:
+                    ml = m.lower()
+                    if ml == env_low or ml.startswith(env_low + ":") or env_low.startswith(ml + ":"):
+                        self._resolved_ollama_model = m
+                        return m
+            compact = [m for m in generative if not any(h in m.lower() for h in _heavy_toks)]
+            pool = compact or generative or models
+            for pref in (
+                "huihui_ai/foundation-sec-abliterated:8b",
+                "fenkohq/foundation-sec-8b:latest",
+                "foundation-sec",
+                "qwen2.5:7b",
+                "qwen2.5:3b",
+                "qwen2.5:1.5b",
+                "gemma2:9b",
+                "glm4:9b",
+            ):
+                for m in pool:
+                    if m.lower() == pref or pref in m.lower():
+                        self._resolved_ollama_model = m
+                        return m
+            self._resolved_ollama_model = pool[0]
             return self._resolved_ollama_model
 
     def chat(self, messages: List[Dict[str, str]]) -> str:
