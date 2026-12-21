@@ -53,7 +53,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1607,11 +1607,12 @@ def compute_watchlist_sort_key(
     is_vdp: bool | None = None,
     fast_payments: bool = False,
     is_saturated_monorepo: bool | None = None,
-) -> tuple[int, int, int, int, int, int, float, int]:
+) -> tuple[int, int, int, int, int, int, int, float, int]:
     """
     Ranks open, fast-paying cash BBPs (`common_codes`, `anthropic`, `crypto`, `vercel`,
-    `coinbase`, `shopify`) and non-deprioritized paid targets ahead of VDP and saturated
-    giant monorepos (`spotify/backstage`, `vercel/vercel`, `cloudflare/workerd`), while
+    `coinbase`, `shopify`), fresh high-signal cash-BBPs (`fresh_score >= 50.0`), and
+    non-deprioritized paid targets ahead of stale targets, VDP, and saturated giant
+    monorepos (`spotify/backstage`, `vercel/vercel`, `cloudflare/workerd`), while
     preserving policy-weight ordering within the same tier.
     """
     from engine.freshness_watcher import compute_target_priority_tiers
@@ -1627,16 +1628,64 @@ def compute_watchlist_sort_key(
         fast_payments=fast_payments,
         is_saturated_monorepo=is_saturated_monorepo,
     )
+    fresh_high_tier = (
+        0
+        if (float(fresh_score) >= 50.0 and vdp_rank == 0 and is_dep == 0 and sat_rank == 0)
+        else 1
+    )
     return (
         1 if in_cooldown else 0,
         1 if already_done else 0,
         sat_rank,
         vdp_rank,
         is_dep,
+        fresh_high_tier,
         cash_tier,
         -(float(fresh_score) * weight),
         orig_idx,
     )
+
+
+def interleave_watchlist_by_program(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    tier_key: Callable[[Mapping[str, Any]], Hashable] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Groups watchlist items by normalized `program` (preserving intra-program rank
+    and program first-seen priority) and round-robins 1 item per distinct program
+    per pass, retaining all items without truncation. When `tier_key` is provided,
+    round-robin interleaving is applied strictly within each tier in first-seen
+    tier order so higher-priority tiers always precede lower-priority tiers.
+    """
+    def _interleave_single_tier(tier_items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for raw in tier_items:
+            item = dict(raw)
+            prog_key = str(item.get("program") or "").strip().lower()
+            buckets.setdefault(prog_key, []).append(item)
+        if not buckets:
+            return []
+        res: list[dict[str, Any]] = []
+        max_len = max(len(v) for v in buckets.values())
+        for pos in range(max_len):
+            for prog_items in buckets.values():
+                if pos < len(prog_items):
+                    res.append(prog_items[pos])
+        return res
+
+    if tier_key is None:
+        return _interleave_single_tier(items)
+
+    tiers: dict[Hashable, list[Mapping[str, Any]]] = {}
+    for raw in items:
+        tk = tier_key(raw)
+        tiers.setdefault(tk, []).append(raw)
+
+    out: list[dict[str, Any]] = []
+    for tier_items in tiers.values():
+        out.extend(_interleave_single_tier(tier_items))
+    return out
 
 
 def compute_stage3_ensemble_timeout(
@@ -2161,8 +2210,34 @@ _POE_LOCKFILE_NAMES = frozenset(
 )
 
 
+_POE_NON_PROD_DIR_SEGMENTS: frozenset[str] = frozenset({
+    "vendors",
+    "vendor",
+    "_vendor",
+    "third_party",
+    "node_modules",
+    "tests",
+    "test",
+    "__tests__",
+    "op-tests",
+    "testdata",
+    "fixtures",
+    "__fixtures__",
+    "documents",
+    "docs",
+    "examples",
+    "example",
+    "samples",
+    "benchmarks",
+    "benchmark",
+    "fuzz",
+    "fuzzing",
+    "clvm-fuzzing",
+})
+
+
 def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> bool:
-    """Filters low-signal workflow hygiene and lockfile Lean framing witnesses from Stage 3.25."""
+    """Filters low-signal workflow hygiene, lockfiles, and non-production paths from Stage 3.25."""
     try:
         from engine.local_triage_drafter import is_low_signal_workflow_hygiene_rule
     except Exception:  # noqa: BLE001
@@ -2189,7 +2264,38 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
     ):
         return True
 
-    basename = fp_norm.rsplit("/", 1)[-1]
+    parts = [seg for seg in fp_norm.split("/") if seg]
+    dir_segments = parts[:-1]
+    for seg in dir_segments:
+        if seg in _POE_NON_PROD_DIR_SEGMENTS:
+            return True
+        if seg.endswith(("_example", "_examples", "-example", "-examples")):
+            return True
+
+    basename = parts[-1] if parts else ""
+    if basename in ("setup.py", "conftest.py", "noxfile.py"):
+        return True
+    if basename.startswith("test_") and basename.endswith(".py"):
+        return True
+    if basename.endswith(("_test.py", "_test.go", ".test.ts", ".test.js", ".spec.ts", ".spec.js")):
+        return True
+    if basename.startswith("generate-") and basename.endswith("-tests.py"):
+        return True
+
+    if basename.endswith((".html", ".md", ".txt", ".rst")) and (
+        "hipaa" in title_low
+        or "hipaa" in rid_low
+        or "phi (pan)" in title_low
+        or "phi (pan)" in rid_low
+        or "pan)" in title_low
+        or "pan)" in rid_low
+        or "http_framing" in title_low
+        or "http_framing" in rid_low
+        or "http-framing" in title_low
+        or "http-framing" in rid_low
+    ):
+        return True
+
     if basename in ("packed-refs", "fetch_head") and ".git" in fp_norm:
         return True
     is_lockfile = basename in _POE_LOCKFILE_NAMES or basename.endswith((".lock", ".sum"))
@@ -3454,7 +3560,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             except Exception:  # noqa: BLE001
                 wl_elig_meta = {}
 
-            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, int, int, int, float, int]:
+            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, int, int, int, int, float, int]:
                 orig_idx, item = pair
                 prog_raw = str(item.get("program") or "")
                 prog_low = prog_raw.strip().lower()
@@ -3497,7 +3603,20 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     fast_payments=(bool(getattr(rec_meta, "fast_payments", False)) if rec_meta is not None else False),
                 )
 
-            wl_items = [it for _, it in sorted(enumerate(wl_items), key=_wl_sort_key)]
+            key_cache: dict[int, tuple[int, int, int, int, int, int, int, float, int]] = {}
+
+            def _wl_sort_key_cached(
+                pair: tuple[int, dict[str, str]],
+            ) -> tuple[int, int, int, int, int, int, int, float, int]:
+                k = _wl_sort_key(pair)
+                key_cache[id(pair[1])] = k
+                return k
+
+            wl_items = [it for _, it in sorted(enumerate(wl_items), key=_wl_sort_key_cached)]
+            wl_items = interleave_watchlist_by_program(
+                wl_items,
+                tier_key=lambda it: key_cache[id(it)][:5],
+            )
 
         # Prioritize explicit `--repo owner/repo` slugs first so they are never truncated by max_repos
         seen_slugs: set[str] = set()

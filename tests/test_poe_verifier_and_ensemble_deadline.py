@@ -447,6 +447,7 @@ def test_synthesize_safe_unit_reproducer_num_predict_prompt_repair_and_dedup(
         finding,
         repo_path=repo,
         ollama_endpoint="http://127.0.0.1:11434",
+        allow_non_production=True,
     )
     assert res1 is not None
     lang1, script1, meta1 = res1
@@ -463,6 +464,7 @@ def test_synthesize_safe_unit_reproducer_num_predict_prompt_repair_and_dedup(
         finding_dup,
         repo_path=repo,
         ollama_endpoint="http://127.0.0.1:11434",
+        allow_non_production=True,
     )
     assert res2 is not None
     assert res2[1] == script1
@@ -474,6 +476,7 @@ def test_synthesize_safe_unit_reproducer_num_predict_prompt_repair_and_dedup(
         finding_diff,
         repo_path=repo,
         ollama_endpoint="http://127.0.0.1:11434",
+        allow_non_production=True,
     )
     assert res3 is not None
     assert len(chat_requests) == 2
@@ -493,6 +496,15 @@ def test_is_non_production_synthesis_path_skips_fuzz_test_vendor_with_zero_ollam
         "tools/generate-keccak-tests.py",
         "benchmarks/perf_suite.py",
         "examples/demo_client.py",
+        "documents/spec.py",
+        "op-tests/runner.py",
+        "setup.py",
+        "conftest.py",
+        "noxfile.py",
+        "sdk_example/main.py",
+        "api-examples/call.py",
+        "unit-tests/helper.py",
+        "unit_tests/helper.py",
     ):
         assert pcv._is_non_production_synthesis_path(bad_rel) is True, bad_rel
 
@@ -500,7 +512,7 @@ def test_is_non_production_synthesis_path_skips_fuzz_test_vendor_with_zero_ollam
     for prod_rel in (
         "src/auth.py",
         "packages/gui/src/electron/preloadDialog.ts",
-        "setup.py",
+        "src/server.py",
     ):
         assert pcv._is_non_production_synthesis_path(prod_rel) is False, prod_rel
 
@@ -510,6 +522,13 @@ def test_is_non_production_synthesis_path_skips_fuzz_test_vendor_with_zero_ollam
         "tests/test_sample.py",
         "clvm-fuzzing/benchmark-clvm-fuzzer.py",
         "tools/generate-keccak-tests.py",
+        "documents/guide.py",
+        "op-tests/case.py",
+        "setup.py",
+        "conftest.py",
+        "noxfile.py",
+        "foo_example/demo.py",
+        "bar-tests/helper.py",
     ):
         p = repo / bad_rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -527,6 +546,13 @@ def test_is_non_production_synthesis_path_skips_fuzz_test_vendor_with_zero_ollam
         "tests/test_sample.py",
         "clvm-fuzzing/benchmark-clvm-fuzzer.py",
         "tools/generate-keccak-tests.py",
+        "documents/guide.py",
+        "op-tests/case.py",
+        "setup.py",
+        "conftest.py",
+        "noxfile.py",
+        "foo_example/demo.py",
+        "bar-tests/helper.py",
     ):
         out = pcv.synthesize_safe_unit_reproducer(
             {"file_path": bad_rel, "line": 1, "rule_id": "R-NONPROD"},
@@ -606,5 +632,60 @@ def test_synthesize_safe_unit_reproducer_enforces_json_schema_and_spec_from_file
     }
     assert req_body["options"]["num_predict"] == 768
     assert "importlib.util.spec_from_file_location" in req_body["messages"][0]["content"]
+
+
+def test_attempt_deterministic_python_syntax_repair_indents_body_and_rejects_missing_json_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ast
+    from engine import poe_container_verifier as pcv
+
+    # 1. Repair `expected an indented block` right after a `:` header
+    unindented = (
+        "import json\n"
+        "def run_check():\n"
+        'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "ok"}))\n'
+        "run_check()\n"
+    )
+    repaired = pcv._attempt_deterministic_python_syntax_repair(unindented)
+    ast.parse(repaired)
+    assert "    print(" in repaired
+
+    # 2. Reject degenerate no-op script missing `"JSON:"` marker
+    repo = tmp_path / "noop_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "worker.py").write_text("def work(x):\n    return x\n", encoding="utf-8")
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: Any = None) -> _FakeResp:
+            url = str(getattr(req, "full_url", req))
+            if url.endswith("/api/tags"):
+                return _FakeResp({"models": [{"name": "huihui_ai/foundation-sec-abliterated:8b"}]})
+            return _FakeResp({"message": {"content": json.dumps({"script": "print('hello')"})}})
+
+    monkeypatch.setattr(pcv.urllib_request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+    with pcv._LLM_SYNTHESIS_LOCK:
+        pcv._LLM_SYNTHESIS_CACHE.clear()
+
+    res = pcv.synthesize_safe_unit_reproducer(
+        {"file_path": "src/worker.py", "line": 1, "rule_id": "R-NOOP"},
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    )
+    assert res is None
 
 

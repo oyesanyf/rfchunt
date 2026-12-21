@@ -652,3 +652,145 @@ def test_bug4_hygiene_zero_bare_except_shell_true_winreg() -> None:
                     assert alias.name != "winreg", f"winreg import in {rel}:{node.lineno}"
             elif isinstance(node, ast.ImportFrom):
                 assert (node.module or "") != "winreg", f"winreg import in {rel}:{node.lineno}"
+
+
+def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter() -> None:
+    import scripts.autonomous_hunt as ah
+
+    # 1. Fresh high-signal cash-BBP (`fresh_score >= 50.0`) beats stale `fast_payments=True`
+    k_fresh_cash = ah.compute_watchlist_sort_key(
+        "acme_bbp",
+        65.0,
+        in_cooldown=False,
+        already_done=False,
+        orig_idx=5,
+        env={},
+        repo_slug="acme/gateway",
+        offers_bounties=True,
+        is_vdp=False,
+        fast_payments=False,
+    )
+    k_stale_fast = ah.compute_watchlist_sort_key(
+        "chia_network",
+        0.0,
+        in_cooldown=False,
+        already_done=False,
+        orig_idx=0,
+        env={},
+        repo_slug="Chia-Network/chia-blockchain",
+        offers_bounties=True,
+        is_vdp=False,
+        fast_payments=True,
+    )
+    assert k_fresh_cash < k_stale_fast
+
+    # VDP, deprioritized, saturated, cooldown, and already-done still rank behind clean cash-BBPs
+    k_vdp_fresh = ah.compute_watchlist_sort_key(
+        "some_vdp", 99.0, in_cooldown=False, already_done=False, orig_idx=0, env={}, offers_bounties=False, is_vdp=True
+    )
+    k_sat_fresh = ah.compute_watchlist_sort_key(
+        "spotify", 99.0, in_cooldown=False, already_done=False, orig_idx=0, env={}, repo_slug="spotify/backstage", offers_bounties=True, is_vdp=False
+    )
+    k_cd_fresh = ah.compute_watchlist_sort_key(
+        "acme_bbp", 99.0, in_cooldown=True, already_done=False, orig_idx=0, env={}, offers_bounties=True, is_vdp=False
+    )
+    k_done_fresh = ah.compute_watchlist_sort_key(
+        "acme_bbp", 99.0, in_cooldown=False, already_done=True, orig_idx=0, env={}, offers_bounties=True, is_vdp=False
+    )
+    assert k_stale_fast < k_vdp_fresh
+    assert k_stale_fast < k_sat_fresh
+    assert k_stale_fast < k_cd_fresh
+    assert k_stale_fast < k_done_fresh
+
+    # 2. interleave_watchlist_by_program round-robins 1 repo per distinct program per pass with zero drops
+    wl_sorted = [
+        {"program": "chia_network", "repo": "Chia-Network/r1"},
+        {"program": "chia_network", "repo": "Chia-Network/r2"},
+        {"program": "chia_network", "repo": "Chia-Network/r3"},
+        {"program": "chia_network", "repo": "Chia-Network/r4"},
+        {"program": "anthropic", "repo": "anthropics/a1"},
+        {"program": "anthropic", "repo": "anthropics/a2"},
+        {"program": "coinbase", "repo": "coinbase/c1"},
+        {"program": "shopify", "repo": "Shopify/s1"},
+    ]
+    interleaved = ah.interleave_watchlist_by_program(wl_sorted)
+    assert len(interleaved) == len(wl_sorted)
+    assert [it["repo"] for it in interleaved[:4]] == [
+        "Chia-Network/r1",
+        "anthropics/a1",
+        "coinbase/c1",
+        "Shopify/s1",
+    ]
+    assert [it["repo"] for it in interleaved[4:]] == [
+        "Chia-Network/r2",
+        "anthropics/a2",
+        "Chia-Network/r3",
+        "Chia-Network/r4",
+    ]
+
+    # 2b. With tier_key set, active unscanned cash-BBP 2nd repo MUST rank ahead of VDP or already_done 1st repo
+    tiered_items = [
+        {"program": "anthropic", "repo": "anthropics/a1", "tier": (0, 0, 0, 0, 0)},
+        {"program": "anthropic", "repo": "anthropics/a2", "tier": (0, 0, 0, 0, 0)},
+        {"program": "plaid", "repo": "plaid/p1", "tier": (0, 0, 0, 0, 0)},
+        {"program": "plaid", "repo": "plaid/p2", "tier": (0, 0, 0, 0, 0)},
+        {"program": "ibm_vdp", "repo": "IBM/v1", "tier": (0, 0, 0, 1, 0)},
+        {"program": "coinbase", "repo": "coinbase/done1", "tier": (0, 1, 0, 0, 0)},
+    ]
+    tiered_out = ah.interleave_watchlist_by_program(tiered_items, tier_key=lambda it: it["tier"])
+    assert [it["repo"] for it in tiered_out] == [
+        "anthropics/a1",
+        "plaid/p1",
+        "anthropics/a2",
+        "plaid/p2",
+        "IBM/v1",
+        "coinbase/done1",
+    ]
+
+    # 3. Stage 3.25 `_is_low_signal_poe_candidate` filters non-production dirs, basenames, and doc PHI/framing noise
+    non_prod_cases = [
+        ("vendors/pkg/mod.py", "R1", "Bug"),
+        ("third_party/curl/client.c", "R1", "Bug"),
+        ("node_modules/dep/index.js", "R1", "Bug"),
+        ("tests/auth_helper.py", "R1", "Bug"),
+        ("op-tests/harness.py", "R1", "Bug"),
+        ("testdata/sample.py", "R1", "Bug"),
+        ("fixtures/mock.py", "R1", "Bug"),
+        ("__fixtures__/data.ts", "R1", "Bug"),
+        ("documents/spec.py", "R1", "Bug"),
+        ("examples/run.py", "R1", "Bug"),
+        ("samples/demo.ts", "R1", "Bug"),
+        ("benchmarks/bench.py", "R1", "Bug"),
+        ("clvm-fuzzing/benchmark-clvm-fuzzer.py", "R1", "Bug"),
+        ("sdk_example/app.py", "R1", "Bug"),
+        ("sdk_examples/app.py", "R1", "Bug"),
+        ("api-example/app.ts", "R1", "Bug"),
+        ("api-examples/app.ts", "R1", "Bug"),
+        ("setup.py", "R1", "Bug"),
+        ("conftest.py", "R1", "Bug"),
+        ("noxfile.py", "R1", "Bug"),
+        ("pkg/test_auth.py", "R1", "Bug"),
+        ("pkg/auth_test.py", "R1", "Bug"),
+        ("pkg/auth_test.go", "R1", "Bug"),
+        ("web/app.test.ts", "R1", "Bug"),
+        ("web/app.test.js", "R1", "Bug"),
+        ("web/app.spec.ts", "R1", "Bug"),
+        ("web/app.spec.js", "R1", "Bug"),
+        ("tools/generate-keccak-tests.py", "R1", "Bug"),
+        ("docs_site/index.html", "PHI-HIPAA-PAN", "Exposed HIPAA PHI (PAN) in html"),
+        ("notes/readme.md", "LEAN-HTTP-FRAMING", "Lean 4 http_framing issue"),
+        ("out/report.txt", "PAN-SCAN", "Matched PHI (PAN) token"),
+        ("guide/api.rst", "HIPAA-1", "hipaa data leak"),
+    ]
+    for fp, rid, title in non_prod_cases:
+        assert ah._is_low_signal_poe_candidate({"title": title}, fp, rid) is True, (fp, rid, title)
+
+    prod_cases = [
+        ("src/auth/verify.py", "PY-AUTH-1", "Auth bypass"),
+        ("lib/parser.ts", "TS-SMUGGLE-1", "HTTP framing bug"),
+        ("pkg/proxy/handler.go", "GO-SSRF-1", "SSRF in proxy"),
+        ("app.py", "PY-SQLI-1", "SQL injection"),
+        ("server.ts", "TS-XSS-1", "Reflected XSS"),
+    ]
+    for fp, rid, title in prod_cases:
+        assert ah._is_low_signal_poe_candidate({"title": title}, fp, rid) is False, (fp, rid, title)

@@ -1820,15 +1820,57 @@ def _attempt_deterministic_python_syntax_repair(code: str) -> str:
     Lightweight 1-shot syntax repair for LLM-generated Python harnesses:
       1. Strips stray trailing fences/prose.
       2. Repairs nested-quote `print("JSON: {...}")` lines.
-      3. Closes/strips a truncated final line caused by token caps when valid
+      3. Indents unindented body lines after a `:` header when `expected an indented block`.
+      4. Closes/strips a truncated final line caused by token caps when valid
          preceding statements exist.
     """
     cur = _repair_json_print_lines(code).strip()
     try:
         ast.parse(cur)
         return cur
-    except SyntaxError:
-        pass
+    except SyntaxError as first_syn:
+        if "expected an indented block" in str(first_syn.msg or "").lower():
+            ind_lines = cur.splitlines()
+            for _ in range(3):
+                try:
+                    ast.parse("\n".join(ind_lines))
+                    return "\n".join(ind_lines).strip()
+                except SyntaxError as ind_syn:
+                    if "expected an indented block" not in str(ind_syn.msg or "").lower():
+                        break
+                    err_idx = max(0, min(len(ind_lines) - 1, int(ind_syn.lineno or 1) - 1))
+                    hdr_idx: Optional[int] = None
+                    for back in range(err_idx, -1, -1):
+                        s_back = ind_lines[back].strip()
+                        if s_back and not s_back.startswith("#") and s_back.endswith(":"):
+                            hdr_idx = back
+                            break
+                    if hdr_idx is None:
+                        break
+                    hdr_indent = len(ind_lines[hdr_idx]) - len(ind_lines[hdr_idx].lstrip())
+                    target_indent = " " * (hdr_indent + 4)
+                    changed_ind = False
+                    for j in range(hdr_idx + 1, len(ind_lines)):
+                        raw_ln = ind_lines[j]
+                        s_ln = raw_ln.strip()
+                        if not s_ln:
+                            continue
+                        cur_ind = len(raw_ln) - len(raw_ln.lstrip())
+                        if cur_ind <= hdr_indent:
+                            if re.match(r"^(?:except\b|finally\b|elif\b|else\s*:)", s_ln):
+                                break
+                            ind_lines[j] = target_indent + raw_ln.lstrip()
+                            changed_ind = True
+                        else:
+                            break
+                    if not changed_ind:
+                        break
+            try:
+                repaired_ind = _repair_json_print_lines("\n".join(ind_lines).strip())
+                ast.parse(repaired_ind)
+                return repaired_ind
+            except SyntaxError:
+                pass
 
     lines = cur.splitlines()
     # Trim trailing incomplete lines/fences (up to 5 lines) if remaining parses cleanly
@@ -1870,6 +1912,8 @@ _NON_PROD_SYNTH_SEGMENTS: frozenset[str] = frozenset({
     "specs",
     "fixtures",
     "__fixtures__",
+    "documents",
+    "op-tests",
     "examples",
     "example",
     "samples",
@@ -1892,10 +1936,13 @@ def _is_non_production_synthesis_path(rel_file: str) -> bool:
     if not norm:
         return True
     parts = [p.lower() for p in norm.split("/") if p]
-    if any(seg in _NON_PROD_SYNTH_SEGMENTS for seg in parts[:-1]):
-        return True
+    for seg in parts[:-1]:
+        if seg in _NON_PROD_SYNTH_SEGMENTS:
+            return True
+        if seg.endswith(("_example", "_examples", "-example", "-examples", "-tests", "_tests")):
+            return True
     base = parts[-1]
-    if base in _NON_PROD_SYNTH_SEGMENTS:
+    if base in _NON_PROD_SYNTH_SEGMENTS or base in ("setup.py", "conftest.py", "noxfile.py"):
         return True
     if base.startswith(("test_", "benchmark", "bench_", "fuzz_")):
         return True
@@ -2148,6 +2195,12 @@ def synthesize_safe_unit_reproducer(
             return _store_cache(None)
     if not safe_ok:
         logger.warning("Rejected unsafe LLM-synthesized POE harness for %s: %s", rel_file, violations)
+        return _store_cache(None)
+    if "JSON:" not in script:
+        logger.warning(
+            "Rejected degenerate LLM-synthesized POE harness missing JSON verdict marker for %s",
+            rel_file,
+        )
         return _store_cache(None)
 
     return _store_cache((lang, script, {"llm_model": chosen_model, "language": lang, "file_path": rel_file}))
