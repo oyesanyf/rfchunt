@@ -707,3 +707,67 @@ def test_attempt_deterministic_python_syntax_repair_indents_body_and_rejects_mis
     ast.parse(repaired_trunc)
 
 
+def test_simulator_skip_static_secret_skip_and_tight_requests_regex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine import poe_container_verifier as pcv
+
+    repo = tmp_path / "chia_sim_repo"
+    (repo / "chia" / "simulator").mkdir(parents=True)
+    (repo / "chia" / "simulator" / "ssl_certs_1.py").write_text("KEY = 'pem'\n", encoding="utf-8")
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "creds.py").write_text("PEM = '-----BEGIN PRIVATE KEY-----'\n", encoding="utf-8")
+
+    def _boom_opener(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Ollama must NOT be called for simulator paths or static secret findings")
+
+    monkeypatch.setattr(pcv.urllib_request, "build_opener", _boom_opener)
+    with pcv._LLM_SYNTHESIS_LOCK:
+        pcv._LLM_SYNTHESIS_CACHE.clear()
+
+    # 1. simulator/mock paths skip LLM synthesis with zero Ollama calls
+    assert pcv._is_non_production_synthesis_path("chia/simulator/ssl_certs_1.py") is True
+    assert pcv._is_non_production_synthesis_path("src/mocks/cert_fixture.py") is True
+    assert pcv.synthesize_safe_unit_reproducer(
+        {"file_path": "chia/simulator/ssl_certs_1.py", "line": 1, "rule_id": "R1"},
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    ) is None
+
+    # 2. Static PEM/secret/PHI findings skip LLM synthesis with zero Ollama calls
+    assert pcv.synthesize_safe_unit_reproducer(
+        {
+            "file_path": "src/creds.py",
+            "line": 1,
+            "rule_id": "GEN-SECRET",
+            "title": "Exposed PEM Private Key Header",
+        },
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    ) is None
+    assert pcv.synthesize_safe_unit_reproducer(
+        {"file_path": "src/creds.py", "line": 1, "rule_id": "PEM-001", "title": "Private key"},
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    ) is None
+
+    # 3. validate_generated_harness_safety allows comment/var mention of `requests` while blocking real imports/calls
+    safe_comment_script = (
+        "import json\n"
+        "# handles requests safely\n"
+        "pending_requests = 1\n"
+        'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "ok"}))\n'
+    )
+    ok_safe, viols_safe = pcv.validate_generated_harness_safety(safe_comment_script, language="python")
+    assert ok_safe is True and viols_safe == []
+
+    for bad_req in (
+        "import requests\nprint('x')\n",
+        "from requests import Session\n",
+        "requests.get('http://127.0.0.1:8080')\n",
+    ):
+        ok_bad, viols_bad = pcv.validate_generated_harness_safety(bad_req, language="python")
+        assert ok_bad is False and any("requests" in v for v in viols_bad)
+
+

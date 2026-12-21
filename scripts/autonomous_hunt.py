@@ -2233,6 +2233,10 @@ _POE_NON_PROD_DIR_SEGMENTS: frozenset[str] = frozenset({
     "fuzz",
     "fuzzing",
     "clvm-fuzzing",
+    "simulator",
+    "simulators",
+    "mock",
+    "mocks",
 })
 
 

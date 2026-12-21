@@ -780,6 +780,8 @@ def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter
         ("tools/generate_type_stubs.py", "R1", "Bug"),
         ("generator-tests/case1.py", "R1", "Bug"),
         ("quality-string-tests/case2.py", "R1", "Bug"),
+        ("chia/simulator/ssl_certs_1.py", "R1", "Bug"),
+        ("pkg/mocks/fake_client.py", "R1", "Bug"),
         ("scripts/bump-version.py", "R1", "Bug"),
         ("scripts/bump_version.py", "R1", "Bug"),
         ("docs_site/index.html", "PHI-HIPAA-PAN", "Exposed HIPAA PHI (PAN) in html"),

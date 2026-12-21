@@ -33,7 +33,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -1584,7 +1584,7 @@ def _downgrade_severity(original: str) -> str:
 
 
 _HARNESS_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("outbound_requests", re.compile(r"\brequests\b")),
+    ("outbound_requests", re.compile(r"(?:(?:^|[;\n])\s*(?:import|from)\s+requests\b|\brequests\.(?:get|post|put|delete|patch|head|options|request|Session)\s*\()")),
     ("outbound_httpx", re.compile(r"\bhttpx\b")),
     ("outbound_aiohttp", re.compile(r"\baiohttp\b")),
     ("outbound_urllib_request", re.compile(r"\burllib\.request\b")),
@@ -1924,6 +1924,10 @@ _NON_PROD_SYNTH_SEGMENTS: frozenset[str] = frozenset({
     "fuzzing",
     "clvm-fuzzing",
     "testdata",
+    "simulator",
+    "simulators",
+    "mock",
+    "mocks",
 })
 
 
@@ -2053,6 +2057,34 @@ def _extract_harness_code_from_llm(raw_text: str) -> str:
     return _repair_json_print_lines(cleaned)
 
 
+_NON_EXEC_SECRET_RULE_PREFIXES: Tuple[str, ...] = (
+    "HIPAA-",
+    "SECRET-",
+    "TRUFFLEHOG-",
+    "PEM-",
+)
+_NON_EXEC_SECRET_TITLE_MARKERS: Tuple[str, ...] = (
+    "exposed pem private key",
+    "private key header",
+    "trufflehog detected",
+    "exposed hipaa phi",
+    "hipaa phi (pan)",
+    "hardcoded secret",
+)
+
+
+def _is_non_executable_static_secret_finding(finding: Mapping[str, Any]) -> bool:
+    """Returns True for static secret/PEM/PHI regex findings without executable PoC semantics."""
+    rid_up = str(finding.get("rule_id") or "").strip().upper()
+    if any(rid_up.startswith(pfx) for pfx in _NON_EXEC_SECRET_RULE_PREFIXES):
+        return True
+    text_low = " ".join(
+        str(finding.get(k) or "")
+        for k in ("title", "rule_id", "summary", "description")
+    ).lower()
+    return any(marker in text_low for marker in _NON_EXEC_SECRET_TITLE_MARKERS)
+
+
 def synthesize_safe_unit_reproducer(
     finding: Dict[str, Any],
     *,
@@ -2068,6 +2100,8 @@ def synthesize_safe_unit_reproducer(
     """
     from engine.execution_policy import sanitize_for_llm_prompt
 
+    if _is_non_executable_static_secret_finding(finding):
+        return None
     raw_file = str(finding.get("file_path") or finding.get("file") or "").strip()
     rel_file = _normalize_relative_file_path(raw_file, repo_path)
     if not rel_file:
