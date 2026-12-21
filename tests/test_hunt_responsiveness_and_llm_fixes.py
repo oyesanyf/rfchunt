@@ -1018,3 +1018,98 @@ def test_gha_select_preferred_ollama_security_model_excludes_heavy_fallbacks_on_
     assert pri_force == compact_sec
     assert heavy_glm in fb_force
 
+
+def test_verify_gha_findings_with_llm_skips_workflows_for_prod_and_filters_gha_workflows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from engine import gha_llm_verifier as glv
+    from engine.ensemble_orchestrator import EngineFinding
+    from engine.ollama_concurrency_guard import OllamaConcurrencyGuard
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    for name in ("ci.yml", "release.yml", "lint.yml", "docs.yml", "nightly.yml"):
+        (wf_dir / name).write_text(f"name: {name}\non: push\njobs:\n  job_{name[:-4]}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo WORKFLOW_MARKER_{name}\n", encoding="utf-8")
+    (wf_dir / "deploy.yml").write_text(
+        "name: deploy\non: pull_request_target\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo DEPLOY_TARGET_MARKER\n",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "auth.py").write_text(
+        "def verify_token(tok: str) -> bool:\n"
+        "    # PROD_SNIPPET_MARKER_LINE\n"
+        "    return tok == 'secret'\n",
+        encoding="utf-8",
+    )
+
+    captured_calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        glv,
+        "resolve_gha_llm_backend",
+        lambda **_kw: glv.GhaLlmResolution(
+            backend="ollama",
+            status="ready",
+            model="huihui_ai/foundation-sec-abliterated:8b",
+            endpoint="http://127.0.0.1:11434",
+            available_models=["huihui_ai/foundation-sec-abliterated:8b"],
+        ),
+    )
+
+    def _fake_chat(_ep, _model, sys_prompt, user_prompt, **_kw) -> str:
+        captured_calls.append((sys_prompt, user_prompt))
+        return json.dumps({"findings": []})
+
+    monkeypatch.setattr(glv, "_call_ollama_chat", _fake_chat)
+    guard = OllamaConcurrencyGuard(lock_path=tmp_path / "gha_prompt.lock")
+
+    # 1. Production finding -> _PROD_LLM_SYSTEM_PROMPT, zero workflow YAML, includes sanitized src/auth.py snippet
+    prod_finding = EngineFinding(
+        engine="semgrep",
+        rule_id="PY-AUTH-1",
+        title="Hardcoded token comparison",
+        severity="HIGH",
+        file_path="src/auth.py",
+        line=2,
+        cwe="CWE-798",
+        summary="Token compared literally.",
+    )
+    glv.verify_gha_findings_with_llm(tmp_path, [prod_finding], guard=guard)
+    assert len(captured_calls) == 1
+    sys_p, usr_p = captured_calls[-1]
+    assert sys_p == glv._PROD_LLM_SYSTEM_PROMPT
+    assert "WORKFLOW_MARKER_" not in usr_p
+    assert "DEPLOY_TARGET_MARKER" not in usr_p
+    assert "PROD_SNIPPET_MARKER_LINE" in usr_p
+    assert "src/auth.py" in usr_p
+
+    # 2. GHA finding referencing .github/workflows/deploy.yml -> injects ONLY deploy.yml (not the 5 unrelated workflows)
+    gha_finding = EngineFinding(
+        engine="zizmor",
+        rule_id="GHA-PWN",
+        title="Untrusted PR trigger",
+        severity="HIGH",
+        file_path=".github/workflows/deploy.yml",
+        line=2,
+        cwe="CWE-94",
+        summary="pull_request_target checkout",
+        metadata={"gha_class": "pwn_request"},
+    )
+    glv.verify_gha_findings_with_llm(tmp_path, [gha_finding], guard=guard)
+    assert len(captured_calls) == 2
+    sys_g, usr_g = captured_calls[-1]
+    assert sys_g == glv._GHA_LLM_SYSTEM_PROMPT
+    assert "DEPLOY_TARGET_MARKER" in usr_g
+    assert "WORKFLOW_MARKER_ci.yml" not in usr_g
+    assert "WORKFLOW_MARKER_nightly.yml" not in usr_g
+
+    # 3. static_findings=[] -> backward-compatible workflow discovery still injects .github/workflows/*.yml
+    glv.verify_gha_findings_with_llm(tmp_path, [], guard=guard)
+    assert len(captured_calls) == 3
+    sys_e, usr_e = captured_calls[-1]
+    assert sys_e == glv._GHA_LLM_SYSTEM_PROMPT
+    assert "WORKFLOW_MARKER_ci.yml" in usr_e
+    assert "DEPLOY_TARGET_MARKER" in usr_e
+

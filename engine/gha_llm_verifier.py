@@ -911,22 +911,7 @@ def verify_gha_findings_with_llm(
         telemetry["status"] = "skipped_no_workflows"
         return [], telemetry
 
-    # Build sanitized context for up to 8 workflow files
-    wf_sections: list[str] = []
     allowed_file_paths: list[str] = []
-    for wf in wf_files[:8]:
-        try:
-            rel = str(wf.relative_to(root)).replace("\\", "/")
-        except ValueError:
-            rel = wf.name
-        allowed_file_paths.append(rel)
-        try:
-            raw_yaml = wf.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        fenced_yaml = sanitize_for_llm_prompt(raw_yaml, max_chars=4500, source=f"gha_workflow:{rel}")
-        wf_sections.append(f"Workflow `{rel}`:\n{fenced_yaml}")
-
     compact_findings: list[dict[str, Any]] = []
     for f in static_findings[:40]:
         meta = getattr(f, "metadata", None) or {}
@@ -946,12 +931,111 @@ def verify_gha_findings_with_llm(
                 "summary": str(getattr(f, "summary", "") or "")[:400],
             }
         )
-    has_gha_context = bool(wf_sections) or any(
+
+    findings_have_gha = any(
         bool(cf.get("gha_class"))
         or ".github/workflows" in str(cf.get("file_path", "")).replace("\\", "/")
         or str(cf.get("engine", "")).lower() in ("zizmor", "actionlint", "gha_agent")
         for cf in compact_findings
     )
+    is_gha_batch = (not compact_findings) or findings_have_gha
+
+    wf_sections: list[str] = []
+    prod_sections: list[str] = []
+    root_resolved = Path(root).resolve()
+
+    if is_gha_batch:
+        selected_wf_files = list(wf_files[:8])
+        if compact_findings and findings_have_gha and wf_files:
+            ref_norms = {
+                str(cf.get("file_path") or "").replace("\\", "/").strip().lstrip("./").lower()
+                for cf in compact_findings
+                if cf.get("file_path")
+            }
+            ref_names = {Path(p).name.lower() for p in ref_norms if p}
+            matched_wf: list[Path] = []
+            for wf in wf_files:
+                try:
+                    rel_low = str(wf.relative_to(root)).replace("\\", "/").lower()
+                except ValueError:
+                    rel_low = wf.name.lower()
+                if rel_low in ref_norms or any(
+                    rel_low.endswith(r) or r.endswith(rel_low)
+                    for r in ref_norms
+                    if ".github/workflows" in r
+                ):
+                    matched_wf.append(wf)
+            if not matched_wf and ref_names:
+                matched_wf = [wf for wf in wf_files if wf.name.lower() in ref_names]
+            if matched_wf:
+                selected_wf_files = matched_wf[:8]
+
+        total_wf_chars = 0
+        for wf in selected_wf_files:
+            if total_wf_chars >= 9000:
+                break
+            try:
+                rel = str(wf.relative_to(root)).replace("\\", "/")
+            except ValueError:
+                rel = wf.name
+            allowed_file_paths.append(rel)
+            try:
+                raw_yaml = wf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rem_budget = max(0, 9000 - total_wf_chars)
+            if rem_budget <= 0:
+                break
+            fenced_yaml = sanitize_for_llm_prompt(
+                raw_yaml,
+                max_chars=min(3000, rem_budget),
+                source=f"gha_workflow:{rel}",
+            )
+            wf_sections.append(f"Workflow `{rel}`:\n{fenced_yaml}")
+            total_wf_chars += len(fenced_yaml)
+    else:
+        seen_prod_files: set[Path] = set()
+        for cf in compact_findings:
+            if len(prod_sections) >= 3:
+                break
+            raw_fp = str(cf.get("file_path") or "").strip()
+            if not raw_fp:
+                continue
+            cand_p = Path(raw_fp)
+            try:
+                cand_resolved = (cand_p if cand_p.is_absolute() else (root_resolved / raw_fp)).resolve()
+                if not cand_resolved.is_relative_to(root_resolved) or not cand_resolved.is_file():
+                    continue
+            except (OSError, ValueError):
+                continue
+            if cand_resolved in seen_prod_files:
+                continue
+            seen_prod_files.add(cand_resolved)
+            try:
+                rel_fp = str(cand_resolved.relative_to(root_resolved)).replace("\\", "/")
+            except ValueError:
+                rel_fp = cand_resolved.name
+            if rel_fp not in allowed_file_paths:
+                allowed_file_paths.append(rel_fp)
+            try:
+                src_lines = cand_resolved.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            if not src_lines:
+                continue
+            try:
+                line_no = max(1, int(cf.get("line") or 1))
+            except (TypeError, ValueError):
+                line_no = 1
+            lo = max(0, line_no - 26)
+            hi = min(len(src_lines), line_no + 25)
+            excerpt = "\n".join(f"{idx + 1}: {src_lines[idx]}" for idx in range(lo, hi))
+            if not excerpt:
+                continue
+            fenced_src = sanitize_for_llm_prompt(excerpt, max_chars=2400, source=f"prod_source:{rel_fp}")
+            prod_sections.append(f"Source `{rel_fp}` (around line {line_no}):\n{fenced_src}")
+
+    has_gha_context = bool(wf_sections) or findings_have_gha
     active_system_prompt = _GHA_LLM_SYSTEM_PROMPT if has_gha_context else _PROD_LLM_SYSTEM_PROMPT
     fenced_findings = sanitize_for_llm_prompt(
         json.dumps(compact_findings, indent=2),
@@ -960,18 +1044,22 @@ def verify_gha_findings_with_llm(
     )
 
     if has_gha_context:
+        wf_block = ("\n\n".join(wf_sections) + "\n\n") if wf_sections else ""
         user_prompt = (
             "Perform defensive semantic verification and multi-step attack-chain correlation "
             "on these GitHub Actions workflows and static findings.\n\n"
-            + "\n\n".join(wf_sections)
-            + "\n\nDeterministic static findings:\n"
+            + wf_block
+            + "Deterministic static findings:\n"
             + fenced_findings
         )
     else:
+        snippet_block = ("\n\n" + "\n\n".join(prod_sections)) if prod_sections else ""
         user_prompt = (
             "Perform defensive semantic verification and exploitability triage on these "
             "production static security findings (evaluating summary, sink/source context, "
-            "and potential false positives).\n\nDeterministic static findings:\n"
+            "and potential false positives)."
+            + snippet_block
+            + "\n\nDeterministic static findings:\n"
             + fenced_findings
         )
 
