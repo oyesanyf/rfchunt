@@ -454,7 +454,7 @@ def test_synthesize_safe_unit_reproducer_num_predict_prompt_repair_and_dedup(
     assert lang1 == "python"
     ast.parse(script1)
     assert len(chat_requests) == 1
-    assert chat_requests[0]["options"]["num_predict"] == 768
+    assert chat_requests[0]["options"]["num_predict"] == 384
     assert "json.dumps(" in chat_requests[0]["messages"][0]["content"]
     assert meta1["llm_model"] == "huihui_ai/foundation-sec-abliterated:8b"
 
@@ -630,8 +630,11 @@ def test_synthesize_safe_unit_reproducer_enforces_json_schema_and_spec_from_file
         "properties": {"script": {"type": "string"}},
         "required": ["script"],
     }
-    assert req_body["options"]["num_predict"] == 768
-    assert "importlib.util.spec_from_file_location" in req_body["messages"][0]["content"]
+    assert req_body["options"]["num_predict"] == 384
+    sys_msg = req_body["messages"][0]["content"]
+    assert "importlib.util.spec_from_file_location" in sys_msg
+    assert "One statement per line, no conversational text, no semicolons" in sys_msg
+    assert "try:" in sys_msg and "except Exception as exc:" in sys_msg
 
 
 def test_attempt_deterministic_python_syntax_repair_indents_body_and_rejects_missing_json_marker(
@@ -726,9 +729,13 @@ def test_simulator_skip_static_secret_skip_and_tight_requests_regex(
     with pcv._LLM_SYNTHESIS_LOCK:
         pcv._LLM_SYNTHESIS_CACHE.clear()
 
-    # 1. simulator/mock paths skip LLM synthesis with zero Ollama calls
+    # 1. simulator/mock/build_scripts/.github scripts paths skip LLM synthesis with zero Ollama calls
     assert pcv._is_non_production_synthesis_path("chia/simulator/ssl_certs_1.py") is True
     assert pcv._is_non_production_synthesis_path("src/mocks/cert_fixture.py") is True
+    assert pcv._is_non_production_synthesis_path("build_scripts/check_dependency_artifacts.py") is True
+    assert pcv._is_non_production_synthesis_path(".github/scripts/dcr_fetch.py") is True
+    assert pcv._is_non_production_synthesis_path("installhelper.py") is True
+    assert pcv._is_non_production_synthesis_path("poetry-check.py") is True
     assert pcv.synthesize_safe_unit_reproducer(
         {"file_path": "chia/simulator/ssl_certs_1.py", "line": 1, "rule_id": "R1"},
         repo_path=repo,
@@ -769,5 +776,62 @@ def test_simulator_skip_static_secret_skip_and_tight_requests_regex(
     ):
         ok_bad, viols_bad = pcv.validate_generated_harness_safety(bad_req, language="python")
         assert ok_bad is False and any("requests" in v for v in viols_bad)
+
+    # 4. Compact code-capable models (qwen2.5-coder:7b) preferred cleanly over foundation-sec when installed
+    coder_models_seen: list[str] = []
+
+    class _CoderResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_CoderResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    class _CoderOpener:
+        def open(self, req: Any, timeout: Any = None) -> _CoderResp:
+            url = str(getattr(req, "full_url", req))
+            if url.endswith("/api/tags"):
+                return _CoderResp(
+                    {
+                        "models": [
+                            {"name": "huihui_ai/foundation-sec-abliterated:8b"},
+                            {"name": "qwen2.5-coder:7b"},
+                        ]
+                    }
+                )
+            body = json.loads(req.data.decode("utf-8"))
+            coder_models_seen.append(body["model"])
+            return _CoderResp(
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "script": (
+                                    "import json\n"
+                                    'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "ok"}))\n'
+                                )
+                            }
+                        )
+                    }
+                }
+            )
+
+    (repo / "src" / "parser.py").write_text("def parse(x):\n    return x\n", encoding="utf-8")
+    monkeypatch.setattr(pcv.urllib_request, "build_opener", lambda *_a, **_kw: _CoderOpener())
+    with pcv._LLM_SYNTHESIS_LOCK:
+        pcv._LLM_SYNTHESIS_CACHE.clear()
+    coder_res = pcv.synthesize_safe_unit_reproducer(
+        {"file_path": "src/parser.py", "line": 1, "rule_id": "R-CODER", "function_name": "parse"},
+        repo_path=repo,
+        ollama_endpoint="http://127.0.0.1:11434",
+    )
+    assert coder_res is not None
+    assert coder_models_seen == ["qwen2.5-coder:7b"]
 
 

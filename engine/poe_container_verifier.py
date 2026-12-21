@@ -1928,6 +1928,8 @@ _NON_PROD_SYNTH_SEGMENTS: frozenset[str] = frozenset({
     "simulators",
     "mock",
     "mocks",
+    "build_scripts",
+    ".github",
 })
 
 
@@ -1946,7 +1948,15 @@ def _is_non_production_synthesis_path(rel_file: str) -> bool:
         if seg.endswith(("_example", "_examples", "-example", "-examples", "-tests", "_tests")):
             return True
     base = parts[-1]
-    if base in _NON_PROD_SYNTH_SEGMENTS or base in ("setup.py", "conftest.py", "noxfile.py", "bump-version.py", "bump_version.py"):
+    if base in _NON_PROD_SYNTH_SEGMENTS or base in (
+        "setup.py",
+        "conftest.py",
+        "noxfile.py",
+        "bump-version.py",
+        "bump_version.py",
+        "installhelper.py",
+        "poetry-check.py",
+    ):
         return True
     if base.startswith(("test_", "benchmark", "bench_", "fuzz_")):
         return True
@@ -2165,7 +2175,13 @@ def synthesize_safe_unit_reproducer(
             and m.get("name")
             and not any(tok in str(m.get("name") or "").lower() for tok in _skip_model_toks)
         ]
-        for pref in ("huihui_ai/foundation-sec-abliterated:8b", "qwen2.5:7b", "qwen2.5:14b", "qwen2.5:3b"):
+        for pref in (
+            "qwen2.5-coder:7b",
+            "qwen2.5:7b",
+            "qwen2.5:14b",
+            "huihui_ai/foundation-sec-abliterated:8b",
+            "qwen2.5:3b",
+        ):
             if pref in models:
                 chosen_model = pref
                 break
@@ -2183,24 +2199,40 @@ def synthesize_safe_unit_reproducer(
     safe_ev = sanitize_for_llm_prompt(str(finding.get("evidence") or finding.get("summary") or ""), max_chars=500, source="evidence")
     safe_code = sanitize_for_llm_prompt(snippet, max_chars=3500, source=rel_file)
 
+    raw_fn = str(finding.get("function_name") or finding.get("symbol") or "").strip()
+    fn_call_hint = raw_fn if raw_fn.isidentifier() else "target_fn"
     if lang == "python":
-        output_fmt = 'print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": "..."}))'
-        import_guidance = (
-            'Load the target file via importlib.util.spec_from_file_location("target", '
-            f'os.path.join(os.environ.get("RFCHUNT_POE_WORKSPACE", "."), {rel_file!r})) '
-            "(never write `import` with hyphens or `.py`)."
+        py_template = (
+            "import json\n"
+            "import os\n"
+            "import importlib.util\n"
+            f'p = os.path.join(os.environ.get("RFCHUNT_POE_WORKSPACE", "."), {rel_file!r})\n'
+            'spec = importlib.util.spec_from_file_location("target", p)\n'
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "try:\n"
+            f'    res = mod.{fn_call_hint}("canary")\n'
+            '    print("JSON: " + json.dumps({"reproduced": True, "guard_blocked": False, "evidence": str(res)[:160]}))\n'
+            "except Exception as exc:\n"
+            '    print("JSON: " + json.dumps({"reproduced": False, "guard_blocked": True, "evidence": str(exc)[:160]}))'
+        )
+        sys_prompt = (
+            'Return JSON matching {"script": "..."} where `script` is ONLY a minimal offline '
+            "non-destructive Python unit test script. One statement per line, no conversational text, "
+            "no semicolons, no network requests, no shell commands, no file deletions, no external libraries. "
+            "Follow this exact fill-in-the-blank template (filling in the target function and harmless boundary canary):\n"
+            f"{py_template}"
         )
     else:
         output_fmt = 'console.log("JSON: " + JSON.stringify({reproduced: true, guard_blocked: false, evidence: "..."}))'
         import_guidance = "Import the local target file from RFCHUNT_POE_WORKSPACE (or current directory)."
-
-    sys_prompt = (
-        'Return JSON matching {"script": "..."} where `script` is ONLY a minimal offline '
-        "non-destructive unit test script (no conversational prose). "
-        "No network requests, no shell commands, no file deletions, no external libraries. "
-        f"{import_guidance} Call the target function with a harmless boundary canary, "
-        f"and emit exactly one result line: {output_fmt}."
-    )
+        sys_prompt = (
+            'Return JSON matching {"script": "..."} where `script` is ONLY a minimal offline '
+            "non-destructive unit test script (one statement per line, no conversational prose, no semicolons). "
+            "No network requests, no shell commands, no file deletions, no external libraries. "
+            f"{import_guidance} Call the target function with a harmless boundary canary, "
+            f"and emit exactly one result line: {output_fmt}."
+        )
     user_prompt = (
         f"Language: {lang}\n"
         f"Target relative file: {rel_file}\n"
@@ -2222,7 +2254,7 @@ def synthesize_safe_unit_reproducer(
                 "properties": {"script": {"type": "string"}},
                 "required": ["script"],
             },
-            "options": {"temperature": 0.1, "num_ctx": 4096, "num_predict": 768},
+            "options": {"temperature": 0.1, "num_ctx": 4096, "num_predict": 384},
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},

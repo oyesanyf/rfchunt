@@ -782,6 +782,10 @@ def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter
         ("quality-string-tests/case2.py", "R1", "Bug"),
         ("chia/simulator/ssl_certs_1.py", "R1", "Bug"),
         ("pkg/mocks/fake_client.py", "R1", "Bug"),
+        ("build_scripts/check_dependency_artifacts.py", "R1", "Bug"),
+        (".github/scripts/dcr_fetch.py", "R1", "Bug"),
+        ("installhelper.py", "R1", "Bug"),
+        ("poetry-check.py", "R1", "Bug"),
         ("scripts/bump-version.py", "R1", "Bug"),
         ("scripts/bump_version.py", "R1", "Bug"),
         ("docs_site/index.html", "PHI-HIPAA-PAN", "Exposed HIPAA PHI (PAN) in html"),
@@ -815,6 +819,7 @@ def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter
         ("pkg/proxy/handler.go", "GO-SSRF-1", "SSRF in proxy"),
         ("app.py", "PY-SQLI-1", "SQL injection"),
         ("server.ts", "TS-XSS-1", "Reflected XSS"),
+        (".github/workflows/pwn.yml", "GHA-PWN", "Untrusted pull_request_target checkout"),
     ]
     for fp, rid, title in prod_cases:
         assert ah._is_low_signal_poe_candidate({"title": title}, fp, rid) is False, (fp, rid, title)

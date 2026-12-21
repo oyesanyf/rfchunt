@@ -2237,6 +2237,7 @@ _POE_NON_PROD_DIR_SEGMENTS: frozenset[str] = frozenset({
     "simulators",
     "mock",
     "mocks",
+    "build_scripts",
 })
 
 
@@ -2272,11 +2273,12 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
     title_low = str(item.get("title") or "").strip().lower()
 
     if (
-        fp_norm.startswith(("vendor/", "_vendor/", "docs/", "src/compiled/", ".git/"))
+        fp_norm.startswith(("vendor/", "_vendor/", "docs/", "src/compiled/", ".git/", ".github/scripts/"))
         or fp_norm == ".git"
         or "/vendor/" in fp_norm
         or "/_vendor/" in fp_norm
         or "/.git/" in fp_norm
+        or "/.github/scripts/" in fp_norm
         or "/docs/" in fp_norm
         or "/src/compiled/" in fp_norm
     ):
@@ -2291,7 +2293,15 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
             return True
 
     basename = parts[-1] if parts else ""
-    if basename in ("setup.py", "conftest.py", "noxfile.py", "bump-version.py", "bump_version.py"):
+    if basename in (
+        "setup.py",
+        "conftest.py",
+        "noxfile.py",
+        "bump-version.py",
+        "bump_version.py",
+        "installhelper.py",
+        "poetry-check.py",
+    ):
         return True
     if basename.startswith("test_") and basename.endswith(".py"):
         return True
