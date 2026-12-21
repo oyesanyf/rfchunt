@@ -1607,13 +1607,14 @@ def compute_watchlist_sort_key(
     is_vdp: bool | None = None,
     fast_payments: bool = False,
     is_saturated_monorepo: bool | None = None,
-) -> tuple[int, int, int, int, int, int, int, float, int]:
+    never_scanned_local: bool = False,
+) -> tuple[int, int, int, int, int, int, int, int, float, int]:
     """
     Ranks open, fast-paying cash BBPs (`common_codes`, `anthropic`, `crypto`, `vercel`,
     `coinbase`, `shopify`), fresh high-signal cash-BBPs (`fresh_score >= 50.0`), and
-    non-deprioritized paid targets ahead of stale targets, VDP, and saturated giant
-    monorepos (`spotify/backstage`, `vercel/vercel`, `cloudflare/workerd`), while
-    preserving policy-weight ordering within the same tier.
+    untouched never-scanned open cash programs ahead of repeat stale targets, VDP,
+    and saturated giant monorepos (`spotify/backstage`, `vercel/vercel`,
+    `cloudflare/workerd`), while preserving policy-weight ordering within the same tier.
     """
     from engine.freshness_watcher import compute_target_priority_tiers
     from engine.program_eligibility_db import get_program_policy_weight
@@ -1633,6 +1634,11 @@ def compute_watchlist_sort_key(
         if (float(fresh_score) >= 50.0 and vdp_rank == 0 and is_dep == 0 and sat_rank == 0)
         else 1
     )
+    untouched_cash_tier = (
+        0
+        if (never_scanned_local and vdp_rank == 0 and is_dep == 0 and sat_rank == 0)
+        else 1
+    )
     return (
         1 if in_cooldown else 0,
         1 if already_done else 0,
@@ -1640,6 +1646,7 @@ def compute_watchlist_sort_key(
         vdp_rank,
         is_dep,
         fresh_high_tier,
+        untouched_cash_tier,
         cash_tier,
         -(float(fresh_score) * weight),
         orig_idx,
@@ -3577,6 +3584,16 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     timeout_map = {}
 
             dedup_db_obj = ctx.get("dedup_db")
+            processed_repo_ids: set[str] | None = None
+            if dedup_db_obj is not None:
+                try:
+                    processed_repo_ids = {
+                        str(x).strip().lower()
+                        for x in dedup_db_obj.list_processed_repo_identifiers()
+                        if str(x).strip()
+                    }
+                except Exception:  # noqa: BLE001
+                    processed_repo_ids = None
             force_rescan_flag = bool(getattr(args, "force_rescan", False))
             now_dt = datetime.now(UTC)
             wl_elig_meta: dict[str, Any] = {}
@@ -3590,7 +3607,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             except Exception:  # noqa: BLE001
                 wl_elig_meta = {}
 
-            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, int, int, int, int, float, int]:
+            def _wl_sort_key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, int, int, int, int, int, float, int]:
                 orig_idx, item = pair
                 prog_raw = str(item.get("program") or "")
                 prog_low = prog_raw.strip().lower()
@@ -3606,8 +3623,16 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     except Exception:  # noqa: BLE001
                         in_cd = 0
                 already_done = 0
-                if dedup_db_obj is not None and not force_rescan_flag and slug:
-                    cached_dir = repos_cache / slug.replace("/", "__")
+                cached_dir = (repos_cache / slug.replace("/", "__")) if slug else None
+                if processed_repo_ids is not None:
+                    never_scanned_local = bool(
+                        slug_low
+                        and slug_low not in processed_repo_ids
+                        and slug.replace("/", "__").lower() not in processed_repo_ids
+                    )
+                else:
+                    never_scanned_local = bool(cached_dir is not None and not cached_dir.is_dir())
+                if dedup_db_obj is not None and not force_rescan_flag and cached_dir is not None:
                     if cached_dir.is_dir():
                         try:
                             done_flag, _, _, _ = dedup_db_obj.is_target_processed(
@@ -3631,13 +3656,14 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     offers_bounties=(getattr(rec_meta, "offers_bounties", None) if rec_meta is not None else None),
                     is_vdp=(getattr(rec_meta, "is_vdp", None) if rec_meta is not None else None),
                     fast_payments=(bool(getattr(rec_meta, "fast_payments", False)) if rec_meta is not None else False),
+                    never_scanned_local=(never_scanned_local and not already_done),
                 )
 
-            key_cache: dict[int, tuple[int, int, int, int, int, int, int, float, int]] = {}
+            key_cache: dict[int, tuple[int, int, int, int, int, int, int, int, float, int]] = {}
 
             def _wl_sort_key_cached(
                 pair: tuple[int, dict[str, str]],
-            ) -> tuple[int, int, int, int, int, int, int, float, int]:
+            ) -> tuple[int, int, int, int, int, int, int, int, float, int]:
                 k = _wl_sort_key(pair)
                 key_cache[id(pair[1])] = k
                 return k

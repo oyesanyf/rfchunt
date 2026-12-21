@@ -183,3 +183,76 @@ def test_example_watchlist_parses_cleanly():
     assert len(targets) >= 6
     assert any(t.program == "shopify" for t in targets)
     assert any(t.program == "anthropic" for t in targets)
+
+
+def test_freshness_watcher_least_recently_checked_rotation_past_rate_limit(tmp_path: Path):
+    request_order: list[str] = []
+    lock = threading.Lock()
+    state = {"rate_limit_progB": True}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                request_order.append(self.path)
+            if "/repos/progB/r2/" in self.path and state["rate_limit_progB"]:
+                self.send_response(403)
+                self.send_header("X-RateLimit-Remaining", "0")
+                self.end_headers()
+                return
+            body = json.dumps([]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        import engine.freshness_watcher as fw
+
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        db_file = tmp_path / "rotate.db"
+        t0 = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+        targets = [
+            WatchTarget(program="progA", repo="progA/r1"),
+            WatchTarget(program="progB", repo="progB/r2"),
+            WatchTarget(program="progC", repo="progC/r3"),
+        ]
+
+        # Force deterministic sequential execution (`MAX_WORKERS = 1`) for Cycle 1 rate-limit simulation
+        orig_workers = fw.MAX_WORKERS
+        fw.MAX_WORKERS = 1
+        try:
+            w1 = FreshnessWatcher(api_base=base_url, token="", state_db=db_file, now_utc=t0)
+            w1.poll_watchlist(targets, freshness_hours=72, min_score=20)
+            checked_map_1 = w1.store.get_repo_last_checked_map()
+            w1.close()
+
+            # progA/r1 succeeded -> recorded; progB/r2 & progC/r3 hit rate-limit -> NOT recorded
+            assert "proga/r1" in checked_map_1
+            assert "progb/r2" not in checked_map_1
+            assert "progc/r3" not in checked_map_1
+
+            # Cycle 2: rate-limit clears -> progB/r2 & progC/r3 MUST be checked BEFORE progA/r1
+            state["rate_limit_progB"] = False
+            request_order.clear()
+            w2 = FreshnessWatcher(api_base=base_url, token="", state_db=db_file, now_utc=t0 + timedelta(minutes=10))
+            w2.poll_watchlist(targets, freshness_hours=72, min_score=20)
+            checked_map_2 = w2.store.get_repo_last_checked_map()
+            w2.close()
+
+            assert {"proga/r1", "progb/r2", "progc/r3"}.issubset(checked_map_2.keys())
+            first_proga_idx = next(i for i, p in enumerate(request_order) if "/repos/progA/r1/" in p)
+            first_progb_idx = next(i for i, p in enumerate(request_order) if "/repos/progB/r2/" in p)
+            first_progc_idx = next(i for i, p in enumerate(request_order) if "/repos/progC/r3/" in p)
+            assert first_progb_idx < first_proga_idx
+            assert first_progc_idx < first_proga_idx
+        finally:
+            fw.MAX_WORKERS = orig_workers
+    finally:
+        server.shutdown()

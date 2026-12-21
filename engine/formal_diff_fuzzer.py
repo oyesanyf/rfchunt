@@ -336,20 +336,37 @@ class DiffDiscrepancy:
     patch_delta_certified: bool = False
     patch_delta_result: Optional[Dict[str, Any]] = None
     reproducer_code: str = ""
+    target_line: int = 0
+    taint_source: str = ""
+    taint_path: str = ""
+    caller_file: str = ""
+    caller_line: int = 0
+    sink_expression: str = ""
 
     def to_finding(self) -> Dict[str, Any]:
         is_proven_rt = str(self.epistemic_status or "").strip().upper() == "PROVEN_RUNTIME"
+        sink_expr = self.sink_expression or (
+            f"{self.target_symbol}({self.payload_repr[:120]})"
+            if self.payload_repr
+            else f"{self.target_symbol}(...)"
+        )
+        trace_note = ""
+        if self.taint_source:
+            trace_note = (
+                f" Untrusted external input reaches {self.target_symbol} via "
+                f"{self.taint_source} ({self.taint_path or sink_expr})."
+            )
         evidence_txt = (
             f"Formal-spec differential fuzzer ({self.spec_origin}) observed "
             f"{self.target_symbol} accepting spec-rejected input '{self.case_id}' "
-            f"(output: {self.target_output[:200]})."
+            f"(output: {self.target_output[:200]}).{trace_note}"
         )
         poc_out = f"{self.target_symbol}({self.payload_repr[:180]}) -> {self.target_output[:200]}"
         poc_tx = (
             f"[{self.independent_oracle_id}] suite={self.suite} case={self.case_id} "
             f"spec={self.spec_verdict} target={self.target_verdict} output={self.target_output[:240]}"
         )
-        return {
+        out: Dict[str, Any] = {
             "finding_id": f"DIFF-{self.suite}-{self.case_id}",
             "rule_id": f"formal_diff_{self.case_id}",
             "title": self.title,
@@ -377,12 +394,22 @@ class DiffDiscrepancy:
             "verification_backend": self.independent_oracle_id,
             "disposition": "CONFIRMED" if is_proven_rt else "UNCONFIRMED",
             "evidence": evidence_txt,
+            "summary": evidence_txt,
             "poc_output": poc_out,
             "poc_transcript": poc_tx,
             "patch_delta_certified": self.patch_delta_certified,
             "patch_delta_result": self.patch_delta_result,
             "reproducer_code": self.reproducer_code,
+            "taint_source": self.taint_source,
+            "taint_path": self.taint_path,
+            "caller_file": self.caller_file,
+            "caller_line": self.caller_line,
+            "sink_expression": sink_expr,
         }
+        if self.target_line > 0:
+            out["line"] = self.target_line
+            out["line_number"] = self.target_line
+        return out
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1338,6 +1365,45 @@ def _extract_js_ts_param_names(fn_src: str, symbol: str) -> List[str]:
     return []
 
 
+_BOOLEAN_FLAG_PARAM_PREFIXES: Tuple[str, ...] = (
+    "is_",
+    "has_",
+    "strip",
+    "keep",
+    "preserve",
+    "force",
+    "trailing",
+    "leading",
+    "relative",
+)
+
+_BOOLEAN_FLAG_PARAM_NAMES: frozenset[str] = frozenset({
+    "allowaboveroot",
+    "allow_above_root",
+    "flag",
+    "flags",
+    "posix",
+    "win32",
+    "windows",
+})
+
+_BOOLEAN_FLAG_CAMEL_RX = re.compile(r"^(?:allow(?:[A-Z_]|$)|(?:is|has|use)[A-Z])")
+
+
+def _is_non_root_flag_param(raw_param: str) -> bool:
+    raw = str(raw_param or "").strip()
+    low = raw.lower()
+    if not low:
+        return True
+    if low in _NON_ROOT_SECONDARY_PARAMS or low in _BOOLEAN_FLAG_PARAM_NAMES:
+        return True
+    if low.startswith(_BOOLEAN_FLAG_PARAM_PREFIXES):
+        return True
+    if _BOOLEAN_FLAG_CAMEL_RX.match(raw):
+        return True
+    return False
+
+
 def _path_target_expects_root_confinement(
     param_names: Sequence[str],
     *,
@@ -1348,18 +1414,30 @@ def _path_target_expects_root_confinement(
     Distinguishes 2+ argument root-confinement resolvers (`resolve_path(root, p)`,
     `safe_join(base, p)`, etc.) and 1-arg functions with hardcoded roots from
     1-arg URL/config canonicalizers (`normalizePath(pathname)`,
-    `normalizePathForSandbox(rawPath, opts?)`, `normalizePathTrailingSlash(path, flag)`).
+    `normalizePathForSandbox(rawPath, opts?)`, `normalizePathTrailingSlash(path, flag)`,
+    `normalizePathsArray(parts, allowAboveRoot)`).
     """
-    clean_params = [str(p or "").strip().lower() for p in param_names if str(p or "").strip()]
-    if len(clean_params) >= 2:
-        def _is_root_param(pn: str) -> bool:
-            if pn in _NON_ROOT_SECONDARY_PARAMS:
-                return False
-            return any(tok in pn for tok in _ROOT_PARAM_TOKENS)
+    raw_params = [str(p or "").strip() for p in param_names if str(p or "").strip()]
+    clean_params = [p.lower() for p in raw_params]
+    sym_low = str(symbol or "").strip().lower().rsplit(".", 1)[-1]
 
-        if any(_is_root_param(pn) for pn in clean_params):
+    def _is_root_param(raw_pn: str) -> bool:
+        if _is_non_root_flag_param(raw_pn):
+            return False
+        pn = raw_pn.lower()
+        return any(tok in pn for tok in _ROOT_PARAM_TOKENS)
+
+    has_real_root_param = any(_is_root_param(rp) for rp in raw_params)
+
+    if sym_low in ("normalizepathsarray", "normalize_paths_array") and not has_real_root_param:
+        return False
+    if clean_params and clean_params[0] in ("parts", "segments") and not has_real_root_param:
+        return False
+
+    if len(clean_params) >= 2:
+        if has_real_root_param:
             return True
-        if clean_params[1] in _NON_ROOT_SECONDARY_PARAMS:
+        if _is_non_root_flag_param(raw_params[1]):
             return False
         return True
     if source and _HARDCODED_ROOT_CHECK_RX.search(source):
@@ -2487,6 +2565,8 @@ def _discover_js_ts_targets_in_file(
         if not (is_exp or root_sym in reexported_roots or (has_cjs_exports and f"exports.{root_sym}" in cleaned)):
             continue
         for suite_name in _match_symbol_suites(leaf, allowed_suites):
+            if suite_name == SUITE_PATH_URI and leaf.lower() in ("normalizepathsarray", "normalize_paths_array"):
+                continue
             if suite_name == SUITE_JWT_OIDC and _is_non_auth_credential_mask_target(
                 js_path, sym, raw_src, is_js_ts=True
             ):
@@ -2545,6 +2625,8 @@ def _discover_repo_targets(
                 if node.name.startswith("_"):
                     continue
                 for suite_name in _match_symbol_suites(node.name, allowed_suites):
+                    if suite_name == SUITE_PATH_URI and node.name.lower() in ("normalizepathsarray", "normalize_paths_array"):
+                        continue
                     if suite_name == SUITE_JWT_OIDC and _is_non_auth_credential_mask_target(
                         py_path, node.name, src, is_js_ts=False
                     ):
@@ -2556,6 +2638,8 @@ def _discover_repo_targets(
                         continue
                     qual = f"{node.name}.{sub.name}"
                     for suite_name in _match_symbol_suites(sub.name, allowed_suites):
+                        if suite_name == SUITE_PATH_URI and sub.name.lower() in ("normalizepathsarray", "normalize_paths_array"):
+                            continue
                         if suite_name == SUITE_JWT_OIDC and _is_non_auth_credential_mask_target(
                             py_path, qual, src, is_js_ts=False
                         ):
@@ -4100,6 +4184,245 @@ def _run_isolated_node_fuzzer(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+_CALLER_NON_PROD_DIRS: frozenset[str] = frozenset({
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+    "fixtures",
+    "__fixtures__",
+    "__mocks__",
+    "mocks",
+    "mock",
+    "examples",
+    "example",
+    "samples",
+    "docs",
+    "benchmarks",
+    "benchmark",
+    "testdata",
+})
+
+_EXT_SOURCE_HTTP_DIRECT_RX = re.compile(
+    r"\b(?:req\.(?:url|path|query|params|body|headers)|"
+    r"request\.(?:url|path|args|form|get_json|query_params))\b"
+)
+_EXT_SOURCE_HTTP_HANDLER_VAR_RX = re.compile(r"\b(?:originalRequestUrl|searchParams|urlPath)\b")
+_EXT_HTTP_HANDLER_CTX_RX = re.compile(
+    r"(?:\b(?:handleRequest|RequestHandler|createServer|createRouter)\b|"
+    r"\b(?:app|router)\s*\.\s*(?:get|post|put|patch|delete|use)\s*\(|"
+    r"\(\s*(?:req|request)\s*,\s*(?:res|response|next)\b|"
+    r"@\s*(?:app|router|bp)\s*\.\s*(?:route|get|post|put|patch|delete)\b|"
+    r"\basync\s+function\s+(?:GET|POST|PUT|PATCH|DELETE)\b)"
+)
+_EXT_SOURCE_CLI_RX = re.compile(
+    r"\b(?:process\.argv|sys\.argv|os\.Args|std::env::args|sys\.stdin|process\.stdin)\b"
+)
+_EXT_SOURCE_MCP_DIRECT_RX = re.compile(r"\b(?:tool_call|tool_use\.input|tool_args)\b")
+_EXT_SOURCE_MCP_PARAMS_RX = re.compile(r"\bparams\.[A-Za-z_][A-Za-z0-9_]*")
+_EXT_MCP_CTX_RX = re.compile(r"\b(?:jsonrpc|json_rpc|mcp|tool_call|method)\b", re.IGNORECASE)
+_EXT_SOURCE_GHA_RX = re.compile(r"\b(?:core\.getInput|github\.event)\b")
+
+
+def _strip_comments_preserve_newlines(src: str, *, is_py: bool) -> str:
+    if is_py:
+        out_lines: List[str] = []
+        in_triple: Optional[str] = None
+        for ln in src.splitlines():
+            s = ln.lstrip()
+            if in_triple is not None:
+                out_lines.append("")
+                if in_triple in s:
+                    in_triple = None
+                continue
+            if s.startswith('"""') or s.startswith("'''"):
+                q = s[:3]
+                out_lines.append("")
+                if s.count(q) == 1:
+                    in_triple = q
+                continue
+            if s.startswith("#"):
+                out_lines.append("")
+                continue
+            out_lines.append(re.sub(r"#[^\r\n]*$", "", ln) if "#" in ln and '"' not in ln and "'" not in ln else ln)
+        return "\n".join(out_lines)
+    # JS/TS: replace /* ... */ keeping newline count, and strip // ... comments outside strings
+    def _blk_repl(m: re.Match[str]) -> str:
+        return "\n" * m.group(0).count("\n")
+
+    no_blk = re.sub(r"/\*[\s\S]*?\*/", _blk_repl, src)
+    out_js: List[str] = []
+    for ln in no_blk.splitlines():
+        if ln.lstrip().startswith("//"):
+            out_js.append("")
+        elif "//" in ln and "://" not in ln:
+            out_js.append(re.sub(r"//[^\r\n]*$", "", ln))
+        else:
+            out_js.append(ln)
+    return "\n".join(out_js)
+
+
+def _find_symbol_def_line(file_path: Path, symbol: str) -> int:
+    leaf = str(symbol or "").strip().rsplit(".", 1)[-1]
+    if not leaf or not file_path.is_file():
+        return 0
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    ext = file_path.suffix.lower()
+    if ext in _PYTHON_EXTS:
+        pat = re.compile(rf"^\s*(?:async\s+)?def\s+{re.escape(leaf)}\s*\(")
+    else:
+        pat = re.compile(
+            rf"^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s*\*?\s*{re.escape(leaf)}\b|"
+            rf"(?:const|let|var)\s+{re.escape(leaf)}\s*=|"
+            rf"(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*{re.escape(leaf)}\s*\()"
+        )
+    for idx, ln in enumerate(lines, start=1):
+        if pat.match(ln):
+            return idx
+    return 0
+
+
+def _discover_real_external_caller(
+    repo_root: Path,
+    symbol: str,
+    target_file: str,
+) -> Dict[str, Any]:
+    """
+    Strictly read-only, fail-closed external-caller discovery across non-test
+    production code under `repo_root`. Returns empty strings/0 if no genuine
+    untrusted external input caller reaches `symbol`.
+    """
+    empty: Dict[str, Any] = {
+        "taint_source": "",
+        "taint_path": "",
+        "caller_file": "",
+        "caller_line": 0,
+        "sink_expression": "",
+    }
+    leaf = str(symbol or "").strip().rsplit(".", 1)[-1]
+    if not leaf or not repo_root.is_dir():
+        return empty
+
+    call_rx = re.compile(rf"\b{re.escape(leaf)}\s*\(")
+    def_rx = re.compile(
+        rf"^\s*(?:async\s+def\s+{re.escape(leaf)}\b|def\s+{re.escape(leaf)}\b|"
+        rf"(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*{re.escape(leaf)}\b|"
+        rf"(?:const|let|var)\s+{re.escape(leaf)}\s*=)"
+    )
+    js_method_def_rx = re.compile(
+        rf"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*{re.escape(leaf)}\s*\([^)]*\)\s*(?::[^{{;]+)?\{{"
+    )
+
+    try:
+        resolved_target = (repo_root / target_file).resolve() if target_file else None
+    except OSError:
+        resolved_target = None
+
+    prod_files: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _SKIP_DIRS
+            and d.lower() not in _CALLER_NON_PROD_DIRS
+            and not d.startswith(".")
+        )
+        for fname in sorted(filenames):
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in _PYTHON_EXTS:
+                if fname.startswith("test_") or fname.endswith("_test.py"):
+                    continue
+            elif ext in _JS_TS_EXTS:
+                if _is_js_ts_skipped_file(fname):
+                    continue
+            else:
+                continue
+            p = Path(dirpath) / fname
+            try:
+                if p.stat().st_size > 512 * 1024:
+                    continue
+            except OSError:
+                continue
+            prod_files.append(p)
+
+    # Prioritize files other than `target_file` first, then `target_file` itself
+    prod_files.sort(key=lambda p: (1 if (resolved_target is not None and p.resolve() == resolved_target) else 0, str(p)))
+
+    for fpath in prod_files:
+        try:
+            raw_src = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if leaf not in raw_src:
+            continue
+        is_py = fpath.suffix.lower() in _PYTHON_EXTS
+        cleaned = _strip_comments_preserve_newlines(raw_src, is_py=is_py)
+        lines = cleaned.splitlines()
+        try:
+            rel_caller = fpath.relative_to(repo_root).as_posix()
+        except ValueError:
+            rel_caller = fpath.name
+
+        for idx, ln in enumerate(lines):
+            if not call_rx.search(ln):
+                continue
+            if def_rx.match(ln) or (not is_py and js_method_def_rx.match(ln)):
+                continue
+            lo = max(0, idx - 45)
+            hi = min(len(lines), idx + 16)
+            win = "\n".join(lines[lo:hi])
+
+            category = ""
+            matched_expr = ""
+            m_http = _EXT_SOURCE_HTTP_DIRECT_RX.search(win)
+            if m_http:
+                category = "http_api_input"
+                matched_expr = m_http.group(0)
+            else:
+                m_hvar = _EXT_SOURCE_HTTP_HANDLER_VAR_RX.search(win)
+                if m_hvar and _EXT_HTTP_HANDLER_CTX_RX.search(win):
+                    category = "http_api_input"
+                    matched_expr = m_hvar.group(0)
+            if not category:
+                m_cli = _EXT_SOURCE_CLI_RX.search(win)
+                if m_cli:
+                    category = "cli_argv_stdin_stream"
+                    matched_expr = m_cli.group(0)
+            if not category:
+                m_mcp = _EXT_SOURCE_MCP_DIRECT_RX.search(win)
+                if m_mcp:
+                    category = "mcp_jsonrpc_param"
+                    matched_expr = m_mcp.group(0)
+                else:
+                    m_mp = _EXT_SOURCE_MCP_PARAMS_RX.search(win)
+                    if m_mp and _EXT_MCP_CTX_RX.search(win):
+                        category = "mcp_jsonrpc_param"
+                        matched_expr = m_mp.group(0)
+            if not category:
+                m_gha = _EXT_SOURCE_GHA_RX.search(win)
+                if m_gha:
+                    category = "ci_gha_workflow_input"
+                    matched_expr = m_gha.group(0)
+
+            if category and matched_expr:
+                line_no = idx + 1
+                sink_call = ln.strip()[:140]
+                if not call_rx.search(sink_call):
+                    sink_call = f"{symbol}(...)"
+                return {
+                    "taint_source": f"{category}:{matched_expr} at {rel_caller}:{line_no}",
+                    "taint_path": f"{rel_caller}:{line_no} ({matched_expr}) -> {symbol}(...)",
+                    "caller_file": rel_caller,
+                    "caller_line": line_no,
+                    "sink_expression": f"{symbol}(...)",
+                }
+    return empty
+
+
 def scan_repo_with_diff_fuzzer(
     repo_root: Union[str, Path],
     *,
@@ -4148,6 +4471,32 @@ def scan_repo_with_diff_fuzzer(
         total_cases += js_cases
         all_discrepancies.extend(js_discs)
         statuses.append(js_status)
+
+    if root_path.is_dir() and all_discrepancies:
+        caller_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        line_cache: Dict[Tuple[str, str], int] = {}
+        for d in all_discrepancies:
+            key = (d.target_file, d.target_symbol)
+            if key not in line_cache:
+                try:
+                    tp = Path(d.target_file)
+                    full_tp = tp if tp.is_absolute() else (root_path / tp)
+                    line_cache[key] = _find_symbol_def_line(full_tp, d.target_symbol)
+                except OSError:
+                    line_cache[key] = 0
+            if d.target_line <= 0 and line_cache[key] > 0:
+                d.target_line = line_cache[key]
+            if key not in caller_cache:
+                caller_cache[key] = _discover_real_external_caller(
+                    root_path, d.target_symbol, d.target_file
+                )
+            info = caller_cache[key]
+            if info.get("taint_source"):
+                d.taint_source = str(info["taint_source"])
+                d.taint_path = str(info.get("taint_path") or "")
+                d.caller_file = str(info.get("caller_file") or "")
+                d.caller_line = int(info.get("caller_line") or 0)
+                d.sink_expression = str(info.get("sink_expression") or "")
 
     # Populate payload cache for downstream PatchDeltaReproducerVerifier pairing
     for suite_name in active_suites:

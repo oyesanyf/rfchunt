@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -408,6 +408,11 @@ class FreshnessStateStore:
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS repo_check_state (
+                    repo TEXT PRIMARY KEY,
+                    last_checked_epoch REAL NOT NULL DEFAULT 0.0,
+                    last_checked_utc TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
             self._conn.commit()
@@ -491,6 +496,45 @@ class FreshnessStateStore:
 
         self._run_with_retry(_mark)
 
+    def get_repo_last_checked_map(self) -> dict[str, float]:
+        def _get_map() -> dict[str, float]:
+            rows = self._conn.execute(
+                "SELECT repo, last_checked_epoch FROM repo_check_state"
+            ).fetchall()
+            out: dict[str, float] = {}
+            for repo_raw, ep_raw in rows:
+                r_low = str(repo_raw or "").strip().lower()
+                if r_low:
+                    try:
+                        out[r_low] = float(ep_raw or 0.0)
+                    except (TypeError, ValueError):
+                        out[r_low] = 0.0
+            return out
+
+        return self._run_with_retry(_get_map)
+
+    def mark_repo_checked(
+        self,
+        repo: str,
+        *,
+        checked_epoch: float | None = None,
+        checked_utc: str | None = None,
+    ) -> None:
+        r_low = str(repo or "").strip().lower()
+        if not r_low:
+            return
+        ep = float(time.time() if checked_epoch is None else checked_epoch)
+        utc_str = str(checked_utc or datetime.now(UTC).isoformat())
+
+        def _mark_chk() -> None:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO repo_check_state (repo, last_checked_epoch, last_checked_utc) VALUES (?, ?, ?)",
+                (r_low, ep, utc_str),
+            )
+            self._conn.commit()
+
+        self._run_with_retry(_mark_chk)
+
     def __enter__(self) -> Self:
         return self
 
@@ -541,6 +585,41 @@ def _mark_sha_seen(store: FreshnessStateStore, repo: str, sha: str, full_sha: st
         store.mark_seen(repo, fs)
     if len(fs) > 12 and fs[:12] != s:
         store.mark_seen(repo, fs[:12])
+
+
+def _order_targets_least_recently_checked(
+    targets: Sequence[WatchTarget],
+    last_checked_map: Mapping[str, float],
+) -> list[WatchTarget]:
+    """
+    Orders active WatchTargets least-recently-checked first while interleaving
+    round-robin across distinct programs so unauthenticated 60 req/hr rate
+    limits never starve the tail of the watchlist.
+    """
+    if len(targets) <= 1:
+        return list(targets)
+    prog_buckets: dict[str, list[tuple[float, int, WatchTarget]]] = {}
+    for idx, t in enumerate(targets):
+        prog_key = str(t.program or "").strip().lower() or f"__prog_{idx}"
+        ep = float(last_checked_map.get(str(t.repo or "").strip().lower(), 0.0) or 0.0)
+        prog_buckets.setdefault(prog_key, []).append((ep, idx, t))
+
+    sorted_progs: list[tuple[float, int, list[WatchTarget]]] = []
+    for _prog, entries in prog_buckets.items():
+        entries.sort(key=lambda row: (row[0], row[1]))
+        sorted_progs.append((entries[0][0], entries[0][1], [row[2] for row in entries]))
+    sorted_progs.sort(key=lambda p: (p[0], p[1]))
+
+    ordered: list[WatchTarget] = []
+    queues = [list(p[2]) for p in sorted_progs]
+    while queues:
+        next_queues: list[list[WatchTarget]] = []
+        for q in queues:
+            ordered.append(q.pop(0))
+            if q:
+                next_queues.append(q)
+        queues = next_queues
+    return ordered
 
 
 class FreshnessWatcher:
@@ -872,13 +951,15 @@ class FreshnessWatcher:
         eligibility_db: Any = None,
         ml_rank: bool = True,
     ) -> FreshnessRunReport:
-        active: list[WatchTarget] = []
+        active_unsorted: list[WatchTarget] = []
         for t in targets:
             if not t.enabled:
                 continue
             if eligibility_db is not None and not eligibility_db.is_eligible(t.program):
                 continue
-            active.append(t)
+            active_unsorted.append(t)
+        last_checked_map = self.store.get_repo_last_checked_map()
+        active = _order_targets_least_recently_checked(active_unsorted, last_checked_map)
         all_candidates: list[FreshCandidate] = []
         all_errors: list[str] = []
         total_cache_hits = 0
@@ -890,13 +971,26 @@ class FreshnessWatcher:
                 for t in active
             }
             for fut in as_completed(futures):
+                t = futures[fut]
                 try:
                     cands, hits, errs = fut.result()
                     all_candidates.extend(cands)
                     total_cache_hits += hits
                     all_errors.extend(errs)
+                    was_rate_limited = any(
+                        "rate_limited" in e
+                        or "HTTP 429" in e
+                        or ("HTTP 403" in e and self._rate_limited_until > 0.0)
+                        for e in errs
+                    )
+                    if not was_rate_limited:
+                        now_dt = self._now()
+                        self.store.mark_repo_checked(
+                            t.repo,
+                            checked_epoch=now_dt.timestamp(),
+                            checked_utc=now_dt.isoformat(),
+                        )
                 except Exception as exc:  # noqa: BLE001
-                    t = futures[fut]
                     all_errors.append(f"{t.repo}: unhandled error: {exc}")
 
         from engine.program_eligibility_db import get_program_policy_weight
@@ -2269,7 +2363,7 @@ class AsyncFreshnessPoller:
         Execute one async ETag-cached poll cycle across `UNLOCKED` targets.
         Returns `304 Not Modified` immediately with zero re-scans/intents.
         """
-        eligible_targets: list[WatchTarget] = []
+        eligible_targets_unsorted: list[WatchTarget] = []
         skipped_ineligible: list[str] = []
         for t in targets:
             if not t.enabled:
@@ -2277,7 +2371,9 @@ class AsyncFreshnessPoller:
             if eligibility_db is not None and not eligibility_db.is_eligible(t.program):
                 skipped_ineligible.append(t.program)
                 continue
-            eligible_targets.append(t)
+            eligible_targets_unsorted.append(t)
+        last_checked_map = await asyncio.to_thread(self.store.get_repo_last_checked_map)
+        eligible_targets = _order_targets_least_recently_checked(eligible_targets_unsorted, last_checked_map)
 
         sem = asyncio.Semaphore(self.max_concurrency)
         all_records: list[dict[str, Any]] = []
@@ -2310,10 +2406,24 @@ class AsyncFreshnessPoller:
                     *[_run_target(t, client) for t in eligible_targets]
                 )
 
-        for recs, hits, errs in results:
+        now_dt = self._now()
+        for target, (recs, hits, errs) in zip(eligible_targets, results):
             all_records.extend(recs)
             total_cache_hits += hits
             all_errors.extend(errs)
+            was_rate_limited = any(
+                "rate_limited" in e
+                or "HTTP 429" in e
+                or ("HTTP 403" in e and self._rate_limited_until > 0.0)
+                for e in errs
+            )
+            if not was_rate_limited:
+                await asyncio.to_thread(
+                    self.store.mark_repo_checked,
+                    target.repo,
+                    checked_epoch=now_dt.timestamp(),
+                    checked_utc=now_dt.isoformat(),
+                )
 
         all_records.sort(
             key=lambda r: (-r["candidate"].surface_score, r["candidate"].age_hours)

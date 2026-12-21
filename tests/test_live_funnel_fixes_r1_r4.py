@@ -702,6 +702,37 @@ def test_watchlist_freshness_tier_round_robin_and_stage325_non_production_filter
     assert k_stale_fast < k_cd_fresh
     assert k_stale_fast < k_done_fresh
 
+    # 1b. Untouched never-scanned open cash program outranks already-cloned stale fast-payment monorepo
+    k_untouched_cash = ah.compute_watchlist_sort_key(
+        "omarchy",
+        0.0,
+        in_cooldown=False,
+        already_done=False,
+        orig_idx=20,
+        env={},
+        repo_slug="basecamp/omarchy",
+        offers_bounties=True,
+        is_vdp=False,
+        fast_payments=False,
+        never_scanned_local=True,
+    )
+    k_repeat_chia = ah.compute_watchlist_sort_key(
+        "chia_network",
+        0.0,
+        in_cooldown=False,
+        already_done=False,
+        orig_idx=0,
+        env={},
+        repo_slug="Chia-Network/chia-blockchain",
+        offers_bounties=True,
+        is_vdp=False,
+        fast_payments=True,
+        never_scanned_local=False,
+    )
+    assert k_untouched_cash < k_repeat_chia
+    # Fresh high-signal cash BBP still beats stale untouched cash program
+    assert k_fresh_cash < k_untouched_cash
+
     # 2. interleave_watchlist_by_program round-robins 1 repo per distinct program per pass with zero drops
     wl_sorted = [
         {"program": "chia_network", "repo": "Chia-Network/r1"},

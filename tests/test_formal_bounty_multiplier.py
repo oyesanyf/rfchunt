@@ -2312,6 +2312,99 @@ def test_sync_watchlist_repo_passes_core_longpaths_true(
     assert "https://github.com/Chia-Network/chia-blockchain.git" in cmd
 
 
+def test_formal_diff_fuzzer_boolean_flags_and_real_external_caller_taint_gate(tmp_path: Path) -> None:
+    """
+    1. Boolean flags like `allowAboveRoot` in `normalizePathsArray(parts, allowAboveRoot)`
+       must NOT be misclassified as root-confinement paths (`allowed_root` stays True).
+    2. Real external HTTP caller (`req.query.file` -> `resolve_safe_path`) populates
+       `taint_source`, `taint_path`, `caller_file`, `caller_line`, and passes
+       `evaluate_taint_and_runtime_poc_gate(...)`.
+    3. Unreachable internal `resolve_safe_path` leaves `taint_source == ""` and is
+       blocked fail-closed (`blocked_missing_untrusted_taint`).
+    """
+    from engine.formal_diff_fuzzer import (
+        SUITE_PATH_URI,
+        _discover_repo_targets,
+        _path_target_expects_root_confinement,
+        run_formal_diff_fuzzer,
+    )
+    from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
+
+    assert _path_target_expects_root_confinement(["parts", "allowAboveRoot"], symbol="normalizePathsArray") is False
+    assert _path_target_expects_root_confinement(["rawPath", "allowAboveRoot"], symbol="normalizePath") is False
+    assert _path_target_expects_root_confinement(["allowed_root", "user_path"], symbol="resolve_path") is True
+    assert _path_target_expects_root_confinement(["allowedDir", "userPath"], symbol="safeJoin") is True
+
+    # 1. normalizePathsArray(parts, allowAboveRoot) produces 0 SUITE_PATH_URI findings
+    arr_repo = tmp_path / "arr_repo"
+    (arr_repo / "src").mkdir(parents=True)
+    (arr_repo / "src" / "posix.ts").write_text(
+        "export function normalizePathsArray(parts: string[], allowAboveRoot: boolean): string[] {\n"
+        "  const res: string[] = [];\n"
+        "  for (const p of parts) { if (p === '..' && !allowAboveRoot) res.pop(); else res.push(p); }\n"
+        "  return res;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert _discover_repo_targets(arr_repo, [SUITE_PATH_URI]) == []
+    rep_arr = run_formal_diff_fuzzer(arr_repo, suite=SUITE_PATH_URI)
+    assert rep_arr.discrepancies == []
+
+    # 2. Reachable HTTP handler (`req.query.file` -> `resolve_safe_path`) passes taint+PoC gate
+    reach_repo = tmp_path / "reach_repo"
+    (reach_repo / "src").mkdir(parents=True)
+    (reach_repo / "src" / "paths.py").write_text(
+        "import os\n"
+        "def resolve_safe_path(root, user_path):\n"
+        "    return os.path.join(root, user_path)\n",
+        encoding="utf-8",
+    )
+    (reach_repo / "src" / "routes.py").write_text(
+        "from paths import resolve_safe_path\n\n"
+        "def download_handler(req):\n"
+        "    target = req.query.file\n"
+        "    return resolve_safe_path('/srv/public', target)\n",
+        encoding="utf-8",
+    )
+    rep_reach = run_formal_diff_fuzzer(reach_repo, suite=SUITE_PATH_URI, allowed_root="/srv/public")
+    assert len(rep_reach.discrepancies) >= 1
+    d_reach = rep_reach.discrepancies[0]
+    assert d_reach.taint_source.startswith("http_api_input:req.query")
+    assert d_reach.caller_file == "src/routes.py"
+    assert d_reach.caller_line == 5
+    assert "resolve_safe_path" in d_reach.taint_path
+
+    finding_reach = d_reach.to_finding()
+    gate_reach = evaluate_taint_and_runtime_poc_gate(finding_reach, repo_path=reach_repo)
+    assert gate_reach["passed"] is True, gate_reach
+
+    # 3. Unreachable internal resolver (no external caller) stays fail-closed
+    unreach_repo = tmp_path / "unreach_repo"
+    (unreach_repo / "src").mkdir(parents=True)
+    (unreach_repo / "src" / "paths.py").write_text(
+        "import os\n"
+        "def resolve_safe_path(root, user_path):\n"
+        "    return os.path.join(root, user_path)\n",
+        encoding="utf-8",
+    )
+    (unreach_repo / "src" / "internal.py").write_text(
+        "from paths import resolve_safe_path\n\n"
+        "def helper(name):\n"
+        "    return resolve_safe_path('/srv/public', name)\n",
+        encoding="utf-8",
+    )
+    rep_unreach = run_formal_diff_fuzzer(unreach_repo, suite=SUITE_PATH_URI, allowed_root="/srv/public")
+    assert len(rep_unreach.discrepancies) >= 1
+    d_unreach = rep_unreach.discrepancies[0]
+    assert d_unreach.taint_source == ""
+    assert d_unreach.caller_file == ""
+    assert d_unreach.caller_line == 0
+
+    gate_unreach = evaluate_taint_and_runtime_poc_gate(d_unreach.to_finding(), repo_path=unreach_repo)
+    assert gate_unreach["passed"] is False
+    assert gate_unreach["rejection_code"] == "blocked_missing_untrusted_taint", gate_unreach
+
+
 
 
 
