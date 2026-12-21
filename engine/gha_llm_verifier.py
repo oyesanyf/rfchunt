@@ -127,6 +127,38 @@ _PROD_LLM_SYSTEM_PROMPT = (
     "}"
 )
 
+_GHA_VERDICT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["verdicts"],
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["file_path", "line", "confirmed", "confidence", "severity"],
+                "properties": {
+                    "gha_class": {"type": "string"},
+                    "file_path": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "confirmed": {"type": "boolean"},
+                    "confidence": {"type": "number"},
+                    "severity": {"type": "string"},
+                    "false_positive_reason": {"type": "string"},
+                    "attack_chain_steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "recommended_fix": {"type": "string"},
+                },
+            },
+        },
+        "attack_chains": {
+            "type": "array",
+            "items": {"type": "object"},
+        },
+    },
+}
+
 
 @dataclass
 class GhaLlmResolution:
@@ -639,6 +671,7 @@ def _call_ollama_chat(
     *,
     timeout_sec: float | None = None,
     guard: OllamaConcurrencyGuard | None = None,
+    num_predict: int = 512,
 ) -> str:
     from engine.ollama_concurrency_guard import should_disable_thinking_for_json
     from fusion_engine import _resolve_ollama_num_ctx
@@ -653,12 +686,12 @@ def _call_ollama_chat(
     payload: dict[str, Any] = {
         "model": model_name,
         "stream": bool(use_stream),
-        "format": "json",
+        "format": _GHA_VERDICT_JSON_SCHEMA,
         "options": {
             "temperature": 0.1,
             "repeat_penalty": 1.15,
             "num_ctx": _resolve_ollama_num_ctx(),
-            "num_predict": 1024,
+            "num_predict": max(64, int(num_predict)),
         },
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -1098,6 +1131,7 @@ def verify_gha_findings_with_llm(
                     {"model": f"modelfusion:{resolution.model}", "reasons": mf_guard["rejection_reasons"]}
                 )
         elif resolution.backend == "ollama":
+            verdict_num_predict = 384 if len(compact_findings) <= 2 else 768
             queue = list(dict.fromkeys([resolution.model, *resolution.available_models]))
             tried: set[str] = set()
             downshifted_from: list[str] = []
@@ -1123,6 +1157,7 @@ def verify_gha_findings_with_llm(
                         user_prompt,
                         timeout_sec=request_timeout_sec,
                         guard=eff_guard,
+                        num_predict=verdict_num_predict,
                     )
                 except OllamaCircuitOpenError:
                     telemetry["status"] = "skipped_circuit_open"

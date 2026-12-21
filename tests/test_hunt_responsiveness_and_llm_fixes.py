@@ -1113,3 +1113,116 @@ def test_verify_gha_findings_with_llm_skips_workflows_for_prod_and_filters_gha_w
     assert "WORKFLOW_MARKER_ci.yml" in usr_e
     assert "DEPLOY_TARGET_MARKER" in usr_e
 
+
+def test_gha_call_ollama_chat_uses_structured_verdict_schema_and_batch_num_predict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from engine import gha_llm_verifier as glv
+    from engine.ensemble_orchestrator import EngineFinding
+    from engine.ollama_concurrency_guard import OllamaConcurrencyGuard
+
+    posted_payloads: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict:
+            return {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "verdicts": [
+                                {
+                                    "gha_class": "",
+                                    "file_path": "src/auth.py",
+                                    "line": 2,
+                                    "confirmed": True,
+                                    "confidence": 0.9,
+                                    "severity": "HIGH",
+                                    "false_positive_reason": "",
+                                    "attack_chain_steps": ["input", "cmp"],
+                                    "recommended_fix": "use hmac.compare_digest",
+                                }
+                            ],
+                            "attack_chains": [],
+                        }
+                    )
+                }
+            }
+
+    def _fake_post(url: str, json=None, timeout=None):  # noqa: A002
+        posted_payloads.append(dict(json or {}))
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.delattr(httpx, "stream", raising=False)
+    guard = OllamaConcurrencyGuard(lock_path=tmp_path / "gha_schema.lock")
+
+    # 1. Direct _call_ollama_chat uses structured verdict JSON schema and default num_predict=512
+    raw_out = glv._call_ollama_chat(
+        "http://127.0.0.1:11434",
+        "huihui_ai/foundation-sec-abliterated:8b",
+        glv._PROD_LLM_SYSTEM_PROMPT,
+        "test prompt",
+        guard=guard,
+    )
+    assert posted_payloads[-1]["format"] == glv._GHA_VERDICT_JSON_SCHEMA
+    assert posted_payloads[-1]["options"]["num_predict"] == 512
+    assert json.loads(raw_out)["verdicts"][0]["confirmed"] is True
+
+    # 2. verify_gha_findings_with_llm passes num_predict=384 for single-finding batches and parses verdicts
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "auth.py").write_text("def verify(t):\n    return t == 'x'\n", encoding="utf-8")
+    monkeypatch.setattr(
+        glv,
+        "resolve_gha_llm_backend",
+        lambda **_kw: glv.GhaLlmResolution(
+            backend="ollama",
+            status="ready",
+            model="huihui_ai/foundation-sec-abliterated:8b",
+            endpoint="http://127.0.0.1:11434",
+            available_models=["huihui_ai/foundation-sec-abliterated:8b"],
+        ),
+    )
+    findings, tele = glv.verify_gha_findings_with_llm(
+        tmp_path,
+        [
+            EngineFinding(
+                engine="semgrep",
+                rule_id="PY-AUTH-1",
+                title="Hardcoded secret",
+                severity="HIGH",
+                file_path="src/auth.py",
+                line=2,
+                cwe="CWE-798",
+                summary="Literal comparison",
+            )
+        ],
+        guard=guard,
+    )
+    assert tele["status"] == "completed"
+    assert posted_payloads[-1]["format"] == glv._GHA_VERDICT_JSON_SCHEMA
+    assert posted_payloads[-1]["options"]["num_predict"] == 384
+    assert len(findings) == 1
+    assert findings[0].file_path == "src/auth.py"
+
+    # 3. Larger batch (>2 findings) uses num_predict=768
+    batch_findings = [
+        EngineFinding(
+            engine="semgrep",
+            rule_id=f"PY-AUTH-{i}",
+            title="Hardcoded secret",
+            severity="HIGH",
+            file_path="src/auth.py",
+            line=i,
+            cwe="CWE-798",
+            summary="Literal comparison",
+        )
+        for i in range(1, 4)
+    ]
+    glv.verify_gha_findings_with_llm(tmp_path, batch_findings, guard=guard)
+    assert posted_payloads[-1]["options"]["num_predict"] == 768
+
