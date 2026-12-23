@@ -178,4 +178,19 @@ theorem proven_static_requires_independent_witness
             exact ⟨h1.1, h1.2, h2, h3, hstat⟩
           · cases h
 
+/-- Latest-upstream freshness gate for HackerOne/bounty submission:
+    findings from a stale local checkout (not synced to latest upstream trunk/main)
+    must NEVER be permitted for bounty submission. -/
+def bountySubmissionPermitted (targetSyncedToLatestUpstream : Bool) (state : EpistemicState) : Bool :=
+  match targetSyncedToLatestUpstream, state with
+  | true, EpistemicState.provenRuntime => true
+  | _, _ => false
+
+/-- Theorem 9: Stale local targets (targetSyncedToLatestUpstream = false) are
+    always rejected for bounty submission regardless of epistemic state. -/
+theorem stale_target_never_permitted_for_bounty
+    (state : EpistemicState) :
+    bountySubmissionPermitted false state = false := by
+  cases state <;> rfl
+
 end RFCHunt.Epistemic

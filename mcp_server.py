@@ -9174,7 +9174,9 @@ class TerminatorMCPServer:
         elif isinstance(raw_fb_progs, list):
             fallback_programs = [str(p).strip() for p in raw_fb_progs if str(p).strip()]
         intelligent_continuation = bool(self._parse_strict_bool(args, "intelligent_continuation", True))
-        git_pull_targets = bool(self._parse_strict_bool(args, "git_pull_targets", False))
+        git_pull_targets = bool(self._parse_strict_bool(args, "git_pull_targets", True))
+        if daemon_mode:
+            git_pull_targets = True
         raw_unchanged_cd = self._parse_strict_float(args, "unchanged_repo_cooldown_sec", 3600.0, min_val=0.0)
         unchanged_repo_cooldown_sec = 3600.0 if raw_unchanged_cd is None else float(raw_unchanged_cd)
         raw_burst_sec = self._parse_strict_float(args, "burst_interval_sec", 5.0, min_val=0.0)
