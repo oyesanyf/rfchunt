@@ -361,6 +361,67 @@ class TerminatorMCPServer:
         self._autohunt_daemon: Optional[Any] = None
         self._autohunt_output_dir: str = ""
         self._autohunt_factory: Optional[Any] = None
+        self._resume_autohunt_session_if_active()
+
+    def _autohunt_session_file(self) -> Path:
+        return self.base_dir / "reports" / "autohunt_mcp_session.json"
+
+    def _save_autohunt_session(self, args: Dict[str, Any], norm_out: str) -> None:
+        try:
+            session_path = self._autohunt_session_file()
+            session_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "active": True,
+                "args": dict(args),
+                "output_dir": norm_out,
+                "saved_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            session_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _clear_autohunt_session(self) -> None:
+        try:
+            session_path = self._autohunt_session_file()
+            if session_path.exists():
+                session_path.write_text(
+                    json.dumps({"active": False, "stopped_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=2),
+                    encoding="utf-8",
+                )
+        except Exception:
+            pass
+
+    def _resume_autohunt_session_if_active(self) -> None:
+        if os.environ.get("RFCHUNT_DISABLE_AUTOHUNT_RESUME", "").strip().lower() in ("1", "true", "yes"):
+            return
+        try:
+            session_path = self._autohunt_session_file()
+            if not session_path.exists():
+                return
+            data = json.loads(session_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not data.get("active"):
+                return
+            saved_args = data.get("args")
+            if not isinstance(saved_args, dict):
+                return
+            from engine.autonomous_24x7_hunter import Autonomous24x7Hunter
+            cfg, norm_out = self._build_autohunt_config(saved_args, daemon_mode=True)
+            if cfg.dry_run:
+                return
+            with self._autohunt_lock:
+                if self._autohunt_daemon is not None and self._autohunt_daemon.is_running():
+                    return
+                with _suppress_stdout_to_stderr():
+                    hunter = (
+                        self._autohunt_factory(cfg)
+                        if self._autohunt_factory is not None
+                        else Autonomous24x7Hunter(cfg)
+                    )
+                    hunter.start_background()
+                self._autohunt_daemon = hunter
+                self._autohunt_output_dir = norm_out
+        except Exception:
+            pass
 
     @staticmethod
     def _normalize_mcp_workspace_root(workspace_root: Optional[Union[str, Path]]) -> Optional[Path]:
@@ -6371,6 +6432,7 @@ class TerminatorMCPServer:
                     res = hunter.start_background()
                 self._autohunt_daemon = hunter
                 self._autohunt_output_dir = norm_out
+                self._save_autohunt_session(args, norm_out)
                 return self._attach_formal_papers(
                     {"daemon_managed_by_mcp": True, **res},
                     scan_profile=cfg.scan_profile,
@@ -6406,6 +6468,7 @@ class TerminatorMCPServer:
                 if self._autohunt_daemon is daemon and not still_running:
                     self._autohunt_daemon = None
                     self._autohunt_output_dir = ""
+                    self._clear_autohunt_session()
 
             out_payload: Dict[str, Any] = {
                 "status": "stop_requested_still_exiting" if still_running else "stopped",
