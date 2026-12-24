@@ -15,19 +15,19 @@ from __future__ import annotations
 
 import ast
 import contextlib
-from datetime import datetime, timezone
 import hashlib
 import inspect
 import io
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import threading
 import tokenize
-from typing import Any
 import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 _STDOUT_REDIRECT_LOCK = threading.Lock()
 _STDOUT_REDIRECT_DEPTH = 0
@@ -854,7 +854,7 @@ def build_verification_archive_zip(
         "poc_verified": poc_ver_flag,
         "submission_allowed": False,
         "auto_submit_forbidden": True,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "generated_at_utc": datetime.now(UTC).isoformat(),
     }
     for opt_key in (
         "epistemic_status",
@@ -1356,7 +1356,6 @@ def validate_and_stage_hackerone_draft(
         md_dest.write_text(md_text, encoding="utf-8")
 
         try:
-            from engine.epistemic_state import EpistemicStatus
             from engine.hackerone_porter import (
                 HackerOneReportDraft,
                 HackerOneTicketStore,
@@ -1370,7 +1369,7 @@ def validate_and_stage_hackerone_draft(
             )
             norm_handle = validate_hackerone_handle(handle_clean)
             fp = hashlib.sha256(
-                f"{norm_handle}|{asset_clean}|{weakness_clean}|{title_clean}".encode("utf-8")
+                f"{norm_handle}|{asset_clean}|{weakness_clean}|{title_clean}".encode()
             ).hexdigest()[:24]
             full_vuln_for_draft = vuln_clean.strip()
             if transcript_body:
@@ -1619,12 +1618,15 @@ def _is_python_docstring_or_comment_only(source_text: str, line_num: int) -> boo
     try:
         tree = ast.parse(source_text)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Expr) and isinstance(getattr(node, "value", None), ast.Constant):
-                if isinstance(node.value.value, str):
-                    start = getattr(node, "lineno", 0)
-                    end = getattr(node, "end_lineno", start) or start
-                    if start <= line_num <= end:
-                        return True
+            if (
+                isinstance(node, ast.Expr)
+                and isinstance(getattr(node, "value", None), ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                start = getattr(node, "lineno", 0)
+                end = getattr(node, "end_lineno", start) or start
+                if start <= line_num <= end:
+                    return True
     except SyntaxError:
         return lines[line_num - 1].strip().startswith("#")
 
@@ -2082,11 +2084,15 @@ def _classify_unsubstantiated_finding(finding: dict[str, Any], repo_root: Path |
             any(c in cwe_up for c in ("CWE-918", "CWE-79", "CWE-89", "CWE-601", "CWE-20", "CWE-78", "CWE-94"))
             or any(k in combined_code.lower() for k in ("ssrf", "injection", "graphql", "httpx", "requests.", "aiohttp"))
         )
-        if is_http_ssrf_inj and not _DYNAMIC_URL_FLOW_RX.search(combined_code):
-            if _HARDCODED_URL_ASSIGN_RX.search(combined_code) or (
-                _HARDCODED_HTTP_CALL_RX.search(combined_code) and not bool(finding.get("has_deep_audit_evidence"))
-            ):
-                return "filtered_unsubstantiated_hardcoded_url_fp"
+        if (
+            is_http_ssrf_inj
+            and not _DYNAMIC_URL_FLOW_RX.search(combined_code)
+            and (
+                _HARDCODED_URL_ASSIGN_RX.search(combined_code)
+                or (_HARDCODED_HTTP_CALL_RX.search(combined_code) and not bool(finding.get("has_deep_audit_evidence")))
+            )
+        ):
+            return "filtered_unsubstantiated_hardcoded_url_fp"
 
     # 3. Generic fallback rule IDs (or RFCHUNT-SEC-001 / GENERIC-SEC-001 in legacy body)
     has_deep_audit = bool(
@@ -2116,13 +2122,16 @@ def _classify_unsubstantiated_finding(finding: dict[str, Any], repo_root: Path |
         rule_id in ("RFCHUNT-SEC-001", "GENERIC-SEC-001")
         or "RFCHUNT-SEC-001" in body_blob
         or "GENERIC-SEC-001" in body_blob
-    ):
-        if not (has_multi_engine or has_formal_oracle or has_runtime_oracle):
-            return f"filtered_unsubstantiated_generic_rule:{rule_id or 'RFCHUNT-SEC-001'}"
+    ) and not (has_multi_engine or has_formal_oracle or has_runtime_oracle):
+        return f"filtered_unsubstantiated_generic_rule:{rule_id or 'RFCHUNT-SEC-001'}"
 
-    if rule_id == "" and (bool(raw_file) or bool(det_list)) and not is_staged_verified_artifact:
-        if not (has_multi_engine or has_formal_oracle or has_runtime_oracle):
-            return "filtered_unsubstantiated_generic_rule:EMPTY"
+    if (
+        rule_id == ""
+        and (bool(raw_file) or bool(det_list))
+        and not is_staged_verified_artifact
+        and not (has_multi_engine or has_formal_oracle or has_runtime_oracle)
+    ):
+        return "filtered_unsubstantiated_generic_rule:EMPTY"
 
     # 4. Single-detector generic heuristic matches must carry BOTH concrete entry point/trust boundary
     #    AND concrete verification/boundary failure check (unless corroborated multi-engine or formal/runtime oracle)
@@ -2166,7 +2175,7 @@ def _is_offline_or_unmocked_pytest(api_cli: Any = None) -> bool:
                 and weak_mod == "engine.hackerone_porter"
             ):
                 return True
-        except Exception:
+        except (ImportError, AttributeError, RuntimeError):
             return True
     return False
 
@@ -2377,7 +2386,7 @@ def _resolve_weakness_id_from_list(weaknesses: list[dict[str, Any]], weakness_cw
         return mapping[key]
     try:
         from engine.hackerone_porter import _CWE_WEAKNESS_FALLBACKS
-    except Exception:
+    except ImportError:
         _CWE_WEAKNESS_FALLBACKS = {}
     if key and key in _CWE_WEAKNESS_FALLBACKS:
         aliases, related_cwes = _CWE_WEAKNESS_FALLBACKS[key]
@@ -2508,7 +2517,6 @@ def synthesize_and_stage_drafts(
         match_scope_exclusion,
     )
     from engine.lean_formal_verifier import (
-        build_draft_gate_facts,
         verify_draft_quality_with_lean4,
     )
 
@@ -2751,7 +2759,7 @@ def synthesize_and_stage_drafts(
     filtered_unsubstantiated_count = 0
     sandbox_verifications_run = 0
     staged_drafts: list[dict[str, Any]] = []
-    ts_str = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ts_str = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     lean4_dir = Path(__file__).resolve().parent / "formal" / "lean4"
 
     for idx, f_item in enumerate(triaged_list):
@@ -3127,7 +3135,6 @@ def synthesize_and_stage_drafts(
             and _is_offline_or_unmocked_pytest(api_cli)
             and (enforce_lean4_gate is not True)
         )
-        distinct_det = {d.lower() for d in det_list if str(d).strip()}
         gate_facts_input = {
             **finding_norm,
             "matched_structured_scope": True if offline_unscoped_pytest else bool(matched_scope is not None),
@@ -3321,8 +3328,8 @@ def synthesize_and_stage_drafts(
                     s_obj["evidence_lane"] = ep_grade["evidence_lane"]
                     s_obj["poc_verified_runtime"] = bool(ep_grade["poc_verified_runtime"])
                     out_json_path.write_text(json.dumps(s_obj, indent=2), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as _stage_json_err:
+            _ = _stage_json_err
         staged_drafts.append(
             {
                 "draft_id": str(stage_res.get("report_id") or draft.draft_id),

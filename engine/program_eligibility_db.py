@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -75,7 +76,7 @@ def get_program_policy_weights(env: Mapping[str, str] | None = None) -> dict[str
                         w = float(v)
                     except (TypeError, ValueError):
                         continue
-                    if w != w:
+                    if math.isnan(w):
                         continue
                     weights[key] = max(0.0, min(2.0, w))
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -94,7 +95,7 @@ def get_program_policy_weights(env: Mapping[str, str] | None = None) -> dict[str
             w = float(v.strip())
         except ValueError:
             continue
-        if w != w:
+        if math.isnan(w):
             continue
         weights[key] = max(0.0, min(2.0, w))
     return weights
@@ -898,9 +899,7 @@ class AccountSignalState:
             and float(self.signal_score) < float(self.signal_peak_score) - 0.05
         ):
             return True
-        if self.signal_score is not None and float(self.signal_score) < 1.0:
-            return True
-        return False
+        return self.signal_score is not None and float(self.signal_score) < 1.0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -1688,9 +1687,12 @@ class ProgramEligibilityDB:
             if status == "UNLOCKED":
                 pass
             elif allow_blocked and status == "BLOCKED_SIGNAL":
-                if rec.signal_required is not None and signal_score is not None:
-                    if float(signal_score) < float(rec.signal_required):
-                        continue
+                if (
+                    rec.signal_required is not None
+                    and signal_score is not None
+                    and float(signal_score) < float(rec.signal_required)
+                ):
+                    continue
             elif status == "BLOCKED_SIGNAL" and signal_score is not None and rec.signal_required is not None:
                 if float(signal_score) < float(rec.signal_required):
                     continue

@@ -35,6 +35,7 @@ Full Pipeline (Single Run or Scheduled Continuous Loop):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import inspect
@@ -70,9 +71,7 @@ from engine.hackerone_porter import (
     DEFAULT_BUG_HUNT_URL,
     HackerOneComputerUsePorter,
     HackerOnePorter,
-    is_temp_or_pytest_artifact_path,
     is_valid_ready_submit_entry,
-    prune_stale_ready_to_click_submit_md,
     reconcile_private_invitations,
     validate_bug_hunt_url,
     validate_hackerone_url,
@@ -208,17 +207,13 @@ def _is_pause_or_stop_requested(
     is_paused_fn: Callable[[], bool] | None = None,
 ) -> bool:
     if is_paused_fn is not None:
-        try:
+        with contextlib.suppress(Exception):
             if is_paused_fn():
                 return True
-        except Exception:  # noqa: BLE001
-            pass
     if _ACTIVE_STOP_CHECK is not None:
-        try:
+        with contextlib.suppress(Exception):
             if _ACTIVE_STOP_CHECK():
                 return True
-        except Exception:  # noqa: BLE001
-            pass
     env_map = env if env is not None else os.environ
     if str(env_map.get("RFCHUNT_IGNORE_PAUSE") or os.environ.get("RFCHUNT_IGNORE_PAUSE") or "").strip() == "1":
         return False
@@ -228,9 +223,7 @@ def _is_pause_or_stop_requested(
     if raw_sentinel and Path(raw_sentinel).is_file():
         return True
     raw_out = str(env_map.get("RFCHUNT_OUT_DIR") or os.environ.get("RFCHUNT_OUT_DIR") or "").strip()
-    if raw_out and (Path(raw_out) / ".pause_scheduled_hunt").is_file():
-        return True
-    return False
+    return bool(raw_out and (Path(raw_out) / ".pause_scheduled_hunt").is_file())
 
 
 def _decode_http_chunked_body(raw_body: bytes) -> bytes:
@@ -701,9 +694,9 @@ def infer_har_program_handle(
                     if hits > 0:
                         counts[rec.handle] = hits
                 if counts:
-                    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-        except Exception:  # noqa: BLE001
-            pass
+                    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        except Exception as _scope_err:  # noqa: BLE001
+            _ = _scope_err
 
     return (default_program or "generic").strip().lower() or "generic"
 
@@ -812,10 +805,9 @@ def build_process_env(
         env["RFCHUNT_LLM_MODEL"] = clean_model
         env["LOCAL_MODEL"] = clean_model
         env["RFCHUNT_OLLAMA_MODEL"] = clean_model
-    if "RFCHUNT_DISABLE_FUSION" not in env or "USE_MODEL_FUSION" not in env:
-        if _probe_free_vram_mb() <= 0.0:
-            env.setdefault("RFCHUNT_DISABLE_FUSION", "1")
-            env.setdefault("USE_MODEL_FUSION", "0")
+    if ("RFCHUNT_DISABLE_FUSION" not in env or "USE_MODEL_FUSION" not in env) and _probe_free_vram_mb() <= 0.0:
+        env.setdefault("RFCHUNT_DISABLE_FUSION", "1")
+        env.setdefault("USE_MODEL_FUSION", "0")
     return env
 
 
@@ -936,20 +928,14 @@ def run_step(
 
                     killed_tree = terminate_process_tree(proc.pid)
                 except Exception:  # noqa: BLE001
-                    try:
+                    with contextlib.suppress(Exception):
                         proc.kill()
-                    except Exception:  # noqa: BLE001
-                        pass
-            try:
+            with contextlib.suppress(Exception):
                 proc.wait(timeout=2.0)
-            except Exception:  # noqa: BLE001
-                pass
             for _pipe in (proc.stdout, proc.stderr):
                 if _pipe is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         _pipe.close()
-                    except Exception:  # noqa: BLE001
-                        pass
             t_out.join(timeout=0.5)
             t_err.join(timeout=0.5)
             with buf_lock:
@@ -993,20 +979,14 @@ def run_step(
 
                 killed_tree = terminate_process_tree(proc.pid)
             except Exception:  # noqa: BLE001
-                try:
+                with contextlib.suppress(Exception):
                     proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 proc.wait(timeout=2.0)
-            except Exception:  # noqa: BLE001
-                pass
             for _pipe in (proc.stdout, proc.stderr):
                 if _pipe is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         _pipe.close()
-                    except Exception:  # noqa: BLE001
-                        pass
             if t_out is not None:
                 t_out.join(timeout=0.5)
             if t_err is not None:
@@ -1046,10 +1026,8 @@ def run_step(
 
                 terminate_process_tree(proc.pid)
             except Exception:  # noqa: BLE001
-                try:
+                with contextlib.suppress(Exception):
                     proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
 
 
 def _load_draft_qa_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
@@ -2256,8 +2234,8 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
             is_low_signal_workflow_hygiene_rule,
         )
     except ImportError:
-        is_low_signal_workflow_hygiene_rule = lambda _r: False  # noqa: E731
-        _is_synthetic_lean_framing_collision = lambda _c: False  # noqa: E731
+        is_low_signal_workflow_hygiene_rule = lambda _r: False
+        _is_synthetic_lean_framing_collision = lambda _c: False
 
     if rid and is_low_signal_workflow_hygiene_rule(rid):
         return True
@@ -2344,13 +2322,10 @@ def _is_low_signal_poe_candidate(item: Mapping[str, Any], fp: str, rid: str) -> 
     ):
         return True
 
-    if (fp_low.startswith(".github/workflows/") or "/.github/workflows/" in fp_low) and any(
+    return (fp_low.startswith(".github/workflows/") or "/.github/workflows/" in fp_low) and any(
         tok in title_low
         for tok in ("missing @ref pin", "unpinned", "broad github_token write scope")
-    ):
-        return True
-
-    return False
+    )
 
 
 def _extract_candidate_engines(item: Mapping[str, Any]) -> list[str]:
@@ -2522,7 +2497,7 @@ def _run_stage3_poe_escalation(
     try:
         from engine.local_triage_drafter import is_production_code_path
     except Exception:  # noqa: BLE001
-        is_production_code_path = lambda _p: True  # noqa: E731
+        is_production_code_path = lambda _p: True
 
     for src_path in (
         target_out_dir / "ensemble_audit" / "ensemble_report.json",
@@ -2559,12 +2534,16 @@ def _run_stage3_poe_escalation(
                     continue
                 members = item.get("member_findings") if isinstance(item.get("member_findings"), list) else []
 
-                def _hydrate_member_field(*keys: str) -> str:
+                def _hydrate_member_field(
+                    *keys: str,
+                    _item: Mapping[str, Any] = item,
+                    _members: Sequence[Any] = members,
+                ) -> str:
                     for k in keys:
-                        val = str(item.get(k) or "").strip()
+                        val = str(_item.get(k) or "").strip()
                         if val:
                             return val
-                    for m in members:
+                    for m in _members:
                         if not isinstance(m, Mapping):
                             continue
                         meta = m.get("metadata") if isinstance(m.get("metadata"), Mapping) else {}
@@ -3041,7 +3020,7 @@ def _find_expiring_private_invites(
             continue
         exp_dt: datetime | None = None
         try:
-            exp_dt = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+            exp_dt = datetime.fromisoformat(raw_exp)
         except ValueError:
             exp_dt = None
         if exp_dt is None:
@@ -3156,7 +3135,9 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
         "reputation_score": None,
     }
     try:
-        from engine.program_eligibility_db import resolve_eligibility_db_path as _s0_res_elig
+        from engine.program_eligibility_db import (
+            resolve_eligibility_db_path as _s0_res_elig,
+        )
 
         _s0_elig_p = _s0_res_elig(getattr(args, "eligibility_db", None))
         if _s0_elig_p.is_file():
@@ -3167,9 +3148,7 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 "signal_established": bool(_s0_acct.signal_established),
                 "reputation_score": _s0_acct.reputation_score,
             }
-            if explicit_sig_arg is None and _s0_acct.signal_score is not None:
-                args.signal_score = float(_s0_acct.signal_score)
-            elif (
+            if (explicit_sig_arg is None and _s0_acct.signal_score is not None) or (
                 explicit_sig_arg is not None
                 and abs(float(explicit_sig_arg)) <= 1e-9
                 and _s0_acct.signal_established
@@ -3177,8 +3156,8 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 and abs(float(_s0_acct.signal_score)) > 1e-6
             ):
                 args.signal_score = float(_s0_acct.signal_score)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _s0_err:  # noqa: BLE001
+        _ = _s0_err
     ctx["account_state_snapshot"] = persisted_acct_snapshot
 
     # Stage 0A: Interactive Browser Hunt Session (opens --hunt-url, waits for human login/2FA/CAPTCHA,
@@ -3446,7 +3425,11 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
     # explicit `--clone <url|owner/repo>` shallow-clones via fail-closed `engine/repo_cloner.py`.
     explicit_clone_targets: list[str] = []
     if getattr(args, "clone_specs", None):
-        from engine.repo_cloner import clone_or_update_repo, parse_clone_spec, split_clone_specs
+        from engine.repo_cloner import (
+            clone_or_update_repo,
+            parse_clone_spec,
+            split_clone_specs,
+        )
 
         want_unlk, explicit_clone_targets = split_clone_specs(args.clone_specs)
         if want_unlk:
@@ -3598,7 +3581,9 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             now_dt = datetime.now(UTC)
             wl_elig_meta: dict[str, Any] = {}
             try:
-                from engine.program_eligibility_db import resolve_eligibility_db_path as _wl_res_elig
+                from engine.program_eligibility_db import (
+                    resolve_eligibility_db_path as _wl_res_elig,
+                )
 
                 _wl_ep = _wl_res_elig(args.eligibility_db)
                 if _wl_ep.is_file():
@@ -3632,18 +3617,22 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     )
                 else:
                     never_scanned_local = bool(cached_dir is not None and not cached_dir.is_dir())
-                if dedup_db_obj is not None and not force_rescan_flag and cached_dir is not None:
-                    if cached_dir.is_dir():
-                        try:
-                            done_flag, _, _, _ = dedup_db_obj.is_target_processed(
-                                prog_raw or "generic",
-                                cached_dir,
-                                repo_slug=slug,
-                            )
-                            if done_flag:
-                                already_done = 1
-                        except Exception:  # noqa: BLE001
-                            already_done = 0
+                if (
+                    dedup_db_obj is not None
+                    and not force_rescan_flag
+                    and cached_dir is not None
+                    and cached_dir.is_dir()
+                ):
+                    try:
+                        done_flag, _, _, _ = dedup_db_obj.is_target_processed(
+                            prog_raw or "generic",
+                            cached_dir,
+                            repo_slug=slug,
+                        )
+                        if done_flag:
+                            already_done = 1
+                    except Exception:  # noqa: BLE001
+                        already_done = 0
                 rec_meta = wl_elig_meta.get(prog_low)
                 return compute_watchlist_sort_key(
                     prog_raw,
@@ -3773,8 +3762,8 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                             )
                             if done_rem:
                                 continue
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except Exception as _rem_dedup_err:  # noqa: BLE001
+                            _ = _rem_dedup_err
                 non_deprioritized_remaining_watchlist += 1
         except Exception:  # noqa: BLE001
             non_deprioritized_remaining_watchlist = 0
@@ -3806,6 +3795,8 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
             from engine.freshness_watcher import compute_target_priority_tiers
             from engine.program_eligibility_db import (
                 get_program_policy_weight as _loc_policy_w,
+            )
+            from engine.program_eligibility_db import (
                 resolve_eligibility_db_path as _loc_res_elig,
             )
 
@@ -3878,7 +3869,9 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
 
     roi_elig_db: ProgramEligibilityDB | None = None
     try:
-        from engine.program_eligibility_db import resolve_eligibility_db_path as _res_elig_p
+        from engine.program_eligibility_db import (
+            resolve_eligibility_db_path as _res_elig_p,
+        )
 
         _cand_elig_p = _res_elig_p(args.eligibility_db)
         if _cand_elig_p.is_file():
@@ -4495,8 +4488,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 for vf in verified_findings
                 if isinstance(vf, Mapping) and (vf.get("formal_handoff_proof") or vf.get("patch_delta_certified"))
             )
-            if handoff_vf_count > t_res["formal_handoff_promoted"]:
-                t_res["formal_handoff_promoted"] = handoff_vf_count
+            t_res["formal_handoff_promoted"] = max(t_res["formal_handoff_promoted"], handoff_vf_count)
             if verified_findings:
                 porter = HackerOnePorter(
                     output_dir=str(t_out / "hackerone_drafts"),
@@ -4516,8 +4508,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 )
                 ported_count = int(port_res.get("eligible_drafts_count") or 0)
                 port_shield_cnt = int(port_res.get("signal_shield_suppressed_count") or 0)
-                if port_shield_cnt > t_res["signal_shield_suppressed_fp"]:
-                    t_res["signal_shield_suppressed_fp"] = port_shield_cnt
+                t_res["signal_shield_suppressed_fp"] = max(t_res["signal_shield_suppressed_fp"], port_shield_cnt)
                 duplicates_skipped_in_port = sum(
                     1
                     for rj in (port_res.get("rejected") or [])
@@ -4549,8 +4540,7 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                         require_taint_and_runtime_poc=True,
                     )
                     ld_shield_cnt = int(ld_res.get("signal_shield_suppressed_count") or 0)
-                    if ld_shield_cnt > t_res["signal_shield_suppressed_fp"]:
-                        t_res["signal_shield_suppressed_fp"] = ld_shield_cnt
+                    t_res["signal_shield_suppressed_fp"] = max(t_res["signal_shield_suppressed_fp"], ld_shield_cnt)
                     t_res["local_triage_drafts_created"] = int(ld_res.get("created_count") or 0)
                     t_res["local_triage_drafts_total"] = int(ld_res.get("total_local_drafts") or 0)
                     t_res["local_triage_drafts"] = list(ld_res.get("created_drafts") or [])
@@ -4805,14 +4795,12 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
                 steps.extend(l_steps)
                 per_target_results.append(t_res)
                 if cycle_reclaimer is not None and not args.dry_run and t_res.get("status") not in ("skipped_ineligible", "skipped_already_processed"):
-                    try:
+                    with contextlib.suppress(Exception):
                         cycle_reclaimer.reclaim_node_boundary(
                             f"target_{idx}_{item['program']}",
                             sqlite_paths=cycle_sql_paths(),
                             dry_run=False,
                         )
-                    except Exception:  # noqa: BLE001
-                        pass
 
     ctx["_audit_single_target"] = _audit_single_target
     ctx["swarm_enabled"] = swarm_enabled
@@ -4856,7 +4844,10 @@ def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
 
         har_elig_db: Any = None
         try:
-            from engine.program_eligibility_db import ProgramEligibilityDB, resolve_eligibility_db_path
+            from engine.program_eligibility_db import (
+                ProgramEligibilityDB,
+                resolve_eligibility_db_path,
+            )
 
             ep = resolve_eligibility_db_path(getattr(args, "eligibility_db", None))
             if ep.is_file():
@@ -5161,14 +5152,12 @@ def _stage_starvation_replenish(ctx: dict[str, Any]) -> dict[str, Any]:
                     steps.extend(l_steps)
                     per_target_results.append(t_res)
                     if cycle_reclaimer is not None:
-                        try:
+                        with contextlib.suppress(Exception):
                             cycle_reclaimer.reclaim_node_boundary(
                                 f"replenish_target_{next_idx}_{r_prog}",
                                 sqlite_paths=cycle_sql_paths(),
                                 dry_run=False,
                             )
-                        except Exception:  # noqa: BLE001
-                            pass
                     next_idx += 1
     except Exception as exc:  # noqa: BLE001
         queue_starvation_summary["replenish_status"] = f"error:{exc}"
@@ -5506,8 +5495,8 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
             candidate_stage_pairs.sort(
                 key=lambda tup: rank_by_id.get(str(tup[1].get("draft_id") or ""), 999999)
             )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _sr_err:  # noqa: BLE001
+        _ = _sr_err
 
     held_signal_recovery_drafts: list[dict[str, Any]] = []
     for prog_handle, d_item, resolved_md in candidate_stage_pairs:
@@ -5734,7 +5723,11 @@ def _stage_qa_and_stage_drafts(ctx: dict[str, Any]) -> dict[str, Any]:
     try:
         from engine.program_eligibility_db import (
             ProgramEligibilityDB as _QEligDB,
+        )
+        from engine.program_eligibility_db import (
             load_gmail_h1_rl_state as _q_load_rl,
+        )
+        from engine.program_eligibility_db import (
             resolve_eligibility_db_path as _q_resolve_elig_path,
         )
         from engine.quant_bounty_economics import (
@@ -5874,6 +5867,7 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
     cycle_reclaimer = ctx.get("cycle_reclaimer")
     cycle_sql_paths = ctx["cycle_sql_paths"]
     pinned_target_paths: list[Path] = ctx["pinned_target_paths"]
+    per_target_results: list[dict[str, Any]] = ctx.get("per_target_results") or []
     steps: list[dict[str, Any]] = ctx["steps"]
     per_target_results: list[dict[str, Any]] = ctx["per_target_results"]
     browser_hunt_active: bool = bool(ctx.get("browser_hunt_active", False))
@@ -6157,15 +6151,13 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
                 getattr(args, "watch", False) or getattr(args, "single_cycle_worker", False)
             )
             if want_cooldown_ollama_evict:
-                try:
+                with contextlib.suppress(Exception):
                     mem_snap = cycle_reclaimer.inspect_memory(allow_in_tests=True)
                     total_ram = float(getattr(mem_snap, "total_ram_gb", 0.0) or 0.0)
                     free_ram = float(getattr(mem_snap, "free_ram_gb", 0.0) or 0.0)
                     pol_tier = str(getattr(getattr(cycle_reclaimer, "policy", None), "tier", "") or "").lower()
                     if (pol_tier == "workstation" or total_ram >= 48.0) and free_ram >= 12.0:
                         want_cooldown_ollama_evict = False
-                except Exception:  # noqa: BLE001
-                    pass
             rep = cycle_reclaimer.reclaim(
                 reason=f"autonomous_hunt_cycle_{cycle_num}",
                 entering_cooldown=want_cooldown_ollama_evict,
@@ -6331,6 +6323,7 @@ def _stage_reclaim_and_defer(ctx: dict[str, Any], state: dict[str, Any]) -> dict
     cycle_reclaimer = ctx.get("cycle_reclaimer")
     cycle_sql_paths = ctx["cycle_sql_paths"]
     pinned_target_paths: list[Path] = ctx["pinned_target_paths"]
+    per_target_results: list[dict[str, Any]] = ctx.get("per_target_results") or []
 
     reclaim_summary: dict[str, Any] = ctx.get("preflight_reclaim_report") or {"status": "pressure_critical"}
     if cycle_reclaimer is not None and not args.dry_run:
@@ -6596,8 +6589,8 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
                     "pressure_deferred": True,
                     "pressure_reason": f"critical_ram_pressure(free_ram_gb={snap.get('free_ram_gb')})",
                 }
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _pre_err:  # noqa: BLE001
+            _ = _pre_err
         return {"pressure_deferred": False}
 
     from engine.autohunt_langgraph import run_autohunt_graph
@@ -6637,12 +6630,10 @@ def execute_hunt_cycle(args: argparse.Namespace, cycle_num: int) -> dict[str, An
         else:
             os.environ["RFCHUNT_PAUSE_SENTINEL"] = prev_pause_sentinel_env
         if dedup_db is not None:
-            try:
+            with contextlib.suppress(Exception):
                 close_fn = getattr(dedup_db, "close", None)
                 if callable(close_fn):
                     close_fn()
-            except Exception:  # noqa: BLE001
-                pass
         ctx.clear()
 
 
@@ -6908,7 +6899,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     stop_requested = False
-    _ACTIVE_STOP_CHECK = lambda: stop_requested  # noqa: E731
+    _ACTIVE_STOP_CHECK = lambda: stop_requested
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
@@ -6992,12 +6983,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 last_exit = 1
             finally:
                 if worker_proc is not None and worker_proc.poll() is None:
-                    try:
+                    with contextlib.suppress(Exception):
                         from engine.memory_reclaimer import terminate_process_tree
 
                         terminate_process_tree(worker_proc.pid)
-                    except Exception:  # noqa: BLE001
-                        pass
             if stop_requested:
                 break
             if args.max_cycles > 0 and cycle_num >= args.max_cycles:

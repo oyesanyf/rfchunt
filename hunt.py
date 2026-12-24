@@ -29,12 +29,13 @@ Default behavior (no flags required):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 RFCHUNT_ROOT = Path(__file__).resolve().parent
 if str(RFCHUNT_ROOT) not in sys.path:
@@ -48,14 +49,12 @@ DEFAULT_TASK_NAME = "RFCHunt-Autonomous-Defensive-Hunt"
 
 def _probe_free_ram_gb() -> float | None:
     """Lightweight live free physical RAM probe in GB (zero subprocesses)."""
-    try:
+    with contextlib.suppress(ImportError, OSError, AttributeError, ValueError):
         import psutil  # type: ignore[import-untyped]
 
         return round(float(psutil.virtual_memory().available) / (1024.0 ** 3), 3)
-    except Exception:  # noqa: BLE001
-        pass
     if os.name == "nt":
-        try:
+        with contextlib.suppress(ImportError, OSError, AttributeError, ValueError):
             import ctypes
 
             class _MemStatusEx(ctypes.Structure):
@@ -75,8 +74,6 @@ def _probe_free_ram_gb() -> float | None:
             stat.dwLength = ctypes.sizeof(_MemStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 return round(float(stat.ullAvailPhys) / (1024.0 ** 3), 3)
-        except Exception:  # noqa: BLE001
-            pass
     return None
 
 
@@ -253,7 +250,7 @@ def build_hunt_argv(ns: argparse.Namespace) -> list[str]:
     return argv
 
 
-def manage_os_schedule(ns: argparse.Namespace) -> Dict[str, Any]:
+def manage_os_schedule(ns: argparse.Namespace) -> dict[str, Any]:
     """
     Deprecated: OS Task Scheduler registration is disabled.
     Returns a structured deprecation notice directing callers to the HugOS IDE-hosted
@@ -261,7 +258,7 @@ def manage_os_schedule(ns: argparse.Namespace) -> Dict[str, Any]:
     """
     task_name = str(getattr(ns, "task_name", None) or DEFAULT_TASK_NAME).strip()
     action = "uninstall" if getattr(ns, "uninstall_schedule", False) else "install"
-    notice: Dict[str, Any] = {
+    notice: dict[str, Any] = {
         "status": "deprecated",
         "deprecated": True,
         "action": action,

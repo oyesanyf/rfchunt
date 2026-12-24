@@ -23,6 +23,7 @@ Design Invariants:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -201,9 +202,8 @@ def _filter_facts_for_run(
         if not isinstance(fact, dict):
             continue
         fact_repo = _extract_fact_repo_path(fact)
-        if norm_target and fact_repo:
-            if _normalize_target_repo_path(fact_repo) != norm_target:
-                continue
+        if norm_target and fact_repo and _normalize_target_repo_path(fact_repo) != norm_target:
+            continue
         if not resume and eff_nonce:
             fact_nonce = _extract_fact_run_nonce(fact)
             if fact_nonce != eff_nonce:
@@ -1326,11 +1326,11 @@ class SqliteBlackboard:
         findings_list = [dict(f) for f in (findings or ()) if isinstance(f, dict)]
         try:
             findings_json = json.dumps(findings_list, default=str)
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             findings_json = "[]"
         try:
             metadata_json = json.dumps(dict(metadata or {}), default=str)
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             metadata_json = "{}"
         now_iso = datetime.now(UTC).isoformat()
 
@@ -1387,7 +1387,7 @@ def compute_rfchunt_code_fingerprint(root: str | Path | None = None) -> str:
         try:
             st = fp.stat()
             rel_s = fp.relative_to(base).as_posix()
-            h.update(f"{rel_s}:{int(st.st_mtime_ns)}:{int(st.st_size)}\n".encode("utf-8"))
+            h.update(f"{rel_s}:{int(st.st_mtime_ns)}:{int(st.st_size)}\n".encode())
         except OSError:
             continue
     return h.hexdigest()[:32]
@@ -1399,7 +1399,7 @@ def resolve_repo_identity(target_path: str | Path) -> tuple[str, str]:
     repo_dir = resolved if resolved.is_dir() else resolved.parent
     repo_slug = resolved.name or str(resolved)
     commit_sha = "no-git"
-    try:
+    with contextlib.suppress(ImportError, OSError, ValueError, RuntimeError):
         from engine.host_containment import silent_subprocess_run
 
         proc = silent_subprocess_run(
@@ -1414,13 +1414,9 @@ def resolve_repo_identity(target_path: str | Path) -> tuple[str, str]:
             st_hash = hashlib.sha256()
             st_hash.update(str(resolved).encode("utf-8", errors="ignore"))
             if repo_dir.exists():
-                try:
+                with contextlib.suppress(OSError):
                     st_hash.update(str(int(repo_dir.stat().st_mtime_ns)).encode("ascii"))
-                except OSError:
-                    pass
             commit_sha = f"nogit-{st_hash.hexdigest()[:16]}"
-    except Exception:
-        pass
     return repo_slug, commit_sha
 
 
@@ -3016,7 +3012,9 @@ async def run_local_rfchunt_async(
                                     except (OSError, ValueError):
                                         fact_payload["repo_path"] = raw_item_repo or resolved_repo_str
                                     fact_payload["run_nonce"] = run_nonce
-                                    from engine.ensemble_orchestrator import coerce_confidence_float
+                                    from engine.ensemble_orchestrator import (
+                                        coerce_confidence_float,
+                                    )
 
                                     await blackboard.aadd_fact(
                                         str(item.get("title") or "Remote dispatched finding"),
@@ -3088,7 +3086,9 @@ async def run_local_rfchunt_async(
                             except (OSError, ValueError):
                                 fact_payload["repo_path"] = raw_item_repo or resolved_repo_str
                             fact_payload["run_nonce"] = run_nonce
-                            from engine.ensemble_orchestrator import coerce_confidence_float
+                            from engine.ensemble_orchestrator import (
+                                coerce_confidence_float,
+                            )
 
                             await blackboard.aadd_fact(
                                 str(item.get("title") or "Verified finding"),

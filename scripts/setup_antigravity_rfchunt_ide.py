@@ -25,7 +25,6 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -36,6 +35,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine.host_containment import silent_subprocess_run
+
 GEMINI_CONFIG_DIR = Path.home() / ".gemini" / "config"
 RULES_DIR = GEMINI_CONFIG_DIR / "rules"
 LOCAL_MODELS_PATH = GEMINI_CONFIG_DIR / "local_models.json"

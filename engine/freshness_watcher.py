@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_API_BASE = "https://api.github.com"
 DEFAULT_FRESHNESS_HOURS = 72
-DEFAULT_TIMEOUT_SEC: Optional[float] = None
+DEFAULT_TIMEOUT_SEC: float | None = None
 MAX_WORKERS = 8
 
 
@@ -605,7 +605,7 @@ def _order_targets_least_recently_checked(
         prog_buckets.setdefault(prog_key, []).append((ep, idx, t))
 
     sorted_progs: list[tuple[float, int, list[WatchTarget]]] = []
-    for _prog, entries in prog_buckets.items():
+    for entries in prog_buckets.values():
         entries.sort(key=lambda row: (row[0], row[1]))
         sorted_progs.append((entries[0][0], entries[0][1], [row[2] for row in entries]))
     sorted_progs.sort(key=lambda p: (p[0], p[1]))
@@ -633,7 +633,7 @@ class FreshnessWatcher:
         api_base: str = DEFAULT_API_BASE,
         token: str | None = None,
         state_db: str | Path | None = None,
-        timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC,
+        timeout_sec: float | None = DEFAULT_TIMEOUT_SEC,
         now_utc: datetime | None = None,
     ):
         self.api_base = api_base.rstrip("/")
@@ -1428,8 +1428,7 @@ def is_priority_cash_bbp_program(program: str) -> bool:
 def is_saturated_monorepo_slug(repo_slug: str) -> bool:
     """Returns True for known saturated giant monorepos that should use diff-scoped scans & lower queue tier."""
     norm = str(repo_slug or "").strip().lower().replace("__", "/")
-    if norm.startswith("https://github.com/"):
-        norm = norm[len("https://github.com/") :]
+    norm = norm.removeprefix("https://github.com/")
     norm = norm.strip("/")
     return norm in SATURATED_MONOREPO_SLUGS
 
@@ -1923,7 +1922,7 @@ class AsyncFreshnessPoller:
         api_base: str = DEFAULT_API_BASE,
         token: str | None = None,
         state_db: str | Path = Path("out/freshness_state.db"),
-        timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC,
+        timeout_sec: float | None = DEFAULT_TIMEOUT_SEC,
         max_concurrency: int = MAX_WORKERS,
         allow_loopback: bool = True,
         now_utc: datetime | None = None,
@@ -1946,7 +1945,7 @@ class AsyncFreshnessPoller:
             raise ValueError(f"Unsafe api_base rejected by SSRF validator: {reason}")
 
         self.token = token if token is not None else load_github_token()
-        self.timeout_sec: Optional[float] = float(timeout_sec) if timeout_sec is not None else None
+        self.timeout_sec: float | None = float(timeout_sec) if timeout_sec is not None else None
         self.max_concurrency = max(1, int(max_concurrency))
         self._now_override = now_utc
         self.store = FreshnessStateStore(state_db)
@@ -2802,7 +2801,7 @@ def check_public_issue_duplicates(
     local_repo_path: str | Path | None = None,
     api_base: str = DEFAULT_API_BASE,
     token: str | None = None,
-    timeout_sec: Optional[float] = DEFAULT_TIMEOUT_SEC,
+    timeout_sec: float | None = DEFAULT_TIMEOUT_SEC,
     max_retries: int = 2,
     max_retry_wait_sec: float = 5.0,
 ) -> dict[str, Any]:

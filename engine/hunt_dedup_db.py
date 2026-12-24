@@ -33,7 +33,6 @@ import os
 import re
 import sqlite3
 import subprocess
-import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path

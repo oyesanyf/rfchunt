@@ -17,13 +17,13 @@ Zero mocks / zero fake data:
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import threading
-from typing import Any, Dict, List, Tuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -36,7 +36,6 @@ from engine.cyberstrike_ai_bridge import (
     LEANGATE_PROVEN_THEOREMS,
     CyberStrikeAIBridge,
     ExplorablePathInput,
-    ExplorablePathLeanGate,
     ExplorablePathStepKind,
     PathAccuracyVerdict,
     discover_cyberstrike_installation,
@@ -55,16 +54,23 @@ from engine.formal_papers_bridge import (
     PaperLibCatalog,
     audit_lean_source_text,
 )
-from engine.formal_verifier import Lean4FormalVerifier, verify_explorable_paths_with_leangate
+from engine.formal_verifier import (
+    Lean4FormalVerifier,
+    verify_explorable_paths_with_leangate,
+)
 from engine.host_containment import silent_subprocess_run
 from engine.mantis_integrator import run_unified_all_scans
-from engine.tool_provisioner import ENSEMBLE_FREE_TOOL_IDS, TOOL_CATALOG, ToolProvisioner
+from engine.tool_provisioner import (
+    ENSEMBLE_FREE_TOOL_IDS,
+    TOOL_CATALOG,
+    ToolProvisioner,
+)
 from mcp_server import TerminatorMCPServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _run_git(args: List[str], cwd: Path) -> subprocess.CompletedProcess:
+def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
     git_bin = shutil.which("git")
     assert git_bin, "git executable is required for real git full-clone tests"
     return silent_subprocess_run(
@@ -258,7 +264,7 @@ def test_readonly_loopback_api_ingestion_and_leangate_grounding(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    recorded_requests: List[Tuple[str, str, str]] = []
+    recorded_requests: list[tuple[str, str, str]] = []
     expected_token = "cs-readonly-test-token-99"
     vulns_payload = {
         "vulnerabilities": [
@@ -302,7 +308,7 @@ def test_readonly_loopback_api_ingestion_and_leangate_grounding(tmp_path: Path) 
     }
 
     class _CyberStrikeReadOnlyHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_GET(self) -> None:

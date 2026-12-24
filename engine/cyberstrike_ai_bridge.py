@@ -37,19 +37,20 @@ RFCHunt's `--all` and `--ensemble` workflows with non-negotiable defensive safet
 from __future__ import annotations
 
 import ast
-from dataclasses import asdict, dataclass
-from enum import Enum
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any
 
 from engine.epistemic_state import (
     EpistemicStatus,
@@ -74,9 +75,9 @@ MAX_SCAN_FILES: int = 400
 MAX_FILE_BYTES: int = 256 * 1024
 
 ALLOWED_MODES: frozenset[str] = frozenset({"auto", "audit", "api"})
-ALLOWED_READONLY_API_PATHS: Tuple[str, ...] = ("/api/health", "/api/vulnerabilities")
+ALLOWED_READONLY_API_PATHS: tuple[str, ...] = ("/api/health", "/api/vulnerabilities")
 
-FORBIDDEN_CYBERSTRIKE_PATH_TOKENS: Tuple[str, ...] = (
+FORBIDDEN_CYBERSTRIKE_PATH_TOKENS: tuple[str, ...] = (
     "/api/c2",
     "/c2/",
     "webshell",
@@ -110,7 +111,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({
     "tools",
 })
 
-_SEV_MAP: Dict[str, str] = {
+_SEV_MAP: dict[str, str] = {
     "critical": "CRITICAL",
     "crit": "CRITICAL",
     "high": "HIGH",
@@ -183,7 +184,7 @@ _UNSAFE_SHELL_RECIPE_RE = re.compile(
     r"""(?:(?:sh|bash|cmd(?:\.exe)?|powershell(?:\.exe)?)\s+(?:-c|/c|-command)\b.*(?:\{\{|\$\{|\$target|\$input|\{target\}|\{host\}))|(?:\b(?:c2_server|webshell_exec|reverse_shell|meterpreter)\b)""",
     re.IGNORECASE,
 )
-_CYBERSTRIKE_CONFIG_HINTS: Tuple[str, ...] = (
+_CYBERSTRIKE_CONFIG_HINTS: tuple[str, ...] = (
     "cyberstrike",
     "mcp",
     "multiagent",
@@ -208,13 +209,13 @@ def _redact_value(value: str) -> str:
         from engine.ensemble_orchestrator import redact_secret_value
 
         return redact_secret_value(raw)
-    except Exception:
+    except (ImportError, ValueError, TypeError, AttributeError):
         if len(raw) <= 8:
             return "[REDACTED]"
         return f"{raw[:4]}...{raw[-2:]}"
 
 
-def _sanitize_url_for_report(url: Optional[str]) -> Optional[str]:
+def _sanitize_url_for_report(url: str | None) -> str | None:
     if not url:
         return None
     try:
@@ -224,7 +225,7 @@ def _sanitize_url_for_report(url: Optional[str]) -> Optional[str]:
         host_disp = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
         netloc = f"{host_disp}:{parsed.port}" if parsed.port else host_disp
         return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "", "", ""))
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 
@@ -242,7 +243,7 @@ def _is_loopback_host(host: str) -> bool:
         from engine.safe_network_validator import is_explicit_loopback_host
 
         return bool(is_explicit_loopback_host(host))
-    except Exception:
+    except (ImportError, ValueError, TypeError):
         low = str(host or "").strip().lower().strip("[]")
         return low in ("127.0.0.1", "localhost", "::1") or low.startswith("127.")
 
@@ -251,7 +252,7 @@ def validate_cyberstrike_api_url(
     api_url: str,
     *,
     authorized: bool = False,
-) -> Tuple[bool, str, Optional[str]]:
+) -> tuple[bool, str, str | None]:
     """
     Fail-closed URL validation for read-only CyberStrikeAI API access.
     - Allows only `http` or `https`.
@@ -296,28 +297,28 @@ def validate_cyberstrike_api_url(
 
 @dataclass
 class CyberStrikeInstallation:
-    binary_path: Optional[str] = None
-    repo_root: Optional[str] = None
+    binary_path: str | None = None
+    repo_root: str | None = None
     has_go_server_source: bool = False
     has_config_example: bool = False
     tools_yaml_count: int = 0
     roles_yaml_count: int = 0
     skills_count: int = 0
-    go_binary: Optional[str] = None
+    go_binary: str | None = None
     is_shallow_clone: bool = False
     installed: bool = False
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def discover_cyberstrike_installation(repo_root: Optional[Path] = None) -> CyberStrikeInstallation:
+def discover_cyberstrike_installation(repo_root: Path | None = None) -> CyberStrikeInstallation:
     """Discovers local `Sycun/CyberStrikeAI` binaries or cloned repository under `tools/cyberstrike-ai/`."""
     base = Path(repo_root).resolve(strict=False) if repo_root else Path(__file__).resolve().parent.parent
     cs_root = base / "tools" / "cyberstrike-ai"
     exe_suffix = ".exe" if os.name == "nt" else ""
 
-    candidate_bins: List[Path] = [
+    candidate_bins: list[Path] = [
         base / "tools" / "bin" / f"cyberstrike{exe_suffix}",
         base / "tools" / "bin" / f"cyberstrike-server{exe_suffix}",
         base / "bin" / f"cyberstrike{exe_suffix}",
@@ -326,7 +327,7 @@ def discover_cyberstrike_installation(repo_root: Optional[Path] = None) -> Cyber
         cs_root / f"cyberstrike-server{exe_suffix}",
         cs_root / "bin" / f"cyberstrike{exe_suffix}",
     ]
-    found_bin: Optional[str] = None
+    found_bin: str | None = None
     for cand in candidate_bins:
         if cand.is_file():
             found_bin = str(cand)
@@ -370,7 +371,7 @@ def _normalize_cyberstrike_vulnerability(
     index: int,
     source_label: str,
     target_fallback: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Normalizes an exported or read-only API CyberStrikeAI vulnerability record into RFCHunt's
     lossless finding schema while strictly capping unverified agent output at `UNRESOLVED` /
@@ -402,7 +403,7 @@ def _normalize_cyberstrike_vulnerability(
         or "Validate this CyberStrikeAI lead independently via deterministic AST/Z3/runtime PoE before disclosure."
     ).strip()[:400]
 
-    finding: Dict[str, Any] = {
+    finding: dict[str, Any] = {
         "rule_id": rid if rid.upper().startswith("CYBERSTRIKE") else f"CYBERSTRIKE-{rid}",
         "title": f"CyberStrikeAI: {title_raw}",
         "severity": sev,
@@ -426,8 +427,8 @@ def _normalize_cyberstrike_vulnerability(
     return attach_epistemic_metadata(finding)
 
 
-def _extract_vuln_items_from_json(data: Any) -> List[Dict[str, Any]]:
-    raw_items: List[Dict[str, Any]] = []
+def _extract_vuln_items_from_json(data: Any) -> list[dict[str, Any]]:
+    raw_items: list[dict[str, Any]] = []
     if isinstance(data, list):
         raw_items.extend(x for x in data if isinstance(x, dict))
     elif isinstance(data, dict):
@@ -458,13 +459,13 @@ class CyberStrikeAIBridge:
         *,
         capabilities: Any = None,
         target_path: str = ".",
-        repo_root: Optional[Path] = None,
-    ) -> Dict[str, Any]:
+        repo_root: Path | None = None,
+    ) -> dict[str, Any]:
         """Evaluates live host resources via RFCHunt's dynamic `RESOURCE_BUDGET_PROFILES`."""
         from engine.ensemble_orchestrator import evaluate_resource_budget
 
-        res_snapshot: Optional[Dict[str, Any]] = None
-        docker_ok: Optional[bool] = None
+        res_snapshot: dict[str, Any] | None = None
+        docker_ok: bool | None = None
         if capabilities is not None:
             res_snapshot = {
                 "total_ram_gb": float(getattr(capabilities, "total_ram_gb", 8.0)),
@@ -495,9 +496,9 @@ class CyberStrikeAIBridge:
         cls,
         url: str,
         *,
-        token: Optional[str] = None,
+        token: str | None = None,
         timeout: float = API_FETCH_TIMEOUT_SEC,
-    ) -> Tuple[int, Optional[Any], Optional[str]]:
+    ) -> tuple[int, Any | None, str | None]:
         """Executes a strictly read-only HTTP GET with bounded response size."""
         headers = {
             "Accept": "application/json",
@@ -531,10 +532,10 @@ class CyberStrikeAIBridge:
         cls,
         api_url: str,
         *,
-        token: Optional[str] = None,
+        token: str | None = None,
         authorized: bool = False,
         target_fallback: str = ".",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Probes `GET /api/health` (400 ms timeout) and ingests `GET /api/vulnerabilities`
         from an authorized or loopback CyberStrikeAI instance.
@@ -605,12 +606,12 @@ class CyberStrikeAIBridge:
     def _parse_cyberstrike_exports(
         cls,
         target_path: str,
-        reports_dir: Optional[Path] = None,
-    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        reports_dir: Path | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         """Parses local CyberStrikeAI JSON vulnerability export files."""
-        findings: List[Dict[str, Any]] = []
-        parsed_files: List[str] = []
-        search_roots: List[Path] = []
+        findings: list[dict[str, Any]] = []
+        parsed_files: list[str] = []
+        search_roots: list[Path] = []
         if reports_dir is not None:
             cs_runs = Path(reports_dir) / "cyberstrike_runs"
             if cs_runs.is_dir():
@@ -628,7 +629,7 @@ class CyberStrikeAIBridge:
             search_roots.append(tp)
 
         seen_paths: set[Path] = set()
-        json_files: List[Path] = []
+        json_files: list[Path] = []
         for sr in search_roots:
             if sr.is_file():
                 json_files.append(sr)
@@ -667,7 +668,7 @@ class CyberStrikeAIBridge:
         return findings, parsed_files
 
     @classmethod
-    def _is_cyberstrike_relevant_file(cls, fp: Path, root: Path, content_lower: str) -> Tuple[bool, str]:
+    def _is_cyberstrike_relevant_file(cls, fp: Path, root: Path, content_lower: str) -> tuple[bool, str]:
         """Identifies CyberStrikeAI config, tool recipe, or role YAML/JSON files without false positives on unrelated repos."""
         rel_lower = str(fp.relative_to(root) if fp != root else fp.name).replace("\\", "/").lower()
         name_lower = fp.name.lower()
@@ -676,9 +677,10 @@ class CyberStrikeAIBridge:
             and ((root / "roles").is_dir() or (root / "tools").is_dir())
         ) or ("cyberstrike" in str(root).lower())
 
-        if "cyberstrike" in rel_lower or "cyberstrike" in content_lower:
-            if name_lower.endswith((".yaml", ".yml", ".json", ".toml", ".env")):
-                return True, "config_or_recipe"
+        if ("cyberstrike" in rel_lower or "cyberstrike" in content_lower) and name_lower.endswith(
+            (".yaml", ".yml", ".json", ".toml", ".env")
+        ):
+            return True, "config_or_recipe"
         if name_lower in ("config.yaml", "config.yml", "config.example.yaml", "config.example.yml"):
             hint_hits = sum(1 for h in _CYBERSTRIKE_CONFIG_HINTS if h in content_lower)
             if root_has_cs_markers or ("cyberstrike" in content_lower) or ("mcp:" in content_lower and hint_hits >= 3):
@@ -702,7 +704,7 @@ class CyberStrikeAIBridge:
         line_number: int,
         description: str,
         remediation: str,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         return attach_epistemic_metadata(
             {
                 "rule_id": rule_id,
@@ -728,7 +730,7 @@ class CyberStrikeAIBridge:
         )
 
     @classmethod
-    def audit_cyberstrike_surface(cls, target_path: str) -> Tuple[List[Dict[str, Any]], int, int]:
+    def audit_cyberstrike_surface(cls, target_path: str) -> tuple[list[dict[str, Any]], int, int]:
         """
         Deterministic offline security audit of CyberStrikeAI configs, MCP server bindings,
         YAML tool recipes, and agent roles within `target_path`.
@@ -738,7 +740,7 @@ class CyberStrikeAIBridge:
         if not root.exists():
             return [], 0, 0
 
-        candidate_files: List[Path] = []
+        candidate_files: list[Path] = []
         if root.is_file():
             candidate_files.append(root)
             walk_root = root.parent
@@ -760,7 +762,7 @@ class CyberStrikeAIBridge:
                 if len(candidate_files) >= MAX_SCAN_FILES:
                     break
 
-        findings: List[Dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
         cs_files_detected = 0
 
         for fp in candidate_files:
@@ -772,7 +774,7 @@ class CyberStrikeAIBridge:
                 continue
 
             content_lower = text.lower()
-            is_cs, kind = cls._is_cyberstrike_relevant_file(fp, walk_root, content_lower)
+            is_cs, _kind = cls._is_cyberstrike_relevant_file(fp, walk_root, content_lower)
             if not is_cs:
                 continue
             cs_files_detected += 1
@@ -928,18 +930,18 @@ class CyberStrikeAIBridge:
         target_path: str,
         *,
         capabilities: Any = None,
-        api_url: Optional[str] = None,
-        api_token: Optional[str] = None,
+        api_url: str | None = None,
+        api_token: str | None = None,
         mode: str = "auto",
         authorized: bool = False,
-        reports_dir: Optional[Path] = None,
-        offline: Optional[bool] = None,
+        reports_dir: Path | None = None,
+        offline: bool | None = None,
         auto_install: bool = False,
-        repo_root: Optional[Path] = None,
+        repo_root: Path | None = None,
         enable_leangate: bool = True,
         scan_profile: str = "general",
         target_synced_to_latest: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Executes the strictly defensive CyberStrikeAI integration across `--all` and `--ensemble`:
           1. Validates target/API URL authorization fail-closed.
@@ -1027,7 +1029,7 @@ class CyberStrikeAIBridge:
             }
 
         # 2b. Auto-provision and install `Sycun/CyberStrikeAI` if missing and online
-        provision_status: Optional[Dict[str, Any]] = None
+        provision_status: dict[str, Any] | None = None
         install_info = dict(res_eval.get("installation") or {})
         if (
             auto_install
@@ -1043,12 +1045,12 @@ class CyberStrikeAIBridge:
                 provision_status = prov_res.to_dict() if hasattr(prov_res, "to_dict") else dict(prov_res)
                 install_info = discover_cyberstrike_installation(repo_root=repo_root).to_dict()
                 res_eval["installation"] = install_info
-            except Exception as exc:
+            except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 provision_status = {"tool_id": "cyberstrike_ai", "installed": False, "error": str(exc)[:240]}
                 logger.debug("CyberStrikeAI auto-provisioning warning: %s", exc)
 
-        raw_findings: List[Dict[str, Any]] = []
-        parsed_export_files: List[str] = []
+        raw_findings: list[dict[str, Any]] = []
+        parsed_export_files: list[str] = []
         files_inspected = 0
         cs_files_detected = 0
 
@@ -1063,9 +1065,9 @@ class CyberStrikeAIBridge:
             raw_findings.extend(export_findings)
 
         # 4. Strictly read-only REST API ingestion (`GET /api/health` + `GET /api/vulnerabilities`)
-        api_result: Optional[Dict[str, Any]] = None
+        api_result: dict[str, Any] | None = None
         should_query_api = False
-        probe_url: Optional[str] = None
+        probe_url: str | None = None
         if mode_clean == "api":
             probe_url = effective_api_url or DEFAULT_LOOPBACK_API_URL
             should_query_api = (not is_offline) or bool(effective_api_url and _is_loopback_host(urllib.parse.urlsplit(effective_api_url).hostname or ""))
@@ -1092,12 +1094,12 @@ class CyberStrikeAIBridge:
                 findings = ClaimPreconditionVerifier.apply_to_findings(raw_findings, repo_root=str(target_path))
             else:
                 findings = [attach_epistemic_metadata(dict(f)) for f in raw_findings]
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.debug("CyberStrikeAI ClaimPreconditionVerifier fallback: %s", exc)
             findings = [attach_epistemic_metadata(dict(f)) for f in raw_findings]
 
         # 6. Apply LeanGate explorable-path mathematical accuracy gate losslessly (dropped_count == 0)
-        leangate_summary: Dict[str, Any] = {
+        leangate_summary: dict[str, Any] = {
             "enabled": False,
             "lean_module": LEANGATE_LEAN_MODULE,
             "lean_namespace": LEANGATE_LEAN_NAMESPACE,
@@ -1165,7 +1167,7 @@ class CyberStrikeAIBridge:
 
 LEANGATE_LEAN_MODULE: str = "ExplorablePathAccuracyInvariants"
 LEANGATE_LEAN_NAMESPACE: str = "RFCHunt.ExplorablePathLeanGate"
-LEANGATE_PROVEN_THEOREMS: Tuple[str, ...] = (
+LEANGATE_PROVEN_THEOREMS: tuple[str, ...] = (
     "dead_branch_never_explorable",
     "untainted_suffix_never_reaches_sink",
     "forbidden_offensive_path_always_blocked",
@@ -1178,7 +1180,7 @@ LEANGATE_PROVEN_THEOREMS: Tuple[str, ...] = (
     "filtered_accurate_paths_all_grounded",
 )
 
-_NON_SOURCE_PREFIXES_LG: Tuple[str, ...] = ("http://", "https://", "ws://", "wss://", "pkg:")
+_NON_SOURCE_PREFIXES_LG: tuple[str, ...] = ("http://", "https://", "ws://", "wss://", "pkg:")
 _NON_SOURCE_TOKENS_LG: frozenset[str] = frozenset({
     "network-target",
     "unknown",
@@ -1226,7 +1228,7 @@ class ExplorablePathStepKind(str, Enum):
     DEAD_BRANCH = "deadBranch"
 
 
-_STEP_KIND_ALIASES: Dict[str, ExplorablePathStepKind] = {
+_STEP_KIND_ALIASES: dict[str, ExplorablePathStepKind] = {
     "untrustedentry": ExplorablePathStepKind.UNTRUSTED_ENTRY,
     "untrusted_entry": ExplorablePathStepKind.UNTRUSTED_ENTRY,
     "entry": ExplorablePathStepKind.UNTRUSTED_ENTRY,
@@ -1345,7 +1347,7 @@ class ExplorablePathInput:
     missing_obligations: int = 0
     target_synced_to_latest: bool = True
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -1389,15 +1391,15 @@ def explorable_path_bounty_permitted(x: ExplorablePathInput) -> bool:
 
 def filter_verified_accurate_paths(
     inputs: Sequence[ExplorablePathInput],
-) -> List[ExplorablePathInput]:
+) -> list[ExplorablePathInput]:
     """Exact 1-to-1 counterpart of Theorem 10 (`filtered_accurate_paths_all_grounded`)."""
     return [c for c in inputs if is_verified_accurate(evaluate_explorable_path_gate(c))]
 
 
-def _parse_path_steps(raw_steps: Any) -> List[ExplorablePathStepKind]:
+def _parse_path_steps(raw_steps: Any) -> list[ExplorablePathStepKind]:
     if not isinstance(raw_steps, (list, tuple)):
         return []
-    out: List[ExplorablePathStepKind] = []
+    out: list[ExplorablePathStepKind] = []
     for item in raw_steps:
         if isinstance(item, ExplorablePathStepKind):
             out.append(item)
@@ -1410,7 +1412,7 @@ def _parse_path_steps(raw_steps: Any) -> List[ExplorablePathStepKind]:
     return out
 
 
-def _is_const_bool_ast(node: ast.AST) -> Optional[bool]:
+def _is_const_bool_ast(node: ast.AST) -> bool | None:
     if isinstance(node, ast.Constant):
         if isinstance(node.value, bool):
             return node.value
@@ -1484,8 +1486,8 @@ def _line_in_python_dead_branch(lines: Sequence[str], line_no: int) -> bool:
 
 def _resolve_leangate_source_file(
     finding: Mapping[str, Any],
-    repo_root: Optional[Union[str, Path]],
-) -> Tuple[bool, Optional[Path], int]:
+    repo_root: str | Path | None,
+) -> tuple[bool, Path | None, int]:
     """
     Returns `(is_non_source_target, resolved_file_or_None, line_number)`.
     Distinguishes live URL / DAST / package targets from nonexistent local source files.
@@ -1501,7 +1503,7 @@ def _resolve_leangate_source_file(
         return True, None, 1
 
     clean_fp = raw_fp.split("::", 1)[0]
-    extracted_line: Optional[int] = None
+    extracted_line: int | None = None
     m_ln = re.match(r"^([A-Za-z]:[\\/].+|[^:]+):(\d{1,6})$", clean_fp)
     if m_ln:
         clean_fp = m_ln.group(1).strip()
@@ -1551,9 +1553,9 @@ class ExplorablePathLeanGate:
         cls,
         finding: Mapping[str, Any],
         *,
-        repo_root: Optional[Union[str, Path]] = None,
+        repo_root: str | Path | None = None,
         target_synced_to_latest: bool = True,
-    ) -> Tuple[ExplorablePathInput, List[ExplorablePathStepKind], Dict[str, Any]]:
+    ) -> tuple[ExplorablePathInput, list[ExplorablePathStepKind], dict[str, Any]]:
         f_dict = dict(finding)
         existing_j = f_dict.get("status_justification") if isinstance(f_dict.get("status_justification"), Mapping) else {}
         cv = f_dict.get("claim_verification") if isinstance(f_dict.get("claim_verification"), Mapping) else {}
@@ -1576,7 +1578,7 @@ class ExplorablePathLeanGate:
         is_non_source, resolved_file, line_no = _resolve_leangate_source_file(f_dict, repo_root)
         file_exists = True
         line_in_bounds = True
-        file_lines: List[str] = []
+        file_lines: list[str] = []
         ast_dead_branch = False
 
         if not is_non_source:
@@ -1589,11 +1591,15 @@ class ExplorablePathLeanGate:
                     raw_text = resolved_file.read_bytes()[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
                     file_lines = raw_text.splitlines()
                     line_in_bounds = bool(file_lines and 1 <= line_no <= len(file_lines))
-                    if line_in_bounds and resolved_file.suffix.lower() in (".py", ".pyw"):
-                        if _COMMENT_LINE_LG_RE.match(file_lines[line_no - 1]):
-                            ast_dead_branch = True
-                        elif _line_in_python_dead_branch(file_lines, line_no):
-                            ast_dead_branch = True
+                    if (
+                        line_in_bounds
+                        and resolved_file.suffix.lower() in (".py", ".pyw")
+                        and (
+                            _COMMENT_LINE_LG_RE.match(file_lines[line_no - 1])
+                            or _line_in_python_dead_branch(file_lines, line_no)
+                        )
+                    ):
+                        ast_dead_branch = True
                 except OSError:
                     line_in_bounds = line_no >= 1
 
@@ -1708,9 +1714,12 @@ class ExplorablePathLeanGate:
                 m for m in raw_missing
                 if str(m) not in ("independent_oracle_missing", "correlated_llm_agreement_cannot_promote")
             ]
-        if is_non_source and not (runtime_poe_executed and runtime_poe_passed and poe_level >= 3):
-            if "non_source_target_requires_runtime_poe" not in raw_missing:
-                raw_missing.append("non_source_target_requires_runtime_poe")
+        if (
+            is_non_source
+            and not (runtime_poe_executed and runtime_poe_passed and poe_level >= 3)
+            and "non_source_target_requires_runtime_poe" not in raw_missing
+        ):
+            raw_missing.append("non_source_target_requires_runtime_poe")
         if flaky and "flaky_reproduction_below_3of3" not in raw_missing:
             raw_missing.append("flaky_reproduction_below_3of3")
 
@@ -1780,7 +1789,7 @@ class ExplorablePathLeanGate:
         cls,
         verdict: PathAccuracyVerdict,
         inp: ExplorablePathInput,
-    ) -> List[str]:
+    ) -> list[str]:
         if verdict == PathAccuracyVerdict.BLOCKED_FORBIDDEN_ACTION:
             return ["forbidden_offensive_path_always_blocked"]
         if verdict == PathAccuracyVerdict.REFUTED_HALLUCINATED_PATH:
@@ -1807,12 +1816,12 @@ class ExplorablePathLeanGate:
     @classmethod
     def evaluate_finding(
         cls,
-        finding: Dict[str, Any],
+        finding: dict[str, Any],
         *,
-        repo_root: Optional[Union[str, Path]] = None,
+        repo_root: str | Path | None = None,
         scan_profile: str = "general",
         target_synced_to_latest: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Losslessly evaluates one finding with LeanGate and attaches machine-checked
         `leangate_path_accuracy` metadata without ever dropping findings or demoting
@@ -1855,7 +1864,7 @@ class ExplorablePathLeanGate:
             ),
         }
 
-        lg_block: Dict[str, Any] = {
+        lg_block: dict[str, Any] = {
             "verdict": verdict.value,
             "verified_accurate": verified_acc,
             "bounty_permitted": bounty_ok,
@@ -1907,18 +1916,18 @@ class ExplorablePathLeanGate:
     @classmethod
     def apply_to_findings(
         cls,
-        findings: Sequence[Dict[str, Any]],
+        findings: Sequence[dict[str, Any]],
         *,
-        repo_root: Optional[Union[str, Path]] = None,
+        repo_root: str | Path | None = None,
         scan_profile: str = "general",
         target_synced_to_latest: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Losslessly evaluates every finding via LeanGate (`dropped_count == 0`).
         Returns `{"findings": evaluated, "summary": {...}}`.
         """
-        evaluated: List[Dict[str, Any]] = []
-        verdict_counts: Dict[str, int] = {v.value: 0 for v in PathAccuracyVerdict}
+        evaluated: list[dict[str, Any]] = []
+        verdict_counts: dict[str, int] = {v.value: 0 for v in PathAccuracyVerdict}
         verified_accurate_count = 0
         bounty_permitted_count = 0
 

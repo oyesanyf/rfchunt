@@ -370,7 +370,7 @@ def select_preferred_ollama_security_model(
             ):
                 compact_gen = [t for t in generative if is_compact_cpu_model(t)]
                 if compact_gen:
-                    best_compact = sorted(compact_gen, key=_rank)[0]
+                    best_compact = min(compact_gen, key=_rank)
                     return best_compact, _cpu_safe_fallbacks([exp, *generative], best_compact)
             return exp, _cpu_safe_fallbacks(generative, exp)
 

@@ -748,6 +748,7 @@ def run_revenue_cli(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "provision-formal":
         import inspect as _inspect
+
         from engine.tool_provisioner import TOOL_CATALOG, ToolProvisioner
         try:
             from engine.tool_provisioner import FORMAL_VERIFICATION_TOOL_IDS

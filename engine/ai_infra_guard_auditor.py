@@ -834,5 +834,5 @@ def audit_ai_infra_with_formal_papers(
             scan_profile=payload["scan_profile"],
             tool_name="ai_infra_guard_deepaudit",
         )
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
         return payload

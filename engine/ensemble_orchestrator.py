@@ -30,7 +30,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as cf_wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
+from concurrent.futures import wait as cf_wait
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3708,7 +3709,7 @@ class ProofOracleSuiteAdapter:
 
             if res is not None:
                 verdict = str(getattr(res, "verdict", "") or "")
-                f.setdefault("proof_oracle", getattr(res, "to_dict", lambda: {"verdict": verdict})())
+                f.setdefault("proof_oracle", getattr(res, "to_dict", lambda v=verdict: {"verdict": v})())
                 if verdict in ("UNSAT_REFUTED", "NON_INTERFERING", "DY_BLOCKED_BY_LAYER"):
                     f["epistemic_status"] = "REFUTED"
                     refuted_count += 1
@@ -6401,10 +6402,9 @@ def evaluate_vendor_threat_model(
         if any(k in blob for k in ("rooted device", "jailbroken", "ssl pinning bypass", "static binary only")):
             matched_rules.append("KUCOIN_MOBILE_STATIC_OR_ROOTED_OUT_OF_SCOPE")
             reasons.append("KuCoin Bug Bounty excludes rooted/jailbroken pinning bypasses and static-only mobile findings without business-logic PoC.")
-    elif prog == "aveva":
-        if not poc_verified:
-            matched_rules.append("AVEVA_HIGH_SIGNAL_REQUIREMENT_POC_GUARD")
-            reasons.append("AVEVA requires Signal >= 1.0 (consumes trial reports below 1.0); hold unverified findings to protect Signal.")
+    elif prog == "aveva" and not poc_verified:
+        matched_rules.append("AVEVA_HIGH_SIGNAL_REQUIREMENT_POC_GUARD")
+        reasons.append("AVEVA requires Signal >= 1.0 (consumes trial reports below 1.0); hold unverified findings to protect Signal.")
 
     if prog == "anthropic":
         # Shared srt-sandbox cross-session OpenProcess / same-UID isolation is outside threat model (#4235888)
@@ -9264,7 +9264,10 @@ class EnsembleOrchestrator:
             tasks = []
 
         if tasks:
-            from engine.concurrency_budget import inner_workers_scope, resolve_inner_workers
+            from engine.concurrency_budget import (
+                inner_workers_scope,
+                resolve_inner_workers,
+            )
 
             inner_cap = resolve_inner_workers(default=4, workload="cpu")
             outer_workers = min(8, len(tasks), max(1, inner_cap if inner_cap > 1 else 2))
@@ -11468,8 +11471,8 @@ __all__ = [
     "PhiNativeAdapter",
     "PhiThreeEngineAdapter",
     "PqcCbomNativeAdapter",
-    "ProofOracleSuiteAdapter",
     "ProjectDiscoveryHostNativeAdapter",
+    "ProofOracleSuiteAdapter",
     "PyritDefensiveEvalAdapter",
     "RaptorNativeAdapter",
     "ReaNativeAdapter",
