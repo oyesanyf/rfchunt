@@ -5524,12 +5524,7 @@ class HackerOneApiClient:
         resolve_ids: bool = True,
         dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Unconditionally forbidden under Draft-Only HITL Law."""
-        raise PermissionError(
-            "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
-            "Stage draft and click Submit Report manually in the browser."
-        )
-        # Dead code below preserved only as unreachable structural marker; never executed.
+        """Unconditionally forbids automated submission under Draft-Only HITL Law."""
         eff_cool_off = bool(cool_off_mode or draft_only or draft.draft_only_cool_off or is_cool_off_env_enabled())
         sev_norm = str(draft.severity_rating or "").strip().lower()
         gate = evaluate_hackerone_submission_violations(
@@ -5550,6 +5545,7 @@ class HackerOneApiClient:
                     "dry_run": True,
                     "status": "blocked_by_cool_off_draft_only_mode",
                     "submitted": False,
+                    "draft_only_hitl_enforced": True,
                     "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/reports",
                     "draft_id": draft.draft_id,
                     "program_handle": draft.program_handle,
@@ -5560,6 +5556,7 @@ class HackerOneApiClient:
                     "dry_run": True,
                     "status": "blocked_below_hackerone_high_critical_floor",
                     "submitted": False,
+                    "draft_only_hitl_enforced": True,
                     "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/reports",
                     "draft_id": draft.draft_id,
                     "program_handle": draft.program_handle,
@@ -5571,6 +5568,7 @@ class HackerOneApiClient:
                     "dry_run": True,
                     "status": "blocked_by_submission_violations",
                     "submitted": False,
+                    "draft_only_hitl_enforced": True,
                     "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/reports",
                     "draft_id": draft.draft_id,
                     "program_handle": draft.program_handle,
@@ -5578,14 +5576,28 @@ class HackerOneApiClient:
                 }
             return {
                 "dry_run": True,
-                "status": "dry_run_would_submit_api",
+                "status": "blocked_by_draft_only_hitl_law",
                 "submitted": False,
+                "draft_only_hitl_enforced": True,
                 "endpoint": f"{HACKERONE_API_BASE_URL}/hackers/reports",
                 "draft_id": draft.draft_id,
                 "program_handle": draft.program_handle,
                 "submission_gate": gate.to_dict(),
-                "report_url": f"{HACKERONE_BASE_URL}/reports/{draft.draft_id}",
             }
+        if eff_cool_off:
+            raise PermissionError(
+                "Draft-Only HITL Law (cool-off / draft-only mode is active): automated HackerOne report "
+                "submission is strictly forbidden. Stage draft and click Submit Report manually in the browser."
+            )
+        if sev_norm not in ("high", "critical"):
+            raise PermissionError(
+                f"Draft-Only HITL Law (severity_rating={draft.severity_rating!r} is below HIGH or CRITICAL floor): "
+                "automated HackerOne report submission is strictly forbidden."
+            )
+        raise PermissionError(
+            "Draft-Only HITL Law: automated HackerOne report submission is strictly forbidden. "
+            "Stage draft and click Submit Report manually in the browser."
+        )
         if eff_cool_off:
             raise PermissionError(
                 "Refusing HackerOne API submission while cool-off / draft-only mode is active. "

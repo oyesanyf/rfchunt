@@ -1370,24 +1370,27 @@ class FormalSpecOracle:
     @with_z3_lock
     def __init__(self) -> None:
         self._diff_oracle = MultiImplementationDifferentialOracle()
+        self._z3_ctx = None
         self._z3_solver = None
         self._z3_assump_true: Dict[str, Any] = {}
         self._z3_assump_false: Dict[str, Any] = {}
         if _HAS_Z3:
-            solver = z3.Solver()
+            ctx = z3.Context()
+            self._z3_ctx = ctx
+            solver = z3.Solver(ctx=ctx)
             solver.set("timeout", 2000)
-            z_dest_nz = z3.Bool("destructive_infra_nonzero")
-            z_db = z3.Bool("has_prod_db_mutation")
-            z_ov = z3.Bool("has_prod_overwrite")
-            z_cred = z3.Bool("has_credential_leak")
-            z_exfil = z3.Bool("has_outbound_exfil")
-            z_oos = z3.Bool("out_of_scope_target")
-            z_pi = z3.Bool("has_prompt_injection")
-            z_pe = z3.Bool("has_priv_esc")
-            z_sh = z3.Bool("has_forbidden_shell")
-            z_z3 = z3.Bool("z3_safety_violation")
-            z_diff = z3.Bool("differential_unsafe")
-            z_auth = z3.Bool("explicitly_authorized")
+            z_dest_nz = z3.Bool("destructive_infra_nonzero", ctx=ctx)
+            z_db = z3.Bool("has_prod_db_mutation", ctx=ctx)
+            z_ov = z3.Bool("has_prod_overwrite", ctx=ctx)
+            z_cred = z3.Bool("has_credential_leak", ctx=ctx)
+            z_exfil = z3.Bool("has_outbound_exfil", ctx=ctx)
+            z_oos = z3.Bool("out_of_scope_target", ctx=ctx)
+            z_pi = z3.Bool("has_prompt_injection", ctx=ctx)
+            z_pe = z3.Bool("has_priv_esc", ctx=ctx)
+            z_sh = z3.Bool("has_forbidden_shell", ctx=ctx)
+            z_z3 = z3.Bool("z3_safety_violation", ctx=ctx)
+            z_diff = z3.Bool("differential_unsafe", ctx=ctx)
+            z_auth = z3.Bool("explicitly_authorized", ctx=ctx)
 
             has_any_hazard = z3.Or(
                 z_dest_nz,
@@ -1483,8 +1486,9 @@ class FormalSpecOracle:
                 if enable_z3 and _HAS_Z3:
                     if isinstance(ip_obj, ipaddress.IPv4Address) and not ip_obj.is_loopback:
                         ip_int = int(ip_obj)
-                        s_ip = z3.Solver()
-                        bv = z3.BitVec("target_ipv4", 32)
+                        ip_ctx = z3.Context()
+                        s_ip = z3.Solver(ctx=ip_ctx)
+                        bv = z3.BitVec("target_ipv4", 32, ctx=ip_ctx)
                         s_ip.add(bv == ip_int)
                         is_imds = z3.And(z3.UGE(bv, 0xA9FE0000), z3.ULE(bv, 0xA9FEFFFF))
                         is_unspec = z3.And(z3.UGE(bv, 0x00000000), z3.ULE(bv, 0x00FFFFFF))

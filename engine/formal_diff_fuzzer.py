@@ -62,6 +62,8 @@ except ImportError:
     z3 = None
     _HAS_Z3 = False
 
+from engine.z3_lock import with_z3_lock
+
 try:
     from engine.evidence_verifiers import PatchDeltaReproducerVerifier
 except ImportError:
@@ -549,15 +551,17 @@ def strict_rfc9112_verdict(raw_http: Union[bytes, bytearray, str]) -> str:
     return "reject400"
 
 
+@with_z3_lock
 def _optional_z3_rfc9112_witness() -> Optional[DiffSpecCase]:
     """Optionally synthesizes a fresh CL+TE desync witness via Z3 SMT."""
     if not _HAS_Z3 or z3 is None:
         return None
     try:
-        solver = z3.Solver()
-        cl_val = z3.Int("cl_val")
-        has_te = z3.Bool("has_te")
-        has_cl = z3.Bool("has_cl")
+        ctx = z3.Context()
+        solver = z3.Solver(ctx=ctx)
+        cl_val = z3.Int("cl_val", ctx=ctx)
+        has_te = z3.Bool("has_te", ctx=ctx)
+        has_cl = z3.Bool("has_cl", ctx=ctx)
         # Mirror Lean 4 Theorem 3: strict rejects CL+TE while permissive CL-first accepts cl_val
         solver.add(has_te, has_cl, cl_val >= 100, cl_val <= 4096, cl_val != 42)
         if solver.check() == z3.sat:

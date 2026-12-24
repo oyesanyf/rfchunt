@@ -6208,31 +6208,34 @@ def run_unified_all_scans(
                             for t in (ensemble_disabled_tools or ())
                             if str(t).strip()
                         }
+                        _already_ran_exh_engines: List[str] = []
                         if enable_rea and rea_local_root and str(rea_res.get("status") or "") not in ("disabled", "rejected_unsafe"):
                             _skip_exh.add("rea")
+                            _already_ran_exh_engines.append("rea")
                         if enable_ensemble and isinstance(ensemble_run_res, dict):
                             _ens_sc = ensemble_run_res.get("scanners") or {}
-                            for _ek, _exh_k in (
-                                ("semantic_boundaries", "semantic_boundaries"),
-                                ("graphql_openapi_authz", "graphql_openapi_authz"),
-                                ("phi_three_engine", "phi_three_engine"),
-                                ("formal_z3", "z3_formal"),
-                                ("js_bundle_delta", "js_bundle"),
-                                ("web_llm", "web_llm+atlas_stix"),
-                                ("mobile_mobsf", "mobile_mobsf"),
-                                ("api_jwt_sdjwt", "api_jwt_sdjwt"),
-                                ("ai_infra_guard", "ai_infra_guard"),
-                                ("parity_auditor", "parity_auditor"),
-                                ("physics_code_field", "physics_code_field"),
-                                ("zizmor", "zizmor"),
-                                ("actionlint", "actionlint"),
-                                ("gha_agent", "gha_agent"),
-                                ("formal_lean4", "formal_lean4"),
-                                ("stride_threat_model", "stride_threat_model"),
+                            for _ek, _exh_k, _canonical_eng in (
+                                ("semantic_boundaries", "semantic_boundaries", "semantic_boundaries"),
+                                ("graphql_openapi_authz", "graphql_openapi_authz", "graphql_openapi_authz"),
+                                ("phi_three_engine", "phi_three_engine", "phi_three_engine"),
+                                ("formal_z3", "z3_formal", "z3_formal"),
+                                ("js_bundle_delta", "js_bundle", "js_bundle"),
+                                ("web_llm", "web_llm+atlas_stix", "web_llm+atlas_stix"),
+                                ("mobile_mobsf", "mobile_mobsf", "mobile_mobsf"),
+                                ("api_jwt_sdjwt", "api_jwt_sdjwt", "api_jwt_sdjwt"),
+                                ("ai_infra_guard", "ai_infra_guard", "ai_infra_guard"),
+                                ("parity_auditor", "parity_auditor", "parity_auditor"),
+                                ("physics_code_field", "physics_code_field", "physics_code_field"),
+                                ("zizmor", "zizmor", "zizmor"),
+                                ("actionlint", "actionlint", "actionlint"),
+                                ("gha_agent", "gha_agent", "gha_agent"),
+                                ("formal_lean4", "formal_lean4", "lean4"),
+                                ("stride_threat_model", "stride_threat_model", "stride_threat_model"),
                             ):
                                 _st_str = str((_ens_sc.get(_ek) or {}).get("status") or "")
                                 if _st_str.startswith(("executed_", "completed")):
                                     _skip_exh.add(_exh_k)
+                                    _already_ran_exh_engines.append(_canonical_eng)
 
                         _exh_orch = EnsembleOrchestrator(
                             reports_dir=str(out_dir),
@@ -6255,12 +6258,20 @@ def run_unified_all_scans(
                             ef.to_dict() if hasattr(ef, "to_dict") else dict(ef)
                             for ef in (_exh_findings or ())
                         ]
+                        _merged_exh_engines = list(
+                            dict.fromkeys(
+                                list((_exh_tele or {}).get("engines_executed") or [])
+                                + _already_ran_exh_engines
+                            )
+                        )
+                        _merged_exh_tele = dict(_exh_tele or {})
+                        _merged_exh_tele["engines_executed"] = _merged_exh_engines
                         exhaustive_local_executed = True
                         exhaustive_local_res = {
                             "status": "completed",
-                            "engines_executed": list(_exh_tele.get("engines_executed") or []),
+                            "engines_executed": _merged_exh_engines,
                             "total_findings": len(_exh_dicts),
-                            "telemetry": dict(_exh_tele or {}),
+                            "telemetry": _merged_exh_tele,
                             "findings": _exh_dicts,
                         }
                     except Exception as _exh_exc:

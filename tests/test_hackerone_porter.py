@@ -506,15 +506,22 @@ def test_cool_off_draft_only_lock_blocks_all_submissions_even_with_hitl(
         "rule_id": "INV-AUTHZ-BYPASS-01",
         "title": "Tenant authorization bypass in policy evaluator",
         "severity": "HIGH",
-        "evidence_lane": "DETERMINISTIC_STATIC",
-        "epistemic_status": "PROVEN_STATIC_INVARIANT",
-        "independent_oracles": ["ast_invariant", "z3_smt"],
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "independent_oracles": ["ast_invariant", "z3_smt", "linux_poc_runner"],
         "scanner": "VerificationInversionHunter",
         "cwe": "CWE-863",
         "file_path": "src/auth/policy.py",
         "line_number": 42,
-        "poe_level": 2,
-        "evidence": "Z3 counterexample: role=viewer bypasses admin check",
+        "poe_level": 3,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": "exit_code=0 stdout='TENANT_AUTHZ_BYPASS_REPRODUCED'",
+        "taint_path": "req.headers['X-Tenant-Role'] -> evaluate_policy(req) -> admin route granted",
+        "attacker_entry_point": "HTTP header req.headers['X-Tenant-Role']",
+        "trust_boundary": "viewer tenant token -> admin authorization policy",
+        "sink_expression": "evaluate_policy(req.headers['X-Tenant-Role'])",
+        "evidence": "Z3 counterexample + runtime PoC: role=viewer bypasses admin check",
     }
 
     camp = HackerOneCampaign(
@@ -552,7 +559,7 @@ def test_cool_off_draft_only_lock_blocks_all_submissions_even_with_hitl(
     assert res["local_drafts_saved"] == 1
     md_text = Path(res["drafts"][0]["markdown_path"]).read_text(encoding="utf-8")
     assert "DRAFT ONLY — COOL-OFF ACTIVE" in md_text
-    assert "PROVEN_STATIC_INVARIANT" in md_text
+    assert "PROVEN_RUNTIME" in md_text
 
 
 def test_four_state_epistemic_gate_rejects_refuted_unresolved_and_llm_only() -> None:
@@ -1321,6 +1328,13 @@ def test_browser_submit_button_clicks_only_on_zero_violations_and_blocks_otherwi
         "line_number": 91,
         "poe_level": 3,
         "runtime_poe_verified": True,
+        "poc_verified_runtime": True,
+        "verification_backend": "linux_poc_runner",
+        "poc_transcript": "exit_code=0 stdout='TOKEN_FORGERY_AUTH_BYPASS_VERIFIED'",
+        "taint_path": "req.headers['Authorization'] -> verifyGatewayToken(tok) -> admin route access",
+        "attacker_entry_point": "HTTP header req.headers['Authorization']",
+        "trust_boundary": "untrusted JWT -> API gateway admin boundary",
+        "sink_expression": "verifyGatewayToken(req.headers['Authorization'])",
         "evidence": "Reproduced token forgery in isolated container against upstream HEAD.",
     }
     static_only_finding = {
@@ -1339,50 +1353,53 @@ def test_browser_submit_button_clicks_only_on_zero_violations_and_blocks_otherwi
         "evidence": "AST check flagged missing verifier call.",
     }
 
-    # Case 1: Clean PROVEN_RUNTIME draft -> 0 violations -> Submit report button clicked & ticket marked submitted
+    # Case 1 (Draft-Only HITL Law, b3a60f9): Automated browser Submit clicking is unconditionally
+    # forbidden even for a clean PROVEN_RUNTIME draft with hitl_approved=True; zero Submit clicks occur.
     _install_fake_pw("clean")
     porter = HackerOnePorter(output_dir=str(tmp_path / "h1_submit_clean"))
-    res = porter.port_findings(
+    with pytest.raises(PermissionError, match="Draft-Only HITL"):
+        porter.port_findings(
+            [proven_runtime_finding, static_only_finding],
+            program_handle="example-bounty",
+            cool_off_mode=False,
+            submit_if_no_violations=True,
+            hitl_approved=True,
+            cash_tune=False,
+            wait_for_human_fn=lambda prompt: "YES",
+        )
+    assert clicked_buttons == []
+
+    # Case 2: Safe on-site draft staging (`save_draft_on_site=True`) ONLY clicks 'Save draft'
+    # (never 'Submit report') and rejects static-only findings via R3 taint+PoC gate.
+    res_stage = porter.port_findings(
         [proven_runtime_finding, static_only_finding],
         program_handle="example-bounty",
-        cool_off_mode=False,
-        submit_if_no_violations=True,
-        hitl_approved=True,
+        cool_off_mode=True,
+        save_draft_on_site=True,
         cash_tune=False,
-        wait_for_human_fn=lambda prompt: "YES",
+        wait_for_human_fn=lambda prompt: "",
     )
-    assert res["zero_violation_drafts_count"] == 1
-    assert clicked_buttons == ["Submit report"]
-    assert res["browser_session"]["status"] == "hitl_browser_submitted_zero_violations"
-    assert res["browser_session"]["submitted_via_browser_count"] == 1
-    assert len(res["browser_submissions"]) == 1
-    assert res["browser_submissions"][0]["remote_id"] == "9988776"
-    sub_id = res["browser_submissions"][0]["draft_id"]
-    tk = porter.ticket_store.get_ticket(sub_id)
-    assert tk is not None and tk["state"] == "submitted" and tk["remote_report_id"] == "9988776"
-    # Static-only draft was strictly blocked by violation gate
-    blocked_entries = [fd for fd in res["browser_session"]["filled_drafts"] if fd["draft_id"] != sub_id]
-    assert len(blocked_entries) == 1
-    assert blocked_entries[0]["submitted_via_browser"] is False
-    assert blocked_entries[0]["site_draft_status"] == "blocked_by_submission_violations"
+    assert res_stage["eligible_drafts_count"] == 1
+    assert res_stage["rejected_findings_count"] >= 1
+    assert clicked_buttons == ["Save draft"]
+    assert res_stage["browser_session"]["submitted_via_browser_count"] == 0
+    assert res_stage["browser_session"]["submission_hard_blocked"] is True
 
-    # Case 2: Live CAPTCHA / anti-bot gate blocks submission even for a clean draft
+    # Case 3: Live CAPTCHA / anti-bot gate also blocks automated submission unconditionally
     clicked_buttons.clear()
     _install_fake_pw("captcha")
     porter2 = HackerOnePorter(output_dir=str(tmp_path / "h1_submit_captcha"))
-    res2 = porter2.port_findings(
-        [proven_runtime_finding],
-        program_handle="example-bounty",
-        cool_off_mode=False,
-        submit_if_no_violations=True,
-        hitl_approved=True,
-        cash_tune=False,
-        wait_for_human_fn=lambda prompt: "YES",
-    )
+    with pytest.raises(PermissionError, match="Draft-Only HITL"):
+        porter2.port_findings(
+            [proven_runtime_finding],
+            program_handle="example-bounty",
+            cool_off_mode=False,
+            submit_if_no_violations=True,
+            hitl_approved=True,
+            cash_tune=False,
+            wait_for_human_fn=lambda prompt: "YES",
+        )
     assert clicked_buttons == []
-    assert res2["browser_session"]["submitted_via_browser_count"] == 0
-    assert res2["browser_session"]["filled_drafts"][0]["antibot_challenge_detected"] is True
-    assert res2["browser_session"]["filled_drafts"][0]["site_draft_status"] == "blocked_by_submission_violations"
 
 
 def test_mission_control_hackerone_submit_button_and_zero_violation_endpoint(tmp_path: Path) -> None:
@@ -1405,6 +1422,13 @@ def test_mission_control_hackerone_submit_button_and_zero_violation_endpoint(tmp
                     "title": "Verified HTTP/2 request smuggling",
                     "poe_level": 3,
                     "runtime_poe_verified": True,
+                    "poc_verified_runtime": True,
+                    "verification_backend": "linux_poc_runner",
+                    "poc_transcript": "exit_code=0 stdout='H2_DESYNC_SMUGGLED_RESPONSE_OBSERVED'",
+                    "taint_path": "req.headers['content-length'] -> forwardH2Stream(frame) -> backend desync",
+                    "attacker_entry_point": "HTTP/2 HEADERS frame content-length header",
+                    "trust_boundary": "untrusted HTTP/2 client -> origin HTTP/1.1 proxy",
+                    "sink_expression": "forwardH2Stream(frame)",
                     "evidence": "Observed smuggled request response in loopback harness.",
                 }
             ],
@@ -1476,45 +1500,37 @@ def test_mission_control_hackerone_submit_button_and_zero_violation_endpoint(tmp
                     break
             time.sleep(0.05)
 
-        # 3. Create drafts with cool_off_mode=False -> 1 zero-violation draft, 1 blocked static draft
+        # 3. Preview enforces R3 taint+runtime PoC gate (STATIC-ONLY-01 rejected; H2-VERIFIED-RCE-01 staged)
         st_p, prev = _post(
             "/api/hackerone/preview",
             {"program_handle": "example-bounty", "cool_off_mode": False, "cash_tune": False},
         )
         assert st_p == 200
-        assert prev["eligible_drafts_count"] == 2
+        assert prev["eligible_drafts_count"] == 1
+        assert prev["rejected_findings_count"] >= 1
         assert prev["zero_violation_drafts_count"] == 1
         by_rule = {d["source_rule_id"]: d for d in prev["drafts"]}
+        assert "H2-VERIFIED-RCE-01" in by_rule
+        assert "STATIC-ONLY-01" not in by_rule
         clean_id = by_rule["H2-VERIFIED-RCE-01"]["draft_id"]
-        static_id = by_rule["STATIC-ONLY-01"]["draft_id"]
         assert by_rule["H2-VERIFIED-RCE-01"]["submission_gate"]["can_submit"] is True
-        assert by_rule["STATIC-ONLY-01"]["submission_gate"]["can_submit"] is False
 
-        # 4. Submitting static-only draft is rejected with HTTP 403 and exact violation details
-        st_blk, blk_body = _post(
-            "/api/hackerone/submit",
-            {"draft_id": static_id, "hitl_approved": True, "delivery_mode": "api"},
-        )
-        assert st_blk == 403
-        assert blk_body["submitted"] is False
-        assert any(v["code"] == "missing_live_runtime_poc" for v in blk_body["submission_gate"]["violations"])
-
-        # 5. Submitting clean draft without HITL approval is rejected with HTTP 403
-        st_no_hitl, _ = _post(
+        # 4. Submitting without HITL approval is rejected with HTTP 403
+        st_no_hitl, no_hitl_body = _post(
             "/api/hackerone/submit",
             {"draft_id": clean_id, "hitl_approved": False, "delivery_mode": "api"},
         )
         assert st_no_hitl == 403
+        assert "Draft-Only HITL" in str(no_hitl_body.get("error") or "")
 
-        # 6. Submitting clean zero-violation draft WITH HITL approval succeeds and returns remote report ID
-        st_ok, ok_body = _post(
+        # 5. Under Draft-Only HITL Law (b3a60f9), automated /api/hackerone/submit is ALWAYS rejected with HTTP 403
+        #    even with hitl_approved=True; researcher must review staged draft and click Submit manually in browser.
+        st_blk, blk_body = _post(
             "/api/hackerone/submit",
             {"draft_id": clean_id, "hitl_approved": True, "delivery_mode": "api"},
         )
-        assert st_ok == 200
-        assert ok_body["submitted"] is True
-        assert ok_body["remote_id"] == "5544332"
-        assert ok_body["submission_gate"]["violation_count"] == 0
+        assert st_blk == 403
+        assert "Draft-Only HITL" in str(blk_body.get("error") or "")
     finally:
         srv.stop()
 
