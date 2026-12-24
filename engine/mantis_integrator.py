@@ -7862,6 +7862,45 @@ def run_unified_all_scans(
                     "poe_level": int(ex_f.get("poe_level") or 2),
                 })
 
+        # Direct CyberStrikeAI fallback when `--all` ran with `--no-ensemble` or remote-only mode
+        # so `--all --cyberstrike-ai` always executes CyberStrikeAI unless explicitly disabled.
+        _direct_cyberstrike_res: Optional[Dict[str, Any]] = None
+        _cs_already_ran = isinstance(ensemble_run_res, dict) and isinstance(
+            (ensemble_run_res.get("scanners") or {}).get("cyberstrike_ai"),
+            dict,
+        )
+        _disabled_cs_low = {str(t).strip().lower() for t in (ensemble_disabled_tools or ())}
+        if enable_cyberstrike_ai and "cyberstrike_ai" not in _disabled_cs_low and not _cs_already_ran:
+            try:
+                from engine.cyberstrike_ai_bridge import CyberStrikeAIBridge as _DirectCSBridge
+
+                _cs_target = local_target_path if (has_local and local_target_path) else target_path
+                _direct_cyberstrike_res = _DirectCSBridge.run(
+                    str(_cs_target),
+                    api_url=cyberstrike_url,
+                    api_token=cyberstrike_token,
+                    mode=str(cyberstrike_mode or "auto"),
+                    authorized=bool(authorized),
+                    reports_dir=out_dir,
+                    offline=offline_or_ci,
+                    auto_install=False,
+                    enable_leangate=bool(enable_leangate_path_accuracy),
+                    scan_profile=effective_scan_profile,
+                )
+                for cs_f in _direct_cyberstrike_res.get("findings") or []:
+                    if isinstance(cs_f, dict):
+                        raw_aggregated_findings.append(dict(cs_f))
+            except Exception as _cs_direct_exc:
+                _direct_cyberstrike_res = {
+                    "tool_id": "cyberstrike_ai",
+                    "status": "error",
+                    "mode": str(cyberstrike_mode or "auto"),
+                    "read_only_enforced": True,
+                    "c2_webshell_blocked": True,
+                    "total_findings": 0,
+                    "error": str(_cs_direct_exc)[:240],
+                }
+
         from engine.ensemble_orchestrator import coerce_confidence_float
 
         for _raw_agg_item in raw_aggregated_findings:
@@ -8698,7 +8737,10 @@ def run_unified_all_scans(
         except Exception as d_exc:
             defensive_export_summary = {"status": "error", "error": str(d_exc)}
 
-        _cs_scanner_raw = (ensemble_run_res.get("scanners") or {}).get("cyberstrike_ai") if isinstance(ensemble_run_res, dict) else None
+        _cs_scanner_raw = (
+            ((ensemble_run_res.get("scanners") or {}).get("cyberstrike_ai") if isinstance(ensemble_run_res, dict) else None)
+            or _direct_cyberstrike_res
+        )
         cyberstrike_engine_summary: Dict[str, Any] = (
             {k: v for k, v in _cs_scanner_raw.items() if k != "findings"}
             if isinstance(_cs_scanner_raw, dict)

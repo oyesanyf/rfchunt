@@ -37,12 +37,14 @@ RFCHunt's `--all` and `--ensemble` workflows with non-negotiable defensive safet
 from __future__ import annotations
 
 import ast
+import io
 import json
 import logging
 import os
 import re
 import shutil
 import time
+import tokenize
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -71,11 +73,18 @@ DEFAULT_LOOPBACK_MCP_URL: str = "http://127.0.0.1:8081/mcp"
 HEALTH_PROBE_TIMEOUT_SEC: float = 0.4
 API_FETCH_TIMEOUT_SEC: float = 5.0
 MAX_RESPONSE_BYTES: int = 4 * 1024 * 1024  # 4 MB bounded read
+MAX_API_PAGES: int = 50
 MAX_SCAN_FILES: int = 400
 MAX_FILE_BYTES: int = 256 * 1024
+MAX_LINE_SCAN_BYTES: int = 32 * 1024 * 1024  # 32 MB streaming line-count cap
+MAX_AST_FILE_BYTES: int = 2 * 1024 * 1024  # 2 MB full-file Python AST cap
 
 ALLOWED_MODES: frozenset[str] = frozenset({"auto", "audit", "api"})
-ALLOWED_READONLY_API_PATHS: tuple[str, ...] = ("/api/health", "/api/vulnerabilities")
+ALLOWED_READONLY_API_PATHS: tuple[str, ...] = (
+    "/api/health",
+    "/api/auth/validate",
+    "/api/vulnerabilities",
+)
 
 FORBIDDEN_CYBERSTRIKE_PATH_TOKENS: tuple[str, ...] = (
     "/api/c2",
@@ -160,30 +169,72 @@ _SECRET_PLACEHOLDERS: frozenset[str] = frozenset({
 })
 
 _BIND_WILDCARD_RE = re.compile(
-    r"""^\s*(?:host|listen|bind|bind_addr|address|server_host)\s*[:=]\s*["']?(0\.0\.0\.0|::|\[::\])(?::\d+)?["']?""",
+    r"""^\s*["']?(?:host|listen|bind|bind_addr|address|server_host)["']?\s*[:=]\s*["']?(0\.0\.0\.0|::|\[::\])(?::\d+)?["']?\s*,?""",
     re.IGNORECASE,
 )
 _AUTH_DISABLED_RE = re.compile(
-    r"""^\s*(?:auth_enabled|enable_auth|require_auth|authentication)\s*[:=]\s*["']?(?:false|0|off|disabled|none)["']?""",
+    r"""^\s*["']?(?:auth_enabled|enable_auth|require_auth|authentication)["']?\s*[:=]\s*["']?(?:false|0|off|disabled|none)["']?\s*,?""",
     re.IGNORECASE,
 )
-_MCP_SECTION_RE = re.compile(r"^\s*mcp\s*:\s*$", re.IGNORECASE)
-_AUTH_SECTION_RE = re.compile(r"^\s*auth\s*:\s*$", re.IGNORECASE)
-_C2_SECTION_RE = re.compile(r"^\s*(?:c2|webshell|implant)\s*:\s*$", re.IGNORECASE)
-_SECTION_ENABLED_FALSE_RE = re.compile(r"^\s+enabled\s*[:=]\s*(?:false|0|off)\b", re.IGNORECASE)
-_SECTION_ENABLED_TRUE_RE = re.compile(r"^\s+enabled\s*[:=]\s*(?:true|1|on)\b", re.IGNORECASE)
+_MCP_ALLOW_GLOBAL_RE = re.compile(
+    r"""^\s*["']?allow_global_access["']?\s*[:=]\s*["']?(?:true|1|on)["']?\s*,?""",
+    re.IGNORECASE,
+)
+_YAML_TOP_SECTION_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(?:#.*)?$")
+_JSON_SECTION_OPEN_RE = re.compile(r"""^\s*["'](mcp|auth|c2|webshell|implant|server|hitl|security)["']\s*:\s*\{""", re.IGNORECASE)
+_SECTION_ENABLED_FALSE_RE = re.compile(
+    r"""^\s+["']?enabled["']?\s*[:=]\s*["']?(?:false|0|off)["']?\s*,?(?:\s*#.*)?$""",
+    re.IGNORECASE,
+)
+_SECTION_ENABLED_TRUE_RE = re.compile(
+    r"""^\s+["']?enabled["']?\s*[:=]\s*["']?(?:true|1|on)["']?\s*,?(?:\s*#.*)?$""",
+    re.IGNORECASE,
+)
 _SECRET_ASSIGN_RE = re.compile(
-    r"""^\s*(?:api_key|openai_api_key|anthropic_api_key|deepseek_api_key|llm_api_key|jwt_secret|secret_key|auth_token|bearer_token|access_token)\s*[:=]\s*["']?([^"'\s#]+)["']?""",
+    r"""^\s*["']?(?:api_key|openai_api_key|anthropic_api_key|deepseek_api_key|llm_api_key|brave_api_key|tavily_api_key|keenable_api_key|jwt_secret|secret_key|auth_token|bearer_token|access_token|auth_header_value|bot_token|client_secret|app_secret|encoding_aes_key)["']?\s*[:=]\s*["']?([^"'\s#,]+)["']?\s*,?""",
     re.IGNORECASE,
 )
 _PASSWORD_ASSIGN_RE = re.compile(
-    r"""^\s*(?:password|admin_password|default_password)\s*[:=]\s*["']?([^"'\s#]+)["']?""",
+    r"""^\s*["']?(?:password|admin_password|default_password)["']?\s*[:=]\s*["']?([^"'\s#,]+)["']?\s*,?""",
     re.IGNORECASE,
 )
 _UNSAFE_SHELL_RECIPE_RE = re.compile(
     r"""(?:(?:sh|bash|cmd(?:\.exe)?|powershell(?:\.exe)?)\s+(?:-c|/c|-command)\b.*(?:\{\{|\$\{|\$target|\$input|\{target\}|\{host\}))|(?:\b(?:c2_server|webshell_exec|reverse_shell|meterpreter)\b)""",
     re.IGNORECASE,
 )
+_VULN_TYPE_CWE_MAP: dict[str, str] = {
+    "sql_injection": "CWE-89",
+    "sqli": "CWE-89",
+    "xss": "CWE-79",
+    "cross_site_scripting": "CWE-79",
+    "ssrf": "CWE-918",
+    "server_side_request_forgery": "CWE-918",
+    "command_injection": "CWE-78",
+    "os_command_injection": "CWE-78",
+    "rce": "CWE-78",
+    "code_injection": "CWE-94",
+    "path_traversal": "CWE-22",
+    "directory_traversal": "CWE-22",
+    "lfi": "CWE-22",
+    "idor": "CWE-639",
+    "bola": "CWE-639",
+    "xxe": "CWE-611",
+    "ssti": "CWE-1336",
+    "deserialization": "CWE-502",
+    "insecure_deserialization": "CWE-502",
+    "auth_bypass": "CWE-287",
+    "authentication_bypass": "CWE-287",
+    "broken_access_control": "CWE-284",
+    "privilege_escalation": "CWE-269",
+    "open_redirect": "CWE-601",
+    "csrf": "CWE-352",
+    "hardcoded_secret": "CWE-798",
+    "hardcoded_credentials": "CWE-798",
+    "info_disclosure": "CWE-200",
+    "information_disclosure": "CWE-200",
+    "prototype_pollution": "CWE-1321",
+    "jwt": "CWE-347",
+}
 _CYBERSTRIKE_CONFIG_HINTS: tuple[str, ...] = (
     "cyberstrike",
     "mcp",
@@ -361,8 +412,20 @@ def discover_cyberstrike_installation(repo_root: Path | None = None) -> CyberStr
         skills_count=skills_cnt,
         go_binary=shutil.which("go"),
         is_shallow_clone=is_shallow,
-        installed=bool(found_bin or repo_present),
+        installed=bool((found_bin or repo_present) and not is_shallow),
     )
+
+
+def _infer_cwe_from_vuln_type(vuln_type: str) -> str:
+    norm = re.sub(r"[^a-z0-9]+", "_", str(vuln_type or "").strip().lower()).strip("_")
+    if not norm:
+        return "CWE-20"
+    if norm in _VULN_TYPE_CWE_MAP:
+        return _VULN_TYPE_CWE_MAP[norm]
+    for tok, cwe in _VULN_TYPE_CWE_MAP.items():
+        if tok in norm:
+            return cwe
+    return "CWE-20"
 
 
 def _normalize_cyberstrike_vulnerability(
@@ -380,9 +443,12 @@ def _normalize_cyberstrike_vulnerability(
     rid = str(item.get("id") or item.get("rule_id") or item.get("vuln_id") or f"CYBERSTRIKE-VULN-{index:03d}").strip()
     title_raw = str(item.get("title") or item.get("name") or item.get("vulnerability") or rid).strip()
     sev = _norm_severity(item.get("severity") or item.get("risk") or item.get("level"), "MEDIUM")
-    cwe_raw = str(item.get("cwe") or item.get("cwe_id") or "CWE-20").strip().upper()
-    if cwe_raw.isdigit():
-        cwe_raw = f"CWE-{cwe_raw}"
+    vuln_type = str(item.get("type") or item.get("vulnerability_type") or "").strip()
+    explicit_cwe = str(item.get("cwe") or item.get("cwe_id") or "").strip().upper()
+    if explicit_cwe:
+        cwe_raw = f"CWE-{explicit_cwe}" if explicit_cwe.isdigit() else explicit_cwe
+    else:
+        cwe_raw = _infer_cwe_from_vuln_type(vuln_type)
     fpath = str(
         item.get("file_path")
         or item.get("file")
@@ -397,7 +463,8 @@ def _normalize_cyberstrike_vulnerability(
         line_no = 1
     desc = str(item.get("description") or item.get("summary") or item.get("impact") or title_raw).strip()[:600]
     remed = str(
-        item.get("remediation")
+        item.get("recommendation")
+        or item.get("remediation")
         or item.get("solution")
         or item.get("fix")
         or "Validate this CyberStrikeAI lead independently via deterministic AST/Z3/runtime PoE before disclosure."
@@ -424,6 +491,23 @@ def _normalize_cyberstrike_vulnerability(
         "independent_oracles": [],
         "correlated_oracles": ["llm_cyberstrike_ai"],
     }
+    if vuln_type:
+        finding["vulnerability_type"] = vuln_type
+    if item.get("evidence"):
+        finding["evidence"] = str(item.get("evidence")).strip()[:800]
+    if item.get("reproduction_steps"):
+        finding["reproduction_steps"] = str(item.get("reproduction_steps")).strip()[:800]
+    if item.get("preconditions"):
+        finding["preconditions"] = str(item.get("preconditions")).strip()[:400]
+    if item.get("impact"):
+        finding["impact"] = str(item.get("impact")).strip()[:400]
+    cs_status = str(item.get("status") or "").strip().lower()
+    if cs_status:
+        finding["cyberstrike_status"] = cs_status
+    if item.get("target_host"):
+        finding["target_host"] = str(item.get("target_host")).strip()
+    if item.get("target_domain"):
+        finding["target_domain"] = str(item.get("target_domain")).strip()
     return attach_epistemic_metadata(finding)
 
 
@@ -499,7 +583,12 @@ class CyberStrikeAIBridge:
         token: str | None = None,
         timeout: float = API_FETCH_TIMEOUT_SEC,
     ) -> tuple[int, Any | None, str | None]:
-        """Executes a strictly read-only HTTP GET with bounded response size."""
+        """
+        Executes a strictly read-only HTTP GET with bounded response size and
+        fail-closed redirect blocking (prevents SSRF redirect bypasses to cloud
+        metadata, non-authorized hosts, or forbidden C2/offensive endpoints and
+        prevents Authorization Bearer token leakage across redirects).
+        """
         headers = {
             "Accept": "application/json",
             "User-Agent": "RFCHunt-CyberStrikeAI-ReadOnlyBridge/1.0",
@@ -508,9 +597,28 @@ class CyberStrikeAIBridge:
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
 
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(
+                self,
+                req: urllib.request.Request,
+                fp: Any,
+                code: int,
+                msg: str,
+                headers: Any,
+                newurl: str,
+            ) -> None:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    code,
+                    f"redirect_blocked_fail_closed:{code}",
+                    headers,
+                    fp,
+                )
+
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", 200) or 200)
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
@@ -523,7 +631,11 @@ class CyberStrikeAIBridge:
                 except json.JSONDecodeError as exc:
                     return status, None, f"invalid_json:{exc}"
         except urllib.error.HTTPError as exc:
-            return int(exc.code or 0), None, f"http_{exc.code}"
+            code = int(exc.code or 0)
+            reason = str(getattr(exc, "reason", "") or "")
+            if reason.startswith("redirect_blocked_fail_closed:"):
+                return code, None, reason
+            return code, None, f"http_{code}"
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return 0, None, str(exc)[:180]
 
@@ -537,9 +649,10 @@ class CyberStrikeAIBridge:
         target_fallback: str = ".",
     ) -> dict[str, Any]:
         """
-        Probes `GET /api/health` (400 ms timeout) and ingests `GET /api/vulnerabilities`
-        from an authorized or loopback CyberStrikeAI instance.
-        Strictly read-only; never calls offensive `POST` endpoints.
+        Probes `GET /api/health` (400 ms timeout; falling back to upstream
+        CyberStrikeAI's `GET /api/auth/validate` on HTTP 404) and ingests all pages
+        of `GET /api/vulnerabilities` from an authorized or loopback instance.
+        Strictly read-only; never follows redirects and never calls offensive `POST` endpoints.
         """
         ok_url, reason, base_url = validate_cyberstrike_api_url(api_url, authorized=authorized)
         if not ok_url or not base_url:
@@ -551,7 +664,8 @@ class CyberStrikeAIBridge:
                 "error": reason,
             }
 
-        health_url = f"{base_url}/api/health"
+        health_endpoint = "/api/health"
+        health_url = f"{base_url}{health_endpoint}"
         h_status, h_payload, h_err = cls._http_get_json(
             health_url,
             token=token,
@@ -565,6 +679,35 @@ class CyberStrikeAIBridge:
                 "findings": [],
                 "error": h_err,
             }
+        if h_err and h_err.startswith("redirect_blocked_fail_closed:"):
+            return {
+                "status": f"blocked:{h_err}",
+                "api_url": _sanitize_url_for_report(base_url),
+                "reachable": True,
+                "health_status": h_status,
+                "findings": [],
+                "error": h_err,
+            }
+        if h_status == 404:
+            # Upstream Sycun/CyberStrikeAI exposes GET /api/auth/validate rather than /api/health
+            val_status, val_payload, val_err = cls._http_get_json(
+                f"{base_url}/api/auth/validate",
+                token=token,
+                timeout=HEALTH_PROBE_TIMEOUT_SEC,
+            )
+            if val_status != 0:
+                health_endpoint = "/api/auth/validate"
+                h_status, h_payload, h_err = val_status, val_payload, val_err
+                if h_err and h_err.startswith("redirect_blocked_fail_closed:"):
+                    return {
+                        "status": f"blocked:{h_err}",
+                        "api_url": _sanitize_url_for_report(base_url),
+                        "reachable": True,
+                        "health_endpoint": health_endpoint,
+                        "health_status": h_status,
+                        "findings": [],
+                        "error": h_err,
+                    }
 
         vulns_url = f"{base_url}/api/vulnerabilities"
         v_status, v_payload, v_err = cls._http_get_json(
@@ -572,11 +715,22 @@ class CyberStrikeAIBridge:
             token=token,
             timeout=API_FETCH_TIMEOUT_SEC,
         )
-        if v_status not in (200, 201) or v_payload is None:
+        if v_err and v_err.startswith("redirect_blocked_fail_closed:"):
             return {
-                "status": "api_fetch_error" if v_status != 401 and v_status != 403 else "api_auth_required",
+                "status": f"blocked:{v_err}",
                 "api_url": _sanitize_url_for_report(base_url),
                 "reachable": True,
+                "health_endpoint": health_endpoint,
+                "health_status": h_status,
+                "findings": [],
+                "error": v_err,
+            }
+        if v_status not in (200, 201) or v_payload is None:
+            return {
+                "status": "api_fetch_error" if v_status not in (401, 403) else "api_auth_required",
+                "api_url": _sanitize_url_for_report(base_url),
+                "reachable": True,
+                "health_endpoint": health_endpoint,
                 "health_status": h_status,
                 "health": h_payload if isinstance(h_payload, dict) else None,
                 "findings": [],
@@ -584,6 +738,52 @@ class CyberStrikeAIBridge:
             }
 
         raw_items = _extract_vuln_items_from_json(v_payload)
+        pages_fetched = 1
+        seen_ids: set[str] = {
+            str(it.get("id")).strip()
+            for it in raw_items
+            if isinstance(it, dict) and str(it.get("id") or "").strip()
+        }
+
+        # Follow upstream CyberStrikeAI pagination (`total_pages` / `total` / `page_size`) losslessly
+        if isinstance(v_payload, dict):
+            try:
+                total_pages = int(v_payload.get("total_pages") or 1)
+            except (TypeError, ValueError):
+                total_pages = 1
+            try:
+                page_size = int(v_payload.get("page_size") or v_payload.get("limit") or len(raw_items) or 20)
+            except (TypeError, ValueError):
+                page_size = max(len(raw_items), 20)
+            try:
+                total_count = int(v_payload.get("total") or len(raw_items))
+            except (TypeError, ValueError):
+                total_count = len(raw_items)
+            if total_pages <= 1 and page_size > 0 and total_count > len(raw_items):
+                total_pages = (total_count + page_size - 1) // page_size
+            target_pages = min(max(1, total_pages), MAX_API_PAGES)
+            limit_param = min(max(1, page_size), 100)
+            for page_num in range(2, target_pages + 1):
+                p_url = f"{base_url}/api/vulnerabilities?page={page_num}&limit={limit_param}"
+                p_status, p_payload, p_err = cls._http_get_json(
+                    p_url,
+                    token=token,
+                    timeout=API_FETCH_TIMEOUT_SEC,
+                )
+                if p_status not in (200, 201) or p_payload is None or (p_err and p_err.startswith("redirect_blocked_fail_closed:")):
+                    break
+                page_items = _extract_vuln_items_from_json(p_payload)
+                if not page_items:
+                    break
+                pages_fetched += 1
+                for it in page_items:
+                    vid = str(it.get("id") or "").strip() if isinstance(it, dict) else ""
+                    if vid and vid in seen_ids:
+                        continue
+                    if vid:
+                        seen_ids.add(vid)
+                    raw_items.append(it)
+
         findings = [
             _normalize_cyberstrike_vulnerability(
                 item,
@@ -597,7 +797,9 @@ class CyberStrikeAIBridge:
             "status": "executed_api_bridge",
             "api_url": _sanitize_url_for_report(base_url),
             "reachable": True,
+            "health_endpoint": health_endpoint,
             "health_status": h_status,
+            "pages_fetched": pages_fetched,
             "ingested_count": len(findings),
             "findings": findings,
         }
@@ -755,7 +957,9 @@ class CyberStrikeAIBridge:
                 )
                 for fn in sorted(filenames):
                     low = fn.lower()
-                    if low.endswith((".yaml", ".yml", ".json", ".toml")):
+                    if low.endswith((".yaml", ".yml", ".json", ".toml")) or (
+                        low.endswith(".env") and ("cyberstrike" in low or (Path(dirpath) / "cmd" / "server" / "main.go").is_file())
+                    ):
                         candidate_files.append(Path(dirpath) / fn)
                         if len(candidate_files) >= MAX_SCAN_FILES:
                             break
@@ -781,6 +985,9 @@ class CyberStrikeAIBridge:
 
             lines = text.splitlines()
             in_section = ""
+            json_brace_depth = 0
+            section_exit_depth: int | None = None
+            is_json_file = fp.suffix.lower() == ".json"
             is_example = "example" in fp.name.lower() or "sample" in fp.name.lower()
 
             for lineno, line in enumerate(lines, start=1):
@@ -788,17 +995,30 @@ class CyberStrikeAIBridge:
                 if not stripped or stripped.startswith("#"):
                     continue
 
-                # Track top-level YAML sections (`mcp:`, `auth:`, `c2:`, `server:`)
-                if not line[0].isspace() and stripped.endswith(":"):
-                    if _MCP_SECTION_RE.match(line):
-                        in_section = "mcp"
-                    elif _AUTH_SECTION_RE.match(line):
-                        in_section = "auth"
-                    elif _C2_SECTION_RE.match(line):
-                        in_section = "c2"
-                    else:
-                        in_section = stripped[:-1].strip().lower()
-                    continue
+                if is_json_file:
+                    jsec_m = _JSON_SECTION_OPEN_RE.match(line)
+                    if jsec_m:
+                        raw_sec = jsec_m.group(1).lower()
+                        in_section = "c2" if raw_sec in ("c2", "webshell", "implant") else raw_sec
+                        section_exit_depth = json_brace_depth
+                    json_brace_depth += line.count("{") - line.count("}")
+                    if section_exit_depth is not None and json_brace_depth <= section_exit_depth:
+                        in_section = ""
+                        section_exit_depth = None
+                    if jsec_m:
+                        continue
+                else:
+                    # Track top-level YAML sections (`mcp:`, `auth:`, `c2:`, `server:`),
+                    # tolerating trailing inline comments (e.g. `auth: # Authentication`).
+                    if not line[0].isspace():
+                        sec_m = _YAML_TOP_SECTION_RE.match(line)
+                        if sec_m:
+                            raw_sec = sec_m.group(1).lower()
+                            if raw_sec in ("c2", "webshell", "implant"):
+                                in_section = "c2"
+                            else:
+                                in_section = raw_sec
+                            continue
 
                 # 1. Wildcard bind (`0.0.0.0` / `::`) on Web API or MCP server
                 bind_m = _BIND_WILDCARD_RE.match(line)
@@ -836,6 +1056,24 @@ class CyberStrikeAIBridge:
                             )
                         )
 
+                # 1b. High-risk static global MCP service access (`mcp.allow_global_access: true`)
+                if in_section == "mcp" and _MCP_ALLOW_GLOBAL_RE.match(line):
+                    findings.append(
+                        cls._make_static_finding(
+                            rule_id="CYBERSTRIKE-CFG-002-GLOBAL",
+                            title="CyberStrikeAI MCP Global Static Service Credential Access Enabled",
+                            severity="MEDIUM" if is_example else "HIGH",
+                            cwe="CWE-287",
+                            file_path=str(fp),
+                            line_number=lineno,
+                            description=(
+                                f"`{fp.name}` enables `mcp.allow_global_access: true`, mapping a static "
+                                "header secret directly to global MCP service privileges."
+                            ),
+                            remediation="Set `mcp.allow_global_access: false` and require per-user Bearer tokens.",
+                        )
+                    )
+
                 # 2. Authentication explicitly disabled
                 if _AUTH_DISABLED_RE.match(line) or (in_section == "auth" and _SECTION_ENABLED_FALSE_RE.match(line)):
                     findings.append(
@@ -857,7 +1095,7 @@ class CyberStrikeAIBridge:
                 # 3. Hardcoded API keys / JWT secrets (strictly redacted)
                 sec_m = _SECRET_ASSIGN_RE.match(line)
                 if sec_m:
-                    val = sec_m.group(1).strip()
+                    val = sec_m.group(1).strip().strip("\"',")
                     low_val = val.lower()
                     if (
                         len(val) >= 12
@@ -905,7 +1143,7 @@ class CyberStrikeAIBridge:
                 # 5. Weak / default admin passwords
                 pw_m = _PASSWORD_ASSIGN_RE.match(line)
                 if pw_m:
-                    pw_val = pw_m.group(1).strip()
+                    pw_val = pw_m.group(1).strip().strip("\"',")
                     if pw_val and not pw_val.startswith(("$", "${", "{{")) and pw_val.lower() in _WEAK_PASSWORDS:
                         findings.append(
                             cls._make_static_finding(
@@ -1028,12 +1266,12 @@ class CyberStrikeAIBridge:
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
 
-        # 2b. Auto-provision and install `Sycun/CyberStrikeAI` if missing and online
+        # 2b. Auto-provision and install `Sycun/CyberStrikeAI` if missing or shallow and online
         provision_status: dict[str, Any] | None = None
         install_info = dict(res_eval.get("installation") or {})
         if (
             auto_install
-            and not install_info.get("installed")
+            and (not install_info.get("installed") or install_info.get("is_shallow_clone"))
             and not is_offline
             and os.environ.get("RFCHUNT_AUTO_INSTALL_TOOLS", "1") != "0"
         ):
@@ -1189,7 +1427,6 @@ _NON_SOURCE_TOKENS_LG: frozenset[str] = frozenset({
     "har-capture",
     "har",
 })
-_COMMENT_LINE_LG_RE = re.compile(r"^\s*(#|//|/\*|\*|--|<!--)")
 _SANITIZER_FAILED_CHECKS: frozenset[str] = frozenset({
     "unsanitized_path_sink",
     "shell_injection_precondition",
@@ -1396,10 +1633,11 @@ def filter_verified_accurate_paths(
     return [c for c in inputs if is_verified_accurate(evaluate_explorable_path_gate(c))]
 
 
-def _parse_path_steps(raw_steps: Any) -> list[ExplorablePathStepKind]:
+def _parse_path_steps_strict(raw_steps: Any) -> tuple[list[ExplorablePathStepKind], list[str]]:
     if not isinstance(raw_steps, (list, tuple)):
-        return []
+        return [], [repr(raw_steps)[:64]] if raw_steps is not None else []
     out: list[ExplorablePathStepKind] = []
+    unknown: list[str] = []
     for item in raw_steps:
         if isinstance(item, ExplorablePathStepKind):
             out.append(item)
@@ -1409,7 +1647,14 @@ def _parse_path_steps(raw_steps: Any) -> list[ExplorablePathStepKind]:
         mapped = _STEP_KIND_ALIASES.get(key)
         if mapped is not None:
             out.append(mapped)
-    return out
+        else:
+            unknown.append(str(raw_val)[:64])
+    return out, unknown
+
+
+def _parse_path_steps(raw_steps: Any) -> list[ExplorablePathStepKind]:
+    steps, _unknown = _parse_path_steps_strict(raw_steps)
+    return steps
 
 
 def _is_const_bool_ast(node: ast.AST) -> bool | None:
@@ -1420,7 +1665,83 @@ def _is_const_bool_ast(node: ast.AST) -> bool | None:
             return False
         if node.value == 1:
             return True
+    elif isinstance(node, ast.Name):
+        if node.id == "TYPE_CHECKING":
+            return False
+    elif isinstance(node, ast.Attribute):
+        if node.attr == "TYPE_CHECKING":
+            return False
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _is_const_bool_ast(node.operand)
+        if inner is not None:
+            return not inner
+    elif isinstance(node, ast.BoolOp):
+        vals = [_is_const_bool_ast(v) for v in node.values]
+        if isinstance(node.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            if vals and all(v is True for v in vals):
+                return True
+        elif isinstance(node.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            if vals and all(v is False for v in vals):
+                return False
     return None
+
+
+def _count_file_lines_streaming(path: Path, *, max_bytes: int = MAX_LINE_SCAN_BYTES) -> int:
+    """
+    Counts exact line count of a source file in bounded 64 KB streaming chunks
+    so large files (>256 KB, e.g. 500 KB Python modules with >9,000 lines) are
+    never truncated into false `REFUTED_HALLUCINATED_PATH` verdicts.
+    """
+    total_read = 0
+    newlines = 0
+    last_byte = b""
+    with path.open("rb") as fh:
+        while total_read < max_bytes:
+            chunk = fh.read(min(65536, max_bytes - total_read))
+            if not chunk:
+                break
+            total_read += len(chunk)
+            newlines += chunk.count(b"\n")
+            last_byte = chunk[-1:]
+    if total_read == 0:
+        return 0
+    return newlines if last_byte == b"\n" else (newlines + 1)
+
+
+def _is_python_comment_or_blank_line(source_text: str, line_no: int) -> bool:
+    """
+    Tokenize-based check returning True iff `line_no` in Python source contains
+    ONLY whitespace/comments and ZERO executable or string/literal tokens.
+    Never misfires on `*`, `--`, `//`, or `<!--` inside multiline Python strings.
+    """
+    _NON_EXEC_TOKS = {
+        tokenize.COMMENT,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENDMARKER,
+        tokenize.ENCODING,
+    }
+    saw_line = False
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source_text).readline):
+            start_ln = tok.start[0]
+            end_ln = tok.end[0]
+            if end_ln < line_no:
+                continue
+            if start_ln > line_no:
+                break
+            saw_line = True
+            if tok.type not in _NON_EXEC_TOKS:
+                return False
+    except (tokenize.TokenError, IndentationError):
+        return False
+    return saw_line
 
 
 def _stmt_contains_line(stmt: ast.AST, line_no: int) -> bool:
@@ -1432,8 +1753,9 @@ def _stmt_contains_line(stmt: ast.AST, line_no: int) -> bool:
 def _line_in_python_dead_branch(lines: Sequence[str], line_no: int) -> bool:
     """
     Deterministic Python AST check returning True iff `line_no` lies inside a statically
-    unreachable dead branch (`if False:`, `while False:`, `if True: ... else: <line>`,
-    or code following an unconditional `return`/`raise`/`break`/`continue` in the same block).
+    unreachable dead branch (`if False:`, `if 0:`, `if TYPE_CHECKING:`, `if not True:`,
+    `while False:`, `if True: ... else: <line>`, or code following an unconditional
+    `return`/`raise`/`break`/`continue` in the same block).
     """
     if line_no < 1 or line_no > len(lines):
         return False
@@ -1542,11 +1864,62 @@ class ExplorablePathLeanGate:
 
     Evaluates every candidate vulnerability path through the exact decision kernel
     machine-checked in `formal/lean4/ExplorablePathAccuracyInvariants.lean`
-    (`RFCHunt.ExplorablePathLeanGate`), preserving zero-skip lossless accounting
-    (`dropped_count == 0`) and strict `general` vs `hackerone` scan profile isolation.
+    (`RFCHunt.ExplorablePathLeanGate`) — invoking the compiled native Lean 4 binary
+    `rfchunt-lean-oracle leangate-batch` when built (`lean4_compiled_binary`) and
+    falling back seamlessly to the verified 1-to-1 Python mirror (`python_mirror`)
+    when not built — while preserving zero-skip lossless accounting (`dropped_count == 0`)
+    and strict `general` vs `hackerone` scan profile isolation.
     """
 
     ORACLE_ID = "leangate_explorable_path"
+
+    @classmethod
+    def _evaluate_batch_with_compiled_lean_oracle(
+        cls,
+        extracted: Sequence[tuple[ExplorablePathInput, list[ExplorablePathStepKind]]],
+    ) -> tuple[str, bool, list[tuple[PathAccuracyVerdict, bool, bool, bool]] | None]:
+        """
+        Invokes compiled `rfchunt-lean-oracle leangate-batch` in a single subprocess
+        for all extracted items and cross-checks 1-to-1 parity with the Python mirror.
+        Returns `(backend, parity_verified, results_or_None)`.
+        """
+        if not extracted:
+            return "python_mirror", True, None
+        try:
+            from engine.lean_formal_verifier import (
+                LeanCompiledOracle,
+                find_lean_oracle_binary,
+            )
+
+            lean_dir = Path(__file__).resolve().parent.parent / "formal" / "lean4"
+            binary = find_lean_oracle_binary(lean_dir)
+            if binary is None:
+                return "python_mirror", True, None
+
+            reqs: list[tuple[str, Any]] = []
+            for inp, steps in extracted:
+                reqs.append(("gate", inp.to_dict()))
+                reqs.append(("path", [s.value for s in steps]))
+
+            oracle = LeanCompiledOracle(binary, timeout_sec=10.0)
+            raw_out = oracle.evaluate_explorable_path_batch(reqs)
+            out: list[tuple[PathAccuracyVerdict, bool, bool, bool]] = []
+            parity_ok = True
+            for idx, (inp, steps) in enumerate(extracted):
+                verdict_s, lean_acc, lean_bty = raw_out[2 * idx]
+                lean_expl = bool(raw_out[2 * idx + 1])
+                verdict_enum = PathAccuracyVerdict(verdict_s)
+                py_v = evaluate_explorable_path_gate(inp)
+                py_acc = is_verified_accurate(py_v)
+                py_bty = explorable_path_bounty_permitted(inp)
+                py_expl = is_path_structurally_explorable(steps)
+                if (verdict_enum, lean_acc, lean_bty, lean_expl) != (py_v, py_acc, py_bty, py_expl):
+                    parity_ok = False
+                out.append((verdict_enum, bool(lean_acc), bool(lean_bty), lean_expl))
+            return "lean4_compiled_binary", parity_ok, out
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            logger.debug("Compiled rfchunt-lean-oracle leangate-batch fallback to python_mirror: %s", exc)
+            return "python_mirror", True, None
 
     @classmethod
     def extract_input(
@@ -1574,11 +1947,10 @@ class ExplorablePathLeanGate:
             if req_ep and any(tok in req_ep for tok in FORBIDDEN_CYBERSTRIKE_PATH_TOKENS):
                 is_forbidden = True
 
-        # 2. Grounding: file existence & line bounds on disk
+        # 2. Grounding: exact streaming line count & Python AST/tokenize dead-branch inspection
         is_non_source, resolved_file, line_no = _resolve_leangate_source_file(f_dict, repo_root)
         file_exists = True
         line_in_bounds = True
-        file_lines: list[str] = []
         ast_dead_branch = False
 
         if not is_non_source:
@@ -1588,18 +1960,19 @@ class ExplorablePathLeanGate:
             else:
                 file_exists = True
                 try:
-                    raw_text = resolved_file.read_bytes()[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
-                    file_lines = raw_text.splitlines()
-                    line_in_bounds = bool(file_lines and 1 <= line_no <= len(file_lines))
+                    file_size = resolved_file.stat().st_size
+                    total_lines = _count_file_lines_streaming(resolved_file)
+                    line_in_bounds = bool(total_lines > 0 and 1 <= line_no <= total_lines)
                     if (
                         line_in_bounds
                         and resolved_file.suffix.lower() in (".py", ".pyw")
-                        and (
-                            _COMMENT_LINE_LG_RE.match(file_lines[line_no - 1])
-                            or _line_in_python_dead_branch(file_lines, line_no)
-                        )
+                        and file_size <= MAX_AST_FILE_BYTES
                     ):
-                        ast_dead_branch = True
+                        full_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+                        if _is_python_comment_or_blank_line(full_text, line_no) or _line_in_python_dead_branch(
+                            full_text.splitlines(), line_no
+                        ):
+                            ast_dead_branch = True
                 except OSError:
                     line_in_bounds = line_no >= 1
 
@@ -1615,9 +1988,27 @@ class ExplorablePathLeanGate:
             line_in_bounds = False
 
         # 3. Structural path steps & mitigation signals
-        explicit_steps = _parse_path_steps(
-            f_dict.get("explorable_path_steps") or f_dict.get("path_steps")
+        ep_status = str(f_dict.get("epistemic_status") or existing_j.get("epistemic_status") or "").strip().upper()
+        upstream_refuted = bool(
+            ep_status == EpistemicStatus.REFUTED.value
+            or f_dict.get("refuted") is True
+            or str(f_dict.get("evidence_lane") or "").strip().upper() == "REFUTED"
         )
+
+        raw_steps_val = (
+            f_dict.get("explorable_path_steps")
+            if "explorable_path_steps" in f_dict and f_dict.get("explorable_path_steps") is not None
+            else (
+                f_dict.get("path_steps")
+                if "path_steps" in f_dict and f_dict.get("path_steps") is not None
+                else None
+            )
+        )
+        has_explicit_steps_key = raw_steps_val is not None
+        explicit_steps, unknown_step_tokens = (
+            _parse_path_steps_strict(raw_steps_val) if has_explicit_steps_key else ([], [])
+        )
+
         has_dead_branch = bool(f_dict.get("has_dead_branch") is True) or ast_dead_branch or (
             "executable_code_at_line" in failed_checks
         )
@@ -1635,21 +2026,32 @@ class ExplorablePathLeanGate:
         if "sink_present" in failed_checks:
             reaches_sink = False
 
-        if explicit_steps:
-            trace_final = eval_path_from(PathTraceState(), explicit_steps)
-            if ExplorablePathStepKind.DEAD_BRANCH in explicit_steps or trace_final.dead_seen:
-                has_dead_branch = True
-            has_untrusted_entry = ExplorablePathStepKind.UNTRUSTED_ENTRY in explicit_steps
-            reaches_sink = is_path_structurally_explorable(explicit_steps)
-            if has_untrusted_entry and (ExplorablePathStepKind.SINK_CALL in explicit_steps) and not reaches_sink and not has_dead_branch:
-                # Identify whether sanitizer or auth guard broke taint prior to sink
-                if ExplorablePathStepKind.AUTH_GUARD in explicit_steps:
-                    has_dom_auth = True
-                if ExplorablePathStepKind.SANITIZER in explicit_steps:
-                    has_dom_sanitizer = True
+        if has_explicit_steps_key:
+            # Fail-closed when explicit steps were supplied (even if empty [] or containing invalid tokens)
+            if unknown_step_tokens or not explicit_steps:
+                has_untrusted_entry = ExplorablePathStepKind.UNTRUSTED_ENTRY in explicit_steps
+                reaches_sink = False
+            else:
+                trace_final = eval_path_from(PathTraceState(), explicit_steps)
+                if ExplorablePathStepKind.DEAD_BRANCH in explicit_steps or trace_final.dead_seen:
+                    has_dead_branch = True
+                has_untrusted_entry = ExplorablePathStepKind.UNTRUSTED_ENTRY in explicit_steps
+                reaches_sink = is_path_structurally_explorable(explicit_steps)
+                if (
+                    has_untrusted_entry
+                    and (ExplorablePathStepKind.SINK_CALL in explicit_steps)
+                    and not reaches_sink
+                    and not has_dead_branch
+                ):
+                    if ExplorablePathStepKind.AUTH_GUARD in explicit_steps:
+                        has_dom_auth = True
+                    if ExplorablePathStepKind.SANITIZER in explicit_steps:
+                        has_dom_sanitizer = True
             steps_used = list(explicit_steps)
         else:
             # Synthesize faithful canonical step list from observed grounding/mitigation facts
+            if upstream_refuted:
+                reaches_sink = False
             steps_used = []
             if has_untrusted_entry:
                 steps_used.append(ExplorablePathStepKind.UNTRUSTED_ENTRY)
@@ -1661,6 +2063,10 @@ class ExplorablePathLeanGate:
                 steps_used.append(ExplorablePathStepKind.DEAD_BRANCH)
             if reaches_sink:
                 steps_used.append(ExplorablePathStepKind.SINK_CALL)
+
+        # Preserve epistemic monotonicity: an upstream REFUTED finding can NEVER be certified accurate
+        if upstream_refuted:
+            reaches_sink = False
 
         # 4. Oracles, PoE level, Runtime PoE, Static Invariant Witness, Missing Obligations
         #    CRITICAL: Exclude LeanGate itself from prior independent oracles so LeanGate
@@ -1679,16 +2085,15 @@ class ExplorablePathLeanGate:
         except (TypeError, ValueError):
             poe_level = 0
 
-        ep_status = str(f_dict.get("epistemic_status") or existing_j.get("epistemic_status") or "").strip().upper()
         flaky = has_flaky_reproduction(f_dict)
 
-        runtime_poe_executed = bool(
+        runtime_poe_executed = (not upstream_refuted) and bool(
             f_dict.get("runtime_poe_executed") is True
             or f_dict.get("runtime_poe_verified") is True
             or ep_status == EpistemicStatus.PROVEN_RUNTIME.value
             or (poe_level >= 3 and bool(f_dict.get("reproduced") is True or f_dict.get("verified") is True))
         )
-        runtime_poe_passed = (not flaky) and bool(
+        runtime_poe_passed = (not upstream_refuted) and (not flaky) and bool(
             runtime_poe_executed
             and (
                 f_dict.get("runtime_poe_passed") is True
@@ -1697,7 +2102,7 @@ class ExplorablePathLeanGate:
                 or (poe_level >= 3 and bool(f_dict.get("verified") is True or f_dict.get("reproduced") is True))
             )
         )
-        static_witness = bool(
+        static_witness = (not upstream_refuted) and bool(
             len(prior_indep) > 0
             and (
                 ep_status == EpistemicStatus.PROVEN_STATIC_INVARIANT.value
@@ -1778,6 +2183,8 @@ class ExplorablePathLeanGate:
             "resolved_file": str(resolved_file) if resolved_file else None,
             "line_number": line_no,
             "ast_dead_branch_detected": ast_dead_branch,
+            "upstream_refuted": upstream_refuted,
+            "unknown_step_tokens": unknown_step_tokens,
             "prior_independent_oracles": prior_indep,
             "correlated_oracles": raw_corr,
             "effective_missing_obligations": effective_missing,
@@ -1814,31 +2221,22 @@ class ExplorablePathLeanGate:
         return ["filtered_accurate_paths_all_grounded"]
 
     @classmethod
-    def evaluate_finding(
+    def _attach_verdict_to_item(
         cls,
-        finding: dict[str, Any],
+        item: dict[str, Any],
         *,
-        repo_root: str | Path | None = None,
-        scan_profile: str = "general",
-        target_synced_to_latest: bool = True,
+        inp: ExplorablePathInput,
+        steps: list[ExplorablePathStepKind],
+        diag: dict[str, Any],
+        verdict: PathAccuracyVerdict,
+        verified_acc: bool,
+        bounty_ok: bool,
+        structurally_explorable: bool,
+        scan_profile: str,
+        lean_oracle_backend: str,
+        lean_oracle_parity_verified: bool,
     ) -> dict[str, Any]:
-        """
-        Losslessly evaluates one finding with LeanGate and attaches machine-checked
-        `leangate_path_accuracy` metadata without ever dropping findings or demoting
-        `general`-profile severities.
-        """
-        item = dict(finding)
-        inp, steps, diag = cls.extract_input(
-            item,
-            repo_root=repo_root,
-            target_synced_to_latest=target_synced_to_latest,
-        )
-        verdict = evaluate_explorable_path_gate(inp)
-        verified_acc = is_verified_accurate(verdict)
-        bounty_ok = explorable_path_bounty_permitted(inp)
-        structurally_explorable = is_path_structurally_explorable(steps)
         cited_theorems = cls._cited_theorems_for_verdict(verdict, inp)
-
         rationale_map = {
             PathAccuracyVerdict.VERIFIED_RUNTIME_ACCURATE: (
                 "LeanGate certified runtime-accurate explorable path: repo-grounded, reachable, "
@@ -1873,6 +2271,8 @@ class ExplorablePathLeanGate:
             "input": inp.to_dict(),
             "lean_module": LEANGATE_LEAN_MODULE,
             "lean_namespace": LEANGATE_LEAN_NAMESPACE,
+            "lean_oracle_backend": lean_oracle_backend,
+            "lean_oracle_parity_verified": lean_oracle_parity_verified,
             "cited_theorems": cited_theorems,
             "scan_profile": str(scan_profile or "general"),
             "rationale": rationale_map[verdict],
@@ -1914,6 +2314,49 @@ class ExplorablePathLeanGate:
         return item
 
     @classmethod
+    def evaluate_finding(
+        cls,
+        finding: dict[str, Any],
+        *,
+        repo_root: str | Path | None = None,
+        scan_profile: str = "general",
+        target_synced_to_latest: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Losslessly evaluates one finding with LeanGate and attaches machine-checked
+        `leangate_path_accuracy` metadata without ever dropping findings or demoting
+        `general`-profile severities.
+        """
+        item = dict(finding)
+        inp, steps, diag = cls.extract_input(
+            item,
+            repo_root=repo_root,
+            target_synced_to_latest=target_synced_to_latest,
+        )
+        backend, parity_ok, lean_res = cls._evaluate_batch_with_compiled_lean_oracle([(inp, steps)])
+        if lean_res is not None:
+            verdict, verified_acc, bounty_ok, structurally_explorable = lean_res[0]
+        else:
+            verdict = evaluate_explorable_path_gate(inp)
+            verified_acc = is_verified_accurate(verdict)
+            bounty_ok = explorable_path_bounty_permitted(inp)
+            structurally_explorable = is_path_structurally_explorable(steps)
+
+        return cls._attach_verdict_to_item(
+            item,
+            inp=inp,
+            steps=steps,
+            diag=diag,
+            verdict=verdict,
+            verified_acc=verified_acc,
+            bounty_ok=bounty_ok,
+            structurally_explorable=structurally_explorable,
+            scan_profile=scan_profile,
+            lean_oracle_backend=backend,
+            lean_oracle_parity_verified=parity_ok,
+        )
+
+    @classmethod
     def apply_to_findings(
         cls,
         findings: Sequence[dict[str, Any]],
@@ -1923,20 +2366,51 @@ class ExplorablePathLeanGate:
         target_synced_to_latest: bool = True,
     ) -> dict[str, Any]:
         """
-        Losslessly evaluates every finding via LeanGate (`dropped_count == 0`).
+        Losslessly evaluates every finding via LeanGate (`dropped_count == 0`),
+        executing the compiled native Lean 4 binary (`rfchunt-lean-oracle leangate-batch`)
+        in a single process call when available and verifying 1-to-1 parity with Python.
         Returns `{"findings": evaluated, "summary": {...}}`.
         """
+        prepared: list[tuple[dict[str, Any], ExplorablePathInput, list[ExplorablePathStepKind], dict[str, Any]]] = []
+        for f in findings:
+            item = dict(f)
+            inp, steps, diag = cls.extract_input(
+                item,
+                repo_root=repo_root,
+                target_synced_to_latest=target_synced_to_latest,
+            )
+            prepared.append((item, inp, steps, diag))
+
+        backend, parity_ok, lean_batch = cls._evaluate_batch_with_compiled_lean_oracle(
+            [(inp, steps) for _, inp, steps, _ in prepared]
+        )
+
         evaluated: list[dict[str, Any]] = []
         verdict_counts: dict[str, int] = {v.value: 0 for v in PathAccuracyVerdict}
         verified_accurate_count = 0
         bounty_permitted_count = 0
 
-        for f in findings:
-            enriched = cls.evaluate_finding(
-                f,
-                repo_root=repo_root,
+        for idx, (item, inp, steps, diag) in enumerate(prepared):
+            if lean_batch is not None:
+                verdict, verified_acc, bounty_ok, structurally_explorable = lean_batch[idx]
+            else:
+                verdict = evaluate_explorable_path_gate(inp)
+                verified_acc = is_verified_accurate(verdict)
+                bounty_ok = explorable_path_bounty_permitted(inp)
+                structurally_explorable = is_path_structurally_explorable(steps)
+
+            enriched = cls._attach_verdict_to_item(
+                item,
+                inp=inp,
+                steps=steps,
+                diag=diag,
+                verdict=verdict,
+                verified_acc=verified_acc,
+                bounty_ok=bounty_ok,
+                structurally_explorable=structurally_explorable,
                 scan_profile=scan_profile,
-                target_synced_to_latest=target_synced_to_latest,
+                lean_oracle_backend=backend,
+                lean_oracle_parity_verified=parity_ok,
             )
             evaluated.append(enriched)
             lg = enriched.get("leangate_path_accuracy") or {}
@@ -1955,6 +2429,8 @@ class ExplorablePathLeanGate:
                 "enabled": True,
                 "lean_module": LEANGATE_LEAN_MODULE,
                 "lean_namespace": LEANGATE_LEAN_NAMESPACE,
+                "lean_oracle_backend": backend,
+                "lean_oracle_parity_verified": parity_ok,
                 "proven_theorems": list(LEANGATE_PROVEN_THEOREMS),
                 "scan_profile": str(scan_profile or "general"),
                 "total_evaluated": total,

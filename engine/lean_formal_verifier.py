@@ -840,14 +840,20 @@ class LeanCompiledOracle:
         self.binary_path = Path(binary_path).resolve()
         self.timeout_sec = timeout_sec
 
-    def _run(self, *args: str) -> str:
+    def _run(self, *args: str, stdin_text: Optional[str] = None) -> str:
+        run_kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": self.timeout_sec,
+        }
+        if stdin_text is not None:
+            run_kwargs["stdin"] = None
+            run_kwargs["input"] = stdin_text
         proc = silent_subprocess_run(
             [str(self.binary_path), *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.timeout_sec,
+            **run_kwargs,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"rfchunt-lean-oracle failed (rc={proc.returncode}): {proc.stderr.strip()}")
@@ -911,6 +917,129 @@ class LeanCompiledOracle:
         )
         anom_s, unpatched, patched = out.split("|", 2)
         return (anom_s == "true", unpatched, patched)
+
+    @classmethod
+    def _format_leangate_fields(
+        cls,
+        *,
+        is_forbidden_offensive_path: bool,
+        file_exists_in_repo: bool,
+        line_in_bounds: bool,
+        has_untrusted_entry: bool,
+        reaches_sink: bool,
+        has_dominating_sanitizer: bool,
+        has_dominating_auth_guard: bool,
+        has_dead_branch: bool,
+        independent_oracles: int,
+        correlated_llm_oracles: int,
+        poe_level: int,
+        runtime_poe_executed: bool,
+        runtime_poe_passed: bool,
+        static_invariant_witness: bool,
+        missing_obligations: int,
+        target_synced_to_latest: bool,
+    ) -> List[str]:
+        return [
+            cls._b(is_forbidden_offensive_path),
+            cls._b(file_exists_in_repo),
+            cls._b(line_in_bounds),
+            cls._b(has_untrusted_entry),
+            cls._b(reaches_sink),
+            cls._b(has_dominating_sanitizer),
+            cls._b(has_dominating_auth_guard),
+            cls._b(has_dead_branch),
+            str(max(0, int(independent_oracles))),
+            str(max(0, int(correlated_llm_oracles))),
+            str(max(0, int(poe_level))),
+            cls._b(runtime_poe_executed),
+            cls._b(runtime_poe_passed),
+            cls._b(static_invariant_witness),
+            str(max(0, int(missing_obligations))),
+            cls._b(target_synced_to_latest),
+        ]
+
+    def is_path_structurally_explorable(self, steps: Sequence[str]) -> bool:
+        steps_csv = ",".join(str(s) for s in steps) if steps else "none"
+        return self._run("leangate-path", steps_csv) == "true"
+
+    def evaluate_explorable_path_gate(
+        self,
+        *,
+        is_forbidden_offensive_path: bool,
+        file_exists_in_repo: bool,
+        line_in_bounds: bool,
+        has_untrusted_entry: bool,
+        reaches_sink: bool,
+        has_dominating_sanitizer: bool,
+        has_dominating_auth_guard: bool,
+        has_dead_branch: bool,
+        independent_oracles: int,
+        correlated_llm_oracles: int,
+        poe_level: int,
+        runtime_poe_executed: bool,
+        runtime_poe_passed: bool,
+        static_invariant_witness: bool,
+        missing_obligations: int,
+        target_synced_to_latest: bool,
+    ) -> Tuple[str, bool, bool]:
+        fields = self._format_leangate_fields(
+            is_forbidden_offensive_path=is_forbidden_offensive_path,
+            file_exists_in_repo=file_exists_in_repo,
+            line_in_bounds=line_in_bounds,
+            has_untrusted_entry=has_untrusted_entry,
+            reaches_sink=reaches_sink,
+            has_dominating_sanitizer=has_dominating_sanitizer,
+            has_dominating_auth_guard=has_dominating_auth_guard,
+            has_dead_branch=has_dead_branch,
+            independent_oracles=independent_oracles,
+            correlated_llm_oracles=correlated_llm_oracles,
+            poe_level=poe_level,
+            runtime_poe_executed=runtime_poe_executed,
+            runtime_poe_passed=runtime_poe_passed,
+            static_invariant_witness=static_invariant_witness,
+            missing_obligations=missing_obligations,
+            target_synced_to_latest=target_synced_to_latest,
+        )
+        out = self._run("leangate", *fields)
+        verdict_s, acc_s, bty_s = out.split("|", 2)
+        return (verdict_s, acc_s == "true", bty_s == "true")
+
+    def evaluate_explorable_path_batch(
+        self,
+        records: Sequence[Tuple[str, Any]],
+    ) -> List[Any]:
+        """
+        Evaluates a batch of LeanGate records in ONE native `rfchunt-lean-oracle leangate-batch`
+        invocation. Each entry is `("path", steps_seq)` -> `bool`, or `("gate", kwargs_dict)`
+        -> `(verdict_str, verified_accurate_bool, bounty_permitted_bool)`.
+        """
+        if not records:
+            return []
+        req_lines: List[str] = []
+        for kind, payload in records:
+            if kind == "path":
+                steps_csv = ",".join(str(s) for s in payload) if payload else "none"
+                req_lines.append(f"path|{steps_csv}")
+            elif kind == "gate":
+                fields = self._format_leangate_fields(**payload)
+                req_lines.append("gate|" + ",".join(fields))
+            else:
+                raise ValueError(f"Unsupported leangate-batch record kind: {kind!r}")
+        raw_out = self._run("leangate-batch", stdin_text="\n".join(req_lines) + "\n")
+        out_lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+        if len(out_lines) != len(records):
+            raise RuntimeError(
+                f"rfchunt-lean-oracle leangate-batch output count mismatch: "
+                f"expected {len(records)}, got {len(out_lines)}"
+            )
+        parsed: List[Any] = []
+        for (kind, _payload), line in zip(records, out_lines, strict=True):
+            if kind == "path":
+                parsed.append(line == "true")
+            else:
+                verdict_s, acc_s, bty_s = line.split("|", 2)
+                parsed.append((verdict_s, acc_s == "true", bty_s == "true"))
+        return parsed
 
 
 def evaluate_policy_verified(
@@ -1044,6 +1173,116 @@ def run_differential_parity_check(
                         )
                         if lean_pe != py_pe:
                             divergences.append(f"pe({vp},{clr},{eb},{umci},{sig}): lean={lean_pe} != py={py_pe}")
+
+    # 5. ExplorablePathAccuracyInvariants (LeanGate) exhaustive path + gate batch differential check
+    from engine.cyberstrike_ai_bridge import (
+        ExplorablePathInput,
+        ExplorablePathStepKind,
+        evaluate_explorable_path_gate,
+        explorable_path_bounty_permitted,
+        is_path_structurally_explorable,
+        is_verified_accurate,
+    )
+
+    step_sequences = [
+        [],
+        [ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.PASSTHROUGH, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SANITIZER, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.AUTH_GUARD, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.DEAD_BRANCH, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SINK_CALL, ExplorablePathStepKind.DEAD_BRANCH],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SANITIZER, ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.AUTH_GUARD, ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SINK_CALL],
+        [ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SINK_CALL, ExplorablePathStepKind.SANITIZER],
+        [ExplorablePathStepKind.SINK_CALL, ExplorablePathStepKind.UNTRUSTED_ENTRY],
+        [ExplorablePathStepKind.DEAD_BRANCH, ExplorablePathStepKind.UNTRUSTED_ENTRY, ExplorablePathStepKind.SINK_CALL],
+    ]
+    batch_reqs: List[Tuple[str, Any]] = []
+    py_expected: List[Any] = []
+    case_labels: List[str] = []
+
+    for seq in step_sequences:
+        batch_reqs.append(("path", [s.value for s in seq]))
+        py_expected.append(is_path_structurally_explorable(seq))
+        case_labels.append(f"leangate-path({[s.value for s in seq]})")
+
+    gate_matrix: List[ExplorablePathInput] = []
+    # Cover every priority gate, boundary value, and combination deterministically
+    for forb in (False, True):
+        for f_ex in (False, True):
+            for l_in in (False, True):
+                gate_matrix.append(
+                    ExplorablePathInput(
+                        is_forbidden_offensive_path=forb,
+                        file_exists_in_repo=f_ex,
+                        line_in_bounds=l_in,
+                        has_untrusted_entry=True,
+                        reaches_sink=True,
+                        independent_oracles=1,
+                        poe_level=3,
+                        runtime_poe_executed=True,
+                        runtime_poe_passed=True,
+                        static_invariant_witness=True,
+                    )
+                )
+    for san in (False, True):
+        for auth in (False, True):
+            for dead in (False, True):
+                for entry in (False, True):
+                    for sink in (False, True):
+                        gate_matrix.append(
+                            ExplorablePathInput(
+                                file_exists_in_repo=True,
+                                line_in_bounds=True,
+                                has_untrusted_entry=entry,
+                                reaches_sink=sink,
+                                has_dominating_sanitizer=san,
+                                has_dominating_auth_guard=auth,
+                                has_dead_branch=dead,
+                                independent_oracles=1,
+                                poe_level=3,
+                                runtime_poe_executed=True,
+                                runtime_poe_passed=True,
+                                static_invariant_witness=True,
+                            )
+                        )
+    for indep in (0, 1, 2):
+        for corr in (0, 5):
+            for miss in (0, 1):
+                for poe in (0, 2, 3, 4):
+                    for rt_ok in (False, True):
+                        for st_w in (False, True):
+                            for synced in (False, True):
+                                gate_matrix.append(
+                                    ExplorablePathInput(
+                                        file_exists_in_repo=True,
+                                        line_in_bounds=True,
+                                        has_untrusted_entry=True,
+                                        reaches_sink=True,
+                                        independent_oracles=indep,
+                                        correlated_llm_oracles=corr,
+                                        poe_level=poe,
+                                        runtime_poe_executed=rt_ok,
+                                        runtime_poe_passed=rt_ok,
+                                        static_invariant_witness=st_w,
+                                        missing_obligations=miss,
+                                        target_synced_to_latest=synced,
+                                    )
+                                )
+    for gi in gate_matrix:
+        batch_reqs.append(("gate", gi.to_dict()))
+        py_v = evaluate_explorable_path_gate(gi)
+        py_expected.append((py_v.value, is_verified_accurate(py_v), explorable_path_bounty_permitted(gi)))
+        case_labels.append(f"leangate({gi})")
+
+    lean_batch_out = oracle.evaluate_explorable_path_batch(batch_reqs)
+    for label, lean_res_i, py_res_i in zip(case_labels, lean_batch_out, py_expected, strict=True):
+        cases += 1
+        if lean_res_i != py_res_i:
+            divergences.append(f"{label}: lean={lean_res_i} != py={py_res_i}")
 
     return {
         "status": "passed" if not divergences else "diverged",

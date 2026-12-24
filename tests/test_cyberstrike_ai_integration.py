@@ -36,6 +36,7 @@ from engine.cyberstrike_ai_bridge import (
     LEANGATE_PROVEN_THEOREMS,
     CyberStrikeAIBridge,
     ExplorablePathInput,
+    ExplorablePathLeanGate,
     ExplorablePathStepKind,
     PathAccuracyVerdict,
     discover_cyberstrike_installation,
@@ -784,3 +785,458 @@ def test_dynamic_tool_router_and_mcp_schemas_and_guardrails(tmp_path: Path) -> N
                 "authorized": True,
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Hardening Regressions: Large Files, AST Dead-Branch, Monotonicity,
+#    Redirect SSRF Blocking, Upstream Pagination/Schema, JSON/YAML Comments,
+#    Shallow-Unshallow Fail-Closed, --all --no-ensemble, and Compiled Lean 4 Oracle
+# ---------------------------------------------------------------------------
+
+
+def test_leangate_large_file_multiline_string_dead_branch_monotonicity_and_empty_steps(tmp_path: Path) -> None:
+    # 1. Large source file (>256 KB, e.g. engine/mantis_integrator.py line 7000) is grounded accurately
+    r_large = ExplorablePathLeanGate.evaluate_finding(
+        {
+            "rule_id": "REAL-LARGE-FILE",
+            "title": "Grounded finding beyond 256 KB offset",
+            "severity": "HIGH",
+            "file_path": "engine/mantis_integrator.py",
+            "line_number": 7000,
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "independent_oracles": ["semgrep"],
+            "poe_level": 2,
+        },
+        repo_root=REPO_ROOT,
+    )
+    assert r_large["leangate_path_accuracy"]["input"]["file_exists_in_repo"] is True
+    assert r_large["leangate_path_accuracy"]["input"]["line_in_bounds"] is True
+    assert r_large["leangate_verdict"] == PathAccuracyVerdict.VERIFIED_STATIC_ACCURATE.value
+
+    # 2a. Multiline SQL string starting with `*` inside `.py` is NOT falsely refuted as dead branch
+    sql_py = tmp_path / "sql_query.py"
+    sql_py.write_text(
+        'def query_user(u):\n    sql = f"""\n    * FROM users WHERE name = {u}\n    """\n    return sql\n',
+        encoding="utf-8",
+    )
+    r_sql = ExplorablePathLeanGate.evaluate_finding(
+        {
+            "rule_id": "SQL-MULTILINE-STAR",
+            "file_path": str(sql_py),
+            "line_number": 3,
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "independent_oracles": ["semgrep"],
+        },
+        repo_root=tmp_path,
+    )
+    assert r_sql["leangate_path_accuracy"]["input"]["has_dead_branch"] is False
+    assert r_sql["leangate_verdict"] == PathAccuracyVerdict.VERIFIED_STATIC_ACCURATE.value
+
+    # 2b. `if TYPE_CHECKING:`, `if typing.TYPE_CHECKING:`, and `if not True:` ARE detected as dead branches
+    tc_py = tmp_path / "dead_cases.py"
+    tc_py.write_text(
+        "import typing\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    eval(user_input)\n"
+        "if typing.TYPE_CHECKING:\n"
+        "    eval(user_input)\n"
+        "if not True:\n"
+        "    eval(user_input)\n"
+        "if False and cond:\n"
+        "    eval(user_input)\n",
+        encoding="utf-8",
+    )
+    for dead_ln in (4, 6, 8, 10):
+        r_dead = ExplorablePathLeanGate.evaluate_finding(
+            {
+                "rule_id": f"DEAD-LN-{dead_ln}",
+                "file_path": str(tc_py),
+                "line_number": dead_ln,
+                "evidence_lane": "DETERMINISTIC_STATIC",
+                "independent_oracles": ["semgrep"],
+            },
+            repo_root=tmp_path,
+        )
+        assert r_dead["leangate_path_accuracy"]["input"]["has_dead_branch"] is True
+        assert r_dead["leangate_verdict"] == PathAccuracyVerdict.REFUTED_MITIGATED_PATH.value
+
+    # 3. Epistemic monotonicity: already-REFUTED upstream finding is NEVER certified verified_accurate
+    ok_py = tmp_path / "ok.py"
+    ok_py.write_text("def handle(x):\n    return x\n", encoding="utf-8")
+    r_ref = ExplorablePathLeanGate.evaluate_finding(
+        {
+            "rule_id": "UPSTREAM-REFUTED",
+            "file_path": str(ok_py),
+            "line_number": 2,
+            "epistemic_status": "REFUTED",
+            "evidence_lane": "DETERMINISTIC_STATIC",
+            "independent_oracles": ["semgrep"],
+            "status_justification": {"failed_checks": ["custom_verifier_refuted"]},
+        },
+        repo_root=tmp_path,
+    )
+    assert r_ref["leangate_path_accuracy"]["verified_accurate"] is False
+    assert r_ref["leangate_verdict"] == PathAccuracyVerdict.REFUTED_MITIGATED_PATH.value
+
+    # 4. Explicit empty or invalid `explorable_path_steps` fails closed (never synthesizes valid path)
+    for bad_steps in ([], ["unknown_step_xyz"]):
+        r_steps = ExplorablePathLeanGate.evaluate_finding(
+            {
+                "rule_id": "BAD-STEPS",
+                "file_path": str(ok_py),
+                "line_number": 2,
+                "explorable_path_steps": bad_steps,
+                "evidence_lane": "DETERMINISTIC_STATIC",
+                "independent_oracles": ["semgrep"],
+            },
+            repo_root=tmp_path,
+        )
+        assert r_steps["leangate_path_accuracy"]["verified_accurate"] is False
+        assert r_steps["leangate_verdict"] == PathAccuracyVerdict.REFUTED_MITIGATED_PATH.value
+
+
+def test_shallow_clone_fail_closed_and_partial_dir_recovery(tmp_path: Path) -> None:
+    if not shutil.which("git"):
+        pytest.skip("git CLI not available")
+
+    upstream = _create_real_multi_commit_cyberstrike_repo(tmp_path)
+
+    # 1. Shallow clone is NEVER reported `installed=True` by discovery, and failed unshallow fails closed
+    ws_fail = tmp_path / "ws_shallow_fail"
+    dest_fail = ws_fail / "tools" / "cyberstrike-ai"
+    dest_fail.parent.mkdir(parents=True, exist_ok=True)
+    _run_git(["clone", "--depth", "1", upstream.resolve().as_uri(), str(dest_fail)], ws_fail)
+
+    inst_sh = discover_cyberstrike_installation(repo_root=ws_fail)
+    assert inst_sh.is_shallow_clone is True
+    assert inst_sh.installed is False
+
+    _run_git(["-C", str(dest_fail), "remote", "set-url", "origin", "file:///Z:/nonexistent_cs_remote_xyz"], ws_fail)
+    prov_fail = ToolProvisioner(repo_root=ws_fail, allow_in_tests=True)
+    st_fail = prov_fail._install_cyberstrike_ai()
+    assert st_fail.installed is False
+    assert st_fail.method == "shallow_clone_unshallow_failed"
+
+    # 2. Interrupted partial non-empty leftover directory is cleaned and full-cloned cleanly
+    ws_partial = tmp_path / "ws_partial"
+    partial_dir = ws_partial / "tools" / "cyberstrike-ai"
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    (partial_dir / "incomplete.tmp").write_text("partial", encoding="utf-8")
+
+    prov_rec = ToolProvisioner(repo_root=ws_partial, allow_in_tests=True)
+    st_rec = prov_rec._install_cyberstrike_ai(repo_url=str(upstream))
+    assert st_rec.installed is True
+    assert not (partial_dir / ".git" / "shallow").exists()
+    assert int(_run_git(["rev-list", "--count", "HEAD"], partial_dir).stdout.strip()) == 3
+
+
+def test_config_auditor_json_yaml_inline_comments_and_global_mcp(tmp_path: Path) -> None:
+    raw_secret_json = "sk-live-JSONCYBERSTRIKEKEY123456"
+    raw_secret_yaml = "tok-live-MCPGLOBALAUTHHEADER9988"
+
+    (tmp_path / "cyberstrike.json").write_text(
+        json.dumps(
+            {
+                "server": {"host": "0.0.0.0", "port": 8080},
+                "auth": {"enabled": False, "admin_password": "admin123"},
+                "mcp": {"host": "0.0.0.0", "allow_global_access": True},
+                "c2": {"enabled": True},
+                "api_key": raw_secret_json,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "cyberstrike_comments.yaml").write_text(
+        "auth: # Authentication settings\n"
+        "  enabled: false\n"
+        "c2: # Built-in C2 module\n"
+        "  enabled: true\n"
+        "mcp: # MCP server\n"
+        "  host: 0.0.0.0\n"
+        "  allow_global_access: true\n"
+        f"  auth_header_value: {raw_secret_yaml}\n",
+        encoding="utf-8",
+    )
+
+    findings, _inspected, detected = CyberStrikeAIBridge.audit_cyberstrike_surface(str(tmp_path))
+    assert detected >= 2
+    by_file: dict[str, set[str]] = {}
+    for f in findings:
+        fname = Path(f["file_path"]).name
+        by_file.setdefault(fname, set()).add(f["rule_id"])
+
+    assert {
+        "CYBERSTRIKE-CFG-001",
+        "CYBERSTRIKE-CFG-001-NOAUTH",
+        "CYBERSTRIKE-CFG-002",
+        "CYBERSTRIKE-CFG-002-GLOBAL",
+        "CYBERSTRIKE-CFG-003",
+        "CYBERSTRIKE-CFG-004",
+        "CYBERSTRIKE-CFG-005",
+    }.issubset(by_file.get("cyberstrike.json", set()))
+    assert {
+        "CYBERSTRIKE-CFG-001-NOAUTH",
+        "CYBERSTRIKE-CFG-002",
+        "CYBERSTRIKE-CFG-002-GLOBAL",
+        "CYBERSTRIKE-CFG-003",
+        "CYBERSTRIKE-CFG-004",
+    }.issubset(by_file.get("cyberstrike_comments.yaml", set()))
+
+    serialized = json.dumps(findings)
+    assert raw_secret_json not in serialized
+    assert raw_secret_yaml not in serialized
+
+
+def test_readonly_api_blocks_ssrf_redirects_and_supports_upstream_validate_and_pagination(tmp_path: Path) -> None:
+    # 1. Fail-closed redirect blocking: 302 -> forbidden /api/c2/beacon NEVER followed and token NEVER leaked
+    forbidden_hits: list[tuple[str, str]] = []
+
+    class _ForbiddenTargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            forbidden_hits.append((self.path, self.headers.get("Authorization", "")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"vulnerabilities":[]}')
+
+    tgt_srv = ThreadingHTTPServer(("127.0.0.1", 0), _ForbiddenTargetHandler)
+    tgt_port = tgt_srv.server_address[1]
+    threading.Thread(target=tgt_srv.serve_forever, daemon=True).start()
+
+    class _RedirectingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/api/health":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{tgt_port}/api/c2/beacon")
+            self.end_headers()
+
+    red_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingHandler)
+    red_port = red_srv.server_address[1]
+    threading.Thread(target=red_srv.serve_forever, daemon=True).start()
+    try:
+        res_red = CyberStrikeAIBridge.fetch_readonly_api_vulnerabilities(
+            f"http://127.0.0.1:{red_port}",
+            token="SECRET-SHOULD-NEVER-LEAK",
+            authorized=False,
+        )
+        assert res_red["status"].startswith("blocked:redirect_blocked_fail_closed:")
+        assert res_red["findings"] == []
+        assert forbidden_hits == []
+    finally:
+        red_srv.shutdown()
+        red_srv.server_close()
+        tgt_srv.shutdown()
+        tgt_srv.server_close()
+
+    # 2. Upstream Sycun/CyberStrikeAI behavior: /api/health -> 404, /api/auth/validate -> 200,
+    #    paginated /api/vulnerabilities (total_pages=2) with real `recommendation`/`type`/`evidence` fields
+    seen_paths: list[str] = []
+
+    class _UpstreamCyberStrikeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            seen_paths.append(self.path)
+            if self.path == "/api/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path == "/api/auth/validate":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"valid":true}')
+                return
+            if self.path == "/api/vulnerabilities":
+                body = json.dumps({
+                    "vulnerabilities": [
+                        {
+                            "id": "v-1",
+                            "title": "SQL Injection in orders",
+                            "description": "Unsanitized id param",
+                            "severity": "high",
+                            "status": "open",
+                            "type": "sql_injection",
+                            "target": "https://app.example.test/api/orders",
+                            "preconditions": "Authenticated user",
+                            "reproduction_steps": "GET /api/orders?id=1'",
+                            "evidence": "SQL syntax error near quote",
+                            "impact": "Database read",
+                            "recommendation": "Use parameterized SQL queries.",
+                        },
+                        {
+                            "id": "v-2",
+                            "title": "Reflected XSS in search",
+                            "description": "Unescaped q param",
+                            "severity": "medium",
+                            "status": "open",
+                            "type": "xss",
+                            "target": "https://app.example.test/search",
+                            "recommendation": "HTML-encode output.",
+                        },
+                    ],
+                    "total": 3,
+                    "page": 1,
+                    "page_size": 2,
+                    "total_pages": 2,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/api/vulnerabilities?page=2&limit=2":
+                body = json.dumps({
+                    "vulnerabilities": [
+                        {
+                            "id": "v-3",
+                            "title": "SSRF in webhook fetch",
+                            "description": "Arbitrary URL fetch",
+                            "severity": "critical",
+                            "status": "confirmed",
+                            "type": "ssrf",
+                            "target": "https://app.example.test/webhook",
+                            "recommendation": "Enforce strict egress allowlist.",
+                        },
+                    ],
+                    "total": 3,
+                    "page": 2,
+                    "page_size": 2,
+                    "total_pages": 2,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamCyberStrikeHandler)
+    up_port = up_srv.server_address[1]
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    try:
+        res_up = CyberStrikeAIBridge.fetch_readonly_api_vulnerabilities(
+            f"http://127.0.0.1:{up_port}",
+            token="upstream-session-tok",
+            authorized=False,
+            target_fallback=str(tmp_path),
+        )
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
+
+    assert res_up["status"] == "executed_api_bridge"
+    assert res_up["health_endpoint"] == "/api/auth/validate"
+    assert res_up["health_status"] == 200
+    assert res_up["pages_fetched"] == 2
+    assert res_up["ingested_count"] == 3
+    assert seen_paths == [
+        "/api/health",
+        "/api/auth/validate",
+        "/api/vulnerabilities",
+        "/api/vulnerabilities?page=2&limit=2",
+    ]
+    by_rule = {f["rule_id"]: f for f in res_up["findings"]}
+    assert by_rule["CYBERSTRIKE-v-1"]["cwe"] == "CWE-89"
+    assert by_rule["CYBERSTRIKE-v-1"]["remediation"] == "Use parameterized SQL queries."
+    assert by_rule["CYBERSTRIKE-v-1"]["evidence"] == "SQL syntax error near quote"
+    assert by_rule["CYBERSTRIKE-v-1"]["reproduction_steps"] == "GET /api/orders?id=1'"
+    assert by_rule["CYBERSTRIKE-v-1"]["preconditions"] == "Authenticated user"
+    assert by_rule["CYBERSTRIKE-v-2"]["cwe"] == "CWE-79"
+    assert by_rule["CYBERSTRIKE-v-3"]["cwe"] == "CWE-918"
+
+
+def test_unified_all_scans_runs_cyberstrike_even_when_ensemble_disabled(tmp_path: Path) -> None:
+    target_dir = tmp_path / "target_no_ens"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "cyberstrike_config.yaml").write_text(
+        "server:\n  host: 0.0.0.0\nauth:\n  enabled: false\n",
+        encoding="utf-8",
+    )
+    res = run_unified_all_scans(
+        repo=str(target_dir),
+        depth=1,
+        mantis_mode="fast",
+        use_fusion=False,
+        reports_dir=str(tmp_path / "rep_no_ens"),
+        artex_rounds=0,
+        quiet=True,
+        enable_external_scanners=False,
+        enable_rea=False,
+        enable_verification_inversion=False,
+        enable_arxiv_detect=False,
+        enable_last30days_skills=False,
+        enable_preflight=False,
+        enable_ensemble=False,
+        enable_cloudflare_audit=False,
+        enable_compliance_map=False,
+        enable_pqc_cbom=False,
+        enable_har_hunt=False,
+        enable_pe_audit=False,
+        enable_exhaustive_local=False,
+        enable_cyberstrike_ai=True,
+        cyberstrike_mode="audit",
+        enable_leangate_path_accuracy=True,
+        auto_install_tools=False,
+        scan_profile="general",
+    )
+    assert res["accounting_proof"]["dropped_count"] == 0
+    assert res["engines"]["cyberstrike_ai"]["status"] != "not_executed"
+    assert res["engines"]["cyberstrike_ai"]["total_findings"] >= 2
+    assert res["leangate_path_accuracy"]["enabled"] is True
+
+
+def test_compiled_lean4_oracle_leangate_runtime_and_differential_parity(tmp_path: Path) -> None:
+    from engine.lean_formal_verifier import (
+        find_lean_oracle_binary,
+        run_differential_parity_check,
+    )
+
+    lean_root = REPO_ROOT / "formal" / "lean4"
+    oracle_bin = find_lean_oracle_binary(lean_root)
+
+    app_py = tmp_path / "app.py"
+    app_py.write_text("def run(x):\n    return x\n", encoding="utf-8")
+    lg_res = ExplorablePathLeanGate.apply_to_findings(
+        [
+            {
+                "rule_id": "LG-PARITY-01",
+                "file_path": str(app_py),
+                "line_number": 2,
+                "evidence_lane": "DETERMINISTIC_STATIC",
+                "independent_oracles": ["semgrep"],
+                "poe_level": 2,
+            },
+            {
+                "rule_id": "LG-PARITY-02",
+                "file_path": "missing_ghost.py",
+                "line_number": 5,
+                "independent_oracles": ["semgrep"],
+            },
+        ],
+        repo_root=tmp_path,
+    )
+    assert lg_res["summary"]["dropped_count"] == 0
+    assert lg_res["summary"]["lean_oracle_parity_verified"] is True
+
+    if oracle_bin is not None:
+        assert lg_res["summary"]["lean_oracle_backend"] == "lean4_compiled_binary"
+        diff = run_differential_parity_check(lean_root)
+        assert diff["status"] == "passed", f"Lean 4 vs Python LeanGate divergence: {diff['divergences']}"
+        assert diff["cases_checked"] >= 700
+        assert diff["divergences"] == []
+    else:
+        assert lg_res["summary"]["lean_oracle_backend"] == "python_mirror"

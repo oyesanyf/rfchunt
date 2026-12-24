@@ -3539,9 +3539,21 @@ class ToolProvisioner:
         installed_now = False
         if not _repo_ready():
             cloned = False
-            if self.cyberstrike_ai_root.is_dir() and not any(self.cyberstrike_ai_root.iterdir()):
+            if self.cyberstrike_ai_root.is_dir():
+                # Clean up empty or interrupted partial clone leftovers inside `tools/cyberstrike-ai`
+                # so a full `git clone` never gets stuck on a stale non-empty directory.
                 try:
-                    self.cyberstrike_ai_root.rmdir()
+                    resolved_target = self.cyberstrike_ai_root.resolve()
+                    resolved_tools = self.tools_dir.resolve()
+                    if resolved_target.parent == resolved_tools:
+                        def _clear_readonly(func: Callable[..., Any], path: str, _exc: Any) -> None:
+                            try:
+                                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                            except OSError:
+                                pass
+                            func(path)
+
+                        shutil.rmtree(resolved_target, onexc=_clear_readonly)
                 except OSError:
                     pass
             if git_bin:
@@ -3556,9 +3568,9 @@ class ToolProvisioner:
                 else:
                     errors.append(f"git clone exit {proc.returncode}: {(proc.stderr or '')[:160]}")
 
-            if not cloned and not repo_url:
+            if not cloned and not git_bin and not repo_url:
                 try:
-                    self._trace("[*] Downloading Sycun/CyberStrikeAI archive zip fallback...")
+                    self._trace("[*] Git binary unavailable; downloading Sycun/CyberStrikeAI archive zip fallback...")
                     zbytes = self._http_download_bytes(CYBERSTRIKE_AI_ZIP_URL)
                     self.cyberstrike_ai_root.mkdir(parents=True, exist_ok=True)
                     with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
@@ -3584,7 +3596,7 @@ class ToolProvisioner:
                 [git_bin, "-C", str(self.cyberstrike_ai_root), "fetch", "--unshallow"],
                 timeout=600,
             )
-            if proc_un.returncode == 0:
+            if proc_un.returncode == 0 and not (self.cyberstrike_ai_root / ".git" / "shallow").is_file():
                 installed_now = True
             else:
                 errors.append(f"git fetch --unshallow exit {proc_un.returncode}: {(proc_un.stderr or '')[:160]}")
@@ -3592,7 +3604,11 @@ class ToolProvisioner:
         # Optional native Go build into repo-local `tools/bin/cyberstrike(.exe)` when `go` is available
         exe_suffix = ".exe" if os.name == "nt" else ""
         dest_bin = self.bin_dir / f"cyberstrike{exe_suffix}"
-        if not dest_bin.is_file() and (self.cyberstrike_ai_root / "cmd" / "server" / "main.go").is_file():
+        if (
+            not dest_bin.is_file()
+            and not (self.cyberstrike_ai_root / ".git" / "shallow").is_file()
+            and (self.cyberstrike_ai_root / "cmd" / "server" / "main.go").is_file()
+        ):
             go_bin = shutil.which("go")
             if go_bin:
                 self._trace(f"[*] Building CyberStrikeAI Go binary into {dest_bin}...")
@@ -3611,6 +3627,21 @@ class ToolProvisioner:
                     errors.append(f"go build exit {proc_go.returncode}: {(proc_go.stderr or proc_go.stdout or '')[:160]}")
 
         inst = discover_cyberstrike_installation(repo_root=self.repo_root)
+        if inst.is_shallow_clone:
+            return ToolStatus(
+                tool_id="cyberstrike_ai",
+                display_name=spec_name,
+                category="repo",
+                installed=False,
+                path_or_source=inst.repo_root,
+                method="shallow_clone_unshallow_failed",
+                detail=(
+                    f"CyberStrikeAI checkout at {inst.repo_root} is still shallow; "
+                    "full git history is required (no --depth 1 shortcut)."
+                ),
+                installed_now=False,
+                error="; ".join(errors) or "Unable to unshallow CyberStrikeAI git checkout",
+            )
         if inst.binary_path or inst.repo_root:
             if inst.binary_path:
                 register_process_bin_dir(Path(inst.binary_path).parent)
