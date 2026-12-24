@@ -97,6 +97,14 @@ RESOURCE_BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "docker_required": True,
         "description": "Strix autonomous security agent (usestrix/strix)",
     },
+    "cyberstrike_ai": {
+        "min_total_ram_gb": 6.0,
+        "min_free_ram_gb": 0.5,
+        "min_cpu_cores": 1,
+        "min_free_disk_gb": 1.0,
+        "docker_required": False,
+        "description": "Sycun/CyberStrikeAI read-only vulnerability bridge, export ingestor & config/YAML recipe auditor (zero C2/webshell)",
+    },
     "codeql": {
         "min_total_ram_gb": 7.5,
         "min_free_ram_gb": 2.0,
@@ -749,6 +757,10 @@ class RuntimeCapabilities:
     strix_installed: bool = False
     strix_resource_eligible: bool = False
     strix_resource_reasons: list[str] = field(default_factory=list)
+    cyberstrike_ai_installed: bool = False
+    cyberstrike_ai_repo_present: bool = False
+    cyberstrike_ai_resource_eligible: bool = True
+    cyberstrike_ai_resource_reasons: list[str] = field(default_factory=list)
     resource_budgets: dict[str, Any] = field(default_factory=dict)
     trivy_vuln_db_cached: bool = False
     bumblebee_catalogs_count: int = 0
@@ -786,7 +798,7 @@ class RuntimeCapabilityProbe:
         prov = ToolProvisioner()
         bin_names = (
             "trivy", "trufflehog", "infisical", "aiscan", "httpx", "katana",
-            "nuclei", "artex", "bumblebee", "codeql", "codex", "claude", "strix",
+            "nuclei", "artex", "bumblebee", "codeql", "codex", "claude", "strix", "cyberstrike",
         )
         binaries: dict[str, str | None] = {}
         for bname in bin_names:
@@ -863,6 +875,17 @@ class RuntimeCapabilityProbe:
             ]
         strix_eligible = bool(strix_budget["eligible"])
 
+        from engine.cyberstrike_ai_bridge import discover_cyberstrike_installation
+
+        cs_inst = discover_cyberstrike_installation(repo_root=prov.repo_root)
+        if cs_inst.binary_path and not binaries.get("cyberstrike"):
+            binaries["cyberstrike"] = cs_inst.binary_path
+        cs_budget = resource_budgets["cyberstrike_ai"]
+        cs_eligible = bool(cs_budget["eligible"])
+        cs_reasons = list(cs_budget["reasons"])
+        cs_installed = bool(cs_inst.installed)
+        cs_repo_present = bool(cs_inst.repo_root)
+
         backend_matrix = {
             "aiscan": "native_rust_binary" if binaries["aiscan"] else "python_fallback",
             "trivy": (
@@ -907,6 +930,15 @@ class RuntimeCapabilityProbe:
                 if (strix_eligible and strix_installed)
                 else ("resource_eligible_install_required" if strix_eligible else "skipped_insufficient_resources_or_docker")
             ),
+            "cyberstrike_ai": (
+                "native_binary_and_readonly_bridge"
+                if (cs_eligible and binaries.get("cyberstrike"))
+                else (
+                    "repo_provisioned_and_readonly_bridge"
+                    if (cs_eligible and cs_repo_present)
+                    else ("offline_config_and_readonly_api_bridge" if cs_eligible else "skipped_insufficient_resources")
+                )
+            ),
         }
 
         return RuntimeCapabilities(
@@ -929,6 +961,10 @@ class RuntimeCapabilityProbe:
             strix_installed=strix_installed,
             strix_resource_eligible=strix_eligible,
             strix_resource_reasons=strix_reasons,
+            cyberstrike_ai_installed=cs_installed,
+            cyberstrike_ai_repo_present=cs_repo_present,
+            cyberstrike_ai_resource_eligible=cs_eligible,
+            cyberstrike_ai_resource_reasons=cs_reasons,
             resource_budgets=resource_budgets,
             trivy_vuln_db_cached=trivy_db_ok,
             bumblebee_catalogs_count=bb_catalogs,
@@ -994,6 +1030,7 @@ class IntelligentEnsemblePlanner:
         enable_codex_review: bool = False,
         enable_codeql: bool = True,
         enable_strix: bool = False,
+        enable_cyberstrike_ai: bool = True,
         enable_droid_llm_hunter: bool | None = None,
         apk_path: str | None = None,
         android_package: str | None = None,
@@ -1171,6 +1208,21 @@ class IntelligentEnsemblePlanner:
                     + (f" (gated: {', '.join(capabilities.strix_resource_reasons)})" if capabilities.strix_resource_reasons else "")
                 ),
             ),
+            (
+                "cyberstrike_ai",
+                bool(enable_cyberstrike_ai and capabilities.cyberstrike_ai_resource_eligible),
+                (
+                    f"Sycun/CyberStrikeAI read-only bridge & config/recipe auditor: "
+                    f"installed={capabilities.cyberstrike_ai_installed}, "
+                    f"repo_present={capabilities.cyberstrike_ai_repo_present}, "
+                    f"resource_eligible={capabilities.cyberstrike_ai_resource_eligible}"
+                    + (
+                        f" (gated: {', '.join(capabilities.cyberstrike_ai_resource_reasons)})"
+                        if capabilities.cyberstrike_ai_resource_reasons
+                        else ""
+                    )
+                ),
+            ),
         ]
 
         from engine.android_studio_bridge import detect_android_target_surface
@@ -1287,6 +1339,13 @@ class IntelligentEnsemblePlanner:
             if tid == "strix" and strix_requested and not capabilities.strix_resource_eligible:
                 enabled = False
                 reason = "gated_insufficient_resources:" + ",".join(capabilities.strix_resource_reasons or ["docker_or_ram"])
+            if tid == "cyberstrike_ai":
+                if not enable_cyberstrike_ai or tid in disabled:
+                    enabled = False
+                    reason = "explicitly_disabled_by_flag"
+                elif enabled and not capabilities.cyberstrike_ai_resource_eligible:
+                    enabled = False
+                    reason = "gated_insufficient_resources:" + ",".join(capabilities.cyberstrike_ai_resource_reasons or ["ram_or_disk"])
             if tid in ("money_toolkit", "owasp_zap", "interactsh_client", "delta_recon", "api_fuzz", "h2_single_packet", "mobile_frida", "origin_infra", "playwright_dom"):
                 if tid in disabled:
                     enabled = False
@@ -4135,6 +4194,72 @@ class StrixAdapter:
             }
 
 
+class CyberStrikeAIAdapter:
+    """
+    Defensive, Read-Only & Authorization-Gated Adapter for `Sycun/CyberStrikeAI`
+    (`https://github.com/Sycun/CyberStrikeAI`).
+
+    Auto-provisions `Sycun/CyberStrikeAI` into `tools/cyberstrike-ai/` (with optional
+    Go binary build into `tools/bin/cyberstrike(.exe)`) when missing and online,
+    audits CyberStrikeAI configs/MCP bindings/YAML tool recipes/roles offline,
+    ingests local JSON exports and strictly read-only `GET /api/vulnerabilities`
+    from loopback or explicitly authorized endpoints, and never invokes C2,
+    webshell, or offensive execution endpoints.
+    """
+
+    SCANNER_NAME = "CyberStrikeAI"
+
+    @classmethod
+    def evaluate_resources(
+        cls,
+        capabilities: RuntimeCapabilities | None = None,
+        *,
+        target_path: str = ".",
+        repo_root: Path | None = None,
+    ) -> dict[str, Any]:
+        from engine.cyberstrike_ai_bridge import CyberStrikeAIBridge
+
+        return CyberStrikeAIBridge.evaluate_resources(
+            capabilities=capabilities,
+            target_path=target_path,
+            repo_root=repo_root,
+        )
+
+    @classmethod
+    def run(
+        cls,
+        target_path: str,
+        *,
+        capabilities: RuntimeCapabilities | None = None,
+        api_url: str | None = None,
+        api_token: str | None = None,
+        mode: str = "auto",
+        authorized: bool = False,
+        reports_dir: Path | None = None,
+        offline: bool | None = None,
+        auto_install: bool = False,
+        repo_root: Path | None = None,
+        enable_leangate: bool = True,
+        scan_profile: str = "general",
+    ) -> dict[str, Any]:
+        from engine.cyberstrike_ai_bridge import CyberStrikeAIBridge
+
+        return CyberStrikeAIBridge.run(
+            target_path,
+            capabilities=capabilities,
+            api_url=api_url,
+            api_token=api_token,
+            mode=mode,
+            authorized=authorized,
+            reports_dir=reports_dir,
+            offline=offline,
+            auto_install=auto_install,
+            repo_root=repo_root,
+            enable_leangate=enable_leangate,
+            scan_profile=scan_profile,
+        )
+
+
 class SemanticBoundaryAdapter:
     """M1 Generalized Multi-Language Semantic & Trust-Boundary Scanner Adapter."""
 
@@ -4501,6 +4626,7 @@ class ScannerRegistry:
         RegisteredScanner("codex_security", "OpenAI Codex Security Reviewer (Opt-In CLI)", "Apache-2.0", "ai_code_review", False),
         RegisteredScanner("pyrit_eval", "Microsoft PyRIT Defensive Eval (Loopback Opt-In)", "MIT", "llm_safety_eval", False),
         RegisteredScanner("strix", "Strix Autonomous Security Agent (Docker + Resource-Gated Opt-In)", "Apache-2.0", "autonomous_agent_dast", False),
+        RegisteredScanner("cyberstrike_ai", "Sycun/CyberStrikeAI Read-Only Assessment Bridge & Config Auditor", "Apache-2.0", "agent_assessment_bridge", True),
         RegisteredScanner("droid_llm_hunter", "Conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter Android APK/Manifest)", "MIT", "android_mobile_sast", False),
         RegisteredScanner("semantic_boundaries", "M1 Generalized Multi-Language Semantic & Trust-Boundary Detector", "Apache-2.0", "semantic_sast", True),
         RegisteredScanner("graphql_openapi_authz", "M4 GraphQL/OpenAPI Schema Auth & Two-Account BOLA HAR Differ", "Apache-2.0", "api_authz", True),
@@ -5598,6 +5724,7 @@ ENGINE_WEIGHTS: dict[str, float] = {
     "trivy": 0.76,
     "infisical": 0.78,
     "bumblebee": 0.78,
+    "cyberstrike_ai": 0.72,
     "cisco_mcp_scanner": 0.78,
     "cisco_skill_scanner": 0.78,
     "skillspector": 0.74,
@@ -7396,6 +7523,11 @@ class EnsembleOrchestrator:
         enable_strix: bool = False,
         strix_mode: str = "quick",
         strix_instruction: str | None = None,
+        enable_cyberstrike_ai: bool = True,
+        cyberstrike_url: str | None = None,
+        cyberstrike_token: str | None = None,
+        cyberstrike_mode: str = "auto",
+        enable_leangate_path_accuracy: bool = True,
         enable_droid_llm_hunter: bool | None = None,
         apk_path: str | None = None,
         android_package: str | None = None,
@@ -7443,6 +7575,14 @@ class EnsembleOrchestrator:
                 if docker_budget["eligible"] and enable_strix:
                     prov.ensure_docker_if_resources_available(auto_install=True, auto_start=True)
                     prov_ids.append("strix")
+                _disabled_low = {str(t).strip().lower() for t in (disabled_tools or set())}
+                if (
+                    enable_cyberstrike_ai
+                    and "cyberstrike_ai" not in _disabled_low
+                    and evaluate_resource_budget("cyberstrike_ai", target_path=target_path)["eligible"]
+                    and "cyberstrike_ai" not in prov_ids
+                ):
+                    prov_ids.append("cyberstrike_ai")
                 from engine.android_studio_bridge import (
                     detect_android_target_surface as _det_android,
                 )
@@ -7471,6 +7611,7 @@ class EnsembleOrchestrator:
             enable_codex_review=enable_codex_review,
             enable_codeql=enable_codeql,
             enable_strix=enable_strix,
+            enable_cyberstrike_ai=enable_cyberstrike_ai,
             enable_droid_llm_hunter=enable_droid_llm_hunter,
             apk_path=apk_path,
             android_package=android_package,
@@ -7581,6 +7722,21 @@ class EnsembleOrchestrator:
                 authorized=authorized,
                 reports_dir=self.reports_dir,
                 use_native_binary=allow_native,
+            )
+        if "cyberstrike_ai" in enabled_ids:
+            tasks["cyberstrike_ai"] = lambda: CyberStrikeAIAdapter.run(
+                target_path,
+                capabilities=caps,
+                api_url=cyberstrike_url,
+                api_token=cyberstrike_token,
+                mode=cyberstrike_mode,
+                authorized=authorized,
+                reports_dir=self.reports_dir,
+                offline=is_offline,
+                auto_install=bool(auto_install and not is_offline),
+                repo_root=self.base_dir,
+                enable_leangate=enable_leangate_path_accuracy,
+                scan_profile=scan_profile,
             )
         if "droid_llm_hunter" in enabled_ids:
             tasks["droid_llm_hunter"] = lambda: DroidLLMHunterAdapter.run(
@@ -7948,6 +8104,7 @@ class EnsembleOrchestrator:
         enable_cloudflare_audit: bool = True,
         enable_compliance_map: bool = True,
         enable_evidence_verifiers: bool = False,
+        enable_leangate_path_accuracy: bool = True,
         scan_profile: str = "general",
         program_meta: dict[str, Any] | None = None,
         policy_text: str = "",
@@ -8003,6 +8160,27 @@ class EnsembleOrchestrator:
                 preserved = ev_batch["findings"]
             except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
                 logger.debug("Evidence verifier lossless pass warning: %s", exc)
+
+        leangate_path_accuracy_summary: dict[str, Any] = {
+            "enabled": False,
+            "lean_module": "ExplorablePathAccuracyInvariants",
+            "lean_namespace": "RFCHunt.ExplorablePathLeanGate",
+            "total_evaluated": len(preserved),
+            "dropped_count": 0,
+        }
+        if enable_leangate_path_accuracy:
+            try:
+                from engine.cyberstrike_ai_bridge import ExplorablePathLeanGate
+
+                lg_batch = ExplorablePathLeanGate.apply_to_findings(
+                    preserved,
+                    repo_root=target_root if os.path.isdir(str(target_root)) else None,
+                    scan_profile=effective_scan_profile,
+                )
+                preserved = lg_batch["findings"]
+                leangate_path_accuracy_summary = lg_batch["summary"]
+            except (ImportError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
+                logger.debug("ExplorablePathLeanGate lossless pass warning: %s", exc)
 
         scan_accuracy_summary: dict[str, Any] = {
             "scan_profile": effective_scan_profile,
@@ -8084,6 +8262,7 @@ class EnsembleOrchestrator:
                     "generated_at_utc": datetime.now(UTC).isoformat(),
                     "z3_smt": merged_statuses.get("formal_z3") or {"status": "disabled"},
                     "lean4": merged_statuses.get("formal_lean4") or {"status": "disabled"},
+                    "leangate_path_accuracy": leangate_path_accuracy_summary,
                 }
                 atomic_write_json(fv_path, fv_payload, indent=2)
                 report_files["formal_verification_json"] = str(fv_path)
@@ -8102,6 +8281,7 @@ class EnsembleOrchestrator:
             "zero_findings_dropped": True,
             "accounting_proof": accounting_proof,
             "epistemic_summary": epistemic_summary,
+            "leangate_path_accuracy": leangate_path_accuracy_summary,
             "scan_accuracy_summary": scan_accuracy_summary,
             "formal_papers_audit": scan_accuracy_summary.get("formal_papers_audit") or {},
             "axiom_dependencies": list(scan_accuracy_summary.get("axiom_dependencies") or []),
@@ -8250,6 +8430,7 @@ class EnsembleOrchestrator:
             "zero_findings_dropped": True,
             "accounting_proof": accounting_proof,
             "epistemic_summary": epistemic_summary,
+            "leangate_path_accuracy": leangate_path_accuracy_summary,
             "scan_accuracy_summary": scan_accuracy_summary,
             "formal_papers_audit": scan_accuracy_summary.get("formal_papers_audit") or {},
             "axiom_dependencies": list(scan_accuracy_summary.get("axiom_dependencies") or []),
@@ -8277,6 +8458,11 @@ class EnsembleOrchestrator:
         enable_strix: bool = False,
         strix_mode: str = "quick",
         strix_instruction: str | None = None,
+        enable_cyberstrike_ai: bool = True,
+        cyberstrike_url: str | None = None,
+        cyberstrike_token: str | None = None,
+        cyberstrike_mode: str = "auto",
+        enable_leangate_path_accuracy: bool = True,
         enable_droid_llm_hunter: bool | None = None,
         apk_path: str | None = None,
         android_package: str | None = None,
@@ -8331,6 +8517,11 @@ class EnsembleOrchestrator:
             enable_strix=enable_strix,
             strix_mode=strix_mode,
             strix_instruction=strix_instruction,
+            enable_cyberstrike_ai=enable_cyberstrike_ai,
+            cyberstrike_url=cyberstrike_url,
+            cyberstrike_token=cyberstrike_token,
+            cyberstrike_mode=cyberstrike_mode,
+            enable_leangate_path_accuracy=enable_leangate_path_accuracy,
             enable_droid_llm_hunter=enable_droid_llm_hunter,
             apk_path=apk_path,
             android_package=android_package,
@@ -8354,6 +8545,7 @@ class EnsembleOrchestrator:
             ensemble_run=run_res,
             enable_cloudflare_audit=enable_cloudflare_audit,
             enable_compliance_map=enable_compliance_map,
+            enable_leangate_path_accuracy=enable_leangate_path_accuracy,
             scan_profile=effective_scan_profile,
             program_meta=program_meta,
             policy_text=policy_text,
@@ -11254,6 +11446,7 @@ __all__ = [
     "CodexSecurityAdapter",
     "ComplianceControlMapper",
     "CrlfConformanceAdapter",
+    "CyberStrikeAIAdapter",
     "DroidLLMHunterAdapter",
     "EngineFinding",
     "EnsembleCluster",

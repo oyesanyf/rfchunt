@@ -118,6 +118,9 @@ INDEPENDENT_ORACLE_KINDS = frozenset({
     "formal_witness_runtime_replay",
     "formal_spec_diff_fuzzer",
     "real_code_slice_prover",
+    # CyberStrikeAI defensive config auditor & LeanGate explorable-path accuracy verifier
+    "cyberstrike_config_auditor",
+    "leangate_explorable_path",
 })
 
 RUNTIME_PROOF_ORACLE_IDS = frozenset({

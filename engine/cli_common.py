@@ -391,6 +391,7 @@ def _collect_ensemble_disabled_tools(args: Any) -> List[str]:
         ("no_cloudflare_audit", "cloudflare_audit"),
         ("no_compliance_map", "compliance_mapper"),
         ("no_codeql", "codeql"),
+        ("no_cyberstrike_ai", "cyberstrike_ai"),
     )
     for attr, tid in flag_map:
         if getattr(args, attr, False) and tid not in disabled:

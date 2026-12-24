@@ -23,6 +23,7 @@ roots = [
   "DraftQualityGate",
   "EpistemicPromotionInvariants",
   "EvidenceVerifierInvariants",
+  "ExplorablePathAccuracyInvariants",
   "HttpFramingInvariants",
   "MeetSemilatticeInvariants",
   "MerkleAuditInvariants",

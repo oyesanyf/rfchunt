@@ -795,6 +795,7 @@ class Lean4FormalVerifier:
             findings.extend(fp_findings)
 
         ran_native = bool(allow_native and lean_bin is not None and lean_files)
+        lg_mod = next((m for m in module_results if m.get("name") == "ExplorablePathAccuracyInvariants.lean"), None)
         return {
             "tool_id": "formal_lean4",
             "scanner": cls.SCANNER_NAME,
@@ -806,6 +807,8 @@ class Lean4FormalVerifier:
             "machine_checked_modules": machine_checked_count,
             "total_theorems": total_theorems,
             "zero_sorry_verified": all(not m.get("has_sorry") for m in module_results),
+            "leangate_explorable_path_module_present": lg_mod is not None,
+            "leangate_explorable_path_machine_checked": bool(lg_mod and lg_mod.get("machine_checked")),
             "modules": module_results,
             "formal_papers_audit": fp_audit,
             "axiom_dependencies": list(fp_audit.get("axiom_dependencies") or []),
@@ -821,6 +824,28 @@ class Lean4FormalVerifier:
         }
 
 
+def verify_explorable_paths_with_leangate(
+    findings: Sequence[Dict[str, Any]],
+    *,
+    repo_root: Optional[str] = None,
+    scan_profile: str = "general",
+    target_synced_to_latest: bool = True,
+) -> Dict[str, Any]:
+    """
+    Runs RFCHunt's LeanGate explorable-path mathematical accuracy verifier
+    (`formal/lean4/ExplorablePathAccuracyInvariants.lean` <-> `ExplorablePathLeanGate`)
+    losslessly over `findings` (`dropped_count == 0`).
+    """
+    from engine.cyberstrike_ai_bridge import ExplorablePathLeanGate
+
+    return ExplorablePathLeanGate.apply_to_findings(
+        findings,
+        repo_root=repo_root,
+        scan_profile=scan_profile,
+        target_synced_to_latest=target_synced_to_latest,
+    )
+
+
 def run_formal_verification_suite(
     target_path: str,
     *,
@@ -829,8 +854,11 @@ def run_formal_verification_suite(
     use_native_binary: Optional[bool] = None,
     include_multi_prover: bool = True,
     provers: Optional[Sequence[str]] = None,
+    candidate_findings: Optional[Sequence[Dict[str, Any]]] = None,
+    scan_profile: str = "general",
+    target_synced_to_latest: bool = True,
 ) -> Dict[str, Any]:
-    """Runs BOTH Z3 SMT automated verification AND Lean 4 formal proof checking and persists JSON report."""
+    """Runs BOTH Z3 SMT automated verification AND Lean 4 formal proof checking (+ LeanGate) and persists JSON report."""
     t0 = time.monotonic()
     z3_res = Z3FormalVerifier.verify_target(target_path)
     lean_res = Lean4FormalVerifier.verify_suite(
@@ -841,6 +869,16 @@ def run_formal_verification_suite(
     )
     all_findings = list(z3_res.get("findings") or []) + list(lean_res.get("findings") or [])
     fp_audit = lean_res.get("formal_papers_audit") or {}
+
+    leangate_inputs = list(candidate_findings) if candidate_findings is not None else list(all_findings)
+    leangate_res = verify_explorable_paths_with_leangate(
+        leangate_inputs,
+        repo_root=str(Path(target_path).resolve()) if os.path.isdir(str(target_path)) else None,
+        scan_profile=scan_profile,
+        target_synced_to_latest=target_synced_to_latest,
+    )
+    if candidate_findings is None:
+        all_findings = list(leangate_res["findings"])
 
     lean4_library_catalog: Dict[str, Any] = {}
     multi_prover_status: Dict[str, Any] = {"enabled": False}
@@ -859,6 +897,7 @@ def run_formal_verification_suite(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "z3_smt": z3_res,
         "lean4": lean_res,
+        "leangate_path_accuracy": leangate_res["summary"],
         "formal_papers_audit": fp_audit,
         "lean4_library_catalog": lean4_library_catalog,
         "multi_prover_status": multi_prover_status,
@@ -890,4 +929,5 @@ __all__ = [
     "find_lake_binary",
     "find_lean4_binary",
     "run_formal_verification_suite",
+    "verify_explorable_paths_with_leangate",
 ]

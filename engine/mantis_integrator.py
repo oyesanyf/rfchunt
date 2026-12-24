@@ -4624,6 +4624,11 @@ def run_unified_all_scans(
     enable_codex_review: bool = False,
     enable_strix: bool = False,
     strix_mode: str = "quick",
+    enable_cyberstrike_ai: bool = True,
+    cyberstrike_url: Optional[str] = None,
+    cyberstrike_token: Optional[str] = None,
+    cyberstrike_mode: str = "auto",
+    enable_leangate_path_accuracy: bool = True,
     max_duration_sec: Optional[float] = None,
     auto_route_heavy_local: bool = False,
     render_stride_diagrams: bool = True,
@@ -5095,10 +5100,14 @@ def run_unified_all_scans(
             from engine.tool_provisioner import ToolProvisioner
 
             requested_tools: List[str] = ["python_deps", "semgrep", "aiscan", "raptor"]
+            _disabled_prov_low = {str(t).strip().lower() for t in (ensemble_disabled_tools or ())}
             if enable_ensemble:
                 for ens_tid in ("trivy", "trufflehog", "infisical", "cloudflare_audit_skill"):
-                    if ens_tid not in requested_tools:
+                    if ens_tid not in requested_tools and ens_tid not in _disabled_prov_low:
                         requested_tools.append(ens_tid)
+            if enable_cyberstrike_ai and "cyberstrike_ai" not in _disabled_prov_low:
+                if "cyberstrike_ai" not in requested_tools:
+                    requested_tools.append("cyberstrike_ai")
             if resolved_include_models and not paid_models_active:
                 requested_tools.extend(["ollama", "ollama_models"])
             if (os.name == "nt" or ext_scanners_active) and not is_fast_deterministic:
@@ -5438,6 +5447,11 @@ def run_unified_all_scans(
                     enable_codeql=(True if eff_enable_codeql is None else eff_enable_codeql),
                     enable_strix=eff_enable_strix,
                     strix_mode=str(strix_mode or "quick"),
+                    enable_cyberstrike_ai=bool(enable_cyberstrike_ai),
+                    cyberstrike_url=cyberstrike_url,
+                    cyberstrike_token=cyberstrike_token,
+                    cyberstrike_mode=str(cyberstrike_mode or "auto"),
+                    enable_leangate_path_accuracy=bool(enable_leangate_path_accuracy),
                     enable_droid_llm_hunter=enable_droid_llm_hunter,
                     apk_path=apk_path,
                     android_package=android_package,
@@ -7905,6 +7919,7 @@ def run_unified_all_scans(
                     extra_scanner_statuses=_extra_statuses,
                     enable_cloudflare_audit=bool(enable_cloudflare_audit),
                     enable_compliance_map=bool(enable_compliance_map),
+                    enable_leangate_path_accuracy=bool(enable_leangate_path_accuracy),
                     scan_profile=effective_scan_profile,
                     program_meta=program_meta,
                     policy_text=policy_text,
@@ -8135,6 +8150,44 @@ def run_unified_all_scans(
         assert len(aggregated_findings) == len(raw_aggregated_findings), (
             f"Zero-skip invariant violated in --all: raw={len(raw_aggregated_findings)}, preserved={len(aggregated_findings)}"
         )
+
+        # Apply LeanGate explorable-path mathematical accuracy gate losslessly (`dropped_count == 0`)
+        # before ScanAccuracyGate & lane splitting so hallucinated/mitigated/dead-branch paths are
+        # mathematically refuted with cited Lean 4 theorems while preserving `general` profile severities.
+        unified_leangate_summary: Dict[str, Any] = {
+            "enabled": False,
+            "lean_module": "ExplorablePathAccuracyInvariants",
+            "lean_namespace": "RFCHunt.ExplorablePathLeanGate",
+            "total_evaluated": len(aggregated_findings),
+            "dropped_count": 0,
+            "verified_accurate_count": 0,
+            "bounty_permitted_count": 0,
+            "hallucinated_refuted_count": 0,
+            "mitigated_refuted_count": 0,
+            "blocked_forbidden_count": 0,
+            "unresolved_count": len(aggregated_findings),
+            "verdict_counts": {},
+            "accuracy_ratio": 1.0 if not aggregated_findings else 0.0,
+        }
+        if enable_leangate_path_accuracy:
+            try:
+                from engine.cyberstrike_ai_bridge import ExplorablePathLeanGate as _UnifiedLeanGate
+
+                _lg_unified = _UnifiedLeanGate.apply_to_findings(
+                    aggregated_findings,
+                    repo_root=local_target_path if has_local else None,
+                    scan_profile=effective_scan_profile,
+                )
+                aggregated_findings = list(_lg_unified.get("findings") or aggregated_findings)
+                unified_leangate_summary = dict(_lg_unified.get("summary") or unified_leangate_summary)
+                for _af_lg in aggregated_findings:
+                    if isinstance(_af_lg, dict) and str(_af_lg.get("epistemic_status") or "").upper() == _EpStatus.REFUTED.value:
+                        _af_lg["evidence_lane"] = "REFUTED"
+                        _af_lg["poe_level"] = 0
+                        _af_lg["verification_status"] = "REFUTED"
+                        _af_lg["finding_tier"] = "REFUTED"
+            except Exception:
+                pass
 
         # Apply profile-aware lossless ScanAccuracyGate across aggregated_findings BEFORE splitting lanes/SARIF
         # so `combined_report.sarif` and `aggregated_findings` always reflect `scan_profile` & `hackerone_gates_applied`
@@ -8634,11 +8687,26 @@ def run_unified_all_scans(
         except Exception as d_exc:
             defensive_export_summary = {"status": "error", "error": str(d_exc)}
 
+        _cs_scanner_raw = (ensemble_run_res.get("scanners") or {}).get("cyberstrike_ai") if isinstance(ensemble_run_res, dict) else None
+        cyberstrike_engine_summary: Dict[str, Any] = (
+            {k: v for k, v in _cs_scanner_raw.items() if k != "findings"}
+            if isinstance(_cs_scanner_raw, dict)
+            else {
+                "tool_id": "cyberstrike_ai",
+                "status": "disabled" if not enable_cyberstrike_ai else "not_executed",
+                "mode": str(cyberstrike_mode or "auto"),
+                "read_only_enforced": True,
+                "c2_webshell_blocked": True,
+                "total_findings": 0,
+            }
+        )
+
         result_payload = {
             "target_path": target_path,
             "mode": scan_mode,
             "scan_profile": effective_scan_profile,
             "hackerone_gates_applied": hackerone_gates_applied,
+            "leangate_path_accuracy": unified_leangate_summary,
             "scan_accuracy_summary": unified_scan_accuracy_summary,
             "formal_papers_audit": unified_scan_accuracy_summary.get("formal_papers_audit") or (formal_lean4_res.get("formal_papers_audit") if isinstance(formal_lean4_res, dict) else {}) or {},
             "axiom_dependencies": list(unified_scan_accuracy_summary.get("axiom_dependencies") or (formal_lean4_res.get("axiom_dependencies") if isinstance(formal_lean4_res, dict) else []) or []),
@@ -8762,6 +8830,8 @@ def run_unified_all_scans(
                 "formal_lean4": {
                     k: v for k, v in (formal_lean4_res or {}).items() if k != "findings"
                 } if isinstance(formal_lean4_res, dict) else {},
+                "cyberstrike_ai": cyberstrike_engine_summary,
+                "leangate_path_accuracy": unified_leangate_summary,
                 "preflight_discovery": {
                     k: v for k, v in preflight_res.items() if k != "checklist_markdown"
                 },
@@ -8785,6 +8855,7 @@ def run_unified_all_scans(
                 "hackerone_gates_applied": hackerone_gates_applied,
                 "zero_findings_dropped": bool(ensemble_finalized.get("zero_findings_dropped", True)),
                 "accounting_proof": ensemble_finalized.get("accounting_proof") or {},
+                "leangate_path_accuracy": ensemble_finalized.get("leangate_path_accuracy") or unified_leangate_summary,
                 "scan_accuracy_summary": ensemble_finalized.get("scan_accuracy_summary") or unified_scan_accuracy_summary,
                 "consensus_clusters": ensemble_finalized.get("consensus_clusters") or [],
                 "planner": ensemble_run_res.get("planner") or {},
@@ -8899,6 +8970,8 @@ def run_unified_all_scans(
             f"PE & .NET Code Integrity Auditor: {pe_dotnet_res.get('total_findings', 0)} findings (Files: {pe_dotnet_res.get('files_scanned', 0)}, PE: {pe_dotnet_res.get('pe_files_found', 0)}, .NET: {pe_dotnet_res.get('dotnet_assemblies_found', 0)}, CVE-2026-108398: {pe_dotnet_res.get('cve_2026_108398_count', 0)}, UMCI: {pe_dotnet_res.get('umci_fallback_risk_count', 0)})",
             f"ARTEX Attack Chains: {artex_res.get('chains_synthesized', 0)} synthesized (Verified: {artex_res.get('exploits_verified', 0)}, Max Hops: {artex_res.get('max_hop_count', 0)}, Goal Proven: {artex_res.get('goal_proven', False)}, Traces: {artex_res.get('worker_traces_count', 0)})",
             f"Prompt Smuggling Probes Synthesized: {smuggle_res.get('probes_generated', 0)}",
+            f"CyberStrikeAI (Defensive Read-Only Bridge): {cyberstrike_engine_summary.get('total_findings', 0)} findings (Status: {cyberstrike_engine_summary.get('status', 'disabled')}, Mode: {cyberstrike_engine_summary.get('mode', '-')})",
+            f"LeanGate Explorable-Path Accuracy (ExplorablePathAccuracyInvariants.lean): verified={unified_leangate_summary.get('verified_accurate_count', 0)}/{unified_leangate_summary.get('total_evaluated', 0)}, hallucinated_refuted={unified_leangate_summary.get('hallucinated_refuted_count', 0)}, mitigated_refuted={unified_leangate_summary.get('mitigated_refuted_count', 0)}, unresolved={unified_leangate_summary.get('unresolved_count', 0)} (dropped=0)",
             f"Merkle Audit Trail: {merkle_audit_summary.get('status', 'unknown')} (Leaves: {merkle_audit_summary.get('total_leaves', 0)})",
             f"Defensive Signatures: {defensive_export_summary.get('status', 'unknown')} (Rules: {defensive_export_summary.get('rules_published', 0)})",
             f"Hybrid Mode: {is_hybrid} (Local={has_local}, Remote={has_remote}, Static->Live Routes={hybrid_bridge_summary.get('static_routes_seeded_to_live', 0)}, EmbeddedProxy={hybrid_bridge_summary.get('embedded_proxy_active', False)}, MultiTurn={hybrid_bridge_summary.get('multiturn_enabled', False)})",

@@ -6,9 +6,10 @@ version: "v0.4"
 project:
   name: "RFCHuntFormal"
   description: >-
-    Machine-checked Lean 4 v4.36.0 security invariant specifications (11 core
+    Machine-checked Lean 4 v4.36.0 security invariant specifications (12 core
     RFCHunt modules covering epistemic promotion, Z3 proof-oracle gating,
-    multi-language evidence verification, RFC 9112 HTTP framing, RFC 6962
+    multi-language evidence verification, explorable path accuracy LeanGate,
+    RFC 9112 HTTP framing, RFC 6962
     Merkle audit logs, Cedar-style authorization, replicator containment,
     ROGUE-AI guardrails, ART reward caps, and trusted closure) paired with the
     zero-Mathlib adapted PaperLib.Meta audit, linter, and megatheorem suite.
@@ -83,10 +84,19 @@ status:
     - declaration: "RFCHunt.Lattice.ensemble_fold_never_negates"
       file: "MeetSemilatticeInvariants.lean"
       sorry_count: 0
+    - declaration: "RFCHunt.ExplorablePathLeanGate.dead_branch_never_explorable"
+      file: "ExplorablePathAccuracyInvariants.lean"
+      sorry_count: 0
+    - declaration: "RFCHunt.ExplorablePathLeanGate.llm_only_path_never_verified_accurate"
+      file: "ExplorablePathAccuracyInvariants.lean"
+      sorry_count: 0
+    - declaration: "RFCHunt.ExplorablePathLeanGate.filtered_accurate_paths_all_grounded"
+      file: "ExplorablePathAccuracyInvariants.lean"
+      sorry_count: 0
 
 fidelity:
   divergences: >-
-    The 11 RFCHunt invariant modules depend strictly on standard foundational
+    The 12 RFCHunt invariant modules depend strictly on standard foundational
     Lean axioms ({propext, Classical.choice, Quot.sound}) with zero sorry and
     zero custom axioms. External cryptographic hardness assumptions live
     strictly in PaperLib.Security.CryptographicPillars via megatheorem.

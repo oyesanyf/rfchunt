@@ -96,6 +96,12 @@ RFCHUNT_CORE_LEAN_MODULES: Tuple[str, ...] = (
     "TrustedClosure",
 )
 
+RFCHUNT_EXTENDED_LEAN_MODULES: Tuple[str, ...] = (
+    "DraftQualityGate",
+    "ExplorablePathAccuracyInvariants",
+    "NextGenRLInvariants",
+)
+
 STANDARD_LEAN_AXIOMS: Tuple[str, ...] = ("propext", "Classical.choice", "Quot.sound")
 
 _SKIP_DIRS = frozenset({
@@ -722,6 +728,9 @@ class PaperLibCatalog:
         if any(k in blob for k in ("evidence", "hypothesis", "fast-check", "cbmc", "kani", "miri", "fuzz")):
             domains.extend(["Probability", "Statistics"])
             rfchunt_mods.append("EvidenceVerifierInvariants")
+        if any(k in blob for k in ("cyberstrike", "explorable", "leangate", "attack_path", "reachability", "path_accuracy")):
+            domains.extend(["Logic", "Combinatorics", "Computability"])
+            rfchunt_mods.append("ExplorablePathAccuracyInvariants")
 
         return {
             "paperlib_domains": list(dict.fromkeys(d for d in domains if d in PAPERLIB_DOMAINS)),
@@ -1032,7 +1041,7 @@ def run_formal_papers_audits(
 
         def _exec_kc():
             return _run_quiet_proc(
-                [*kc_cmd, "--module", "EpistemicPromotionInvariants", "--module", "ProofOracleInvariants", "--module", "EvidenceVerifierInvariants", "--module", "TrustedClosure"],
+                [*kc_cmd, "--module", "EpistemicPromotionInvariants", "--module", "ProofOracleInvariants", "--module", "EvidenceVerifierInvariants", "--module", "ExplorablePathAccuracyInvariants", "--module", "TrustedClosure"],
                 cwd=lean4_dir,
                 timeout=90,
             )

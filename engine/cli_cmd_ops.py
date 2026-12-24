@@ -670,6 +670,14 @@ def cmd_dry_run_plan(
             planned_modules.append(
                 "IntelligentFreeOSSEnsemble(Trivy+TruffleHog+Infisical+SemgrepOSS+SkillSpector+CloudflareLedger+ComplianceMapper|zero-skip)"
             )
+        if bool(getattr(args, "enable_cyberstrike_ai", True)) and not getattr(args, "no_cyberstrike_ai", False):
+            planned_modules.append(
+                "CyberStrikeAI(ReadOnlyBridge+ConfigAuditor+FullCloneAutoProvision|zero-C2)"
+            )
+        if bool(getattr(args, "enable_leangate_path_accuracy", True)):
+            planned_modules.append(
+                "LeanGate(ExplorablePathAccuracyInvariants.lean|mathematical-path-accuracy|zero-skip)"
+            )
         if getattr(args, "enable_hybrid", False) or active_mode == "hybrid":
             planned_modules.extend(
                 [
@@ -684,6 +692,14 @@ def cmd_dry_run_plan(
         planned_modules.append(
             "IntelligentFreeOSSEnsemble(Trivy+TruffleHog+Infisical+SemgrepOSS+SkillSpector+CloudflareLedger+ComplianceMapper|zero-skip)"
         )
+        if bool(getattr(args, "enable_cyberstrike_ai", True)) and not getattr(args, "no_cyberstrike_ai", False):
+            planned_modules.append(
+                "CyberStrikeAI(ReadOnlyBridge+ConfigAuditor+FullCloneAutoProvision|zero-C2)"
+            )
+        if bool(getattr(args, "enable_leangate_path_accuracy", True)):
+            planned_modules.append(
+                "LeanGate(ExplorablePathAccuracyInvariants.lean|mathematical-path-accuracy|zero-skip)"
+            )
     elif getattr(args, "preflight_only", False) or active_mode == "preflight":
         planned_modules.append("Module-23-PreflightDiscovery(14-Categories+PQC+HackerOne+SafeSkills)")
     elif getattr(args, "enable_pqc_cbom_flag", False) or active_mode in ("pqc-cbom", "pqc_cbom", "cbom", "quantum", "quantum-scan"):

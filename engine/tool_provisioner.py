@@ -263,6 +263,8 @@ CLOUDFLARE_AUDIT_SKILL_REPO_URL = "https://github.com/cloudflare/security-audit-
 CLOUDFLARE_AUDIT_SKILL_ZIP_URL = "https://github.com/cloudflare/security-audit-skill/archive/refs/heads/main.zip"
 BUMBLEBEE_REPO_URL = "https://github.com/perplexityai/bumblebee.git"
 BUMBLEBEE_ZIP_URL = "https://github.com/perplexityai/bumblebee/archive/refs/heads/main.zip"
+CYBERSTRIKE_AI_REPO_URL = "https://github.com/Sycun/CyberStrikeAI.git"
+CYBERSTRIKE_AI_ZIP_URL = "https://github.com/Sycun/CyberStrikeAI/archive/refs/heads/main.zip"
 SKILLSPECTOR_REPO_URL = "https://github.com/NVIDIA/SkillSpector.git"
 REA_NPM_PACKAGE = "rea-agents"
 RAPTOR_DEFAULT_MODEL = "fenkohq/foundation-sec-8b:latest"
@@ -475,6 +477,14 @@ TOOL_CATALOG: Tuple[ToolSpec, ...] = (
         "usestrix/strix Docker-sandboxed security agent; conditionally enabled only when host has Docker + >=12GB RAM (>=4GB free) + >=4 CPUs + >=10GB free disk",
         required_for_core=False,
         default_in_setup=False,
+    ),
+    ToolSpec(
+        "cyberstrike_ai",
+        "Sycun/CyberStrikeAI Security Assessment Workbench",
+        "repo",
+        "Open-source Apache-2.0 Go/React security assessment workbench (Sycun/CyberStrikeAI) under tools/cyberstrike-ai/ with optional Go build into tools/bin/cyberstrike (read-only API ingestion & config/recipe audit; C2/webshell blocked)",
+        required_for_core=False,
+        default_in_setup=True,
     ),
     ToolSpec(
         "android_studio_sdk",
@@ -807,6 +817,7 @@ ENSEMBLE_FREE_TOOL_IDS: Tuple[str, ...] = (
     "lean4",
     "skillspector",
     "cloudflare_audit_skill",
+    "cyberstrike_ai",
     "httpx",
     "katana",
     "nuclei",
@@ -1194,6 +1205,7 @@ class ToolProvisioner:
         self.raptor_root = Path(raptor_root) if raptor_root else resolve_default_raptor_root(self.repo_root)
         self.cloudflare_skill_root = self.tools_dir / "cloudflare-security-audit-skill"
         self.bumblebee_root = self.tools_dir / "bumblebee"
+        self.cyberstrike_ai_root = self.tools_dir / "cyberstrike-ai"
         self.formal_papers_root = self.tools_dir / "formal-papers"
         self.scilean_root = self.tools_dir / "scilean"
         self.dafny_dir = self.tools_dir / "dafny"
@@ -1802,6 +1814,55 @@ class ToolProvisioner:
                     if (strix_bin and eligible)
                     else f"Conditional resource gate ({reasons_s}; cli_installed={bool(strix_bin)})"
                 ),
+            )
+
+        if tool_id == "cyberstrike_ai":
+            from engine.cyberstrike_ai_bridge import discover_cyberstrike_installation
+
+            cs_inst = discover_cyberstrike_installation(repo_root=self.repo_root)
+            if cs_inst.is_shallow_clone:
+                return ToolStatus(
+                    tool_id="cyberstrike_ai",
+                    display_name=spec.display_name,
+                    category=spec.category,
+                    installed=False,
+                    path_or_source=cs_inst.repo_root,
+                    method="shallow_clone_needs_unshallow",
+                    detail=(
+                        f"Shallow clone detected at {cs_inst.repo_root}; "
+                        "auto-provisioning will unshallow to a full git clone (no --depth 1 shortcut)."
+                    ),
+                )
+            if cs_inst.binary_path:
+                method = "binary+repo" if cs_inst.repo_root else "binary"
+                src_disp = cs_inst.binary_path
+                detail = (
+                    f"CyberStrikeAI binary ready at {cs_inst.binary_path}"
+                    + (
+                        f" (repo={cs_inst.repo_root}, tools={cs_inst.tools_yaml_count}, roles={cs_inst.roles_yaml_count})"
+                        if cs_inst.repo_root
+                        else ""
+                    )
+                )
+            elif cs_inst.repo_root:
+                method = "git_repo"
+                src_disp = cs_inst.repo_root
+                detail = (
+                    f"CyberStrikeAI repo ready at {cs_inst.repo_root} "
+                    f"(go_server_src={cs_inst.has_go_server_source}, tools={cs_inst.tools_yaml_count}, roles={cs_inst.roles_yaml_count})"
+                )
+            else:
+                method = "missing"
+                src_disp = None
+                detail = f"Not provisioned yet at {self.cyberstrike_ai_root} (auto-provisions on online --all / --setup)"
+            return ToolStatus(
+                tool_id="cyberstrike_ai",
+                display_name=spec.display_name,
+                category=spec.category,
+                installed=bool(cs_inst.installed),
+                path_or_source=src_disp,
+                method=method,
+                detail=detail,
             )
 
         if tool_id == "raptor":
@@ -3448,6 +3509,132 @@ class ToolProvisioner:
             installed=False,
             method="failed",
             error="; ".join(errors) or "Unable to install perplexityai/bumblebee",
+        )
+
+    def _install_cyberstrike_ai(self, *, repo_url: Optional[str] = None) -> ToolStatus:
+        """
+        Auto-provisions `Sycun/CyberStrikeAI` into repo-local `tools/cyberstrike-ai/`
+        via a FULL `git clone` (no `--depth 1` shallow shortcut; automatically unshallows
+        if a prior shallow checkout exists, with zip-slip-validated archive fallback only
+        if `git` is unavailable) and compiles the Go server binary into
+        `tools/bin/cyberstrike(.exe)` when `go` is installed.
+        Strictly zero global Registry / `PATH` / `setx` mutation and `shell=False`.
+        """
+        from engine.cyberstrike_ai_bridge import discover_cyberstrike_installation
+
+        spec_name = "Sycun/CyberStrikeAI Security Assessment Workbench"
+        clone_url = str(repo_url).strip() if repo_url else CYBERSTRIKE_AI_REPO_URL
+        self.cyberstrike_ai_root.parent.mkdir(parents=True, exist_ok=True)
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        errors: List[str] = []
+
+        def _repo_ready() -> bool:
+            return (
+                (self.cyberstrike_ai_root / "cmd" / "server" / "main.go").is_file()
+                or (self.cyberstrike_ai_root / "config.example.yaml").is_file()
+                or (self.cyberstrike_ai_root / "go.mod").is_file()
+            )
+
+        git_bin = shutil.which("git")
+        installed_now = False
+        if not _repo_ready():
+            cloned = False
+            if self.cyberstrike_ai_root.is_dir() and not any(self.cyberstrike_ai_root.iterdir()):
+                try:
+                    self.cyberstrike_ai_root.rmdir()
+                except OSError:
+                    pass
+            if git_bin:
+                self._trace(f"[*] Full-cloning {clone_url} into {self.cyberstrike_ai_root} (full history, no shallow shortcut)...")
+                proc = _run_quiet_subprocess(
+                    [git_bin, "clone", clone_url, str(self.cyberstrike_ai_root)],
+                    timeout=600,
+                )
+                cloned = proc.returncode == 0 and _repo_ready()
+                if cloned:
+                    installed_now = True
+                else:
+                    errors.append(f"git clone exit {proc.returncode}: {(proc.stderr or '')[:160]}")
+
+            if not cloned and not repo_url:
+                try:
+                    self._trace("[*] Downloading Sycun/CyberStrikeAI archive zip fallback...")
+                    zbytes = self._http_download_bytes(CYBERSTRIKE_AI_ZIP_URL)
+                    self.cyberstrike_ai_root.mkdir(parents=True, exist_ok=True)
+                    with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            if not _validate_archive_member_name(info.filename):
+                                raise ValueError(f"Unsafe archive entry in CyberStrikeAI zip: {info.filename!r}")
+                            rel_parts = info.filename.replace("\\", "/").split("/", 1)
+                            sub_rel = rel_parts[1] if len(rel_parts) > 1 else rel_parts[0]
+                            if not sub_rel:
+                                continue
+                            out_p = self.cyberstrike_ai_root / sub_rel
+                            out_p.parent.mkdir(parents=True, exist_ok=True)
+                            out_p.write_bytes(zf.read(info.filename))
+                    if _repo_ready():
+                        installed_now = True
+                except Exception as exc:
+                    errors.append(f"zip download failed: {exc}")
+        elif git_bin and (self.cyberstrike_ai_root / ".git" / "shallow").is_file():
+            self._trace(f"[*] Unshallowing existing CyberStrikeAI clone at {self.cyberstrike_ai_root} to full git history...")
+            proc_un = _run_quiet_subprocess(
+                [git_bin, "-C", str(self.cyberstrike_ai_root), "fetch", "--unshallow"],
+                timeout=600,
+            )
+            if proc_un.returncode == 0:
+                installed_now = True
+            else:
+                errors.append(f"git fetch --unshallow exit {proc_un.returncode}: {(proc_un.stderr or '')[:160]}")
+
+        # Optional native Go build into repo-local `tools/bin/cyberstrike(.exe)` when `go` is available
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        dest_bin = self.bin_dir / f"cyberstrike{exe_suffix}"
+        if not dest_bin.is_file() and (self.cyberstrike_ai_root / "cmd" / "server" / "main.go").is_file():
+            go_bin = shutil.which("go")
+            if go_bin:
+                self._trace(f"[*] Building CyberStrikeAI Go binary into {dest_bin}...")
+                build_env = os.environ.copy()
+                build_env["CGO_ENABLED"] = build_env.get("CGO_ENABLED", "0")
+                proc_go = _run_quiet_subprocess(
+                    [go_bin, "build", "-o", str(dest_bin), "./cmd/server"],
+                    cwd=self.cyberstrike_ai_root,
+                    env=build_env,
+                    timeout=300,
+                )
+                if proc_go.returncode == 0 and dest_bin.is_file():
+                    installed_now = True
+                    register_process_bin_dir(self.bin_dir)
+                else:
+                    errors.append(f"go build exit {proc_go.returncode}: {(proc_go.stderr or proc_go.stdout or '')[:160]}")
+
+        inst = discover_cyberstrike_installation(repo_root=self.repo_root)
+        if inst.binary_path or inst.repo_root:
+            if inst.binary_path:
+                register_process_bin_dir(Path(inst.binary_path).parent)
+            return ToolStatus(
+                tool_id="cyberstrike_ai",
+                display_name=spec_name,
+                category="repo",
+                installed=True,
+                path_or_source=inst.binary_path or inst.repo_root,
+                method="go_build+repo" if (inst.binary_path and inst.repo_root) else ("binary" if inst.binary_path else "git_repo"),
+                detail=(
+                    f"CyberStrikeAI ready ({inst.binary_path or inst.repo_root}; "
+                    f"tools={inst.tools_yaml_count}, roles={inst.roles_yaml_count}, go_src={inst.has_go_server_source})"
+                ),
+                installed_now=installed_now,
+                error=("; ".join(errors) if (errors and not inst.binary_path) else None),
+            )
+        return ToolStatus(
+            tool_id="cyberstrike_ai",
+            display_name=spec_name,
+            category="repo",
+            installed=False,
+            method="failed",
+            error="; ".join(errors) or "Unable to provision Sycun/CyberStrikeAI",
         )
 
     def _install_lean4(self) -> ToolStatus:
@@ -5345,6 +5532,8 @@ class ToolProvisioner:
             res = self._install_docker_scanners()
         elif tool_id == "strix":
             res = self._install_strix()
+        elif tool_id == "cyberstrike_ai":
+            res = self._install_cyberstrike_ai()
         elif tool_id == "android_studio_sdk":
             res = self._install_android_studio_sdk()
         elif tool_id == "jadx":

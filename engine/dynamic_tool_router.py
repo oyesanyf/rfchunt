@@ -255,6 +255,14 @@ def _is_cli_available(tool: str, cli_overrides: Optional[Mapping[str, bool]] = N
                 return True
         except Exception:
             pass
+    if tool in ("cyberstrike_ai", "cyberstrike", "cyberstrike-server", "cyberstrike-ai"):
+        try:
+            from engine.cyberstrike_ai_bridge import discover_cyberstrike_installation
+
+            if discover_cyberstrike_installation(repo_root=REPO_ROOT).installed:
+                return True
+        except Exception:
+            pass
     return False
 
 

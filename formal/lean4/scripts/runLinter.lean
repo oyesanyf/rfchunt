@@ -38,6 +38,7 @@ def rfchuntRootModules : Array Name := #[
   `AuthorizationInvariants,
   `EpistemicPromotionInvariants,
   `EvidenceVerifierInvariants,
+  `ExplorablePathAccuracyInvariants,
   `HttpFramingInvariants,
   `MeetSemilatticeInvariants,
   `MerkleAuditInvariants,

@@ -961,6 +961,13 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--strix", "--enable-strix", dest="enable_strix", action="store_true", default=False, help="Opt-in resource-gated Strix autonomous security agent (usestrix/strix); runs ONLY when host has Docker + >=12GB total RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk (and --authorized for remote targets)")
     parser.add_argument("--strix-mode", dest="strix_mode", choices=["quick", "standard", "deep"], default="quick", help="Strix scan mode when --strix is enabled and host resources qualify (default: quick)")
     parser.add_argument("--strix-instruction", dest="strix_instruction", type=str, default=None, help="Optional scope/focus instruction forwarded to Strix CLI")
+    parser.add_argument("--cyberstrike-ai", "--enable-cyberstrike-ai", dest="enable_cyberstrike_ai", action="store_true", default=True, help="Enable defensive, read-only CyberStrikeAI (Sycun/CyberStrikeAI) bridge, config/recipe auditor & full-clone auto-provisioning across --all and --ensemble (default: enabled)")
+    parser.add_argument("--no-cyberstrike-ai", dest="no_cyberstrike_ai", action="store_true", default=False, help="Disable CyberStrikeAI bridge in --all and --ensemble")
+    parser.add_argument("--cyberstrike-url", dest="cyberstrike_url", type=str, default=None, help="Optional loopback or --authorized CyberStrikeAI base URL for strictly read-only GET /api/health + /api/vulnerabilities ingestion (zero C2/webshell)")
+    parser.add_argument("--cyberstrike-token", dest="cyberstrike_token", type=str, default=None, help="Optional Bearer token for read-only CyberStrikeAI API access (never logged or written to reports)")
+    parser.add_argument("--cyberstrike-mode", dest="cyberstrike_mode", choices=["auto", "audit", "api"], default="auto", help="CyberStrikeAI bridge execution mode: auto (offline config/export audit + read-only API if configured), audit (offline only), or api (read-only API only)")
+    parser.add_argument("--leangate-path-accuracy", dest="enable_leangate_path_accuracy", action="store_true", default=True, help="Enable LeanGate mathematical explorable-path accuracy verifier (formal/lean4/ExplorablePathAccuracyInvariants.lean) across CyberStrikeAI, --ensemble, and --all (default: enabled)")
+    parser.add_argument("--no-leangate-path-accuracy", dest="enable_leangate_path_accuracy", action="store_false", help="Disable LeanGate explorable-path accuracy pass")
     parser.add_argument("--droid-llm-hunter", dest="enable_droid_llm_hunter", action="store_true", default=None, help="Explicitly enable conditional Droid-LLM-Hunter (roomkangali/droid-llm-hunter) Android APK/Manifest analysis across --all, --proxy, and --ensemble (default: auto-conditional when Android surface exists)")
     parser.add_argument("--no-droid-llm-hunter", dest="enable_droid_llm_hunter", action="store_false", help="Disable conditional Droid-LLM-Hunter Android scanning")
     parser.add_argument("--apk", dest="apk_path", type=str, default=None, help="Path to an Android .apk/.xapk/.apks/.aab package to scan with Droid-LLM-Hunter + Android Studio SDK")
@@ -1436,6 +1443,12 @@ _CURATED_FLAG_EXAMPLES: Dict[str, str] = {
     "--max-rps": "python rfc_hunt_swarm.py --all --host target.example.com --authorized --max-rps 2.0",
     "--env-local": "python rfc_hunt_swarm.py --all --repo . --env-local .env.local",
     "--force-ollama": "python rfc_hunt_swarm.py --all --repo . --force-ollama",
+    "--cyberstrike-ai": "python rfc_hunt_swarm.py --all --repo . --cyberstrike-ai --cyberstrike-mode audit --dry-run",
+    "--no-cyberstrike-ai": "python rfc_hunt_swarm.py --all --repo . --no-cyberstrike-ai --dry-run",
+    "--cyberstrike-url": "python rfc_hunt_swarm.py --all --repo . --cyberstrike-url http://127.0.0.1:8080 --cyberstrike-mode api --dry-run",
+    "--cyberstrike-mode": "python rfc_hunt_swarm.py --ensemble --repo . --cyberstrike-mode audit --json",
+    "--leangate-path-accuracy": "python rfc_hunt_swarm.py --all --repo . --leangate-path-accuracy --dry-run --json",
+    "--no-leangate-path-accuracy": "python rfc_hunt_swarm.py --all --repo . --no-leangate-path-accuracy --dry-run",
 }
 
 

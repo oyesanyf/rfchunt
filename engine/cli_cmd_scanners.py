@@ -2340,6 +2340,14 @@ def cmd_ensemble(args: Any) -> Dict[str, Any]:
         enable_strix=bool(getattr(args, "enable_strix", False)),
         strix_mode=str(getattr(args, "strix_mode", "quick") or "quick"),
         strix_instruction=getattr(args, "strix_instruction", None),
+        enable_cyberstrike_ai=(
+            bool(getattr(args, "enable_cyberstrike_ai", True))
+            and not bool(getattr(args, "no_cyberstrike_ai", False))
+        ),
+        cyberstrike_url=getattr(args, "cyberstrike_url", None),
+        cyberstrike_token=getattr(args, "cyberstrike_token", None),
+        cyberstrike_mode=str(getattr(args, "cyberstrike_mode", "auto") or "auto"),
+        enable_leangate_path_accuracy=bool(getattr(args, "enable_leangate_path_accuracy", True)),
         enable_droid_llm_hunter=getattr(args, "enable_droid_llm_hunter", None),
         apk_path=getattr(args, "apk_path", None),
         android_package=getattr(args, "android_package", None),
@@ -2749,6 +2757,14 @@ def cmd_all(args):
             "enable_codex_review": bool(getattr(args, "enable_codex_review", False)),
             "enable_strix": bool(getattr(args, "enable_strix", False)),
             "strix_mode": str(getattr(args, "strix_mode", "quick") or "quick"),
+            "enable_cyberstrike_ai": (
+                bool(getattr(args, "enable_cyberstrike_ai", True))
+                and not bool(getattr(args, "no_cyberstrike_ai", False))
+            ),
+            "cyberstrike_url": getattr(args, "cyberstrike_url", None),
+            "cyberstrike_token": getattr(args, "cyberstrike_token", None),
+            "cyberstrike_mode": str(getattr(args, "cyberstrike_mode", "auto") or "auto"),
+            "enable_leangate_path_accuracy": bool(getattr(args, "enable_leangate_path_accuracy", True)),
             "enable_cloudflare_audit": not bool(getattr(args, "no_cloudflare_audit", False)),
             "enable_compliance_map": not bool(getattr(args, "no_compliance_map", False)),
             "panel_models": _parse_csv_list(getattr(args, "panel_models", None)) or None,
@@ -3541,6 +3557,21 @@ def cmd_all(args):
         )
         print(f"    POE Breakdown       : {poe_bd}")
         print(f"    Module 19 Smuggling : {eng.get('prompt_smuggling', {}).get('probes_generated', 0)} probes synthesized")
+        if "cyberstrike_ai" in eng:
+            cs_info = eng.get("cyberstrike_ai") or {}
+            print(
+                f"    CyberStrikeAI       : {cs_info.get('total_findings', 0)} findings "
+                f"(status={cs_info.get('status', 'disabled')}, mode={cs_info.get('mode', '-')}, "
+                f"read_only={cs_info.get('read_only_enforced', True)})"
+            )
+        lg_info = res.get("leangate_path_accuracy") or eng.get("leangate_path_accuracy") or {}
+        if isinstance(lg_info, dict) and lg_info.get("enabled"):
+            print(
+                f"    LeanGate Accuracy   : {lg_info.get('verified_accurate_count', 0)}/{lg_info.get('total_evaluated', 0)} "
+                f"verified (hallucinated_refuted={lg_info.get('hallucinated_refuted_count', 0)}, "
+                f"mitigated_refuted={lg_info.get('mitigated_refuted_count', 0)}, "
+                f"unresolved={lg_info.get('unresolved_count', 0)}, dropped={lg_info.get('dropped_count', 0)})"
+            )
         if "phi_scanner" in eng and (eng.get("phi_scanner") or {}).get("status") != "disabled":
             phi_info = eng.get("phi_scanner") or {}
             print(

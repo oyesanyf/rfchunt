@@ -1150,6 +1150,11 @@ class TerminatorMCPServer:
                         "enable_codex_review": {"type": "boolean", "default": False, "description": "Opt-in OpenAI Codex / OpenAI-compatible security review adapter"},
                         "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
                         "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
+                        "enable_cyberstrike_ai": {"type": "boolean", "default": True, "description": "Enable defensive read-only CyberStrikeAI (Sycun/CyberStrikeAI) bridge, config/recipe auditor & full-clone auto-provisioning (zero C2/webshell)"},
+                        "cyberstrike_url": {"type": "string", "description": "Optional loopback or authorized CyberStrikeAI base URL for strictly read-only GET /api/health + /api/vulnerabilities ingestion"},
+                        "cyberstrike_token": {"type": "string", "description": "Optional Bearer token for read-only CyberStrikeAI API access"},
+                        "cyberstrike_mode": {"type": "string", "enum": ["auto", "audit", "api"], "default": "auto"},
+                        "enable_leangate_path_accuracy": {"type": "boolean", "default": True, "description": "Enable LeanGate mathematical explorable-path accuracy verifier (formal/lean4/ExplorablePathAccuracyInvariants.lean)"},
                         "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds for ensemble and exhaustive local stages"},
                     },
                 },
@@ -1171,6 +1176,11 @@ class TerminatorMCPServer:
                         "enable_diff_review": {"type": "boolean", "default": False},
                         "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
                         "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
+                        "enable_cyberstrike_ai": {"type": "boolean", "default": True, "description": "Enable defensive read-only CyberStrikeAI (Sycun/CyberStrikeAI) bridge, config/recipe auditor & full-clone auto-provisioning (zero C2/webshell)"},
+                        "cyberstrike_url": {"type": "string", "description": "Optional loopback or authorized CyberStrikeAI base URL for strictly read-only GET /api/health + /api/vulnerabilities ingestion"},
+                        "cyberstrike_token": {"type": "string", "description": "Optional Bearer token for read-only CyberStrikeAI API access"},
+                        "cyberstrike_mode": {"type": "string", "enum": ["auto", "audit", "api"], "default": "auto"},
+                        "enable_leangate_path_accuracy": {"type": "boolean", "default": True, "description": "Enable LeanGate mathematical explorable-path accuracy verifier (formal/lean4/ExplorablePathAccuracyInvariants.lean)"},
                         "enable_droid_llm_hunter": {"type": "boolean", "description": "Optional override for conditional Droid-LLM-Hunter Android APK/Manifest scanning (omitted = auto-conditional on Android targets)"},
                         "apk_path": {"type": "string", "description": "Optional explicit path to an Android .apk/.xapk/.apks/.aab file"},
                         "android_package": {"type": "string", "description": "Optional Android package name to pull from an authorized USB ADB device"},
@@ -1418,6 +1428,11 @@ class TerminatorMCPServer:
                         "enable_codex_review": {"type": "boolean", "default": False, "description": "Opt-in OpenAI Codex / OpenAI-compatible security review adapter"},
                         "enable_strix": {"type": "boolean", "default": False, "description": "Opt-in resource-gated Strix agent (requires Docker + >=12GB RAM + >=4GB free RAM + >=4 CPUs + >=10GB free disk)"},
                         "strix_mode": {"type": "string", "enum": ["quick", "standard", "deep"], "default": "quick"},
+                        "enable_cyberstrike_ai": {"type": "boolean", "default": True, "description": "Enable defensive read-only CyberStrikeAI (Sycun/CyberStrikeAI) bridge, config/recipe auditor & full-clone auto-provisioning (zero C2/webshell)"},
+                        "cyberstrike_url": {"type": "string", "description": "Optional loopback or authorized CyberStrikeAI base URL for strictly read-only GET /api/health + /api/vulnerabilities ingestion"},
+                        "cyberstrike_token": {"type": "string", "description": "Optional Bearer token for read-only CyberStrikeAI API access"},
+                        "cyberstrike_mode": {"type": "string", "enum": ["auto", "audit", "api"], "default": "auto"},
+                        "enable_leangate_path_accuracy": {"type": "boolean", "default": True, "description": "Enable LeanGate mathematical explorable-path accuracy verifier (formal/lean4/ExplorablePathAccuracyInvariants.lean)"},
                         "max_duration_sec": {"type": "number", "description": "Optional cooperative scan time budget in seconds for ensemble and exhaustive local stages"},
                     },
                 },
@@ -3791,6 +3806,19 @@ class TerminatorMCPServer:
             strix_mode = (self._parse_strict_str(args, "strix_mode", "quick") or "quick").strip().lower()
             if strix_mode not in ("quick", "standard", "deep"):
                 raise ValueError(f"Unsupported strix_mode {strix_mode!r}; expected 'quick', 'standard', or 'deep'.")
+            enable_cyberstrike_ai = bool(self._parse_strict_bool(args, "enable_cyberstrike_ai", True))
+            cyberstrike_url = self._parse_strict_str(args, "cyberstrike_url", None, allow_empty=True) or None
+            cyberstrike_token = self._parse_strict_str(args, "cyberstrike_token", None, allow_empty=True) or None
+            cyberstrike_mode = (self._parse_strict_str(args, "cyberstrike_mode", "auto") or "auto").strip().lower()
+            if cyberstrike_mode not in ("auto", "audit", "api"):
+                raise ValueError(f"Unsupported cyberstrike_mode {cyberstrike_mode!r}; expected 'auto', 'audit', or 'api'.")
+            if cyberstrike_url:
+                from engine.cyberstrike_ai_bridge import validate_cyberstrike_api_url as _mcp_val_cs_url
+
+                ok_cs, reason_cs, _ = _mcp_val_cs_url(cyberstrike_url, authorized=authorized)
+                if not ok_cs:
+                    raise PermissionError(f"CyberStrikeAI URL validation failed: {reason_cs}")
+            enable_leangate_path_accuracy = bool(self._parse_strict_bool(args, "enable_leangate_path_accuracy", True))
             max_duration_sec = self._parse_strict_float(
                 args,
                 "max_duration_sec",
@@ -4036,6 +4064,11 @@ class TerminatorMCPServer:
                     enable_codex_review=enable_codex_review,
                     enable_strix=enable_strix,
                     strix_mode=strix_mode,
+                    enable_cyberstrike_ai=enable_cyberstrike_ai,
+                    cyberstrike_url=cyberstrike_url,
+                    cyberstrike_token=cyberstrike_token,
+                    cyberstrike_mode=cyberstrike_mode,
+                    enable_leangate_path_accuracy=enable_leangate_path_accuracy,
                     max_duration_sec=max_duration_sec,
                 )
                 local_stride_target = resolved_repo or resolved_path
@@ -4125,6 +4158,19 @@ class TerminatorMCPServer:
             enable_diff_review = bool(self._parse_strict_bool(args, "enable_diff_review", False))
             enable_strix = bool(self._parse_strict_bool(args, "enable_strix", False))
             strix_mode = self._parse_strict_str(args, "strix_mode", "quick") or "quick"
+            enable_cyberstrike_ai = bool(self._parse_strict_bool(args, "enable_cyberstrike_ai", True))
+            cyberstrike_url = self._parse_strict_str(args, "cyberstrike_url", None, allow_empty=True) or None
+            cyberstrike_token = self._parse_strict_str(args, "cyberstrike_token", None, allow_empty=True) or None
+            cyberstrike_mode = (self._parse_strict_str(args, "cyberstrike_mode", "auto") or "auto").strip().lower()
+            if cyberstrike_mode not in ("auto", "audit", "api"):
+                raise ValueError(f"Unsupported cyberstrike_mode {cyberstrike_mode!r}; expected 'auto', 'audit', or 'api'.")
+            if cyberstrike_url:
+                from engine.cyberstrike_ai_bridge import validate_cyberstrike_api_url as _mcp_val_cs_url
+
+                ok_cs, reason_cs, _ = _mcp_val_cs_url(cyberstrike_url, authorized=authorized)
+                if not ok_cs:
+                    raise PermissionError(f"CyberStrikeAI URL validation failed: {reason_cs}")
+            enable_leangate_path_accuracy = bool(self._parse_strict_bool(args, "enable_leangate_path_accuracy", True))
             enable_dlh = self._parse_strict_bool(args, "enable_droid_llm_hunter", None)
             apk_path = self._parse_strict_str(args, "apk_path", None, allow_empty=True) or None
             android_package = self._parse_strict_str(args, "android_package", None, allow_empty=True) or None
@@ -4168,6 +4214,11 @@ class TerminatorMCPServer:
                     enable_codeql=enable_codeql_arg,
                     enable_strix=enable_strix,
                     strix_mode=strix_mode,
+                    enable_cyberstrike_ai=enable_cyberstrike_ai,
+                    cyberstrike_url=cyberstrike_url,
+                    cyberstrike_token=cyberstrike_token,
+                    cyberstrike_mode=cyberstrike_mode,
+                    enable_leangate_path_accuracy=enable_leangate_path_accuracy,
                     enable_droid_llm_hunter=enable_dlh,
                     apk_path=apk_path,
                     android_package=android_package,
