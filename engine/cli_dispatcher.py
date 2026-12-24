@@ -494,7 +494,7 @@ def _dispatch_mode_commands(
 
     if (getattr(args, "enable_program_schema", False) or active_mode == "program-schema") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_program_schema", cmd_program_schema)(args)
-        return
+        return True, False, False
     if (getattr(args, "enable_phi", False) or active_mode == "phi") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_phi", cmd_phi)(args)
         return True, False, False

@@ -518,3 +518,374 @@ def test_regression_program_scope_schema_skill_grounding_and_single_rule_file(
         assert "evaluate_program_scope_schema" in mcp_tools
     finally:
         srv.close()
+
+
+def test_regression_dict_schema_in_signal_exclusions_and_rich_campaign_metadata_preserved(
+    tmp_path: Path,
+) -> None:
+    schema = build_program_scope_schema(
+        "shopify",
+        structured_scopes=[
+            {
+                "asset_identifier": "https://github.com/Shopify/shopify-app-js",
+                "asset_type": "SOURCE_CODE",
+                "eligible_for_submission": True,
+                "eligible_for_bounty": True,
+                "max_severity": "critical",
+            },
+            {
+                "asset_identifier": "shopify/shopify-api-php",
+                "asset_type": "SOURCE_CODE",
+                "eligible_for_submission": False,
+                "eligible_for_bounty": False,
+            },
+        ],
+        policy_text="Open redirect (CWE-601) is ineligible unless chained.",
+        dry_run=True,
+    )
+    # Passing dict representation (e.g., campaign.program_scope_schema) MUST NOT trigger missing_program_schema
+    valid_sqli = {
+        "rule_id": "SQLI-1",
+        "title": "SQL Injection in shopify-app-js",
+        "cwe": "CWE-89",
+        "severity": "critical",
+        "asset_identifier": "https://github.com/Shopify/shopify-app-js",
+    }
+    assert check_hackerone_signal_exclusions(valid_sqli, program_schema=schema.to_dict()) is None
+
+    # Dict schema must also block program-schema-excluded findings via the program_schema branch
+    schema_with_oos = build_program_scope_schema(
+        "shopify",
+        structured_scopes=[
+            {"asset_identifier": "https://github.com/Shopify/shopify-app-js", "asset_type": "SOURCE_CODE", "eligible_for_submission": True},
+            {"asset_identifier": "legacy-admin.shopify.com", "asset_type": "URL", "eligible_for_submission": False},
+        ],
+        dry_run=True,
+    )
+    oos_sqli = {
+        "rule_id": "SQLI-OOS",
+        "title": "SQL Injection on legacy-admin.shopify.com",
+        "cwe": "CWE-89",
+        "severity": "critical",
+        "asset_identifier": "legacy-admin.shopify.com",
+        "description": "Authenticated SQL injection on legacy admin host.",
+    }
+    excl_oos = check_hackerone_signal_exclusions(oos_sqli, program_schema=schema_with_oos.to_dict())
+    assert excl_oos is not None and "program_schema" in excl_oos
+
+    bad_redirect = {
+        "rule_id": "REDIR-1",
+        "title": "Unchained Open Redirect",
+        "cwe": "CWE-601",
+        "severity": "high",
+        "description": "Unchained open redirect with no account takeover.",
+    }
+    excl = check_hackerone_signal_exclusions(bad_redirect, program_schema=schema.to_dict())
+    assert excl is not None
+
+    # HackerOnePorter.port_findings must preserve rich campaign.program_scope_schema metadata
+    porter = HackerOnePorter(output_dir=str(tmp_path / "porter_out"))
+    from engine.hackerone_porter import HackerOneCampaign
+
+    camp = HackerOneCampaign(
+        handle="shopify",
+        name="Shopify",
+        url="https://hackerone.com/shopify",
+        submit_url="https://hackerone.com/shopify/reports/new",
+        in_scope_assets=["https://github.com/Shopify/shopify-app-js"],
+        out_of_scope_assets=["shopify/shopify-api-php"],
+        program_scope_schema=schema.to_dict(),
+    )
+    porter.resolve_campaign = lambda **kw: (camp, [camp])  # type: ignore[method-assign]
+    porter.port_findings(
+        [bad_redirect],
+        program_handle="shopify",
+        dry_run=True,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    in_assets = camp.program_scope_schema.get("in_scope_assets") or []
+    assert any(
+        a.get("asset_identifier") == "https://github.com/Shopify/shopify-app-js"
+        and a.get("eligible_for_bounty") is True
+        and a.get("max_severity") == "critical"
+        for a in in_assets
+    )
+
+
+def test_regression_autonomous_24x7_hunter_blocks_deprecated_repo_oos_url_and_freeze_but_allows_general(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.setenv("RFCHUNT_DISABLE_AUTOHUNT_RESUME", "1")
+
+    from engine.autonomous_24x7_hunter import Autonomous24x7Config, Autonomous24x7Hunter
+
+    deprecated_repo = tmp_path / "shopify-api-php"
+    (deprecated_repo / ".git").mkdir(parents=True)
+    (deprecated_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/shopify/shopify-api-php.git\n',
+        encoding="utf-8",
+    )
+    (deprecated_repo / "index.php").write_text("<?php echo 'deprecated'; ?>\n", encoding="utf-8")
+
+    # Persist canonical Shopify schema marking shopify/shopify-api-php deprecated & admin.shopify.com OOS
+    h1_out = tmp_path / "autohunt_h1_reports"
+    build_or_load_program_scope_schema(
+        "shopify",
+        structured_scopes=[
+            {"asset_identifier": "https://github.com/Shopify/shopify-app-js", "asset_type": "SOURCE_CODE", "eligible_for_submission": True},
+            {"asset_identifier": "shopify/shopify-api-php", "asset_type": "SOURCE_CODE", "eligible_for_submission": False, "deprecated": True},
+            {"asset_identifier": "admin.shopify.com", "asset_type": "URL", "eligible_for_submission": False},
+        ],
+        policy_text="Deprecated SDK: shopify/shopify-api-php.",
+        reports_dir=h1_out,
+        dry_run=False,
+        persist=True,
+    )
+
+    h1_scanned: list[str] = []
+    kitesurf_urls: list[str] = []
+
+    cfg_h1 = Autonomous24x7Config(
+        programs=["shopify"],
+        local_repos=[str(deprecated_repo)],
+        target_urls=["https://admin.shopify.com/login"],
+        kitesurf_cdp="http://127.0.0.1:9222",
+        authorized=True,
+        scan_profile="hackerone",
+        output_dir=str(h1_out),
+        hackerone_output_dir=str(h1_out / "hackerone"),
+        ollama_unload_policy="never",
+        dry_run=False,
+        max_cycles=1,
+        enable_deep_audit=False,
+        enable_poe_local_fallback=False,
+        enable_auto_triage=False,
+        eager_drafts=False,
+        adaptive_project_flags=False,
+    )
+    hunter_h1 = Autonomous24x7Hunter(
+        cfg_h1,
+        repo_scan_fn=lambda repo, **kw: h1_scanned.append(str(repo)) or {"findings": []},
+        kitesurf_crawl_fn=lambda url, **kw: kitesurf_urls.append(str(url)) or {},
+    )
+    outcome_h1 = hunter_h1.run_once()
+    assert h1_scanned == [], f"Deprecated repo MUST NOT be scanned under hackerone profile: {h1_scanned}"
+    assert kitesurf_urls == [], f"OOS URL MUST NOT be crawled under hackerone profile: {kitesurf_urls}"
+    swarm_sum = (
+        outcome_h1.get("swarm_summary")
+        if isinstance(outcome_h1, dict)
+        else getattr(outcome_h1, "swarm_summary", None)
+    ) or {}
+    blocked_list = swarm_sum.get("schema_blocked_targets") or []
+    assert any("deprecated" in str(b.get("status") or "") or "out_of_scope" in str(b.get("status") or "") for b in blocked_list)
+
+    # Under scan_profile="general", the exact same local repo MUST NOT be blocked by HackerOne ProgramScopeSchema
+    gen_scanned: list[str] = []
+    gen_out = tmp_path / "autohunt_gen_reports"
+    cfg_gen = Autonomous24x7Config(
+        programs=["shopify"],
+        local_repos=[str(deprecated_repo)],
+        scan_profile="general",
+        output_dir=str(gen_out),
+        hackerone_output_dir=str(gen_out / "hackerone"),
+        ollama_unload_policy="never",
+        dry_run=False,
+        max_cycles=1,
+        enable_deep_audit=False,
+        enable_poe_local_fallback=False,
+        enable_auto_triage=False,
+        eager_drafts=False,
+        adaptive_project_flags=False,
+    )
+    hunter_gen = Autonomous24x7Hunter(
+        cfg_gen,
+        repo_scan_fn=lambda repo, **kw: gen_scanned.append(str(repo)) or {"findings": []},
+    )
+    hunter_gen.run_once()
+    assert len(gen_scanned) == 1, "General scan profile MUST NOT apply HackerOne ProgramScopeSchema blocks"
+
+    # Active testing freeze in ProgramScopeSchema MUST block both scouts AND live Kitesurf/HAR under hackerone profile
+    freeze_out = tmp_path / "autohunt_freeze_reports"
+    now_utc = datetime.now(UTC)
+    rl_dir = freeze_out / "rl_calibration"
+    rl_dir.mkdir(parents=True, exist_ok=True)
+    (rl_dir / "gmail_h1_rl_state.json").write_text(
+        json.dumps(
+            {
+                "discovered_rules": {
+                    "testing_freezes": [
+                        {
+                            "program_handle": "manulife",
+                            "freeze_start_utc": (now_utc - timedelta(days=1)).isoformat(),
+                            "freeze_end_utc": (now_utc + timedelta(days=5)).isoformat(),
+                            "source_subject": "Manulife Year-End Testing Freeze",
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    in_scope_repo = tmp_path / "manulife_portal"
+    in_scope_repo.mkdir(parents=True)
+    (in_scope_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    freeze_scanned: list[str] = []
+    freeze_urls: list[str] = []
+    cfg_freeze = Autonomous24x7Config(
+        programs=["manulife"],
+        local_repos=[str(in_scope_repo)],
+        target_urls=["https://portal.manulife.com/"],
+        kitesurf_cdp="http://127.0.0.1:9222",
+        authorized=True,
+        scan_profile="hackerone",
+        output_dir=str(freeze_out),
+        hackerone_output_dir=str(freeze_out / "hackerone"),
+        ollama_unload_policy="never",
+        dry_run=False,
+        max_cycles=1,
+        enable_deep_audit=False,
+        enable_poe_local_fallback=False,
+        enable_auto_triage=False,
+        eager_drafts=False,
+        adaptive_project_flags=False,
+    )
+    hunter_freeze = Autonomous24x7Hunter(
+        cfg_freeze,
+        repo_scan_fn=lambda repo, **kw: freeze_scanned.append(str(repo)) or {"findings": []},
+        kitesurf_crawl_fn=lambda url, **kw: freeze_urls.append(str(url)) or {},
+    )
+    outcome_freeze = hunter_freeze.run_once()
+    assert freeze_scanned == [], "Active testing freeze MUST prevent scout execution"
+    assert freeze_urls == [], "Active testing freeze MUST prevent live Kitesurf crawling"
+    crawled_cnt = (
+        outcome_freeze.get("kitesurf_urls_crawled")
+        if isinstance(outcome_freeze, dict)
+        else getattr(outcome_freeze, "kitesurf_urls_crawled", 0)
+    )
+    assert crawled_cnt == 0
+
+
+def test_regression_autonomous_hunt_script_blocks_schema_even_with_allow_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.setenv("RFCHUNT_DISABLE_AUTOHUNT_RESUME", "1")
+
+    from scripts.autonomous_hunt import build_parser, execute_hunt_cycle
+
+    bad_repo = tmp_path / "shopify__shopify-api-php"
+    (bad_repo / ".git").mkdir(parents=True)
+    (bad_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/shopify/shopify-api-php.git\n',
+        encoding="utf-8",
+    )
+    (bad_repo / "app.php").write_text("<?php echo 'legacy'; ?>\n", encoding="utf-8")
+
+    out_dir = tmp_path / "hunt_out"
+    build_or_load_program_scope_schema(
+        "shopify",
+        structured_scopes=[
+            {"asset_identifier": "https://github.com/Shopify/shopify-app-js", "asset_type": "SOURCE_CODE", "eligible_for_submission": True},
+            {"asset_identifier": "shopify/shopify-api-php", "asset_type": "SOURCE_CODE", "eligible_for_submission": False, "deprecated": True},
+        ],
+        reports_dir=out_dir,
+        dry_run=False,
+        persist=True,
+    )
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "--target",
+            str(bad_repo),
+            "--program",
+            "shopify",
+            "--allow-blocked",
+            "--out",
+            str(out_dir),
+            "--dry-run",
+            "--skip-freshness",
+            "--skip-lean",
+        ]
+    )
+    summary = execute_hunt_cycle(args, 1)
+    targets = summary.get("targets_audited") or []
+    assert len(targets) == 1
+    assert targets[0]["status"] == "skipped_program_scope_schema"
+    assert summary.get("failed_steps") == []
+    # Stage 2/3 scanners MUST NOT be scheduled for a schema-blocked repo even with --allow-blocked
+    step_labels = [str(s.get("label") or "") for s in (summary.get("steps") or [])]
+    assert not any("stage2_fast_ooda" in lbl or "stage3_ensemble_audit" in lbl for lbl in step_labels)
+
+
+def test_regression_bounty_audit_pipeline_sqlite_reason_for_schema_blocked_high_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "1")
+    monkeypatch.setenv("RFCHUNT_DISABLE_AUTOHUNT_RESUME", "1")
+
+    repo_dir = tmp_path / "shopify_app_js"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "redirect.js").write_text("export function go(u) { return u; }\n", encoding="utf-8")
+
+    rep_dir = tmp_path / "pipeline_reports"
+    high_open_redirect = {
+        "rule_id": "H1-REDIR-HIGH",
+        "title": "Unchained Open Redirect in redirect helper",
+        "cwe": "CWE-601",
+        "severity": "HIGH",
+        "file_path": str(repo_dir / "redirect.js"),
+        "line_number": 1,
+        "description": "Unchained open redirect with no account takeover or SSRF impact.",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poc_verified_runtime": True,
+        "poe_level": 3,
+        "poc_transcript": "exit_code=0 stdout='redirected to https://evil.example'",
+        "taint_path": "req.query.next -> go(u)",
+        "attacker_entry_point": "req.query.next",
+        "sink_expression": "return u",
+    }
+
+    monkeypatch.setattr(
+        "engine.bounty_audit_pipeline._collect_generalized_bounty_findings",
+        lambda *a, **kw: ([dict(high_open_redirect)], {}),
+    )
+    db_file = rep_dir / "bounty_tickets.sqlite3"
+    res = run_reusable_bounty_audit(
+        repo_path=repo_dir,
+        program_handle="shopify",
+        program_name="Shopify",
+        github_repo="Shopify/shopify-app-js",
+        policy_text=SHOPIFY_POLICY_MD,
+        structured_scopes=[
+            {"asset_identifier": "https://github.com/Shopify/shopify-app-js", "asset_type": "SOURCE_CODE", "eligible_for_submission": True},
+        ],
+        external_policy_docs={
+            "https://www.shopify.com/bugbounty/criteria?q=ineligible-issues": SHOPIFY_CRITERIA_HTML,
+        },
+        scan_profile=SCAN_PROFILE_HACKERONE,
+        db_path=db_file,
+        output_dir=rep_dir / "drafts",
+        write_drafts=True,
+        persist_sqlite=True,
+        enable_poe_escalation=False,
+        allow_network=False,
+    )
+    assert res["dropped_count"] == 0
+    assert res["drafts_written"] == []
+    import sqlite3
+
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        rows = [dict(r) for r in conn.execute("SELECT * FROM tickets WHERE program_handle = ?", ("shopify",)).fetchall()]
+        all_table_rows: dict[str, list[dict[str, Any]]] = {}
+        for tbl in tables:
+            if re.match(r"^[A-Za-z0-9_]+$", tbl):
+                all_table_rows[tbl] = [dict(r) for r in conn.execute(f"SELECT * FROM {tbl}").fetchall()]
+    assert len(rows) >= 1
+    assert rows[0]["state"] == "informative_prevented"
+    reason_blob = json.dumps(all_table_rows, default=str)
+    assert "program_scope_schema_blocked" in reason_blob
+    assert "below_hackerone_high_critical_floor" not in reason_blob

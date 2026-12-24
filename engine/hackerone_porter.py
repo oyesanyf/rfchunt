@@ -8773,13 +8773,31 @@ class HackerOnePorter:
 
             eff_scopes = structured_scopes_override
             if eff_scopes is None:
-                eff_scopes = [
-                    {"asset_identifier": a, "eligible_for_submission": True}
-                    for a in (campaign.in_scope_assets or [])
-                ] + [
-                    {"asset_identifier": o, "eligible_for_submission": False}
-                    for o in (campaign.out_of_scope_assets or [])
+                camp_schema_dict = (
+                    campaign.program_scope_schema
+                    if isinstance(campaign.program_scope_schema, dict)
+                    else {}
+                )
+                rich_in = [
+                    dict(x)
+                    for x in (camp_schema_dict.get("in_scope_assets") or [])
+                    if isinstance(x, dict) and x.get("asset_identifier")
                 ]
+                rich_out = [
+                    dict(x)
+                    for x in (camp_schema_dict.get("out_of_scope_assets") or [])
+                    if isinstance(x, dict) and x.get("asset_identifier")
+                ]
+                if rich_in or rich_out:
+                    eff_scopes = rich_in + rich_out
+                else:
+                    eff_scopes = [
+                        {"asset_identifier": a, "eligible_for_submission": True}
+                        for a in (campaign.in_scope_assets or [])
+                    ] + [
+                        {"asset_identifier": o, "eligible_for_submission": False}
+                        for o in (campaign.out_of_scope_assets or [])
+                    ]
             active_program_schema = build_or_load_program_scope_schema(
                 campaign.handle,
                 program_name=campaign.name,
@@ -9165,7 +9183,7 @@ class HackerOnePorter:
                             )
                             ps_violates_schema = not ps_l4_v.allowed
                         except Exception:  # noqa: BLE001
-                            ps_violates_schema = False
+                            ps_violates_schema = True
 
                     lean_cand = {
                         "matched_structured_scope": draft.scope_match_status != "out_of_scope",
@@ -9997,13 +10015,31 @@ class HackerOneAutonomousRunner:
 
             eff_camp_scopes = structured_scopes_override
             if eff_camp_scopes is None:
-                eff_camp_scopes = [
-                    {"asset_identifier": a, "eligible_for_submission": True}
-                    for a in (camp.in_scope_assets or [])
-                ] + [
-                    {"asset_identifier": o, "eligible_for_submission": False}
-                    for o in (camp.out_of_scope_assets or [])
+                camp_schema_dict = (
+                    camp.program_scope_schema
+                    if isinstance(camp.program_scope_schema, dict)
+                    else {}
+                )
+                rich_in = [
+                    dict(x)
+                    for x in (camp_schema_dict.get("in_scope_assets") or [])
+                    if isinstance(x, dict) and x.get("asset_identifier")
                 ]
+                rich_out = [
+                    dict(x)
+                    for x in (camp_schema_dict.get("out_of_scope_assets") or [])
+                    if isinstance(x, dict) and x.get("asset_identifier")
+                ]
+                if rich_in or rich_out:
+                    eff_camp_scopes = rich_in + rich_out
+                else:
+                    eff_camp_scopes = [
+                        {"asset_identifier": a, "eligible_for_submission": True}
+                        for a in (camp.in_scope_assets or [])
+                    ] + [
+                        {"asset_identifier": o, "eligible_for_submission": False}
+                        for o in (camp.out_of_scope_assets or [])
+                    ]
             active_schema, pre_test_check = enforce_program_schema_before_testing(
                 camp.handle,
                 repo_path=local_repo_path if (local_repo_path and Path(local_repo_path).exists()) else None,
@@ -10060,12 +10096,25 @@ class HackerOneAutonomousRunner:
                 )
                 continue
 
-            # Enforce HackerOne 3-Tier RoE Compliance Decision
-            if rules.automated_scanning_prohibited:
+            # Enforce HackerOne 3-Tier RoE Compliance Decision (merging ProgramScopeSchema constraints)
+            effective_auto_prohibited = bool(
+                rules.automated_scanning_prohibited
+                or active_schema.testing_constraints.automated_scanning_prohibited
+            )
+            effective_in_scope_hosts = list(
+                dict.fromkeys([*(rules.in_scope_hosts or []), *(active_schema.in_scope_hosts or [])])
+            )
+            effective_in_scope_repos = list(
+                dict.fromkeys([*(rules.in_scope_repos or []), *(active_schema.in_scope_repos or [])])
+            )
+            effective_excluded_vuln_classes = sorted(
+                set(rules.excluded_vuln_classes or []) | set(active_schema.excluded_vuln_classes or [])
+            )
+            if effective_auto_prohibited:
                 live_scan_policy_decision = "BLOCKED_BY_ROE_EXPLICITLY_PROHIBITED_SAFE_HARBOR"
             elif rules.missing_attribution_username:
                 live_scan_policy_decision = "BLOCKED_MISSING_REQUIRED_ATTRIBUTION_USERNAME"
-            elif rules.in_scope_hosts:
+            elif effective_in_scope_hosts:
                 live_scan_policy_decision = "ELIGIBLE_WITH_RATE_LIMIT_AND_HITL_APPROVAL"
             else:
                 live_scan_policy_decision = "NO_LIVE_HOSTS_IN_SCOPE"
@@ -10103,8 +10152,8 @@ class HackerOneAutonomousRunner:
                             **tel,
                         }
                     )
-            elif rules.in_scope_repos:
-                for repo_url in rules.in_scope_repos[:2]:
+            elif effective_in_scope_repos:
+                for repo_url in effective_in_scope_repos[:2]:
                     repo_schema_check = evaluate_target_against_program_schema(
                         active_schema,
                         target_repo=repo_url,
@@ -10215,14 +10264,14 @@ class HackerOneAutonomousRunner:
 
             h1_proxy_decision = evaluate_proxy_switch(
                 repo_path=local_repo_path if (local_repo_path and Path(local_repo_path).exists()) else None,
-                target_host=(rules.in_scope_hosts[0] if rules.in_scope_hosts else None),
+                target_host=(effective_in_scope_hosts[0] if effective_in_scope_hosts else None),
                 findings=audit_findings,
                 custom_headers=list(rules.required_headers),
                 user_agent=rules.required_user_agent,
                 max_rps=rules.max_rps,
                 policy_text=camp.policy_text,
-                automated_scanning_prohibited=rules.automated_scanning_prohibited,
-                authorized=bool(not rules.automated_scanning_prohibited and not rules.missing_attribution_username and rules.in_scope_hosts),
+                automated_scanning_prohibited=effective_auto_prohibited,
+                authorized=bool(not effective_auto_prohibited and not rules.missing_attribution_username and effective_in_scope_hosts),
                 dry_run=dry_run,
             ).to_dict()
 
@@ -10234,7 +10283,7 @@ class HackerOneAutonomousRunner:
                     "pre_test_schema_check": pre_test_check.to_dict(),
                     "roe_compliance": {
                         "automation_tier": rules.automation_tier,
-                        "automated_scanning_prohibited": rules.automated_scanning_prohibited,
+                        "automated_scanning_prohibited": effective_auto_prohibited,
                         "prohibition_evidence": rules.prohibition_evidence,
                         "max_rps": rules.max_rps,
                         "required_headers": rules.required_headers,
@@ -10242,7 +10291,7 @@ class HackerOneAutonomousRunner:
                         "no_out_of_scope_redirects": rules.no_out_of_scope_redirects,
                         "poc_required": rules.poc_required,
                         "ai_disclosure_required": rules.ai_disclosure_required,
-                        "excluded_vuln_classes": rules.excluded_vuln_classes,
+                        "excluded_vuln_classes": effective_excluded_vuln_classes,
                         "cool_off_enforced": eff_cool_off,
                         "safe_harbor_status": rules.safe_harbor_status,
                         "live_scan_policy_decision": live_scan_policy_decision,

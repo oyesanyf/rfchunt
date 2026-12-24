@@ -1001,6 +1001,9 @@ def run_reusable_bounty_audit(
                 elif h1_sev_eligible:
                     persist_state = "held_cool_off"
                     persist_reason = "reusable_pipeline_defensive_cool_off_draft"
+                elif schema_blocked:
+                    persist_state = "informative_prevented"
+                    persist_reason = f"program_scope_schema_blocked:{ps_v.get('verdict', 'rule_violation')}"
                 elif r3_gate is not None and not r3_gate["passed"] and sev_low in ("high", "critical"):
                     persist_state = "hardening_pr_only"
                     persist_reason = f"r3_blocked:{r3_gate['rejection_code']}"

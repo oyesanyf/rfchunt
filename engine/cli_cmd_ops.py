@@ -3142,10 +3142,15 @@ def cmd_program_schema(args):
 
     policy_text = ""
     pol_file = getattr(args, "hackerone_policy_file", None)
-    if pol_file and Path(str(pol_file)).is_file():
-        policy_text = Path(str(pol_file)).read_text(encoding="utf-8", errors="replace")
+    if pol_file:
+        pol_p = Path(str(pol_file))
+        if not pol_p.is_file():
+            raise FileNotFoundError(f"Policy file not found: {pol_p}")
+        policy_text = pol_p.read_text(encoding="utf-8", errors="replace")
 
     scopes_file = getattr(args, "program_policy_scopes_file", None)
+    if scopes_file and not Path(str(scopes_file)).is_file():
+        raise FileNotFoundError(f"Policy scopes file not found: {scopes_file}")
     ext_urls = list(getattr(args, "program_policy_urls", None) or [])
     fetch_ext = bool(getattr(args, "program_schema_fetch_external", False)) and not dry_run
     elig_db_path = getattr(args, "eligibility_db", None)
@@ -3154,7 +3159,7 @@ def cmd_program_schema(args):
     schema = build_or_load_program_scope_schema(
         handle,
         policy_text=policy_text,
-        policy_scopes_path=scopes_file if scopes_file and Path(str(scopes_file)).is_file() else None,
+        policy_scopes_path=scopes_file if scopes_file else None,
         external_policy_urls=ext_urls,
         eligibility_db_path=elig_db_path,
         researcher_username=researcher_username,
@@ -3167,23 +3172,41 @@ def cmd_program_schema(args):
     local_target = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
     host_target = str(getattr(args, "host", None) or "").strip()
     if host_target in ("127.0.0.1", "localhost") and not any(
-        a in ("--host", "-H") or str(a).startswith("--host=") for a in (getattr(args, "_raw_cli_argv", None) or ())
+        a in ("--host", "-H", "--target") or str(a).startswith(("--host=", "--target="))
+        for a in (getattr(args, "_raw_cli_argv", None) or ())
     ):
         host_target = ""
 
     target_check = None
     if local_target or host_target:
-        target_check = evaluate_target_against_program_schema(
-            schema,
-            repo_path=local_target if local_target and Path(str(local_target)).exists() else None,
-            host=host_target,
-            mode="live" if host_target and not local_target else "static",
-        ).to_dict()
+        if local_target and not Path(str(local_target)).exists():
+            target_check = {
+                "allowed": False,
+                "status": "blocked_missing_target_path",
+                "program_handle": schema.program_handle,
+                "schema_parsed": True,
+                "schema_sha256": schema.schema_sha256,
+                "violated_rules": [f"missing_target_path:{local_target}"],
+                "recommended_action": "verify_target_path_exists",
+                "rationale": f"Target path does not exist: {local_target}",
+            }
+        else:
+            is_url_host = "://" in host_target
+            target_check = evaluate_target_against_program_schema(
+                schema,
+                repo_path=local_target if local_target else None,
+                target_url=host_target if is_url_host else "",
+                host="" if is_url_host else host_target,
+                mode="live" if host_target and not local_target else "static",
+            ).to_dict()
 
     finding_verdicts: List[Dict[str, Any]] = []
     f_json = getattr(args, "findings_json", None)
-    if f_json and Path(str(f_json)).is_file():
-        raw_f = json.loads(Path(str(f_json)).read_text(encoding="utf-8", errors="replace"))
+    if f_json:
+        fj_p = Path(str(f_json))
+        if not fj_p.is_file():
+            raise FileNotFoundError(f"Findings JSON file not found: {fj_p}")
+        raw_f = json.loads(fj_p.read_text(encoding="utf-8", errors="replace"))
         f_list = raw_f.get("findings", []) if isinstance(raw_f, dict) else (raw_f if isinstance(raw_f, list) else [])
         for item in f_list:
             if isinstance(item, dict):
@@ -3197,10 +3220,16 @@ def cmd_program_schema(args):
                 )
 
     cache_p = schema_cache_path(schema.program_handle, reports_dir=out_dir)
+    if dry_run:
+        schema_path_out: str | None = f"[dry-run] {cache_p}"
+    elif schema.program_handle == "generic":
+        schema_path_out = None
+    else:
+        schema_path_out = str(cache_p)
     payload: Dict[str, Any] = {
         "status": "dry_run_schema_parsed" if dry_run else "schema_parsed",
         "dry_run": dry_run,
-        "schema_path": f"[dry-run] {cache_p}" if dry_run else str(cache_p),
+        "schema_path": schema_path_out,
         "schema_summary": schema.to_summary_dict(),
         "schema": schema.to_dict(),
         "target_check": target_check,

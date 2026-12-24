@@ -3390,9 +3390,13 @@ class TerminatorMCPServer:
                         "findings": {"type": "array", "items": {"type": "object"}, "description": "Optional list of candidate findings to evaluate losslessly"},
                         "policy_text": {"type": "string", "default": ""},
                         "policy_scopes_html": {"type": "string", "default": ""},
+                        "policy_scopes_path": {"type": "string", "default": "", "description": "Optional local path to a saved policy_scopes HTML/JSON/Markdown file"},
                         "structured_scopes": {"type": "array", "items": {"type": "object"}},
+                        "scope_exclusions": {"type": "array", "items": {"type": "object"}},
+                        "weaknesses": {"type": "array", "items": {"type": "object"}},
                         "external_policy_urls": {"type": "array", "items": {"type": "string"}},
                         "external_policy_docs": {"type": "object"},
+                        "eligibility_db_path": {"type": "string", "default": ""},
                         "reports_dir": {"type": "string", "default": "reports"},
                         "dry_run": {"type": "boolean", "default": True},
                     },
@@ -9295,10 +9299,15 @@ class TerminatorMCPServer:
                 persist=persist and not dry_run,
             )
             cache_p = schema_cache_path(schema_obj.program_handle, reports_dir=reports_base)
+            persisted = bool(persist and not dry_run and schema_obj.program_handle != "generic")
             return {
                 "status": "dry_run_schema_parsed" if dry_run else "schema_parsed",
                 "dry_run": dry_run,
-                "schema_path": f"[dry-run] {cache_p}" if dry_run else str(cache_p),
+                "schema_path": (
+                    f"[dry-run] {cache_p}"
+                    if dry_run and schema_obj.program_handle != "generic"
+                    else (str(cache_p) if persisted else "")
+                ),
                 "schema_summary": schema_obj.to_summary_dict(),
                 "schema": schema_obj.to_dict(),
                 "dropped_count": 0,
@@ -9307,6 +9316,7 @@ class TerminatorMCPServer:
         elif name == "evaluate_program_scope_schema":
             self._reject_shell_execution(args)
             from engine.program_scope_schema import (
+                PreTestTargetCheckResult,
                 enforce_program_schema_before_testing,
                 evaluate_finding_against_program_schema,
             )
@@ -9319,6 +9329,7 @@ class TerminatorMCPServer:
                 or self._parse_strict_str(args, "repo", "", allow_empty=True)
                 or ""
             )
+            missing_explicit_folder = False
             if folder_val:
                 folder_val = self._validate_mcp_scan_path(
                     folder_val,
@@ -9326,6 +9337,8 @@ class TerminatorMCPServer:
                     allow_directory=True,
                     allow_nonexistent=True,
                 )
+                if not os.path.exists(folder_val):
+                    missing_explicit_folder = True
             target_repo = self._parse_strict_str(args, "target_repo", "", allow_empty=True) or ""
             host_val = self._parse_strict_str(args, "host", "", allow_empty=True) or ""
             target_url = self._parse_strict_str(args, "target_url", "", allow_empty=True) or ""
@@ -9336,13 +9349,34 @@ class TerminatorMCPServer:
             synced_latest = self._parse_strict_bool(args, "target_synced_to_latest", None)
             pol_text = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
             ps_html = self._parse_strict_str(args, "policy_scopes_html", "", allow_empty=True) or ""
+            ps_path = self._parse_strict_str(args, "policy_scopes_path", "", allow_empty=True) or None
+            if ps_path:
+                ps_path = self._validate_mcp_scan_path(
+                    ps_path,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                )
             raw_scopes = args.get("structured_scopes")
             if raw_scopes is not None and not isinstance(raw_scopes, list):
                 raise ValueError("Parameter 'structured_scopes' must be a list of scope objects.")
+            raw_excls = args.get("scope_exclusions")
+            if raw_excls is not None and not isinstance(raw_excls, list):
+                raise ValueError("Parameter 'scope_exclusions' must be a list of exclusion objects.")
+            raw_weak = args.get("weaknesses")
+            if raw_weak is not None and not isinstance(raw_weak, list):
+                raise ValueError("Parameter 'weaknesses' must be a list of weakness objects.")
             ext_urls = self._parse_str_list(args, "external_policy_urls", []) or []
             ext_docs = args.get("external_policy_docs")
             if ext_docs is not None and not isinstance(ext_docs, dict):
                 raise ValueError("Parameter 'external_policy_docs' must be an object mapping URL -> text.")
+            elig_path = self._parse_strict_str(args, "eligibility_db_path", "", allow_empty=True) or None
+            if elig_path:
+                elig_path = self._validate_mcp_scan_path(
+                    elig_path,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                    allow_nonexistent=True,
+                )
             raw_findings = args.get("findings")
             if raw_findings is not None and not isinstance(raw_findings, list):
                 raise ValueError("Parameter 'findings' must be a list of finding objects.")
@@ -9358,7 +9392,7 @@ class TerminatorMCPServer:
             schema_obj, pre_check = enforce_program_schema_before_testing(
                 prog_handle,
                 target_repo=target_repo,
-                repo_path=folder_val or None,
+                repo_path=(folder_val if folder_val and not missing_explicit_folder else None),
                 target_url=target_url,
                 host=host_val,
                 asset_identifier=asset_ident,
@@ -9366,14 +9400,28 @@ class TerminatorMCPServer:
                 target_synced_to_latest=synced_latest,
                 policy_text=pol_text,
                 structured_scopes=raw_scopes,
+                scope_exclusions=raw_excls,
+                weaknesses=raw_weak,
                 policy_scopes_html=ps_html,
+                policy_scopes_path=ps_path,
                 external_policy_urls=ext_urls,
                 external_policy_docs=ext_docs,
+                eligibility_db_path=elig_path,
                 reports_dir=reports_base,
                 allow_network=False,
                 dry_run=dry_run,
                 persist=not dry_run,
             )
+            if missing_explicit_folder and pre_check.allowed:
+                pre_check = PreTestTargetCheckResult(
+                    allowed=False,
+                    status="blocked_missing_target_path",
+                    program_handle=schema_obj.program_handle,
+                    schema_parsed=True,
+                    schema_sha256=schema_obj.schema_sha256,
+                    violated_rules=["target_path_not_found"],
+                    rationale=f"Explicit target path does not exist: {folder_val}",
+                )
             f_verdicts: List[Dict[str, Any]] = []
             for f_item in raw_findings or ():
                 if isinstance(f_item, dict):

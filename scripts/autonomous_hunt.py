@@ -3682,6 +3682,19 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                 combined_clone_items.append(item)
                 wl_added += 1
 
+        def _resolve_schema_reports_dir(base_out: Path) -> Path:
+            if (base_out / "program_schemas").is_dir() or (base_out / "rl_calibration").is_dir():
+                return base_out
+            if (
+                base_out.name == "autonomous_hunt"
+                and (
+                    (base_out.parent / "program_schemas").is_dir()
+                    or (base_out.parent / "rl_calibration").is_dir()
+                )
+            ):
+                return base_out.parent
+            return base_out
+
         seen_target_paths = {t_path.resolve() for _, t_path in targets_to_audit}
         pending_clone_items: list[dict[str, Any]] = []
         for item in combined_clone_items:
@@ -3701,6 +3714,33 @@ def _stage_sync_mail_and_programs(ctx: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
                 continue
+            # Mandatory Pre-Clone Program Scope & Acceptable-Rules Schema Gate (never bypassed by --allow-blocked)
+            if str(item.get("program") or "").strip().lower() not in ("", "generic"):
+                from engine.program_scope_schema import (
+                    enforce_program_schema_before_testing,
+                )
+
+                _, clone_schema_chk = enforce_program_schema_before_testing(
+                    item["program"],
+                    target_repo=item["repo"],
+                    mode="static",
+                    eligibility_db_path=args.eligibility_db,
+                    reports_dir=_resolve_schema_reports_dir(out_root),
+                    allow_network=False,
+                    dry_run=bool(args.dry_run),
+                    persist=not bool(args.dry_run),
+                )
+                if not clone_schema_chk.allowed:
+                    steps.append(
+                        {
+                            "label": f"program_scope_schema_preclone_block:{item['program']}:{item['repo']}",
+                            "status": "skipped_program_scope_schema",
+                            "exit_code": 0,
+                            "reason": clone_schema_chk.status,
+                            "violated_rules": list(clone_schema_chk.violated_rules),
+                        }
+                    )
+                    continue
             if not args.dry_run and len(targets_to_audit) > 0:
                 pending_clone_items.append(
                     {
@@ -4089,19 +4129,32 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
 
         repo_slug_hint = repo_slug_override or target_repo_slug_by_path.get(str(target_dir.resolve()), "")
 
-        # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Gate (runs BEFORE any scanner)
-        if str(prog or "").strip().lower() not in ("", "generic") and not bool(getattr(args, "allow_blocked", False)):
+        # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Gate (runs BEFORE any scanner; never bypassed by --allow-blocked)
+        if str(prog or "").strip().lower() not in ("", "generic"):
             from engine.program_scope_schema import (
                 enforce_program_schema_before_testing,
             )
 
+            schema_reports_root = (
+                out_root.parent
+                if (
+                    not (out_root / "program_schemas").is_dir()
+                    and not (out_root / "rl_calibration").is_dir()
+                    and out_root.name == "autonomous_hunt"
+                    and (
+                        (out_root.parent / "program_schemas").is_dir()
+                        or (out_root.parent / "rl_calibration").is_dir()
+                    )
+                )
+                else out_root
+            )
             prog_schema, pre_schema_check = enforce_program_schema_before_testing(
                 prog,
                 repo_path=target_dir if target_dir.exists() else None,
                 target_repo=repo_slug_hint,
                 mode="static",
                 eligibility_db_path=args.eligibility_db,
-                reports_dir=out_root,
+                reports_dir=schema_reports_root,
                 allow_network=False,
                 dry_run=bool(getattr(args, "dry_run", False)),
                 persist=not bool(getattr(args, "dry_run", False)),
@@ -4622,7 +4675,14 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
 
             if dedup_db is not None:
                 step_failed = any(
-                    st.get("status") not in ("ok", "dry_run_planned", "skipped_ineligible", "skipped_already_processed")
+                    st.get("status")
+                    not in (
+                        "ok",
+                        "dry_run_planned",
+                        "skipped_ineligible",
+                        "skipped_already_processed",
+                        "skipped_program_scope_schema",
+                    )
                     for st in local_steps
                 )
                 if not step_failed:
@@ -5077,7 +5137,7 @@ def _stage_har_hunt(ctx: dict[str, Any]) -> dict[str, Any]:
             t
             for t in per_target_results
             if str(t.get("status") or "").strip().lower()
-            not in ("skipped_ineligible", "skipped_already_processed")
+            not in ("skipped_ineligible", "skipped_already_processed", "skipped_program_scope_schema")
         ]
         non_deprioritized_remaining = int(ctx.get("non_deprioritized_remaining_watchlist", 0) or 0)
         starv = assess_queue_starvation(
@@ -5934,7 +5994,14 @@ def _stage_reclaim_and_persist(ctx: dict[str, Any], state: dict[str, Any]) -> di
     failed_steps = [
         s["label"]
         for s in steps
-        if s.get("status") not in ("ok", "dry_run_planned", "skipped_ineligible", "skipped_already_processed")
+        if s.get("status")
+        not in (
+            "ok",
+            "dry_run_planned",
+            "skipped_ineligible",
+            "skipped_already_processed",
+            "skipped_program_scope_schema",
+        )
     ]
 
     dedup_summary = (

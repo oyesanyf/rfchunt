@@ -3324,6 +3324,32 @@ class Autonomous24x7Hunter:
             else self.h1_output_dir
         )
 
+    def _schema_reports_root_dir(self) -> Path:
+        """
+        Resolves the reports root holding `program_schemas/` and `rl_calibration/`.
+        Honors custom `output_dir` when callers configure `output_dir` without overriding
+        the default `hackerone_output_dir="reports/hackerone"`.
+        """
+        if (self.output_dir / "program_schemas").is_dir() or (self.output_dir / "rl_calibration").is_dir():
+            return self.output_dir
+        if (
+            self.output_dir.name.lower() == "autonomous_24x7"
+            and (
+                (self.output_dir.parent / "program_schemas").is_dir()
+                or (self.output_dir.parent / "rl_calibration").is_dir()
+            )
+        ):
+            return self.output_dir.parent
+        rep_root = self._reports_root_dir()
+        if (rep_root / "program_schemas").is_dir() or (rep_root / "rl_calibration").is_dir():
+            return rep_root
+        default_h1_str = str(getattr(Autonomous24x7Config(), "hackerone_output_dir", "reports/hackerone"))
+        if str(self.config.hackerone_output_dir or "") == default_h1_str and str(self.config.output_dir or "") != str(
+            getattr(Autonomous24x7Config(), "output_dir", "reports/autonomous_24x7")
+        ):
+            return self.output_dir
+        return rep_root
+
     def _get_active_testing_freeze(self, program_handle: str) -> Optional[Dict[str, Any]]:
         """Returns active email-announced testing freeze metadata for a program, if any."""
         if str(self.config.scan_profile or "hackerone").strip().lower() != "hackerone":
@@ -3334,7 +3360,7 @@ class Autonomous24x7Hunter:
         try:
             return is_program_in_testing_freeze(
                 clean,
-                reports_dir=self._reports_root_dir(),
+                reports_dir=self._schema_reports_root_dir(),
                 now=_utc_now_dt(float(self._clock())),
             )
         except Exception:
@@ -3716,11 +3742,17 @@ class Autonomous24x7Hunter:
 
         return _discover_target_repos(extra_repos, str(t_root))
 
-    def _maybe_auto_clone_program_targets(self, program_handle: str) -> List[str]:
+    def _maybe_auto_clone_program_targets(
+        self,
+        program_handle: str,
+        *,
+        program_schema: Optional[Any] = None,
+    ) -> List[str]:
         """
         Opt-in (`auto_clone_targets=True`) safe cloning of `https://github.com/<owner>/<repo>`
         repositories into `targets_dir / <clean_handle> / <repo>`. Invoked ONLY inside
         `run_once()` Phase 3; skipped when `dry_run=True` or `RFCHUNT_OFFLINE=1`.
+        Enforces `ProgramScopeSchema` pre-clone when `scan_profile == "hackerone"`.
         """
         if not self.config.auto_clone_targets or self.config.dry_run or not self.config.targets_dir:
             return []
@@ -3734,6 +3766,20 @@ class Autonomous24x7Hunter:
 
         clean_handle = _sanitize_clean_handle(program_handle)
         if not clean_handle:
+            return []
+
+        enforce_schema = (
+            str(self.config.scan_profile or "").strip().lower() == "hackerone"
+            and program_schema is not None
+        )
+        if enforce_schema and bool(
+            getattr(getattr(program_schema, "testing_constraints", None), "testing_freeze_active", False)
+        ):
+            self._emit_progress(
+                "AUTO_CLONE_SKIPPED",
+                f"Skipped auto-clone for {clean_handle} (reason=program_scope_schema_testing_freeze)",
+                program=clean_handle,
+            )
             return []
 
         raw_urls: List[str] = []
@@ -3806,6 +3852,29 @@ class Autonomous24x7Hunter:
             except (PermissionError, ValueError) as val_exc:
                 logger.warning("Auto-clone rejected unsafe URL %r for %s: %s", raw_url, clean_handle, val_exc)
                 continue
+
+            if enforce_schema:
+                try:
+                    from engine.program_scope_schema import evaluate_target_against_program_schema
+
+                    clone_chk = evaluate_target_against_program_schema(
+                        program_schema,
+                        target_repo=safe_url,
+                        mode="static",
+                    )
+                    if not clone_chk.allowed:
+                        self._emit_progress(
+                            "AUTO_CLONE_SKIPPED",
+                            (
+                                f"ProgramScopeSchema blocked auto-clone of {safe_url} for {clean_handle} "
+                                f"({clone_chk.status}): {clone_chk.rationale}"
+                            ),
+                            program=clean_handle,
+                        )
+                        continue
+                except Exception as schema_exc:  # noqa: BLE001
+                    logger.warning("Auto-clone fail-closed on schema error for %s: %s", safe_url, schema_exc)
+                    continue
 
             repo_slug = safe_url.rsplit("/", 1)[-1]
             clone_dst = (dest_parent / repo_slug).resolve(strict=False)
@@ -6033,6 +6102,7 @@ class Autonomous24x7Hunter:
                     repo_path=repo_path or None,
                     enable_intelligent_llm=False,
                     _skip_pre_hunt_rl_sync=True,
+                    program_schema=eager_ctx.get("program_schema"),
                 )
             except Exception as exc:
                 logger.debug("Eager draft flush skipped on %s (%s): %s", stage_label, repo_path, exc)
@@ -7011,8 +7081,40 @@ class Autonomous24x7Hunter:
                         )
                         raise _NoEligibleOpenProgramsBreak()
 
+                    # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema (built BEFORE cloning/auditing in hackerone profile)
+                    is_h1_profile = str(self.config.scan_profile or "").strip().lower() == "hackerone"
+                    pre_cycle_schema: Optional[Any] = None
+                    pre_cycle_schema_error: Optional[str] = None
+                    if (
+                        is_h1_profile
+                        and pre_prog
+                        and str(pre_prog).strip().lower() != "generic"
+                    ):
+                        try:
+                            from engine.program_scope_schema import build_or_load_program_scope_schema
+
+                            pre_cycle_schema = build_or_load_program_scope_schema(
+                                pre_prog,
+                                policy_text=self.config.policy_text_override,
+                                eligibility_db=self._get_eligibility_db(allow_create=False),
+                                program_meta=self._get_program_flag_context(pre_prog),
+                                reports_dir=self._schema_reports_root_dir(),
+                                allow_network=False,
+                                dry_run=bool(self.config.dry_run),
+                                persist=not bool(self.config.dry_run),
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            pre_cycle_schema = None
+                            pre_cycle_schema_error = str(exc)[:200]
+
                     if self.config.auto_clone_targets and not self.config.dry_run and self.config.targets_dir:
-                        outcome.auto_cloned_repos = self._maybe_auto_clone_program_targets(pre_prog)
+                        if is_h1_profile and pre_cycle_schema_error:
+                            outcome.auto_cloned_repos = []
+                        else:
+                            outcome.auto_cloned_repos = self._maybe_auto_clone_program_targets(
+                                pre_prog,
+                                program_schema=pre_cycle_schema,
+                            )
 
                     program_handle, local_repo, target_url, sel_meta = self._select_cycle_targets_intelligent(
                         cycle_no,
@@ -7098,8 +7200,9 @@ class Autonomous24x7Hunter:
                     # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Gate (hackerone profile only)
                     cycle_program_schema: Optional[Any] = None
                     schema_blocked_targets: List[Dict[str, Any]] = []
+                    schema_live_blocked = False
                     if (
-                        str(self.config.scan_profile or "").strip().lower() == "hackerone"
+                        is_h1_profile
                         and program_handle
                         and str(program_handle).strip().lower() != "generic"
                     ):
@@ -7109,16 +7212,34 @@ class Autonomous24x7Hunter:
                                 evaluate_target_against_program_schema,
                             )
 
-                            cycle_program_schema = build_or_load_program_scope_schema(
-                                program_handle,
-                                policy_text=self.config.policy_text_override,
-                                eligibility_db=self._get_eligibility_db(),
-                                program_meta=self._get_program_flag_context(program_handle),
-                                reports_dir=self._reports_root_dir(),
-                                allow_network=False,
-                                dry_run=bool(self.config.dry_run),
-                                persist=not bool(self.config.dry_run),
-                            )
+                            if (
+                                pre_cycle_schema is not None
+                                and _normalize_program_handle(program_handle) == _normalize_program_handle(pre_prog)
+                            ):
+                                cycle_program_schema = pre_cycle_schema
+                            else:
+                                cycle_program_schema = build_or_load_program_scope_schema(
+                                    program_handle,
+                                    policy_text=self.config.policy_text_override,
+                                    eligibility_db=self._get_eligibility_db(allow_create=False),
+                                    program_meta=self._get_program_flag_context(program_handle),
+                                    reports_dir=self._schema_reports_root_dir(),
+                                    allow_network=False,
+                                    dry_run=bool(self.config.dry_run),
+                                    persist=not bool(self.config.dry_run),
+                                )
+                            eager_ctx["program_schema"] = cycle_program_schema
+                            if cycle_program_schema.testing_constraints.testing_freeze_active:
+                                schema_live_blocked = True
+                                schema_blocked_targets.append(
+                                    {
+                                        "target": program_handle,
+                                        "status": "blocked_testing_freeze",
+                                        "violated_rules": ["testing_freeze_active"],
+                                        "rationale": cycle_program_schema.testing_constraints.testing_freeze_note
+                                        or f"Active testing freeze for program {program_handle!r}.",
+                                    }
+                                )
                             allowed_batch: List[Tuple[str, str]] = []
                             for r_p, r_sha in batch_targets:
                                 pre_chk = evaluate_target_against_program_schema(
@@ -7147,8 +7268,20 @@ class Autonomous24x7Hunter:
                                 else:
                                     allowed_batch.append((r_p, r_sha))
                             batch_targets = allowed_batch
-                        except Exception:  # noqa: BLE001
+                        except Exception as exc:  # noqa: BLE001
+                            # Fail-closed in hackerone profile when schema enforcement fails
                             cycle_program_schema = None
+                            schema_live_blocked = True
+                            for r_p, _ in batch_targets:
+                                schema_blocked_targets.append(
+                                    {
+                                        "repo": r_p,
+                                        "status": "blocked_program_schema_error",
+                                        "violated_rules": ["program_schema_enforcement_error"],
+                                        "rationale": str(exc)[:200],
+                                    }
+                                )
+                            batch_targets = []
 
                     workers_dispatched: List[Dict[str, Any]] = []
                     if len(batch_targets) > 1:
@@ -7255,6 +7388,12 @@ class Autonomous24x7Hunter:
                         **swarm_plan,
                         "workers_dispatched": workers_dispatched,
                         "repos_scanned": [r["repo"] for r in scanned_repo_records],
+                        "program_scope_schema": (
+                            cycle_program_schema.to_summary_dict()
+                            if cycle_program_schema is not None
+                            else None
+                        ),
+                        "schema_blocked_targets": list(schema_blocked_targets),
                     }
 
                     extra_adaptive_hars: List[str] = []
@@ -7297,13 +7436,57 @@ class Autonomous24x7Hunter:
                         ):
                             effective_target_url = str(h1_only_prof["h1_live_urls"][0])
 
-                    har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
-                        cycle_number=cycle_no,
-                        program_handle=program_handle,
-                        target_url=effective_target_url,
-                        extra_har_files=extra_adaptive_hars or None,
-                        adaptive_proxy_target=adaptive_proxy_selected,
-                    )
+                    if is_h1_profile and effective_target_url and cycle_program_schema is not None and not schema_live_blocked:
+                        try:
+                            from engine.program_scope_schema import evaluate_target_against_program_schema
+
+                            url_pre_chk = evaluate_target_against_program_schema(
+                                cycle_program_schema,
+                                target_url=effective_target_url,
+                                mode="live",
+                            )
+                            if not url_pre_chk.allowed:
+                                schema_blocked_targets.append(
+                                    {
+                                        "target_url": effective_target_url,
+                                        "status": url_pre_chk.status,
+                                        "violated_rules": list(url_pre_chk.violated_rules),
+                                        "rationale": url_pre_chk.rationale,
+                                    }
+                                )
+                                outcome.swarm_summary["schema_blocked_targets"] = list(schema_blocked_targets)
+                                self._emit_progress(
+                                    "HUNTING",
+                                    (
+                                        f"ProgramScopeSchema blocked live target URL '{effective_target_url}' "
+                                        f"({url_pre_chk.status}): {url_pre_chk.rationale}"
+                                    ),
+                                    cycle=cycle_no,
+                                    program=program_handle,
+                                )
+                                effective_target_url = None
+                        except Exception as url_exc:  # noqa: BLE001
+                            schema_blocked_targets.append(
+                                {
+                                    "target_url": effective_target_url,
+                                    "status": "blocked_program_schema_error",
+                                    "violated_rules": ["program_schema_enforcement_error"],
+                                    "rationale": str(url_exc)[:200],
+                                }
+                            )
+                            outcome.swarm_summary["schema_blocked_targets"] = list(schema_blocked_targets)
+                            effective_target_url = None
+
+                    if is_h1_profile and schema_live_blocked:
+                        har_findings, hars_hunted, kitesurf_crawled = [], 0, 0
+                    else:
+                        har_findings, hars_hunted, kitesurf_crawled = self._hunt_har_and_kitesurf(
+                            cycle_number=cycle_no,
+                            program_handle=program_handle,
+                            target_url=effective_target_url,
+                            extra_har_files=extra_adaptive_hars or None,
+                            adaptive_proxy_target=adaptive_proxy_selected,
+                        )
                     outcome.har_files_hunted = hars_hunted
                     outcome.har_findings_count = len(har_findings)
                     outcome.kitesurf_urls_crawled = kitesurf_crawled
