@@ -33,10 +33,11 @@ _GIT_COMMIT_TS_TTL_SEC = 60.0
 
 _DEPRECATION_ARCHIVE_RX = re.compile(
     r"(?:"
-    r"\b(?:this\s+(?:repository|repo|project|package|gem|module|library)\s+is\s+)?(?:archived|deprecated|unmaintained|abandoned|end\s+of\s+life|eol|retired)\b"
-    r"|\bno\s+longer\s+(?:part\s+of|maintained|supported|developed|in\s+active\s+development)\b"
-    r"|\bhas\s+been\s+(?:deprecated|archived|retired|superseded|discontinued)\b"
-    r"|\bplease\s+(?:use|migrate\s+to)\s+[^.\n]+instead\b"
+    r"\bthis\s+(?:repository|repo|project|package|gem|module|library|sdk|client|tool|plugin)\s+(?:is|has\s+been)\s+(?:now\s+)?(?:archived|deprecated|unmaintained|abandoned|end[- ]of[- ]life|eol|retired|read[- ]only)\b"
+    r"|\b(?:repository|repo|project|package|gem|module|library|sdk)\s+(?:status|state)\s*[:=-]\s*(?:archived|deprecated|unmaintained|abandoned|end[- ]of[- ]life|eol|retired)\b"
+    r"|(?:^|\n)\s*(?:#{1,3}\s*|>\s*(?:\*\*(?:notice|warning|caution|important):?\*\*\s*)?|\*\*\s*(?:notice|warning|caution|important):?\s*\*\*\s*|\[!?(?:warning|caution|important)\]\s*)(?:deprecated|archived|unmaintained|abandoned|end[- ]of[- ]life)\b(?![^\n]{0,40}\b(?:paths?|flags?|options?|settings?|apis?|endpoints?|methods?|features?|parameters?|configs?)\b)"
+    r"|\b(?:this\s+(?:repository|repo|project|package|gem|module|library|sdk)|(?:the\s+)?[a-z0-9._-]+\s+(?:sdk|gem|package|library|repo|repository)|webrick)\s+(?:is\s+)?no\s+longer\s+(?:part\s+of|maintained|supported|developed|in\s+active\s+development|actively\s+maintained)\b"
+    r"|\b(?:this\s+(?:repository|repo|project|package|gem|module|library|sdk)|(?:the\s+)?[a-z0-9._-]+\s+(?:sdk|gem|package|library|repo|repository))\s+has\s+been\s+(?:deprecated|archived|retired|superseded|discontinued)\b"
     r")",
     re.IGNORECASE,
 )

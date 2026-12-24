@@ -358,6 +358,19 @@ def test_asset_scope_gate_composer_abandoned_deprecated_sdk_and_open_redirect(tm
     assert verdict.verdict == "ASSET_DEPRECATED_OR_ARCHIVED"
     assert "composer.json" in verdict.matched_deprecation_notice
 
+    # Positive control: active repo whose README links to a "Deprecations" guide MUST stay ASSET_QUALIFIED
+    active_repo = tmp_path / "mcp-context-forge"
+    active_repo.mkdir()
+    (active_repo / "README.md").write_text(
+        "# ContextForge\n\n"
+        "| Resource | Description |\n"
+        "| **[Deprecations](https://example.org/deprecations/)** | Deprecated runtime paths and migration guidance |\n",
+        encoding="utf-8",
+    )
+    active_verdict = AssetScopeGate.evaluate_asset(active_repo, program_meta={"handle": "ibm"})
+    assert active_verdict.actively_maintained is True
+    assert active_verdict.verdict == "ASSET_QUALIFIED"
+
     # Unchained open redirect is rejected
     unchained_finding = {
         "title": "Open Redirect and URL Authority Injection in Shopify\\Utils::getEmbeddedAppUrl() (CWE-601)",
