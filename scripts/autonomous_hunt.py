@@ -4088,6 +4088,44 @@ def _stage_audit_targets(ctx: dict[str, Any]) -> dict[str, Any]:
             }
 
         repo_slug_hint = repo_slug_override or target_repo_slug_by_path.get(str(target_dir.resolve()), "")
+
+        # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Gate (runs BEFORE any scanner)
+        if str(prog or "").strip().lower() not in ("", "generic") and not bool(getattr(args, "allow_blocked", False)):
+            from engine.program_scope_schema import (
+                enforce_program_schema_before_testing,
+            )
+
+            prog_schema, pre_schema_check = enforce_program_schema_before_testing(
+                prog,
+                repo_path=target_dir if target_dir.exists() else None,
+                target_repo=repo_slug_hint,
+                mode="static",
+                eligibility_db_path=args.eligibility_db,
+                reports_dir=out_root,
+                allow_network=False,
+                dry_run=bool(getattr(args, "dry_run", False)),
+                persist=not bool(getattr(args, "dry_run", False)),
+            )
+            if not pre_schema_check.allowed:
+                local_steps.append(
+                    {
+                        "label": f"program_scope_schema_block:{prog}:{repo_slug_hint or target_dir.name}",
+                        "status": "skipped_program_scope_schema",
+                        "exit_code": 0,
+                        "reason": pre_schema_check.status,
+                        "violated_rules": list(pre_schema_check.violated_rules),
+                    }
+                )
+                return local_steps, {
+                    "program": prog,
+                    "target": str(target_dir),
+                    "repo_slug": repo_slug_hint,
+                    "status": "skipped_program_scope_schema",
+                    "reason": pre_schema_check.status,
+                    "program_scope_schema": prog_schema.to_summary_dict(),
+                    "pre_test_schema_check": pre_schema_check.to_dict(),
+                }
+
         roi_meta = _resolve_target_formal_roi_metadata(
             prog,
             repo_slug=repo_slug_hint,

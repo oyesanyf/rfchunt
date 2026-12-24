@@ -31,7 +31,7 @@ import re
 import subprocess
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -645,6 +645,12 @@ def run_reusable_bounty_audit(
     enable_phi_scan: bool = True,
     enable_harness2_reflection: bool = False,
     harness2_runs_dir: str | Path | None = None,
+    policy_text: str = "",
+    structured_scopes: Sequence[dict[str, Any]] | None = None,
+    external_policy_urls: Sequence[str] = (),
+    external_policy_docs: Mapping[str, str] | None = None,
+    policy_scopes_html: str = "",
+    program_schema: Any | None = None,
 ) -> dict[str, Any]:
     """
     Runs the complete reusable defensive audit pipeline on a local repository:
@@ -660,12 +666,67 @@ def run_reusable_bounty_audit(
     net_allowed = bool(allow_network and os.environ.get("RFCHUNT_OFFLINE") != "1")
     eff_profile = resolve_scan_profile("hackerone" if scan_profile is None else scan_profile)
 
+    active_program_schema: Any | None = None
+    pre_test_schema_check: dict[str, Any] = {"status": "skipped_general_profile", "allowed": True}
+    program_schema_summary: dict[str, Any] = {"status": "skipped_general_profile"}
+    rl_reports_dir = Path(output_dir).parent if output_dir else Path("reports")
     if eff_profile == SCAN_PROFILE_HACKERONE:
         from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+        from engine.program_scope_schema import (
+            enforce_program_schema_before_testing,
+            evaluate_target_against_program_schema,
+        )
 
-        rl_reports_dir = Path(output_dir).parent if output_dir else Path("reports")
         pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=rl_reports_dir, dry_run=dry_run)
         eff_rl_priors = pre_hunt_rl.get("priors")
+        if program_schema is not None:
+            active_program_schema = program_schema
+            chk_obj = evaluate_target_against_program_schema(
+                active_program_schema,
+                repo_path=root if root.exists() else None,
+                target_repo=github_repo,
+                mode="static",
+            )
+        else:
+            active_program_schema, chk_obj = enforce_program_schema_before_testing(
+                program_handle,
+                repo_path=root if root.exists() else None,
+                target_repo=github_repo,
+                mode="static",
+                program_name=program_name,
+                policy_text=policy_text,
+                structured_scopes=structured_scopes,
+                policy_scopes_html=policy_scopes_html,
+                external_policy_urls=external_policy_urls,
+                external_policy_docs=external_policy_docs,
+                reports_dir=rl_reports_dir,
+                allow_network=False,
+                dry_run=dry_run,
+                persist=not dry_run,
+            )
+        pre_test_schema_check = chk_obj.to_dict()
+        program_schema_summary = active_program_schema.to_summary_dict()
+        if not chk_obj.allowed and findings_override is None:
+            return {
+                "status": "blocked_by_program_scope_schema",
+                "repo_path": str(root),
+                "github_repo": github_repo,
+                "head_sha": head_sha,
+                "scan_profile": eff_profile,
+                "hackerone_gates_applied": True,
+                "dropped_count": 0,
+                "program_scope_schema": program_schema_summary,
+                "pre_test_schema_check": pre_test_schema_check,
+                "scan_accuracy_summary": {"scan_profile": eff_profile, "dropped_count": 0},
+                "pre_hunt_email_rl": pre_hunt_rl,
+                "stage_stats": {},
+                "poe_escalation": {"status": "skipped_blocked_by_program_scope_schema"},
+                "findings_count": 0,
+                "evaluated_findings": [],
+                "drafts_written": [],
+                "upstream_github_summary": {"status": "skipped_blocked_by_program_scope_schema"},
+                "harness2_reflection": {"status": "disabled", "recorded": False},
+            }
     else:
         pre_hunt_rl = {"status": "skipped_general_profile", "ran": False}
         eff_rl_priors = None
@@ -721,8 +782,11 @@ def run_reusable_bounty_audit(
     accuracy_res = ScanAccuracyGate.apply_to_findings(
         raw_findings,
         target_root=str(root) if root.exists() else None,
+        policy_text=policy_text if eff_profile == SCAN_PROFILE_HACKERONE else "",
         program_meta=program_meta if eff_profile == SCAN_PROFILE_HACKERONE else None,
         scan_profile=eff_profile,
+        reports_dir=rl_reports_dir,
+        program_schema=active_program_schema if eff_profile == SCAN_PROFILE_HACKERONE else None,
     )
     raw_findings = list(accuracy_res.get("findings") or raw_findings)
     scan_accuracy_summary = dict(accuracy_res.get("summary") or {})
@@ -874,11 +938,14 @@ def run_reusable_bounty_audit(
                     or ""
                 ),
             )
+            ps_v = finding.get("program_schema_verdict")
+            schema_blocked = isinstance(ps_v, dict) and ps_v.get("allowed") is False
             h1_sev_eligible = (
                 sev_low in ("high", "critical")
                 and not triage_rejected
                 and not gh_is_dup
                 and not is_refuted
+                and not schema_blocked
                 and bool(r3_gate["passed"])
             )
 
@@ -1046,6 +1113,8 @@ def run_reusable_bounty_audit(
         "scan_profile": eff_profile,
         "hackerone_gates_applied": eff_profile == SCAN_PROFILE_HACKERONE,
         "dropped_count": 0,
+        "program_scope_schema": program_schema_summary,
+        "pre_test_schema_check": pre_test_schema_check,
         "scan_accuracy_summary": scan_accuracy_summary,
         "pre_hunt_email_rl": pre_hunt_rl,
         "stage_stats": stage_stats,

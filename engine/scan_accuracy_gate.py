@@ -213,6 +213,7 @@ class ScanAccuracyGate:
         policy_text: str = "",
         scan_profile: Optional[str] = None,
         reports_dir: Union[str, Path] = "reports",
+        program_schema: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Losslessly evaluates a single finding under the resolved scan profile
@@ -290,6 +291,7 @@ class ScanAccuracyGate:
             item.pop("stride_boundary_verdict", None)
             item.pop("evidence_standard_verdict", None)
             item.pop("parser_sink_verdict", None)
+            item.pop("program_schema_verdict", None)
             return item
 
         # ------------------------------------------------------------------
@@ -509,6 +511,60 @@ class ScanAccuracyGate:
             )
 
         # ------------------------------------------------------------------
+        # Gate 6b: Mandatory Program Scope & Acceptable-Rules Schema Gate
+        #          (HackerOne profile ONLY; never runs under `general`.)
+        # ------------------------------------------------------------------
+        schema_verdict_dict: Optional[Dict[str, Any]] = None
+        program_schema_blocked = False
+        program_schema_freeze = False
+        eff_schema = program_schema
+        if eff_schema is None:
+            prog_h_raw = str(
+                (program_meta or {}).get("handle")
+                or item.get("program_handle")
+                or ""
+            ).strip().lower()
+            if prog_h_raw and prog_h_raw != "generic":
+                try:
+                    from engine.program_scope_schema import build_or_load_program_scope_schema
+
+                    eff_schema = build_or_load_program_scope_schema(
+                        prog_h_raw,
+                        policy_text=policy_text,
+                        program_meta=program_meta,
+                        reports_dir=reports_dir,
+                        allow_network=False,
+                        dry_run=True,
+                        persist=False,
+                    )
+                except Exception:
+                    eff_schema = None
+        if eff_schema is not None:
+            try:
+                from engine.program_scope_schema import (
+                    ProgramScopeSchema,
+                    evaluate_finding_against_program_schema,
+                )
+
+                schema_obj = (
+                    eff_schema
+                    if isinstance(eff_schema, ProgramScopeSchema)
+                    else ProgramScopeSchema.from_dict(eff_schema)
+                )
+                ps_schema_v = evaluate_finding_against_program_schema(schema_obj, item)
+                schema_verdict_dict = ps_schema_v.to_dict()
+                if not ps_schema_v.allowed:
+                    program_schema_blocked = True
+                    if ps_schema_v.verdict == "BLOCKED_TESTING_FREEZE":
+                        program_schema_freeze = True
+                    for vr_code in ps_schema_v.violated_rules[:4]:
+                        flags.append(f"program_schema:{vr_code}")
+                    if ps_schema_v.rationale:
+                        rationale_bits.append(ps_schema_v.rationale)
+            except Exception:
+                schema_verdict_dict = None
+
+        # ------------------------------------------------------------------
         # HackerOne HIGH / CRITICAL Severity Floor
         # (Regular `general` scans keep INFO..CRITICAL untouched above.)
         # ------------------------------------------------------------------
@@ -530,7 +586,7 @@ class ScanAccuracyGate:
         if ep_status == EpistemicStatus.REFUTED.value or po_status in REFUTING_ORACLE_STATUSES:
             tier = TIER_REFUTED_INACCURATE
             rec_action = "github_hardening_pr" if po_status == STATUS_NON_INTERFERING else "refuted_do_not_escalate"
-        elif testing_freeze_blocked:
+        elif testing_freeze_blocked or program_schema_freeze:
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "hold_testing_freeze"
         elif bundled_gem_blocked or (asset_verdict is not None and asset_verdict.verdict == "ASSET_BUNDLED_GEM_OUT_OF_SCOPE"):
@@ -543,6 +599,7 @@ class ScanAccuracyGate:
             or dos_filtered
             or parser_hardening_blocked
             or local_config_blocked
+            or program_schema_blocked
             or below_h1_sev_floor
         ):
             tier = TIER_HARDENING_OR_NON_BOUNDARY
@@ -579,6 +636,8 @@ class ScanAccuracyGate:
         item["stride_boundary_verdict"] = stride_v.verdict
         item["evidence_standard_verdict"] = ev_v.to_dict()
         item["parser_sink_verdict"] = ps_v.to_dict()
+        if schema_verdict_dict is not None:
+            item["program_schema_verdict"] = schema_verdict_dict
         return item
 
     @classmethod
@@ -592,6 +651,7 @@ class ScanAccuracyGate:
         scan_profile: Optional[str] = None,
         skip_formal_papers: bool = False,
         reports_dir: Union[str, Path] = "reports",
+        program_schema: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Losslessly evaluates all findings from any RFCHunt scan.
@@ -623,6 +683,28 @@ class ScanAccuracyGate:
 
         stride_model: Optional[Dict[str, Any]] = None
         asset_verdict: Optional[AssetScopeVerdict] = None
+        batch_schema: Optional[Any] = None
+
+        if batch_needs_h1:
+            if program_schema is not None:
+                batch_schema = program_schema
+            else:
+                batch_handle = str((program_meta or {}).get("handle") or "").strip().lower()
+                if batch_handle and batch_handle != "generic":
+                    try:
+                        from engine.program_scope_schema import build_or_load_program_scope_schema
+
+                        batch_schema = build_or_load_program_scope_schema(
+                            batch_handle,
+                            policy_text=policy_text,
+                            program_meta=program_meta,
+                            reports_dir=reports_dir,
+                            allow_network=False,
+                            dry_run=True,
+                            persist=False,
+                        )
+                    except Exception:
+                        batch_schema = None
 
         if batch_needs_h1 and target_root and os.path.isdir(str(target_root)):
             try:
@@ -665,6 +747,7 @@ class ScanAccuracyGate:
                 policy_text=policy_text,
                 scan_profile=summary_profile,
                 reports_dir=reports_dir,
+                program_schema=batch_schema if summary_profile == SCAN_PROFILE_HACKERONE else None,
             )
             evaluated.append(enriched)
             t = str(enriched.get("accuracy_tier") or TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF)
@@ -722,6 +805,11 @@ class ScanAccuracyGate:
                 "non_boundary_or_refuted_count": noise_filtered_cnt,
                 "parser_spec_hardening_count": parser_spec_hardening_cnt,
                 "asset_scope_verdict": asset_verdict.to_dict() if asset_verdict else None,
+                "program_scope_schema": (
+                    batch_schema.to_summary_dict()
+                    if (summary_profile == SCAN_PROFILE_HACKERONE and hasattr(batch_schema, "to_summary_dict"))
+                    else None
+                ),
                 "formal_papers_audit": fp_audit,
                 "axiom_dependencies": list(fp_audit.get("axiom_dependencies") or []),
             },

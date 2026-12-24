@@ -57,6 +57,8 @@ class ProgramFlagPlan:
     llm_advisory_notes: str = ""
     quality_gates: List[str] = field(default_factory=list)
     violations: List[str] = field(default_factory=list)
+    program_scope_schema_sha256: str = ""
+    schema_excluded_vuln_classes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -176,6 +178,10 @@ def orchestrate_program_flags(
     offline: Optional[bool] = None,
     has_api_credentials: Optional[bool] = None,
     program_record_override: Optional[Dict[str, Any]] = None,
+    policy_text: str = "",
+    structured_scopes: Optional[Sequence[Dict[str, Any]]] = None,
+    external_policy_urls: Sequence[str] = (),
+    reports_dir: str | Path = "reports",
 ) -> ProgramFlagPlan:
     """
     Computes the RoE-compliant, Signal-aware per-program CLI flag routing plan for
@@ -186,6 +192,7 @@ def orchestrate_program_flags(
     scan_profile = "hackerone" if (hackerone_mode and handle != "generic") else "general"
     quality_gates = (
         [
+            "program_scope_schema_gate",
             "stride_trust_boundary_gate",
             "4_tier_evidence_standard_gate",
             "asset_scope_and_dos_gate",
@@ -216,19 +223,72 @@ def orchestrate_program_flags(
         except Exception:  # noqa: BLE001
             rec_data = {}
 
+    schema_sha = ""
+    schema_excluded_classes: List[str] = []
+    parsed_schema = None
+    if scan_profile == "hackerone" and handle != "generic":
+        try:
+            from engine.program_scope_schema import build_or_load_program_scope_schema
+
+            parsed_schema = build_or_load_program_scope_schema(
+                handle,
+                policy_text=policy_text,
+                structured_scopes=structured_scopes,
+                external_policy_urls=external_policy_urls,
+                eligibility_db_path=eligibility_db_path,
+                program_meta=rec_data or None,
+                reports_dir=reports_dir,
+                allow_network=False,
+                dry_run=True,
+                persist=False,
+            )
+            schema_sha = parsed_schema.schema_sha256
+            schema_excluded_classes = list(parsed_schema.excluded_vuln_classes)
+        except Exception:  # noqa: BLE001
+            parsed_schema = None
+
     db_status = str(rec_data.get("status") or "UNLOCKED").upper()
     sig_req = rec_data.get("signal_required")
     sub_state = str(rec_data.get("submission_state") or "open").lower()
-    roe_prohib = bool(rec_data.get("roe_automated_prohibited", False)) or (
-        str(rec_data.get("roe_automation_tier") or "") == "explicitly_prohibited"
+    roe_prohib = bool(
+        rec_data.get("roe_automated_prohibited", False)
+        or (str(rec_data.get("roe_automation_tier") or "") == "explicitly_prohibited")
+        or (parsed_schema is not None and parsed_schema.testing_constraints.automated_scanning_prohibited)
     )
-    max_rps = 0.0 if roe_prohib else float(rec_data.get("roe_max_rps") or 2.0)
-    req_headers = [str(h) for h in (rec_data.get("roe_required_headers") or []) if str(h).strip()]
-    user_agent = str(rec_data.get("roe_user_agent") or "").strip()
+    max_rps = 0.0 if roe_prohib else float(
+        rec_data.get("roe_max_rps")
+        or (parsed_schema.testing_constraints.max_rps if parsed_schema is not None else 0.0)
+        or 2.0
+    )
+    req_headers = list(
+        dict.fromkeys(
+            [str(h) for h in (rec_data.get("roe_required_headers") or []) if str(h).strip()]
+            + (list(parsed_schema.testing_constraints.required_headers) if parsed_schema is not None else [])
+        )
+    )
+    user_agent = str(
+        rec_data.get("roe_user_agent")
+        or (parsed_schema.testing_constraints.required_user_agent if parsed_schema is not None else "")
+        or ""
+    ).strip()
     no_oos_redirs = bool(rec_data.get("roe_no_oos_redirects", True))
 
-    in_repos = list(rec_data.get("in_scope_repos") or [])
-    in_assets = list(rec_data.get("in_scope_assets") or [])
+    in_repos = list(
+        dict.fromkeys(
+            list(rec_data.get("in_scope_repos") or [])
+            + (list(parsed_schema.in_scope_repos) if parsed_schema is not None else [])
+        )
+    )
+    in_assets = list(
+        dict.fromkeys(
+            list(rec_data.get("in_scope_assets") or [])
+            + (
+                [a.asset_identifier for a in parsed_schema.in_scope_assets]
+                if parsed_schema is not None
+                else []
+            )
+        )
+    )
     has_source_repos = bool(in_repos) or int(rec_data.get("source_repo_count") or 0) > 0
     has_web_or_api = (
         int(rec_data.get("domain_count") or 0) > 0
@@ -241,6 +301,32 @@ def orchestrate_program_flags(
 
     violations: List[str] = []
     if handle != "generic":
+        if parsed_schema is not None and parsed_schema.testing_constraints.testing_freeze_active:
+            violations.append(f"PROGRAM_TESTING_FREEZE_ACTIVE:{handle}")
+            return ProgramFlagPlan(
+                program_handle=handle,
+                status="paused_testing_freeze",
+                paused=True,
+                pause_reason=f"Program '{handle}' has an active testing freeze per ProgramScopeSchema.",
+                scan_profile=scan_profile,
+                enable_all=False,
+                enable_ensemble=False,
+                proxy_mode="none",
+                automated_active_allowed=False,
+                max_rps=0.0,
+                required_headers=req_headers,
+                user_agent=user_agent,
+                no_oos_redirects=True,
+                stage_drafts_api=False,
+                auto_submit_forbidden=True,
+                routed_cli_flags=[],
+                focus_surfaces=[],
+                quality_gates=quality_gates,
+                violations=violations,
+                program_scope_schema_sha256=schema_sha,
+                schema_excluded_vuln_classes=schema_excluded_classes,
+            )
+
         if db_status in ("PAUSED", "NOT_FOUND") or sub_state != "open":
             violations.append(f"PROGRAM_INACTIVE:{db_status}:{sub_state}")
             return ProgramFlagPlan(
@@ -263,6 +349,8 @@ def orchestrate_program_flags(
                 focus_surfaces=[],
                 quality_gates=quality_gates,
                 violations=violations,
+                program_scope_schema_sha256=schema_sha,
+                schema_excluded_vuln_classes=schema_excluded_classes,
             )
 
         if sig_req is not None and live_signal_score is not None and float(live_signal_score) < float(sig_req):
@@ -293,6 +381,8 @@ def orchestrate_program_flags(
                 focus_surfaces=[],
                 quality_gates=quality_gates,
                 violations=violations,
+                program_scope_schema_sha256=schema_sha,
+                schema_excluded_vuln_classes=schema_excluded_classes,
             )
 
     # Determine per-program proxy & tool routing strictly inside RoE bounds
@@ -378,6 +468,8 @@ def orchestrate_program_flags(
         llm_advisory_notes=llm_notes,
         quality_gates=quality_gates,
         violations=[],
+        program_scope_schema_sha256=schema_sha,
+        schema_excluded_vuln_classes=schema_excluded_classes,
     )
 
 

@@ -7095,6 +7095,61 @@ class Autonomous24x7Hunter:
                     if not batch_targets and local_repo and Path(local_repo).exists():
                         batch_targets = [(local_repo, outcome.repo_commit_sha)]
 
+                    # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Gate (hackerone profile only)
+                    cycle_program_schema: Optional[Any] = None
+                    schema_blocked_targets: List[Dict[str, Any]] = []
+                    if (
+                        str(self.config.scan_profile or "").strip().lower() == "hackerone"
+                        and program_handle
+                        and str(program_handle).strip().lower() != "generic"
+                    ):
+                        try:
+                            from engine.program_scope_schema import (
+                                build_or_load_program_scope_schema,
+                                evaluate_target_against_program_schema,
+                            )
+
+                            cycle_program_schema = build_or_load_program_scope_schema(
+                                program_handle,
+                                policy_text=self.config.policy_text_override,
+                                eligibility_db=self._get_eligibility_db(),
+                                program_meta=self._get_program_flag_context(program_handle),
+                                reports_dir=self._reports_root_dir(),
+                                allow_network=False,
+                                dry_run=bool(self.config.dry_run),
+                                persist=not bool(self.config.dry_run),
+                            )
+                            allowed_batch: List[Tuple[str, str]] = []
+                            for r_p, r_sha in batch_targets:
+                                pre_chk = evaluate_target_against_program_schema(
+                                    cycle_program_schema,
+                                    repo_path=r_p,
+                                    mode="static",
+                                )
+                                if not pre_chk.allowed:
+                                    schema_blocked_targets.append(
+                                        {
+                                            "repo": r_p,
+                                            "status": pre_chk.status,
+                                            "violated_rules": list(pre_chk.violated_rules),
+                                            "rationale": pre_chk.rationale,
+                                        }
+                                    )
+                                    self._emit_progress(
+                                        "HUNTING",
+                                        (
+                                            f"ProgramScopeSchema blocked target '{Path(r_p).name}' before testing "
+                                            f"({pre_chk.status}): {pre_chk.rationale}"
+                                        ),
+                                        cycle=cycle_no,
+                                        program=program_handle,
+                                    )
+                                else:
+                                    allowed_batch.append((r_p, r_sha))
+                            batch_targets = allowed_batch
+                        except Exception:  # noqa: BLE001
+                            cycle_program_schema = None
+
                     workers_dispatched: List[Dict[str, Any]] = []
                     if len(batch_targets) > 1:
                         self._emit_progress(
@@ -7275,6 +7330,7 @@ class Autonomous24x7Hunter:
                                 policy_text=self.config.policy_text_override,
                                 scan_profile=self.config.scan_profile,
                                 reports_dir=self._reports_root_dir(),
+                                program_schema=cycle_program_schema,
                             )
                             raw_findings = list(_acc_cycle.get("findings") or raw_findings)
                             _acc_sum = _acc_cycle.get("summary") or {}

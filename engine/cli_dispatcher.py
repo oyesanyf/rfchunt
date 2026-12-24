@@ -35,6 +35,7 @@ from engine.cli_cmd_ops import (
     cmd_list_terminators,
     cmd_phi,
     cmd_preflight,
+    cmd_program_schema,
     cmd_reclaim_memory,
     cmd_serve_ui,
     cmd_setup,
@@ -65,7 +66,7 @@ _OPS_CMDS = frozenset({
     "cmd_art_cli", "cmd_audit", "cmd_autoresearch", "cmd_build", "cmd_clean_db", "cmd_dashboard",
     "cmd_docker_doctor", "cmd_dry_run_plan", "cmd_export", "cmd_h2", "cmd_hackerone",
     "cmd_hint", "cmd_hunt_24x7", "cmd_list_terminators", "cmd_mcp", "cmd_novelty", "cmd_oracle",
-    "cmd_phi", "cmd_preflight", "cmd_reclaim_memory", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
+    "cmd_phi", "cmd_preflight", "cmd_program_schema", "cmd_reclaim_memory", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
     "cmd_rogue_ai_replay", "cmd_serve_ui", "cmd_setup", "cmd_standalone_doctor",
     "cmd_standalone_tool_shortcut", "cmd_start", "cmd_swarm_board", "cmd_ui",
     "cmd_vulns",
@@ -138,6 +139,7 @@ _MODE_ALIASES = {
     "authz_diff": "authz-diff",
     "graphql_audit": "graphql-audit",
     "money_toolkit": "money-toolkit",
+    "program_schema": "program-schema",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -172,6 +174,7 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "hunt_24x7", "reclaim_memory",
     "enable_pe_audit", "enable_autonomous_hunt", "enable_fast_ooda", "start_modelfusion", "clone_specs",
     "enable_semantic_audit", "enable_js_delta", "enable_authz_diff", "enable_graphql_audit", "enable_money_toolkit",
+    "enable_program_schema",
 )
 
 
@@ -232,6 +235,9 @@ def _dispatch_dry_run(
     if _h1_dry and not getattr(args, "run_all_scans", False):
         args.enable_hackerone = True
         _resolve_swarm_attr("cmd_hackerone", cmd_hackerone)(args)
+        return
+    if (getattr(args, "enable_program_schema", False) or active_mode == "program-schema") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_program_schema", cmd_program_schema)(args)
         return
     if (getattr(args, "enable_phi", False) or active_mode == "phi") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_phi", cmd_phi)(args)
@@ -486,6 +492,9 @@ def _dispatch_mode_commands(
         _resolve_swarm_attr("cmd_preflight", cmd_preflight)(args)
         return True, False, False
 
+    if (getattr(args, "enable_program_schema", False) or active_mode == "program-schema") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_program_schema", cmd_program_schema)(args)
+        return
     if (getattr(args, "enable_phi", False) or active_mode == "phi") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_phi", cmd_phi)(args)
         return True, False, False
@@ -785,6 +794,7 @@ def _dispatch_mode_commands(
 
     _simple_ops_table = {
         "autoresearch": "cmd_autoresearch",
+        "program-schema": "cmd_program_schema",
         "dashboard": "cmd_dashboard",
         "export": "cmd_export",
         "oracle": "cmd_oracle",
@@ -798,6 +808,10 @@ def _dispatch_mode_commands(
     }
     if active_mode in _simple_ops_table:
         _dispatch_lazy_cmd(_simple_ops_table[active_mode], args)
+        return True, has_port_flag, has_host_flag
+
+    if getattr(args, "enable_program_schema", False) and not getattr(args, "run_all_scans", False):
+        _dispatch_lazy_cmd("cmd_program_schema", args)
         return True, has_port_flag, has_host_flag
 
     if getattr(args, "hint", None) is not None and not (

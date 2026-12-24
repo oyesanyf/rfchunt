@@ -81,6 +81,8 @@ structure DraftCandidate where
   isOfflineOutboundPathRewriteOnly : Bool := false
   isProgramTestingFreezeActive : Bool := false
   targetSyncedToLatestUpstream : Bool := true
+  programSchemaParsed : Bool := true
+  violatesProgramSchemaRule : Bool := false
   autoSubmitForbidden : Bool
   submissionAllowed : Bool
   requiresArchive : Bool
@@ -89,14 +91,16 @@ structure DraftCandidate where
   isDuplicateIntent : Bool
   deriving DecidableEq, Repr
 
-/-- Gate 1: Target must match an eligible structured scope, not be explicitly out-of-scope or deprecated, not be in an active testing freeze, and be synced to latest upstream. -/
+/-- Gate 1: Target must match an eligible structured scope, not be explicitly out-of-scope or deprecated, not be in an active testing freeze, be synced to latest upstream, and comply with a parsed ProgramScopeSchema. -/
 def inScopeEligible (d : DraftCandidate) : Bool :=
   d.matchedStructuredScope &&
   d.eligibleForSubmission &&
   !d.explicitlyOutOfScope &&
   !d.isDeprecatedSdkOrAsset &&
   !d.isProgramTestingFreezeActive &&
-  d.targetSyncedToLatestUpstream
+  d.targetSyncedToLatestUpstream &&
+  d.programSchemaParsed &&
+  !d.violatesProgramSchemaRule
 
 /-- Gate 2: Claimed PoE level and runtime status must stay within the verification kind's epistemic cap. -/
 def epistemicHonest (d : DraftCandidate) : Bool :=
@@ -145,6 +149,8 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
   let r3a := if d.isDeprecatedSdkOrAsset then ["deprecated_sdk_or_asset"] else []
   let r3b := if d.isProgramTestingFreezeActive then ["program_testing_freeze_active"] else []
   let r3c := if !d.targetSyncedToLatestUpstream then ["stale_checkout_not_synced_to_latest"] else []
+  let r3d := if !d.programSchemaParsed then ["missing_program_scope_schema"] else []
+  let r3e := if d.violatesProgramSchemaRule then ["violates_program_scope_schema_rule"] else []
   let r4 :=
     match d.verificationKind with
     | .staticAst | .staticFormal =>
@@ -179,7 +185,7 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     then ["verification_archive_not_referenced_in_body"]
     else []
   let r14 := if d.isDuplicateIntent then ["duplicate_intent"] else []
-  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
+  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r3d ++ r3e ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
 
 /-- Master soundness theorem: passing `evaluateDraftGate` entails all five gate predicates. -/
 theorem draft_gate_sound (d : DraftCandidate)
@@ -228,7 +234,7 @@ theorem draft_gate_blocks_noise_and_oos (d : DraftCandidate)
   unfold inScopeEligible at hScope
   unfold nonNoiseSource at hNoise
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hScope hNoise
-  rcases hScope with ⟨⟨⟨⟨⟨hMatched, hElig⟩, hOos⟩, _⟩, _⟩, _⟩
+  rcases hScope with ⟨⟨⟨⟨⟨⟨⟨hMatched, hElig⟩, hOos⟩, _⟩, _⟩, _⟩, _⟩, _⟩
   exact ⟨hMatched, hElig, hOos, hNoise.1, hNoise.2⟩
 
 /-- Static AST multi-engine agreement alone cannot pass without runtime PoC and untrusted taint reachability. -/
@@ -325,5 +331,29 @@ theorem offline_outbound_path_rewrite_only_rejected (d : DraftCandidate)
     evaluateDraftGate d = false := by
   unfold evaluateDraftGate substantiatedBoundary
   simp [hRewrite]
+
+/-- Candidates evaluated without a parsed ProgramScopeSchema are always rejected fail-closed. -/
+theorem missing_program_schema_rejected (d : DraftCandidate)
+    (hMissing : d.programSchemaParsed = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate inScopeEligible
+  simp [hMissing]
+
+/-- Candidates violating any acceptable-scope or excluded-issue rule from ProgramScopeSchema are always rejected. -/
+theorem program_schema_violation_rejected (d : DraftCandidate)
+    (hViol : d.violatesProgramSchemaRule = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate inScopeEligible
+  simp [hViol]
+
+/-- Every approved draft requires a parsed ProgramScopeSchema with zero rule violations. -/
+theorem draft_gate_requires_program_schema (d : DraftCandidate)
+    (h : evaluateDraftGate d = true) :
+    d.programSchemaParsed = true ∧ d.violatesProgramSchemaRule = false := by
+  have hScope : inScopeEligible d = true := (draft_gate_sound d h).1
+  unfold inScopeEligible at hScope
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hScope
+  rcases hScope with ⟨⟨_, hParsed⟩, hNoViol⟩
+  exact ⟨hParsed, hNoViol⟩
 
 end DraftQualityGate

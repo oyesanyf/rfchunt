@@ -1599,6 +1599,7 @@ def check_hackerone_signal_exclusions(
     policy_rules: Optional["HackerOnePolicyRules"] = None,
     epistemic_status: str = "",
     reports_dir: Union[str, Path] = "reports",
+    program_schema: Optional[Any] = None,
 ) -> Optional[str]:
     """
     HackerOne Signal & Safe Harbor Quality Filter:
@@ -1715,6 +1716,18 @@ def check_hackerone_signal_exclusions(
     kmit_hit = AssetScopeGate.check_kernel_mitigated_primitive_exclusion(finding, prog_meta)
     if kmit_hit is not None:
         return "rejected_h1_kernel_mitigated_without_hw_trace"
+
+    # 5. Canonical ProgramScopeSchema acceptable/excluded rules enforcement
+    if program_schema is not None:
+        try:
+            from engine.program_scope_schema import evaluate_finding_against_program_schema
+
+            ps_verdict = evaluate_finding_against_program_schema(program_schema, finding)
+            if not ps_verdict.allowed:
+                v_slug = re.sub(r"[^a-z0-9]+", "_", str(ps_verdict.verdict or "rule_violation").lower()).strip("_")
+                return f"rejected_h1_program_schema_{v_slug}"
+        except Exception:  # noqa: BLE001
+            pass
 
     return None
 
@@ -1935,6 +1948,7 @@ class HackerOneCampaign:
     source: str = "directory"
     minimum_signal: Optional[float] = None
     offers_thanks: bool = True
+    program_scope_schema: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -2025,6 +2039,7 @@ def evaluate_hackerone_submission_violations(
     require_runtime_poc: bool = True,
     evidence_tier: Optional[int] = None,
     reports_dir: Union[str, Path] = "reports",
+    program_schema: Optional[Any] = None,
 ) -> HackerOneSubmissionGateResult:
     """
     Fail-closed, zero-violation pre-submission compliance gate for HackerOne reports.
@@ -2375,6 +2390,47 @@ def evaluate_hackerone_submission_violations(
     else:
         passed.append("gmail_h1_rl_clear")
 
+    # 13b. Canonical ProgramScopeSchema Rule Compliance Check
+    eff_schema = program_schema
+    if eff_schema is None and handle_low and handle_low != "generic":
+        try:
+            from engine.program_scope_schema import load_program_scope_schema
+
+            eff_schema = load_program_scope_schema(handle_low, reports_dir=reports_dir)
+        except Exception:  # noqa: BLE001
+            eff_schema = None
+    if eff_schema is not None:
+        try:
+            from engine.program_scope_schema import ProgramScopeSchema, evaluate_finding_against_program_schema
+
+            if isinstance(eff_schema, dict):
+                eff_schema = ProgramScopeSchema.from_dict(eff_schema)
+            if isinstance(eff_schema, ProgramScopeSchema):
+                draft_probe = {
+                    "program_handle": draft.program_handle,
+                    "title": draft.title,
+                    "description": f"{draft.vulnerability_information}\n{draft.impact}",
+                    "cwe": draft.weakness_cwe,
+                    "severity": draft.severity_rating,
+                    "asset_identifier": draft.asset_identifier,
+                    "file_path": draft.file_path,
+                    "poe_level": draft.poe_level,
+                    "epistemic_status": draft.epistemic_status,
+                    "poc_verified_runtime": draft.poc_verified_runtime,
+                    "target_synced_to_latest_upstream": draft.target_synced_to_latest_upstream,
+                }
+                ps_verdict = evaluate_finding_against_program_schema(eff_schema, draft_probe)
+                if not ps_verdict.allowed:
+                    _add_v(
+                        "program_schema_rule_violation",
+                        "program_scope_schema",
+                        f"Blocked by ProgramScopeSchema ({ps_verdict.verdict}): {ps_verdict.rationale}",
+                    )
+                else:
+                    passed.append("program_schema_clear")
+        except Exception:  # noqa: BLE001
+            pass
+
     # 14. Secrets & HIPAA PHI Zero-Leakage Check
     unredacted_fields: List[str] = []
     for fname, raw_val in (
@@ -2439,6 +2495,7 @@ def filter_eligible_findings(
     repo_path: Optional[Union[str, Path]] = None,
     require_taint_and_runtime_poc: bool = True,
     reports_dir: Union[str, Path] = "reports",
+    program_schema: Optional[Any] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Strict HackerOne Code-of-Conduct Anti-Slop, 4-State Epistemic & Signal Protection Gate:
@@ -2615,6 +2672,7 @@ def filter_eligible_findings(
                 policy_rules=policy_rules,
                 epistemic_status=resolved_epistemic,
                 reports_dir=reports_dir,
+                program_schema=program_schema,
             )
             if excl_reason:
                 rejected.append({"rule_id": raw.get("rule_id"), "reason": excl_reason})
@@ -3975,6 +4033,23 @@ class HackerOneApiClient:
             except (TypeError, ValueError):
                 min_sig_val = None
 
+        parsed_schema_dict: Optional[Dict[str, Any]] = None
+        try:
+            from engine.program_scope_schema import build_program_scope_schema
+
+            parsed_schema = build_program_scope_schema(
+                clean_handle,
+                program_name=str(attrs.get("name") or clean_handle),
+                policy_text=policy_text,
+                structured_scopes=scope_items,
+                researcher_username=eff_user,
+                allow_network=False,
+                dry_run=True,
+            )
+            parsed_schema_dict = parsed_schema.to_dict()
+        except Exception:  # noqa: BLE001
+            parsed_schema_dict = None
+
         camp = HackerOneCampaign(
             handle=clean_handle,
             name=str(attrs.get("name") or clean_handle),
@@ -3990,6 +4065,7 @@ class HackerOneApiClient:
             source="hackerone_api_v1",
             minimum_signal=min_sig_val,
             offers_thanks=bool(attrs.get("offers_thanks", True)),
+            program_scope_schema=parsed_schema_dict,
         )
         if eligibility_db is not None:
             sub_state = camp.submission_state.lower()
@@ -8601,6 +8677,11 @@ class HackerOnePorter:
         public_issue_cache_db: Optional[Union[str, Path]] = None,
         enforce_lean4_draft_gate: bool = True,
         require_lean4_kernel: bool = False,
+        structured_scopes_override: Optional[Sequence[Dict[str, Any]]] = None,
+        external_policy_urls: Sequence[str] = (),
+        external_policy_docs: Optional[Dict[str, str]] = None,
+        policy_scopes_html: str = "",
+        program_schema: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Full `--hackerone` porting pipeline with:
@@ -8665,6 +8746,7 @@ class HackerOnePorter:
                 "eligible": False,
                 "dry_run": bool(dry_run),
                 "anti_slop_gate_enforced": True,
+                "program_scope_schema_enforced": True,
                 "final_submit_requires_hitl": True,
                 "program_handle": campaign.handle,
                 "testing_freeze": active_freeze,
@@ -8683,6 +8765,38 @@ class HackerOnePorter:
                 "bundle_path": "",
                 "generated_at": _utc_now_iso(),
             }
+
+        # Mandatory canonical ProgramScopeSchema build/load before filtering or drafting findings
+        active_program_schema = program_schema
+        if active_program_schema is None:
+            from engine.program_scope_schema import build_or_load_program_scope_schema
+
+            eff_scopes = structured_scopes_override
+            if eff_scopes is None:
+                eff_scopes = [
+                    {"asset_identifier": a, "eligible_for_submission": True}
+                    for a in (campaign.in_scope_assets or [])
+                ] + [
+                    {"asset_identifier": o, "eligible_for_submission": False}
+                    for o in (campaign.out_of_scope_assets or [])
+                ]
+            active_program_schema = build_or_load_program_scope_schema(
+                campaign.handle,
+                program_name=campaign.name,
+                policy_text=campaign.policy_text or policy_text_override,
+                structured_scopes=eff_scopes or None,
+                policy_scopes_html=policy_scopes_html,
+                external_policy_urls=external_policy_urls,
+                external_policy_docs=external_policy_docs,
+                eligibility_db=eligibility_db,
+                researcher_username=researcher_username,
+                reports_dir=reports_root,
+                discovered_email_rules=discovered_email_rules,
+                allow_network=False,
+                dry_run=dry_run,
+                persist=not dry_run,
+            )
+            campaign.program_scope_schema = active_program_schema.to_dict()
 
         if eligibility_db is not None or enforce_eligibility:
             eff_elig_db = eligibility_db
@@ -8734,6 +8848,7 @@ class HackerOnePorter:
             repo_path=repo_path,
             require_taint_and_runtime_poc=True,
             reports_dir=reports_root,
+            program_schema=active_program_schema,
         )
 
         # 4-layer SQLite duplicate-draft guard (exact fp, file+rule, file+CWE, title/code-anchor vs existing H1 drafts)
@@ -9026,10 +9141,38 @@ class HackerOnePorter:
                         verify_draft_quality_with_lean4,
                     )
 
+                    ps_violates_schema = False
+                    if active_program_schema is not None:
+                        try:
+                            from engine.program_scope_schema import evaluate_finding_against_program_schema
+
+                            ps_l4_v = evaluate_finding_against_program_schema(
+                                active_program_schema,
+                                {
+                                    **f_item,
+                                    "program_handle": draft.program_handle,
+                                    "title": draft.title,
+                                    "description": f"{f_item.get('description', '')}\n{draft.vulnerability_information[:1200]}",
+                                    "cwe": draft.weakness_cwe,
+                                    "severity": draft.severity_rating,
+                                    "asset_identifier": draft.asset_identifier,
+                                    "file_path": draft.file_path or str(f_item.get("file_path") or f_item.get("file") or ""),
+                                    "poe_level": draft.poe_level,
+                                    "epistemic_status": draft.epistemic_status,
+                                    "poc_verified_runtime": bool(draft.poc_verified_runtime),
+                                    "target_synced_to_latest_upstream": synced_latest,
+                                },
+                            )
+                            ps_violates_schema = not ps_l4_v.allowed
+                        except Exception:  # noqa: BLE001
+                            ps_violates_schema = False
+
                     lean_cand = {
                         "matched_structured_scope": draft.scope_match_status != "out_of_scope",
                         "eligible_for_submission": True,
                         "explicitly_out_of_scope": draft.scope_match_status == "out_of_scope",
+                        "program_schema_parsed": active_program_schema is not None,
+                        "violates_program_schema_rule": ps_violates_schema,
                         "epistemic_status": draft.epistemic_status,
                         "evidence_lane": draft.evidence_lane,
                         "poe_level": draft.poe_level,
@@ -9092,6 +9235,8 @@ class HackerOnePorter:
                         "unchained_open_redirect_ineligible",
                         "offline_outbound_path_rewrite_no_live_authz_impact",
                         "explicitly_out_of_scope",
+                        "missing_program_scope_schema",
+                        "violates_program_scope_schema_rule",
                     }
                     hit_hard_blocks = [r for r in (lean_res.get("reasons") or []) if r in hard_block_reasons]
                     if hit_hard_blocks or (require_lean4_kernel and not lean_res.get("passed")):
@@ -9130,6 +9275,7 @@ class HackerOnePorter:
                 rl_priors=eff_rl_priors,
                 require_runtime_poc=True,
                 reports_dir=reports_root,
+                program_schema=active_program_schema,
             )
             draft.submission_eligible = sub_gate.can_submit
             draft.submission_violation_count = sub_gate.violation_count
@@ -9360,6 +9506,12 @@ class HackerOnePorter:
             "submit_if_no_violations": bool(submit_if_no_violations),
             "cash_tune_enforced": bool(cash_tune),
             "anti_slop_gate_enforced": True,
+            "program_scope_schema_enforced": True,
+            "program_scope_schema": (
+                active_program_schema.to_summary_dict()
+                if active_program_schema is not None and hasattr(active_program_schema, "to_summary_dict")
+                else None
+            ),
             "epistemic_gate_enforced": bool(strict_epistemic),
             "signal_filter_enforced": bool(enforce_signal_filter),
             "min_severity_enforced": effective_min_sev,
@@ -9630,6 +9782,10 @@ class HackerOneAutonomousRunner:
         wait_for_human_fn: Optional[Callable[[str], str]] = None,
         eligibility_db: Optional[Any] = None,
         enforce_eligibility: bool = False,
+        external_policy_urls: Sequence[str] = (),
+        external_policy_docs: Optional[Dict[str, str]] = None,
+        policy_scopes_html: str = "",
+        fetch_external_policies: bool = False,
     ) -> Dict[str, Any]:
         """Executes the full policy-aware autonomous HackerOne workflow (or safe `--dry-run` plan)."""
         eff_cool_off = bool(cool_off_mode or is_cool_off_env_enabled())
@@ -9833,6 +9989,77 @@ class HackerOneAutonomousRunner:
                         rules.in_scope_hosts.append(h_id)
             camp.policy_rules = rules.to_dict()
 
+            # Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Gate (runs BEFORE cloning/auditing ANY repo)
+            from engine.program_scope_schema import (
+                enforce_program_schema_before_testing,
+                evaluate_target_against_program_schema,
+            )
+
+            eff_camp_scopes = structured_scopes_override
+            if eff_camp_scopes is None:
+                eff_camp_scopes = [
+                    {"asset_identifier": a, "eligible_for_submission": True}
+                    for a in (camp.in_scope_assets or [])
+                ] + [
+                    {"asset_identifier": o, "eligible_for_submission": False}
+                    for o in (camp.out_of_scope_assets or [])
+                ]
+            active_schema, pre_test_check = enforce_program_schema_before_testing(
+                camp.handle,
+                repo_path=local_repo_path if (local_repo_path and Path(local_repo_path).exists()) else None,
+                mode="static",
+                program_name=camp.name,
+                policy_text=camp.policy_text,
+                structured_scopes=eff_camp_scopes or None,
+                policy_scopes_html=policy_scopes_html,
+                external_policy_urls=external_policy_urls,
+                external_policy_docs=external_policy_docs,
+                eligibility_db=eff_elig_db,
+                researcher_username=eff_user,
+                reports_dir=reports_root,
+                allow_network=bool(fetch_external_policies and not dry_run),
+                dry_run=dry_run,
+                persist=not dry_run,
+            )
+            camp.program_scope_schema = active_schema.to_dict()
+
+            if not pre_test_check.allowed:
+                block_status = (
+                    "blocked_testing_freeze"
+                    if pre_test_check.status == "blocked_testing_freeze"
+                    else "blocked_program_scope_schema"
+                )
+                program_results.append(
+                    {
+                        "program_handle": camp.handle,
+                        "eligible": False,
+                        "status": block_status,
+                        "campaign": camp.to_dict(),
+                        "program_scope_schema": active_schema.to_summary_dict(),
+                        "pre_test_schema_check": pre_test_check.to_dict(),
+                        "roe_compliance": {
+                            "safe_harbor_status": "blocked_by_program_scope_schema",
+                            "live_scan_policy_decision": f"BLOCKED_PROGRAM_SCHEMA:{pre_test_check.status}",
+                        },
+                        "audit_actions": [
+                            {
+                                "action": "blocked_before_testing_by_program_scope_schema",
+                                "program_handle": camp.handle,
+                                "status": pre_test_check.status,
+                                "violated_rules": list(pre_test_check.violated_rules),
+                                "rationale": pre_test_check.rationale,
+                            }
+                        ],
+                        "port_result": {
+                            "status": block_status,
+                            "eligible_drafts_count": 0,
+                            "drafts": [],
+                            "program_scope_schema": active_schema.to_summary_dict(),
+                        },
+                    }
+                )
+                continue
+
             # Enforce HackerOne 3-Tier RoE Compliance Decision
             if rules.automated_scanning_prohibited:
                 live_scan_policy_decision = "BLOCKED_BY_ROE_EXPLICITLY_PROHIBITED_SAFE_HARBOR"
@@ -9878,6 +10105,20 @@ class HackerOneAutonomousRunner:
                     )
             elif rules.in_scope_repos:
                 for repo_url in rules.in_scope_repos[:2]:
+                    repo_schema_check = evaluate_target_against_program_schema(
+                        active_schema,
+                        target_repo=repo_url,
+                        mode="static",
+                    )
+                    if not repo_schema_check.allowed:
+                        audit_actions.append(
+                            {
+                                "action": "blocked_repo_before_clone_by_program_scope_schema",
+                                "repo_url": repo_url,
+                                "pre_test_schema_check": repo_schema_check.to_dict(),
+                            }
+                        )
+                        continue
                     if dry_run:
                         audit_actions.append(
                             {
@@ -9963,6 +10204,11 @@ class HackerOneAutonomousRunner:
                 _skip_pre_hunt_rl_sync=True,
                 eligibility_db=eff_elig_db,
                 enforce_eligibility=enforce_eligibility,
+                structured_scopes_override=structured_scopes_override,
+                external_policy_urls=external_policy_urls,
+                external_policy_docs=external_policy_docs,
+                policy_scopes_html=policy_scopes_html,
+                program_schema=active_schema,
             )
 
             from engine.proxy_auto_switcher import evaluate_proxy_switch
@@ -9984,6 +10230,8 @@ class HackerOneAutonomousRunner:
                 {
                     "program_handle": camp.handle,
                     "campaign": camp.to_dict(),
+                    "program_scope_schema": active_schema.to_summary_dict(),
+                    "pre_test_schema_check": pre_test_check.to_dict(),
                     "roe_compliance": {
                         "automation_tier": rules.automation_tier,
                         "automated_scanning_prohibited": rules.automated_scanning_prohibited,
@@ -10012,6 +10260,7 @@ class HackerOneAutonomousRunner:
             "cool_off_mode": eff_cool_off,
             "save_draft_on_site": bool(save_draft_on_site),
             "safe_harbor_roe_enforced": True,
+            "program_scope_schema_enforced": True,
             "epistemic_gate_enforced": bool(strict_epistemic),
             "signal_filter_enforced": bool(enforce_signal_filter),
             "min_severity_enforced": effective_min_sev,

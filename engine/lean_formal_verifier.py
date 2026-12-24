@@ -3127,6 +3127,34 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     else:
         target_synced_to_latest_upstream = True
 
+    ps_verdict = (
+        candidate.get("program_schema_verdict")
+        if isinstance(candidate.get("program_schema_verdict"), Mapping)
+        else {}
+    )
+    raw_schema_parsed = _pick_first_present(
+        candidate,
+        "program_schema_parsed",
+        "programSchemaParsed",
+    )
+    if raw_schema_parsed is not None:
+        program_schema_parsed = _safe_bool_flag(raw_schema_parsed, False)
+    elif "schema_parsed" in ps_verdict:
+        program_schema_parsed = _safe_bool_flag(ps_verdict.get("schema_parsed"), False)
+    else:
+        program_schema_parsed = True
+
+    raw_schema_viol = _pick_first_present(
+        candidate,
+        "violates_program_schema_rule",
+        "violatesProgramSchemaRule",
+    )
+    violates_program_schema_rule = bool(
+        (raw_schema_viol is not None and _safe_bool_flag(raw_schema_viol, False))
+        or (ps_verdict and ps_verdict.get("allowed") is False)
+        or bool(ps_verdict.get("violated_rules"))
+    )
+
     return {
         "matched_structured_scope": matched_structured_scope,
         "eligible_for_submission": eligible_for_submission,
@@ -3152,6 +3180,8 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         "is_offline_outbound_path_rewrite_only": is_offline_outbound_path_rewrite_only,
         "is_program_testing_freeze_active": is_program_testing_freeze_active,
         "target_synced_to_latest_upstream": target_synced_to_latest_upstream,
+        "program_schema_parsed": program_schema_parsed,
+        "violates_program_schema_rule": violates_program_schema_rule,
         "auto_submit_forbidden": auto_submit_forbidden,
         "submission_allowed": submission_allowed,
         "requires_archive": requires_archive,
@@ -3176,6 +3206,10 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         reasons.append("program_testing_freeze_active")
     if not facts.get("target_synced_to_latest_upstream", True):
         reasons.append("stale_checkout_not_synced_to_latest")
+    if not facts.get("program_schema_parsed", True):
+        reasons.append("missing_program_scope_schema")
+    if facts.get("violates_program_schema_rule", False):
+        reasons.append("violates_program_scope_schema_rule")
 
     vk = facts["verification_kind"]
     poe = int(facts["claimed_poe_level"])
@@ -3275,6 +3309,8 @@ def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
             f"  isOfflineOutboundPathRewriteOnly := {_b('is_offline_outbound_path_rewrite_only')}",
             f"  isProgramTestingFreezeActive := {_b('is_program_testing_freeze_active')}",
             f"  targetSyncedToLatestUpstream := {_b('target_synced_to_latest_upstream', True)}",
+            f"  programSchemaParsed := {_b('program_schema_parsed', True)}",
+            f"  violatesProgramSchemaRule := {_b('violates_program_schema_rule', False)}",
             f"  autoSubmitForbidden := {_b('auto_submit_forbidden')}",
             f"  submissionAllowed := {_b('submission_allowed')}",
             f"  requiresArchive := {_b('requires_archive')}",

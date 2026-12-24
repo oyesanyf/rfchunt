@@ -118,6 +118,7 @@ ALL_MODES = [
     "autoresearch",
     "semantic-audit", "semantic_audit",
     "js-delta", "js_delta",
+    "program-schema", "program_schema",
     "authz-diff", "authz_diff",
     "graphql-audit", "graphql_audit",
     "money-toolkit", "money_toolkit",
@@ -830,6 +831,10 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--hackerone-query", "--hackone-query", dest="hackerone_query", type=str, default="", help="Search keyword for HackerOne campaign discovery")
     parser.add_argument("--hackerone-max-programs", dest="hackerone_max_programs", type=int, default=2, help="Max campaigns to inspect per --hackerone-auto run (default: 2)")
     parser.add_argument("--hackerone-policy-file", dest="hackerone_policy_file", type=str, default=None, help="Optional local policy text file for offline RoE compliance evaluation & dry-run testing")
+    parser.add_argument("--program-schema", dest="enable_program_schema", action="store_true", default=False, help="Parse a bug bounty program's scope, policy_scopes table, and external criteria URLs into a canonical executable ProgramScopeSchema and optionally evaluate a target/findings before testing")
+    parser.add_argument("--program-policy-url", dest="program_policy_urls", action="append", default=[], help="External program policy/criteria HTTPS URL to include in ProgramScopeSchema (repeatable; e.g. https://www.shopify.com/bugbounty/criteria?q=ineligible-issues; fail-closed SSRF guarded)")
+    parser.add_argument("--program-policy-scopes-file", dest="program_policy_scopes_file", type=str, default=None, help="Path to a local saved HackerOne policy_scopes HTML, JSON, or Markdown file to parse into ProgramScopeSchema")
+    parser.add_argument("--program-schema-fetch-external", dest="program_schema_fetch_external", action="store_true", default=False, help="Opt-in read-only HTTPS fetch of discovered/provided external program policy URLs (blocked on HTTP/private IPs/RFC1918/metadata, skipped under --dry-run or RFCHUNT_OFFLINE=1)")
     parser.add_argument("--hackerone-ai-disclosure", dest="hackerone_ai_disclosure", action="store_true", default=False, help="Include explicit RFCHunt research-assistance & manual PoC verification disclosure section in drafts")
     parser.add_argument("--hackerone-browser", "--hackone-browser", dest="hackerone_browser", action="store_true", default=False, help="Launch visible HITL Playwright browser session for HackerOne login (human completes 2FA/CAPTCHA) and report form pre-fill (stops before final Submit)")
     parser.add_argument("--hackerone-cool-off", "--hackerone-draft-only", "--hackone-cool-off", "--hackone-draft-only", dest="hackerone_cool_off", action="store_true", default=False, help="Enforce HackerOne cool-off / draft-only lock: hard-blocks all API/UI submissions (also activated via RFCHUNT_HACKERONE_COOL_OFF=1) and saves local/on-site drafts only")
@@ -1430,6 +1435,10 @@ _CURATED_FLAG_EXAMPLES: Dict[str, str] = {
     "--stride-write-repo": "python rfc_hunt_swarm.py --stride --repo ./target_repo --stride-write-repo --dry-run",
     "--hackerone": "python rfc_hunt_swarm.py --hackerone --hackerone-program anthropic --dry-run",
     "--hackerone-auto": "python rfc_hunt_swarm.py --hackerone-auto --hackerone-max-programs 2 --dry-run",
+    "--program-schema": "python rfc_hunt_swarm.py program-schema --hackerone-program shopify --dry-run --json",
+    "--program-policy-url": "python rfc_hunt_swarm.py program-schema --hackerone-program shopify --program-policy-url https://www.shopify.com/bugbounty/criteria?q=ineligible-issues --dry-run --json",
+    "--program-policy-scopes-file": "python rfc_hunt_swarm.py program-schema --hackerone-program okg --program-policy-scopes-file policy_scopes.html --dry-run --json",
+    "--program-schema-fetch-external": "python rfc_hunt_swarm.py program-schema --hackerone-program shopify --program-schema-fetch-external --json",
     "--crlf-desync": "python rfc_hunt_swarm.py --crlf-desync --repo . --json",
     "--web-llm": "python rfc_hunt_swarm.py --web-llm --repo . --json",
     "--pe-audit": "python rfc_hunt_swarm.py --pe-audit --repo . --json",

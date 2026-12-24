@@ -3115,6 +3115,132 @@ def cmd_autoresearch(args: Any, *, return_dict_only: bool = False) -> Dict[str, 
     return result
 
 
+def cmd_program_schema(args):
+    """
+    Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema CLI (`program-schema` / `--program-schema`).
+
+    Parses HackerOne `policy_scopes` pages, inline policy text, ProgramEligibilityDB entries,
+    email-discovered rules, and optional SSRF-guarded external policy/criteria URLs (e.g.,
+    `https://www.shopify.com/bugbounty/criteria?q=ineligible-issues`) into a canonical
+    `ProgramScopeSchema`, persists it (unless `--dry-run`), and optionally evaluates a
+    target (`--folder`/`--repo`/`--host`) and/or `--findings-json` against the schema.
+    """
+    from engine.program_scope_schema import (
+        build_or_load_program_scope_schema,
+        evaluate_finding_against_program_schema,
+        evaluate_target_against_program_schema,
+        schema_cache_path,
+    )
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    handle = (
+        str(getattr(args, "hackerone_program", None) or "").strip()
+        or str(getattr(args, "program", None) or "").strip()
+        or "generic"
+    )
+    out_dir = Path(str(getattr(args, "output_dir", "reports") or "reports"))
+
+    policy_text = ""
+    pol_file = getattr(args, "hackerone_policy_file", None)
+    if pol_file and Path(str(pol_file)).is_file():
+        policy_text = Path(str(pol_file)).read_text(encoding="utf-8", errors="replace")
+
+    scopes_file = getattr(args, "program_policy_scopes_file", None)
+    ext_urls = list(getattr(args, "program_policy_urls", None) or [])
+    fetch_ext = bool(getattr(args, "program_schema_fetch_external", False)) and not dry_run
+    elig_db_path = getattr(args, "eligibility_db", None)
+    researcher_username = str(getattr(args, "hackerone_username", "") or "").strip()
+
+    schema = build_or_load_program_scope_schema(
+        handle,
+        policy_text=policy_text,
+        policy_scopes_path=scopes_file if scopes_file and Path(str(scopes_file)).is_file() else None,
+        external_policy_urls=ext_urls,
+        eligibility_db_path=elig_db_path,
+        researcher_username=researcher_username,
+        reports_dir=out_dir,
+        allow_network=fetch_ext,
+        dry_run=dry_run,
+        persist=not dry_run,
+    )
+
+    local_target = getattr(args, "folder", None) or getattr(args, "repo", None) or getattr(args, "path", None)
+    host_target = str(getattr(args, "host", None) or "").strip()
+    if host_target in ("127.0.0.1", "localhost") and not any(
+        a in ("--host", "-H") or str(a).startswith("--host=") for a in (getattr(args, "_raw_cli_argv", None) or ())
+    ):
+        host_target = ""
+
+    target_check = None
+    if local_target or host_target:
+        target_check = evaluate_target_against_program_schema(
+            schema,
+            repo_path=local_target if local_target and Path(str(local_target)).exists() else None,
+            host=host_target,
+            mode="live" if host_target and not local_target else "static",
+        ).to_dict()
+
+    finding_verdicts: List[Dict[str, Any]] = []
+    f_json = getattr(args, "findings_json", None)
+    if f_json and Path(str(f_json)).is_file():
+        raw_f = json.loads(Path(str(f_json)).read_text(encoding="utf-8", errors="replace"))
+        f_list = raw_f.get("findings", []) if isinstance(raw_f, dict) else (raw_f if isinstance(raw_f, list) else [])
+        for item in f_list:
+            if isinstance(item, dict):
+                v = evaluate_finding_against_program_schema(schema, item)
+                finding_verdicts.append(
+                    {
+                        "rule_id": item.get("rule_id"),
+                        "title": item.get("title"),
+                        **v.to_dict(),
+                    }
+                )
+
+    cache_p = schema_cache_path(schema.program_handle, reports_dir=out_dir)
+    payload: Dict[str, Any] = {
+        "status": "dry_run_schema_parsed" if dry_run else "schema_parsed",
+        "dry_run": dry_run,
+        "schema_path": f"[dry-run] {cache_p}" if dry_run else str(cache_p),
+        "schema_summary": schema.to_summary_dict(),
+        "schema": schema.to_dict(),
+        "target_check": target_check,
+        "finding_verdicts": finding_verdicts,
+        "dropped_count": 0,
+    }
+    if getattr(args, "as_json", False):
+        from engine.cli_render import render_json
+
+        render_json(payload)
+        return payload
+
+    s_sum = payload["schema_summary"]
+    print("\n" + "=" * 78)
+    print("  RFCHUNT PROGRAM SCOPE & ACCEPTABLE-RULES SCHEMA (program-schema)")
+    print("=" * 78)
+    print(f"  Program Handle      : {s_sum['program_handle']} (sha256={s_sum['schema_sha256'][:16]}...)")
+    print(f"  Dry-Run / Persisted : dry_run={dry_run} | path={payload['schema_path']}")
+    print(f"  Policy Scopes URL   : {schema.policy_scopes_url}")
+    print(
+        f"  In-Scope / OOS      : {s_sum['in_scope_assets_count']} in-scope | "
+        f"{s_sum['out_of_scope_assets_count']} out-of-scope"
+    )
+    print(f"  Excluded Vulns      : {s_sum['excluded_vuln_classes'] or ['none']}")
+    print(f"  Conditional Rules   : {s_sum['conditional_vuln_classes'] or ['none']}")
+    print(f"  Deprecated Assets   : {s_sum['deprecated_components'] or ['none']}")
+    print(f"  External Policy URLs: {s_sum['external_policy_urls'] or ['none']}")
+    print(
+        f"  Testing Freeze      : {s_sum['testing_freeze_active']} | "
+        f"Automation Tier: {schema.testing_constraints.automation_tier} (max_rps={s_sum['max_rps']})"
+    )
+    if target_check is not None:
+        print(f"  Pre-Test Target Gate: allowed={target_check['allowed']} | status={target_check['status']} | {target_check['rationale']}")
+    if finding_verdicts:
+        blocked_n = sum(1 for fv in finding_verdicts if not fv["allowed"])
+        print(f"  Findings Evaluated  : {len(finding_verdicts)} total ({len(finding_verdicts) - blocked_n} allowed, {blocked_n} blocked, dropped=0)")
+    print("=" * 78 + "\n")
+    return payload
+
+
 register_cli_commands(
     {
         name: globals()[name]
@@ -3138,6 +3264,7 @@ register_cli_commands(
             "cmd_oracle",
             "cmd_phi",
             "cmd_preflight",
+            "cmd_program_schema",
             "cmd_reclaim_memory",
             "cmd_rogue_ai_eval",
             "cmd_rogue_ai_live_sim",
@@ -3175,6 +3302,7 @@ __all__ = [
     "cmd_oracle",
     "cmd_phi",
     "cmd_preflight",
+    "cmd_program_schema",
     "cmd_reclaim_memory",
     "cmd_rogue_ai_eval",
     "cmd_rogue_ai_live_sim",

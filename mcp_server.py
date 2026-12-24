@@ -3334,6 +3334,71 @@ class TerminatorMCPServer:
                     },
                 },
             },
+            {
+                "name": "build_program_scope_schema",
+                "description": (
+                    "[Mandatory Pre-Testing Program Scope & Acceptable-Rules Schema Builder] Parses HackerOne "
+                    "policy_scopes HTML/JSON/Markdown, structured_scopes, inline policy text, email-discovered rules, "
+                    "and optional fail-closed SSRF-guarded external policy/criteria URLs (e.g. "
+                    "https://www.shopify.com/bugbounty/criteria?q=ineligible-issues) into a canonical, persisted "
+                    "ProgramScopeSchema enforced before testing any program."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "program_handle": {"type": "string", "description": "Bug bounty / HackerOne program handle (e.g. shopify, okg, automattic, manulife)"},
+                        "program_name": {"type": "string", "default": ""},
+                        "policy_text": {"type": "string", "default": "", "description": "Inline program policy / RoE text or Markdown"},
+                        "policy_scopes_html": {"type": "string", "default": "", "description": "Raw HTML, JSON, or Markdown from hackerone.com/<handle>/policy_scopes"},
+                        "policy_scopes_path": {"type": "string", "default": "", "description": "Optional local path to a saved policy_scopes HTML/JSON/Markdown file"},
+                        "structured_scopes": {"type": "array", "items": {"type": "object"}, "description": "Optional HackerOne structured_scopes entries"},
+                        "scope_exclusions": {"type": "array", "items": {"type": "object"}, "description": "Optional HackerOne scope_exclusions entries"},
+                        "weaknesses": {"type": "array", "items": {"type": "object"}, "description": "Optional HackerOne program weakness/CWE entries"},
+                        "external_policy_urls": {"type": "array", "items": {"type": "string"}, "description": "Optional external HTTPS policy/criteria URLs (SSRF-guarded)"},
+                        "external_policy_docs": {"type": "object", "description": "Optional pre-fetched map of {url: html_or_markdown_text} for offline parsing"},
+                        "researcher_username": {"type": "string", "default": ""},
+                        "eligibility_db_path": {"type": "string", "default": ""},
+                        "reports_dir": {"type": "string", "default": "reports"},
+                        "allow_network": {"type": "boolean", "default": False, "description": "Opt-in read-only HTTPS fetch of external policy URLs (blocked on HTTP/private IPs/RFC1918/metadata; ignored under RFCHUNT_OFFLINE=1 or dry_run=True)"},
+                        "dry_run": {"type": "boolean", "default": True},
+                        "persist": {"type": "boolean", "default": True},
+                    },
+                    "required": ["program_handle"],
+                },
+            },
+            {
+                "name": "evaluate_program_scope_schema",
+                "description": (
+                    "[Mandatory Pre-Testing Program Scope & Rule Enforcer] Evaluates a target repository/folder/host/URL "
+                    "and/or candidate findings losslessly (dropped_count==0) against a program's ProgramScopeSchema "
+                    "before testing or drafting. Fails closed on testing freezes, stale checkouts, deprecated SDKs, "
+                    "out-of-scope assets (overriding wildcards), and ineligible/unchained vulnerability classes."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "program_handle": {"type": "string", "description": "Bug bounty / HackerOne program handle"},
+                        "folder": {"type": "string", "default": "", "description": "Local repository/folder path (alias for repo_path)"},
+                        "repo_path": {"type": "string", "default": ""},
+                        "repo": {"type": "string", "default": ""},
+                        "target_repo": {"type": "string", "default": "", "description": "Repository URL or owner/repo slug"},
+                        "host": {"type": "string", "default": "", "description": "Target hostname to verify against scope"},
+                        "target_url": {"type": "string", "default": "", "description": "Target URL to verify against scope"},
+                        "asset_identifier": {"type": "string", "default": ""},
+                        "mode": {"type": "string", "enum": ["static", "live"], "default": "static"},
+                        "target_synced_to_latest": {"type": "boolean"},
+                        "findings": {"type": "array", "items": {"type": "object"}, "description": "Optional list of candidate findings to evaluate losslessly"},
+                        "policy_text": {"type": "string", "default": ""},
+                        "policy_scopes_html": {"type": "string", "default": ""},
+                        "structured_scopes": {"type": "array", "items": {"type": "object"}},
+                        "external_policy_urls": {"type": "array", "items": {"type": "string"}},
+                        "external_policy_docs": {"type": "object"},
+                        "reports_dir": {"type": "string", "default": "reports"},
+                        "dry_run": {"type": "boolean", "default": True},
+                    },
+                    "required": ["program_handle"],
+                },
+            },
         ]
 
     @staticmethod
@@ -9162,6 +9227,172 @@ class TerminatorMCPServer:
                 scan_profile="hackerone",
                 tool_name="save_portal_drafts",
             )
+
+        elif name == "build_program_scope_schema":
+            self._reject_shell_execution(args)
+            from engine.program_scope_schema import build_or_load_program_scope_schema, schema_cache_path
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            prog_handle = self._parse_strict_str(args, "program_handle", "", allow_empty=False) or ""
+            prog_name = self._parse_strict_str(args, "program_name", "", allow_empty=True) or ""
+            pol_text = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
+            ps_html = self._parse_strict_str(args, "policy_scopes_html", "", allow_empty=True) or ""
+            ps_path = self._parse_strict_str(args, "policy_scopes_path", "", allow_empty=True) or None
+            if ps_path:
+                ps_path = self._validate_mcp_scan_path(
+                    ps_path,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                )
+            raw_scopes = args.get("structured_scopes")
+            if raw_scopes is not None and not isinstance(raw_scopes, list):
+                raise ValueError("Parameter 'structured_scopes' must be a list of scope objects.")
+            raw_excls = args.get("scope_exclusions")
+            if raw_excls is not None and not isinstance(raw_excls, list):
+                raise ValueError("Parameter 'scope_exclusions' must be a list of exclusion objects.")
+            raw_weak = args.get("weaknesses")
+            if raw_weak is not None and not isinstance(raw_weak, list):
+                raise ValueError("Parameter 'weaknesses' must be a list of weakness objects.")
+            ext_urls = self._parse_str_list(args, "external_policy_urls", []) or []
+            ext_docs = args.get("external_policy_docs")
+            if ext_docs is not None and not isinstance(ext_docs, dict):
+                raise ValueError("Parameter 'external_policy_docs' must be an object mapping URL -> text.")
+            res_user = self._parse_strict_str(args, "researcher_username", "", allow_empty=True) or ""
+            elig_path = self._parse_strict_str(args, "eligibility_db_path", "", allow_empty=True) or None
+            if elig_path:
+                elig_path = self._validate_mcp_scan_path(
+                    elig_path,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=False,
+                    allow_nonexistent=True,
+                )
+            reports_dir = self._parse_strict_str(args, "reports_dir", "reports") or "reports"
+            validated_reports = self._validate_mcp_output_dir(
+                reports_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            reports_base = self._resolve_reports_base(validated_reports)
+            allow_net = bool(self._parse_strict_bool(args, "allow_network", False))
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            persist = bool(self._parse_strict_bool(args, "persist", True))
+            schema_obj = build_or_load_program_scope_schema(
+                prog_handle,
+                program_name=prog_name,
+                policy_text=pol_text,
+                structured_scopes=raw_scopes,
+                scope_exclusions=raw_excls,
+                weaknesses=raw_weak,
+                policy_scopes_html=ps_html,
+                policy_scopes_path=ps_path,
+                external_policy_urls=ext_urls,
+                external_policy_docs=ext_docs,
+                eligibility_db_path=elig_path,
+                researcher_username=res_user,
+                reports_dir=reports_base,
+                allow_network=allow_net and not dry_run,
+                dry_run=dry_run,
+                persist=persist and not dry_run,
+            )
+            cache_p = schema_cache_path(schema_obj.program_handle, reports_dir=reports_base)
+            return {
+                "status": "dry_run_schema_parsed" if dry_run else "schema_parsed",
+                "dry_run": dry_run,
+                "schema_path": f"[dry-run] {cache_p}" if dry_run else str(cache_p),
+                "schema_summary": schema_obj.to_summary_dict(),
+                "schema": schema_obj.to_dict(),
+                "dropped_count": 0,
+            }
+
+        elif name == "evaluate_program_scope_schema":
+            self._reject_shell_execution(args)
+            from engine.program_scope_schema import (
+                enforce_program_schema_before_testing,
+                evaluate_finding_against_program_schema,
+            )
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            prog_handle = self._parse_strict_str(args, "program_handle", "", allow_empty=False) or ""
+            folder_val = (
+                self._parse_strict_str(args, "folder", "", allow_empty=True)
+                or self._parse_strict_str(args, "repo_path", "", allow_empty=True)
+                or self._parse_strict_str(args, "repo", "", allow_empty=True)
+                or ""
+            )
+            if folder_val:
+                folder_val = self._validate_mcp_scan_path(
+                    folder_val,
+                    workspace_root=explicit_ws_root,
+                    allow_directory=True,
+                    allow_nonexistent=True,
+                )
+            target_repo = self._parse_strict_str(args, "target_repo", "", allow_empty=True) or ""
+            host_val = self._parse_strict_str(args, "host", "", allow_empty=True) or ""
+            target_url = self._parse_strict_str(args, "target_url", "", allow_empty=True) or ""
+            asset_ident = self._parse_strict_str(args, "asset_identifier", "", allow_empty=True) or ""
+            mode_val = (self._parse_strict_str(args, "mode", "static") or "static").strip().lower()
+            if mode_val not in ("static", "live"):
+                raise ValueError("Parameter 'mode' must be 'static' or 'live'.")
+            synced_latest = self._parse_strict_bool(args, "target_synced_to_latest", None)
+            pol_text = self._parse_strict_str(args, "policy_text", "", allow_empty=True) or ""
+            ps_html = self._parse_strict_str(args, "policy_scopes_html", "", allow_empty=True) or ""
+            raw_scopes = args.get("structured_scopes")
+            if raw_scopes is not None and not isinstance(raw_scopes, list):
+                raise ValueError("Parameter 'structured_scopes' must be a list of scope objects.")
+            ext_urls = self._parse_str_list(args, "external_policy_urls", []) or []
+            ext_docs = args.get("external_policy_docs")
+            if ext_docs is not None and not isinstance(ext_docs, dict):
+                raise ValueError("Parameter 'external_policy_docs' must be an object mapping URL -> text.")
+            raw_findings = args.get("findings")
+            if raw_findings is not None and not isinstance(raw_findings, list):
+                raise ValueError("Parameter 'findings' must be a list of finding objects.")
+            reports_dir = self._parse_strict_str(args, "reports_dir", "reports") or "reports"
+            validated_reports = self._validate_mcp_output_dir(
+                reports_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            reports_base = self._resolve_reports_base(validated_reports)
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+
+            schema_obj, pre_check = enforce_program_schema_before_testing(
+                prog_handle,
+                target_repo=target_repo,
+                repo_path=folder_val or None,
+                target_url=target_url,
+                host=host_val,
+                asset_identifier=asset_ident,
+                mode=mode_val,
+                target_synced_to_latest=synced_latest,
+                policy_text=pol_text,
+                structured_scopes=raw_scopes,
+                policy_scopes_html=ps_html,
+                external_policy_urls=ext_urls,
+                external_policy_docs=ext_docs,
+                reports_dir=reports_base,
+                allow_network=False,
+                dry_run=dry_run,
+                persist=not dry_run,
+            )
+            f_verdicts: List[Dict[str, Any]] = []
+            for f_item in raw_findings or ():
+                if isinstance(f_item, dict):
+                    fv = evaluate_finding_against_program_schema(schema_obj, f_item)
+                    f_verdicts.append(
+                        {
+                            "rule_id": f_item.get("rule_id"),
+                            "title": f_item.get("title"),
+                            **fv.to_dict(),
+                        }
+                    )
+            return {
+                "status": "evaluated",
+                "dry_run": dry_run,
+                "schema_summary": schema_obj.to_summary_dict(),
+                "pre_test_check": pre_check.to_dict(),
+                "finding_verdicts": f_verdicts,
+                "dropped_count": 0,
+            }
 
         raise ValueError(f"Unknown tool: {name}")
 
