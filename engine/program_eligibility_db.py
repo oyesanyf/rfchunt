@@ -2174,6 +2174,7 @@ class ProgramEligibilityDB:
         target_repo: str = "",
         repo_path: str | Path | None = None,
         finding: dict[str, Any] | None = None,
+        reports_dir: str | Path | None = None,
     ) -> dict[str, Any]:
         """
         Pre-Scan Target Disqualifier (M3 -> M6 Contract).
@@ -2223,6 +2224,7 @@ class ProgramEligibilityDB:
             target_repo=target_repo,
             repo_path=repo_path,
             finding=finding,
+            reports_dir=reports_dir,
         )
         return {
             "handle": rec.handle,

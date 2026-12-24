@@ -1656,7 +1656,11 @@ def check_hackerone_signal_exclusions(
     #    - Ruby bundled gems (HackerOne #4243840 net-smtp -> upstream GitHub security advisory)
     #    - Open-source dev frameworks without prod infra impact (ServiceNow #4244478)
     from engine.asset_scope_gate import AssetScopeGate
-    from engine.parser_sink_gate import ParserSpecVsSinkGate, VERDICT_HELPER_STRING_NO_SINK
+    from engine.parser_sink_gate import (
+        ParserSpecVsSinkGate,
+        VERDICT_HELPER_STRING_NO_SINK,
+        VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+    )
 
     prog_meta = {
         "handle": (policy_rules.program_handle if policy_rules else "") or str(finding.get("program_handle") or ""),
@@ -1692,6 +1696,8 @@ def check_hackerone_signal_exclusions(
     ps_helper = ParserSpecVsSinkGate.evaluate(finding, prog_meta)
     if ps_helper.verdict == VERDICT_HELPER_STRING_NO_SINK:
         return "rejected_h1_helper_returns_string_no_deployed_sink"
+    if ps_helper.verdict == VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT:
+        return "rejected_h1_offline_outbound_path_rewrite_no_live_authz_impact"
 
     bundled_hit = AssetScopeGate.check_bundled_gem_exclusion(finding, prog_meta)
     if bundled_hit is not None:
@@ -1981,6 +1987,8 @@ class HackerOneReportDraft:
     submission_violation_count: int = 0
     submission_violations: List[Dict[str, str]] = field(default_factory=list)
     submission_gate: Dict[str, Any] = field(default_factory=dict)
+    target_synced_to_latest_upstream: bool = True
+    lean4_draft_gate: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -2261,8 +2269,24 @@ def evaluate_hackerone_submission_violations(
     else:
         passed.append("safe_harbor_signal_clear")
 
-    # 12. RFC Parser-vs-Sink & Helper-String-Only Gate
+    # 12. RFC Parser-vs-Sink, Helper-String-Only & Offline Outbound Path Rewrite Gate
     ps_norm = str(parser_sink_verdict or "").strip().upper()
+    if not ps_norm:
+        try:
+            from engine.parser_sink_gate import (
+                ParserSpecVsSinkGate,
+                VERDICT_HELPER_STRING_NO_SINK,
+                VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+            )
+
+            ps_auto = ParserSpecVsSinkGate.evaluate(synthetic_finding, {"handle": handle_low})
+            if ps_auto.verdict in (
+                VERDICT_HELPER_STRING_NO_SINK,
+                VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+            ):
+                ps_norm = ps_auto.verdict
+        except Exception:
+            pass
     if ps_norm in (
         "SPEC_DEVIATION_NO_DOWNSTREAM_SINK",
         "DOWNSTREAM_MITIGATED",
@@ -2270,6 +2294,7 @@ def evaluate_hackerone_submission_violations(
         "NO_CAPABILITY_DELTA",
         "NO_CAPABILITY_DELTA_BY_DESIGN",
         "HELPER_RETURNS_STRING_NO_DEPLOYED_SINK",
+        "OFFLINE_OUTBOUND_PATH_REWRITE_NO_LIVE_AUTHZ_IMPACT",
     ):
         _add_v(
             "parser_spec_no_sink",
@@ -2278,6 +2303,32 @@ def evaluate_hackerone_submission_violations(
         )
     else:
         passed.append("parser_sink_ok")
+
+    # 12b. Latest-Upstream Freshness & Lean 4 DraftQualityGate Check
+    if getattr(draft, "target_synced_to_latest_upstream", True) is False:
+        _add_v(
+            "stale_checkout_not_synced_to_latest",
+            "freshness",
+            "Target checkout was not synced to latest upstream commit; refusing stale-checkout submission (precedent: Automattic #4340692).",
+        )
+    else:
+        passed.append("target_synced_to_latest_upstream")
+
+    l4_gate = getattr(draft, "lean4_draft_gate", None)
+    if isinstance(l4_gate, dict) and l4_gate:
+        l4_reasons = [
+            str(r)
+            for r in (l4_gate.get("reasons") or [])
+            if str(r) and str(r) != "lean4_lake_unavailable"
+        ]
+        if l4_gate.get("passed") is False and l4_reasons:
+            _add_v(
+                "lean4_draft_quality_gate_rejected",
+                "lean4_formal_gate",
+                f"Lean 4 DraftQualityGate rejected draft: {', '.join(l4_reasons[:5])}.",
+            )
+        else:
+            passed.append("lean4_draft_quality_gate_ok")
 
     # 13. Program RoE AI Disclosure & Gmail H1 RL Calibrated Rules
     if policy_rules is not None and policy_rules.ai_disclosure_required and not draft.ai_disclosure_included:
@@ -2387,6 +2438,7 @@ def filter_eligible_findings(
     allow_unresolved_local_drafts: bool = False,
     repo_path: Optional[Union[str, Path]] = None,
     require_taint_and_runtime_poc: bool = True,
+    reports_dir: Union[str, Path] = "reports",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Strict HackerOne Code-of-Conduct Anti-Slop, 4-State Epistemic & Signal Protection Gate:
@@ -2562,6 +2614,7 @@ def filter_eligible_findings(
                 {**raw, "program_handle": raw.get("program_handle") or program_handle},
                 policy_rules=policy_rules,
                 epistemic_status=resolved_epistemic,
+                reports_dir=reports_dir,
             )
             if excl_reason:
                 rejected.append({"rule_id": raw.get("rule_id"), "reason": excl_reason})
@@ -8546,6 +8599,8 @@ class HackerOnePorter:
         enforce_eligibility: bool = False,
         github_repo: str = "",
         public_issue_cache_db: Optional[Union[str, Path]] = None,
+        enforce_lean4_draft_gate: bool = True,
+        require_lean4_kernel: bool = False,
     ) -> Dict[str, Any]:
         """
         Full `--hackerone` porting pipeline with:
@@ -8568,7 +8623,12 @@ class HackerOnePorter:
             )
 
         effective_min_sev = "critical" if str(min_severity or "high").strip().lower() == "critical" else "high"
-        from engine.gmail_h1_rl_ingester import load_live_gmail_rl_priors, run_pre_hunt_h1_email_rl_sync
+        from engine.gmail_h1_rl_ingester import (
+            is_program_in_testing_freeze,
+            load_discovered_h1_email_rules,
+            load_live_gmail_rl_priors,
+            run_pre_hunt_h1_email_rl_sync,
+        )
 
         reports_root = self.output_dir.parent if self.output_dir.name.lower() == "hackerone" else self.output_dir
         if not _skip_pre_hunt_rl_sync:
@@ -8576,6 +8636,7 @@ class HackerOnePorter:
         else:
             pre_hunt_rl = {"status": "already_synced_by_caller", "read_only": True}
         eff_rl_priors = rl_priors if rl_priors is not None else (pre_hunt_rl.get("priors") or load_live_gmail_rl_priors(reports_root))
+        discovered_email_rules = load_discovered_h1_email_rules(reports_dir=reports_root)
 
         campaign, matches = self.resolve_campaign(
             program_handle=program_handle,
@@ -8592,6 +8653,36 @@ class HackerOnePorter:
                 rules_obj = HackerOnePolicyRules(**campaign.policy_rules)
             except Exception:
                 rules_obj = None
+
+        active_freeze = is_program_in_testing_freeze(
+            campaign.handle,
+            reports_dir=reports_root,
+            discovered_rules=discovered_email_rules,
+        )
+        if active_freeze is not None:
+            return {
+                "status": "blocked_testing_freeze",
+                "eligible": False,
+                "dry_run": bool(dry_run),
+                "anti_slop_gate_enforced": True,
+                "final_submit_requires_hitl": True,
+                "program_handle": campaign.handle,
+                "testing_freeze": active_freeze,
+                "campaign": campaign.to_dict(),
+                "policy_rules": campaign.policy_rules,
+                "matching_campaigns": [c.to_dict() for c in matches],
+                "eligible_drafts_count": 0,
+                "rejected_findings_count": len(findings or ()),
+                "signal_shield_suppressed_count": 0,
+                "drafts": [],
+                "rejected": [{"reason": f"program_testing_freeze_active:{campaign.handle}", "testing_freeze": active_freeze}],
+                "browser_session": None,
+                "api_submissions": [],
+                "report_url": None,
+                "report_urls": [],
+                "bundle_path": "",
+                "generated_at": _utc_now_iso(),
+            }
 
         if eligibility_db is not None or enforce_eligibility:
             eff_elig_db = eligibility_db
@@ -8642,6 +8733,7 @@ class HackerOnePorter:
             allow_unresolved_local_drafts=allow_unresolved_local_drafts,
             repo_path=repo_path,
             require_taint_and_runtime_poc=True,
+            reports_dir=reports_root,
         )
 
         # 4-layer SQLite duplicate-draft guard (exact fp, file+rule, file+CWE, title/code-anchor vs existing H1 drafts)
@@ -8912,6 +9004,115 @@ class HackerOnePorter:
                 )
                 continue
 
+            # Propagate real upstream git freshness flag onto draft & run Lean 4 DraftQualityGate
+            raw_synced_flag = f_item.get("target_synced_to_latest_upstream")
+            if raw_synced_flag is None:
+                raw_synced_flag = f_item.get("_autohunt_synced_to_latest")
+            if f_item.get("is_stale_checkout") is True or f_item.get("stale_checkout") is True:
+                synced_latest = False
+            elif raw_synced_flag is not None:
+                synced_latest = bool(raw_synced_flag)
+            else:
+                synced_latest = True
+            draft.target_synced_to_latest_upstream = synced_latest
+
+            if enforce_lean4_draft_gate:
+                try:
+                    from engine.lean_formal_verifier import (
+                        _default_lean4_dir,
+                        _python_draft_gate_reasons,
+                        _resolve_lake_binary,
+                        build_draft_gate_facts,
+                        verify_draft_quality_with_lean4,
+                    )
+
+                    lean_cand = {
+                        "matched_structured_scope": draft.scope_match_status != "out_of_scope",
+                        "eligible_for_submission": True,
+                        "explicitly_out_of_scope": draft.scope_match_status == "out_of_scope",
+                        "epistemic_status": draft.epistemic_status,
+                        "evidence_lane": draft.evidence_lane,
+                        "poe_level": draft.poe_level,
+                        "claimed_poe_level": draft.poe_level,
+                        "poc_verified_runtime": bool(draft.poc_verified_runtime),
+                        "has_runtime_boundary_test": bool(
+                            draft.poc_verified_runtime
+                            or str(draft.epistemic_status or "").upper() == EpistemicStatus.PROVEN_RUNTIME.value
+                        ),
+                        "verification_backend": draft.verification_backend or str(f_item.get("verification_backend") or ""),
+                        "poc_transcript": draft.poc_transcript or str(f_item.get("poc_transcript") or ""),
+                        "taint_path": draft.taint_path or str(f_item.get("taint_path") or ""),
+                        "attacker_entry_point": draft.attacker_entry_point or str(f_item.get("attacker_entry_point") or ""),
+                        "trust_boundary": draft.trust_boundary or str(f_item.get("trust_boundary") or ""),
+                        "sink_expression": draft.sink_expression or str(f_item.get("sink_expression") or ""),
+                        "title": draft.title,
+                        "description": f"{f_item.get('description', '')}\n{draft.vulnerability_information[:1200]}",
+                        "file_path": draft.file_path or str(f_item.get("file_path") or f_item.get("file") or ""),
+                        "cwe": draft.weakness_cwe,
+                        "program_handle": draft.program_handle,
+                        "target_synced_to_latest_upstream": synced_latest,
+                        "git_pull_status": str(f_item.get("git_pull_status") or ""),
+                        "auto_submit_forbidden": True,
+                        "submission_allowed": False,
+                        "requires_archive": False,
+                        "archive_present": True,
+                        "archive_referenced_in_body": True,
+                        "is_duplicate_intent": False,
+                        "reports_dir": str(reports_root),
+                        "discovered_rules": discovered_email_rules,
+                    }
+                    lean_dir_default = _default_lean4_dir()
+                    use_live_kernel = bool(
+                        require_lean4_kernel
+                        or (
+                            not dry_run
+                            and str(draft.epistemic_status or "").upper() == EpistemicStatus.PROVEN_RUNTIME.value
+                            and bool(_resolve_lake_binary(lean_dir_default))
+                        )
+                    )
+                    if use_live_kernel:
+                        lean_res = verify_draft_quality_with_lean4(lean_cand, lean_dir=lean_dir_default)
+                    else:
+                        l4_facts = build_draft_gate_facts(lean_cand)
+                        l4_reasons = _python_draft_gate_reasons(l4_facts)
+                        lean_res = {
+                            "passed": len(l4_reasons) == 0,
+                            "kernel_checked": False,
+                            "fallback_mirror": True,
+                            "theorem": "DraftQualityGate.draft_gate_sound",
+                            "reasons": l4_reasons,
+                            "facts": l4_facts,
+                        }
+                    draft.lean4_draft_gate = lean_res
+                    hard_block_reasons = {
+                        "deprecated_sdk_or_asset",
+                        "program_testing_freeze_active",
+                        "stale_checkout_not_synced_to_latest",
+                        "helper_returns_string_no_deployed_sink",
+                        "unchained_open_redirect_ineligible",
+                        "offline_outbound_path_rewrite_no_live_authz_impact",
+                        "explicitly_out_of_scope",
+                    }
+                    hit_hard_blocks = [r for r in (lean_res.get("reasons") or []) if r in hard_block_reasons]
+                    if hit_hard_blocks or (require_lean4_kernel and not lean_res.get("passed")):
+                        rejected.append(
+                            {
+                                "rule_id": f_item.get("rule_id"),
+                                "reason": f"blocked_lean4_draft_gate:{','.join(hit_hard_blocks or list(lean_res.get('reasons') or ['rejected']))}",
+                                "lean4_draft_gate": lean_res,
+                            }
+                        )
+                        continue
+                except Exception as l4_exc:
+                    if require_lean4_kernel:
+                        rejected.append(
+                            {
+                                "rule_id": f_item.get("rule_id"),
+                                "reason": f"blocked_lean4_draft_gate_error:{type(l4_exc).__name__}",
+                            }
+                        )
+                        continue
+
             # Evaluate zero-violation pre-submit gate on every created draft
             raw_ps_verdict = str(
                 (f_item.get("parser_sink_verdict") or {}).get("verdict", "")
@@ -8928,6 +9129,7 @@ class HackerOnePorter:
                 parser_sink_verdict=raw_ps_verdict,
                 rl_priors=eff_rl_priors,
                 require_runtime_poc=True,
+                reports_dir=reports_root,
             )
             draft.submission_eligible = sub_gate.can_submit
             draft.submission_violation_count = sub_gate.violation_count
@@ -9442,7 +9644,7 @@ class HackerOneAutonomousRunner:
             eff_elig_db = ProgramEligibilityDB()
         eff_user = (researcher_username or self.porter.api_client.username or "").strip()
         effective_min_sev = "critical" if str(min_severity or "high").strip().lower() == "critical" else "high"
-        from engine.gmail_h1_rl_ingester import run_pre_hunt_h1_email_rl_sync
+        from engine.gmail_h1_rl_ingester import is_program_in_testing_freeze, run_pre_hunt_h1_email_rl_sync
 
         reports_root = self.output_dir.parent if self.output_dir.name.lower() == "hackerone" else self.output_dir
         pre_hunt_rl = run_pre_hunt_h1_email_rl_sync(reports_dir=reports_root, dry_run=dry_run)
@@ -9522,6 +9724,36 @@ class HackerOneAutonomousRunner:
 
         program_results: List[Dict[str, Any]] = []
         for camp in campaigns[: max(1, int(max_programs or 2))]:
+            active_freeze = is_program_in_testing_freeze(camp.handle, reports_dir=reports_root)
+            if active_freeze is not None:
+                program_results.append(
+                    {
+                        "program_handle": camp.handle,
+                        "eligible": False,
+                        "status": "blocked_testing_freeze",
+                        "testing_freeze": active_freeze,
+                        "campaign": camp.to_dict(),
+                        "roe_compliance": {
+                            "safe_harbor_status": "blocked_by_program_testing_freeze",
+                            "live_scan_policy_decision": "BLOCKED_PROGRAM_TESTING_FREEZE",
+                        },
+                        "audit_actions": [
+                            {
+                                "action": "blocked_program_testing_freeze",
+                                "program_handle": camp.handle,
+                                "freeze_start_utc": active_freeze.get("freeze_start_utc", ""),
+                                "freeze_end_utc": active_freeze.get("freeze_end_utc", ""),
+                            }
+                        ],
+                        "port_result": {
+                            "status": "blocked_testing_freeze",
+                            "eligible_drafts_count": 0,
+                            "drafts": [],
+                        },
+                    }
+                )
+                continue
+
             if eff_elig_db is not None and not eff_elig_db.is_eligible(camp.handle):
                 port_blocked = self.porter.port_findings(
                     [],

@@ -339,17 +339,17 @@ def _get_git_head_sha(repo_path: Union[str, Path]) -> str:
     return ""
 
 
-def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
+def _safe_git_pull_ff_only_with_status(repo_path: Union[str, Path]) -> Tuple[bool, str, bool, str]:
     """
-    Opt-in fast-forward-only git refresh for 24/7 target repos.
+    Opt-in fast-forward-only git refresh returning `(updated, sha, synced_to_latest, status)`.
     Skipped automatically when RFCHUNT_OFFLINE=1 or when repo_path is not a git repo.
     Never uses shell=True.
     """
     root = Path(repo_path)
     if not root.is_dir() or not (root / ".git").exists():
-        return False, ""
+        return False, "", True, "non_git"
     if str(os.environ.get("RFCHUNT_OFFLINE", "")).strip().lower() in ("1", "true", "yes"):
-        return False, _get_git_head_sha(root)
+        return False, _get_git_head_sha(root), True, "offline_skipped"
     before = _get_git_head_sha(root)
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     try:
@@ -363,9 +363,22 @@ def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
             timeout=None,
         )
         after = _get_git_head_sha(root)
-        return (proc.returncode == 0 and bool(after) and after != before), after or before
+        if proc.returncode == 0:
+            updated = bool(after) and after != before
+            return updated, after or before, True, ("pulled" if updated else "up_to_date")
+        return False, before, False, f"failed_rc_{proc.returncode}"
     except Exception:
-        return False, before
+        return False, before, False, "error"
+
+
+def _safe_git_pull_ff_only(repo_path: Union[str, Path]) -> Tuple[bool, str]:
+    """
+    Opt-in fast-forward-only git refresh for 24/7 target repos.
+    Skipped automatically when RFCHUNT_OFFLINE=1 or when repo_path is not a git repo.
+    Never uses shell=True.
+    """
+    updated, sha, _synced, _status = _safe_git_pull_ff_only_with_status(repo_path)
+    return updated, sha
 
 
 def _get_git_changed_files(
@@ -2472,6 +2485,7 @@ class Autonomous24x7Hunter:
         self._env_local_loaded_keys: set[str] = set()
         self._last_email_rule_sync_epoch: Optional[float] = None
         self._last_rl_sync_result: Optional[Dict[str, Any]] = None
+        self._repo_sync_status: Dict[str, Tuple[bool, str]] = {}
         self._ephemeral_cycle_cache: List[Any] = []
         self.memory_reclaimer.register_cache_clearer("autonomous_24x7_cycle_cache", self._clear_cycle_cache)
         if not self.config.dry_run:
@@ -3092,6 +3106,8 @@ class Autonomous24x7Hunter:
         ) -> None:
             h = _normalize_program_handle(raw_handle)
             if not h or h in blocked or h in configured:
+                return
+            if self._get_active_testing_freeze(h) is not None:
                 return
             if min_signal is not None and eff_signal is not None and eff_signal < float(min_signal):
                 return
@@ -4127,7 +4143,11 @@ class Autonomous24x7Hunter:
         blocked = set(self._signal_blocked_details.keys())
         if (self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs) and not self._auto_discovered_programs:
             self._discover_signal_rebuild_programs(cycle_no=cycle_number)
-        programs: List[str] = [p for p in self._auto_discovered_programs if p not in blocked]
+        programs: List[str] = [
+            p
+            for p in self._auto_discovered_programs
+            if p not in blocked and self._get_active_testing_freeze(p) is None
+        ]
         if not programs:
             try:
                 bounties_only_flag = not bool(self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs)
@@ -4135,18 +4155,28 @@ class Autonomous24x7Hunter:
                 programs = [
                     _normalize_program_handle(p["handle"])
                     for p in tracked
-                    if _normalize_program_handle(p.get("handle")) and _normalize_program_handle(p.get("handle")) not in blocked
+                    if _normalize_program_handle(p.get("handle"))
+                    and _normalize_program_handle(p.get("handle")) not in blocked
+                    and self._get_active_testing_freeze(_normalize_program_handle(p.get("handle"))) is None
                 ]
             except Exception:
                 programs = []
         if not programs:
             return "autonomous-target", False, ""
+        tried_unconfigured: set[str] = set()
         for _ in range(len(programs)):
             blocked = set(self._signal_blocked_details.keys())
-            rem = [p for p in programs if p not in blocked]
+            rem = [
+                p
+                for p in programs
+                if p not in blocked
+                and p not in tried_unconfigured
+                and self._get_active_testing_freeze(p) is None
+            ]
             if not rem:
                 return "", True, "no_eligible_open_programs"
             cand = rem[(cycle_number - 1) % len(rem)]
+            tried_unconfigured.add(cand)
             if not probe_api:
                 return cand, False, ""
             ok, _ = self._probe_program_api_eligibility(cand)
@@ -4283,11 +4313,13 @@ class Autonomous24x7Hunter:
             r_key = self.state_store._normalize_repo_key(repo)
             mem = mem_map.get(r_key)
             if self.config.git_pull_targets and not self.config.dry_run:
-                pulled, current_sha = _safe_git_pull_ff_only(repo)
+                pulled, current_sha, synced_latest, pull_st = _safe_git_pull_ff_only_with_status(repo)
+                self._repo_sync_status[r_key] = (synced_latest, pull_st)
                 if pulled:
                     git_pulled_updates.append(repo)
             else:
                 current_sha = _get_git_head_sha(repo)
+                self._repo_sync_status[r_key] = (True, "pull_disabled")
 
             if mem is None or int(mem.get("scans_count") or 0) == 0:
                 tier1_unscanned.append((repo, current_sha))
@@ -5226,6 +5258,7 @@ class Autonomous24x7Hunter:
                     search_repos=discovered,
                     ticket_store=self.porter.ticket_store,
                     archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts and not eff_dry),
+                    reports_dir=self._reports_root_dir(),
                 )
                 if tr.is_rejected:
                     blocked.append({"draft_id": d_obj.draft_id, "reason": f"auto_triage:{tr.reason_code}"})
@@ -5238,6 +5271,7 @@ class Autonomous24x7Hunter:
                 policy_rules=rules_obj,
                 submitted_fingerprints=submitted_fps,
                 require_runtime_poc=self.config.require_runtime_poc,
+                reports_dir=self._reports_root_dir(),
             )
             evaluated.append(
                 {
@@ -5361,10 +5395,12 @@ class Autonomous24x7Hunter:
             ticket_store=self.porter.ticket_store,
             archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
             autohunt_generated_only=True,
+            reports_dir=self._reports_root_dir(),
         )
         sql_res = triage_stale_sql_tickets(
             self.porter.ticket_store,
             search_repos=discovered,
+            reports_dir=self._reports_root_dir(),
         )
         res["stale_sql_triage"] = sql_res
         if int(res.get("total_evaluated") or 0) > 0 or int(sql_res.get("transitioned") or 0) > 0:
@@ -5416,6 +5452,7 @@ class Autonomous24x7Hunter:
                 search_repos=eager_ctx.get("search_repos") or (),
                 ticket_store=self.porter.ticket_store,
                 archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
+                reports_dir=self._reports_root_dir(),
             )
             if tr.is_rejected:
                 return None
@@ -5433,6 +5470,7 @@ class Autonomous24x7Hunter:
             submitted_fingerprints=submitted_fps,
             rl_priors=eager_ctx.get("rl_priors"),
             require_runtime_poc=self.config.require_runtime_poc,
+            reports_dir=self._reports_root_dir(),
         )
         d_obj.submission_eligible = gate.can_submit
         d_obj.submission_violation_count = gate.violation_count
@@ -5637,12 +5675,14 @@ class Autonomous24x7Hunter:
                     clean,
                     target_repo=str(target_repo or ""),
                     repo_path=target_repo,
+                    reports_dir=self._reports_root_dir(),
                 )
             if cap_res is None or not cap_res.get("disqualified"):
                 cap_res = AssetScopeGate.is_evidence_tier_achievable(
                     prog_ctx,
                     target_repo=str(target_repo or ""),
                     repo_path=target_repo,
+                    reports_dir=self._reports_root_dir(),
                 )
             if isinstance(cap_res, dict) and cap_res.get("disqualified"):
                 reasons = list(cap_res.get("disqualification_reasons") or [])
@@ -6120,12 +6160,17 @@ class Autonomous24x7Hunter:
         poe_checked_keys: set[str] = set()
 
         def _tag_items(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            r_key_tag = self.state_store._normalize_repo_key(resolved_repo)
+            synced_ok, pull_st = self._repo_sync_status.get(r_key_tag, (True, "not_checked"))
             out: List[Dict[str, Any]] = []
             for item in items:
                 if isinstance(item, dict):
                     cp = dict(item)
                     cp.setdefault("_autohunt_repo", resolved_repo)
                     cp.setdefault("_autohunt_commit_sha", commit_sha)
+                    cp.setdefault("_autohunt_synced_to_latest", synced_ok)
+                    cp.setdefault("target_synced_to_latest_upstream", synced_ok)
+                    cp.setdefault("git_pull_status", pull_st)
                     out.append(cp)
             return out
 
@@ -6267,6 +6312,7 @@ class Autonomous24x7Hunter:
                             submission_eligible=False,
                             repo_path=resolved_repo,
                             search_repos=search_repos_ctx,
+                            reports_dir=self._reports_root_dir(),
                         )
                         if pre_tr.is_rejected:
                             continue
@@ -7228,6 +7274,7 @@ class Autonomous24x7Hunter:
                                 target_root=str(local_repo) if local_repo else None,
                                 policy_text=self.config.policy_text_override,
                                 scan_profile=self.config.scan_profile,
+                                reports_dir=self._reports_root_dir(),
                             )
                             raw_findings = list(_acc_cycle.get("findings") or raw_findings)
                             _acc_sum = _acc_cycle.get("summary") or {}
@@ -7563,6 +7610,7 @@ class Autonomous24x7Hunter:
                                 search_repos=discovered_repos_cycle,
                                 ticket_store=self.porter.ticket_store,
                                 archive_fp_markdown=bool(self.config.archive_triaged_fp_drafts),
+                                reports_dir=self._reports_root_dir(),
                             )
                             outcome.triaged_drafts_count += 1
                             if len(outcome.triage_results) < 50:
@@ -7671,6 +7719,7 @@ class Autonomous24x7Hunter:
                             submitted_fingerprints=submitted_fps,
                             rl_priors=rl_priors,
                             require_runtime_poc=self.config.require_runtime_poc,
+                            reports_dir=self._reports_root_dir(),
                         )
                         d_obj.submission_eligible = gate.can_submit
                         d_obj.submission_violation_count = gate.violation_count

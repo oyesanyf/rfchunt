@@ -78,6 +78,7 @@ structure DraftCandidate where
   isDeprecatedSdkOrAsset : Bool := false
   isHelperStringOnlyNoDeployedSink : Bool := false
   isUnchainedOpenRedirect : Bool := false
+  isOfflineOutboundPathRewriteOnly : Bool := false
   isProgramTestingFreezeActive : Bool := false
   targetSyncedToLatestUpstream : Bool := true
   autoSubmitForbidden : Bool
@@ -108,7 +109,7 @@ def epistemicHonest (d : DraftCandidate) : Bool :=
 def nonNoiseSource (d : DraftCandidate) : Bool :=
   !d.isDocOrMarkdown && !d.isDocstringOrComment
 
-/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, raw escalation, helper-string-only, and unchained open-redirect FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
+/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, raw escalation, helper-string-only, unchained open-redirect, and offline outbound-path-rewrite FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
 def substantiatedBoundary (d : DraftCandidate) : Bool :=
   !d.proofOracleRefuted &&
   !d.isHardcodedUrlParameterizedFp &&
@@ -116,6 +117,7 @@ def substantiatedBoundary (d : DraftCandidate) : Bool :=
   !d.isRawEscalationNarrative &&
   !d.isHelperStringOnlyNoDeployedSink &&
   !d.isUnchainedOpenRedirect &&
+  !d.isOfflineOutboundPathRewriteOnly &&
   d.hasUntrustedTaintReachability &&
   d.hasRuntimeBoundaryTest &&
   d.hasReproducedRuntimePoc
@@ -160,6 +162,7 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
   let r8c := if !d.hasUntrustedTaintReachability then ["missing_untrusted_taint_reachability"] else []
   let r8d := if d.isHelperStringOnlyNoDeployedSink then ["helper_returns_string_no_deployed_sink"] else []
   let r8e := if d.isUnchainedOpenRedirect then ["unchained_open_redirect_ineligible"] else []
+  let r8f := if d.isOfflineOutboundPathRewriteOnly then ["offline_outbound_path_rewrite_no_live_authz_impact"] else []
   let r9 :=
     if !(d.hasRuntimeBoundaryTest || d.hasZ3SatWitness || d.hasDeepAuditEvidence)
     then ["static_only_missing_runtime_or_formal_proof"]
@@ -176,7 +179,7 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     then ["verification_archive_not_referenced_in_body"]
     else []
   let r14 := if d.isDuplicateIntent then ["duplicate_intent"] else []
-  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
+  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
 
 /-- Master soundness theorem: passing `evaluateDraftGate` entails all five gate predicates. -/
 theorem draft_gate_sound (d : DraftCandidate)
@@ -278,7 +281,7 @@ theorem draft_gate_requires_r3_taint_and_runtime_poc (d : DraftCandidate)
   have hSub : substantiatedBoundary d = true := (draft_gate_sound d h).2.2.2.1
   unfold substantiatedBoundary at hSub
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hSub
-  rcases hSub with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hConst⟩, hRaw⟩, _⟩, _⟩, hTaint⟩, hRt⟩, hPoc⟩
+  rcases hSub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hConst⟩, hRaw⟩, _⟩, _⟩, _⟩, hTaint⟩, hRt⟩, hPoc⟩
   exact ⟨hConst, hRaw, hTaint, hRt, hPoc⟩
 
 /-- Deprecated or archived SDKs/assets (precedent: Shopify #4337770 PHP SDK) are always rejected. -/
@@ -315,5 +318,12 @@ theorem unchained_open_redirect_rejected (d : DraftCandidate)
     evaluateDraftGate d = false := by
   unfold evaluateDraftGate substantiatedBoundary
   simp [hRedir]
+
+/-- Offline outbound API path/URL rewrites using the caller's own credential without live server authorization bypass proof (precedent: Cloudflare #4337681 N/A) are always rejected. -/
+theorem offline_outbound_path_rewrite_only_rejected (d : DraftCandidate)
+    (hRewrite : d.isOfflineOutboundPathRewriteOnly = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hRewrite]
 
 end DraftQualityGate

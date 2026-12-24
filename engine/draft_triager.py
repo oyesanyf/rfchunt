@@ -1634,7 +1634,11 @@ def triage_draft_candidate(
     checks_run.append("email_calibrated_h1_scope_and_helper_sink_check")
     try:
         from engine.asset_scope_gate import AssetScopeGate
-        from engine.parser_sink_gate import ParserSpecVsSinkGate, VERDICT_HELPER_STRING_NO_SINK
+        from engine.parser_sink_gate import (
+            ParserSpecVsSinkGate,
+            VERDICT_HELPER_STRING_NO_SINK,
+            VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+        )
 
         triage_finding = {
             "rule_id": rule_id,
@@ -1697,6 +1701,13 @@ def triage_draft_candidate(
                 TRIAGE_VERDICT_HARDENING_ONLY,
                 "informative_prevented",
                 "helper_returns_string_no_deployed_sink",
+                ps_v.rationale,
+            )
+        if ps_v.verdict == VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "do_not_submit",
+                "offline_outbound_path_rewrite_no_live_authz_impact",
                 ps_v.rationale,
             )
     except Exception:
@@ -2255,6 +2266,7 @@ def triage_hackerone_draft(
     search_repos: Sequence[Union[str, Path]] = (),
     ticket_store: Optional[Any] = None,
     archive_fp_markdown: bool = True,
+    reports_dir: Union[str, Path] = "reports",
 ) -> DraftTriageResult:
     """
     Triages a `HackerOneReportDraft` object, updates its SQLite ticket state when refuted,
@@ -2277,6 +2289,7 @@ def triage_hackerone_draft(
         description=str(getattr(draft, "impact", "") or "")[:800],
         repo_path=repo_path,
         search_repos=search_repos,
+        reports_dir=reports_dir,
     )
     if res.is_rejected:
         _apply_rejection_actions(
@@ -2387,12 +2400,18 @@ def triage_existing_markdown_drafts(
     ticket_store: Optional[Any] = None,
     archive_fp_markdown: bool = True,
     autohunt_generated_only: bool = True,
+    reports_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Scans and triages existing local Markdown drafts in `drafts_dir` (non-recursive; ignores
     `triaged_out/`). Refuted FPs are losslessly archived to `triaged_out/` and updated in SQLite.
     """
     root = Path(drafts_dir)
+    eff_reports_dir: Union[str, Path] = (
+        reports_dir
+        if reports_dir is not None
+        else (root.parent if root.name.lower() == "hackerone" else "reports")
+    )
     if not root.is_dir():
         return {
             "status": "no_drafts_dir",
@@ -2424,6 +2443,7 @@ def triage_existing_markdown_drafts(
             epistemic_status=meta["epistemic_status"],
             submission_eligible=meta["submission_eligible"],
             search_repos=search_repos,
+            reports_dir=eff_reports_dir,
         )
         if res.is_rejected:
             _apply_rejection_actions(
@@ -2452,6 +2472,7 @@ def triage_stale_sql_tickets(
     search_repos: Sequence[Union[str, Path]] = (),
     states: Sequence[str] = ("needs_live_poc", "draft_local"),
     limit: int = 100,
+    reports_dir: Union[str, Path] = "reports",
 ) -> Dict[str, Any]:
     """
     Audits existing SQLite tickets in `states` against deterministic source/path triage rules
@@ -2538,6 +2559,7 @@ def triage_stale_sql_tickets(
                 epistemic_status=ep,
                 submission_eligible=False,
                 search_repos=search_repos,
+                reports_dir=reports_dir,
             )
             if res.is_rejected:
                 try:

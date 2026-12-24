@@ -62,7 +62,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from engine.asset_scope_gate import AssetScopeGate, AssetScopeVerdict
 from engine.epistemic_state import (
@@ -79,6 +79,7 @@ from engine.parser_sink_gate import (
     VERDICT_HELPER_STRING_NO_SINK,
     VERDICT_NO_CAPABILITY_DELTA,
     VERDICT_NOT_APPLICABLE,
+    VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
     VERDICT_SPEC_NO_SINK,
 )
 from engine.proof_oracle_suite import (
@@ -211,6 +212,7 @@ class ScanAccuracyGate:
         program_meta: Optional[Dict[str, Any]] = None,
         policy_text: str = "",
         scan_profile: Optional[str] = None,
+        reports_dir: Union[str, Path] = "reports",
     ) -> Dict[str, Any]:
         """
         Losslessly evaluates a single finding under the resolved scan profile
@@ -330,6 +332,7 @@ class ScanAccuracyGate:
             item,
             program_meta,
             policy_text=policy_text,
+            reports_dir=reports_dir,
         )
         scope_verdict_code = str(scope_eval.get("verdict") or "QUALIFIED_SCOPE")
         dos_filtered = not bool(scope_eval.get("is_eligible", True))
@@ -436,7 +439,12 @@ class ScanAccuracyGate:
                     if po_status in REFUTING_ORACLE_STATUSES:
                         flags.append(f"proof_oracle:{po_status.lower()}")
                 rationale_bits.append(ps_v.rationale)
-            elif ps_v.verdict in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA, VERDICT_HELPER_STRING_NO_SINK):
+            elif ps_v.verdict in (
+                VERDICT_SPEC_NO_SINK,
+                VERDICT_NO_CAPABILITY_DELTA,
+                VERDICT_HELPER_STRING_NO_SINK,
+                VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+            ):
                 parser_hardening_blocked = True
                 rationale_bits.append(ps_v.rationale)
 
@@ -583,6 +591,7 @@ class ScanAccuracyGate:
         policy_text: str = "",
         scan_profile: Optional[str] = None,
         skip_formal_papers: bool = False,
+        reports_dir: Union[str, Path] = "reports",
     ) -> Dict[str, Any]:
         """
         Losslessly evaluates all findings from any RFCHunt scan.
@@ -655,12 +664,18 @@ class ScanAccuracyGate:
                 program_meta=program_meta,
                 policy_text=policy_text,
                 scan_profile=summary_profile,
+                reports_dir=reports_dir,
             )
             evaluated.append(enriched)
             t = str(enriched.get("accuracy_tier") or TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF)
             tier_counts[t] = tier_counts.get(t, 0) + 1
             ps_code = str((enriched.get("parser_sink_verdict") or {}).get("verdict") or "")
-            if ps_code in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA, VERDICT_HELPER_STRING_NO_SINK):
+            if ps_code in (
+                VERDICT_SPEC_NO_SINK,
+                VERDICT_NO_CAPABILITY_DELTA,
+                VERDICT_HELPER_STRING_NO_SINK,
+                VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+            ):
                 parser_spec_hardening_cnt += 1
 
         total = len(evaluated)

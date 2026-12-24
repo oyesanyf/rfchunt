@@ -39,6 +39,7 @@ from engine.gmail_h1_rl_ingester import (
     run_hourly_h1_email_rule_sync_loop,
 )
 from engine.hackerone_porter import (
+    HackerOnePorter,
     HackerOneReportDraft,
     check_hackerone_signal_exclusions,
     evaluate_hackerone_submission_violations,
@@ -49,7 +50,11 @@ from engine.lean_formal_verifier import (
     verify_draft_quality_with_lean4,
 )
 from engine.memory_reclaimer import MemoryReclaimer
-from engine.parser_sink_gate import VERDICT_HELPER_STRING_NO_SINK, ParserSpecVsSinkGate
+from engine.parser_sink_gate import (
+    VERDICT_HELPER_STRING_NO_SINK,
+    VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+    ParserSpecVsSinkGate,
+)
 from engine.scan_accuracy_gate import ScanAccuracyGate, TIER_HARDENING_OR_NON_BOUNDARY
 
 
@@ -83,6 +88,14 @@ When testing Anthropic endpoints, always include the header `X-HackerOne-Handle:
 ANTHROPIC_4317190_BODY = """\
 anthropic_triage closed your report #4317190 Command Injection in CLI Helper as Informative.
 The argument in question is a hardcoded constant version string rather than untrusted input. Theoretical scanner findings without a reachable untrusted data flow are not eligible.
+"""
+
+CLOUDFLARE_4337681_BODY = """\
+cloudflare_security closed your report #4337681 Path Traversal and Account-Scope Bypass in mcp-server-cloudflare fetchCloudflareApi and Five Account-Scoped MCP Tools (CWE-22 / CWE-863) as N/A.
+Hi @oyesanyf,
+Thank you for the detailed report and offline tests. We confirmed that a tool argument can change the outbound API path after the MCP server has selected an account.
+The tests show where the request would go, but not what the Cloudflare API would allow it to do. The request still uses the connected credential. The evidence does not show that the API accepted an unauthorized read or write, or that an outside attacker could trigger one through another user’s session.
+Because the evidence does not demonstrate the claimed authorization bypass or an unauthorized outcome, we’re closing this report as Not Applicable to the bug bounty program.
 """
 
 
@@ -460,10 +473,8 @@ def test_scan_profile_general_vs_hackerone_strict_isolation(tmp_path: Path) -> N
     assert h1_res["findings"][0]["hackerone_gates_applied"] is True
     assert h1_res["findings"][0]["accuracy_tier"] == TIER_HARDENING_OR_NON_BOUNDARY
     h1_flags = set(h1_res["findings"][0]["scan_accuracy_gate"]["accuracy_flags"])
-    assert any(
-        fl in h1_flags
-        for fl in ("scope:deprecated_sdk", "scope:unchained_open_redirect", "parser_vs_sink:helper_returns_string_no_deployed_sink")
-    )
+    assert "scope:deprecated_sdk" in h1_flags
+    assert "parser_sink:helper_returns_string_no_deployed_sink" in h1_flags
 
 
 def test_draft_triager_and_porter_block_shopify_4337770_and_testing_freeze(tmp_path: Path) -> None:
@@ -570,6 +581,7 @@ def test_lean4_new_email_rule_theorems_and_kernel_enforcement(tmp_path: Path) ->
         "stale_checkout_rejected",
         "helper_string_only_no_sink_rejected",
         "unchained_open_redirect_rejected",
+        "offline_outbound_path_rewrite_only_rejected",
     }
 
     poi_audit = audit_lean_file(lean_dir / "ProofOracleInvariants.lean")
@@ -703,3 +715,326 @@ def test_autohunt_nested_targets_freeze_skip_hourly_sync_and_draft_cap(tmp_path:
     loop_res = hunter.run_forever()
     assert loop_res["status"] == "reached_max_total_local_drafts"
     assert loop_res["cycles_executed"] == 0
+
+
+def test_cloudflare_4337681_offline_outbound_path_rewrite_across_gates_and_lean4(tmp_path: Path) -> None:
+    ev = parse_gmail_h1_message(
+        {
+            "id": "msg-cf-4337681",
+            "subject": "[cloudflare] #4337681: Path Traversal and Account-Scope Bypass in mcp-server-cloudflare fetchCloudflareApi",
+            "from": '"cloudflare_security (via HackerOne)" <no-reply@hackerone.com>',
+            "date": "Thu, 24 Dec 2026 16:59:13 +0000",
+            "body": CLOUDFLARE_4337681_BODY,
+        }
+    )
+    assert ev is not None
+    assert ev.report_id == "4337681"
+    assert ev.outcome_state == "not_applicable"
+    assert "offline_outbound_url_rewrite_no_live_authz_impact" in ev.failure_tags
+    assert ev.recommended_action == "enforce_live_api_authz_impact_proof"
+
+    mail_json = tmp_path / "cf_email.json"
+    mail_json.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "msg-cf-4337681",
+                    "subject": "[cloudflare] #4337681: Path Traversal and Account-Scope Bypass in mcp-server-cloudflare fetchCloudflareApi",
+                    "from": "no-reply@hackerone.com",
+                    "date": "Thu, 24 Dec 2026 16:59:13 +0000",
+                    "body": CLOUDFLARE_4337681_BODY,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rep_dir = tmp_path / "reports"
+    eng = GmailHackerOneRLFeedbackEngine(reports_dir=rep_dir)
+    res = eng.sync_and_export(mail_source="json", mail_path=str(mail_json))
+    assert res["status"] == "completed"
+    rules = load_discovered_h1_email_rules(reports_dir=rep_dir)
+    assert rules["active_rule_flags"]["enforce_live_api_authz_impact_proof"] is True
+    assert res["dream_rsi_weight_adjustments"]["offline_outbound_path_rewrite_weight"] < 1.0
+
+    cf_finding = {
+        "rule_id": "MCP-OUTBOUND-TRAVERSAL",
+        "title": "Path Traversal and Account-Scope Bypass in mcp-server-cloudflare fetchCloudflareApi (CWE-22 / CWE-863)",
+        "description": "Offline tests show a tool argument changes the outbound API path using the connected credential.",
+        "file_path": "packages/mcp-server-cloudflare/src/api.ts",
+        "severity": "HIGH",
+        "cwe": "CWE-22",
+        "epistemic_status": "PROVEN_STATIC_INVARIANT",
+        "poe_level": 2,
+    }
+    ps_block = ParserSpecVsSinkGate.evaluate(cf_finding, program_meta={"handle": "cloudflare"})
+    assert ps_block.verdict == VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT
+    assert ps_block.is_bounty_eligible is False
+
+    # Positive control: live API unauthorized write / cross-account proof passes
+    cf_live = {
+        **cf_finding,
+        "epistemic_status": "PROVEN_RUNTIME",
+        "poe_level": 3,
+        "live_api_authz_bypass_verified": True,
+        "poc_output": "HTTP/1.1 200 OK\nCross-account read confirmed from victim account.",
+    }
+    assert ParserSpecVsSinkGate.evaluate(cf_live, program_meta={"handle": "cloudflare"}).verdict != VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT
+
+    # Strict general vs hackerone scan_profile isolation (dropped_count == 0)
+    gen = ScanAccuracyGate.apply_to_findings(
+        [dict(cf_finding)],
+        scan_profile="general",
+        program_meta={"handle": "cloudflare"},
+        skip_formal_papers=True,
+        reports_dir=rep_dir,
+    )
+    assert gen["summary"]["dropped_count"] == 0
+    assert gen["findings"][0]["hackerone_gates_applied"] is False
+    assert gen["findings"][0]["accuracy_tier"] != TIER_HARDENING_OR_NON_BOUNDARY
+
+    h1 = ScanAccuracyGate.apply_to_findings(
+        [dict(cf_finding)],
+        scan_profile="hackerone",
+        program_meta={"handle": "cloudflare"},
+        skip_formal_papers=True,
+        reports_dir=rep_dir,
+    )
+    assert h1["summary"]["dropped_count"] == 0
+    assert h1["findings"][0]["accuracy_tier"] == TIER_HARDENING_OR_NON_BOUNDARY
+    assert "parser_sink:offline_outbound_path_rewrite_no_live_authz_impact" in h1["findings"][0]["scan_accuracy_gate"]["accuracy_flags"]
+
+    # DraftTriager & HackerOnePorter signal exclusions
+    tr = triage_draft_candidate(
+        draft_id="D-CF-4337681",
+        program_handle="cloudflare",
+        rule_id="MCP-OUTBOUND-TRAVERSAL",
+        title=cf_finding["title"],
+        cwe="CWE-22",
+        scanner="semgrep",
+        file_path=cf_finding["file_path"],
+        line_number=12,
+        epistemic_status="PROVEN_STATIC_INVARIANT",
+        submission_eligible=False,
+        evidence="Offline unit test changed outbound URL path.",
+        description=cf_finding["description"],
+        reports_dir=rep_dir,
+    )
+    assert tr.is_rejected is True
+    assert tr.reason_code == "offline_outbound_path_rewrite_no_live_authz_impact"
+    assert check_hackerone_signal_exclusions(cf_finding, reports_dir=rep_dir) == "rejected_h1_offline_outbound_path_rewrite_no_live_authz_impact"
+
+    # Lean 4 DraftQualityGate kernel rejection
+    if _find_lake():
+        cf_lean = _base_valid_lean_candidate()
+        cf_lean.update(
+            {
+                "title": cf_finding["title"],
+                "description": cf_finding["description"],
+                "file_path": cf_finding["file_path"],
+                "cwe": "CWE-22",
+                "poc_transcript": "mock fetch captured https://api.cloudflare.com/client/v4/accounts/acct/../../zones",
+            }
+        )
+        res_cf = verify_draft_quality_with_lean4(cf_lean, lean_dir=_lean_dir())
+        assert res_cf["passed"] is False
+        assert res_cf["kernel_checked"] is True
+        assert "offline_outbound_path_rewrite_no_live_authz_impact" in res_cf["reasons"]
+
+
+def test_git_origin_scope_matching_prevents_false_disqualification_and_blocks_owner_mismatch(tmp_path: Path) -> None:
+    def _mk_git_repo(rel_path: str, origin_url: str, readme: str = "# Active Repo\n") -> Path:
+        p = tmp_path / rel_path
+        (p / ".git").mkdir(parents=True)
+        (p / ".git" / "config").write_text(
+            f'[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = {origin_url}\n',
+            encoding="utf-8",
+        )
+        (p / "README.md").write_text(readme, encoding="utf-8")
+        return p
+
+    aws_s2n = _mk_git_repo("aws_vdp/s2n-tls", "https://github.com/aws/s2n-tls")
+    aws_mcp = _mk_git_repo("aws_vdp/awslabs-mcp", "https://github.com/awslabs/mcp.git")
+    anth_sbx = _mk_git_repo("anthropic/sandbox-runtime", "https://github.com/anthropics/sandbox-runtime.git")
+    evil_fork = _mk_git_repo("aws_vdp/s2n-tls-evil", "https://github.com/evilorg/s2n-tls.git")
+
+    aws_meta = {
+        "handle": "aws_vdp",
+        "in_scope_repos": [
+            "https://github.com/awslabs/mcp",
+            "https://github.com/aws/s2n-tls",
+        ],
+    }
+    anth_meta = {
+        "handle": "anthropic",
+        "in_scope_repos": ["https://github.com/anthropics/*"],
+    }
+
+    # Passing full Windows/OS path as target_repo (just like Autonomous24x7Hunter does!) MUST still match origin slug
+    assert AssetScopeGate.is_evidence_tier_achievable(aws_meta, target_repo=str(aws_s2n), repo_path=aws_s2n)["achievable"] is True
+    assert AssetScopeGate.is_evidence_tier_achievable(aws_meta, target_repo=str(aws_mcp), repo_path=aws_mcp)["achievable"] is True
+    assert AssetScopeGate.is_evidence_tier_achievable(anth_meta, target_repo=str(anth_sbx), repo_path=anth_sbx)["achievable"] is True
+
+    # Owner mismatch MUST fail closed even if repo leaf name matches `s2n-tls`!
+    res_evil = AssetScopeGate.is_evidence_tier_achievable(aws_meta, target_repo=str(evil_fork), repo_path=evil_fork)
+    assert res_evil["disqualified"] is True
+    assert "asset_not_in_declared_scope" in res_evil["disqualification_reasons"]
+
+
+def test_hardened_redirect_chain_backtick_poisoning_and_freeze_edge_cases(tmp_path: Path) -> None:
+    # 1. Speculative / negated open-redirect prose MUST NOT bypass unchained open-redirect exclusion
+    for sneaky_desc in (
+        "Open redirect (CWE-601) is not chained with XSS or OAuth token theft.",
+        "Open redirect (CWE-601) could potentially lead to SSRF or account takeover in theory.",
+        "Open redirect (CWE-601) occurs near the OAuth callback route without proving token exfiltration.",
+    ):
+        verdict = AssetScopeGate.check_unchained_open_redirect_exclusion(
+            {"title": "Open Redirect (CWE-601)", "cwe": "CWE-601", "description": sneaky_desc}
+        )
+        assert verdict is not None, f"Sneaky speculative/negated prose bypassed gate: {sneaky_desc!r}"
+
+    # 2. evaluate_finding_scope_and_dos accepts reports_dir & normalizes hyphens/spaces in deprecated_components
+    rules_dir = tmp_path / "reports" / "rl_calibration"
+    rules_dir.mkdir(parents=True)
+    (rules_dir / "hackerone_email_rules.json").write_text(
+        json.dumps({"deprecated_components": ["Acme Go SDK"]}),
+        encoding="utf-8",
+    )
+    scope_res = AssetScopeGate.evaluate_finding_scope_and_dos(
+        {"title": "Bug in acme-go-sdk client", "file_path": "acme-go-sdk/client.go", "description": "Issue"},
+        program_meta={"handle": "acme"},
+        reports_dir=tmp_path / "reports",
+    )
+    assert scope_res["is_eligible"] is False
+    assert scope_res["verdict"] == "OUT_OF_SCOPE_DEPRECATED_SDK"
+
+    # 3. Generic backticks (`Location`, `CWE-601`) MUST NOT poison deprecated_components
+    ev_bt = parse_gmail_h1_message(
+        {
+            "id": "m-bt-poison",
+            "subject": "[Shopify] #4337770 closed as Informative",
+            "from": "no-reply@hackerone.com",
+            "date": "Thu, 24 Dec 2026 14:30:00 +0000",
+            "body": (
+                "We reviewed `Shopify\\Utils::getEmbeddedAppUrl()` in the deprecated Shopify PHP SDK. "
+                "The `Location` header and `CWE-601` tag were mentioned in the report."
+            ),
+        }
+    )
+    assert ev_bt is not None
+    low_comps = [c.lower() for c in ev_bt.deprecated_components]
+    assert "location" not in low_comps
+    assert "cwe-601" not in low_comps
+    assert any("getembeddedappurl" in c for c in low_comps)
+
+    # 4. Testing freeze parsing: IST (+05:30), ISO dates, "at", yearless start, and dateless fail-closed window
+    frz_ist = parse_h1_testing_freeze_notice(
+        {
+            "id": "m-ist",
+            "from": "no-reply@hackerone.com",
+            "subject": "[acme_in] Testing Freeze Notice",
+            "date": "Mon, 21 Dec 2026 10:00:00 +0000",
+            "body": "We are observing a testing freeze from Dec 22, 2026 at 10:00AM IST through Jan 5, 2027 at 10:00AM IST.",
+        }
+    )
+    assert frz_ist is not None
+    assert frz_ist.freeze_start_utc.startswith("2026-12-22T04:30:00")
+    assert frz_ist.freeze_end_utc.startswith("2027-01-05T04:30:00")
+
+    frz_yearless = parse_h1_testing_freeze_notice(
+        {
+            "id": "m-yl",
+            "from": "no-reply@hackerone.com",
+            "subject": "[nordic_prog] Holiday Testing Freeze",
+            "date": "Tue, 22 Dec 2026 10:00:00 +0000",
+            "body": "Our program is observing a testing freeze from Dec 22 to Jan 7, 2027.",
+        }
+    )
+    assert frz_yearless is not None
+    assert frz_yearless.freeze_start_utc.startswith("2026-12-22")
+    assert frz_yearless.freeze_end_utc.startswith("2027-01-07")
+
+    dateless_rules = {
+        "testing_freezes": [
+            {
+                "program_handle": "acme_dateless",
+                "freeze_start_utc": "",
+                "freeze_end_utc": "",
+                "received_at": "Tue, 22 Dec 2026 12:00:00 +0000",
+                "internal_date_ms": 0,
+            }
+        ]
+    }
+    assert is_program_in_testing_freeze(
+        "acme_dateless",
+        now=datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc),
+        discovered_rules=dateless_rules,
+    ) is not None
+    assert is_program_in_testing_freeze(
+        "acme_dateless",
+        now=datetime(2027, 1, 20, 12, 0, tzinfo=timezone.utc),
+        discovered_rules=dateless_rules,
+    ) is None
+
+
+def test_porter_blocks_testing_freeze_and_stale_checkout_via_lean4_gate(tmp_path: Path) -> None:
+    rep_root = tmp_path / "reports"
+    rules_dir = rep_root / "rl_calibration"
+    rules_dir.mkdir(parents=True)
+    (rules_dir / "hackerone_email_rules.json").write_text(
+        json.dumps(
+            {
+                "testing_freezes": [
+                    {
+                        "program_handle": "manulife",
+                        "freeze_start_utc": "2020-01-01T00:00:00+00:00",
+                        "freeze_end_utc": "2099-01-01T00:00:00+00:00",
+                        "summary": "Year-End Testing Freeze",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    porter = HackerOnePorter(output_dir=rep_root / "hackerone")
+    frozen_res = porter.port_findings(
+        [],
+        program_handle="manulife",
+        dry_run=True,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert frozen_res["status"] == "blocked_testing_freeze"
+    assert frozen_res["eligible_drafts_count"] == 0
+
+    # Stale checkout (`target_synced_to_latest_upstream=False`) blocked by Lean 4 DraftQualityGate inside port_findings
+    stale_finding = {
+        "rule_id": "SQLI-LIVE",
+        "title": "Unauthenticated SQL Injection in Search Endpoint",
+        "severity": "CRITICAL",
+        "cwe": "CWE-89",
+        "file_path": "app/search.py",
+        "line_number": 42,
+        "scanner": "LiveRuntimePoEVerifier",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "poe_level": 3,
+        "epistemic_status": EpistemicStatus.PROVEN_RUNTIME.value,
+        "independent_oracles": ["poe_runtime_container_verifier"],
+        "poc_verified_runtime": True,
+        "verification_backend": "docker",
+        "poc_transcript": "HTTP/1.1 200 OK\nSQLI_EXPLOIT_CONFIRMED",
+        "taint_path": "req.args['q'] -> cursor.execute(q)",
+        "attacker_entry_point": "GET /search?q=",
+        "trust_boundary": "untrusted HTTP -> SQL DB",
+        "sink_expression": "cursor.execute(q)",
+        "evidence": "Verified runtime SQLi.",
+        "description": "Unauthenticated remote SQLi across trust boundary.",
+        "target_synced_to_latest_upstream": False,
+    }
+    stale_res = porter.port_findings(
+        [stale_finding],
+        program_handle="acme_open",
+        dry_run=True,
+        cash_tune=False,
+        _skip_pre_hunt_rl_sync=True,
+    )
+    assert stale_res["eligible_drafts_count"] == 0
+    assert any("stale_checkout_not_synced_to_latest" in str(r.get("reason") or "") for r in stale_res["rejected"])

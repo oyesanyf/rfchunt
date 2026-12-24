@@ -230,16 +230,164 @@ _OPEN_REDIRECT_CLAIM_RX = re.compile(
 )
 
 _CHAINED_REDIRECT_IMPACT_RX = re.compile(
-    r"(?:\boauth\b.{0,40}\b(?:callback|redirect_uri|bypass|token|code|access_token|grant|sso|theft|leak|steal|exfiltrat|hijack)\b|"
-    r"\boidc\b.{0,40}\b(?:callback|redirect_uri|bypass|token|code|sso)\b|"
-    r"\bsaml\b.{0,40}\b(?:acs|relaystate|callback|bypass)\b|"
-    r"\bauthorization\s+code\s+(?:theft|leak|steal|exfiltrat)\b|"
-    r"\b(?:session|cookie|credential|bearer\s+token|jwt)\s+(?:theft|exfiltrat|hijack|steal)\b|"
-    r"\baccount\s+takeover\b|\bchained\s+with\b.{0,40}\b(?:ssrf|xss|oauth|rce|ato|account\s+takeover|token\s+theft)\b|"
-    r"\bssrf\b|\b169\.254\.169\.254\b|\bremote\s+code\s+execution\b|\brce\b|"
-    r"\b(?:dom|stored|reflected)\s+xss\b|\bjavascript:\s*execution\b)",
+    r"(?:"
+    r"\b(?:oauth2?|oidc)\b[^.\n]{0,60}\b(?:callback\s+redirect\s+bypass|redirect_uri\s+bypass|redirect\s+bypass|token\s+(?:theft|leak|steal|exfiltrat|hijack)|authorization\s+code\s+(?:theft|leak|steal|exfiltrat)|access_token\s+(?:theft|leak|steal|exfiltrat|capture)|leaks?\s+(?:oauth\s+)?(?:authorization\s+code|access_token|id_token|token)|steals?\s+(?:oauth\s+)?(?:token|code))\b"
+    r"|\bleaks?\s+(?:authorization\s+code|oauth\s+access_token|bearer\s+token|session\s+cookie)\b"
+    r"|\bauthorization\s+code\s+(?:theft|leak|steal|exfiltrat)\b"
+    r"|\b(?:session|cookie|credential|bearer\s+token|jwt|oauth\s+token)\s+(?:theft|exfiltrat|hijack|steal)\b"
+    r"|\baccount\s+takeover\b"
+    r"|\bsaml\b[^.\n]{0,60}\b(?:assertion\s+(?:theft|replay|hijack)|token\s+(?:theft|leak)|account\s+takeover)\b"
+    r"|\bchained\s+with\b[^.\n]{0,50}\b(?:ssrf|xss|oauth\s+token|rce|ato|account\s+takeover|token\s+theft|credential\s+theft)\b"
+    r"|\b169\.254\.169\.254\b|\bremote\s+code\s+execution\b|\bjavascript:\s*execution\b"
+    r"|\b(?:stored|reflected|dom)\s+xss\s+(?:verified|executed|confirmed|chain)\b"
+    r"|\bssrf\s+(?:to\s+(?:imds|metadata|internal)|verified|confirmed|chain)\b"
+    r")",
     re.IGNORECASE,
 )
+
+_REDIRECT_NEGATED_OR_SPECULATIVE_CHAIN_RX = re.compile(
+    r"(?:\b(?:not|never|no|without|unless(?:\s+it\s+is)?|cannot\s+be|not\s+yet)\s+(?:be\s+)?(?:chained|combined|demonstrated|proven)\b"
+    r"|\b(?:could(?:\s+potentially)?|might|may|potentially|theoretically|hypothetical(?:ly)?|if\s+chained)\b[^.\n]{0,45}\b(?:lead\s+to|result\s+in|enable|allow|cause|achieve)\b)",
+    re.IGNORECASE,
+)
+
+_GIT_ORIGIN_URL_RX = re.compile(
+    r"(?:https?://(?:[^/@\s]+@)?|ssh://(?:[^/@\s]+@)?|git@)(?:github\.com|gitlab\.com|bitbucket\.org)[:/](?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:\s|$|/)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_component_token(raw: str) -> str:
+    return re.sub(r"[\s/_\\.-]+", " ", str(raw or "").strip().lower()).strip()
+
+
+def _looks_like_local_fs_path(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s:
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", s):
+        return True
+    if s.startswith(("/", "\\\\", "./", "../", ".\\", "..\\")):
+        return True
+    return False
+
+
+def _read_git_origin_repo_slug(root: Path) -> str:
+    """
+    Pure-Python `.git/config` origin remote parser (zero subprocesses).
+    Returns canonical lowercase `owner/repo` when `root` is a git checkout with a
+    GitHub/GitLab/Bitbucket remote, or `""` otherwise.
+    """
+    try:
+        dot_git = root / ".git"
+        git_dir: Optional[Path] = None
+        if dot_git.is_dir():
+            git_dir = dot_git
+        elif dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.lower().startswith("gitdir:"):
+                rel = raw.split(":", 1)[1].strip()
+                cand = Path(rel)
+                git_dir = cand if cand.is_absolute() else (root / cand).resolve(strict=False)
+        if git_dir is None or not git_dir.is_dir():
+            return ""
+        cfg_file = git_dir / "config"
+        if not cfg_file.is_file():
+            commondir = git_dir / "commondir"
+            if commondir.is_file():
+                cd_rel = commondir.read_text(encoding="utf-8", errors="ignore").strip()
+                if cd_rel:
+                    cd_p = Path(cd_rel)
+                    cfg_file = (cd_p if cd_p.is_absolute() else (git_dir / cd_p).resolve(strict=False)) / "config"
+        if not cfg_file.is_file():
+            return ""
+        txt = cfg_file.read_text(encoding="utf-8", errors="ignore")[:32_768]
+        # Prefer [remote "origin"], falling back to first git remote URL
+        in_origin = False
+        first_fallback = ""
+        for line in txt.splitlines():
+            st = line.strip()
+            if st.startswith("["):
+                in_origin = st.lower() == '[remote "origin"]'
+                continue
+            if st.lower().startswith("url") and "=" in st:
+                url_val = st.split("=", 1)[1].strip()
+                m = _GIT_ORIGIN_URL_RX.search(url_val)
+                if m:
+                    slug = m.group("slug").strip("/").lower()
+                    if in_origin:
+                        return slug
+                    if not first_fallback:
+                        first_fallback = slug
+        return first_fallback
+    except OSError:
+        return ""
+
+
+def _extract_canonical_repo_slug(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s:
+        return ""
+    m = _GIT_ORIGIN_URL_RX.search(s)
+    if m:
+        return m.group("slug").strip("/").lower()
+    low = s.rstrip("/").removesuffix(".git").lower()
+    for host in ("github.com/", "gitlab.com/", "bitbucket.org/"):
+        if host in low:
+            tail = low.split(host, 1)[-1].strip("/")
+            parts = [p for p in tail.split("/") if p]
+            if len(parts) >= 2:
+                return f"{parts[0]}/{parts[1]}"
+            return tail
+    return low
+
+
+def _repo_matches_in_scope_targets(
+    *,
+    git_slug: str,
+    ident: str,
+    root_name: str,
+    in_scope_repos: Sequence[str],
+) -> bool:
+    """
+    Matches a repository against declared `in_scope_repos` using canonical `owner/repo`
+    remote origin slugs first (supporting `owner/*` org wildcards), while failing closed
+    on owner mismatch when a real git origin slug is present.
+    """
+    norm_targets = [_extract_canonical_repo_slug(str(r)) for r in in_scope_repos if str(r or "").strip()]
+    norm_targets = [t for t in norm_targets if t]
+    if not norm_targets:
+        return True
+
+    candidates: List[str] = []
+    if git_slug:
+        candidates.append(git_slug.lower())
+    if ident and not _looks_like_local_fs_path(ident):
+        c_ident = _extract_canonical_repo_slug(ident)
+        if c_ident and c_ident not in candidates:
+            candidates.append(c_ident)
+    if not candidates and root_name:
+        candidates.append(root_name.strip().lower())
+
+    for cand in candidates:
+        cand_has_owner = "/" in cand
+        for target in norm_targets:
+            if target.endswith("/*"):
+                prefix = target[:-1]  # "owner/"
+                if cand_has_owner and cand.startswith(prefix):
+                    return True
+                continue
+            if cand == target:
+                return True
+            if cand_has_owner:
+                # Strict owner/repo match when both carry owner; never match `evil/s2n-tls` to `aws/s2n-tls`
+                if "/" not in target and cand.split("/")[-1] == target:
+                    return True
+            else:
+                # Non-git local folder name (no owner info available): match exact repo leaf
+                if target.split("/")[-1] == cand:
+                    return True
+    return False
 
 
 def normalize_local_capabilities(local_capabilities: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -290,7 +438,14 @@ class AssetScopeGate:
         prog = program_meta or {}
         handle = str(prog.get("handle") or "").strip().lower()
 
-        ident = github_repo or root.name
+        git_slug = _read_git_origin_repo_slug(root) if root.is_dir() else ""
+        explicit_repo = str(github_repo or "").strip()
+        if explicit_repo and not _looks_like_local_fs_path(explicit_repo):
+            ident = explicit_repo
+        elif git_slug:
+            ident = git_slug
+        else:
+            ident = root.name
         in_scope_repos_raw = prog.get("in_scope_repos_json") or prog.get("in_scope_repos") or []
         if isinstance(in_scope_repos_raw, str):
             try:
@@ -306,12 +461,11 @@ class AssetScopeGate:
         rationale_bits: List[str] = []
 
         if in_scope_repos:
-            # If program lists explicit source code scopes, repo must match at least one
-            norm_targets = [r.replace("\\", "/").rstrip("/").lower() for r in in_scope_repos if r]
-            ident_norm = ident.replace("\\", "/").rstrip("/").lower()
-            matched = any(
-                ident_norm.endswith(t.split("github.com/")[-1]) or t.endswith(ident_norm) or ident_norm in t
-                for t in norm_targets
+            matched = _repo_matches_in_scope_targets(
+                git_slug=git_slug,
+                ident=ident,
+                root_name=root.name,
+                in_scope_repos=in_scope_repos,
             )
             if matched:
                 explicitly_in_scope = True
@@ -720,9 +874,14 @@ class AssetScopeGate:
                 }
         if isinstance(discovered_rules, dict):
             blob_low = blob.lower()
+            blob_norm = _normalize_component_token(blob)
             for comp in discovered_rules.get("deprecated_components") or ():
                 tok = str(comp or "").strip()
-                if len(tok) >= 6 and tok.lower() in blob_low:
+                tok_norm = _normalize_component_token(tok)
+                if len(tok) >= 6 and (
+                    tok.lower() in blob_low
+                    or (len(tok_norm) >= 6 and f" {tok_norm} " in f" {blob_norm} ")
+                ):
                     return {
                         "is_eligible": False,
                         "verdict": "OUT_OF_SCOPE_DEPRECATED_SDK",
@@ -758,7 +917,17 @@ class AssetScopeGate:
             return None
         if bool(finding.get("chained_impact_verified")) or bool(finding.get("chained_vulnerability_verified")):
             return None
-        if _CHAINED_REDIRECT_IMPACT_RX.search(blob):
+        # Check sentence-by-sentence so negated/speculative prose ("not chained with XSS",
+        # "could potentially lead to SSRF") never bypasses the unchained open-redirect gate.
+        has_concrete_chain = False
+        for segment in re.split(r"(?:[\r\n]+|(?<=[.!?])\s+)", blob):
+            seg = segment.strip()
+            if not seg:
+                continue
+            if _CHAINED_REDIRECT_IMPACT_RX.search(seg) and not _REDIRECT_NEGATED_OR_SPECULATIVE_CHAIN_RX.search(seg):
+                has_concrete_chain = True
+                break
+        if has_concrete_chain:
             return None
         return {
             "is_eligible": False,
@@ -835,6 +1004,7 @@ class AssetScopeGate:
         program_meta: Optional[Dict[str, Any]] = None,
         *,
         policy_text: str = "",
+        reports_dir: Union[str, Path] = "reports",
         discovered_rules: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
@@ -844,14 +1014,29 @@ class AssetScopeGate:
         unverified kernel-mitigated primitives) and filters unamplified DoS.
         Returns dict with is_eligible, verdict, rationale, and recommended_action.
         """
+        eff_rules = discovered_rules
+        if eff_rules is None:
+            try:
+                from engine.gmail_h1_rl_ingester import load_discovered_h1_email_rules
+
+                eff_rules = load_discovered_h1_email_rules(reports_dir=reports_dir)
+            except Exception:
+                eff_rules = None
+
         freeze_verdict = cls.check_testing_freeze_exclusion(
-            finding, program_meta, discovered_rules=discovered_rules
+            finding,
+            program_meta,
+            reports_dir=reports_dir,
+            discovered_rules=eff_rules,
         )
         if freeze_verdict is not None:
             return freeze_verdict
 
         deprecated_verdict = cls.check_deprecated_sdk_exclusion(
-            finding, program_meta, policy_text=policy_text, discovered_rules=discovered_rules
+            finding,
+            program_meta,
+            policy_text=policy_text,
+            discovered_rules=eff_rules,
         )
         if deprecated_verdict is not None:
             return deprecated_verdict
@@ -918,6 +1103,7 @@ class AssetScopeGate:
         target_repo: str = "",
         repo_path: Optional[Union[str, Path]] = None,
         finding: Optional[Dict[str, Any]] = None,
+        reports_dir: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """
         Pre-scan capability & scope disqualifier (M3 -> M6 Contract).
@@ -953,12 +1139,19 @@ class AssetScopeGate:
         else:
             in_scope_repos = [str(x).strip() for x in raw_in_repos if str(x or "").strip()]
 
-        norm_target_repo = str(target_repo or "").strip()
-        if not norm_target_repo and repo_path is not None:
+        raw_target_repo = str(target_repo or "").strip()
+        git_slug = ""
+        if repo_path is not None and Path(repo_path).is_dir():
+            git_slug = _read_git_origin_repo_slug(Path(repo_path).resolve())
+        if raw_target_repo and not _looks_like_local_fs_path(raw_target_repo):
+            norm_target_repo = raw_target_repo
+        elif git_slug:
+            norm_target_repo = git_slug
+        elif repo_path is not None:
             norm_target_repo = Path(repo_path).name
-        target_slug = norm_target_repo.replace("\\", "/").rstrip("/").removesuffix(".git").lower()
-        if "github.com/" in target_slug:
-            target_slug = target_slug.split("github.com/", 1)[-1]
+        else:
+            norm_target_repo = Path(raw_target_repo).name if raw_target_repo else ""
+        target_slug = _extract_canonical_repo_slug(norm_target_repo)
 
         finding_blob = " ".join(
             [
@@ -972,6 +1165,17 @@ class AssetScopeGate:
 
         disq_reasons: List[str] = []
         recommended_action = "proceed"
+
+        # 0. Active email-announced testing freeze check when reports_dir or flag provided
+        if reports_dir is not None or bool(prog.get("testing_freeze_active")):
+            frz_chk = cls.check_testing_freeze_exclusion(
+                finding or {},
+                prog,
+                reports_dir=reports_dir if reports_dir is not None else "reports",
+            )
+            if frz_chk is not None:
+                disq_reasons.append("program_testing_freeze_active")
+                recommended_action = "hold_testing_freeze"
 
         # 1. Level-4 Physical Hardware Requirement check
         explicit_min_std = prog.get("min_evidence_standard")

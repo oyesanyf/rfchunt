@@ -51,6 +51,7 @@ VERDICT_NO_CAPABILITY_DELTA = "NO_CAPABILITY_DELTA_BY_DESIGN"
 VERDICT_DOWNSTREAM_MITIGATED = "DOWNSTREAM_SINK_MITIGATED_BY_LAYER"
 VERDICT_SPEC_NO_SINK = "SPEC_DEVIATION_NO_DOWNSTREAM_SINK"
 VERDICT_HELPER_STRING_NO_SINK = "HELPER_RETURNS_STRING_NO_DEPLOYED_SINK"
+VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT = "OFFLINE_OUTBOUND_PATH_REWRITE_NO_LIVE_AUTHZ_IMPACT"
 VERDICT_EXPLOITABLE_SINK = "EXPLOITABLE_DOWNSTREAM_SINK_VERIFIED"
 
 # Precedent: HackerOne Shopify #4337770 (`Shopify\Utils::getEmbeddedAppUrl()` in deprecated PHP SDK)
@@ -63,7 +64,7 @@ _URL_STRING_HELPER_RX = re.compile(
     r"|\bhelper\s+(?:only\s+)?(?:constructs?|builds?|returns?)\s+(?:a\s+)?(?:url\s+)?string\b"
     r"|\bdoes\s+not\s+issue\s+(?:a|an\s+http)\s+redirect\b"
     r"|\bcontrol\s+over\s+the\s+returned\s+(?:value|string|url)\b"
-    r"|\boffline\s+(?:php|python|node|js|ruby|sdk|unit)\s+tests?\b"
+    r"|\boffline\s+(?:php|python|node|js|ruby|sdk|unit)\s+tests?[^.\n]{0,80}\b(?:returned\s+(?:url|string|value)|constructs?\s+(?:a\s+)?url|helper)\b"
     r"|\burl\s+authority\s+injection\b.{0,80}\b(?:helper|utils|sdk|returns?\s+a\s+url)\b"
     r")",
     re.IGNORECASE,
@@ -74,6 +75,33 @@ _DEPLOYED_HTTP_REDIRECT_OR_HEADER_SINK_RX = re.compile(
     r"\bHTTP/(?:1\.[01]|2)\s+30[12378]\b[\s\S]{0,400}\bLocation\s*:"
     r"|\bHTTP/(?:1\.[01]|2)\s+\d{3}[\s\S]{0,400}(?:Set-Cookie:|X-Injected:|HTTP/(?:1\.[01]|2)\s+\d{3})"
     r"|\bdeployed\s+(?:application|service|endpoint)\s+(?:redirected|issued\s+a\s+30[12378]|injected\s+http\s+response\s+header)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Precedent: HackerOne Cloudflare #4337681 (`mcp-server-cloudflare` `fetchCloudflareApi` closed N/A):
+# Offline tests showing a tool argument changes/rewrites an outbound API path using the caller's
+# own connected credential do NOT prove the live API accepted an unauthorized read/write or that
+# an outside attacker can trigger one across another user's session.
+_OFFLINE_OUTBOUND_API_PATH_REWRITE_RX = re.compile(
+    r"(?:"
+    r"\bfetchCloudflareApi\b"
+    r"|\bmcp[-_]server[-_]cloudflare\b.{0,120}\b(?:path\s+traversal|account[- ]scope|outbound\s+(?:api\s+)?path)\b"
+    r"|\b(?:changes?|rewrites?|alters?|traverses?)\s+(?:the\s+)?outbound\s+(?:api\s+)?(?:path|url|request)\b"
+    r"|\boutbound\s+(?:api\s+)?(?:path|url)\s+(?:traversal|rewrite|injection)\b"
+    r"|\b(?:account[- ]scope\s+bypass|arbitrary\s+authenticated\s+(?:get|post|put|delete)\s+redirection)\b.{0,120}\b(?:mcp|sdk|offline|tool\s+argument|connected\s+credential)\b"
+    r"|\brequest\s+still\s+uses\s+the\s+(?:caller['’]?s\s+)?connected\s+credential\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_LIVE_API_AUTHZ_BYPASS_PROOF_RX = re.compile(
+    r"(?:"
+    r"\bverified_live_api_authz_bypass\b"
+    r"|\blive\s+(?:api|server)\s+accepted\s+(?:an\s+)?unauthorized\s+(?:read|write)\b"
+    r"|\bcross[- ](?:account|tenant|session)\s+(?:read|write|data\s+leak|exfiltration)\s+(?:confirmed|verified|proven)\b"
+    r"|\boutside\s+attacker\s+triggered\b.{0,80}\banother\s+user['’]?s\s+session\b"
+    r"|\bHTTP/(?:1\.[01]|2)\s+20[014]\b[\s\S]{0,400}\b(?:cross[- ](?:account|tenant)|unauthorized\s+(?:read|write|account))\b"
     r")",
     re.IGNORECASE,
 )
@@ -226,10 +254,57 @@ class ParserSpecVsSinkGate:
         full_blob = " ".join([rule_id, title, desc, fp, cwe, prog_handle])
         evidence_blob = " ".join([poc_out, rt_trace, desc])
 
-        # 1. Pure URL/string-constructor helper check (precedent: Shopify #4337770
-        #    `Shopify\Utils::getEmbeddedAppUrl()`): offline tests showing control over
-        #    a returned URL/string without a deployed application issuing an HTTP redirect
-        #    or injecting control characters into an HTTP response header are NOT bounty-eligible.
+        # 1a. Offline outbound API path/URL rewrite using caller's own connected credential
+        #     without live server authorization bypass or cross-session trigger proof
+        #     (precedent: Cloudflare #4337681 `mcp-server-cloudflare` N/A).
+        explicit_outbound_rewrite = finding.get("is_offline_outbound_path_rewrite_only")
+        is_outbound_path_rewrite = bool(
+            explicit_outbound_rewrite is True
+            or (explicit_outbound_rewrite is not False and _OFFLINE_OUTBOUND_API_PATH_REWRITE_RX.search(full_blob))
+        )
+        if is_outbound_path_rewrite:
+            ep_raw_o = finding.get("epistemic_status")
+            ep_status_o = str(getattr(ep_raw_o, "value", ep_raw_o or "")).strip().upper()
+            try:
+                poe_level_o = int(finding.get("poe_level") or 1)
+            except (TypeError, ValueError):
+                poe_level_o = 1
+            has_live_authz_proof = bool(
+                finding.get("live_api_authz_bypass_verified") is True
+                or finding.get("cross_session_trigger_verified") is True
+                or (
+                    ep_status_o == "PROVEN_RUNTIME"
+                    and poe_level_o >= 3
+                    and (
+                        bool(finding.get("runtime_http_traffic_bound"))
+                        or bool(_LIVE_API_AUTHZ_BYPASS_PROOF_RX.search(evidence_blob))
+                    )
+                )
+            )
+            if not has_live_authz_proof:
+                return ParserSinkVerdict(
+                    verdict=VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
+                    is_bounty_eligible=False,
+                    is_standalone_parser_spec_finding=True,
+                    grants_capability_beyond_api_design=False,
+                    has_verified_downstream_sink=False,
+                    downstream_sink_sanitizes_ctl=False,
+                    detected_parser_family="mcp_sdk_outbound_client",
+                    detected_sink_type="outbound_api_path",
+                    recommended_route="HOLD_DO_NOT_SUBMIT",
+                    target_ticket_state="do_not_submit",
+                    rationale=(
+                        "Offline test shows an argument rewrites an outbound API path/URL using the caller's "
+                        "own connected credential, without proving that the live API accepted an unauthorized "
+                        "read/write or that an outside attacker can trigger it across another user's session "
+                        "(precedent: Cloudflare #4337681 closed Not Applicable). Hold locally or route to GitHub PR."
+                    ),
+                )
+
+        # 1b. Pure URL/string-constructor helper check (precedent: Shopify #4337770
+        #     `Shopify\Utils::getEmbeddedAppUrl()`): offline tests showing control over
+        #     a returned URL/string without a deployed application issuing an HTTP redirect
+        #     or injecting control characters into an HTTP response header are NOT bounty-eligible.
         explicit_helper_flag = finding.get("is_helper_string_constructor")
         is_url_string_helper = bool(
             explicit_helper_flag is True
@@ -481,5 +556,6 @@ __all__ = [
     "VERDICT_HELPER_STRING_NO_SINK",
     "VERDICT_NOT_APPLICABLE",
     "VERDICT_NO_CAPABILITY_DELTA",
+    "VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT",
     "VERDICT_SPEC_NO_SINK",
 ]

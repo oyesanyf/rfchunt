@@ -309,27 +309,68 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "offline_outbound_url_rewrite_no_live_authz_impact",
+        re.compile(
+            r"(?:change\s+the\s+outbound\s+api\s+path|"
+            r"show\s+where\s+the\s+request\s+would\s+go,?\s+but\s+not\s+what\s+the\s+[^\n.]{0,40}api\s+would\s+allow|"
+            r"request\s+still\s+uses\s+the\s+connected\s+credential|"
+            r"does\s+not\s+show\s+that\s+the\s+api\s+accepted\s+an\s+unauthorized\s+read\s+or\s+write|"
+            r"outside\s+attacker\s+could\s+trigger\s+one\s+through\s+another\s+user['’]s\s+session|"
+            r"does\s+not\s+demonstrate\s+the\s+claimed\s+authorization\s+bypass\s+or\s+an\s+unauthorized\s+outcome)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
-_TZ_OFFSETS_HOURS: Dict[str, int] = {
+_TZ_OFFSETS_MINUTES: Dict[str, int] = {
     "UTC": 0,
     "GMT": 0,
-    "EST": -5,
-    "EDT": -4,
-    "CST": -6,
-    "CDT": -5,
-    "MST": -7,
-    "MDT": -6,
-    "PST": -8,
-    "PDT": -7,
-    "CET": 1,
-    "CEST": 2,
+    "WET": 0,
+    "WEST": 60,
+    "BST": 60,
+    "CET": 60,
+    "CEST": 120,
+    "EET": 120,
+    "EEST": 180,
+    "IST": 330,
+    "SGT": 480,
+    "HKT": 480,
+    "CST_CN": 480,
+    "JST": 540,
+    "KST": 540,
+    "ACST": 570,
+    "AEST": 600,
+    "ACDT": 630,
+    "AEDT": 660,
+    "NZST": 720,
+    "NZDT": 780,
+    "AST": -240,
+    "ADT": -180,
+    "EST": -300,
+    "EDT": -240,
+    "CST": -360,
+    "CDT": -300,
+    "MST": -420,
+    "MDT": -360,
+    "PST": -480,
+    "PDT": -420,
+    "AKST": -540,
+    "AKDT": -480,
+    "HST": -600,
 }
 
+_FREEZE_DATE_ATOM = (
+    r"(?:"
+    r"\d{4}-\d{2}-\d{2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?(?:\s*(?:Z|[+-]\d{2}:?\d{2}|(?:UTC|GMT)[+-]\d{1,2}(?::\d{2})?|[A-Z]{2,4}))?)?"
+    r"|\d{1,2}\s+[A-Za-z]{3,9},?(?:\s+\d{4})?(?:\s+(?:at\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s+(?:(?:UTC|GMT)[+-]\d{1,2}(?::\d{2})?|[A-Z]{2,4}))?)?"
+    r"|[A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?(?:\s+(?:at\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s+(?:(?:UTC|GMT)[+-]\d{1,2}(?::\d{2})?|[A-Z]{2,4}))?)?"
+    r")"
+)
 _FREEZE_WINDOW_RX = re.compile(
-    r"testing\s+freeze\s+(?:from|beginning|starting|effective)\s+(?P<start>[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s+[A-Z]{2,4})?)?)"
-    r"\s+(?:through|to|until|-|–|—)\s+"
-    r"(?P<end>[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s+[A-Z]{2,4})?)?)",
+    rf"testing\s+freeze\s+(?:from|beginning|starting|effective|between)\s+(?P<start>{_FREEZE_DATE_ATOM})"
+    rf"\s+(?:through|to|until|and|-|–|—)\s+"
+    rf"(?P<end>{_FREEZE_DATE_ATOM})",
     re.IGNORECASE,
 )
 _H1_PROGRAM_PROFILE_URL_RX = re.compile(
@@ -357,9 +398,39 @@ _ROE_HEADER_NOTICE_RX = re.compile(
     re.IGNORECASE,
 )
 _DEPRECATED_SDK_COMPONENT_RX = re.compile(
-    r"(?:`(?P<code_sym>[A-Za-z0-9_\\/:.-]{4,80})`|"
-    r"deprecated\s+(?P<sdk_name>[A-Za-z0-9._ -]{3,60}?\b(?:SDK|library|package|gem|plugin|client|module)\b))",
+    r"(?:`(?P<code_sym>[A-Za-z0-9_\\/:.-]{4,80}(?:\(\))?)`|"
+    r"(?:deprecated|archived|abandoned|retired|unmaintained)\s+(?P<sdk_name>[A-Za-z0-9._ -]{3,60}?\b(?:SDK|library|package|gem|plugin|client|module)\b))",
     re.IGNORECASE,
+)
+_DEPRECATION_NEARBY_RX = re.compile(
+    r"\b(?:deprecated|archived|unmaintained|abandoned|end[- ]of[- ]life|retired|no\s+longer\s+part\s+of)\b",
+    re.IGNORECASE,
+)
+_GENERIC_BACKTICK_STOPWORDS = frozenset(
+    {
+        "informative",
+        "duplicate",
+        "not applicable",
+        "resolved",
+        "triaged",
+        "location",
+        "host",
+        "cookie",
+        "set-cookie",
+        "referer",
+        "origin",
+        "http",
+        "https",
+        "json",
+        "html",
+        "true",
+        "false",
+        "null",
+        "none",
+        "main",
+        "trunk",
+        "master",
+    }
 )
 
 
@@ -617,8 +688,8 @@ class HackerOneRoeEmailOverride:
         return asdict(self)
 
 
-def _parse_h1_datetime_utc(raw_str: str) -> Optional[datetime]:
-    """Parses HackerOne email date/time strings (including EST/EDT/PST/UTC) into UTC `datetime`."""
+def _parse_h1_datetime_utc(raw_str: str, *, default_year: Optional[int] = None) -> Optional[datetime]:
+    """Parses HackerOne email date/time strings (including US/EU/APAC/half-hour TZs & ISO) into UTC `datetime`."""
     s = re.sub(r"\s+", " ", str(raw_str or "").strip()).rstrip(".")
     if not s:
         return None
@@ -628,14 +699,33 @@ def _parse_h1_datetime_utc(raw_str: str) -> Optional[datetime]:
         return dt_iso.replace(tzinfo=timezone.utc) if dt_iso.tzinfo is None else dt_iso.astimezone(timezone.utc)
     except ValueError:
         pass
+    try:
+        dt_rfc = email.utils.parsedate_to_datetime(s)
+        if dt_rfc is not None:
+            return dt_rfc.replace(tzinfo=timezone.utc) if dt_rfc.tzinfo is None else dt_rfc.astimezone(timezone.utc)
+    except Exception:
+        pass
 
-    tz_offset_hrs = 0
-    m_tz = re.search(r"\b([A-Z]{2,4})$", s)
-    if m_tz and m_tz.group(1).upper() in _TZ_OFFSETS_HOURS:
-        tz_offset_hrs = _TZ_OFFSETS_HOURS[m_tz.group(1).upper()]
-        s = s[: m_tz.start()].strip()
+    tz_offset_mins = 0
+    m_num_tz = re.search(r"\b(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$", s, re.IGNORECASE)
+    if m_num_tz:
+        sign = 1 if m_num_tz.group(1) == "+" else -1
+        hrs = int(m_num_tz.group(2))
+        mins = int(m_num_tz.group(3) or "0")
+        tz_offset_mins = sign * (hrs * 60 + mins)
+        s = s[: m_num_tz.start()].strip()
+    else:
+        m_tz = re.search(r"\b([A-Z]{2,4})$", s)
+        if m_tz and m_tz.group(1).upper() in _TZ_OFFSETS_MINUTES:
+            tz_offset_mins = _TZ_OFFSETS_MINUTES[m_tz.group(1).upper()]
+            s = s[: m_tz.start()].strip()
 
+    s = re.sub(r"\bat\s+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(\d{1,2})(?:st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE)
     s = re.sub(r"(\d)(AM|PM)\b", r"\1 \2", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip()
+
+    tz = timezone(timedelta(minutes=tz_offset_mins))
     for fmt in (
         "%b %d, %Y %I:%M %p",
         "%B %d, %Y %I:%M %p",
@@ -643,17 +733,54 @@ def _parse_h1_datetime_utc(raw_str: str) -> Optional[datetime]:
         "%B %d %Y %I:%M %p",
         "%b %d, %Y %H:%M",
         "%B %d, %Y %H:%M",
+        "%b %d %Y %H:%M",
+        "%B %d %Y %H:%M",
+        "%d %b %Y %I:%M %p",
+        "%d %B %Y %I:%M %p",
+        "%d %b, %Y %I:%M %p",
+        "%d %B, %Y %I:%M %p",
+        "%d %b %Y %H:%M",
+        "%d %B %Y %H:%M",
+        "%d %b, %Y %H:%M",
+        "%d %B, %Y %H:%M",
         "%b %d, %Y",
         "%B %d, %Y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d %b %Y",
+        "%d %B %Y",
         "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %I:%M %p",
         "%Y-%m-%d",
     ):
         try:
             naive = datetime.strptime(s, fmt)
-            tz = timezone(timedelta(hours=tz_offset_hrs))
             return naive.replace(tzinfo=tz).astimezone(timezone.utc)
         except ValueError:
             continue
+
+    if default_year is not None:
+        # Yearless date (e.g., "Dec 22 7:00 PM" or "22 Dec"): inject `default_year` safely
+        for fmt in (
+            "%b %d %I:%M %p",
+            "%B %d %I:%M %p",
+            "%b %d %H:%M",
+            "%B %d %H:%M",
+            "%d %b %I:%M %p",
+            "%d %B %I:%M %p",
+            "%d %b %H:%M",
+            "%d %B %H:%M",
+            "%b %d",
+            "%B %d",
+            "%d %b",
+            "%d %B",
+        ):
+            try:
+                naive = datetime.strptime(f"{default_year} {s}", f"%Y {fmt}")
+                return naive.replace(tzinfo=tz).astimezone(timezone.utc)
+            except ValueError:
+                continue
     return None
 
 
@@ -676,17 +803,42 @@ def _extract_program_handle_from_h1_message(subject: str, body: str) -> Tuple[st
 
 
 def _extract_deprecated_component_tokens(text: str) -> List[str]:
-    """Extracts normalized deprecated SDK/component identifiers from a triage email."""
+    """Extracts normalized deprecated SDK/component identifiers from a triage email without poisoning on generic backticks."""
     out: List[str] = []
     seen: set[str] = set()
-    low = str(text or "").lower()
-    if not any(tok in low for tok in ("deprecated", "archived", "unmaintained", "end of life", "retired", "no longer part of")):
+    src = str(text or "")
+    if not _DEPRECATION_NEARBY_RX.search(src):
         return out
-    for m in _DEPRECATED_SDK_COMPONENT_RX.finditer(text or ""):
-        raw = (m.group("code_sym") or m.group("sdk_name") or "").strip().rstrip(".,;:")
+    for m in _DEPRECATED_SDK_COMPONENT_RX.finditer(src):
+        code_sym = (m.group("code_sym") or "").strip().rstrip(".,;:")
+        sdk_name = (m.group("sdk_name") or "").strip().rstrip(".,;:")
+        if code_sym:
+            sym_low = code_sym.lower()
+            if (
+                len(code_sym) < 6
+                or sym_low in _GENERIC_BACKTICK_STOPWORDS
+                or re.fullmatch(r"cwe-\d+", sym_low)
+                or re.fullmatch(r"cve-\d{4}-\d+", sym_low)
+            ):
+                continue
+            # Require either a concrete code/package delimiter (::, \, /, (), -sdk/-api/-php/-client/-lib)
+            # AND proximity (<= 160 chars) to a deprecation/archival keyword so unrelated backticks never poison.
+            is_concrete_sym = bool(
+                any(sep in code_sym for sep in ("::", "\\", "/", "()"))
+                or re.search(r"[-_](?:sdk|api|php|gem|pkg|lib|client|plugin)\b", sym_low)
+            )
+            if not is_concrete_sym:
+                continue
+            win_start = max(0, m.start() - 160)
+            win_end = min(len(src), m.end() + 160)
+            if not _DEPRECATION_NEARBY_RX.search(src[win_start:win_end]):
+                continue
+            raw = code_sym
+        else:
+            raw = sdk_name
         if not raw or len(raw) < 4:
             continue
-        if raw.lower() in ("informative", "duplicate", "not applicable", "resolved", "triaged"):
+        if raw.lower() in _GENERIC_BACKTICK_STOPWORDS:
             continue
         key = raw.lower()
         if key not in seen:
@@ -723,21 +875,40 @@ def parse_h1_testing_freeze_notice(msg: Dict[str, Any]) -> Optional[HackerOneTes
     if not handle:
         return None
 
-    start_iso = ""
-    end_iso = ""
-    m_win = _FREEZE_WINDOW_RX.search(combined)
-    if m_win:
-        dt_start = _parse_h1_datetime_utc(m_win.group("start"))
-        dt_end = _parse_h1_datetime_utc(m_win.group("end"))
-        if dt_start is not None:
-            start_iso = dt_start.isoformat()
-        if dt_end is not None:
-            end_iso = dt_end.isoformat()
-
     try:
         internal_ms = int(msg.get("internalDate") or 0)
     except (TypeError, ValueError):
         internal_ms = 0
+
+    anchor_dt: Optional[datetime] = None
+    if internal_ms > 0:
+        anchor_dt = datetime.fromtimestamp(internal_ms / 1000.0, tz=timezone.utc)
+    elif date_hdr:
+        anchor_dt = _parse_h1_datetime_utc(date_hdr)
+    anchor_year = anchor_dt.year if anchor_dt is not None else datetime.now(timezone.utc).year
+
+    start_iso = ""
+    end_iso = ""
+    m_win = _FREEZE_WINDOW_RX.search(combined)
+    if m_win:
+        raw_start = m_win.group("start")
+        raw_end = m_win.group("end")
+        dt_end = _parse_h1_datetime_utc(raw_end)
+        dt_start = _parse_h1_datetime_utc(raw_start)
+        if dt_end is None:
+            dt_end = _parse_h1_datetime_utc(raw_end, default_year=anchor_year)
+        if dt_start is None:
+            start_yr = dt_end.year if dt_end is not None else anchor_year
+            dt_start = _parse_h1_datetime_utc(raw_start, default_year=start_yr)
+            # Handle year-boundary spans like "Dec 22 to Jan 7, 2027"
+            if dt_start is not None and dt_end is not None and dt_start > dt_end:
+                dt_start = _parse_h1_datetime_utc(raw_start, default_year=dt_end.year - 1)
+        elif dt_end is not None and dt_end < dt_start and not re.search(r"\b\d{4}\b", raw_end):
+            dt_end = _parse_h1_datetime_utc(raw_end, default_year=dt_start.year + 1)
+        if dt_start is not None:
+            start_iso = dt_start.isoformat()
+        if dt_end is not None:
+            end_iso = dt_end.isoformat()
 
     clean_summary, _ = _scrub_with_redactx_presidio_gliner(subject[:180], enable_ml=False)
     return HackerOneTestingFreezeNotice(
@@ -926,6 +1097,8 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
         rec_action = "reinforce_positive_archetype"
     elif "program_testing_freeze_active" in failure_tags:
         rec_action = "enforce_program_testing_freeze_gate"
+    elif "offline_outbound_url_rewrite_no_live_authz_impact" in failure_tags:
+        rec_action = "enforce_live_api_authz_impact_proof"
     elif "unchained_open_redirect_ineligible" in failure_tags:
         rec_action = "enforce_unchained_open_redirect_gate"
     elif "helper_returns_string_no_sink" in failure_tags:
@@ -2177,6 +2350,7 @@ class GmailHackerOneRLFeedbackEngine:
             "parser_lenience_weight": round(max(0.35, 1.0 - 0.20 * int(ft.get("parser_lenience_or_no_sink", 0))), 3),
             "helper_string_no_sink_weight": round(max(0.25, 1.0 - 0.35 * int(ft.get("helper_returns_string_no_sink", 0))), 3),
             "unchained_open_redirect_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("unchained_open_redirect_ineligible", 0))), 3),
+            "offline_outbound_path_rewrite_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("offline_outbound_url_rewrite_no_live_authz_impact", 0))), 3),
             "stale_checkout_weight": round(max(0.25, 1.0 - 0.40 * int(ft.get("stale_checkout_already_fixed_upstream", 0))), 3),
             "hardcoded_constant_weight": round(max(0.25, 1.0 - 0.35 * int(ft.get("hardcoded_constant_no_untrusted_taint", 0))), 3),
             "testing_freeze_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("program_testing_freeze_active", 0))), 3),
@@ -2478,14 +2652,25 @@ class GmailHackerOneRLFeedbackEngine:
             and source_mode in ("gmail_cli_readonly", "gmail_rest_api_readonly")
         ):
             seen_raw_ids = {str(m.get("id") or "") for m in raw_msgs if isinstance(m, dict) and m.get("id")}
+            prev_inv_state = self._load_state()
+            seen_inv_ids = set(seen_raw_ids)
+            for existing_inv in prev_inv_state.get("private_invitations") or ():
+                if isinstance(existing_inv, dict) and existing_inv.get("message_id"):
+                    seen_inv_ids.add(str(existing_inv["message_id"]))
             for inv_query in ("from:hackerone.com invited", "from:github.com invited"):
                 try:
                     if source_mode == "gmail_cli_readonly":
-                        inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_cli(
-                            query=inv_query,
-                            max_messages=10,
-                            timeout_sec=None,
-                        )
+                        inv_kw: Dict[str, Any] = {
+                            "query": inv_query,
+                            "max_messages": 10,
+                            "timeout_sec": None,
+                        }
+                        try:
+                            if "skip_message_ids" in inspect.signature(fetch_hackerone_emails_via_gmail_cli).parameters:
+                                inv_kw["skip_message_ids"] = seen_inv_ids
+                        except (TypeError, ValueError):
+                            pass
+                        inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_cli(**inv_kw)
                     else:
                         inv_msgs, _inv_err = fetch_hackerone_emails_via_gmail_api(
                             query=inv_query,
@@ -2500,6 +2685,7 @@ class GmailHackerOneRLFeedbackEngine:
                             continue
                         if imid:
                             seen_raw_ids.add(imid)
+                            seen_inv_ids.add(imid)
                         raw_msgs.append(im)
                 except Exception:
                     continue
@@ -2808,6 +2994,7 @@ def build_discovered_email_rules(state: Dict[str, Any]) -> Dict[str, Any]:
     active_rule_flags: Dict[str, bool] = {
         "enforce_helper_string_no_sink_block": int(ft.get("helper_returns_string_no_sink", 0)) > 0,
         "enforce_unchained_open_redirect_block": int(ft.get("unchained_open_redirect_ineligible", 0)) > 0,
+        "enforce_live_api_authz_impact_proof": int(ft.get("offline_outbound_url_rewrite_no_live_authz_impact", 0)) > 0,
         "enforce_deprecated_sdk_block": int(ft.get("deprecated_or_out_of_scope", 0)) > 0 or bool(dep_comps),
         "enforce_latest_upstream_freshness": int(ft.get("stale_checkout_already_fixed_upstream", 0)) > 0,
         "enforce_untrusted_taint_and_poc": int(ft.get("hardcoded_constant_no_untrusted_taint", 0)) > 0,
@@ -2902,6 +3089,22 @@ def is_program_in_testing_freeze(
                 return dict(frz)
         elif dt_start is not None:
             if dt_start <= ref_now:
+                return dict(frz)
+        else:
+            # Fail-closed on dateless testing-freeze announcements: enforce a bounded
+            # 14-day window anchored to message receipt timestamp (or fail closed if no date).
+            recv_dt: Optional[datetime] = None
+            try:
+                ms_val = int(frz.get("internal_date_ms") or 0)
+                if ms_val > 0:
+                    recv_dt = datetime.fromtimestamp(ms_val / 1000.0, tz=timezone.utc)
+            except (TypeError, ValueError):
+                recv_dt = None
+            if recv_dt is None and frz.get("received_at"):
+                recv_dt = _parse_h1_datetime_utc(str(frz.get("received_at") or ""))
+            if recv_dt is None:
+                return dict(frz)
+            if (recv_dt - timedelta(days=1)) <= ref_now <= (recv_dt + timedelta(days=14)):
                 return dict(frz)
     return None
 

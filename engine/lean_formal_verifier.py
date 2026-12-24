@@ -2993,7 +2993,7 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         if isinstance(candidate.get("discovered_rules"), dict)
         else None
     )
-    if gate_discovered_rules is None and eval_finding.get("program_handle"):
+    if gate_discovered_rules is None:
         try:
             from engine.gmail_h1_rl_ingester import load_discovered_h1_email_rules
 
@@ -3005,6 +3005,7 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     auto_unchained_redirect = False
     auto_testing_freeze = False
     auto_helper_no_sink = False
+    auto_offline_outbound_rewrite = False
     if candidate:
         try:
             from engine.asset_scope_gate import AssetScopeGate
@@ -3027,12 +3028,15 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         try:
             from engine.parser_sink_gate import (
                 VERDICT_HELPER_STRING_NO_SINK,
+                VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT,
                 ParserSpecVsSinkGate,
             )
 
             ps_verdict = ParserSpecVsSinkGate.evaluate(eval_finding)
             if ps_verdict.verdict == VERDICT_HELPER_STRING_NO_SINK:
                 auto_helper_no_sink = True
+            elif ps_verdict.verdict == VERDICT_OFFLINE_OUTBOUND_PATH_NO_AUTHZ_IMPACT:
+                auto_offline_outbound_rewrite = True
         except Exception:
             pass
 
@@ -3073,6 +3077,18 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
             False,
         )
     )
+    is_offline_outbound_path_rewrite_only = bool(
+        auto_offline_outbound_rewrite
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "is_offline_outbound_path_rewrite_only",
+                "isOfflineOutboundPathRewriteOnly",
+                "offline_outbound_url_rewrite_no_live_authz_impact",
+            ),
+            False,
+        )
+    )
     is_program_testing_freeze_active = bool(
         auto_testing_freeze
         or _safe_bool_flag(
@@ -3101,7 +3117,10 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         ),
         False,
     )
-    if explicit_stale:
+    git_pull_status = str(
+        _pick_first_present(candidate, "git_pull_status", "repo_freshness_status") or ""
+    ).strip().lower()
+    if explicit_stale or git_pull_status in ("failed", "stale", "behind_upstream", "error", "diverged"):
         target_synced_to_latest_upstream = False
     elif raw_synced is not None:
         target_synced_to_latest_upstream = _safe_bool_flag(raw_synced, False)
@@ -3130,6 +3149,7 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         "is_deprecated_sdk_or_asset": is_deprecated_sdk_or_asset,
         "is_helper_string_only_no_deployed_sink": is_helper_string_only_no_deployed_sink,
         "is_unchained_open_redirect": is_unchained_open_redirect,
+        "is_offline_outbound_path_rewrite_only": is_offline_outbound_path_rewrite_only,
         "is_program_testing_freeze_active": is_program_testing_freeze_active,
         "target_synced_to_latest_upstream": target_synced_to_latest_upstream,
         "auto_submit_forbidden": auto_submit_forbidden,
@@ -3188,6 +3208,8 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         reasons.append("helper_returns_string_no_deployed_sink")
     if facts.get("is_unchained_open_redirect", False):
         reasons.append("unchained_open_redirect_ineligible")
+    if facts.get("is_offline_outbound_path_rewrite_only", False):
+        reasons.append("offline_outbound_path_rewrite_no_live_authz_impact")
     if not (
         facts["has_runtime_boundary_test"]
         or facts["has_z3_sat_witness"]
@@ -3250,6 +3272,7 @@ def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
             f"  isDeprecatedSdkOrAsset := {_b('is_deprecated_sdk_or_asset')}",
             f"  isHelperStringOnlyNoDeployedSink := {_b('is_helper_string_only_no_deployed_sink')}",
             f"  isUnchainedOpenRedirect := {_b('is_unchained_open_redirect')}",
+            f"  isOfflineOutboundPathRewriteOnly := {_b('is_offline_outbound_path_rewrite_only')}",
             f"  isProgramTestingFreezeActive := {_b('is_program_testing_freeze_active')}",
             f"  targetSyncedToLatestUpstream := {_b('target_synced_to_latest_upstream', True)}",
             f"  autoSubmitForbidden := {_b('auto_submit_forbidden')}",
