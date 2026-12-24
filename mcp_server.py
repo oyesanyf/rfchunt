@@ -9208,6 +9208,11 @@ class TerminatorMCPServer:
         use_api = bool(self._parse_strict_bool(args, "use_api", False))
         raw_local_cap = self._parse_strict_int(args, "max_local_drafts_per_cycle", 50, min_val=1, max_val=500)
         max_local_drafts_per_cycle = 50 if raw_local_cap is None else int(raw_local_cap)
+        raw_total_cap = self._parse_strict_int(args, "max_total_local_drafts", 0, min_val=0, max_val=1000)
+        max_total_local_drafts = 0 if raw_total_cap is None else int(raw_total_cap)
+        default_email_sync = 3600.0 if daemon_mode else 0.0
+        raw_email_sync = self._parse_strict_float(args, "email_rule_sync_interval_sec", default_email_sync, min_val=0.0)
+        email_rule_sync_interval_sec = default_email_sync if raw_email_sync is None else float(raw_email_sync)
         signal_rebuild_mode = bool(self._parse_strict_bool(args, "signal_rebuild_mode", False))
         auto_discover_unblocked_programs = bool(
             self._parse_strict_bool(args, "auto_discover_unblocked_programs", False) or signal_rebuild_mode
@@ -9313,6 +9318,8 @@ class TerminatorMCPServer:
             auto_clone_targets=auto_clone_targets,
             use_api=use_api,
             max_local_drafts_per_cycle=max_local_drafts_per_cycle,
+            max_total_local_drafts=max_total_local_drafts,
+            email_rule_sync_interval_sec=email_rule_sync_interval_sec,
             local_repos=local_repos,
             targets_dir=targets_dir,
             har_watch_dir=har_watch_dir,

@@ -203,6 +203,43 @@ _OSS_ENTERPRISE_DISCLOSURE_HINTS = (
     "servicenow",
 )
 
+# Precedent: HackerOne Shopify #4337770 (`Shopify\Utils::getEmbeddedAppUrl()` in deprecated Shopify PHP SDK)
+_DEPRECATED_SDK_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "shopify-api-php",
+        re.compile(
+            r"(?:\bshopify[-_/]api[-_/]php\b|\bshopify\s+php\s+sdk\b|\bShopify\\Utils::getEmbeddedAppUrl\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "explicitly_deprecated_sdk",
+        re.compile(
+            r"(?:\bdeprecated\s+(?:[a-z0-9._-]+\s+){0,3}(?:sdk|library|package|gem|plugin|client)\b|"
+            r"\babandoned\s+(?:composer\s+)?(?:package|sdk|library)\b|"
+            r"\b(?:sdk|library|package)\s+(?:is|has\s+been)\s+(?:deprecated|archived|abandoned|end[- ]of[- ]life)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_OPEN_REDIRECT_CLAIM_RX = re.compile(
+    r"(?:\bopen\s+redirect(?:ion)?\b|\burl\s+authority\s+injection\b|\barbitrary\s+url\s+redirect(?:ion)?\b|\bCWE-601\b)",
+    re.IGNORECASE,
+)
+
+_CHAINED_REDIRECT_IMPACT_RX = re.compile(
+    r"(?:\boauth\b.{0,40}\b(?:callback|redirect_uri|bypass|token|code|access_token|grant|sso|theft|leak|steal|exfiltrat|hijack)\b|"
+    r"\boidc\b.{0,40}\b(?:callback|redirect_uri|bypass|token|code|sso)\b|"
+    r"\bsaml\b.{0,40}\b(?:acs|relaystate|callback|bypass)\b|"
+    r"\bauthorization\s+code\s+(?:theft|leak|steal|exfiltrat)\b|"
+    r"\b(?:session|cookie|credential|bearer\s+token|jwt)\s+(?:theft|exfiltrat|hijack|steal)\b|"
+    r"\baccount\s+takeover\b|\bchained\s+with\b.{0,40}\b(?:ssrf|xss|oauth|rce|ato|account\s+takeover|token\s+theft)\b|"
+    r"\bssrf\b|\b169\.254\.169\.254\b|\bremote\s+code\s+execution\b|\brce\b|"
+    r"\b(?:dom|stored|reflected)\s+xss\b|\bjavascript:\s*execution\b)",
+    re.IGNORECASE,
+)
+
 
 def normalize_local_capabilities(local_capabilities: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Normalizes local verification capability flags (fail-closed on physical OEM hardware)."""
@@ -297,14 +334,35 @@ class AssetScopeGate:
         if not in_scope and not bundled_gem_hit:
             rationale_bits.append(f"Repository '{ident}' not found in program in-scope list ({len(in_scope_repos)} declared assets).")
 
-        # 2. Deprecation / Archival Notice Scan in README & package configs
+        # 2. Deprecation / Archival Notice Scan in README & package configs (incl. PHP composer.json)
         deprecation_found = ""
-        doc_candidates = ("README.md", "README", "readme.markdown", "package.json", "SECURITY.md")
+        doc_candidates = (
+            "README.md",
+            "README",
+            "readme.markdown",
+            "README.rst",
+            "README.txt",
+            "composer.json",
+            "package.json",
+            "pyproject.toml",
+            "Cargo.toml",
+            "SECURITY.md",
+        )
         for doc_name in doc_candidates:
             p = root / doc_name
             if p.is_file():
                 try:
-                    txt = p.read_text(encoding="utf-8", errors="ignore")[:10_000]
+                    txt = p.read_text(encoding="utf-8", errors="ignore")[:12_000]
+                    if doc_name == "composer.json":
+                        try:
+                            cj = json.loads(txt)
+                            if isinstance(cj, dict) and cj.get("abandoned"):
+                                repl = cj.get("abandoned")
+                                detail = f"abandoned={repl!r}" if isinstance(repl, str) else "abandoned=true"
+                                deprecation_found = f"composer.json: '{detail}'"
+                                break
+                        except Exception:
+                            pass
                     m = _DEPRECATION_ARCHIVE_RX.search(txt)
                     if m:
                         deprecation_found = f"{doc_name}: '{m.group(0).strip()}'"
@@ -612,19 +670,197 @@ class AssetScopeGate:
         }
 
     @classmethod
+    def check_deprecated_sdk_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
+        discovered_rules: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Proactive gate preventing Informative closures on deprecated/archived/abandoned
+        SDKs and helper libraries (precedent: Shopify #4337770 `shopify-api-php` /
+        `Shopify\\Utils::getEmbeddedAppUrl()`, Ruby #4244460 WEBrick).
+        """
+        if bool(finding.get("asset_deprecated")) or bool(finding.get("deprecated_sdk")):
+            return {
+                "is_eligible": False,
+                "verdict": "OUT_OF_SCOPE_DEPRECATED_SDK",
+                "matched_component": str(finding.get("asset_identifier") or finding.get("file_path") or "deprecated_sdk"),
+                "rationale": (
+                    "Target component is marked as a deprecated/archived SDK or retired library "
+                    "(precedent: Shopify #4337770 deprecated Shopify PHP SDK). Route to GitHub PR or hold."
+                ),
+                "recommended_action": "github_hardening_pr",
+            }
+        blob = " ".join(
+            [
+                str(finding.get("asset_identifier") or ""),
+                str(finding.get("repo_identifier") or ""),
+                str(finding.get("github_repo") or ""),
+                str(finding.get("file_path") or finding.get("file") or ""),
+                str(finding.get("title") or ""),
+                str(finding.get("description") or "")[:1500],
+            ]
+        )
+        for comp_name, rx in _DEPRECATED_SDK_PATTERNS:
+            if rx.search(blob):
+                return {
+                    "is_eligible": False,
+                    "verdict": "OUT_OF_SCOPE_DEPRECATED_SDK",
+                    "matched_component": comp_name,
+                    "rationale": (
+                        f"Finding targets deprecated/abandoned SDK component `{comp_name}` "
+                        "(precedent: Shopify #4337770 deprecated Shopify PHP SDK). "
+                        "Do not submit to HackerOne; route to GitHub hardening PR or skip."
+                    ),
+                    "recommended_action": "github_hardening_pr",
+                }
+        if isinstance(discovered_rules, dict):
+            blob_low = blob.lower()
+            for comp in discovered_rules.get("deprecated_components") or ():
+                tok = str(comp or "").strip()
+                if len(tok) >= 6 and tok.lower() in blob_low:
+                    return {
+                        "is_eligible": False,
+                        "verdict": "OUT_OF_SCOPE_DEPRECATED_SDK",
+                        "matched_component": tok,
+                        "rationale": (
+                            f"Finding matches email-discovered deprecated component `{tok}`. "
+                            "Do not submit to HackerOne."
+                        ),
+                        "recommended_action": "github_hardening_pr",
+                    }
+        return None
+
+    @classmethod
+    def check_unchained_open_redirect_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        policy_text: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Proactive gate rejecting unchained open redirects / URL authority injection
+        (`CWE-601`) unless chained with a verified high-impact vulnerability (OAuth
+        token theft, SSRF, XSS, session/credential exfiltration, or ATO).
+        Precedent: Shopify #4337770 Informative closure & Shopify Ineligible Issues policy.
+        """
+        title = str(finding.get("title") or "")
+        desc = str(finding.get("description") or "")[:1500]
+        cwe = str(finding.get("weakness_cwe") or finding.get("cwe") or "").upper()
+        rule_id = str(finding.get("rule_id") or "")
+        blob = " ".join([rule_id, title, cwe, desc])
+        if not _OPEN_REDIRECT_CLAIM_RX.search(blob):
+            return None
+        if bool(finding.get("chained_impact_verified")) or bool(finding.get("chained_vulnerability_verified")):
+            return None
+        if _CHAINED_REDIRECT_IMPACT_RX.search(blob):
+            return None
+        return {
+            "is_eligible": False,
+            "verdict": "OUT_OF_SCOPE_UNCHAINED_OPEN_REDIRECT",
+            "rationale": (
+                "Unchained open redirect / URL authority injection (CWE-601) without a verified "
+                "chained security vulnerability (e.g., OAuth token theft, SSRF, XSS, or account takeover) "
+                "is explicitly ineligible on HackerOne programs (precedent: Shopify #4337770). "
+                "Route to public GitHub hardening PR or prove a concrete exploit chain."
+            ),
+            "recommended_action": "github_hardening_pr",
+        }
+
+    @classmethod
+    def check_testing_freeze_exclusion(
+        cls,
+        finding: Dict[str, Any],
+        program_meta: Optional[Dict[str, Any]] = None,
+        *,
+        reports_dir: Union[str, Path] = "reports",
+        discovered_rules: Optional[Dict[str, Any]] = None,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Blocks scanning/drafting/submission against programs currently observing an active
+        testing freeze (precedent: Manulife Year-End Testing Freeze Dec 22, 2026 - Jan 7, 2027).
+        """
+        prog = program_meta or {}
+        handle = str(prog.get("handle") or finding.get("program_handle") or "").strip().lower()
+        if bool(prog.get("testing_freeze_active")) or bool(finding.get("testing_freeze_active")):
+            return {
+                "is_eligible": False,
+                "verdict": "BLOCKED_PROGRAM_TESTING_FREEZE",
+                "program_handle": handle,
+                "rationale": (
+                    f"Program '{handle or 'target'}' is currently in an active testing freeze; "
+                    "all testing and reporting must remain paused until the freeze window ends."
+                ),
+                "recommended_action": "hold_testing_freeze",
+            }
+        if not handle:
+            return None
+        try:
+            from engine.gmail_h1_rl_ingester import is_program_in_testing_freeze
+
+            active_freeze = is_program_in_testing_freeze(
+                handle,
+                reports_dir=reports_dir,
+                now=now,
+                discovered_rules=discovered_rules,
+            )
+        except Exception:
+            active_freeze = None
+        if active_freeze is None:
+            return None
+        return {
+            "is_eligible": False,
+            "verdict": "BLOCKED_PROGRAM_TESTING_FREEZE",
+            "program_handle": handle,
+            "freeze_start_utc": str(active_freeze.get("freeze_start_utc") or ""),
+            "freeze_end_utc": str(active_freeze.get("freeze_end_utc") or ""),
+            "rationale": (
+                f"Program '{handle}' is in an active email-announced testing freeze "
+                f"({active_freeze.get('freeze_start_utc') or '?'} to {active_freeze.get('freeze_end_utc') or '?'}). "
+                "Reports for activity during the freeze are closed as Not Applicable; pause all testing."
+            ),
+            "recommended_action": "hold_testing_freeze",
+        }
+
+    @classmethod
     def evaluate_finding_scope_and_dos(
         cls,
         finding: Dict[str, Any],
         program_meta: Optional[Dict[str, Any]] = None,
         *,
         policy_text: str = "",
+        discovered_rules: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Gate 3: Enforces scope boundaries (including Ruby bundled-gem exclusions,
+        Gate 3: Enforces scope boundaries (including active program testing freezes,
+        deprecated/abandoned SDKs, unchained open redirects, Ruby bundled-gem exclusions,
         self-hosted OSS dev/research frameworks, trusted backend datastores, and
         unverified kernel-mitigated primitives) and filters unamplified DoS.
         Returns dict with is_eligible, verdict, rationale, and recommended_action.
         """
+        freeze_verdict = cls.check_testing_freeze_exclusion(
+            finding, program_meta, discovered_rules=discovered_rules
+        )
+        if freeze_verdict is not None:
+            return freeze_verdict
+
+        deprecated_verdict = cls.check_deprecated_sdk_exclusion(
+            finding, program_meta, policy_text=policy_text, discovered_rules=discovered_rules
+        )
+        if deprecated_verdict is not None:
+            return deprecated_verdict
+
+        redirect_verdict = cls.check_unchained_open_redirect_exclusion(
+            finding, program_meta, policy_text=policy_text
+        )
+        if redirect_verdict is not None:
+            return redirect_verdict
+
         bundled_verdict = cls.check_bundled_gem_exclusion(finding, program_meta, policy_text=policy_text)
         if bundled_verdict is not None:
             return bundled_verdict

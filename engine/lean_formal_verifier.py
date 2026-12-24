@@ -2624,9 +2624,10 @@ _WRAPPER_ORCHESTRATOR_ENGINES: frozenset[str] = frozenset(
 
 def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     """
-    Normalizes any candidate/draft/finding mapping into the exact 24 decidable
-    fields expected by `DraftQualityGate.DraftCandidate`, using fail-closed defaults
-    and authoritative R3 taint/runtime-PoC evaluation.
+    Normalizes any candidate/draft/finding mapping into the exact 29 decidable
+    fields expected by `DraftQualityGate.DraftCandidate`, using fail-closed defaults,
+    email-calibrated scope/freeze/helper/redirect rules, and authoritative R3
+    taint/runtime-PoC evaluation.
     """
     if not isinstance(candidate, Mapping):
         raise TypeError(f"candidate must be a mapping, got {type(candidate).__name__}")
@@ -2970,6 +2971,143 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         False,
     )
 
+    # Email-calibrated scope, freeze, freshness, helper-string, and unchained open-redirect gates
+    # (precedents: Shopify #4337770, Automattic #4340692, Manulife Year-End Testing Freeze).
+    eval_finding: Dict[str, Any] = dict(candidate)
+    if not eval_finding.get("description"):
+        eval_finding["description"] = str(
+            _pick_first_present(candidate, "vulnerability_information", "body", "summary") or ""
+        )
+    if not eval_finding.get("program_handle"):
+        eval_finding["program_handle"] = str(
+            _pick_first_present(candidate, "program", "target_program", "handle") or ""
+        )
+    if not eval_finding.get("file_path") and r3_file_path:
+        eval_finding["file_path"] = r3_file_path
+    if not eval_finding.get("poc_output") and r3_transcript:
+        eval_finding["poc_output"] = r3_transcript
+
+    gate_reports_dir = _pick_first_present(candidate, "reports_dir") or "reports"
+    gate_discovered_rules = (
+        candidate.get("discovered_rules")
+        if isinstance(candidate.get("discovered_rules"), dict)
+        else None
+    )
+    if gate_discovered_rules is None and eval_finding.get("program_handle"):
+        try:
+            from engine.gmail_h1_rl_ingester import load_discovered_h1_email_rules
+
+            gate_discovered_rules = load_discovered_h1_email_rules(reports_dir=gate_reports_dir)
+        except Exception:
+            gate_discovered_rules = None
+
+    auto_deprecated_sdk = False
+    auto_unchained_redirect = False
+    auto_testing_freeze = False
+    auto_helper_no_sink = False
+    if candidate:
+        try:
+            from engine.asset_scope_gate import AssetScopeGate
+
+            if AssetScopeGate.check_deprecated_sdk_exclusion(
+                eval_finding,
+                discovered_rules=gate_discovered_rules,
+            ) is not None:
+                auto_deprecated_sdk = True
+            if AssetScopeGate.check_unchained_open_redirect_exclusion(eval_finding) is not None:
+                auto_unchained_redirect = True
+            if AssetScopeGate.check_testing_freeze_exclusion(
+                eval_finding,
+                reports_dir=gate_reports_dir,
+                discovered_rules=gate_discovered_rules,
+            ) is not None:
+                auto_testing_freeze = True
+        except Exception:
+            pass
+        try:
+            from engine.parser_sink_gate import (
+                VERDICT_HELPER_STRING_NO_SINK,
+                ParserSpecVsSinkGate,
+            )
+
+            ps_verdict = ParserSpecVsSinkGate.evaluate(eval_finding)
+            if ps_verdict.verdict == VERDICT_HELPER_STRING_NO_SINK:
+                auto_helper_no_sink = True
+        except Exception:
+            pass
+
+    is_deprecated_sdk_or_asset = bool(
+        auto_deprecated_sdk
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "is_deprecated_sdk_or_asset",
+                "isDeprecatedSdkOrAsset",
+                "asset_deprecated",
+                "deprecated_sdk",
+            ),
+            False,
+        )
+    )
+    is_helper_string_only_no_deployed_sink = bool(
+        auto_helper_no_sink
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "is_helper_string_only_no_deployed_sink",
+                "isHelperStringOnlyNoDeployedSink",
+                "helper_returns_string_no_sink",
+            ),
+            False,
+        )
+    )
+    is_unchained_open_redirect = bool(
+        auto_unchained_redirect
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "is_unchained_open_redirect",
+                "isUnchainedOpenRedirect",
+                "unchained_open_redirect",
+            ),
+            False,
+        )
+    )
+    is_program_testing_freeze_active = bool(
+        auto_testing_freeze
+        or _safe_bool_flag(
+            _pick_first_present(
+                candidate,
+                "is_program_testing_freeze_active",
+                "isProgramTestingFreezeActive",
+                "testing_freeze_active",
+            ),
+            False,
+        )
+    )
+    raw_synced = _pick_first_present(
+        candidate,
+        "target_synced_to_latest_upstream",
+        "targetSyncedToLatestUpstream",
+        "repo_synced_to_latest",
+        "git_synced_to_latest",
+    )
+    explicit_stale = _safe_bool_flag(
+        _pick_first_present(
+            candidate,
+            "is_stale_checkout",
+            "stale_checkout",
+            "already_fixed_upstream",
+        ),
+        False,
+    )
+    if explicit_stale:
+        target_synced_to_latest_upstream = False
+    elif raw_synced is not None:
+        target_synced_to_latest_upstream = _safe_bool_flag(raw_synced, False)
+    else:
+        target_synced_to_latest_upstream = True
+
     return {
         "matched_structured_scope": matched_structured_scope,
         "eligible_for_submission": eligible_for_submission,
@@ -2989,6 +3127,11 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         "uses_hardcoded_constant_only": uses_hardcoded_constant_only,
         "is_raw_escalation_narrative": is_raw_escalation_narrative,
         "has_reproduced_runtime_poc": has_reproduced_runtime_poc,
+        "is_deprecated_sdk_or_asset": is_deprecated_sdk_or_asset,
+        "is_helper_string_only_no_deployed_sink": is_helper_string_only_no_deployed_sink,
+        "is_unchained_open_redirect": is_unchained_open_redirect,
+        "is_program_testing_freeze_active": is_program_testing_freeze_active,
+        "target_synced_to_latest_upstream": target_synced_to_latest_upstream,
         "auto_submit_forbidden": auto_submit_forbidden,
         "submission_allowed": submission_allowed,
         "requires_archive": requires_archive,
@@ -3007,6 +3150,12 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         reasons.append("ineligible_for_submission")
     if facts["explicitly_out_of_scope"]:
         reasons.append("explicitly_out_of_scope")
+    if facts.get("is_deprecated_sdk_or_asset", False):
+        reasons.append("deprecated_sdk_or_asset")
+    if facts.get("is_program_testing_freeze_active", False):
+        reasons.append("program_testing_freeze_active")
+    if not facts.get("target_synced_to_latest_upstream", True):
+        reasons.append("stale_checkout_not_synced_to_latest")
 
     vk = facts["verification_kind"]
     poe = int(facts["claimed_poe_level"])
@@ -3035,6 +3184,10 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         reasons.append("raw_escalation_narrative")
     if not facts.get("has_untrusted_taint_reachability", False):
         reasons.append("missing_untrusted_taint_reachability")
+    if facts.get("is_helper_string_only_no_deployed_sink", False):
+        reasons.append("helper_returns_string_no_deployed_sink")
+    if facts.get("is_unchained_open_redirect", False):
+        reasons.append("unchained_open_redirect_ineligible")
     if not (
         facts["has_runtime_boundary_test"]
         or facts["has_z3_sat_witness"]
@@ -3061,8 +3214,8 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
 
 
 def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
-    def _b(key: str) -> str:
-        return "true" if facts[key] else "false"
+    def _b(key: str, default: bool = False) -> str:
+        return "true" if facts.get(key, default) else "false"
 
     vk = facts["verification_kind"]
     if vk not in ("staticAst", "staticFormal", "runtimeExploit"):
@@ -3094,6 +3247,11 @@ def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
             f"  usesHardcodedConstantOnly := {_b('uses_hardcoded_constant_only')}",
             f"  isRawEscalationNarrative := {_b('is_raw_escalation_narrative')}",
             f"  hasReproducedRuntimePoc := {_b('has_reproduced_runtime_poc')}",
+            f"  isDeprecatedSdkOrAsset := {_b('is_deprecated_sdk_or_asset')}",
+            f"  isHelperStringOnlyNoDeployedSink := {_b('is_helper_string_only_no_deployed_sink')}",
+            f"  isUnchainedOpenRedirect := {_b('is_unchained_open_redirect')}",
+            f"  isProgramTestingFreezeActive := {_b('is_program_testing_freeze_active')}",
+            f"  targetSyncedToLatestUpstream := {_b('target_synced_to_latest_upstream', True)}",
             f"  autoSubmitForbidden := {_b('auto_submit_forbidden')}",
             f"  submissionAllowed := {_b('submission_allowed')}",
             f"  requiresArchive := {_b('requires_archive')}",

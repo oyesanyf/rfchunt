@@ -1461,6 +1461,7 @@ def triage_draft_candidate(
     policy_text: str = "",
     proof_oracle: Optional[Dict[str, Any]] = None,
     proof_oracle_status: str = "",
+    reports_dir: Union[str, Path] = "reports",
 ) -> DraftTriageResult:
     """
     Runs deterministic source-grounded autonomous triage on a draft candidate.
@@ -1626,6 +1627,80 @@ def triage_draft_candidate(
             "local_dev_cli_non_boundary",
             f"Target file `{norm_path}` is a local developer CLI helper (`cmds/dev/`), outside remote HackerOne trust boundaries.",
         )
+
+    # 3b. Email-calibrated HackerOne scope & sink exclusions (Shopify #4337770, Manulife freeze):
+    #     active testing freeze, deprecated/abandoned SDK, unchained open redirect (CWE-601),
+    #     and pure URL/string-constructor helpers without a deployed HTTP redirect/header sink.
+    checks_run.append("email_calibrated_h1_scope_and_helper_sink_check")
+    try:
+        from engine.asset_scope_gate import AssetScopeGate
+        from engine.parser_sink_gate import ParserSpecVsSinkGate, VERDICT_HELPER_STRING_NO_SINK
+
+        triage_finding = {
+            "rule_id": rule_id,
+            "title": title,
+            "cwe": cwe,
+            "weakness_cwe": cwe,
+            "file_path": file_path,
+            "description": f"{description}\n{evidence}",
+            "poc_output": evidence,
+            "epistemic_status": epistemic_status,
+            "program_handle": program_handle,
+        }
+        triage_prog = dict(program_meta or {})
+        if program_handle and "handle" not in triage_prog:
+            triage_prog["handle"] = program_handle
+
+        frz_v = AssetScopeGate.check_testing_freeze_exclusion(
+            triage_finding,
+            triage_prog,
+            reports_dir=reports_dir,
+        )
+        if frz_v is not None:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "do_not_submit",
+                "program_testing_freeze_active",
+                str(frz_v.get("rationale") or f"Program '{program_handle}' is in an active testing freeze."),
+            )
+        discovered_rules = None
+        try:
+            from engine.gmail_h1_rl_ingester import load_discovered_h1_email_rules
+
+            discovered_rules = load_discovered_h1_email_rules(reports_dir=reports_dir)
+        except Exception:
+            discovered_rules = None
+        dep_v = AssetScopeGate.check_deprecated_sdk_exclusion(
+            triage_finding,
+            triage_prog,
+            policy_text=policy_text,
+            discovered_rules=discovered_rules,
+        )
+        if dep_v is not None:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "informative_prevented",
+                "deprecated_sdk_or_asset",
+                str(dep_v.get("rationale") or "Target belongs to a deprecated/abandoned SDK."),
+            )
+        redir_v = AssetScopeGate.check_unchained_open_redirect_exclusion(triage_finding, triage_prog, policy_text=policy_text)
+        if redir_v is not None:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "informative_prevented",
+                "unchained_open_redirect_ineligible",
+                str(redir_v.get("rationale") or "Unchained open redirect (CWE-601) is ineligible without chained impact."),
+            )
+        ps_v = ParserSpecVsSinkGate.evaluate(triage_finding, triage_prog)
+        if ps_v.verdict == VERDICT_HELPER_STRING_NO_SINK:
+            return _reject(
+                TRIAGE_VERDICT_HARDENING_ONLY,
+                "informative_prevented",
+                "helper_returns_string_no_deployed_sink",
+                ps_v.rationale,
+            )
+    except Exception:
+        pass
 
     # Resolve real source file on disk for deep semantic triage
     resolved_src = _resolve_source_file(file_path, repo_path=repo_path, search_repos=search_repos)

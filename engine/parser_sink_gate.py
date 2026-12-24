@@ -50,7 +50,33 @@ VERDICT_NOT_APPLICABLE = "NOT_APPLICABLE"
 VERDICT_NO_CAPABILITY_DELTA = "NO_CAPABILITY_DELTA_BY_DESIGN"
 VERDICT_DOWNSTREAM_MITIGATED = "DOWNSTREAM_SINK_MITIGATED_BY_LAYER"
 VERDICT_SPEC_NO_SINK = "SPEC_DEVIATION_NO_DOWNSTREAM_SINK"
+VERDICT_HELPER_STRING_NO_SINK = "HELPER_RETURNS_STRING_NO_DEPLOYED_SINK"
 VERDICT_EXPLOITABLE_SINK = "EXPLOITABLE_DOWNSTREAM_SINK_VERIFIED"
+
+# Precedent: HackerOne Shopify #4337770 (`Shopify\Utils::getEmbeddedAppUrl()` in deprecated PHP SDK)
+# A pure URL/string-constructor helper tested offline only demonstrates control over a returned
+# string, NOT a deployed application issuing an HTTP redirect or passing CRLF into an HTTP header.
+_URL_STRING_HELPER_RX = re.compile(
+    r"(?:"
+    r"\b(?:getEmbeddedAppUrl|Utils::get[A-Za-z0-9_]*Url|build[A-Za-z0-9_]*Url|construct[A-Za-z0-9_]*Url|"
+    r"format[A-Za-z0-9_]*Url|create[A-Za-z0-9_]*Url|sanitize[A-Za-z0-9_]*Url)\b"
+    r"|\bhelper\s+(?:only\s+)?(?:constructs?|builds?|returns?)\s+(?:a\s+)?(?:url\s+)?string\b"
+    r"|\bdoes\s+not\s+issue\s+(?:a|an\s+http)\s+redirect\b"
+    r"|\bcontrol\s+over\s+the\s+returned\s+(?:value|string|url)\b"
+    r"|\boffline\s+(?:php|python|node|js|ruby|sdk|unit)\s+tests?\b"
+    r"|\burl\s+authority\s+injection\b.{0,80}\b(?:helper|utils|sdk|returns?\s+a\s+url)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DEPLOYED_HTTP_REDIRECT_OR_HEADER_SINK_RX = re.compile(
+    r"(?:"
+    r"\bHTTP/(?:1\.[01]|2)\s+30[12378]\b[\s\S]{0,400}\bLocation\s*:"
+    r"|\bHTTP/(?:1\.[01]|2)\s+\d{3}[\s\S]{0,400}(?:Set-Cookie:|X-Injected:|HTTP/(?:1\.[01]|2)\s+\d{3})"
+    r"|\bdeployed\s+(?:application|service|endpoint)\s+(?:redirected|issued\s+a\s+30[12378]|injected\s+http\s+response\s+header)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 _PARSER_SPEC_SIGNAL_RX = re.compile(
     r"(?:"
@@ -200,7 +226,56 @@ class ParserSpecVsSinkGate:
         full_blob = " ".join([rule_id, title, desc, fp, cwe, prog_handle])
         evidence_blob = " ".join([poc_out, rt_trace, desc])
 
-        # 1. Negative guard: live servers, reverse proxies, auth/origin guards, kernel, WASM
+        # 1. Pure URL/string-constructor helper check (precedent: Shopify #4337770
+        #    `Shopify\Utils::getEmbeddedAppUrl()`): offline tests showing control over
+        #    a returned URL/string without a deployed application issuing an HTTP redirect
+        #    or injecting control characters into an HTTP response header are NOT bounty-eligible.
+        explicit_helper_flag = finding.get("is_helper_string_constructor")
+        is_url_string_helper = bool(
+            explicit_helper_flag is True
+            or (explicit_helper_flag is not False and _URL_STRING_HELPER_RX.search(full_blob))
+        )
+        if is_url_string_helper:
+            ep_raw_h = finding.get("epistemic_status")
+            ep_status_h = str(getattr(ep_raw_h, "value", ep_raw_h or "")).strip().upper()
+            try:
+                poe_level_h = int(finding.get("poe_level") or 1)
+            except (TypeError, ValueError):
+                poe_level_h = 1
+            has_deployed_http_sink = bool(
+                finding.get("deployed_app_sink_verified") is True
+                or (
+                    bool(finding.get("downstream_sink_verified") is True)
+                    and bool(finding.get("runtime_http_traffic_bound"))
+                )
+                or (
+                    ep_status_h == "PROVEN_RUNTIME"
+                    and poe_level_h >= 3
+                    and bool(_DEPLOYED_HTTP_REDIRECT_OR_HEADER_SINK_RX.search(evidence_blob))
+                )
+            )
+            if not has_deployed_http_sink:
+                return ParserSinkVerdict(
+                    verdict=VERDICT_HELPER_STRING_NO_SINK,
+                    is_bounty_eligible=False,
+                    is_standalone_parser_spec_finding=True,
+                    grants_capability_beyond_api_design=False,
+                    has_verified_downstream_sink=False,
+                    downstream_sink_sanitizes_ctl=False,
+                    detected_parser_family="sdk_url_string_helper",
+                    detected_sink_type="none",
+                    recommended_route="GITHUB_HARDENING_PR",
+                    target_ticket_state="informative_prevented",
+                    rationale=(
+                        "Pure URL/string-constructor helper only returns a constructed string and does not "
+                        "issue an HTTP redirect or write control characters into a deployed application's "
+                        "HTTP response header (precedent: Shopify #4337770 `Shopify\\Utils::getEmbeddedAppUrl()`). "
+                        "Offline SDK/unit tests demonstrating control over a returned string without a "
+                        "deployed downstream sink are Informative; route to public GitHub hardening PR."
+                    ),
+                )
+
+        # 2. Negative guard: live servers, reverse proxies, auth/origin guards, kernel, WASM
         #    are NOT passive stdlib parsers and must never be suppressed by Gate 5.
         is_live_boundary = bool(_LIVE_SERVER_OR_BOUNDARY_ENFORCER_RX.search(header_blob))
         explicit_parser_flag = finding.get("is_standalone_parser_finding")
@@ -403,6 +478,7 @@ __all__ = [
     "ParserSpecVsSinkGate",
     "VERDICT_DOWNSTREAM_MITIGATED",
     "VERDICT_EXPLOITABLE_SINK",
+    "VERDICT_HELPER_STRING_NO_SINK",
     "VERDICT_NOT_APPLICABLE",
     "VERDICT_NO_CAPABILITY_DELTA",
     "VERDICT_SPEC_NO_SINK",

@@ -75,6 +75,11 @@ structure DraftCandidate where
   usesHardcodedConstantOnly : Bool := false
   isRawEscalationNarrative : Bool := false
   hasReproducedRuntimePoc : Bool := false
+  isDeprecatedSdkOrAsset : Bool := false
+  isHelperStringOnlyNoDeployedSink : Bool := false
+  isUnchainedOpenRedirect : Bool := false
+  isProgramTestingFreezeActive : Bool := false
+  targetSyncedToLatestUpstream : Bool := true
   autoSubmitForbidden : Bool
   submissionAllowed : Bool
   requiresArchive : Bool
@@ -83,9 +88,14 @@ structure DraftCandidate where
   isDuplicateIntent : Bool
   deriving DecidableEq, Repr
 
-/-- Gate 1: Target must match an eligible structured scope and not be explicitly out-of-scope. -/
+/-- Gate 1: Target must match an eligible structured scope, not be explicitly out-of-scope or deprecated, not be in an active testing freeze, and be synced to latest upstream. -/
 def inScopeEligible (d : DraftCandidate) : Bool :=
-  d.matchedStructuredScope && d.eligibleForSubmission && !d.explicitlyOutOfScope
+  d.matchedStructuredScope &&
+  d.eligibleForSubmission &&
+  !d.explicitlyOutOfScope &&
+  !d.isDeprecatedSdkOrAsset &&
+  !d.isProgramTestingFreezeActive &&
+  d.targetSyncedToLatestUpstream
 
 /-- Gate 2: Claimed PoE level and runtime status must stay within the verification kind's epistemic cap. -/
 def epistemicHonest (d : DraftCandidate) : Bool :=
@@ -98,12 +108,14 @@ def epistemicHonest (d : DraftCandidate) : Bool :=
 def nonNoiseSource (d : DraftCandidate) : Bool :=
   !d.isDocOrMarkdown && !d.isDocstringOrComment
 
-/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, and raw escalation FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
+/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, raw escalation, helper-string-only, and unchained open-redirect FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
 def substantiatedBoundary (d : DraftCandidate) : Bool :=
   !d.proofOracleRefuted &&
   !d.isHardcodedUrlParameterizedFp &&
   !d.usesHardcodedConstantOnly &&
   !d.isRawEscalationNarrative &&
+  !d.isHelperStringOnlyNoDeployedSink &&
+  !d.isUnchainedOpenRedirect &&
   d.hasUntrustedTaintReachability &&
   d.hasRuntimeBoundaryTest &&
   d.hasReproducedRuntimePoc
@@ -128,6 +140,9 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
   let r1 := if !d.matchedStructuredScope then ["unmatched_structured_scope"] else []
   let r2 := if !d.eligibleForSubmission then ["ineligible_for_submission"] else []
   let r3 := if d.explicitlyOutOfScope then ["explicitly_out_of_scope"] else []
+  let r3a := if d.isDeprecatedSdkOrAsset then ["deprecated_sdk_or_asset"] else []
+  let r3b := if d.isProgramTestingFreezeActive then ["program_testing_freeze_active"] else []
+  let r3c := if !d.targetSyncedToLatestUpstream then ["stale_checkout_not_synced_to_latest"] else []
   let r4 :=
     match d.verificationKind with
     | .staticAst | .staticFormal =>
@@ -143,6 +158,8 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
   let r8a := if d.usesHardcodedConstantOnly then ["hardcoded_constant_sink"] else []
   let r8b := if d.isRawEscalationNarrative then ["raw_escalation_narrative"] else []
   let r8c := if !d.hasUntrustedTaintReachability then ["missing_untrusted_taint_reachability"] else []
+  let r8d := if d.isHelperStringOnlyNoDeployedSink then ["helper_returns_string_no_deployed_sink"] else []
+  let r8e := if d.isUnchainedOpenRedirect then ["unchained_open_redirect_ineligible"] else []
   let r9 :=
     if !(d.hasRuntimeBoundaryTest || d.hasZ3SatWitness || d.hasDeepAuditEvidence)
     then ["static_only_missing_runtime_or_formal_proof"]
@@ -159,7 +176,7 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     then ["verification_archive_not_referenced_in_body"]
     else []
   let r14 := if d.isDuplicateIntent then ["duplicate_intent"] else []
-  r1 ++ r2 ++ r3 ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
+  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
 
 /-- Master soundness theorem: passing `evaluateDraftGate` entails all five gate predicates. -/
 theorem draft_gate_sound (d : DraftCandidate)
@@ -208,7 +225,8 @@ theorem draft_gate_blocks_noise_and_oos (d : DraftCandidate)
   unfold inScopeEligible at hScope
   unfold nonNoiseSource at hNoise
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hScope hNoise
-  exact ⟨hScope.1.1, hScope.1.2, hScope.2, hNoise.1, hNoise.2⟩
+  rcases hScope with ⟨⟨⟨⟨⟨hMatched, hElig⟩, hOos⟩, _⟩, _⟩, _⟩
+  exact ⟨hMatched, hElig, hOos, hNoise.1, hNoise.2⟩
 
 /-- Static AST multi-engine agreement alone cannot pass without runtime PoC and untrusted taint reachability. -/
 theorem static_ast_multi_engine_alone_rejected (d : DraftCandidate)
@@ -260,6 +278,42 @@ theorem draft_gate_requires_r3_taint_and_runtime_poc (d : DraftCandidate)
   have hSub : substantiatedBoundary d = true := (draft_gate_sound d h).2.2.2.1
   unfold substantiatedBoundary at hSub
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hSub
-  exact ⟨hSub.1.1.1.1.2, hSub.1.1.1.2, hSub.1.1.2, hSub.1.2, hSub.2⟩
+  rcases hSub with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hConst⟩, hRaw⟩, _⟩, _⟩, hTaint⟩, hRt⟩, hPoc⟩
+  exact ⟨hConst, hRaw, hTaint, hRt, hPoc⟩
+
+/-- Deprecated or archived SDKs/assets (precedent: Shopify #4337770 PHP SDK) are always rejected. -/
+theorem deprecated_sdk_rejected (d : DraftCandidate)
+    (hDep : d.isDeprecatedSdkOrAsset = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate inScopeEligible
+  simp [hDep]
+
+/-- Active program testing freezes (precedent: Manulife Year-End Testing Freeze) always reject drafts. -/
+theorem program_testing_freeze_rejected (d : DraftCandidate)
+    (hFrz : d.isProgramTestingFreezeActive = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate inScopeEligible
+  simp [hFrz]
+
+/-- Stale checkouts not synced to latest upstream trunk/main (precedent: Automattic #4340692) are always rejected. -/
+theorem stale_checkout_rejected (d : DraftCandidate)
+    (hStale : d.targetSyncedToLatestUpstream = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate inScopeEligible
+  simp [hStale]
+
+/-- Pure URL/string-constructor helpers without a deployed redirect/header sink (precedent: Shopify #4337770) are always rejected. -/
+theorem helper_string_only_no_sink_rejected (d : DraftCandidate)
+    (hHelper : d.isHelperStringOnlyNoDeployedSink = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hHelper]
+
+/-- Unchained open redirects without verified chained impact (precedent: Shopify #4337770 Ineligible Issues) are always rejected. -/
+theorem unchained_open_redirect_rejected (d : DraftCandidate)
+    (hRedir : d.isUnchainedOpenRedirect = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hRedir]
 
 end DraftQualityGate

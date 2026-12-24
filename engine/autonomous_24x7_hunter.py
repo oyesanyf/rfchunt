@@ -69,7 +69,11 @@ from engine.draft_triager import (
 )
 from engine.epistemic_state import EpistemicStatus
 from engine.fast_poe_escalator import escalate_candidates_fast
-from engine.gmail_h1_rl_ingester import load_live_gmail_rl_priors, run_pre_hunt_h1_email_rl_sync
+from engine.gmail_h1_rl_ingester import (
+    is_program_in_testing_freeze,
+    load_live_gmail_rl_priors,
+    run_pre_hunt_h1_email_rl_sync,
+)
 from engine.hackerone_porter import (
     HackerOneAutonomousRunner,
     HackerOneCampaign,
@@ -413,8 +417,8 @@ def _is_repo_root_dir(path: Path) -> bool:
     return False
 
 
-def _discover_child_repos(parent: Path) -> List[str]:
-    if not parent.is_dir():
+def _discover_child_repos(parent: Path, *, max_depth: int = 2) -> List[str]:
+    if not parent.is_dir() or max_depth < 1:
         return []
     found: List[str] = []
     try:
@@ -425,6 +429,9 @@ def _discover_child_repos(parent: Path) -> List[str]:
                 continue
             if _is_repo_root_dir(child):
                 found.append(str(child.resolve(strict=False)))
+            elif max_depth > 1:
+                # Support `targets_dir/<program_handle>/<repo>` layouts cleanly without recursing into repo roots.
+                found.extend(_discover_child_repos(child, max_depth=max_depth - 1))
     except OSError:
         return []
     return found
@@ -893,6 +900,8 @@ class Autonomous24x7Config:
     # 14-check Zero-Violation Gate. Previously max_reports_per_cycle (CLI default 5) capped
     # local drafts too, so every repo produced exactly 5 drafts regardless of findings.
     max_local_drafts_per_cycle: int = 50
+    max_total_local_drafts: int = 0  # 0 = unlimited; when > 0 (e.g. 100), run_forever() stops once active local drafts reach cap
+    email_rule_sync_interval_sec: float = 0.0  # 0 = run pre-hunt Gmail H1 RL sync every cycle; >0 (e.g. 3600.0) = hourly cadence & wakeup cap
     use_api: bool = False
     use_browser: bool = False
     include_ai_disclosure: bool = False
@@ -957,6 +966,11 @@ class Autonomous24x7Config:
         self.max_submissions_per_cycle = max(1, int(self.max_submissions_per_cycle or 1))
         self.max_reports_per_cycle = max(1, int(self.max_reports_per_cycle or 1))
         self.max_local_drafts_per_cycle = max(1, min(500, int(self.max_local_drafts_per_cycle or 50)))
+        self.max_total_local_drafts = max(0, int(self.max_total_local_drafts or 0))
+        self.email_rule_sync_interval_sec = max(
+            0.0,
+            float(0.0 if self.email_rule_sync_interval_sec is None else self.email_rule_sync_interval_sec),
+        )
         self.error_backoff_base_sec = max(0.0, float(self.error_backoff_base_sec))
         self.error_backoff_max_sec = max(self.error_backoff_base_sec, float(self.error_backoff_max_sec))
         self.max_consecutive_errors = max(0, int(self.max_consecutive_errors or 0))
@@ -2456,6 +2470,8 @@ class Autonomous24x7Hunter:
         self._last_signal_discovery_at: str = ""
         self._last_env_local_hash: Optional[str] = None
         self._env_local_loaded_keys: set[str] = set()
+        self._last_email_rule_sync_epoch: Optional[float] = None
+        self._last_rl_sync_result: Optional[Dict[str, Any]] = None
         self._ephemeral_cycle_cache: List[Any] = []
         self.memory_reclaimer.register_cache_clearer("autonomous_24x7_cycle_cache", self._clear_cycle_cache)
         if not self.config.dry_run:
@@ -3285,20 +3301,66 @@ class Autonomous24x7Hunter:
             )
         return list(discovered_handles)
 
+    def _reports_root_dir(self) -> Path:
+        return (
+            self.h1_output_dir.parent
+            if self.h1_output_dir.name.lower() == "hackerone"
+            else self.h1_output_dir
+        )
+
+    def _get_active_testing_freeze(self, program_handle: str) -> Optional[Dict[str, Any]]:
+        """Returns active email-announced testing freeze metadata for a program, if any."""
+        if str(self.config.scan_profile or "hackerone").strip().lower() != "hackerone":
+            return None
+        clean = _normalize_program_handle(program_handle)
+        if not clean:
+            return None
+        try:
+            return is_program_in_testing_freeze(
+                clean,
+                reports_dir=self._reports_root_dir(),
+                now=_utc_now_dt(float(self._clock())),
+            )
+        except Exception:
+            return None
+
+    def _count_active_local_drafts(self) -> int:
+        """Counts active non-archived local drafts (SQLite ticket states + Markdown files)."""
+        active_ids: set[str] = set()
+        try:
+            for st_name in ("ready_to_submit", "needs_live_poc", "queued_cooldown", "held_cool_off"):
+                for row in self.porter.ticket_store.list_tickets(state=st_name, limit=500):
+                    did = str(row.get("draft_id") or "").strip()
+                    if did:
+                        active_ids.add(did)
+        except Exception:
+            pass
+        md_count = 0
+        try:
+            if self.h1_output_dir.is_dir():
+                md_count = sum(1 for p in self.h1_output_dir.glob("*.md") if p.is_file())
+        except OSError:
+            md_count = 0
+        return max(len(active_ids), md_count)
+
     def _get_eligible_open_programs(self) -> List[str]:
         blocked = set(self._signal_blocked_details.keys())
+
+        def _is_open(handle: str) -> bool:
+            return (handle not in blocked) and (self._get_active_testing_freeze(handle) is None)
+
         primaries = self._get_configured_primary_programs()
-        open_primaries = [p for p in primaries if p not in blocked]
+        open_primaries = [p for p in primaries if _is_open(p)]
         if open_primaries:
             return open_primaries
         if not self.config.auto_rotate_on_signal_block:
             return []
         fallbacks = self._get_configured_fallback_programs()
-        open_fallbacks = [p for p in fallbacks if p not in blocked]
+        open_fallbacks = [p for p in fallbacks if _is_open(p)]
         if open_fallbacks:
             return open_fallbacks
         if self.config.signal_rebuild_mode or self.config.auto_discover_unblocked_programs:
-            return [p for p in self._auto_discovered_programs if p not in blocked]
+            return [p for p in self._auto_discovered_programs if _is_open(p)]
         return []
 
     def _record_signal_blocked_program(
@@ -3835,6 +3897,17 @@ class Autonomous24x7Hunter:
         clean = _normalize_program_handle(program_handle)
         if not clean:
             return True, ""
+        active_freeze = self._get_active_testing_freeze(clean)
+        if active_freeze is not None:
+            self._emit_progress(
+                "TESTING_FREEZE",
+                (
+                    f"Skipping program {clean!r}: active email-announced testing freeze "
+                    f"({active_freeze.get('freeze_start_utc', '?')} -> {active_freeze.get('freeze_end_utc', '?')})."
+                ),
+                program=clean,
+            )
+            return False, "program_testing_freeze_active"
         if clean in self._signal_blocked_details:
             return False, str(self._signal_blocked_details[clean].get("reason") or "signal_requirement_not_met")
         cached = self._program_eligibility_cache.get(clean)
@@ -4768,6 +4841,9 @@ class Autonomous24x7Hunter:
             "violation_cooldown_sec": self.config.effective_violation_cooldown_sec,
             "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
             "eager_drafts": bool(self.config.eager_drafts),
+            "max_total_local_drafts": int(self.config.max_total_local_drafts),
+            "active_local_drafts_count": self._count_active_local_drafts(),
+            "email_rule_sync_interval_sec": float(self.config.email_rule_sync_interval_sec),
             "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
             "enable_auto_triage": bool(self.config.enable_auto_triage),
             "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),
@@ -5548,6 +5624,8 @@ class Autonomous24x7Hunter:
         if str(self.config.scan_profile or "hackerone").strip().lower() != "hackerone":
             return True, ""
         clean = _normalize_program_handle(program_handle)
+        if self._get_active_testing_freeze(clean) is not None:
+            return False, "program_testing_freeze_active"
         prog_ctx = self._get_program_flag_context(clean) if clean else {}
         try:
             from engine.asset_scope_gate import AssetScopeGate
@@ -5656,6 +5734,7 @@ class Autonomous24x7Hunter:
                 description=str(f.get("description") or "")[:600],
                 repo_path=repo_path or None,
                 search_repos=search_repos or (),
+                reports_dir=self._reports_root_dir(),
             )
             if tr_obj.is_rejected:
                 return f"auto_triage:{tr_obj.reason_code}", tr_obj
@@ -5669,6 +5748,7 @@ class Autonomous24x7Hunter:
                     f,
                     program_meta=prog_ctx,
                     policy_text=str(prog_ctx.get("policy_text") or self.config.policy_text_override or ""),
+                    reports_dir=self._reports_root_dir(),
                 )
                 if isinstance(scope_eval, dict) and scope_eval.get("is_eligible") is False:
                     return f"scope_gate:{scope_eval.get('verdict', 'out_of_scope')}", tr_obj
@@ -5858,12 +5938,22 @@ class Autonomous24x7Hunter:
                 )
 
             remaining_slots = max(0, int(self.config.effective_local_draft_cap) - len(staged_map))
+            if int(self.config.max_total_local_drafts or 0) > 0:
+                global_rem = max(0, int(self.config.max_total_local_drafts) - self._count_active_local_drafts())
+                if global_rem <= 0:
+                    return []
+                remaining_slots = min(remaining_slots, global_rem)
             if remaining_slots <= 0:
                 # Never allow earlier UNRESOLVED static drafts to starve a newly discovered PROVEN_RUNTIME exploit!
                 batch_items = [tup for tup in batch_items if _is_runtime_proven(tup[0])]
                 if not batch_items:
                     return []
                 eff_max_reports = max(1, int(self.config.effective_local_draft_cap))
+                if int(self.config.max_total_local_drafts or 0) > 0:
+                    global_rem = max(0, int(self.config.max_total_local_drafts) - self._count_active_local_drafts())
+                    if global_rem <= 0:
+                        return []
+                    eff_max_reports = min(eff_max_reports, global_rem)
             else:
                 eff_max_reports = remaining_slots
 
@@ -6706,12 +6796,29 @@ class Autonomous24x7Hunter:
                     )
                     if pre_rl_res is not None:
                         rl_res = pre_rl_res
+                        self._last_email_rule_sync_epoch = float(self._clock())
+                        self._last_rl_sync_result = dict(rl_res) if isinstance(rl_res, dict) else None
                     else:
-                        rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
-                        extra_rl_rec = self._apply_rl_signal_recovery(rl_res, cycle_no=cycle_no)
-                        if extra_rl_rec:
-                            rl_recovered = list(dict.fromkeys([*rl_recovered, *extra_rl_rec]))
-                            outcome.signal_recovery_reprobed_programs = list(rl_recovered)
+                        sync_interval = float(self.config.email_rule_sync_interval_sec or 0.0)
+                        now_rl = float(self._clock())
+                        should_run_email_sync = (
+                            sync_interval <= 0.0
+                            or self._last_email_rule_sync_epoch is None
+                            or self._last_rl_sync_result is None
+                            or (now_rl - self._last_email_rule_sync_epoch) >= sync_interval
+                        )
+                        if should_run_email_sync:
+                            rl_res = self._rl_sync_fn(reports_dir=reports_root, dry_run=False)
+                            self._last_email_rule_sync_epoch = now_rl
+                            self._last_rl_sync_result = dict(rl_res) if isinstance(rl_res, dict) else None
+                            extra_rl_rec = self._apply_rl_signal_recovery(rl_res, cycle_no=cycle_no)
+                            if extra_rl_rec:
+                                rl_recovered = list(dict.fromkeys([*rl_recovered, *extra_rl_rec]))
+                                outcome.signal_recovery_reprobed_programs = list(rl_recovered)
+                        else:
+                            rl_res = dict(self._last_rl_sync_result or {})
+                            rl_res["cached_from_status"] = str(rl_res.get("status") or "ok")
+                            rl_res["status"] = "cached_within_email_sync_interval"
                     rl_priors = rl_res.get("priors") if isinstance(rl_res, dict) else None
                     outcome.rl_sync_status = str((rl_res or {}).get("status") or "unknown")
 
@@ -8208,6 +8315,20 @@ class Autonomous24x7Hunter:
 
         try:
             while not self._stop_event.is_set():
+                if (
+                    int(self.config.max_total_local_drafts or 0) > 0
+                    and self._count_active_local_drafts() >= int(self.config.max_total_local_drafts)
+                ):
+                    stop_reason = "reached_max_total_local_drafts"
+                    self._emit_progress(
+                        "DRAFT_CAP_REACHED",
+                        (
+                            f"Reached max_total_local_drafts={self.config.max_total_local_drafts} "
+                            f"(active_local_drafts={self._count_active_local_drafts()}); exiting cleanly."
+                        ),
+                        cycle=self._cycle_counter,
+                    )
+                    break
                 res = self.run_once()
                 cycles_this_run += 1
                 cycle_results.append(res)
@@ -8344,12 +8465,31 @@ class Autonomous24x7Hunter:
                             cycle=int(res.get("cycle_number") or cycles_this_run),
                         )
 
+                if (
+                    int(self.config.max_total_local_drafts or 0) > 0
+                    and self._count_active_local_drafts() >= int(self.config.max_total_local_drafts)
+                ):
+                    stop_reason = "reached_max_total_local_drafts"
+                    self._emit_progress(
+                        "DRAFT_CAP_REACHED",
+                        (
+                            f"Reached max_total_local_drafts={self.config.max_total_local_drafts} "
+                            f"(active_local_drafts={self._count_active_local_drafts()}); stopping cleanly."
+                        ),
+                        cycle=int(res.get("cycle_number") or cycles_this_run),
+                    )
+                    break
                 if self.config.max_cycles > 0 and cycles_this_run >= self.config.max_cycles:
                     stop_reason = "completed_max_cycles"
                     break
                 if self._stop_event.is_set():
                     stop_reason = "stopped"
                     break
+                if sleep_sec > 0.0 and float(self.config.email_rule_sync_interval_sec or 0.0) > 0.0:
+                    last_ep = self._last_email_rule_sync_epoch
+                    if last_ep is not None:
+                        rem_sync = max(1.0, (last_ep + float(self.config.email_rule_sync_interval_sec)) - float(self._clock()))
+                        sleep_sec = min(sleep_sec, rem_sync)
                 if sleep_sec > 0.0:
                     cont_cur = res.get("continuation_decision") if isinstance(res.get("continuation_decision"), dict) else {}
                     self._emit_progress(
@@ -8445,6 +8585,9 @@ class Autonomous24x7Hunter:
             "memory": mem,
             "heartbeat_interval_sec": float(self.config.heartbeat_interval_sec),
             "eager_drafts": bool(self.config.eager_drafts),
+            "max_total_local_drafts": int(self.config.max_total_local_drafts),
+            "active_local_drafts_count": self._count_active_local_drafts(),
+            "email_rule_sync_interval_sec": float(self.config.email_rule_sync_interval_sec),
             "stage_unresolved_local_drafts": bool(self.config.stage_unresolved_local_drafts),
             "enable_auto_triage": bool(self.config.enable_auto_triage),
             "archive_triaged_fp_drafts": bool(self.config.archive_triaged_fp_drafts),

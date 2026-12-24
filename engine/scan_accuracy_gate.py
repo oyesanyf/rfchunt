@@ -76,6 +76,7 @@ from engine.parser_sink_gate import (
     ParserSinkVerdict,
     ParserSpecVsSinkGate,
     VERDICT_DOWNSTREAM_MITIGATED,
+    VERDICT_HELPER_STRING_NO_SINK,
     VERDICT_NO_CAPABILITY_DELTA,
     VERDICT_NOT_APPLICABLE,
     VERDICT_SPEC_NO_SINK,
@@ -332,11 +333,23 @@ class ScanAccuracyGate:
         )
         scope_verdict_code = str(scope_eval.get("verdict") or "QUALIFIED_SCOPE")
         dos_filtered = not bool(scope_eval.get("is_eligible", True))
+        testing_freeze_blocked = scope_verdict_code == "BLOCKED_PROGRAM_TESTING_FREEZE"
+        deprecated_sdk_blocked = scope_verdict_code == "OUT_OF_SCOPE_DEPRECATED_SDK"
+        unchained_redirect_blocked = scope_verdict_code == "OUT_OF_SCOPE_UNCHAINED_OPEN_REDIRECT"
         bundled_gem_blocked = scope_verdict_code == "OUT_OF_SCOPE_BUNDLED_GEM"
         oss_dev_blocked = scope_verdict_code == "OUT_OF_SCOPE_OSS_DEV_FRAMEWORK"
         trusted_datastore_blocked = scope_verdict_code == "OUT_OF_SCOPE_TRUSTED_DATASTORE"
         kernel_mitigated_blocked = scope_verdict_code == "OUT_OF_SCOPE_KERNEL_MITIGATED"
-        if bundled_gem_blocked:
+        if testing_freeze_blocked:
+            flags.append("scope:program_testing_freeze_active")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif deprecated_sdk_blocked:
+            flags.append("scope:deprecated_sdk")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif unchained_redirect_blocked:
+            flags.append("scope:unchained_open_redirect")
+            rationale_bits.append(str(scope_eval.get("rationale") or ""))
+        elif bundled_gem_blocked:
             matched_gem = str(scope_eval.get("matched_gem") or "unknown")
             flags.append(f"scope:bundled_gem_out_of_scope:{matched_gem}")
             item["upstream_advisory_url"] = str(scope_eval.get("upstream_advisory_url") or "")
@@ -423,7 +436,7 @@ class ScanAccuracyGate:
                     if po_status in REFUTING_ORACLE_STATUSES:
                         flags.append(f"proof_oracle:{po_status.lower()}")
                 rationale_bits.append(ps_v.rationale)
-            elif ps_v.verdict in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA):
+            elif ps_v.verdict in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA, VERDICT_HELPER_STRING_NO_SINK):
                 parser_hardening_blocked = True
                 rationale_bits.append(ps_v.rationale)
 
@@ -509,6 +522,9 @@ class ScanAccuracyGate:
         if ep_status == EpistemicStatus.REFUTED.value or po_status in REFUTING_ORACLE_STATUSES:
             tier = TIER_REFUTED_INACCURATE
             rec_action = "github_hardening_pr" if po_status == STATUS_NON_INTERFERING else "refuted_do_not_escalate"
+        elif testing_freeze_blocked:
+            tier = TIER_HARDENING_OR_NON_BOUNDARY
+            rec_action = "hold_testing_freeze"
         elif bundled_gem_blocked or (asset_verdict is not None and asset_verdict.verdict == "ASSET_BUNDLED_GEM_OUT_OF_SCOPE"):
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "upstream_github_security_advisory"
@@ -644,7 +660,7 @@ class ScanAccuracyGate:
             t = str(enriched.get("accuracy_tier") or TIER_ACTIONABLE_NEEDS_RUNTIME_PROOF)
             tier_counts[t] = tier_counts.get(t, 0) + 1
             ps_code = str((enriched.get("parser_sink_verdict") or {}).get("verdict") or "")
-            if ps_code in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA):
+            if ps_code in (VERDICT_SPEC_NO_SINK, VERDICT_NO_CAPABILITY_DELTA, VERDICT_HELPER_STRING_NO_SINK):
                 parser_spec_hardening_cnt += 1
 
         total = len(evaluated)

@@ -1598,6 +1598,7 @@ def check_hackerone_signal_exclusions(
     *,
     policy_rules: Optional["HackerOnePolicyRules"] = None,
     epistemic_status: str = "",
+    reports_dir: Union[str, Path] = "reports",
 ) -> Optional[str]:
     """
     HackerOne Signal & Safe Harbor Quality Filter:
@@ -1647,14 +1648,51 @@ def check_hackerone_signal_exclusions(
                 safe_tok = re.sub(r"[^a-z0-9]+", "_", tok).strip("_")[:40]
                 return f"rejected_h1_program_policy_excluded_{safe_tok}"
 
-    # 4. Program-specific asset scope exclusions learned from HackerOne triage outcomes:
+    # 4. Program-specific asset scope & email-calibrated exclusions learned from HackerOne triage outcomes:
+    #    - Active testing freezes (Manulife Year-End Testing Freeze)
+    #    - Deprecated / abandoned SDKs (Shopify #4337770 deprecated Shopify PHP SDK)
+    #    - Unchained open redirects (Shopify #4337770 Ineligible Issues policy)
+    #    - Pure URL/string-constructor helpers without deployed HTTP sink (Shopify #4337770)
     #    - Ruby bundled gems (HackerOne #4243840 net-smtp -> upstream GitHub security advisory)
     #    - Open-source dev frameworks without prod infra impact (ServiceNow #4244478)
     from engine.asset_scope_gate import AssetScopeGate
+    from engine.parser_sink_gate import ParserSpecVsSinkGate, VERDICT_HELPER_STRING_NO_SINK
 
     prog_meta = {
         "handle": (policy_rules.program_handle if policy_rules else "") or str(finding.get("program_handle") or ""),
     }
+    freeze_hit = AssetScopeGate.check_testing_freeze_exclusion(
+        finding,
+        prog_meta,
+        reports_dir=reports_dir,
+    )
+    if freeze_hit is not None:
+        return "rejected_h1_program_testing_freeze_active"
+
+    discovered_rules = None
+    try:
+        from engine.gmail_h1_rl_ingester import load_discovered_h1_email_rules
+
+        discovered_rules = load_discovered_h1_email_rules(reports_dir=reports_dir)
+    except Exception:
+        discovered_rules = None
+
+    dep_sdk_hit = AssetScopeGate.check_deprecated_sdk_exclusion(
+        finding,
+        prog_meta,
+        discovered_rules=discovered_rules,
+    )
+    if dep_sdk_hit is not None:
+        return "rejected_h1_deprecated_sdk_or_asset"
+
+    redir_hit = AssetScopeGate.check_unchained_open_redirect_exclusion(finding, prog_meta)
+    if redir_hit is not None:
+        return "rejected_h1_non_qualifying_open_redirect_unchained"
+
+    ps_helper = ParserSpecVsSinkGate.evaluate(finding, prog_meta)
+    if ps_helper.verdict == VERDICT_HELPER_STRING_NO_SINK:
+        return "rejected_h1_helper_returns_string_no_deployed_sink"
+
     bundled_hit = AssetScopeGate.check_bundled_gem_exclusion(finding, prog_meta)
     if bundled_hit is not None:
         gem_slug = re.sub(r"[^a-z0-9]+", "_", str(bundled_hit.get("matched_gem") or "gem")).strip("_")
@@ -1978,6 +2016,7 @@ def evaluate_hackerone_submission_violations(
     rl_priors: Optional[Dict[str, Any]] = None,
     require_runtime_poc: bool = True,
     evidence_tier: Optional[int] = None,
+    reports_dir: Union[str, Path] = "reports",
 ) -> HackerOneSubmissionGateResult:
     """
     Fail-closed, zero-violation pre-submission compliance gate for HackerOne reports.
@@ -2196,6 +2235,7 @@ def evaluate_hackerone_submission_violations(
         "description": draft.vulnerability_information[:1000],
         "cwe": draft.weakness_cwe,
         "file_path": inferred_file_path,
+        "program_handle": draft.program_handle,
         "evidence_lane": draft.evidence_lane,
         "epistemic_status": draft.epistemic_status,
         "poe_level": draft.poe_level,
@@ -2204,8 +2244,15 @@ def evaluate_hackerone_submission_violations(
         synthetic_finding,
         policy_rules=policy_rules,
         epistemic_status=ep_norm,
+        reports_dir=reports_dir,
     )
-    if excl_reason:
+    if excl_reason == "rejected_h1_program_testing_freeze_active":
+        _add_v(
+            "program_testing_freeze_active",
+            "testing_freeze",
+            f"Program {draft.program_handle!r} is currently observing an active email-announced testing freeze.",
+        )
+    elif excl_reason:
         _add_v(
             "safe_harbor_or_signal_exclusion",
             "signal_protection",
@@ -2214,12 +2261,15 @@ def evaluate_hackerone_submission_violations(
     else:
         passed.append("safe_harbor_signal_clear")
 
-    # 12. RFC Parser-vs-Sink Gate
+    # 12. RFC Parser-vs-Sink & Helper-String-Only Gate
     ps_norm = str(parser_sink_verdict or "").strip().upper()
     if ps_norm in (
         "SPEC_DEVIATION_NO_DOWNSTREAM_SINK",
         "DOWNSTREAM_MITIGATED",
+        "DOWNSTREAM_SINK_MITIGATED_BY_LAYER",
         "NO_CAPABILITY_DELTA",
+        "NO_CAPABILITY_DELTA_BY_DESIGN",
+        "HELPER_RETURNS_STRING_NO_DEPLOYED_SINK",
     ):
         _add_v(
             "parser_spec_no_sink",
@@ -2240,13 +2290,28 @@ def evaluate_hackerone_submission_violations(
         passed.append("roe_disclosure_ok")
 
     rl_violation_hit = ""
-    if handle_low == "ruby" and _RL_BLOCKER_BUNDLED_GEM_RX.search(combined_text):
+    if isinstance(rl_priors, dict):
+        try:
+            from engine.gmail_h1_rl_ingester import is_program_in_testing_freeze
+
+            disc_rules = rl_priors.get("discovered_rules") if isinstance(rl_priors.get("discovered_rules"), dict) else None
+            if disc_rules is None and isinstance(rl_priors.get("testing_freezes"), list):
+                disc_rules = {"testing_freezes": rl_priors.get("testing_freezes")}
+            active_frz = is_program_in_testing_freeze(handle_low, discovered_rules=disc_rules) if disc_rules else None
+            if active_frz is not None:
+                rl_violation_hit = (
+                    f"program_testing_freeze_active ({handle_low}: "
+                    f"{active_frz.get('freeze_start_utc') or '?'}..{active_frz.get('freeze_end_utc') or '?'})"
+                )
+        except Exception:
+            pass
+    if not rl_violation_hit and handle_low == "ruby" and _RL_BLOCKER_BUNDLED_GEM_RX.search(combined_text):
         rl_violation_hit = "bundled_gem_out_of_scope (Ruby program excludes bundled/default gems)"
-    elif _RL_BLOCKER_TRUSTED_DATASTORE_RX.search(combined_text):
+    elif not rl_violation_hit and _RL_BLOCKER_TRUSTED_DATASTORE_RX.search(combined_text):
         rl_violation_hit = "trusted_backend_datastore_not_boundary"
-    elif _RL_BLOCKER_LOCALHOST_OSS_RX.search(combined_text) and not has_runtime_proof:
+    elif not rl_violation_hit and _RL_BLOCKER_LOCALHOST_OSS_RX.search(combined_text) and not has_runtime_proof:
         rl_violation_hit = "open_source_repo_not_prod_infra (localhost/local-only without remote boundary)"
-    elif isinstance(rl_priors, dict):
+    elif not rl_violation_hit and isinstance(rl_priors, dict):
         blocked_progs = {
             str(p).strip().lower()
             for p in (rl_priors.get("blocked_programs") or rl_priors.get("high_rejection_programs") or ())

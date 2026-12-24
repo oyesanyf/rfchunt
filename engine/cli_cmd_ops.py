@@ -2083,6 +2083,7 @@ def cmd_art_cli(args) -> bool:
         GmailHackerOneRLFeedbackEngine,
         get_available_email_rl_backends,
         load_live_gmail_rl_priors,
+        run_hourly_h1_email_rule_sync_loop,
     )
     from engine.openpipe_art_bridge import (
         DAPOGrpoConfig,
@@ -2140,7 +2141,25 @@ def cmd_art_cli(args) -> bool:
             art_out["dataset_inspection"] = inspect_art_jsonl(explicit_path)
 
     if getattr(args, "art_sync_gmail", False):
-        if is_dry_run:
+        hourly_mode = bool(getattr(args, "art_sync_hourly", False))
+        if hourly_mode:
+            raw_iv = getattr(args, "art_sync_interval_sec", 3600.0)
+            sync_iv = 3600.0 if raw_iv is None else max(0.0, float(raw_iv))
+            raw_iters = getattr(args, "art_sync_max_iterations", 0)
+            sync_iters = 0 if raw_iters is None else max(0, int(raw_iters))
+            art_out["gmail_h1_rl_sync"] = run_hourly_h1_email_rule_sync_loop(
+                reports_dir=out_dir,
+                interval_sec=sync_iv,
+                query=str(getattr(args, "art_gmail_query", "from:hackerone.com") or "from:hackerone.com"),
+                max_messages=int(getattr(args, "art_gmail_max", 30) or 30),
+                mail_source=str(getattr(args, "art_mail_source", "auto") or "auto"),
+                mail_path=getattr(args, "art_mail_path", None),
+                token_file=getattr(args, "art_gmail_token_file", None),
+                standalone=bool(getattr(args, "standalone_mode", False)) or None,
+                max_iterations=sync_iters,
+                dry_run=is_dry_run,
+            )
+        elif is_dry_run:
             art_out["gmail_h1_rl_sync"] = {
                 "status": "dry_run_skipped",
                 "mail_source": str(getattr(args, "art_mail_source", "auto") or "auto"),
@@ -2840,6 +2859,8 @@ def cmd_hunt_24x7(args: Any, *, return_dict_only: bool = False) -> Dict[str, Any
         min_severity=str(getattr(args, "hackerone_min_severity", "high") or "high"),
         max_reports_per_cycle=int(getattr(args, "hackerone_max_reports", 3) or 3),
         max_local_drafts_per_cycle=int(getattr(args, "max_local_drafts", 50) or 50),
+        max_total_local_drafts=max(0, int(getattr(args, "max_total_local_drafts", 0) or 0)),
+        email_rule_sync_interval_sec=max(0.0, float(getattr(args, "email_rule_sync_interval_sec", 0.0) or 0.0)),
         use_api=bool(getattr(args, "hackerone_api", False)),
         use_browser=bool(getattr(args, "hackerone_browser", False)),
         include_ai_disclosure=bool(getattr(args, "hackerone_ai_disclosure", False)),

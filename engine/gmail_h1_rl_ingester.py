@@ -28,8 +28,9 @@ marks read, or deletes any message):
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import email
 from email import policy as email_policy
 import email.utils
@@ -37,6 +38,7 @@ import hashlib
 import html
 import http.server
 import imaplib
+import inspect
 import json
 import mailbox
 import math
@@ -252,6 +254,112 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "helper_returns_string_no_sink",
+        re.compile(
+            r"(?:only\s+constructs?\s+a\s+(?:url\s+)?string|"
+            r"does\s+not\s+issue\s+a\s+redirect|"
+            r"control\s+over\s+the\s+returned\s+value|"
+            r"does\s+not\s+show\s+a\s+deployed|"
+            r"reaching\s+an\s+http\s+response\s+header|"
+            r"offline\s+(?:php|python|node|js|ruby|unit)\s+tests?|"
+            r"helper\s+(?:only\s+)?returns?\s+(?:a\s+)?(?:url\s+)?string)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "unchained_open_redirect_ineligible",
+        re.compile(
+            r"(?:unchained\s+open\s+redirects?|"
+            r"redirected\s+to\s+an\s+arbitrary\s+url[^.\n]{0,80}ineligible|"
+            r"unless\s+it\s+is\s+chained\s+with\s+another\s+vulnerability|"
+            r"open\s+redirects?\s+(?:are|is)\s+(?:not\s+eligible|ineligible|out\s+of\s+scope))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stale_checkout_already_fixed_upstream",
+        re.compile(
+            r"(?:already\s+fixed\s+and\s+the\s+fix\s+should\s+be\s+present\s+in\s+(?:the\s+)?public\s+code|"
+            r"testing\s+against\s+the\s+latest\s+(?:code|version)|"
+            r"ensure\s+you\s+(?:are\s+using\s+and\s+)?test(?:ing)?\s+against\s+the\s+latest|"
+            r"already\s+(?:fixed|patched)\s+in\s+(?:the\s+)?(?:public\s+code|trunk|main|master|upstream))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "hardcoded_constant_no_untrusted_taint",
+        re.compile(
+            r"(?:not\s+derived\s+from\s+caller[- ]supplied\s+data|"
+            r"(?:fixed|hardcoded)\s+constant(?:\s+version)?\s+(?:string|shipped\s+with)|"
+            r"no\s+path\s+by\s+which\s+untrusted\s+input\s+reaches|"
+            r"no\s+untrusted\s+input\s+at\s+this\s+location|"
+            r"rather\s+than\s+untrusted\s+input|"
+            r"theoretical\s+scanner\s+findings?\s+without\s+a\s+working\s+proof\s+of\s+concept)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "program_testing_freeze_active",
+        re.compile(
+            r"(?:observing\s+a\s+testing\s+freeze|"
+            r"all\s+testing\s+against\s+in[- ]scope\s+assets\s+must\s+be\s+paused|"
+            r"activity\s+performed\s+during\s+the\s+freeze\s+will\s+be\s+closed\s+as\s+not\s+applicable|"
+            r"year[- ]end\s+testing\s+freeze)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_TZ_OFFSETS_HOURS: Dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "EST": -5,
+    "EDT": -4,
+    "CST": -6,
+    "CDT": -5,
+    "MST": -7,
+    "MDT": -6,
+    "PST": -8,
+    "PDT": -7,
+    "CET": 1,
+    "CEST": 2,
+}
+
+_FREEZE_WINDOW_RX = re.compile(
+    r"testing\s+freeze\s+(?:from|beginning|starting|effective)\s+(?P<start>[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s+[A-Z]{2,4})?)?)"
+    r"\s+(?:through|to|until|-|–|—)\s+"
+    r"(?P<end>[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s+[A-Z]{2,4})?)?)",
+    re.IGNORECASE,
+)
+_H1_PROGRAM_PROFILE_URL_RX = re.compile(
+    r"https://hackerone\.com/(?P<handle>[a-zA-Z0-9][a-zA-Z0-9._-]{1,63})(?:[)\s/?#]|$)",
+    re.IGNORECASE,
+)
+_NON_PROGRAM_PROFILE_SEGMENTS = frozenset(
+    {
+        "bugs",
+        "reports",
+        "invitations",
+        "settings",
+        "opportunities",
+        "policies",
+        "privacy",
+        "terms",
+        "hacktivity",
+        "directory",
+        "users",
+        "wearehackerone",
+    }
+)
+_ROE_HEADER_NOTICE_RX = re.compile(
+    r"\b(X-(?:HackerOne(?:-[A-Za-z0-9-]+)?|Bug-?Bounty(?:-[A-Za-z0-9-]+)?|Researcher(?:-[A-Za-z0-9-]+)?))\s*:\s*([^\s.,;)`\"']+)",
+    re.IGNORECASE,
+)
+_DEPRECATED_SDK_COMPONENT_RX = re.compile(
+    r"(?:`(?P<code_sym>[A-Za-z0-9_\\/:.-]{4,80})`|"
+    r"deprecated\s+(?P<sdk_name>[A-Za-z0-9._ -]{3,60}?\b(?:SDK|library|package|gem|plugin|client|module)\b))",
+    re.IGNORECASE,
 )
 
 
@@ -475,6 +583,234 @@ def parse_h1_private_invitation(msg: Dict[str, Any]) -> Optional[HackerOnePrivat
 
 
 @dataclass
+class HackerOneTestingFreezeNotice:
+    """Normalized read-only HackerOne program testing-freeze window."""
+
+    message_id: str
+    program_handle: str
+    program_name: str
+    freeze_start_utc: str
+    freeze_end_utc: str
+    received_at: str
+    internal_date_ms: int
+    summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class HackerOneRoeEmailOverride:
+    """Normalized read-only program Rules of Engagement reminder parsed from HackerOne mail."""
+
+    message_id: str
+    program_handle: str
+    required_headers: List[str] = field(default_factory=list)
+    requires_wearehackerone_email: bool = False
+    no_third_party_vendors: bool = False
+    stop_at_security_boundary: bool = False
+    received_at: str = ""
+    internal_date_ms: int = 0
+    summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _parse_h1_datetime_utc(raw_str: str) -> Optional[datetime]:
+    """Parses HackerOne email date/time strings (including EST/EDT/PST/UTC) into UTC `datetime`."""
+    s = re.sub(r"\s+", " ", str(raw_str or "").strip()).rstrip(".")
+    if not s:
+        return None
+    norm_iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt_iso = datetime.fromisoformat(norm_iso)
+        return dt_iso.replace(tzinfo=timezone.utc) if dt_iso.tzinfo is None else dt_iso.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
+    tz_offset_hrs = 0
+    m_tz = re.search(r"\b([A-Z]{2,4})$", s)
+    if m_tz and m_tz.group(1).upper() in _TZ_OFFSETS_HOURS:
+        tz_offset_hrs = _TZ_OFFSETS_HOURS[m_tz.group(1).upper()]
+        s = s[: m_tz.start()].strip()
+
+    s = re.sub(r"(\d)(AM|PM)\b", r"\1 \2", s, flags=re.IGNORECASE)
+    for fmt in (
+        "%b %d, %Y %I:%M %p",
+        "%B %d, %Y %I:%M %p",
+        "%b %d %Y %I:%M %p",
+        "%B %d %Y %I:%M %p",
+        "%b %d, %Y %H:%M",
+        "%B %d, %Y %H:%M",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+    ):
+        try:
+            naive = datetime.strptime(s, fmt)
+            tz = timezone(timedelta(hours=tz_offset_hrs))
+            return naive.replace(tzinfo=tz).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_program_handle_from_h1_message(subject: str, body: str) -> Tuple[str, str]:
+    """Extracts `(program_handle, program_name)` from a verified `@hackerone.com` message."""
+    m_subj = _PROGRAM_SUBJECT_RX.search(subject)
+    if m_subj:
+        lbl = m_subj.group(1).strip()
+        if lbl.lower() not in ("hackerone", "hacker journey"):
+            return re.sub(r"[^a-z0-9._-]+", "_", lbl.lower()).strip("_"), lbl
+    for m_url in _H1_PROGRAM_PROFILE_URL_RX.finditer(body):
+        cand = (m_url.group("handle") or "").strip().lower()
+        if cand and cand not in _NON_PROGRAM_PROFILE_SEGMENTS:
+            return cand, cand
+    m_lead = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]{1,48})\s+(?:Year-End|Holiday|Testing\s+Freeze|has\s+a\s+message)", subject, re.IGNORECASE)
+    if m_lead:
+        name = m_lead.group(1).strip()
+        return re.sub(r"[^a-z0-9._-]+", "_", name.lower()).strip("_"), name
+    return "", ""
+
+
+def _extract_deprecated_component_tokens(text: str) -> List[str]:
+    """Extracts normalized deprecated SDK/component identifiers from a triage email."""
+    out: List[str] = []
+    seen: set[str] = set()
+    low = str(text or "").lower()
+    if not any(tok in low for tok in ("deprecated", "archived", "unmaintained", "end of life", "retired", "no longer part of")):
+        return out
+    for m in _DEPRECATED_SDK_COMPONENT_RX.finditer(text or ""):
+        raw = (m.group("code_sym") or m.group("sdk_name") or "").strip().rstrip(".,;:")
+        if not raw or len(raw) < 4:
+            continue
+        if raw.lower() in ("informative", "duplicate", "not applicable", "resolved", "triaged"):
+            continue
+        key = raw.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(raw[:96])
+    return out[:8]
+
+
+def parse_h1_testing_freeze_notice(msg: Dict[str, Any]) -> Optional[HackerOneTestingFreezeNotice]:
+    """
+    Deterministically parses a HackerOne program testing-freeze announcement
+    (e.g., Manulife Year-End Testing Freeze) from a read-only `@hackerone.com` message.
+    """
+    if not isinstance(msg, dict):
+        return None
+    msg_id = str(msg.get("id") or "").strip()
+    snippet = str(msg.get("snippet") or "").strip()
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    headers = _extract_headers_map(payload)
+    sender = headers.get("from") or str(msg.get("from") or "")
+    subject = headers.get("subject") or str(msg.get("subject") or "")
+    date_hdr = headers.get("date") or str(msg.get("date") or "")
+    body = _extract_body_from_payload(payload) or str(msg.get("body") or "") or snippet
+
+    if not re.search(r"@(?:[a-z0-9-]+\.)*hackerone\.com\b", sender.lower()):
+        return None
+
+    combined = f"{subject}\n{snippet}\n{body}"
+    low = combined.lower()
+    if "testing freeze" not in low and "all testing against in-scope assets must be paused" not in low:
+        return None
+
+    handle, prog_name = _extract_program_handle_from_h1_message(subject, combined)
+    if not handle:
+        return None
+
+    start_iso = ""
+    end_iso = ""
+    m_win = _FREEZE_WINDOW_RX.search(combined)
+    if m_win:
+        dt_start = _parse_h1_datetime_utc(m_win.group("start"))
+        dt_end = _parse_h1_datetime_utc(m_win.group("end"))
+        if dt_start is not None:
+            start_iso = dt_start.isoformat()
+        if dt_end is not None:
+            end_iso = dt_end.isoformat()
+
+    try:
+        internal_ms = int(msg.get("internalDate") or 0)
+    except (TypeError, ValueError):
+        internal_ms = 0
+
+    clean_summary, _ = _scrub_with_redactx_presidio_gliner(subject[:180], enable_ml=False)
+    return HackerOneTestingFreezeNotice(
+        message_id=msg_id or hashlib.sha256(f"freeze:{handle}:{start_iso}:{end_iso}".encode("utf-8")).hexdigest()[:12],
+        program_handle=handle,
+        program_name=prog_name or handle,
+        freeze_start_utc=start_iso,
+        freeze_end_utc=end_iso,
+        received_at=date_hdr[:96],
+        internal_date_ms=internal_ms,
+        summary=clean_summary[:180],
+    )
+
+
+def parse_h1_roe_email_notice(msg: Dict[str, Any]) -> Optional[HackerOneRoeEmailOverride]:
+    """
+    Deterministically extracts program RoE/attribution reminders from verified `@hackerone.com`
+    broadcast messages (e.g. Anthropic Holiday Reminder requiring `X-HackerOne-Handle`).
+    """
+    if not isinstance(msg, dict):
+        return None
+    msg_id = str(msg.get("id") or "").strip()
+    snippet = str(msg.get("snippet") or "").strip()
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    headers = _extract_headers_map(payload)
+    sender = headers.get("from") or str(msg.get("from") or "")
+    subject = headers.get("subject") or str(msg.get("subject") or "")
+    date_hdr = headers.get("date") or str(msg.get("date") or "")
+    body = _extract_body_from_payload(payload) or str(msg.get("body") or "") or snippet
+
+    if not re.search(r"@(?:[a-z0-9-]+\.)*hackerone\.com\b", sender.lower()):
+        return None
+
+    combined = f"{subject}\n{snippet}\n{body}"
+    low = combined.lower()
+    req_hdrs: List[str] = []
+    seen_hdrs: set[str] = set()
+    for m_h in _ROE_HEADER_NOTICE_RX.finditer(combined):
+        h_name = m_h.group(1).strip()
+        if h_name.lower() not in seen_hdrs:
+            seen_hdrs.add(h_name.lower())
+            req_hdrs.append(h_name)
+
+    req_weare = "@wearehackerone" in low
+    no_3p = bool(re.search(r"do\s+not\s+test\s+our\s+vendors|3rd\s+parties|third[- ]party", low))
+    stop_boundary = bool(re.search(r"once\s+you\s+get\s+past\s+a\s+security\s+boundary,\s+stop", low))
+    if not (req_hdrs or req_weare or (no_3p and stop_boundary)):
+        return None
+
+    handle, _ = _extract_program_handle_from_h1_message(subject, combined)
+    if not handle:
+        return None
+
+    try:
+        internal_ms = int(msg.get("internalDate") or 0)
+    except (TypeError, ValueError):
+        internal_ms = 0
+
+    clean_summary, _ = _scrub_with_redactx_presidio_gliner(subject[:180], enable_ml=False)
+    return HackerOneRoeEmailOverride(
+        message_id=msg_id or hashlib.sha256(f"roe:{handle}:{','.join(req_hdrs)}".encode("utf-8")).hexdigest()[:12],
+        program_handle=handle,
+        required_headers=req_hdrs,
+        requires_wearehackerone_email=req_weare,
+        no_third_party_vendors=no_3p,
+        stop_at_security_boundary=stop_boundary,
+        received_at=date_hdr[:96],
+        internal_date_ms=internal_ms,
+        summary=clean_summary[:180],
+    )
+
+
+@dataclass
 class HackerOneEmailFeedbackEvent:
     """Normalized, secret-scrubbed HackerOne email feedback event for dynamic RL."""
 
@@ -492,6 +828,7 @@ class HackerOneEmailFeedbackEvent:
     failure_tags: List[str] = field(default_factory=list)
     scrubbed_excerpt: str = ""
     recommended_action: str = "calibrate"
+    deprecated_components: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -587,6 +924,16 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
 
     if outcome in ("bounty_awarded", "resolved", "triaged"):
         rec_action = "reinforce_positive_archetype"
+    elif "program_testing_freeze_active" in failure_tags:
+        rec_action = "enforce_program_testing_freeze_gate"
+    elif "unchained_open_redirect_ineligible" in failure_tags:
+        rec_action = "enforce_unchained_open_redirect_gate"
+    elif "helper_returns_string_no_sink" in failure_tags:
+        rec_action = "enforce_helper_string_deployed_sink_gate"
+    elif "stale_checkout_already_fixed_upstream" in failure_tags:
+        rec_action = "enforce_latest_upstream_git_pull_gate"
+    elif "hardcoded_constant_no_untrusted_taint" in failure_tags:
+        rec_action = "enforce_untrusted_taint_and_poc_gate"
     elif "bundled_gem_out_of_scope" in failure_tags:
         rec_action = "enforce_bundled_gem_scope_gate"
     elif "open_source_repo_not_prod_infra" in failure_tags:
@@ -614,6 +961,11 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
     else:
         rec_action = "log_context"
 
+    deprecated_components = (
+        _extract_deprecated_component_tokens(f"{subject}\n{body}")
+        if "deprecated_or_out_of_scope" in failure_tags
+        else []
+    )
     clean_subject, _subj_proof = _scrub_with_redactx_presidio_gliner(subject, enable_ml=False)
     clean_subject = clean_subject[:240]
     # NDA Hard Guardrail: never persist full raw email body; keep only ZK-scrubbed 160-char local status note
@@ -635,6 +987,7 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
         failure_tags=failure_tags,
         scrubbed_excerpt=clean_excerpt,
         recommended_action=rec_action,
+        deprecated_components=deprecated_components,
     )
 
 
@@ -674,11 +1027,13 @@ def fetch_hackerone_emails_via_gmail_cli(
     query: str = "from:hackerone.com",
     max_messages: int = 30,
     timeout_sec: Optional[float] = None,
+    skip_message_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """
     Strictly READ-ONLY fetch of HackerOne notification emails via the connected `gmail` plugin CLI:
-      `gmail readonly read <query> --max <N> --json`
-    Falls back to `search` + `get`.
+      `gmail readonly search <query> --max <N> --json` + `gmail readonly get <id> --json`
+      (skipping any already-seen `skip_message_ids` so hourly sync stays fast).
+    Falls back to `gmail readonly read <query> --max <N> --json`.
     Never invokes any mutating subcommand (`send`, `trash`, `archive`, `mark-read`, etc.).
     """
     gmail_bin = find_gmail_cli_executable()
@@ -692,6 +1047,17 @@ def fetch_hackerone_emails_via_gmail_cli(
 
     from engine.host_containment import silent_subprocess_run
 
+    sub_env = dict(os.environ)
+    if not sub_env.get("AGY_ACCOUNT"):
+        configured_acct = (
+            os.environ.get("RFCHUNT_GMAIL_ACCOUNT")
+            or os.environ.get("GMAIL_ACCOUNT")
+            or ""
+        ).strip()
+        if configured_acct:
+            sub_env["AGY_ACCOUNT"] = configured_acct
+
+    skip_set = {str(mid).strip() for mid in (skip_message_ids or ()) if str(mid or "").strip()}
     total_budget: Optional[float] = max(5.0, float(timeout_sec)) if timeout_sec is not None else None
     deadline: Optional[float] = (time.monotonic() + total_budget) if total_budget is not None else None
 
@@ -703,6 +1069,7 @@ def fetch_hackerone_emails_via_gmail_cli(
             capture_output=True,
             text=True,
             timeout=total_budget,
+            env=sub_env,
             check=False,
         )
         if s_proc.returncode != 0:
@@ -710,38 +1077,77 @@ def fetch_hackerone_emails_via_gmail_cli(
             low_s = err_s.lower()
             if any(tok in low_s for tok in ("no credentials", "auth login", "not authenticated", "unauthorized", "invalid_grant")):
                 return [], f"Gmail plugin CLI exited {s_proc.returncode}: {err_s}"
-        if s_proc.returncode == 0 and s_proc.stdout.strip().startswith("["):
-            search_items = json.loads(s_proc.stdout)
-            if isinstance(search_items, list) and not search_items:
+        s_raw = (s_proc.stdout or "").strip()
+        if s_proc.returncode == 0 and (s_raw.startswith("[") or s_raw.startswith("{")):
+            parsed_search = json.loads(s_raw)
+            if isinstance(parsed_search, dict) and isinstance(parsed_search.get("messages"), list):
+                search_items = parsed_search["messages"]
+            elif isinstance(parsed_search, list):
+                search_items = parsed_search
+            else:
+                search_items = []
+            if not search_items:
                 return [], None
-            if isinstance(search_items, list) and search_items:
-                messages: List[Dict[str, Any]] = []
-                for item in search_items[:safe_max]:
-                    rem_t: Optional[float] = None
-                    if deadline is not None:
-                        rem_t = deadline - time.monotonic()
-                        if rem_t <= 1.0:
-                            break
-                    msg_id = item.get("id") if isinstance(item, dict) else None
-                    if not msg_id:
-                        continue
-                    get_argv = [gmail_bin, "readonly", "get", str(msg_id), "--json"]
+            unseen_ids: List[str] = []
+            for item in search_items[:safe_max]:
+                msg_id = item.get("id") if isinstance(item, dict) else None
+                if not msg_id:
+                    continue
+                msg_id_str = str(msg_id).strip()
+                if not msg_id_str or msg_id_str in skip_set or msg_id_str in unseen_ids:
+                    continue
+                unseen_ids.append(msg_id_str)
+            if not unseen_ids:
+                return [], None
+
+            def _fetch_one(mid: str) -> Optional[Dict[str, Any]]:
+                rem_t: Optional[float] = 25.0
+                if deadline is not None:
+                    rem_t = deadline - time.monotonic()
+                    if rem_t <= 1.0:
+                        return None
+                    rem_t = min(25.0, rem_t)
+                get_argv = [gmail_bin, "readonly", "get", mid, "--json"]
+                try:
                     g_proc = silent_subprocess_run(
                         get_argv,
                         capture_output=True,
                         text=True,
                         timeout=rem_t,
+                        env=sub_env,
                         check=False,
                     )
-                    if g_proc.returncode == 0 and g_proc.stdout.strip().startswith("{"):
+                except Exception:
+                    return None
+                if g_proc.returncode == 0 and g_proc.stdout.strip().startswith("{"):
+                    try:
+                        msg_data = json.loads(g_proc.stdout)
+                        if isinstance(msg_data, dict):
+                            return msg_data
+                    except Exception:
+                        return None
+                return None
+
+            messages_by_id: Dict[str, Dict[str, Any]] = {}
+            max_workers = max(1, min(6, len(unseen_ids)))
+            if max_workers == 1:
+                one_data = _fetch_one(unseen_ids[0])
+                if one_data is not None:
+                    messages_by_id[unseen_ids[0]] = one_data
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    fut_map = {pool.submit(_fetch_one, mid): mid for mid in unseen_ids}
+                    for fut in as_completed(fut_map):
+                        mid = fut_map[fut]
                         try:
-                            msg_data = json.loads(g_proc.stdout)
-                            if isinstance(msg_data, dict):
-                                messages.append(msg_data)
+                            data = fut.result()
+                            if data is not None:
+                                messages_by_id[mid] = data
                         except Exception:
                             continue
-                if messages:
-                    return messages, None
+            messages = [messages_by_id[mid] for mid in unseen_ids if mid in messages_by_id]
+            if messages:
+                return messages, None
     except subprocess.TimeoutExpired:
         return [], "Timed out querying Gmail plugin CLI (search phase)."
     except Exception:
@@ -761,6 +1167,7 @@ def fetch_hackerone_emails_via_gmail_cli(
             capture_output=True,
             text=True,
             timeout=rem_fallback,
+            env=sub_env,
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -1721,12 +2128,17 @@ class GmailHackerOneRLFeedbackEngine:
         self.art_dir = self.reports_dir / "art_trajectories"
         self.cal_dir = self.reports_dir / "rl_calibration"
         self.state_path = self.cal_dir / "gmail_h1_rl_state.json"
+        self.email_rules_path = self.cal_dir / "hackerone_email_rules.json"
 
     def _load_state(self) -> Dict[str, Any]:
         if self.state_path.is_file():
             try:
                 data = json.loads(self.state_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    data.setdefault("testing_freezes", [])
+                    data.setdefault("program_roe_overrides", {})
+                    data.setdefault("deprecated_components", [])
+                    data.setdefault("discovered_rules", {})
                     return data
             except Exception:
                 pass
@@ -1742,6 +2154,10 @@ class GmailHackerOneRLFeedbackEngine:
             "dream_rsi_weight_adjustments": {},
             "recent_events": [],
             "private_invitations": [],
+            "testing_freezes": [],
+            "program_roe_overrides": {},
+            "deprecated_components": [],
+            "discovered_rules": {},
         }
 
     def _compute_dynamic_weight_adjustments(self, state: Dict[str, Any]) -> Dict[str, float]:
@@ -1759,6 +2175,11 @@ class GmailHackerOneRLFeedbackEngine:
         adj: Dict[str, float] = {
             "empirical_valid_posterior": beta_valid_prior,
             "parser_lenience_weight": round(max(0.35, 1.0 - 0.20 * int(ft.get("parser_lenience_or_no_sink", 0))), 3),
+            "helper_string_no_sink_weight": round(max(0.25, 1.0 - 0.35 * int(ft.get("helper_returns_string_no_sink", 0))), 3),
+            "unchained_open_redirect_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("unchained_open_redirect_ineligible", 0))), 3),
+            "stale_checkout_weight": round(max(0.25, 1.0 - 0.40 * int(ft.get("stale_checkout_already_fixed_upstream", 0))), 3),
+            "hardcoded_constant_weight": round(max(0.25, 1.0 - 0.35 * int(ft.get("hardcoded_constant_no_untrusted_taint", 0))), 3),
+            "testing_freeze_weight": round(max(0.25, 1.0 - 0.50 * int(ft.get("program_testing_freeze_active", 0))), 3),
             "proxy_framing_unverified_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("proxy_rejects_malformed_response", 0))), 3),
             "upstream_github_dup_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("public_upstream_github_issue_duplicate", 0))), 3),
             "static_kernel_weight": round(max(0.35, 1.0 - 0.25 * int(ft.get("hardware_evidence_missing", 0))), 3),
@@ -1926,7 +2347,14 @@ class GmailHackerOneRLFeedbackEngine:
                         "groups_exported": 0,
                         "trajectories_exported": 0,
                     }
-                raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages)
+                pre_seen = set(str(x) for x in (self._load_state().get("seen_message_ids") or []))
+                _cli_kwargs: Dict[str, Any] = {"query": query, "max_messages": max_messages}
+                try:
+                    if "skip_message_ids" in inspect.signature(fetch_hackerone_emails_via_gmail_cli).parameters:
+                        _cli_kwargs["skip_message_ids"] = pre_seen
+                except (TypeError, ValueError):
+                    pass
+                raw_msgs, fetch_err = fetch_hackerone_emails_via_gmail_cli(**_cli_kwargs)
                 source_mode = "gmail_cli_readonly"
             else:
                 # Auto cascading multi-transport fallback (zero plugin required!):
@@ -1984,10 +2412,18 @@ class GmailHackerOneRLFeedbackEngine:
                         ),
                     )
                 if not succeeded and not strict_standalone and (backends.get("gmail_cli_plugin") or {}).get("ready"):
-                    succeeded = _try_transport(
-                        "gmail_cli_readonly",
-                        lambda: fetch_hackerone_emails_via_gmail_cli(query=query, max_messages=max_messages),
-                    )
+                    pre_seen_auto = set(str(x) for x in (self._load_state().get("seen_message_ids") or []))
+
+                    def _call_gmail_cli_auto() -> Tuple[List[Dict[str, Any]], Optional[str]]:
+                        kw: Dict[str, Any] = {"query": query, "max_messages": max_messages}
+                        try:
+                            if "skip_message_ids" in inspect.signature(fetch_hackerone_emails_via_gmail_cli).parameters:
+                                kw["skip_message_ids"] = pre_seen_auto
+                        except (TypeError, ValueError):
+                            pass
+                        return fetch_hackerone_emails_via_gmail_cli(**kw)
+
+                    succeeded = _try_transport("gmail_cli_readonly", _call_gmail_cli_auto)
                 if not succeeded and (backends.get("hackerone_api_fallback") or {}).get("ready"):
                     succeeded = _try_transport(
                         "hackerone_api_readonly_fallback",
@@ -2070,12 +2506,20 @@ class GmailHackerOneRLFeedbackEngine:
 
         events: List[HackerOneEmailFeedbackEvent] = []
         parsed_invites: List[HackerOnePrivateInvite] = []
+        parsed_freezes: List[HackerOneTestingFreezeNotice] = []
+        parsed_roe_overrides: List[HackerOneRoeEmailOverride] = []
         for m in raw_msgs:
             inv = parse_h1_private_invitation(m) if include_private_invites else None
             if inv is not None:
                 parsed_invites.append(inv)
                 # Keep private-program invitations strictly local-only outside RL triage trajectories
                 continue
+            frz = parse_h1_testing_freeze_notice(m)
+            if frz is not None:
+                parsed_freezes.append(frz)
+            roe = parse_h1_roe_email_notice(m)
+            if roe is not None:
+                parsed_roe_overrides.append(roe)
             ev = parse_gmail_h1_message(m)
             if ev is not None:
                 events.append(ev)
@@ -2083,6 +2527,57 @@ class GmailHackerOneRLFeedbackEngine:
         state = self._load_state()
         seen = set(str(x) for x in (state.get("seen_message_ids") or []))
         new_events: List[HackerOneEmailFeedbackEvent] = []
+
+        # Merge testing-freeze windows deterministically by `(program_handle, freeze_start_utc, freeze_end_utc)`
+        merged_freezes_by_key: Dict[str, Dict[str, Any]] = {}
+        for item in list(state.get("testing_freezes") or []):
+            if not isinstance(item, dict):
+                continue
+            fk = f"{str(item.get('program_handle') or '').lower()}|{item.get('freeze_start_utc', '')}|{item.get('freeze_end_utc', '')}"
+            if fk.strip("|"):
+                merged_freezes_by_key[fk] = dict(item)
+        new_testing_freezes: List[Dict[str, Any]] = []
+        for frz in parsed_freezes:
+            frz_dict = frz.to_dict()
+            fk = f"{frz.program_handle.lower()}|{frz.freeze_start_utc}|{frz.freeze_end_utc}"
+            if fk not in merged_freezes_by_key:
+                new_testing_freezes.append(frz_dict)
+            merged_freezes_by_key[fk] = frz_dict
+        state["testing_freezes"] = sorted(
+            merged_freezes_by_key.values(),
+            key=lambda d: int(d.get("internal_date_ms") or 0),
+            reverse=True,
+        )[:50]
+
+        # Merge program RoE email overrides keyed by program_handle
+        roe_map: Dict[str, Dict[str, Any]] = {}
+        raw_roe_existing = state.get("program_roe_overrides")
+        if isinstance(raw_roe_existing, dict):
+            for k_prog, v_roe in raw_roe_existing.items():
+                if isinstance(v_roe, dict) and str(k_prog).strip():
+                    roe_map[str(k_prog).strip().lower()] = dict(v_roe)
+        new_roe_overrides: List[Dict[str, Any]] = []
+        for roe in parsed_roe_overrides:
+            r_handle = roe.program_handle.lower()
+            prev_roe = roe_map.get(r_handle)
+            merged_hdrs = list(dict.fromkeys([*(prev_roe.get("required_headers") or [] if isinstance(prev_roe, dict) else []), *roe.required_headers]))
+            roe_entry = roe.to_dict()
+            roe_entry["required_headers"] = merged_hdrs
+            if prev_roe != roe_entry:
+                new_roe_overrides.append(roe_entry)
+            roe_map[r_handle] = roe_entry
+        state["program_roe_overrides"] = roe_map
+
+        # Merge dynamically discovered deprecated SDK/component identifiers
+        dep_comps: List[str] = list(state.get("deprecated_components") or [])
+        dep_seen = {str(x).strip().lower() for x in dep_comps if str(x).strip()}
+        for ev in events:
+            for comp in ev.deprecated_components:
+                c_low = comp.strip().lower()
+                if c_low and c_low not in dep_seen:
+                    dep_seen.add(c_low)
+                    dep_comps.append(comp.strip())
+        state["deprecated_components"] = dep_comps[-100:]
 
         existing_invites_raw = list(state.get("private_invitations") or [])
         existing_invite_keys: set[str] = set()
@@ -2144,6 +2639,7 @@ class GmailHackerOneRLFeedbackEngine:
         state["total_events_ingested"] = int(state.get("total_events_ingested", 0)) + len(new_events)
         state["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
         state["dream_rsi_weight_adjustments"] = self._compute_dynamic_weight_adjustments(state)
+        state["discovered_rules"] = build_discovered_email_rules(state)
         recent = list(state.get("recent_events") or [])
         for ev in new_events:
             recent.append(ev.to_dict())
@@ -2251,6 +2747,10 @@ class GmailHackerOneRLFeedbackEngine:
         if write_artifacts:
             self.cal_dir.mkdir(parents=True, exist_ok=True)
             self.state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.email_rules_path.write_text(
+                json.dumps(state["discovered_rules"], indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
             if art_groups:
                 self.art_dir.mkdir(parents=True, exist_ok=True)
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -2275,9 +2775,16 @@ class GmailHackerOneRLFeedbackEngine:
             "quarantined_excluded": quarantined_excluded,
             "art_jsonl_path": art_jsonl_path,
             "calibration_state_path": str(self.state_path),
+            "email_rules_path": str(self.email_rules_path),
             "outcome_counts": state["outcome_counts"],
             "failure_tag_counts": state["failure_tag_counts"],
             "dream_rsi_weight_adjustments": state["dream_rsi_weight_adjustments"],
+            "discovered_rules": state["discovered_rules"],
+            "testing_freezes": list(state.get("testing_freezes") or []),
+            "new_testing_freezes": new_testing_freezes,
+            "program_roe_overrides": dict(state.get("program_roe_overrides") or {}),
+            "new_roe_overrides": new_roe_overrides,
+            "deprecated_components": list(state.get("deprecated_components") or []),
             "total_bounty_usd": state["total_bounty_usd"],
             "private_invitations": list(state.get("private_invitations") or []),
             "private_invitations_count": len(state.get("private_invitations") or []),
@@ -2286,13 +2793,136 @@ class GmailHackerOneRLFeedbackEngine:
         }
 
 
+def build_discovered_email_rules(state: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compiles a deterministic, NDA-safe ruleset snapshot from parsed HackerOne
+    triage emails, testing-freeze announcements, and RoE reminders for live
+    enforcement across `ScanAccuracyGate`, `AssetScopeGate`, `ParserSpecVsSinkGate`,
+    `HackerOnePorter`, `DraftQualityGate.lean`, and `Autonomous24x7Hunter`.
+    """
+    ft = state.get("failure_tag_counts") if isinstance(state.get("failure_tag_counts"), dict) else {}
+    freezes = [f for f in (state.get("testing_freezes") or []) if isinstance(f, dict)]
+    roe_overrides = state.get("program_roe_overrides") if isinstance(state.get("program_roe_overrides"), dict) else {}
+    dep_comps = [str(c).strip() for c in (state.get("deprecated_components") or []) if str(c or "").strip()]
+
+    active_rule_flags: Dict[str, bool] = {
+        "enforce_helper_string_no_sink_block": int(ft.get("helper_returns_string_no_sink", 0)) > 0,
+        "enforce_unchained_open_redirect_block": int(ft.get("unchained_open_redirect_ineligible", 0)) > 0,
+        "enforce_deprecated_sdk_block": int(ft.get("deprecated_or_out_of_scope", 0)) > 0 or bool(dep_comps),
+        "enforce_latest_upstream_freshness": int(ft.get("stale_checkout_already_fixed_upstream", 0)) > 0,
+        "enforce_untrusted_taint_and_poc": int(ft.get("hardcoded_constant_no_untrusted_taint", 0)) > 0,
+        "enforce_program_testing_freeze": int(ft.get("program_testing_freeze_active", 0)) > 0 or bool(freezes),
+        "enforce_bundled_gem_scope_block": int(ft.get("bundled_gem_out_of_scope", 0)) > 0,
+        "enforce_oss_prod_infra_gate": int(ft.get("open_source_repo_not_prod_infra", 0)) > 0,
+        "enforce_trusted_datastore_gate": int(ft.get("trusted_backend_datastore_not_boundary", 0)) > 0,
+        "enforce_level4_hardware_gate": int(ft.get("hardware_evidence_missing", 0)) > 0,
+    }
+    return {
+        "schema": "rfchunt_hackerone_email_rules_v1",
+        "updated_at_utc": str(state.get("updated_at_utc") or datetime.now(timezone.utc).isoformat()),
+        "nda_local_only": True,
+        "active_rule_flags": active_rule_flags,
+        "failure_tag_counts": dict(ft),
+        "testing_freezes": freezes,
+        "program_roe_overrides": dict(roe_overrides),
+        "deprecated_components": dep_comps,
+    }
+
+
+def load_discovered_h1_email_rules(reports_dir: Union[str, Path] = "reports") -> Dict[str, Any]:
+    """Reads persisted dynamic HackerOne email rules (falls back to gmail_h1_rl_state.json)."""
+    rep_dir = Path(reports_dir)
+    rules_path = rep_dir / "rl_calibration" / "hackerone_email_rules.json"
+    if rules_path.is_file():
+        try:
+            data = json.loads(rules_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    state_path = rep_dir / "rl_calibration" / "gmail_h1_rl_state.json"
+    if state_path.is_file():
+        try:
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                if isinstance(st.get("discovered_rules"), dict) and st["discovered_rules"]:
+                    return dict(st["discovered_rules"])
+                return build_discovered_email_rules(st)
+        except Exception:
+            pass
+    return {
+        "schema": "rfchunt_hackerone_email_rules_v1",
+        "updated_at_utc": "",
+        "nda_local_only": True,
+        "active_rule_flags": {},
+        "failure_tag_counts": {},
+        "testing_freezes": [],
+        "program_roe_overrides": {},
+        "deprecated_components": [],
+    }
+
+
+def is_program_in_testing_freeze(
+    program_handle: str,
+    *,
+    reports_dir: Union[str, Path] = "reports",
+    now: Optional[datetime] = None,
+    discovered_rules: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Returns the active testing-freeze record if `program_handle` is currently inside a
+    HackerOne program testing freeze window, or `None` when clear.
+    """
+    handle = str(program_handle or "").strip().lower()
+    if not handle:
+        return None
+    rules = discovered_rules if isinstance(discovered_rules, dict) else load_discovered_h1_email_rules(reports_dir)
+    freezes = rules.get("testing_freezes") if isinstance(rules, dict) else None
+    if not isinstance(freezes, list) or not freezes:
+        return None
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    for frz in freezes:
+        if not isinstance(frz, dict):
+            continue
+        f_handle = str(frz.get("program_handle") or "").strip().lower()
+        if not f_handle:
+            continue
+        if f_handle != handle and not handle.startswith(f_handle + "_") and not handle.startswith(f_handle + "-"):
+            continue
+        dt_start = _parse_h1_datetime_utc(str(frz.get("freeze_start_utc") or ""))
+        dt_end = _parse_h1_datetime_utc(str(frz.get("freeze_end_utc") or ""))
+        if dt_start is not None and dt_end is not None:
+            if dt_start <= ref_now <= dt_end:
+                return dict(frz)
+        elif dt_end is not None:
+            if ref_now <= dt_end:
+                return dict(frz)
+        elif dt_start is not None:
+            if dt_start <= ref_now:
+                return dict(frz)
+    return None
+
+
 def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict[str, Any]:
     """Reads persisted dynamic Gmail HackerOne RL calibration weights and per-program outcomes if present."""
     p = Path(reports_dir) / "rl_calibration" / "gmail_h1_rl_state.json"
     if not p.is_file():
-        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}, "private_invitations": []}
+        return {
+            "available": False,
+            "dream_rsi_weight_adjustments": {},
+            "program_stats": {},
+            "private_invitations": [],
+            "testing_freezes": [],
+            "program_roe_overrides": {},
+            "deprecated_components": [],
+            "discovered_rules": {},
+        }
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
+        discovered = data.get("discovered_rules") if isinstance(data.get("discovered_rules"), dict) else build_discovered_email_rules(data)
         return {
             "available": True,
             "updated_at_utc": data.get("updated_at_utc", ""),
@@ -2302,15 +2932,29 @@ def load_live_gmail_rl_priors(reports_dir: Union[str, Path] = "reports") -> Dict
             "program_stats": data.get("program_stats") or {},
             "dream_rsi_weight_adjustments": data.get("dream_rsi_weight_adjustments") or {},
             "private_invitations": list(data.get("private_invitations") or []),
+            "testing_freezes": list(data.get("testing_freezes") or []),
+            "program_roe_overrides": dict(data.get("program_roe_overrides") or {}),
+            "deprecated_components": list(data.get("deprecated_components") or []),
+            "discovered_rules": discovered,
         }
     except Exception:
-        return {"available": False, "dream_rsi_weight_adjustments": {}, "program_stats": {}, "private_invitations": []}
+        return {
+            "available": False,
+            "dream_rsi_weight_adjustments": {},
+            "program_stats": {},
+            "private_invitations": [],
+            "testing_freezes": [],
+            "program_roe_overrides": {},
+            "deprecated_components": [],
+            "discovered_rules": {},
+        }
 
 
 def run_pre_hunt_h1_email_rl_sync(
     *,
     reports_dir: Union[str, Path] = "reports",
     dry_run: bool = False,
+    query: str = "from:hackerone.com",
     max_messages: int = 30,
     mail_source: str = "auto",
     mail_path: Optional[Union[str, Path]] = None,
@@ -2351,6 +2995,7 @@ def run_pre_hunt_h1_email_rl_sync(
     try:
         engine = GmailHackerOneRLFeedbackEngine(reports_dir=rep_dir)
         sync_res = engine.sync_and_export(
+            query=query,
             max_messages=max_messages,
             mail_source=mail_source,
             mail_path=mail_path,
@@ -2391,8 +3036,13 @@ def run_pre_hunt_h1_email_rl_sync(
             "new_events_ingested": int(sync_res.get("new_events_ingested", 0) or 0),
             "tickets_backfilled": int(sync_res.get("tickets_backfilled", 0) or 0),
             "calibration_state_path": str(sync_res.get("calibration_state_path") or engine.state_path),
+            "email_rules_path": str(sync_res.get("email_rules_path") or engine.email_rules_path),
             "priors": priors,
             "dream_rsi_weight_adjustments": weights,
+            "discovered_rules": dict(sync_res.get("discovered_rules") or priors.get("discovered_rules") or {}),
+            "testing_freezes": list(sync_res.get("testing_freezes") or priors.get("testing_freezes") or []),
+            "program_roe_overrides": dict(sync_res.get("program_roe_overrides") or priors.get("program_roe_overrides") or {}),
+            "deprecated_components": list(sync_res.get("deprecated_components") or priors.get("deprecated_components") or []),
             "private_invitations": list(sync_res.get("private_invitations") or priors.get("private_invitations") or []),
             "private_invitations_count": len(sync_res.get("private_invitations") or priors.get("private_invitations") or []),
             "new_private_invitations": list(sync_res.get("new_private_invitations") or []),
@@ -2409,8 +3059,13 @@ def run_pre_hunt_h1_email_rl_sync(
             "new_events_ingested": 0,
             "tickets_backfilled": 0,
             "calibration_state_path": str(state_path),
+            "email_rules_path": str(rep_dir / "rl_calibration" / "hackerone_email_rules.json"),
             "priors": priors,
             "dream_rsi_weight_adjustments": dict(priors.get("dream_rsi_weight_adjustments") or {}),
+            "discovered_rules": dict(priors.get("discovered_rules") or {}),
+            "testing_freezes": list(priors.get("testing_freezes") or []),
+            "program_roe_overrides": dict(priors.get("program_roe_overrides") or {}),
+            "deprecated_components": list(priors.get("deprecated_components") or []),
             "private_invitations": list(priors.get("private_invitations") or []),
             "private_invitations_count": len(priors.get("private_invitations") or []),
             "new_private_invitations": [],
@@ -2419,13 +3074,100 @@ def run_pre_hunt_h1_email_rl_sync(
         }
 
 
+def run_hourly_h1_email_rule_sync_loop(
+    *,
+    reports_dir: Union[str, Path] = "reports",
+    interval_sec: float = 3600.0,
+    query: str = "from:hackerone.com",
+    max_iterations: int = 0,
+    dry_run: bool = False,
+    max_messages: int = 40,
+    mail_source: str = "auto",
+    mail_path: Optional[Union[str, Path]] = None,
+    token_file: Optional[Union[str, Path]] = None,
+    standalone: Optional[bool] = None,
+    offline: Optional[bool] = None,
+    stop_event: Optional[threading.Event] = None,
+    sleep_fn: Any = None,
+) -> Dict[str, Any]:
+    """
+    Runs a strictly read-only periodic (default hourly = 3600s) HackerOne email
+    ingestion & discovered-rule refresh loop until `max_iterations` (0 = forever)
+    or `stop_event` / `KeyboardInterrupt`.
+    """
+    safe_interval = max(1.0, float(interval_sec or 3600.0))
+    safe_max_iter = max(0, int(max_iterations or 0))
+    sleeper = sleep_fn or time.sleep
+    iterations_completed = 0
+    last_sync: Dict[str, Any] = {}
+
+    if dry_run:
+        last_sync = run_pre_hunt_h1_email_rl_sync(
+            reports_dir=reports_dir,
+            dry_run=True,
+            query=query,
+            max_messages=max_messages,
+            mail_source=mail_source,
+            mail_path=mail_path,
+            token_file=token_file,
+            standalone=standalone,
+            offline=offline,
+        )
+        return {
+            "status": "dry_run_hourly_plan_ready",
+            "read_only": True,
+            "interval_sec": safe_interval,
+            "max_iterations": safe_max_iter,
+            "iterations_completed": 0,
+            "last_sync": last_sync,
+        }
+
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            break
+        last_sync = run_pre_hunt_h1_email_rl_sync(
+            reports_dir=reports_dir,
+            dry_run=False,
+            query=query,
+            max_messages=max_messages,
+            mail_source=mail_source,
+            mail_path=mail_path,
+            token_file=token_file,
+            standalone=standalone,
+            offline=offline,
+        )
+        iterations_completed += 1
+        if safe_max_iter > 0 and iterations_completed >= safe_max_iter:
+            break
+        if stop_event is not None:
+            if stop_event.wait(safe_interval):
+                break
+        else:
+            try:
+                sleeper(safe_interval)
+            except KeyboardInterrupt:
+                break
+
+    return {
+        "status": "completed",
+        "read_only": True,
+        "interval_sec": safe_interval,
+        "max_iterations": safe_max_iter,
+        "iterations_completed": iterations_completed,
+        "last_sync": last_sync,
+    }
+
+
 __all__ = [
     "DEFAULT_STANDALONE_GMAIL_TOKEN_PATH",
     "GMAIL_READONLY_SCOPE",
     "GmailHackerOneRLFeedbackEngine",
     "HackerOneEmailFeedbackEvent",
     "HackerOnePrivateInvite",
+    "HackerOneRoeEmailOverride",
+    "HackerOneTestingFreezeNotice",
     "OUTCOME_REWARDS",
+    "build_discovered_email_rules",
     "classify_h1_email_outcome",
     "fetch_hackerone_emails_from_local_path",
     "fetch_hackerone_emails_via_gmail_api",
@@ -2435,9 +3177,14 @@ __all__ = [
     "fetch_hackerone_outcomes_via_api",
     "find_gmail_cli_executable",
     "get_available_email_rl_backends",
+    "is_program_in_testing_freeze",
+    "load_discovered_h1_email_rules",
     "load_live_gmail_rl_priors",
     "parse_gmail_h1_message",
     "parse_h1_private_invitation",
+    "parse_h1_roe_email_notice",
+    "parse_h1_testing_freeze_notice",
+    "run_hourly_h1_email_rule_sync_loop",
     "run_pre_hunt_h1_email_rl_sync",
     "run_standalone_gmail_oauth_setup",
 ]
