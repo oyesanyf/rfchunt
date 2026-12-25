@@ -493,6 +493,31 @@ python -u rfc_hunt_swarm.py docker-doctor --plain
 python -u rfc_hunt_swarm.py docker-doctor --fix --include-all-wsl --plain
 ```
 
+### 12. Unified Outbound Proxy Routing (`--outbound-proxy`) & ACDSO 4-Head Bounty ML Money Engine (`bounty-money` / `train-bounty-ml`)
+```powershell
+# Unified loopback outbound proxy routing (distinct from `--proxy [SPEC]` RFC 9112 proxy fuzzing):
+# Propagates fail-closed loopback HTTP/SOCKS5 proxy + MITM CA across httpx, katana, nuclei,
+# Kitesurf CDP, TwoAccountAuthzDiffer, API/JWT auditor, REA, and money-toolkit
+python -u rfc_hunt_swarm.py --all --host target.example.com --port 443 --tls --authorized --outbound-proxy http://127.0.0.1:8788
+python -u rfc_hunt_swarm.py --all --host target.example.com --port 443 --tls --authorized --embedded-proxy
+
+# Train & benchmark the 4-head ACDSO ML Bounty Intelligence Ensemble (d:\harfile\acdso) on real HackerOne history
+python -u rfc_hunt_swarm.py train-bounty-ml --acdso-src-path d:\harfile\acdso\src --retrain-ml --json
+python -u rfc_hunt_swarm.py --train-bounty-ml --json
+
+# List ranked unlocked paid cash BBPs & private invites (excludes testing freezes like Manulife & VDPs)
+python -u rfc_hunt_swarm.py bounty-money --money-targets --cash-only --json
+python -u rfc_hunt_swarm.py bounty-money --money-targets --all-programs-including-vdp --json
+
+# Losslessly triage portal/local drafts into Tier A/B/C, run ProgramScopeSchema + DraftQA + Lean 4 DraftQualityGate,
+# build redacted 6-file _verification.zip archives, and save atomically to reports/hackerone/cash_ready/
+python -u rfc_hunt_swarm.py bounty-money --triage-drafts reports/hackerone/portal_drafts_17.json --max-cash-slots 3 --max-per-repo 1 --min-ev-usd 150 --save-local-drafts --json
+
+# Push verified Tier A cash drafts to HackerOne Web Portal Drafts (More -> Draft) via loopback CDP
+# Strict Draft-Only HITL Law: NEVER auto-submits; human reviews and clicks Submit
+python -u rfc_hunt_swarm.py bounty-money --triage-drafts reports/hackerone/portal_drafts_17.json --push-portal-drafts --cdp-url http://127.0.0.1:9222 --json
+```
+
 ## Complete Auto-Generated CLI Reference
 
 | Flag(s) | Type | Default | Description | Example |
@@ -1070,3 +1095,19 @@ python -u rfc_hunt_swarm.py docker-doctor --fix --include-all-wsl --plain
 | `--program-policy-url` | string | `[]` | External program policy/criteria HTTPS URL to include in `ProgramScopeSchema` (repeatable; fail-closed SSRF guarded) | `python rfc_hunt_swarm.py program-schema --hackerone-program shopify --program-policy-url https://www.shopify.com/bugbounty/criteria?q=ineligible-issues --dry-run --json` |
 | `--program-policy-scopes-file` | string | `None` | Path to a local saved HackerOne `policy_scopes` HTML, JSON, or Markdown file to parse into `ProgramScopeSchema` | `python rfc_hunt_swarm.py program-schema --hackerone-program okg --program-policy-scopes-file policy_scopes.html --dry-run --json` |
 | `--program-schema-fetch-external` | flag | `False` | Opt-in read-only HTTPS fetch of discovered/provided external program policy URLs (blocked on HTTP/private IPs/RFC1918/metadata, skipped under `--dry-run` or `RFCHUNT_OFFLINE=1`) | `python rfc_hunt_swarm.py program-schema --hackerone-program shopify --program-schema-fetch-external --json` |
+| `--outbound-proxy` | string | `None` | Fail-closed loopback outbound proxy URL (e.g. `http://127.0.0.1:8788` or `socks5://127.0.0.1:1080`) propagated across `httpx`, `katana`, `nuclei`, Kitesurf CDP, `money-toolkit`, `TwoAccountAuthzDiffer`, API/JWT, and REA | `python rfc_hunt_swarm.py --all --host target.example.com --authorized --outbound-proxy http://127.0.0.1:8788 --dry-run` |
+| `--bounty-money` | flag | `False` | Run the ACDSO ML-assisted cash bounty triage, local draft save, and HackerOne portal draft push pipeline (strict Draft-Only HITL) | `python rfc_hunt_swarm.py --bounty-money --money-targets --json` |
+| `--train-bounty-ml` | flag | `False` | Train and benchmark the 4-head ACDSO bounty ML ensemble (`d:\harfile\acdso`) on real HackerOne outcome history | `python rfc_hunt_swarm.py --train-bounty-ml --json` |
+| `--triage-drafts` | string | `None` | Path to a JSON file containing candidate or HackerOne portal drafts to triage and rank with ACDSO ML | `python rfc_hunt_swarm.py bounty-money --triage-drafts reports/hackerone/portal_drafts_17.json --json` |
+| `--money-targets` | flag | `False` | List ranked unlocked paid cash BBP & private invite targets (excluding testing freezes & VDPs) | `python rfc_hunt_swarm.py bounty-money --money-targets --json` |
+| `--save-local-drafts` | flag | `True` | Save verified Tier A cash drafts atomically to `reports/hackerone/cash_ready/` and SQLite (default: `True`) | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --save-local-drafts --json` |
+| `--no-save-local-drafts` | flag | `True` | Skip writing local draft files during `bounty-money` triage | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --no-save-local-drafts --json` |
+| `--push-portal-drafts` | flag | `False` | Push verified local Tier A cash drafts to HackerOne Web Portal Drafts (`More -> Draft`) via authenticated loopback CDP (strict Draft-Only HITL) | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --push-portal-drafts --cdp-url http://127.0.0.1:9222 --dry-run` |
+| `--cash-only` | flag | `True` | Filter non-paying VDPs out of cash slots during `bounty-money` runs (default: `True`) | `python rfc_hunt_swarm.py bounty-money --money-targets --cash-only --json` |
+| `--all-programs-including-vdp` | flag | `True` | Allow non-paying VDPs alongside cash BBPs during `bounty-money` runs | `python rfc_hunt_swarm.py bounty-money --money-targets --all-programs-including-vdp --json` |
+| `--retrain-ml` | flag | `False` | Force retraining the 4-head ACDSO bounty ML ensemble before scoring | `python rfc_hunt_swarm.py train-bounty-ml --retrain-ml --json` |
+| `--max-cash-slots` | int | `3` | Maximum cash drafts selected per slot batch by ACDSO ActionOptimizer (default: `3`) | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --max-cash-slots 3 --json` |
+| `--max-per-repo` | int | `1` | Maximum concurrent un-triaged drafts per repository (default: `1`) | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --max-per-repo 1 --json` |
+| `--min-ev-usd` | float | `150.0` | Minimum ML Expected Cash Value (USD) required for Tier A cash-ready staging (default: `150.0`) | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --min-ev-usd 150.0 --json` |
+| `--check-upstream-online` | flag | `False` | Opt-in HTTPS GitHub/GitLab commit freshness check during `bounty-money` triage (skipped under `RFCHUNT_OFFLINE=1` or `--dry-run`) | `python rfc_hunt_swarm.py bounty-money --triage-drafts drafts.json --check-upstream-online --json` |
+| `--acdso-src-path` | string | `None` | Optional explicit path to local ACDSO `src` directory (e.g. `d:\harfile\acdso\src`) | `python rfc_hunt_swarm.py train-bounty-ml --acdso-src-path d:\harfile\acdso\src --json` |
