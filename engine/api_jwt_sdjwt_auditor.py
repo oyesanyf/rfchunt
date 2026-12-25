@@ -2068,7 +2068,7 @@ def _run_authorized_live_pipeline(
                         encoding="utf-8",
                         errors="replace",
                         timeout=None,
-                        **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
+                        **({"env": proxy_subproc_env} if proxy_subproc_env else {}),
                     )
                     sub_hits = _parse_subfinder_jsonl(
                         proc.stdout or "",
@@ -2130,7 +2130,7 @@ def _run_authorized_live_pipeline(
                             encoding="utf-8",
                             errors="replace",
                             timeout=None,
-                            **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
+                            **({"env": proxy_subproc_env} if proxy_subproc_env else {}),
                         )
                         hx_findings, hx_specs = _parse_httpx_jsonl(
                             proc.stdout or "",
@@ -2169,7 +2169,7 @@ def _run_authorized_live_pipeline(
                             encoding="utf-8",
                             errors="replace",
                             timeout=None,
-                            **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
+                            **({"env": proxy_subproc_env} if proxy_subproc_env else {}),
                         )
                         kt_findings, kt_specs = _parse_katana_jsonl(
                             proc.stdout or "",
@@ -2246,7 +2246,7 @@ def _run_authorized_live_pipeline(
                         encoding="utf-8",
                         errors="replace",
                         timeout=None,
-                        **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
+                        **({"env": proxy_subproc_env} if proxy_subproc_env else {}),
                     )
                     sch_findings = _parse_schemathesis_output(
                         proc.stdout or "",
