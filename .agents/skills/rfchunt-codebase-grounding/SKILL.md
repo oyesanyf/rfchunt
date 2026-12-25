@@ -33,7 +33,7 @@ Use this skill to anchor code changes, audits, and security claims to verified g
    - Default `scan_profile="general"` preserves ALL severities (`INFO`..`CRITICAL`) with **zero** HackerOne bug-bounty demotions.
    - Explicit `scan_profile="hackerone"` enforces STRIDE trust-boundary, 4-tier evidence standard, asset-scope/large-alloc/DoS gates, HIGH/CRITICAL-only floor, and read-only pre-hunt email RL ingestion (`engine/gmail_h1_rl_ingester.py`).
 3. **Zero Static Tool Exclusion**: Gate heavy/Docker tools dynamically via `RESOURCE_BUDGET_PROFILES` and `evaluate_resource_budget(...)` in `engine/ensemble_orchestrator.py`.
-4. **Execution & OS Safety**: Always `shell=False` + `CREATE_NO_WINDOW` on Windows; never mutate Windows Registry, global `PATH`, or `setx`; never commit `.env.local`, `*.db`, `bin/`, `tools/`, or `reports/`.
+4. **Execution & OS Safety**: Always `shell=False` + `CREATE_NO_WINDOW` on Windows; keep all environment and `PATH` additions strictly process-scoped (never persist host-wide environment mutations); never commit `.env.local`, `*.db`, `bin/`, `tools/`, or `reports/`.
 5. **Single Rule File**: Keep `AGENTS.md` as the only workspace rule file (do not create `GEMINI.md` or `.agents/rules/*`). Put procedural runbooks in `.agents/skills/<name>/SKILL.md`.
 
 ## 3. Grounding Verification Commands (8 GB RAM Safe)
