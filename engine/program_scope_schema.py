@@ -2837,13 +2837,50 @@ def _merge_schemas(base: ProgramScopeSchema, fresh: ProgramScopeSchema) -> Progr
         if prev is None or s.status in ("parsed", "inline_supplied") or prev.status not in ("parsed", "inline_supplied"):
             ext_src_map[s.url] = s
 
-    tc = fresh.testing_constraints
-    if base.testing_constraints.automated_scanning_prohibited:
+    base_tc = base.testing_constraints
+    tc = ProgramTestingConstraints.from_dict(fresh.testing_constraints.to_dict())
+    has_fresh_roe = bool(
+        {"inline_policy_text", "program_eligibility_db"} & set(fresh.parsed_sources)
+    )
+    if base_tc.automated_scanning_prohibited or tc.automated_scanning_prohibited:
         tc.automated_scanning_prohibited = True
         tc.automation_tier = "explicitly_prohibited"
         tc.max_rps = 0.0
-    tc.banned_tools = sorted(set(base.testing_constraints.banned_tools + tc.banned_tools))
-    tc.required_headers = list(dict.fromkeys(base.testing_constraints.required_headers + tc.required_headers))
+    else:
+        if tc.automation_tier == "in_scope_only" and base_tc.automation_tier and base_tc.automation_tier != "in_scope_only":
+            tc.automation_tier = base_tc.automation_tier
+        if not has_fresh_roe and base_tc.max_rps > 0.0:
+            tc.max_rps = base_tc.max_rps
+        elif base_tc.max_rps > 0.0 and tc.max_rps > 0.0:
+            tc.max_rps = min(base_tc.max_rps, tc.max_rps)
+        elif base_tc.max_rps > 0.0:
+            tc.max_rps = base_tc.max_rps
+    tc.banned_tools = sorted(set(base_tc.banned_tools + tc.banned_tools))
+    tc.required_headers = list(dict.fromkeys(base_tc.required_headers + tc.required_headers))
+    tc.required_user_agent = tc.required_user_agent or base_tc.required_user_agent
+    tc.missing_attribution_username = bool(
+        tc.missing_attribution_username
+        or (not has_fresh_roe and base_tc.missing_attribution_username)
+    )
+    tc.no_out_of_scope_redirects = bool(
+        tc.no_out_of_scope_redirects or base_tc.no_out_of_scope_redirects
+    )
+    tc.poc_required = bool(tc.poc_required or base_tc.poc_required)
+    if SEVERITY_RANK.get(base_tc.min_severity_floor, 0) > SEVERITY_RANK.get(tc.min_severity_floor, 0):
+        tc.min_severity_floor = base_tc.min_severity_floor
+    tc.required_evidence_level = max(
+        int(base_tc.required_evidence_level or 3),
+        int(tc.required_evidence_level or 3),
+    )
+    tc.ai_disclosure_required = bool(
+        base_tc.ai_disclosure_required or tc.ai_disclosure_required
+    )
+    tc.require_latest_upstream_sync = bool(
+        base_tc.require_latest_upstream_sync or tc.require_latest_upstream_sync
+    )
+    tc.allowed_environments = list(
+        dict.fromkeys(base_tc.allowed_environments + tc.allowed_environments)
+    )
     merged_out_keys = set(out_map.keys())
     merged_repos = [
         r for r in dict.fromkeys(base.in_scope_repos + fresh.in_scope_repos) if _canonical_asset_key(r) not in merged_out_keys
@@ -2857,14 +2894,24 @@ def _merge_schemas(base: ProgramScopeSchema, fresh: ProgramScopeSchema) -> Progr
         - set(merged_excluded_cwes)
     )
 
+    merged_handle = fresh.program_handle or base.program_handle
+    merged_program_name = (
+        fresh.program_name
+        if fresh.program_name and fresh.program_name.lower() != merged_handle.lower()
+        else (base.program_name or fresh.program_name)
+    )
+    merged_sources = sorted(set(base.parsed_sources + fresh.parsed_sources))
+    if len(merged_sources) > 1 and "baseline_program_handle" in merged_sources:
+        merged_sources = [s for s in merged_sources if s != "baseline_program_handle"]
+
     merged = ProgramScopeSchema(
-        program_handle=fresh.program_handle or base.program_handle,
-        program_name=fresh.program_name or base.program_name,
+        program_handle=merged_handle,
+        program_name=merged_program_name,
         schema_version=PROGRAM_SCOPE_SCHEMA_VERSION,
         policy_url=fresh.policy_url or base.policy_url,
         policy_scopes_url=fresh.policy_scopes_url or base.policy_scopes_url,
         parsed_at_utc=_utc_now_iso(),
-        parsed_sources=sorted(set(base.parsed_sources + fresh.parsed_sources)),
+        parsed_sources=merged_sources,
         in_scope_assets=list(in_map.values()),
         out_of_scope_assets=list(out_map.values()),
         in_scope_repos=merged_repos,

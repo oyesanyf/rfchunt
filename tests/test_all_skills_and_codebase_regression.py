@@ -428,9 +428,16 @@ def test_regression_combined_shopify_okg_manulife_cloudflare_and_profile_isolati
     )
     assert "offline_outbound_path_rewrite_no_live_authz_impact" in _python_draft_gate_reasons(facts_cf)
 
-    # Persisted schema round-trip on disk produces deterministic SHA-256
+    # Persisted schema round-trip on disk preserves testing constraints, program_name & deterministic SHA-256
     persisted = build_or_load_program_scope_schema(
         "shopify",
+        program_name="Shopify Bug Bounty",
+        policy_text=(
+            "Rate limit: maximum 1 request per second. "
+            "Include User-Agent: ShopifyBountyResearcher/1.0 on all requests. "
+            "AI disclosure is required for LLM-assisted reports. "
+            "Only critical and high severity issues qualify."
+        ),
         structured_scopes=[
             {"asset_identifier": "https://github.com/Shopify/shopify-app-js", "asset_type": "SOURCE_CODE", "eligible_for_submission": True}
         ],
@@ -440,6 +447,9 @@ def test_regression_combined_shopify_okg_manulife_cloudflare_and_profile_isolati
         persist=True,
     )
     assert len(persisted.schema_sha256) == 64
+    assert persisted.program_name == "Shopify Bug Bounty"
+    assert persisted.testing_constraints.max_rps <= 1.0
+    assert persisted.testing_constraints.ai_disclosure_required is True
     disk_reloaded = load_program_scope_schema("shopify", reports_dir=tmp_path / "reports")
     assert disk_reloaded is not None
     assert disk_reloaded.schema_sha256 == persisted.schema_sha256
@@ -450,9 +460,59 @@ def test_regression_combined_shopify_okg_manulife_cloudflare_and_profile_isolati
         dry_run=True,
         persist=False,
     )
+    assert reloaded.program_name == "Shopify Bug Bounty"
+    assert reloaded.testing_constraints.max_rps == persisted.testing_constraints.max_rps
+    assert reloaded.testing_constraints.required_user_agent == persisted.testing_constraints.required_user_agent
+    assert reloaded.testing_constraints.ai_disclosure_required is True
+    assert reloaded.testing_constraints.min_severity_floor == persisted.testing_constraints.min_severity_floor
+    assert reloaded.parsed_sources == persisted.parsed_sources
+    assert reloaded.schema_sha256 == persisted.schema_sha256
     assert any("shopify/shopify-app-js" in r.lower() for r in reloaded.in_scope_repos)
     assert evaluate_target_against_program_schema(reloaded, target_repo="Shopify/shopify-app-js", mode="static").allowed is True
     assert evaluate_finding_against_program_schema(shopify_schema, redir_finding).allowed is False
+
+    # Persisted schema with an expired freeze unlocks cleanly on reload while keeping other cached constraints
+    expired_freeze_reports = tmp_path / "expired_freeze_reports"
+    frozen_saved = build_or_load_program_scope_schema(
+        "manulife",
+        program_name="Manulife Security",
+        policy_text="AI disclosure is required for all submissions.",
+        discovered_email_rules={
+            "testing_freezes": [
+                {
+                    "program_handle": "manulife",
+                    "freeze_start_utc": (now - timedelta(hours=2)).isoformat(),
+                    "freeze_end_utc": (now + timedelta(hours=2)).isoformat(),
+                    "source_subject": "Manulife Active Freeze",
+                }
+            ]
+        },
+        reports_dir=expired_freeze_reports,
+        allow_network=False,
+        dry_run=False,
+        persist=True,
+    )
+    assert frozen_saved.testing_constraints.testing_freeze_active is True
+    unlocked_reload = build_or_load_program_scope_schema(
+        "manulife",
+        discovered_email_rules={
+            "testing_freezes": [
+                {
+                    "program_handle": "manulife",
+                    "freeze_start_utc": (now - timedelta(days=10)).isoformat(),
+                    "freeze_end_utc": (now - timedelta(days=1)).isoformat(),
+                    "source_subject": "Manulife Expired Freeze",
+                }
+            ]
+        },
+        reports_dir=expired_freeze_reports,
+        allow_network=False,
+        dry_run=True,
+        persist=False,
+    )
+    assert unlocked_reload.testing_constraints.testing_freeze_active is False
+    assert unlocked_reload.testing_constraints.ai_disclosure_required is True
+    assert unlocked_reload.program_name == "Manulife Security"
 
 
 def test_regression_leangate_and_mcp_test_isolation(
