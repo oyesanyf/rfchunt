@@ -608,7 +608,20 @@ def _extract_file_and_line(candidate: Dict[str, Any]) -> Tuple[str, int]:
         and line_num <= 0
     )
     if not raw_file or raw_file.lower().startswith(("http://", "https://")) or looks_like_umbrella_label:
-        blob = " ".join(str(candidate.get(k) or "") for k in ("title", "vulnerability_information", "description"))
+        vuln_main = re.split(
+            r"(?im)^\s*##\s*Verification\s+Archive\s+Contents\b",
+            str(candidate.get("vulnerability_information") or ""),
+            maxsplit=1,
+        )[0]
+        blob = " ".join(
+            p
+            for p in (
+                str(candidate.get("title") or ""),
+                vuln_main,
+                str(candidate.get("description") or ""),
+            )
+            if p
+        )
         best_file = ""
         best_line = 0
         fallback_file = ""
@@ -949,6 +962,17 @@ def _run_unsubstantiated_filter(candidate: Dict[str, Any], repo_root: Optional[P
             "source_snippet",
         )
     )
+
+    # Pre-push defect guards: block unfilled report template placeholders & None (0.0) severity
+    if re.search(
+        r"(?:\[\s*add\s+why\s+this\s+issue\s+matters\s*\]|\[\s*insert\s+payload\s+here\s*\]|TODO:\s*verify)",
+        body_blob,
+        re.IGNORECASE,
+    ):
+        return "blocked_unfilled_template_placeholder"
+    raw_sev = str(candidate.get("severity_rating") or candidate.get("severity") or "").strip().lower()
+    if raw_sev in ("none", "none (0.0)", "0.0"):
+        return "blocked_severity_none"
 
     if not (has_multi_engine or has_runtime_oracle):
         if _PARAM_HTTP_QUERY_RX.search(body_blob) or (

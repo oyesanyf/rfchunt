@@ -990,7 +990,9 @@ class TwoAccountAuthzDiffer:
         approval_gate: Optional[Any] = None,
         noise_governor: Optional[Any] = None,
         draft_only: bool = True,
+        outbound_proxy: Optional[str] = None,
     ) -> None:
+        from engine.proxy_routing import validate_outbound_proxy_url
         self.host = str(host or "127.0.0.1").strip()
         self.port = int(port or (443 if use_tls else 8080))
         self.use_tls = bool(use_tls or self.port == 443)
@@ -1003,6 +1005,7 @@ class TwoAccountAuthzDiffer:
         self.approval_gate = approval_gate
         self.noise_governor = noise_governor
         self.draft_only = bool(draft_only)
+        self.outbound_proxy = validate_outbound_proxy_url(outbound_proxy, allow_none=True)
 
     def _send_get(self, client: httpx.Client, url: str, extra_headers: Optional[Dict[str, str]] = None) -> Tuple[int, str, Dict[str, str]]:
         return self._send_request(client, "GET", url, extra_headers=extra_headers)
@@ -1068,7 +1071,9 @@ class TwoAccountAuthzDiffer:
         lead_findings: List[Dict[str, Any]] = []
         endpoint_results: List[Dict[str, Any]] = []
 
-        with httpx.Client(verify=False, timeout=self.timeout, follow_redirects=False) as client:
+        from engine.proxy_routing import httpx_client_proxy_kwargs
+        _proxy_kw = httpx_client_proxy_kwargs(self.outbound_proxy)
+        with httpx.Client(verify=False, timeout=self.timeout, follow_redirects=False, **_proxy_kw) as client:
             for raw_ep in self.endpoints:
                 route = "/" + str(raw_ep or "/").split()[-1].lstrip("/")
                 url = f"{base_url}{route}"
@@ -1554,7 +1559,9 @@ class TwoAccountAuthzDiffer:
             n_trials = max(3, int(trials or AUTHZ_DIFF_TRIALS))
 
             if role_low is not None and (test_method_mutation or test_bopla):
-                with httpx.Client(verify=False, timeout=self.timeout, follow_redirects=False) as client:
+                from engine.proxy_routing import httpx_client_proxy_kwargs
+                _proxy_kw_mut = httpx_client_proxy_kwargs(self.outbound_proxy)
+                with httpx.Client(verify=False, timeout=self.timeout, follow_redirects=False, **_proxy_kw_mut) as client:
                     for ep in self.endpoints[:10]:
                         route = "/" + str(ep or "/").split()[-1].lstrip("/")
                         url = f"{base_url}{route}"

@@ -273,6 +273,8 @@ def cmd_artex(args):
                 authorized=authorized or is_explicit_loopback_host(t_host),
             )
             embedded_mitm.start()
+            from engine.proxy_routing import set_active_outbound_proxy
+            set_active_outbound_proxy(embedded_mitm.proxy_url)
             proxy_cfg = ArtexProxyConfig(
                 proxy_url=embedded_mitm.proxy_url,
                 ca_cert_path=embedded_mitm.ca_cert_path,
@@ -485,6 +487,11 @@ def cmd_artex(args):
         sys.exit(1)
     finally:
         if embedded_mitm is not None:
+            try:
+                from engine.proxy_routing import set_active_outbound_proxy
+                set_active_outbound_proxy(None)
+            except Exception:
+                pass
             try:
                 embedded_mitm.stop()
             except Exception:

@@ -3270,6 +3270,146 @@ def cmd_program_schema(args):
     return payload
 
 
+def cmd_train_bounty_ml(args) -> Dict[str, Any]:
+    """Trains and benchmarks the 4-head ACDSO bounty ML ensemble (`d:\\harfile\\acdso`)."""
+    from engine.acdso_bounty_ml import train_and_save_bounty_ml_model
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    out_dir = Path(str(getattr(args, "output_dir", None) or "reports"))
+    model_p = out_dir / "ml_models" / "acdso_bounty_ensemble.pkl"
+    card_p = out_dir / "ml_models" / "acdso_bounty_model_card.json"
+    acdso_src = getattr(args, "acdso_src_path", None)
+
+    res = train_and_save_bounty_ml_model(
+        model_path=model_p,
+        card_path=card_p,
+        acdso_src_path=acdso_src,
+        dry_run=dry_run,
+        run_benchmark=True,
+    )
+    if getattr(args, "as_json", False):
+        from engine.cli_render import render_json
+
+        render_json(res)
+        return res
+
+    card = res.get("model_card") or {}
+    ds = card.get("dataset_meta") or {}
+    bm = card.get("benchmark_report") or {}
+    print("\n" + "=" * 78)
+    print("  RFCHUNT ACDSO 4-HEAD BOUNTY ML ENSEMBLE (train-bounty-ml)")
+    print("=" * 78)
+    print(f"  Backend             : {card.get('backend_label')}")
+    print(f"  Real Samples        : {ds.get('n_samples', 0)} (valid={ds.get('n_valid', 0)}, dup={ds.get('n_duplicate', 0)}, na/info={ds.get('n_reject_na_info', 0)})")
+    print(f"  Dry-Run             : {dry_run} | Saved: {res.get('saved_paths') or 'none'}")
+    if bm.get("status") == "completed":
+        print(f"  ML vs Disabled Lift : +{bm.get('reward_lift_vs_disabled', 0.0)} net reward")
+        print(f"  ML vs Random Lift   : +{bm.get('reward_lift_vs_random', 0.0)} net reward")
+        print(f"  ML vs Heuristic     : +{bm.get('reward_lift_vs_heuristic', 0.0)} net reward")
+        print(f"  Beats All Baselines : {bm.get('ml_beats_or_matches_all_baselines')}")
+    print("=" * 78 + "\n")
+    return res
+
+
+def cmd_bounty_money(args) -> Dict[str, Any]:
+    """Runs the cash-optimized triage, local draft save, and HackerOne portal draft push pipeline."""
+    from engine.bounty_money_engine import (
+        BountyMoneyEngine,
+        select_paid_cash_targets,
+        triage_draft_portfolio,
+    )
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    cash_only = bool(getattr(args, "cash_only", True))
+    out_dir = Path(str(getattr(args, "output_dir", None) or "reports"))
+    triage_path = getattr(args, "triage_drafts_json", None)
+    as_json = bool(getattr(args, "as_json", False))
+
+    if getattr(args, "money_targets", False) and not triage_path:
+        payload = select_paid_cash_targets(cash_only=cash_only)
+        if as_json:
+            from engine.cli_render import render_json
+
+            render_json(payload)
+        else:
+            print(f"[+] Paid Cash Targets ({payload.get('eligible_count', 0)} eligible, frozen={payload.get('frozen_programs')}):")
+            for row in (payload.get("targets") or [])[:15]:
+                print(f"  - {row['program_handle']:26s} [{row['lane']}] eligible={row['eligible_now']} priority={row['priority_score']} est=${row['expected_payout_usd']:.0f}")
+        return payload
+
+    candidates: List[Dict[str, Any]] = []
+    if triage_path:
+        tp = Path(str(triage_path))
+        if not tp.is_file():
+            raise FileNotFoundError(f"Drafts JSON file not found: {tp}")
+        raw_d = json.loads(tp.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(raw_d, list):
+            candidates = [dict(x) for x in raw_d if isinstance(x, dict)]
+        elif isinstance(raw_d, dict):
+            arr = raw_d.get("drafts") or raw_d.get("verdicts") or raw_d.get("candidates") or []
+            candidates = [dict(x) for x in arr if isinstance(x, dict)]
+
+    engine = BountyMoneyEngine(
+        reports_dir=out_dir,
+        cash_only=cash_only,
+        min_ev_usd=float(getattr(args, "min_ev_usd", 150.0) or 150.0),
+        max_slots=int(getattr(args, "max_cash_slots", 3) or 3),
+        max_per_repo=int(getattr(args, "max_per_repo", 1) or 1),
+    )
+
+    if candidates:
+        res = engine.process_candidates_save_and_push(
+            candidates,
+            retrain_ml=bool(getattr(args, "retrain_ml", False)),
+            save_local=bool(getattr(args, "save_local_drafts", True)),
+            push_portal_drafts=bool(getattr(args, "push_portal_drafts", False)),
+            cdp_url=str(getattr(args, "cdp_url", None) or "http://127.0.0.1:9222"),
+            enforce_lean4_gate=True,
+            dry_run=dry_run,
+            auto_submit=False,
+            confirm_submit=False,
+        )
+    else:
+        targets = select_paid_cash_targets(cash_only=cash_only)
+        ens, card = engine.ensure_ml_model(retrain=bool(getattr(args, "retrain_ml", False)), dry_run=dry_run)
+        res = {
+            "status": "dry_run_targets_ready" if dry_run else "targets_and_model_ready",
+            "dry_run": dry_run,
+            "cash_only": cash_only,
+            "ml_backend": ens.backend_label,
+            "model_card_summary": {
+                "trained_at_utc": card.get("trained_at_utc"),
+                "n_samples": (card.get("dataset_meta") or {}).get("n_samples", 0),
+            },
+            "cash_targets": targets,
+            "draft_only_hitl_enforced": True,
+            "submission_allowed": False,
+            "auto_submit_forbidden": True,
+            "dropped_count": 0,
+        }
+
+    if as_json:
+        from engine.cli_render import render_json
+
+        render_json(res)
+        return res
+
+    ts = res.get("triage_summary") or {}
+    print("\n" + "=" * 78)
+    print("  RFCHUNT BOUNTY MONEY ENGINE (bounty-money, Draft-Only HITL)")
+    print("=" * 78)
+    print(f"  Status / ML Backend : {res.get('status')} | {res.get('ml_backend')}")
+    if ts:
+        print(f"  Tier Breakdown      : {ts.get('tier_counts')}")
+        print(f"  Slot Plan           : {ts.get('slot_allocation_plan')}")
+    print(f"  Saved Locally       : {res.get('saved_local_count', 0)} | Held Losslessly: {res.get('archived_held_count', 0)}")
+    ppr = res.get("portal_push_result") or {}
+    if ppr:
+        print(f"  Portal Draft Push   : status={ppr.get('status')} saved={ppr.get('saved_count', 0)} auto_submitted={ppr.get('auto_submitted', False)}")
+    print("=" * 78 + "\n")
+    return res
+
+
 register_cli_commands(
     {
         name: globals()[name]
@@ -3277,6 +3417,7 @@ register_cli_commands(
             "cmd_art_cli",
             "cmd_audit",
             "cmd_autoresearch",
+            "cmd_bounty_money",
             "cmd_build",
             "cmd_clean_db",
             "cmd_dashboard",
@@ -3304,6 +3445,7 @@ register_cli_commands(
             "cmd_standalone_tool_shortcut",
             "cmd_start",
             "cmd_swarm_board",
+            "cmd_train_bounty_ml",
             "cmd_ui",
             "cmd_vulns",
             "start_background_ui",
@@ -3315,6 +3457,7 @@ __all__ = [
     "cmd_art_cli",
     "cmd_audit",
     "cmd_autoresearch",
+    "cmd_bounty_money",
     "cmd_build",
     "cmd_clean_db",
     "cmd_dashboard",
@@ -3342,6 +3485,7 @@ __all__ = [
     "cmd_standalone_tool_shortcut",
     "cmd_start",
     "cmd_swarm_board",
+    "cmd_train_bounty_ml",
     "cmd_ui",
     "cmd_vulns",
     "start_background_ui",

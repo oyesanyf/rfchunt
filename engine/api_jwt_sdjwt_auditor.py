@@ -1951,6 +1951,7 @@ def _run_authorized_live_pipeline(
     spec_targets: Sequence[Path | str] = (),
     repo_root: Path | None = None,
     researcher_handle: str | None = None,
+    outbound_proxy: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Strictly fail-closed live API surface pipeline (`subfinder` -> `httpx` -> `katana` -> `schemathesis`).
@@ -1958,7 +1959,15 @@ def _run_authorized_live_pipeline(
     scope allowlists, fractional sub-1 RPS pacing, per-program attribution headers, and no
     out-of-scope redirects.
     """
+    from engine.proxy_routing import (
+        build_proxy_env,
+        get_active_outbound_proxy,
+        projectdiscovery_proxy_args,
+    )
     from engine.request_hygiene import build_program_compliance_context
+
+    eff_outbound_proxy = get_active_outbound_proxy(outbound_proxy)
+    proxy_subproc_env = build_proxy_env(None, eff_outbound_proxy) if eff_outbound_proxy else None
 
     ctx = build_program_compliance_context(
         program,
@@ -2059,6 +2068,7 @@ def _run_authorized_live_pipeline(
                         encoding="utf-8",
                         errors="replace",
                         timeout=None,
+                        **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
                     )
                     sub_hits = _parse_subfinder_jsonl(
                         proc.stdout or "",
@@ -2107,6 +2117,7 @@ def _run_authorized_live_pipeline(
                     "-tech-detect",
                     *pd_rate_args,
                     *cli_header_args,
+                    *projectdiscovery_proxy_args("httpx", eff_outbound_proxy),
                 ]
                 ok_cmd, _ = validate_command_tokens(cmd)
                 if ok_cmd:
@@ -2119,6 +2130,7 @@ def _run_authorized_live_pipeline(
                             encoding="utf-8",
                             errors="replace",
                             timeout=None,
+                            **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
                         )
                         hx_findings, hx_specs = _parse_httpx_jsonl(
                             proc.stdout or "",
@@ -2144,6 +2156,7 @@ def _run_authorized_live_pipeline(
                     "2",
                     *pd_rate_args,
                     *cli_header_args,
+                    *projectdiscovery_proxy_args("katana", eff_outbound_proxy),
                 ]
                 ok_cmd, _ = validate_command_tokens(cmd)
                 if ok_cmd:
@@ -2156,6 +2169,7 @@ def _run_authorized_live_pipeline(
                             encoding="utf-8",
                             errors="replace",
                             timeout=None,
+                            **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
                         )
                         kt_findings, kt_specs = _parse_katana_jsonl(
                             proc.stdout or "",
@@ -2232,6 +2246,7 @@ def _run_authorized_live_pipeline(
                         encoding="utf-8",
                         errors="replace",
                         timeout=None,
+                        **(dict(env=proxy_subproc_env) if proxy_subproc_env else {}),
                     )
                     sch_findings = _parse_schemathesis_output(
                         proc.stdout or "",
@@ -2259,6 +2274,7 @@ def audit_api_and_jwt(
     target_files: Sequence[Path | str] | None = None,
     cached_files: Sequence[Path | str] | None = None,
     researcher_handle: str | None = None,
+    outbound_proxy: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Runs offline JWT/JWS/SD-JWT/OID4VCI and OpenAPI authentication auditing across `repo_path`
@@ -2338,6 +2354,7 @@ def audit_api_and_jwt(
                 spec_targets=spec_targets,
                 repo_root=root,
                 researcher_handle=researcher_handle,
+                outbound_proxy=outbound_proxy,
             )
         )
 

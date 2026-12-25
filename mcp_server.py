@@ -3403,6 +3403,73 @@ class TerminatorMCPServer:
                     "required": ["program_handle"],
                 },
             },
+            {
+                "name": "train_acdso_bounty_ml",
+                "description": (
+                    "[ACDSO 4-Head Bounty ML Trainer] Trains and benchmarks the 4-head ACDSO ML ensemble "
+                    "(d:\\harfile\\acdso ACDSOClassifier x2, ACDSOSurvivalAnalyzer, ACDSORanker, ActionOptimizer + "
+                    "Disjoint LinUCB bandit) on real HackerOne outcome history against 4 baselines with 95% CIs."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "default": "", "description": "Optional workspace folder alias"},
+                        "acdso_src_path": {"type": "string", "default": "", "description": "Optional explicit path to d:\\harfile\\acdso\\src"},
+                        "reports_dir": {"type": "string", "default": "reports"},
+                        "run_benchmark": {"type": "boolean", "default": True},
+                        "dry_run": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "triage_bounty_drafts_ml",
+                "description": (
+                    "[ACDSO ML + Rule-Grounded Draft Portfolio Triager] Losslessly triages local or HackerOne portal "
+                    "drafts into TIER_A_PUSH_READY, TIER_B_FIX_AND_VERIFY, and TIER_C_HOLD_DO_NOT_SUBMIT (dropped_count==0), "
+                    "computes constrained cash-slot allocation, and enforces Draft-Only HITL."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "default": ""},
+                        "drafts": {"type": "array", "items": {"type": "object"}, "description": "List of draft objects to triage"},
+                        "drafts_path": {"type": "string", "default": "", "description": "Optional JSON file path containing drafts"},
+                        "cash_only": {"type": "boolean", "default": True},
+                        "max_slots": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "max_per_repo": {"type": "integer", "default": 1, "minimum": 1, "maximum": 5},
+                        "check_upstream_online": {"type": "boolean", "default": False},
+                        "dry_run": {"type": "boolean", "default": True},
+                    },
+                },
+            },
+            {
+                "name": "run_bounty_money_pipeline",
+                "description": (
+                    "[Cash-Optimized Bounty Money Pipeline] Enforces ProgramScopeSchema, DraftQAChecker, ACDSO ML "
+                    "triage, and Lean 4 DraftQualityGate; saves verified Tier A drafts atomically to local disk/SQLite "
+                    "and optionally pushes them to HackerOne Web Portal Drafts (`More -> Draft`, strictly Draft-Only HITL)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "folder": {"type": "string", "default": ""},
+                        "candidates": {"type": "array", "items": {"type": "object"}},
+                        "candidates_path": {"type": "string", "default": ""},
+                        "reports_dir": {"type": "string", "default": "reports"},
+                        "cash_only": {"type": "boolean", "default": True},
+                        "retrain_ml": {"type": "boolean", "default": False},
+                        "save_local": {"type": "boolean", "default": True},
+                        "push_portal_drafts": {"type": "boolean", "default": False},
+                        "cdp_url": {"type": "string", "default": "http://127.0.0.1:9222"},
+                        "max_slots": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "max_per_repo": {"type": "integer", "default": 1, "minimum": 1, "maximum": 5},
+                        "min_ev_usd": {"type": "number", "default": 150.0},
+                        "dry_run": {"type": "boolean", "default": True},
+                        "auto_submit": {"type": "boolean", "default": False},
+                        "confirm_submit": {"type": "boolean", "default": False},
+                    },
+                },
+            },
         ]
 
     @staticmethod
@@ -9441,6 +9508,131 @@ class TerminatorMCPServer:
                 "finding_verdicts": f_verdicts,
                 "dropped_count": 0,
             }
+
+        elif name == "train_acdso_bounty_ml":
+            self._reject_shell_execution(args)
+            from engine.acdso_bounty_ml import train_and_save_bounty_ml_model
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            reports_dir = self._parse_strict_str(args, "reports_dir", "reports") or "reports"
+            validated_reports = self._validate_mcp_output_dir(
+                reports_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            reports_base = self._resolve_reports_base(validated_reports)
+            acdso_src = self._parse_strict_str(args, "acdso_src_path", "", allow_empty=True) or None
+            run_bm = bool(self._parse_strict_bool(args, "run_benchmark", True))
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            return train_and_save_bounty_ml_model(
+                model_path=reports_base / "ml_models" / "acdso_bounty_ensemble.pkl",
+                card_path=reports_base / "ml_models" / "acdso_bounty_model_card.json",
+                acdso_src_path=acdso_src,
+                dry_run=dry_run,
+                run_benchmark=run_bm,
+            )
+
+        elif name == "triage_bounty_drafts_ml":
+            self._reject_shell_execution(args)
+            from engine.bounty_money_engine import triage_draft_portfolio
+
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            raw_drafts = args.get("drafts")
+            drafts_list: List[Dict[str, Any]] = []
+            if isinstance(raw_drafts, list):
+                drafts_list = [dict(x) for x in raw_drafts if isinstance(x, dict)]
+            dp_str = self._parse_strict_str(args, "drafts_path", "", allow_empty=True) or ""
+            if dp_str:
+                dp_val = self._validate_mcp_scan_path(dp_str, workspace_root=explicit_ws_root, allow_directory=False)
+                loaded = json.loads(Path(dp_val).read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, list):
+                    drafts_list.extend(dict(x) for x in loaded if isinstance(x, dict))
+                elif isinstance(loaded, dict):
+                    arr = loaded.get("drafts") or loaded.get("candidates") or []
+                    drafts_list.extend(dict(x) for x in arr if isinstance(x, dict))
+            cash_only = bool(self._parse_strict_bool(args, "cash_only", True))
+            max_slots = int(self._parse_strict_int(args, "max_slots", 3, min_val=1, max_val=20) or 3)
+            max_per_repo = int(self._parse_strict_int(args, "max_per_repo", 1, min_val=1, max_val=5) or 1)
+            check_up = bool(self._parse_strict_bool(args, "check_upstream_online", False))
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+            return triage_draft_portfolio(
+                drafts_list,
+                cash_only=cash_only,
+                max_slots=max_slots,
+                max_per_repo=max_per_repo,
+                check_upstream_online=check_up and not dry_run,
+                dry_run=dry_run,
+            )
+
+        elif name == "run_bounty_money_pipeline":
+            self._reject_shell_execution(args)
+            from engine.bounty_money_engine import BountyMoneyEngine, select_paid_cash_targets
+            from engine.portal_draft_sync import _enforce_draft_only_hitl
+
+            _enforce_draft_only_hitl(
+                auto_submit=args.get("auto_submit", False),
+                confirm_submit=args.get("confirm_submit", False),
+                kwargs=args,
+            )
+            explicit_ws_root = self._resolve_mcp_workspace_root(args)
+            reports_dir = self._parse_strict_str(args, "reports_dir", "reports") or "reports"
+            validated_reports = self._validate_mcp_output_dir(
+                reports_dir,
+                workspace_root=explicit_ws_root,
+                enforce_explicit_ws=self._has_explicit_output_confinement(args),
+            )
+            reports_base = self._resolve_reports_base(validated_reports)
+            raw_cands = args.get("candidates")
+            cand_list: List[Dict[str, Any]] = [dict(x) for x in raw_cands if isinstance(x, dict)] if isinstance(raw_cands, list) else []
+            cp_str = self._parse_strict_str(args, "candidates_path", "", allow_empty=True) or ""
+            if cp_str:
+                cp_val = self._validate_mcp_scan_path(cp_str, workspace_root=explicit_ws_root, allow_directory=False)
+                loaded = json.loads(Path(cp_val).read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, list):
+                    cand_list.extend(dict(x) for x in loaded if isinstance(x, dict))
+                elif isinstance(loaded, dict):
+                    arr = loaded.get("drafts") or loaded.get("candidates") or []
+                    cand_list.extend(dict(x) for x in arr if isinstance(x, dict))
+            cash_only = bool(self._parse_strict_bool(args, "cash_only", True))
+            retrain_ml = bool(self._parse_strict_bool(args, "retrain_ml", False))
+            save_local = bool(self._parse_strict_bool(args, "save_local", True))
+            push_portal = bool(self._parse_strict_bool(args, "push_portal_drafts", False))
+            cdp_url = self._parse_strict_str(args, "cdp_url", "http://127.0.0.1:9222") or "http://127.0.0.1:9222"
+            max_slots = int(self._parse_strict_int(args, "max_slots", 3, min_val=1, max_val=20) or 3)
+            max_per_repo = int(self._parse_strict_int(args, "max_per_repo", 1, min_val=1, max_val=5) or 1)
+            min_ev_usd = float(self._parse_strict_float(args, "min_ev_usd", 150.0) or 150.0)
+            dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
+
+            engine = BountyMoneyEngine(
+                reports_dir=reports_base,
+                cash_only=cash_only,
+                min_ev_usd=min_ev_usd,
+                max_slots=max_slots,
+                max_per_repo=max_per_repo,
+            )
+            if not cand_list:
+                ens, card = engine.ensure_ml_model(retrain=retrain_ml, dry_run=dry_run)
+                return {
+                    "status": "dry_run_targets_ready" if dry_run else "targets_and_model_ready",
+                    "dry_run": dry_run,
+                    "ml_backend": ens.backend_label,
+                    "cash_targets": select_paid_cash_targets(cash_only=cash_only),
+                    "draft_only_hitl_enforced": True,
+                    "submission_allowed": False,
+                    "auto_submit_forbidden": True,
+                    "dropped_count": 0,
+                }
+            return engine.process_candidates_save_and_push(
+                cand_list,
+                retrain_ml=retrain_ml,
+                save_local=save_local,
+                push_portal_drafts=push_portal,
+                cdp_url=cdp_url,
+                enforce_lean4_gate=True,
+                dry_run=dry_run,
+                auto_submit=False,
+                confirm_submit=False,
+            )
 
         raise ValueError(f"Unknown tool: {name}")
 

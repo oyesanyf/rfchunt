@@ -185,6 +185,10 @@ def _configure_cli_hygiene(args: Any) -> Tuple[Any, Any]:
     cfg = RequestHygieneConfig.from_cli(headers=raw_headers, user_agent=raw_ua, max_rps=rps_val)
     limiter = TokenBucketRateLimiter(rps_val) if rps_val > 0.0 else None
     set_active_hygiene(cfg if cfg.is_active else None, limiter)
+    raw_out_proxy = getattr(args, "outbound_proxy", None)
+    if raw_out_proxy:
+        from engine.proxy_routing import set_active_outbound_proxy
+        set_active_outbound_proxy(str(raw_out_proxy))
     return cfg, limiter
 
 

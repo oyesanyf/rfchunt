@@ -122,6 +122,8 @@ ALL_MODES = [
     "authz-diff", "authz_diff",
     "graphql-audit", "graphql_audit",
     "money-toolkit", "money_toolkit",
+    "bounty-money", "bounty_money",
+    "train-bounty-ml", "train_bounty_ml",
 ]
 
 
@@ -597,6 +599,7 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--embedded-proxy", dest="embedded_proxy", action="store_true", default=False, help="Start embedded pure-CLI recording MITM proxy during scan")
     parser.add_argument("--no-embedded-proxy", dest="no_embedded_proxy", action="store_true", default=False, help="Disable embedded MITM recording proxy even when --hybrid is enabled")
     parser.add_argument("--embedded-proxy-port", dest="embedded_proxy_port", type=int, default=0, help="Port for embedded MITM proxy (0 = ephemeral)")
+    parser.add_argument("--outbound-proxy", dest="outbound_proxy", type=str, default=None, help="Fail-closed loopback outbound proxy URL (e.g. http://127.0.0.1:8788 or socks5://127.0.0.1:1080) propagated across httpx, katana, nuclei, Kitesurf CDP, money-toolkit, TwoAccountAuthzDiffer, API/JWT, and REA")
     parser.add_argument("--auth-profile", dest="auth_profile", type=str, default=None, action=_SingleOrMultiStoreAction, help="Path(s) to JSON/YAML multi-role auth profiles (repeatable or comma-separated for 2-account BOLA/IDOR differential replay)")
     parser.add_argument("--header", "--bounty-header", dest="headers", action="append", default=[], help="Repeatable custom HTTP header ('Name: Value', e.g. 'X-Bug-Bounty: handle') propagated across all raw sockets, HTTP/2 frames, HTTP clients, and external scanners")
     parser.add_argument("--user-agent", dest="user_agent", type=str, default=None, help="Custom User-Agent header propagated across all raw sockets, HTTP/2 frames, HTTP clients, and external scanners")
@@ -1122,6 +1125,23 @@ EXHAUSTIVE FLAG-BY-FLAG REFERENCE & EXAMPLES FOR EVERY FLAG:
     parser.add_argument("--autoresearch-seed", dest="autoresearch_seed", type=int, default=42, help="Deterministic PRNG seed for autoresearch rule-specialization mutator (default: 42)")
     parser.add_argument("--autoresearch-rules", dest="autoresearch_rules", type=str, default=None, help="Path to declarative structural rule pack JSON (default: rules/autoresearch_structural_rules.json)")
     parser.add_argument("--autoresearch-write-rules", dest="autoresearch_write_rules", action="store_true", default=False, help="Atomically write kept improvements back to --autoresearch-rules path in place")
+
+    # ACDSO 4-Head ML Bounty Intelligence & Cash-Optimized Local-Save -> Portal-Draft-Push Engine
+    parser.add_argument("--bounty-money", dest="enable_bounty_money", action="store_true", default=False, help="Run the ACDSO ML-assisted cash bounty triage, local draft save, and HackerOne portal draft push pipeline (strict Draft-Only HITL)")
+    parser.add_argument("--train-bounty-ml", dest="enable_train_bounty_ml", action="store_true", default=False, help="Train and benchmark the 4-head ACDSO bounty ML ensemble (d:\\harfile\\acdso) on real HackerOne outcome history")
+    parser.add_argument("--triage-drafts", dest="triage_drafts_json", type=str, default=None, help="Path to a JSON file containing candidate or HackerOne portal drafts to triage and rank with ACDSO ML")
+    parser.add_argument("--money-targets", dest="money_targets", action="store_true", default=False, help="List ranked unlocked paid cash BBP & private invite targets (excluding testing freezes & VDPs)")
+    parser.add_argument("--save-local-drafts", dest="save_local_drafts", action="store_true", default=True, help="Save verified Tier A cash drafts atomically to reports/hackerone/cash_ready/ and SQLite (default: True)")
+    parser.add_argument("--no-save-local-drafts", dest="save_local_drafts", action="store_false", help="Skip writing local draft files during bounty-money triage")
+    parser.add_argument("--push-portal-drafts", dest="push_portal_drafts", action="store_true", default=False, help="Push verified local Tier A cash drafts to HackerOne Web Portal Drafts (`More -> Draft`) via authenticated loopback CDP (strict Draft-Only HITL)")
+    parser.add_argument("--cash-only", dest="cash_only", action="store_true", default=True, help="Filter non-paying VDPs out of cash slots during bounty-money runs (default: True)")
+    parser.add_argument("--all-programs-including-vdp", dest="cash_only", action="store_false", help="Allow non-paying VDPs alongside cash BBPs during bounty-money runs")
+    parser.add_argument("--retrain-ml", dest="retrain_ml", action="store_true", default=False, help="Force retraining the 4-head ACDSO bounty ML ensemble before scoring")
+    parser.add_argument("--max-cash-slots", dest="max_cash_slots", type=int, default=3, help="Maximum cash drafts selected per slot batch by ACDSO ActionOptimizer (default: 3)")
+    parser.add_argument("--max-per-repo", dest="max_per_repo", type=int, default=1, help="Maximum concurrent un-triaged drafts per repository (default: 1)")
+    parser.add_argument("--min-ev-usd", dest="min_ev_usd", type=float, default=150.0, help="Minimum ML Expected Cash Value (USD) required for Tier A cash-ready staging (default: 150.0)")
+    parser.add_argument("--check-upstream-online", dest="check_upstream_online", action="store_true", default=False, help="Opt-in HTTPS GitHub/GitLab commit freshness check during bounty-money triage (skipped under RFCHUNT_OFFLINE=1 or --dry-run)")
+    parser.add_argument("--acdso-src-path", dest="acdso_src_path", type=str, default=None, help="Optional explicit path to local ACDSO src directory (e.g. d:\\harfile\\acdso\\src)")
 
     _ensure_help_examples_for_all_flags(parser)
 

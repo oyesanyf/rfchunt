@@ -3117,10 +3117,17 @@ class HeadlessDomXssPostMessageAdapter:
         else:
             for probe_u in candidate_urls:
                 try:
+                    from engine.proxy_routing import build_urllib_opener, get_active_outbound_proxy
                     self.noise_governor.acquire_slot(host, sleep_enabled=False)
                     req = urllib.request.Request(probe_u, method="GET", headers={"User-Agent": "RFCHunt-DOMCheck/1.0"})
-                    with urllib.request.urlopen(req, timeout=8.0) as resp:
-                        html_txt = resp.read(262144).decode("utf-8", errors="replace")
+                    eff_px = get_active_outbound_proxy()
+                    if eff_px:
+                        opener = build_urllib_opener(eff_px)
+                        with opener.open(req, timeout=8.0) as resp:
+                            html_txt = resp.read(262144).decode("utf-8", errors="replace")
+                    else:
+                        with urllib.request.urlopen(req, timeout=8.0) as resp:
+                            html_txt = resp.read(262144).decode("utf-8", errors="replace")
                     raw_findings.extend(self.inspect_static_dom_postmessage(html_txt, source_url=probe_u))
                 except Exception:
                     pass
@@ -3182,6 +3189,7 @@ def run_money_toolkit(
     cname_records: Optional[Sequence[Tuple[str, str]]] = None,
     openapi_url: Optional[str] = None,
     graphql_url: Optional[str] = None,
+    outbound_proxy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes selected (or all) money-making toolkit adapters in a true 3-stage
@@ -3444,47 +3452,53 @@ def run_money_toolkit(
                 "draft_only": True,
             }
 
-    for stage_name, stage_tools in stage_defs:
-        stage_requested = [t for t in stage_tools if t in selected_set]
-        if not stage_requested:
-            continue
-        st_exec: List[str] = []
-        st_ok: List[str] = []
-        st_fail: List[str] = []
-        st_skip: List[str] = []
-        for name in stage_requested:
-            res_obj = _run_isolated_tool(name)
-            results[name] = res_obj
-            st_exec.append(name)
-            if isinstance(res_obj, dict):
-                status_str = str(res_obj.get("status") or "")
-                if status_str.startswith("skipped:"):
-                    skipped_tools.append(name)
-                    st_skip.append(name)
-                elif status_str in ("error", "binary_not_found") or res_obj.get("ok") is False:
-                    failed_tools.append(name)
-                    st_fail.append(name)
-                else:
-                    succeeded_tools.append(name)
-                    st_ok.append(name)
-                if isinstance(res_obj.get("findings"), list):
-                    all_findings.extend(res_obj["findings"])
-        orchestration_stages[stage_name] = {
-            "tools_requested": stage_requested,
-            "tools_executed": st_exec,
-            "tools_succeeded": st_ok,
-            "tools_failed": st_fail,
-            "tools_skipped": st_skip,
-            "context_snapshot": {
-                "cname_records_count": len(orchestration_context["cname_records"]),
-                "net_new_subdomains_count": len(orchestration_context["net_new_subdomains"]),
-                "net_new_urls_count": len(orchestration_context["net_new_urls"]),
-                "openapi_url": orchestration_context["openapi_url"],
-                "graphql_url": orchestration_context["graphql_url"],
-                "discovered_routes_count": len(orchestration_context["discovered_routes"]),
-                "discovered_params_count": len(orchestration_context["discovered_params"]),
-            },
-        }
+    from contextlib import nullcontext
+    from engine.proxy_routing import get_active_outbound_proxy, outbound_proxy_context
+
+    eff_outbound_proxy = get_active_outbound_proxy(outbound_proxy)
+    proxy_cm = outbound_proxy_context(eff_outbound_proxy) if eff_outbound_proxy else nullcontext(None)
+    with proxy_cm:
+        for stage_name, stage_tools in stage_defs:
+            stage_requested = [t for t in stage_tools if t in selected_set]
+            if not stage_requested:
+                continue
+            st_exec: List[str] = []
+            st_ok: List[str] = []
+            st_fail: List[str] = []
+            st_skip: List[str] = []
+            for name in stage_requested:
+                res_obj = _run_isolated_tool(name)
+                results[name] = res_obj
+                st_exec.append(name)
+                if isinstance(res_obj, dict):
+                    status_str = str(res_obj.get("status") or "")
+                    if status_str.startswith("skipped:"):
+                        skipped_tools.append(name)
+                        st_skip.append(name)
+                    elif status_str in ("error", "binary_not_found") or res_obj.get("ok") is False:
+                        failed_tools.append(name)
+                        st_fail.append(name)
+                    else:
+                        succeeded_tools.append(name)
+                        st_ok.append(name)
+                    if isinstance(res_obj.get("findings"), list):
+                        all_findings.extend(res_obj["findings"])
+            orchestration_stages[stage_name] = {
+                "tools_requested": stage_requested,
+                "tools_executed": st_exec,
+                "tools_succeeded": st_ok,
+                "tools_failed": st_fail,
+                "tools_skipped": st_skip,
+                "context_snapshot": {
+                    "cname_records_count": len(orchestration_context["cname_records"]),
+                    "net_new_subdomains_count": len(orchestration_context["net_new_subdomains"]),
+                    "net_new_urls_count": len(orchestration_context["net_new_urls"]),
+                    "openapi_url": orchestration_context["openapi_url"],
+                    "graphql_url": orchestration_context["graphql_url"],
+                    "discovered_routes_count": len(orchestration_context["discovered_routes"]),
+                    "discovered_params_count": len(orchestration_context["discovered_params"]),
+                },
+            }
 
     # Avoid double-gating findings that adapters already ran through ScanAccuracyGate
     already_gated: List[Dict[str, Any]] = []
@@ -3544,6 +3558,7 @@ def run_money_toolkit(
         },
         "dropped_count": 0,
         "draft_only": True,
+        "outbound_proxy": eff_outbound_proxy,
     }
 
 

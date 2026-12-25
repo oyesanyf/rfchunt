@@ -507,8 +507,12 @@ class ExternalScannerConfig:
     custom_headers: Tuple[Tuple[str, str], ...] = ()
     user_agent: Optional[str] = None
     max_rps: float = 0.0
+    outbound_proxy: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.outbound_proxy is not None:
+            from engine.proxy_routing import validate_outbound_proxy_url
+            self.outbound_proxy = validate_outbound_proxy_url(self.outbound_proxy, allow_none=True)
         if self.custom_headers or self.user_agent or self.max_rps:
             from engine.request_hygiene import RequestHygieneConfig
             hyg = RequestHygieneConfig.from_raw(
@@ -1756,6 +1760,12 @@ class _BaseExternalScannerAdapter:
         hdr_flags = self._build_hygiene_header_flags()
         if hdr_flags:
             tool_flags = [*tool_flags, *hdr_flags]
+        from engine.proxy_routing import get_active_outbound_proxy, projectdiscovery_proxy_args
+        eff_proxy = get_active_outbound_proxy(getattr(self.config, "outbound_proxy", None))
+        if eff_proxy and self.config.execution_mode == "host":
+            existing_lower = {str(t).split("=", 1)[0].lower() for t in tool_flags}
+            if not (existing_lower & {"-proxy", "-http-proxy", "--proxy"}):
+                tool_flags = [*tool_flags, *projectdiscovery_proxy_args(self.tool_name, eff_proxy)]
         if self.config.execution_mode == "docker":
             docker_bin = _resolve_docker_binary()
             image = _validate_docker_image(self.config.docker_image, self.tool_name)
@@ -1888,17 +1898,21 @@ class _BaseExternalScannerAdapter:
                 rate_limit,
             )
 
+        from engine.proxy_routing import build_proxy_env, get_active_outbound_proxy
+        eff_proxy = get_active_outbound_proxy(getattr(self.config, "outbound_proxy", None))
+        run_kwargs: Dict[str, Any] = {
+            "shell": False,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": (float(self.config.timeout_sec) if self.config.timeout_sec is not None else None),
+            "check": False,
+        }
+        if eff_proxy and self.config.execution_mode == "host":
+            run_kwargs["env"] = build_proxy_env(None, eff_proxy)
         try:
-            proc = silent_subprocess_run(
-                argv,
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=(float(self.config.timeout_sec) if self.config.timeout_sec is not None else None),
-                check=False,
-            )
+            proc = silent_subprocess_run(argv, **run_kwargs)
         except FileNotFoundError as exc:
             return (
                 ScannerExecutionResult(

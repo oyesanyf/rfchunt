@@ -27,6 +27,7 @@ from typing import Any, List, Optional, Sequence, Set, Tuple
 
 from engine.cli_cmd_ops import (
     cmd_art_cli,
+    cmd_bounty_money,
     cmd_clean_db,
     cmd_dry_run_plan,
     cmd_hackerone,
@@ -41,6 +42,7 @@ from engine.cli_cmd_ops import (
     cmd_setup,
     cmd_standalone_doctor,
     cmd_standalone_tool_shortcut,
+    cmd_train_bounty_ml,
     start_background_ui,
 )
 from engine.cli_common import (
@@ -63,12 +65,12 @@ from engine.cli_parser import (
 
 
 _OPS_CMDS = frozenset({
-    "cmd_art_cli", "cmd_audit", "cmd_autoresearch", "cmd_build", "cmd_clean_db", "cmd_dashboard",
+    "cmd_art_cli", "cmd_audit", "cmd_autoresearch", "cmd_bounty_money", "cmd_build", "cmd_clean_db", "cmd_dashboard",
     "cmd_docker_doctor", "cmd_dry_run_plan", "cmd_export", "cmd_h2", "cmd_hackerone",
     "cmd_hint", "cmd_hunt_24x7", "cmd_list_terminators", "cmd_mcp", "cmd_novelty", "cmd_oracle",
     "cmd_phi", "cmd_preflight", "cmd_program_schema", "cmd_reclaim_memory", "cmd_rogue_ai_eval", "cmd_rogue_ai_live_sim",
     "cmd_rogue_ai_replay", "cmd_serve_ui", "cmd_setup", "cmd_standalone_doctor",
-    "cmd_standalone_tool_shortcut", "cmd_start", "cmd_swarm_board", "cmd_ui",
+    "cmd_standalone_tool_shortcut", "cmd_start", "cmd_swarm_board", "cmd_train_bounty_ml", "cmd_ui",
     "cmd_vulns",
 })
 _SCANNER_CMDS = frozenset({
@@ -140,6 +142,8 @@ _MODE_ALIASES = {
     "graphql_audit": "graphql-audit",
     "money_toolkit": "money-toolkit",
     "program_schema": "program-schema",
+    "bounty_money": "bounty-money",
+    "train_bounty_ml": "train-bounty-ml",
 }
 
 _HACKERONE_FLAG_ATTRS = (
@@ -174,7 +178,8 @@ _MAIN_PROFILE_ACTION_FLAGS = (
     "hunt_24x7", "reclaim_memory",
     "enable_pe_audit", "enable_autonomous_hunt", "enable_fast_ooda", "start_modelfusion", "clone_specs",
     "enable_semantic_audit", "enable_js_delta", "enable_authz_diff", "enable_graphql_audit", "enable_money_toolkit",
-    "enable_program_schema",
+    "enable_program_schema", "enable_bounty_money", "enable_train_bounty_ml",
+    "triage_drafts", "push_portal_drafts", "money_targets",
 )
 
 
@@ -238,6 +243,17 @@ def _dispatch_dry_run(
         return
     if (getattr(args, "enable_program_schema", False) or active_mode == "program-schema") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_program_schema", cmd_program_schema)(args)
+        return
+    if (getattr(args, "enable_train_bounty_ml", False) or active_mode == "train-bounty-ml") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_train_bounty_ml", cmd_train_bounty_ml)(args)
+        return
+    if (
+        getattr(args, "enable_bounty_money", False)
+        or getattr(args, "triage_drafts", None)
+        or getattr(args, "money_targets", False)
+        or active_mode == "bounty-money"
+    ) and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_bounty_money", cmd_bounty_money)(args)
         return
     if (getattr(args, "enable_phi", False) or active_mode == "phi") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_phi", cmd_phi)(args)
@@ -494,6 +510,17 @@ def _dispatch_mode_commands(
 
     if (getattr(args, "enable_program_schema", False) or active_mode == "program-schema") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_program_schema", cmd_program_schema)(args)
+        return True, False, False
+    if (getattr(args, "enable_train_bounty_ml", False) or active_mode == "train-bounty-ml") and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_train_bounty_ml", cmd_train_bounty_ml)(args)
+        return True, False, False
+    if (
+        getattr(args, "enable_bounty_money", False)
+        or getattr(args, "triage_drafts", None)
+        or getattr(args, "money_targets", False)
+        or active_mode == "bounty-money"
+    ) and not getattr(args, "run_all_scans", False):
+        _resolve_swarm_attr("cmd_bounty_money", cmd_bounty_money)(args)
         return True, False, False
     if (getattr(args, "enable_phi", False) or active_mode == "phi") and not getattr(args, "run_all_scans", False):
         _resolve_swarm_attr("cmd_phi", cmd_phi)(args)

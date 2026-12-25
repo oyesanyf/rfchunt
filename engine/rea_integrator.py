@@ -1178,8 +1178,14 @@ class ReaIntegrator:
         host_fmt = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
         base_url = f"{scheme}://{host_fmt}:{resolved_port}/"
 
+        from engine.proxy_routing import get_active_outbound_proxy
+        eff_proxy = get_active_outbound_proxy()
         owns_session = traffic_session is None
-        session = traffic_session or TrafficCaptureSession(db=self.db, task_id="rea_surface")
+        session = traffic_session or TrafficCaptureSession(
+            db=self.db,
+            task_id="rea_surface",
+            proxy_url=eff_proxy,
+        )
         eff_authorized = bool(authorized or is_loopback)
         total_bytes = 0
         scripts_fetched = 0
@@ -1320,6 +1326,8 @@ class ReaIntegrator:
                 rationale=f"Execute local rea-agents {command}",
             )
 
+        from engine.proxy_routing import build_proxy_env, get_active_outbound_proxy
+        eff_proxy = get_active_outbound_proxy()
         proc = silent_subprocess_run(
             argv,
             shell=False,
@@ -1329,6 +1337,7 @@ class ReaIntegrator:
             errors="replace",
             timeout=timeout_sec,
             check=False,
+            **(dict(env=build_proxy_env(None, eff_proxy)) if eff_proxy else {}),
         )
         if proc.returncode != 0 or not (proc.stdout or "").strip():
             return {

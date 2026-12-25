@@ -84,6 +84,7 @@ class KitesurfConfig:
     authorized: bool = False
     capture_har: bool = True
     har_output_path: Optional[str] = None
+    outbound_proxy: Optional[str] = None
 
 
 @dataclass
@@ -455,11 +456,12 @@ def _execute_sync_cdp(ws_url: str, ws_headers: Dict[str, str], state: _CdpSessio
     ) as ws:
         try:
             try:
+                from engine.proxy_routing import cdp_browser_context_proxy_params
                 ctx_res = _sync_send_cmd(
                     ws,
                     state,
                     "Target.createBrowserContext",
-                    {"disposeOnDetach": True},
+                    cdp_browser_context_proxy_params(getattr(state.config, "outbound_proxy", None)),
                     timeout=cmd_timeout,
                 )
                 state.browser_context_id = ctx_res.get("browserContextId")
@@ -638,11 +640,12 @@ async def _execute_async_cdp(ws_url: str, ws_headers: Dict[str, str], state: _Cd
     ) as ws:
         try:
             try:
+                from engine.proxy_routing import cdp_browser_context_proxy_params
                 ctx_res = await _async_send_cmd(
                     ws,
                     state,
                     "Target.createBrowserContext",
-                    {"disposeOnDetach": True},
+                    cdp_browser_context_proxy_params(getattr(state.config, "outbound_proxy", None)),
                     timeout=cmd_timeout,
                 )
                 state.browser_context_id = ctx_res.get("browserContextId")

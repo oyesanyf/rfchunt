@@ -599,6 +599,7 @@ def score_finding_cash_ev(
     dry_run: bool = False,
     current_os: Optional[str] = None,
     rl_priors: Optional[Dict[str, Any]] = None,
+    ml_ensemble: Optional[Any] = None,
 ) -> CashEvEvaluation:
     """
     Evaluates a single finding end-to-end for Cash EV, Precision STRIDE boundary validity,
@@ -765,6 +766,18 @@ def score_finding_cash_ev(
         "multiplier": round(rl_mult, 4),
         "weights_used": rl_weights_used,
     }
+    if ml_ensemble is not None and hasattr(ml_ensemble, "predict_draft"):
+        try:
+            ml_pred = ml_ensemble.predict_draft(finding)
+            rl_prior_adj["acdso_ml"] = ml_pred.to_dict() if hasattr(ml_pred, "to_dict") else {}
+            if not below_h1_sev_floor and p_valid > 0.0:
+                # Strictly advisory / risk-blocking blend: can reduce p_valid on high rejection risk
+                if float(getattr(ml_pred, "p_reject_na_info", 0.0)) >= 0.72:
+                    p_valid = min(p_valid, 0.08)
+                else:
+                    p_valid = round(min(0.98, max(0.0, 0.70 * p_valid + 0.30 * float(getattr(ml_pred, "p_valid", p_valid)))), 4)
+        except Exception:
+            pass
 
     cash_ev = round(p_valid * (1.0 - dup_assess.p_duplicate) * expected_payout - slot_cost, 2)
 
