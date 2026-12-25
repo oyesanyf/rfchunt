@@ -50,6 +50,7 @@ def test_workspace_skills_grounding_safety_and_budget(tmp_path: Path) -> None:
         "rfchunt-harness2-recursive-audit",
         "rfchunt-eval-flywheel-ratchet",
         "rfchunt-semantic-boundary-triage",
+        "rfchunt-program-scope-schema",
     }
     found = {p.parent.name for p in skills_root.glob("*/SKILL.md")}
     assert expected_skills.issubset(found)
@@ -79,7 +80,7 @@ def test_workspace_skills_grounding_safety_and_budget(tmp_path: Path) -> None:
     harness = ReplicatorDefenseHarness()
     imported = harness.import_antigravity_skills_and_harness()
     ws_skills = imported.get("workspace_skills") or []
-    assert len(ws_skills) >= 6
+    assert len(ws_skills) >= 7
     assert all(item.get("safety_ok") is True and item.get("replicator_findings_count", 0) == 0 for item in ws_skills)
     ws_quarantined = [q for q in (imported.get("quarantined_skills") or []) if q.get("source_tier") == "workspace"]
     assert ws_quarantined == []

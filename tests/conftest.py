@@ -15,6 +15,7 @@ import pytest
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("RFCHUNT_DISABLE_AUTOHUNT_RESUME", "1")
 if sys.platform == "win32" and getattr(platform, "_wmi", None) is not None:
     platform._wmi = None
 

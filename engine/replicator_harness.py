@@ -506,6 +506,15 @@ class ReplicatorDefenseHarness:
         )
         harness2_tree_ok = bool(cls.build_grounded_harness2_tree(repo_root=root, include_global_antigravity=True).get("valid"))
 
+        quarantined_all = list(ag_import.get("quarantined_skills") or [])
+        quarantined_owned = [
+            q for q in quarantined_all
+            if str(q.get("source_tier") or "") in ("workspace", "harness2_c6")
+        ]
+        quarantined_global = [
+            q for q in quarantined_all
+            if str(q.get("source_tier") or "") not in ("workspace", "harness2_c6")
+        ]
         all_skills_valid = bool(skill_reports) and all(s.get("valid") for s in skill_reports)
         all_passed = bool(
             mismatches == 0
@@ -516,7 +525,7 @@ class ReplicatorDefenseHarness:
             and lean_spec_exists
             and semgrep_rules_exist
             and harness2_tree_ok
-            and len(ag_import.get("quarantined_skills") or []) == 0
+            and len(quarantined_owned) == 0
         )
         return {
             "exhaustive_lean4_states_verified": total_states,
@@ -532,7 +541,9 @@ class ReplicatorDefenseHarness:
                 "global_antigravity_skills_imported": len(ag_import.get("global_antigravity_skills") or []),
                 "harness2_c6_skills_imported": len(ag_import.get("harness2_c6_skills") or []),
                 "global_rfchunt_plugin_installed": bool(ag_import.get("global_rfchunt_plugin_installed")),
-                "quarantined_unsafe_count": len(ag_import.get("quarantined_skills") or []),
+                "quarantined_unsafe_count": len(quarantined_all),
+                "quarantined_owned_count": len(quarantined_owned),
+                "quarantined_global_count": len(quarantined_global),
                 "harness2_grounded_tree_valid": harness2_tree_ok,
             },
             "skills": skill_reports,

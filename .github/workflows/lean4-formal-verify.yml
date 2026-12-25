@@ -16,6 +16,9 @@ on:
       - "engine/atlas_llm_evaluator.py"
       - "tests/test_lean_formal_verifier.py"
       - "tests/test_program_scope_schema_regression.py"
+      - "tests/test_all_skills_and_codebase_regression.py"
+      - "tests/test_h1_email_rules_dec2026.py"
+      - "tests/test_lean4_draft_quality_gate.py"
       - "tests/test_dream_nextgen_rl_and_dapo.py"
       - "tests/e2e_formal_scope_gha/**"
       - "tests/test_ensemble_orchestrator.py"
@@ -37,6 +40,9 @@ on:
       - "engine/atlas_llm_evaluator.py"
       - "tests/test_lean_formal_verifier.py"
       - "tests/test_program_scope_schema_regression.py"
+      - "tests/test_all_skills_and_codebase_regression.py"
+      - "tests/test_h1_email_rules_dec2026.py"
+      - "tests/test_lean4_draft_quality_gate.py"
       - "tests/test_dream_nextgen_rl_and_dapo.py"
       - "tests/e2e_formal_scope_gha/**"
       - "tests/test_ensemble_orchestrator.py"
@@ -82,4 +88,4 @@ jobs:
         shell: bash
         run: |
           pip install -r requirements.txt pytest
-          pytest -o addopts="" --basetemp=/tmp/pytest_rfchunt tests/test_lean_formal_verifier.py tests/test_program_scope_schema_regression.py tests/test_freshness_watcher.py tests/test_linux_poc_runner.py tests/test_client_audit_packager.py tests/test_ensemble_orchestrator.py tests/test_cyberstrike_ai_integration.py tests/test_mitre_atlas_stix.py tests/test_atlas_llm_evaluator.py tests/test_gha_agent_auditor.py -v
+          pytest -o addopts="" --basetemp=/tmp/pytest_rfchunt tests/test_lean_formal_verifier.py tests/test_lean4_draft_quality_gate.py tests/test_h1_email_rules_dec2026.py tests/test_program_scope_schema_regression.py tests/test_all_skills_and_codebase_regression.py tests/test_freshness_watcher.py tests/test_linux_poc_runner.py tests/test_client_audit_packager.py tests/test_ensemble_orchestrator.py tests/test_cyberstrike_ai_integration.py tests/test_mitre_atlas_stix.py tests/test_atlas_llm_evaluator.py tests/test_gha_agent_auditor.py -v

@@ -1725,6 +1725,8 @@ def check_hackerone_signal_exclusions(
             ps_verdict = evaluate_finding_against_program_schema(program_schema, finding)
             if not ps_verdict.allowed:
                 v_slug = re.sub(r"[^a-z0-9]+", "_", str(ps_verdict.verdict or "rule_violation").lower()).strip("_")
+                if v_slug == "stale_checkout_per_program_schema":
+                    return "rejected_h1_program_schema_stale_checkout_not_synced_to_latest"
                 return f"rejected_h1_program_schema_{v_slug}"
         except Exception:  # noqa: BLE001
             pass
