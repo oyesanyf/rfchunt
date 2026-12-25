@@ -2834,7 +2834,11 @@ def _merge_schemas(base: ProgramScopeSchema, fresh: ProgramScopeSchema) -> Progr
     ext_src_map = {s.url: s for s in base.external_policy_sources}
     for s in fresh.external_policy_sources:
         prev = ext_src_map.get(s.url)
-        if prev is None or s.status in ("parsed", "inline_supplied") or prev.status not in ("parsed", "inline_supplied"):
+        if (
+            prev is None
+            or s.status in ("parsed", "inline_supplied")
+            or (prev.status not in ("parsed", "inline_supplied") and not s.status.startswith("skipped_"))
+        ):
             ext_src_map[s.url] = s
 
     base_tc = base.testing_constraints
@@ -2847,7 +2851,10 @@ def _merge_schemas(base: ProgramScopeSchema, fresh: ProgramScopeSchema) -> Progr
         tc.automation_tier = "explicitly_prohibited"
         tc.max_rps = 0.0
     else:
-        if tc.automation_tier == "in_scope_only" and base_tc.automation_tier and base_tc.automation_tier != "in_scope_only":
+        _default_tiers = ("", "in_scope_only", "in_scope_only_manual_verify")
+        if (not has_fresh_roe and base_tc.automation_tier) or (
+            tc.automation_tier in _default_tiers and base_tc.automation_tier not in _default_tiers
+        ):
             tc.automation_tier = base_tc.automation_tier
         if not has_fresh_roe and base_tc.max_rps > 0.0:
             tc.max_rps = base_tc.max_rps

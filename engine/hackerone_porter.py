@@ -480,7 +480,8 @@ _USER_AGENT_REQ_RX = re.compile(
 )
 
 _AI_DISCLOSURE_RX = re.compile(
-    r"(?:disclos(?:e|ure)|declar(?:e|ation)|mention|indicate)\s+(?:any\s+)?(?:use\s+of\s+)?(?:ai|llm|automated\s+tools?)",
+    r"(?:disclos(?:e|ure)|declar(?:e|ation)|mention|indicate)\s+(?:of\s+)?(?:any\s+)?(?:use\s+of\s+)?(?:ai|llm|automated\s+tools?)\b|"
+    r"\b(?:ai|llm|ai[- ]assisted)\s+(?:use\s+)?disclos(?:e|ure)\s+(?:is\s+)?(?:required|mandatory|expected)\b",
     re.IGNORECASE,
 )
 
