@@ -441,6 +441,7 @@ def test_regression_combined_shopify_okg_manulife_cloudflare_and_profile_isolati
         structured_scopes=[
             {"asset_identifier": "https://github.com/Shopify/shopify-app-js", "asset_type": "SOURCE_CODE", "eligible_for_submission": True}
         ],
+        external_policy_urls=["https://hackerone.com/shopify/policy_scopes"],
         reports_dir=tmp_path / "reports",
         allow_network=False,
         dry_run=False,
@@ -455,6 +456,7 @@ def test_regression_combined_shopify_okg_manulife_cloudflare_and_profile_isolati
     assert disk_reloaded.schema_sha256 == persisted.schema_sha256
     reloaded = build_or_load_program_scope_schema(
         "shopify",
+        external_policy_urls=["https://hackerone.com/shopify/policy_scopes"],
         reports_dir=tmp_path / "reports",
         allow_network=False,
         dry_run=True,

@@ -2834,10 +2834,11 @@ def _merge_schemas(base: ProgramScopeSchema, fresh: ProgramScopeSchema) -> Progr
     ext_src_map = {s.url: s for s in base.external_policy_sources}
     for s in fresh.external_policy_sources:
         prev = ext_src_map.get(s.url)
+        is_skip_status = s.status.startswith("skipped_") or s.status.endswith("_skipped")
         if (
             prev is None
             or s.status in ("parsed", "inline_supplied")
-            or (prev.status not in ("parsed", "inline_supplied") and not s.status.startswith("skipped_"))
+            or (prev.status not in ("parsed", "inline_supplied") and not is_skip_status)
         ):
             ext_src_map[s.url] = s
 
