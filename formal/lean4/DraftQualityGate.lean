@@ -89,6 +89,10 @@ structure DraftCandidate where
   archivePresent : Bool
   archiveReferencedInBody : Bool
   isDuplicateIntent : Bool
+  requiresSelfHostedInstanceEvidence : Bool := false
+  hasSelfHostedInstanceEvidence : Bool := true
+  requiresAiUsageDisclosure : Bool := false
+  hasAiUsageDisclosure : Bool := true
   deriving DecidableEq, Repr
 
 /-- Gate 1: Target must match an eligible structured scope, not be explicitly out-of-scope or deprecated, not be in an active testing freeze, be synced to latest upstream, and comply with a parsed ProgramScopeSchema. -/
@@ -126,12 +130,18 @@ def substantiatedBoundary (d : DraftCandidate) : Bool :=
   d.hasRuntimeBoundaryTest &&
   d.hasReproducedRuntimePoc
 
-/-- Gate 5: Enforces Draft-Only HITL, verification archive completeness, and cross-cycle deduplication. -/
+/-- Gate 5b: Enforces mandatory program-specific evidence & disclosure rules (e.g., self-managed GitLab instance logs/screenshots and OKG AI-usage disclosure). -/
+def policyEvidenceCompliant (d : DraftCandidate) : Bool :=
+  (!d.requiresSelfHostedInstanceEvidence || d.hasSelfHostedInstanceEvidence) &&
+  (!d.requiresAiUsageDisclosure || d.hasAiUsageDisclosure)
+
+/-- Gate 5: Enforces Draft-Only HITL, verification archive completeness, cross-cycle deduplication, and mandatory policy evidence/disclosure rules. -/
 def attachmentAndHitlCompliant (d : DraftCandidate) : Bool :=
   d.autoSubmitForbidden &&
   !d.submissionAllowed &&
   (!d.requiresArchive || (d.archivePresent && d.archiveReferencedInBody)) &&
-  !d.isDuplicateIntent
+  !d.isDuplicateIntent &&
+  policyEvidenceCompliant d
 
 /-- Master decidable draft quality gate combining all five invariants fail-closed. -/
 def evaluateDraftGate (d : DraftCandidate) : Bool :=
@@ -185,7 +195,15 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     then ["verification_archive_not_referenced_in_body"]
     else []
   let r14 := if d.isDuplicateIntent then ["duplicate_intent"] else []
-  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r3d ++ r3e ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14
+  let r15 :=
+    if d.requiresSelfHostedInstanceEvidence && !d.hasSelfHostedInstanceEvidence
+    then ["missing_required_self_hosted_instance_evidence"]
+    else []
+  let r16 :=
+    if d.requiresAiUsageDisclosure && !d.hasAiUsageDisclosure
+    then ["missing_required_ai_usage_disclosure"]
+    else []
+  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r3d ++ r3e ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14 ++ r15 ++ r16
 
 /-- Master soundness theorem: passing `evaluateDraftGate` entails all five gate predicates. -/
 theorem draft_gate_sound (d : DraftCandidate)
@@ -218,7 +236,8 @@ theorem draft_gate_requires_hitl (d : DraftCandidate)
   have hHitl : attachmentAndHitlCompliant d = true := (draft_gate_sound d h).2.2.2.2
   unfold attachmentAndHitlCompliant at hHitl
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hHitl
-  exact ⟨hHitl.1.1.1, hHitl.1.1.2⟩
+  rcases hHitl with ⟨⟨⟨⟨hForbid, hSub⟩, _⟩, _⟩, _⟩
+  exact ⟨hForbid, hSub⟩
 
 /-- Every approved draft is in an eligible structured scope and free of doc/comment noise. -/
 theorem draft_gate_blocks_noise_and_oos (d : DraftCandidate)
@@ -355,5 +374,30 @@ theorem draft_gate_requires_program_schema (d : DraftCandidate)
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hScope
   rcases hScope with ⟨⟨_, hParsed⟩, hNoViol⟩
   exact ⟨hParsed, hNoViol⟩
+
+/-- Drafts lacking mandatory self-hosted installation evidence (e.g., GitLab self-managed instance logs/screenshots) are always rejected. -/
+theorem missing_self_hosted_instance_evidence_rejected (d : DraftCandidate)
+    (hReq : d.requiresSelfHostedInstanceEvidence = true)
+    (hMissing : d.hasSelfHostedInstanceEvidence = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate attachmentAndHitlCompliant policyEvidenceCompliant
+  simp [hReq, hMissing]
+
+/-- Drafts lacking mandatory AI-usage disclosure (e.g., OKG policy AI disclosure requirement) are always rejected. -/
+theorem missing_ai_usage_disclosure_rejected (d : DraftCandidate)
+    (hReq : d.requiresAiUsageDisclosure = true)
+    (hMissing : d.hasAiUsageDisclosure = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate attachmentAndHitlCompliant policyEvidenceCompliant
+  simp [hReq, hMissing]
+
+/-- Every approved draft satisfies all program-mandated self-hosted evidence and AI-disclosure constraints. -/
+theorem draft_gate_requires_policy_evidence (d : DraftCandidate)
+    (h : evaluateDraftGate d = true) :
+    policyEvidenceCompliant d = true := by
+  have hHitl : attachmentAndHitlCompliant d = true := (draft_gate_sound d h).2.2.2.2
+  unfold attachmentAndHitlCompliant at hHitl
+  simp only [Bool.and_eq_true] at hHitl
+  exact hHitl.2
 
 end DraftQualityGate

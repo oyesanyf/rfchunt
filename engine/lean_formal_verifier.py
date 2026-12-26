@@ -3155,6 +3155,48 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         or bool(ps_verdict.get("violated_rules"))
     )
 
+    raw_req_self_hosted = _pick_first_present(
+        candidate,
+        "requires_self_hosted_instance_evidence",
+        "requiresSelfHostedInstanceEvidence",
+    )
+    requires_self_hosted_instance_evidence = _safe_bool_flag(raw_req_self_hosted, False)
+
+    raw_has_self_hosted = _pick_first_present(
+        candidate,
+        "has_self_hosted_instance_evidence",
+        "hasSelfHostedInstanceEvidence",
+    )
+    if raw_has_self_hosted is not None:
+        has_self_hosted_instance_evidence = _safe_bool_flag(raw_has_self_hosted, False)
+    else:
+        has_self_hosted_instance_evidence = not requires_self_hosted_instance_evidence
+
+    raw_req_ai_disc = _pick_first_present(
+        candidate,
+        "requires_ai_usage_disclosure",
+        "requiresAiUsageDisclosure",
+        "ai_disclosure_required",
+    )
+    requires_ai_usage_disclosure = _safe_bool_flag(raw_req_ai_disc, False)
+
+    raw_has_ai_disc = _pick_first_present(
+        candidate,
+        "has_ai_usage_disclosure",
+        "hasAiUsageDisclosure",
+    )
+    if raw_has_ai_disc is not None:
+        has_ai_usage_disclosure = _safe_bool_flag(raw_has_ai_disc, False)
+    elif requires_ai_usage_disclosure:
+        body_blob = str(
+            _pick_first_present(candidate, "vulnerability_information", "body", "markdown", "description") or ""
+        ).lower()
+        has_ai_usage_disclosure = bool(
+            re.search(r"\b(?:ai\s+usage|ai[- ]assisted|ai\s+disclosure|research[- ]assistance\s+disclosure)\b", body_blob)
+        )
+    else:
+        has_ai_usage_disclosure = True
+
     return {
         "matched_structured_scope": matched_structured_scope,
         "eligible_for_submission": eligible_for_submission,
@@ -3188,6 +3230,10 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         "archive_present": archive_present,
         "archive_referenced_in_body": archive_referenced_in_body,
         "is_duplicate_intent": is_duplicate_intent,
+        "requires_self_hosted_instance_evidence": requires_self_hosted_instance_evidence,
+        "has_self_hosted_instance_evidence": has_self_hosted_instance_evidence,
+        "requires_ai_usage_disclosure": requires_ai_usage_disclosure,
+        "has_ai_usage_disclosure": has_ai_usage_disclosure,
     }
 
 
@@ -3266,6 +3312,10 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         reasons.append("verification_archive_not_referenced_in_body")
     if facts["is_duplicate_intent"]:
         reasons.append("duplicate_intent")
+    if facts.get("requires_self_hosted_instance_evidence", False) and not facts.get("has_self_hosted_instance_evidence", True):
+        reasons.append("missing_required_self_hosted_instance_evidence")
+    if facts.get("requires_ai_usage_disclosure", False) and not facts.get("has_ai_usage_disclosure", True):
+        reasons.append("missing_required_ai_usage_disclosure")
     return reasons
 
 
@@ -3317,6 +3367,10 @@ def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
             f"  archivePresent := {_b('archive_present')}",
             f"  archiveReferencedInBody := {_b('archive_referenced_in_body')}",
             f"  isDuplicateIntent := {_b('is_duplicate_intent')}",
+            f"  requiresSelfHostedInstanceEvidence := {_b('requires_self_hosted_instance_evidence', False)}",
+            f"  hasSelfHostedInstanceEvidence := {_b('has_self_hosted_instance_evidence', True)}",
+            f"  requiresAiUsageDisclosure := {_b('requires_ai_usage_disclosure', False)}",
+            f"  hasAiUsageDisclosure := {_b('has_ai_usage_disclosure', True)}",
             "}",
             "",
             "#eval evaluateDraftGate candidate",

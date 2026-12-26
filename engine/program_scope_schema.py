@@ -780,6 +780,7 @@ class ProgramTestingConstraints:
     min_severity_floor: str = "high"
     required_evidence_level: int = 3
     ai_disclosure_required: bool = False
+    requires_self_hosted_instance_evidence: bool = False
     testing_freeze_active: bool = False
     testing_freeze: dict[str, Any] | None = None
     require_latest_upstream_sync: bool = True
@@ -807,6 +808,9 @@ class ProgramTestingConstraints:
             min_severity_floor=_normalize_severity(data.get("min_severity_floor"), "high") or "high",
             required_evidence_level=int(data.get("required_evidence_level") or 3),
             ai_disclosure_required=bool(data.get("ai_disclosure_required", False)),
+            requires_self_hosted_instance_evidence=bool(
+                data.get("requires_self_hosted_instance_evidence", False)
+            ),
             testing_freeze_active=bool(data.get("testing_freeze_active", False)),
             testing_freeze=(
                 dict(data["testing_freeze"]) if isinstance(data.get("testing_freeze"), Mapping) else None
@@ -2692,6 +2696,20 @@ def build_program_scope_schema(
         or any("<MISSING_HACKERONE_USERNAME>" in h for h in req_headers)
     )
 
+    pol_low_all = (policy_text or "").lower()
+    inferred_ai_disclosure = bool(
+        re.search(
+            r"\b(?:disclose\s+(?:any\s+)?ai(?:\s+tool)?\s+usage|ai\s+usage\s*&\s*disclosure|must\s+disclose\s+ai)\b",
+            pol_low_all,
+        )
+    )
+    inferred_self_hosted_evidence = bool(
+        re.search(
+            r"\b(?:own\s+gitlab\s+installation|self[- ]managed\s+(?:gitlab\s+)?installation|against\s+your\s+own\s+[a-z0-9_-]+\s+installation)\b",
+            pol_low_all,
+        )
+    )
+
     constraints = ProgramTestingConstraints(
         automation_tier="explicitly_prohibited" if auto_prohibited else roe_rules.automation_tier,
         automated_scanning_prohibited=auto_prohibited,
@@ -2704,8 +2722,11 @@ def build_program_scope_schema(
         min_severity_floor=min_sev_floor,
         required_evidence_level=3,
         ai_disclosure_required=bool(
-            roe_rules.ai_disclosure_required or rec_dict.get("roe_ai_disclosure_required", False)
+            roe_rules.ai_disclosure_required
+            or rec_dict.get("roe_ai_disclosure_required", False)
+            or inferred_ai_disclosure
         ),
+        requires_self_hosted_instance_evidence=inferred_self_hosted_evidence,
         testing_freeze_active=testing_freeze is not None,
         testing_freeze=testing_freeze,
         require_latest_upstream_sync=True,

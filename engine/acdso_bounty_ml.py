@@ -1093,6 +1093,7 @@ class AcdsoBountyMLEnsemble:
 
         # Audit metrics & model card artifacts
         self.training_metrics: Dict[str, Any] = {}
+        self.calibration_diagnostics: Dict[str, Any] = {}
         self.benchmark_report: Dict[str, Any] = {}
         self.feature_importances: Dict[str, float] = {}
         self.pareto_summaries: Dict[str, Any] = {}
@@ -1349,6 +1350,101 @@ class AcdsoBountyMLEnsemble:
                 self.bandit.update("push_cash_draft", xv, -0.25)
                 self.bandit.update("fix_and_reverify", xv, 0.45)
 
+    def _compute_calibration_diagnostics(
+        self,
+        samples: Sequence[LabeledBountySample],
+    ) -> Dict[str, Any]:
+        """
+        Computes Brier scores, 5-bin Expected Calibration Error (ECE), empirical
+        base rates, and explicit small-sample uncertainty guardrails so callers
+        never over-trust optimistic CV scores when positive valid outcomes are sparse.
+        """
+        n = len(samples)
+        if n == 0:
+            return {
+                "n_samples": 0,
+                "positive_valid_count": 0,
+                "calibration_confidence": "INSUFFICIENT_DATA",
+                "small_sample_warning": "No labeled outcome samples available.",
+            }
+
+        def _brier_and_ece(probs: Sequence[float], labels: Sequence[int], n_bins: int = 5) -> Tuple[float, float]:
+            if not probs:
+                return 0.0, 0.0
+            brier = sum((float(p) - float(y)) ** 2 for p, y in zip(probs, labels)) / float(len(probs))
+            ece = 0.0
+            total = float(len(probs))
+            for b in range(n_bins):
+                lo = b / float(n_bins)
+                hi = (b + 1) / float(n_bins)
+                bucket = [
+                    (float(p), float(y))
+                    for p, y in zip(probs, labels)
+                    if (lo <= float(p) < hi) or (b == n_bins - 1 and float(p) == hi)
+                ]
+                if not bucket:
+                    continue
+                avg_p = sum(p for p, _ in bucket) / float(len(bucket))
+                avg_y = sum(y for _, y in bucket) / float(len(bucket))
+                ece += (len(bucket) / total) * abs(avg_p - avg_y)
+            return round(brier, 4), round(ece, 4)
+
+        valid_probs: List[float] = []
+        reject_probs: List[float] = []
+        y_valid_list: List[int] = []
+        y_reject_list: List[int] = []
+        for s in samples:
+            rec = {
+                "program": s.program,
+                "title": s.title,
+                "asset_or_repo": s.repo,
+                "evidence_type": s.text_blob,
+                "failure_tags": s.failure_tags,
+                "age_hours": s.observed_age_hours,
+            }
+            pred = self.predict_draft(rec)
+            valid_probs.append(float(pred.p_valid))
+            reject_probs.append(float(pred.p_reject_na_info))
+            y_valid_list.append(int(s.y_valid))
+            y_reject_list.append(int(s.y_reject_na_info))
+
+        pos_valid = sum(y_valid_list)
+        pos_reject = sum(y_reject_list)
+        brier_valid, ece_valid = _brier_and_ece(valid_probs, y_valid_list)
+        brier_reject, ece_reject = _brier_and_ece(reject_probs, y_reject_list)
+
+        if pos_valid < 15:
+            conf_tier = "LOW_POSITIVE_SAMPLE_CONSERVATIVE"
+            warning_msg = (
+                f"Only {pos_valid} positive valid outcomes in {n} samples (< 15 threshold): "
+                "treat P(valid) and ROC-AUC as high-variance estimates; P(reject) N/A+Duplicate "
+                f"filtering is backed by {pos_reject} negative examples."
+            )
+        elif pos_valid < 40:
+            conf_tier = "MODERATE_CALIBRATION"
+            warning_msg = (
+                f"{pos_valid} positive valid outcomes in {n} samples: moderate calibration; "
+                "continue logging triaged/bounty outcomes to narrow confidence intervals."
+            )
+        else:
+            conf_tier = "WELL_CALIBRATED"
+            warning_msg = ""
+
+        return {
+            "n_samples": n,
+            "positive_valid_count": pos_valid,
+            "positive_reject_count": pos_reject,
+            "empirical_valid_base_rate": round(pos_valid / float(n), 4),
+            "empirical_reject_base_rate": round(pos_reject / float(n), 4),
+            "brier_score_valid": brier_valid,
+            "ece_5bin_valid": ece_valid,
+            "brier_score_reject": brier_reject,
+            "ece_5bin_reject": ece_reject,
+            "calibration_confidence": conf_tier,
+            "small_sample_warning": warning_msg,
+            "low_positive_sample_guard_active": pos_valid < 15,
+        }
+
     def fit(
         self,
         samples: Sequence[LabeledBountySample],
@@ -1356,7 +1452,7 @@ class AcdsoBountyMLEnsemble:
         dataset_meta: Optional[Mapping[str, Any]] = None,
         run_benchmark: bool = True,
     ) -> Dict[str, Any]:
-        """Trains all 4 heads + online bandit + optional 4-baseline matched-seed benchmark."""
+        """Trains all 4 heads + online bandit + calibration diagnostics + optional 4-baseline benchmark."""
         self.dataset_meta = dict(dataset_meta or {})
         self.program_stats = dict(self.dataset_meta.get("program_stats") or {})
         self.dup_repos = list(self.dataset_meta.get("dup_repos") or [])
@@ -1368,6 +1464,7 @@ class AcdsoBountyMLEnsemble:
             self.training_metrics = self._fit_with_stdlib_fallback(samples)
 
         self._warm_start_bandit(samples)
+        self.calibration_diagnostics = self._compute_calibration_diagnostics(samples)
 
         if run_benchmark and len(samples) >= 8:
             self.benchmark_report = self.benchmark_ml_vs_baselines(samples)
@@ -1720,6 +1817,7 @@ class AcdsoBountyMLEnsemble:
                 k: v for k, v in self.dataset_meta.items() if k not in ("program_stats", "dup_repos")
             },
             "training_metrics": self.training_metrics,
+            "calibration_diagnostics": self.calibration_diagnostics,
             "pareto_summaries": self.pareto_summaries,
             "top_feature_correlations": self.feature_importances,
             "bandit_arm_counts": dict(self.bandit.counts),

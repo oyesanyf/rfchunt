@@ -148,6 +148,18 @@ def test_acdso_4head_fit_predict_slot_optimize_benchmark_and_save_load(tmp_path:
     assert card["epistemic_invariants"]["cannot_promote_unresolved_to_proven_runtime"] is True
     assert card["epistemic_invariants"]["draft_only_hitl_enforced"] is True
 
+    # Verify calibration diagnostics & small-sample uncertainty guardrails
+    cal = card["calibration_diagnostics"]
+    assert cal["n_samples"] == 30
+    assert cal["positive_valid_count"] == 6
+    assert cal["low_positive_sample_guard_active"] is True
+    assert cal["calibration_confidence"] == "LOW_POSITIVE_SAMPLE_CONSERVATIVE"
+    assert "high-variance" in cal["small_sample_warning"]
+    assert 0.0 <= cal["brier_score_valid"] <= 1.0
+    assert 0.0 <= cal["ece_5bin_valid"] <= 1.0
+    assert 0.0 <= cal["brier_score_reject"] <= 1.0
+    assert 0.0 <= cal["ece_5bin_reject"] <= 1.0
+
     # Verify 4-baseline matched-seed benchmark with 95% Student-t CIs
     bench = card["benchmark_report"]
     assert bench["status"] == "completed"

@@ -796,3 +796,101 @@ def test_verify_lean_workspace_bare_and_guillemet_axiom_diagnostics(
     assert rep_guil.diagnostics[0].theorem == "«cheat»"
     assert rep_guil.diagnostics[0].line == 2
     assert rep_guil.modules[0].theorems == ["«thm_g»"]
+
+
+def test_draft_quality_gate_enforces_self_hosted_evidence_and_ai_disclosure():
+    from engine.lean_formal_verifier import verify_draft_quality_with_lean4
+    from engine.program_scope_schema import build_program_scope_schema
+
+    # 1. ProgramScopeSchema infers both constraints from real policy wording
+    gl_schema = build_program_scope_schema(
+        program_handle="gitlab",
+        policy_text="All reports must include logs showing vulnerabilities against your own GitLab installation.",
+        dry_run=True,
+    )
+    assert gl_schema.testing_constraints.requires_self_hosted_instance_evidence is True
+
+    okg_schema = build_program_scope_schema(
+        program_handle="okg",
+        policy_text="AI Usage & Disclosure: researchers must disclose AI tool usage.",
+        dry_run=True,
+    )
+    assert okg_schema.testing_constraints.ai_disclosure_required is True
+
+    base_valid = {
+        "title": "Verified boundary finding",
+        "program_handle": "okg",
+        "vulnerability_information": "Reproduced boundary test with AI usage disclosure.",
+        "severity": "high",
+        "matched_structured_scope": True,
+        "eligible_for_submission": True,
+        "explicitly_out_of_scope": False,
+        "verification_kind": "runtimeExploit",
+        "verification_backend": "patch_delta_reproducer",
+        "epistemic_status": "PROVEN_RUNTIME",
+        "evidence_lane": "VERIFIED_EXPLOIT",
+        "poe_level": 3,
+        "claimed_poe_level": 3,
+        "claims_proven_runtime": True,
+        "poc_verified": True,
+        "poc_verified_runtime": True,
+        "runtime_poc_passed": True,
+        "runtime_boundary_test_passed": True,
+        "has_runtime_boundary_test": True,
+        "has_untrusted_taint_reachability": True,
+        "has_reproduced_runtime_poc": True,
+        "has_independent_runtime_oracle": True,
+        "has_multi_engine_corroboration": True,
+        "uses_hardcoded_constant_only": False,
+        "is_raw_escalation_narrative": False,
+        "poc_transcript": "=== RUN TestBoundary\n--- PASS: TestBoundary (0.01s)\nPASS",
+        "taint_path": "untrusted input -> verification sink",
+        "attacker_entry_point": "untrusted input",
+        "trust_boundary": "untrusted caller -> verification boundary",
+        "sink_expression": "verification sink",
+        "detected_by": ["rfchunt_runtime_poe", "patch_delta_reproducer"],
+        "allow_without_repo_source_ast": True,
+        "target_synced_to_latest_upstream": True,
+        "program_schema_parsed": True,
+        "violates_program_schema_rule": False,
+        "auto_submit_forbidden": True,
+        "submission_allowed": False,
+        "requires_archive": False,
+        "archive_present": False,
+        "archive_referenced_in_body": True,
+        "is_duplicate_intent": False,
+    }
+
+    # 2. Missing self-hosted instance evidence is rejected by Lean 4 / mirror
+    res_gl_fail = verify_draft_quality_with_lean4(
+        {
+            **base_valid,
+            "requires_self_hosted_instance_evidence": True,
+            "has_self_hosted_instance_evidence": False,
+        }
+    )
+    assert res_gl_fail["passed"] is False
+    assert "missing_required_self_hosted_instance_evidence" in res_gl_fail["reasons"]
+
+    # 3. Missing AI usage disclosure is rejected; providing disclosure passes
+    res_ai_fail = verify_draft_quality_with_lean4(
+        {
+            **base_valid,
+            "requires_ai_usage_disclosure": True,
+            "has_ai_usage_disclosure": False,
+        }
+    )
+    assert res_ai_fail["passed"] is False
+    assert "missing_required_ai_usage_disclosure" in res_ai_fail["reasons"]
+
+    res_both_pass = verify_draft_quality_with_lean4(
+        {
+            **base_valid,
+            "requires_self_hosted_instance_evidence": True,
+            "has_self_hosted_instance_evidence": True,
+            "requires_ai_usage_disclosure": True,
+            "has_ai_usage_disclosure": True,
+        }
+    )
+    assert res_both_pass["passed"] is True
+    assert res_both_pass["reasons"] == []
