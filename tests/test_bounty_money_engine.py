@@ -218,6 +218,8 @@ def _make_rl_state_file(tmp_path: Path) -> Path:
             {"program_handle": "sea", "program_name": "Sea"},
             {"program_handle": "swan_bitcoin", "program_name": "Swan Bitcoin"},
             {"program_handle": "manulife", "program_name": "Manulife"},
+            {"program_handle": "american_airlines", "program_name": "American Airlines"},
+            {"program_handle": "little_caesars_enterprises", "program_name": "Little Caesars Enterprises"},
         ],
         "testing_freezes": [
             {
@@ -289,6 +291,8 @@ def test_select_paid_cash_targets_prioritizes_private_invites_and_blocks_vdp(tmp
     assert "sea" in handles
     assert "swan_bitcoin" in handles
     assert "ibm" not in handles  # non-paying VDP excluded when cash_only=True
+    assert "american_airlines" not in handles  # live-verified VDP (no monetary rewards)
+    assert "little_caesars_enterprises" not in handles  # live-verified VDP (no bounties)
     private_eligible = [t for t in out["targets"] if t["lane"] == "PRIVATE_INVITE_CASH_BBP" and t["eligible_now"]]
     assert len(private_eligible) >= 2
 

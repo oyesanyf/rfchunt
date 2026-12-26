@@ -542,20 +542,27 @@ def select_paid_cash_targets(
         if not handle or handle in seen:
             continue
         seen.add(handle)
+        is_vdp = handle in KNOWN_NON_PAYING_VDPS or inv.get("offers_bounties") is False
+        if cash_only and is_vdp:
+            continue
         is_frozen = handle in frozen_handles
-        est_bounty = DEFAULT_PROGRAM_PAYOUT_USD.get(handle, 2000.0)
+        est_bounty = 0.0 if is_vdp else DEFAULT_PROGRAM_PAYOUT_USD.get(handle, 2000.0)
         ranked_targets.append({
             "program_handle": handle,
             "program_name": str(inv.get("program_name") or handle),
-            "lane": "PRIVATE_INVITE_CASH_BBP",
-            "offers_bounties": True,
+            "lane": "PRIVATE_INVITE_VDP" if is_vdp else "PRIVATE_INVITE_CASH_BBP",
+            "offers_bounties": not is_vdp,
             "nda_local_only": True,
             "in_testing_freeze": is_frozen,
-            "eligible_now": not is_frozen,
+            "eligible_now": (not is_frozen) and ((not is_vdp) or (not cash_only)),
             "expected_payout_usd": est_bounty,
-            "priority_score": 0.0 if is_frozen else round(0.92 + min(0.07, est_bounty / 50000.0), 4),
+            "priority_score": 0.0 if (is_frozen or is_vdp) else round(0.92 + min(0.07, est_bounty / 50000.0), 4),
             "expires_at": str(inv.get("expires_at") or ""),
-            "skip_reason": "program_testing_freeze_active" if is_frozen else "",
+            "skip_reason": (
+                "program_testing_freeze_active"
+                if is_frozen
+                else ("non_paying_vdp_cash_only" if is_vdp else "")
+            ),
         })
 
     # 2. Public paid cash programs with low historical duplicate/N-A penalty

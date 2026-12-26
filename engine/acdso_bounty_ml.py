@@ -77,6 +77,9 @@ KNOWN_NON_PAYING_VDPS: frozenset[str] = frozenset({
     "us_dept_of_defense",
     "hackerone",
     "hacker journey",
+    "aa",
+    "american_airlines",
+    "little_caesars_enterprises",
 })
 
 # Known unlocked private invite cash BBP handles (NDA-local metadata only)
@@ -86,19 +89,19 @@ KNOWN_PRIVATE_CASH_HANDLES: frozenset[str] = frozenset({
     "copa_airlines",
     "west_bend",
     "swan_bitcoin",
+    "swan-bitcoin",
     "dice",
     "self_financial",
+    "self-financial",
     "benchsci",
-    "american_airlines",
-    "little_caesars_enterprises",
     "manulife",
     "box_private",
 })
 
 # Baseline typical High/Critical payout priors (USD) for unlocked paid BBPs
 DEFAULT_PROGRAM_PAYOUT_USD: Dict[str, float] = {
-    "okg": 3500.0,
-    "gitlab": 3000.0,
+    "okg": 5000.0,
+    "gitlab": 5000.0,
     "cloudflare": 2500.0,
     "coinbase": 5000.0,
     "stripe": 2500.0,
@@ -114,16 +117,16 @@ DEFAULT_PROGRAM_PAYOUT_USD: Dict[str, float] = {
     "vercel": 1500.0,
     "common_codes": 2500.0,
     "arc-bbp": 2500.0,
-    "sea": 2500.0,
-    "material": 2000.0,
+    "sea": 500.0,
+    "material": 3000.0,
     "copa_airlines": 1500.0,
     "west_bend": 1500.0,
-    "swan_bitcoin": 2500.0,
+    "swan_bitcoin": 3000.0,
+    "swan-bitcoin": 3000.0,
     "dice": 1500.0,
-    "self_financial": 2000.0,
+    "self_financial": 1000.0,
+    "self-financial": 1000.0,
     "benchsci": 1500.0,
-    "american_airlines": 2000.0,
-    "little_caesars_enterprises": 1500.0,
     "manulife": 2000.0,
 }
 
