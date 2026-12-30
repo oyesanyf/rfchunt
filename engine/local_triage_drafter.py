@@ -29,7 +29,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from engine.taint_and_poc_gate import evaluate_taint_and_runtime_poc_gate
 
@@ -352,7 +352,7 @@ def extract_local_triage_candidates(
     target_out_dir: Path,
     *,
     target_dir: Path | None = None,
-    max_candidates: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
+    max_candidates: Optional[int] = 0,
     include_workflow_hygiene: bool = False,
     require_taint_and_runtime_poc: bool = True,
 ) -> list[dict[str, Any]]:
@@ -360,6 +360,8 @@ def extract_local_triage_candidates(
     Extracts top production-code HIGH/CRITICAL multi-engine corroborated (or
     `physics_code_field` / `semantic_boundaries`) findings from `target_out_dir`.
     """
+    if isinstance(max_candidates, bool):
+        raise TypeError("max_candidates must be an integer, not bool.")
     if not target_out_dir.is_dir():
         return []
 
@@ -525,8 +527,9 @@ def extract_local_triage_candidates(
         ),
         reverse=True,
     )
-    cap = max(1, min(25, int(max_candidates or DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET)))
-    return raw_candidates[:cap]
+    parsed_cap = 0 if max_candidates is None else int(max_candidates)
+    cap: Optional[int] = None if parsed_cap <= 0 else parsed_cap
+    return raw_candidates if cap is None else raw_candidates[:cap]
 
 
 def _load_manifest(manifest_path: Path) -> dict[str, Any]:
@@ -747,7 +750,7 @@ def generate_local_triage_drafts(
     repo_name: str,
     target_dir: Path | None = None,
     cycle_id: str = "",
-    max_drafts_per_target: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
+    max_drafts_per_target: Optional[int] = 0,
     dry_run: bool = False,
     require_taint_and_runtime_poc: bool = True,
 ) -> dict[str, Any]:
@@ -755,6 +758,8 @@ def generate_local_triage_drafts(
     Extracts top production-code corroborated findings for one target and writes
     deduplicated local Markdown triage drafts into `local_drafts_dir`.
     """
+    if isinstance(max_drafts_per_target, bool):
+        raise TypeError("max_drafts_per_target must be an integer, not bool.")
     candidates = extract_local_triage_candidates(
         target_out_dir,
         target_dir=target_dir,
@@ -870,7 +875,7 @@ def generate_local_triage_drafts(
 def backfill_local_triage_drafts_from_cycles(
     out_root: Path,
     *,
-    max_drafts_per_target: int = DEFAULT_MAX_LOCAL_DRAFTS_PER_TARGET,
+    max_drafts_per_target: Optional[int] = 0,
     dry_run: bool = False,
     require_taint_and_runtime_poc: bool = True,
 ) -> dict[str, Any]:

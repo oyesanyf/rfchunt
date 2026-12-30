@@ -2488,7 +2488,7 @@ def synthesize_and_stage_drafts(
     program_handle: str,
     repo_path: str,
     out_dir: str = "reports/hackerone",
-    max_drafts: int = 3,
+    max_drafts: int | None = 0,
     dry_run: bool = False,
     eligibility_db: Any | None = None,
     eligibility_db_path: str | None = None,
@@ -2525,7 +2525,8 @@ def synthesize_and_stage_drafts(
         raise ValueError(f"Invalid program_handle: {program_handle!r}")
     if isinstance(max_drafts, bool):
         raise TypeError("max_drafts must be an integer, not bool.")
-    eff_max_drafts = max(1, min(10, int(max_drafts if max_drafts is not None else 3)))
+    parsed_max_drafts = 0 if max_drafts is None else int(max_drafts)
+    eff_max_drafts: int | None = None if parsed_max_drafts <= 0 else parsed_max_drafts
 
     repo_root = Path(str(repo_path or "")).resolve(strict=True)
     if not repo_root.is_dir():
@@ -2763,7 +2764,7 @@ def synthesize_and_stage_drafts(
     lean4_dir = Path(__file__).resolve().parent / "formal" / "lean4"
 
     for idx, f_item in enumerate(triaged_list):
-        if len(staged_drafts) >= eff_max_drafts:
+        if eff_max_drafts is not None and len(staged_drafts) >= eff_max_drafts:
             break
 
         raw_file = str(f_item.get("file_path") or f_item.get("file") or "").strip()
@@ -3372,6 +3373,8 @@ def synthesize_and_stage_drafts(
         "filtered_unsubstantiated_count": filtered_unsubstantiated_count,
         "qa_passed_count": qa_passed_count,
         "staged_count": staged_count,
+        "max_drafts": 0 if eff_max_drafts is None else eff_max_drafts,
+        "unlimited_drafts": eff_max_drafts is None,
         "staged_drafts": staged_drafts,
         "verification_zip_paths": verification_zip_paths,
         "verification_zip_count": len(verification_zip_paths),
@@ -4419,7 +4422,12 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "program_handle": {"type": "string"},
                 "repo_path": {"type": "string"},
                 "out_dir": {"type": "string", "default": "reports/hackerone"},
-                "max_drafts": {"type": "integer", "default": 3, "minimum": 1, "maximum": 10},
+                "max_drafts": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "description": "Maximum drafts to stage locally (0 = unlimited).",
+                },
                 "dry_run": {"type": "boolean", "default": False},
                 "eligibility_db_path": {"type": "string"},
                 "tickets_db_path": {"type": "string"},
@@ -4525,7 +4533,12 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "reports_dir": {"type": "string", "default": "reports"},
                 "cdp_url": {"type": "string", "default": "http://127.0.0.1:9222"},
                 "include_api_intents": {"type": "boolean", "default": True},
-                "max_drafts": {"type": "integer", "default": 5, "minimum": 1, "maximum": 25},
+                "max_drafts": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "description": "Maximum drafts to save to HackerOne portal (0 = unlimited).",
+                },
                 "verify_in_portal": {"type": "boolean", "default": True},
                 "dry_run": {"type": "boolean", "default": True},
                 "auto_submit": {"type": "boolean", "default": False},
@@ -4715,7 +4728,7 @@ class BugBountyMCPServer:
             raw_findings = args.get("findings")
             if not isinstance(raw_findings, list):
                 raise TypeError("findings must be a list of finding dicts.")
-            raw_max = args.get("max_drafts", 3)
+            raw_max = args.get("max_drafts", 0)
             if isinstance(raw_max, bool):
                 raise TypeError("max_drafts must be an integer, not bool.")
             return synthesize_and_stage_drafts(
@@ -4723,7 +4736,7 @@ class BugBountyMCPServer:
                 program_handle=str(args["program_handle"]),
                 repo_path=str(args["repo_path"]),
                 out_dir=str(args.get("out_dir") or "reports/hackerone"),
-                max_drafts=int(raw_max if raw_max is not None else 3),
+                max_drafts=0 if raw_max is None else int(raw_max),
                 dry_run=_parse_strict_bool_arg(args.get("dry_run", False), field_name="dry_run"),
                 eligibility_db_path=args.get("eligibility_db_path"),
                 tickets_db_path=args.get("tickets_db_path"),
@@ -5556,7 +5569,7 @@ class BugBountyMCPServer:
                 raise PermissionError(
                     "Draft-Only HITL Law: auto_submit and confirm_submit must be False in bb_save_portal_drafts (draft_only_hitl_enforced)."
                 )
-            raw_max = args.get("max_drafts", 5)
+            raw_max = args.get("max_drafts", 0)
             if isinstance(raw_max, bool):
                 raise TypeError("max_drafts must be an integer, not bool.")
             raw_paths = args.get("staged_draft_paths")
@@ -5571,7 +5584,7 @@ class BugBountyMCPServer:
                     args.get("include_api_intents", True),
                     field_name="include_api_intents",
                 ),
-                max_drafts=int(raw_max if raw_max is not None else 5),
+                max_drafts=0 if raw_max is None else int(raw_max),
                 verify_in_portal=_parse_strict_bool_arg(
                     args.get("verify_in_portal", True),
                     field_name="verify_in_portal",

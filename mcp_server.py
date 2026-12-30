@@ -2580,10 +2580,9 @@ class TerminatorMCPServer:
                         "dry_run": {"type": "boolean", "default": True},
                         "max_drafts": {
                             "type": "integer",
-                            "default": 5,
-                            "minimum": 1,
-                            "maximum": 25,
-                            "description": "Maximum number of ready drafts to stage per cycle (clamped 1..25)",
+                            "default": 0,
+                            "minimum": 0,
+                            "description": "Maximum number of ready drafts to stage per cycle (0 = unlimited).",
                         },
                         "structured_scopes": {
                             "type": "array",
@@ -2737,10 +2736,9 @@ class TerminatorMCPServer:
                         "dry_run": {"type": "boolean", "default": True},
                         "max_drafts": {
                             "type": "integer",
-                            "default": 5,
-                            "minimum": 1,
-                            "maximum": 25,
-                            "description": "Maximum number of ready drafts to stage per cycle (clamped 1..25)",
+                            "default": 0,
+                            "minimum": 0,
+                            "description": "Maximum number of ready drafts to stage per cycle (0 = unlimited).",
                         },
                         "structured_scopes": {
                             "type": "array",
@@ -3326,7 +3324,12 @@ class TerminatorMCPServer:
                         "reports_dir": {"type": "string", "default": "reports"},
                         "cdp_url": {"type": "string", "default": "http://127.0.0.1:9222"},
                         "include_api_intents": {"type": "boolean", "default": True},
-                        "max_drafts": {"type": "integer", "default": 5, "minimum": 1, "maximum": 25},
+                        "max_drafts": {
+                            "type": "integer",
+                            "default": 0,
+                            "minimum": 0,
+                            "description": "Maximum drafts to save to HackerOne portal (0 = unlimited).",
+                        },
                         "verify_in_portal": {"type": "boolean", "default": True},
                         "dry_run": {"type": "boolean", "default": True},
                         "auto_submit": {"type": "boolean", "default": False},
@@ -6753,10 +6756,12 @@ class TerminatorMCPServer:
             dry_run = bool(self._parse_strict_bool(args, "dry_run", True))
             include_cool_off = bool(self._parse_strict_bool(args, "include_cool_off", False))
             allow_static_only = bool(self._parse_strict_bool(args, "allow_static_only", False))
-            raw_max_drafts = args.get("max_drafts", 5)
+            raw_max_drafts = args.get("max_drafts", 0)
             if isinstance(raw_max_drafts, bool):
                 raise TypeError("max_drafts must be an integer, not bool.")
-            max_drafts = max(1, min(25, int(raw_max_drafts if raw_max_drafts is not None else 5)))
+            parsed_max_drafts = 0 if raw_max_drafts is None else int(raw_max_drafts)
+            eff_max_drafts: Optional[int] = None if parsed_max_drafts <= 0 else parsed_max_drafts
+            max_drafts = 0 if eff_max_drafts is None else eff_max_drafts
             out_dir = self._parse_strict_str(args, "output_dir", "reports") or "reports"
             out_base = self._resolve_reports_base(out_dir)
             explicit_scopes = args.get("structured_scopes") if isinstance(args.get("structured_scopes"), list) else None
@@ -7116,7 +7121,7 @@ class TerminatorMCPServer:
                         "matched_report_id": rep.get("id"),
                         "report_url": f"https://hackerone.com/reports/{rep.get('id')}",
                     }
-                if posted_count >= max_drafts:
+                if eff_max_drafts is not None and posted_count >= eff_max_drafts:
                     return None
 
                 # R5 Fail-Closed Structured Scope Resolution
@@ -7583,7 +7588,7 @@ class TerminatorMCPServer:
                     continue
                 if st not in allowed_ticket_states:
                     continue
-                if posted_count >= max_drafts:
+                if eff_max_drafts is not None and posted_count >= eff_max_drafts:
                     break
                 raw_md = str(t.get("markdown_path") or t.get("local_markdown_path") or "").strip()
                 md_path = Path(raw_md) if raw_md else None
@@ -7810,7 +7815,7 @@ class TerminatorMCPServer:
             h1_dir = out_base / "hackerone"
             if h1_dir.is_dir():
                 for jp in sorted(h1_dir.glob("*.json")):
-                    if posted_count >= max_drafts:
+                    if eff_max_drafts is not None and posted_count >= eff_max_drafts:
                         break
                     staged_json_drafts_scanned += 1
                     try:
@@ -8058,6 +8063,7 @@ class TerminatorMCPServer:
                     "existing_portal_intents_count": len(existing_intents_list),
                     "include_cool_off": include_cool_off,
                     "max_drafts": max_drafts,
+                    "unlimited_drafts": eff_max_drafts is None,
                     "draft_urls": draft_urls,
                     "attachment_zip_paths": attachment_zip_paths,
                     "uploaded_attachments_count": uploaded_attachments_count,
@@ -9265,8 +9271,8 @@ class TerminatorMCPServer:
                 raise PermissionError(
                     "Draft-Only HITL Law: auto_submit and confirm_submit must be False in save_portal_drafts (draft_only_hitl_enforced)."
                 )
-            raw_max = self._parse_strict_int(args, "max_drafts", 5, min_val=1, max_val=25)
-            max_drafts = 5 if raw_max is None else int(raw_max)
+            raw_max = self._parse_strict_int(args, "max_drafts", 0, min_val=0)
+            max_drafts = 0 if raw_max is None else int(raw_max)
             raw_paths = args.get("staged_draft_paths")
             if raw_paths is not None and not isinstance(raw_paths, list):
                 raise TypeError("staged_draft_paths must be a list of file paths.")
