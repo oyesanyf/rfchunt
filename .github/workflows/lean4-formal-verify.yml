@@ -27,29 +27,8 @@ on:
       - "tests/test_atlas_llm_evaluator.py"
       - ".github/workflows/lean4-formal-verify.yml"
   pull_request:
-    paths:
-      - "formal/lean4/**"
-      - "engine/lean_formal_verifier.py"
-      - "engine/program_scope_schema.py"
-      - "engine/dream_nextgen_rl.py"
-      - "engine/dream_rsi_optimizer.py"
-      - "engine/openpipe_art_bridge.py"
-      - "engine/ensemble_orchestrator.py"
-      - "engine/cyberstrike_ai_bridge.py"
-      - "engine/mitre_atlas_stix.py"
-      - "engine/atlas_llm_evaluator.py"
-      - "tests/test_lean_formal_verifier.py"
-      - "tests/test_program_scope_schema_regression.py"
-      - "tests/test_all_skills_and_codebase_regression.py"
-      - "tests/test_h1_email_rules_dec2026.py"
-      - "tests/test_lean4_draft_quality_gate.py"
-      - "tests/test_dream_nextgen_rl_and_dapo.py"
-      - "tests/e2e_formal_scope_gha/**"
-      - "tests/test_ensemble_orchestrator.py"
-      - "tests/test_cyberstrike_ai_integration.py"
-      - "tests/test_mitre_atlas_stix.py"
-      - "tests/test_atlas_llm_evaluator.py"
-      - ".github/workflows/lean4-formal-verify.yml"
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
