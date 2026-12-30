@@ -93,6 +93,8 @@ structure DraftCandidate where
   hasSelfHostedInstanceEvidence : Bool := true
   requiresAiUsageDisclosure : Bool := false
   hasAiUsageDisclosure : Bool := true
+  runtimeEnvironmentFaithful : Bool := true
+  requiresDeveloperPolicyMisconfig : Bool := false
   deriving DecidableEq, Repr
 
 /-- Gate 1: Target must match an eligible structured scope, not be explicitly out-of-scope or deprecated, not be in an active testing freeze, be synced to latest upstream, and comply with a parsed ProgramScopeSchema. -/
@@ -111,13 +113,13 @@ def epistemicHonest (d : DraftCandidate) : Bool :=
   match d.verificationKind with
   | .staticAst => !d.claimsProvenRuntime && decide (d.claimedPoeLevel ≤ 2)
   | .staticFormal => !d.claimsProvenRuntime && decide (d.claimedPoeLevel ≤ 2)
-  | .runtimeExploit => d.hasRuntimeBoundaryTest && decide (d.claimedPoeLevel ≤ 3)
+  | .runtimeExploit => d.hasRuntimeBoundaryTest && d.runtimeEnvironmentFaithful && decide (d.claimedPoeLevel ≤ 3)
 
 /-- Gate 3: Rejects documentation/Markdown files and docstring/comment-only lines. -/
 def nonNoiseSource (d : DraftCandidate) : Bool :=
   !d.isDocOrMarkdown && !d.isDocstringOrComment
 
-/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, raw escalation, helper-string-only, unchained open-redirect, and offline outbound-path-rewrite FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
+/-- Gate 4: Rejects refuted, hardcoded-URL, hardcoded-constant, raw escalation, helper-string-only, unchained open-redirect, offline outbound-path-rewrite, unfaithful substitute-runtime, and developer-policy-misconfig-only FPs, and requires untrusted taint reachability plus a reproduced runtime PoC. -/
 def substantiatedBoundary (d : DraftCandidate) : Bool :=
   !d.proofOracleRefuted &&
   !d.isHardcodedUrlParameterizedFp &&
@@ -128,7 +130,9 @@ def substantiatedBoundary (d : DraftCandidate) : Bool :=
   !d.isOfflineOutboundPathRewriteOnly &&
   d.hasUntrustedTaintReachability &&
   d.hasRuntimeBoundaryTest &&
-  d.hasReproducedRuntimePoc
+  d.hasReproducedRuntimePoc &&
+  d.runtimeEnvironmentFaithful &&
+  !d.requiresDeveloperPolicyMisconfig
 
 /-- Gate 5b: Enforces mandatory program-specific evidence & disclosure rules (e.g., self-managed GitLab instance logs/screenshots and OKG AI-usage disclosure). -/
 def policyEvidenceCompliant (d : DraftCandidate) : Bool :=
@@ -187,6 +191,14 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     if !(d.hasRuntimeBoundaryTest && d.hasReproducedRuntimePoc)
     then ["missing_reproduced_runtime_poc"]
     else []
+  let r9c :=
+    if !d.runtimeEnvironmentFaithful
+    then ["unfaithful_substitute_runtime_harness"]
+    else []
+  let r9d :=
+    if d.requiresDeveloperPolicyMisconfig
+    then ["requires_developer_policy_misconfiguration"]
+    else []
   let r10 := if !d.autoSubmitForbidden then ["hitl_auto_submit_not_forbidden"] else []
   let r11 := if d.submissionAllowed then ["hitl_submission_allowed_forbidden"] else []
   let r12 := if d.requiresArchive && !d.archivePresent then ["missing_verification_archive"] else []
@@ -203,7 +215,7 @@ def gateRejectionReasons (d : DraftCandidate) : List String :=
     if d.requiresAiUsageDisclosure && !d.hasAiUsageDisclosure
     then ["missing_required_ai_usage_disclosure"]
     else []
-  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r3d ++ r3e ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r10 ++ r11 ++ r12 ++ r13 ++ r14 ++ r15 ++ r16
+  r1 ++ r2 ++ r3 ++ r3a ++ r3b ++ r3c ++ r3d ++ r3e ++ r4 ++ r5 ++ r6 ++ r7 ++ r8 ++ r8a ++ r8b ++ r8c ++ r8d ++ r8e ++ r8f ++ r9 ++ r9b ++ r9c ++ r9d ++ r10 ++ r11 ++ r12 ++ r13 ++ r14 ++ r15 ++ r16
 
 /-- Master soundness theorem: passing `evaluateDraftGate` entails all five gate predicates. -/
 theorem draft_gate_sound (d : DraftCandidate)
@@ -306,7 +318,7 @@ theorem draft_gate_requires_r3_taint_and_runtime_poc (d : DraftCandidate)
   have hSub : substantiatedBoundary d = true := (draft_gate_sound d h).2.2.2.1
   unfold substantiatedBoundary at hSub
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hSub
-  rcases hSub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hConst⟩, hRaw⟩, _⟩, _⟩, _⟩, hTaint⟩, hRt⟩, hPoc⟩
+  rcases hSub with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hConst⟩, hRaw⟩, _⟩, _⟩, _⟩, hTaint⟩, hRt⟩, hPoc⟩, _⟩, _⟩
   exact ⟨hConst, hRaw, hTaint, hRt, hPoc⟩
 
 /-- Deprecated or archived SDKs/assets (precedent: Shopify #4337770 PHP SDK) are always rejected. -/
@@ -399,5 +411,19 @@ theorem draft_gate_requires_policy_evidence (d : DraftCandidate)
   unfold attachmentAndHitlCompliant at hHitl
   simp only [Bool.and_eq_true] at hHitl
   exact hHitl.2
+
+/-- Candidates tested in an unfaithful substitute runtime (precedent: Cloudflare #4337618 Node `undici` `redirect: "follow"` vs `workerd` `"manual"`) are always rejected. -/
+theorem unfaithful_runtime_harness_rejected (d : DraftCandidate)
+    (hUnfaithful : d.runtimeEnvironmentFaithful = false) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hUnfaithful]
+
+/-- Candidates whose only fail-open path depends on developer-authored policy misconfiguration (e.g., mixed-case `deniedHosts` against lowercased WHATWG `url.hostname`) are always rejected from bounty drafting. -/
+theorem developer_policy_misconfig_only_rejected (d : DraftCandidate)
+    (hMisconfig : d.requiresDeveloperPolicyMisconfig = true) :
+    evaluateDraftGate d = false := by
+  unfold evaluateDraftGate substantiatedBoundary
+  simp [hMisconfig]
 
 end DraftQualityGate

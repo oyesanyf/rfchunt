@@ -321,6 +321,17 @@ _FAILURE_TAXONOMY_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "substitute_runtime_redirect_mode_mismatch",
+        re.compile(
+            r"(?:request\s+that\s+arrives\s+uses\s+[`']?manual[`']?\s+redirects?|"
+            r"fetch\s*\(\s*request\s*\)\s+preserves\s+the\s+request\s+mode|"
+            r"original\s+[`']?request\.redirect[`']?\s+value|"
+            r"use\s+the\s+reported\s+released\s+package\s+without\s+changes|"
+            r"documented\s+containers\s+interception\s+flow)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 _TZ_OFFSETS_MINUTES: Dict[str, int] = {
@@ -1095,6 +1106,8 @@ def parse_gmail_h1_message(msg: Dict[str, Any]) -> Optional[HackerOneEmailFeedba
 
     if outcome in ("bounty_awarded", "resolved", "triaged"):
         rec_action = "reinforce_positive_archetype"
+    elif "substitute_runtime_redirect_mode_mismatch" in failure_tags:
+        rec_action = "enforce_target_runtime_fidelity_gate"
     elif "program_testing_freeze_active" in failure_tags:
         rec_action = "enforce_program_testing_freeze_gate"
     elif "offline_outbound_url_rewrite_no_live_authz_impact" in failure_tags:

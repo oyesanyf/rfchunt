@@ -2341,6 +2341,17 @@ def _evaluate_runtime_poc(
     ):
         return False, "Runtime PoC transcript contains static-only or missing-PoC disclaimer."
 
+    # 6. Target-platform Runtime Fidelity check (blocks substitute Node/undici shims on workerd/Browser/Edge targets)
+    from engine.runtime_fidelity_gate import RuntimeFidelityGate
+
+    rf_verdict = RuntimeFidelityGate.evaluate_runtime_fidelity(
+        cand,
+        verification_meta=merged_meta,
+        poc_transcript=transcript,
+    )
+    if not rf_verdict.runtime_environment_faithful:
+        return False, f"unfaithful_substitute_runtime:{rf_verdict.rationale}"
+
     return True, ""
 
 
@@ -2374,6 +2385,9 @@ def evaluate_taint_and_runtime_poc_gate(
             "uses_hardcoded_constant_only": False,
             "is_raw_escalation_narrative": False,
             "has_reproduced_runtime_poc": False,
+            "runtime_environment_faithful": False,
+            "required_target_runtime": "generic_native",
+            "executed_runtime": "none",
             "taint_source": "",
             "vulnerable_mechanism": "",
             "sink_expression": "",
@@ -2402,13 +2416,26 @@ def evaluate_taint_and_runtime_poc_gate(
     sink_hint = struct_sink or str(_pick(cand, "sink_expression", "sink", "code_snippet", "snippet") or "") or title
     ast_info = _inspect_repo_source_ast(repo_root, resolved_file, eff_line, sink_hint)
 
-    # Evaluate runtime PoC upfront so all 4 return booleans are always accurate
+    # Evaluate runtime PoC & target-platform runtime fidelity upfront so all return booleans are accurate
+    from engine.runtime_fidelity_gate import RuntimeFidelityGate
+
+    rf_verdict = RuntimeFidelityGate.evaluate_runtime_fidelity(
+        cand,
+        repo_path=eff_repo_path,
+        verification_meta=verification_meta,
+        poc_transcript=str(poc_transcript or ""),
+    )
+    runtime_environment_faithful = bool(rf_verdict.runtime_environment_faithful)
     has_reproduced_runtime_poc, poc_fail_reason = _evaluate_runtime_poc(
         cand,
         verification_meta,
         str(poc_transcript or ""),
         narrative_blob,
     )
+    if not runtime_environment_faithful:
+        has_reproduced_runtime_poc = False
+        if not poc_fail_reason:
+            poc_fail_reason = rf_verdict.rationale
 
     # Determine uses_hardcoded_constant_only
     explicit_hc_const = _coerce_strict_bool(
@@ -2522,6 +2549,9 @@ def evaluate_taint_and_runtime_poc_gate(
                 "Missing end-to-end reachability from a recognized untrusted external input source "
                 "through a concrete vulnerable mechanism to the sink."
             )
+    elif not runtime_environment_faithful:
+        rejection_code = "blocked_unfaithful_substitute_runtime"
+        reason = rf_verdict.rationale or poc_fail_reason or "Runtime PoC executed in an unfaithful substitute runtime."
     elif not has_reproduced_runtime_poc:
         rejection_code = "blocked_missing_runtime_poc"
         reason = poc_fail_reason or "Missing reproduced runtime proof of concept."
@@ -2538,6 +2568,9 @@ def evaluate_taint_and_runtime_poc_gate(
         "uses_hardcoded_constant_only": uses_hardcoded_constant_only,
         "is_raw_escalation_narrative": is_raw_escalation_narrative,
         "has_reproduced_runtime_poc": has_reproduced_runtime_poc,
+        "runtime_environment_faithful": runtime_environment_faithful,
+        "required_target_runtime": rf_verdict.required_runtime,
+        "executed_runtime": rf_verdict.executed_runtime,
         "taint_source": effective_src if has_untrusted_taint_reachability else "",
         "vulnerable_mechanism": effective_mech,
         "sink_expression": effective_sink,

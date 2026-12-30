@@ -81,6 +81,7 @@ structure VerifierGateInput where
   faultInjectionFailedErrorPath : Bool
   evidenceStandardMet           : Bool
   missingObligations            : Nat
+  runtimeEnvironmentFaithful    : Bool := true
   deriving DecidableEq, Repr
 
 /-- Input record for Fail-Before-Fix / Pass-After-Fix patch-delta verification. -/
@@ -119,7 +120,7 @@ def deriveVerifierEpistemic (x : VerifierGateInput) : EpistemicState :=
         else
           match x.outcome with
           | VerifierOutcome.reproducedCounterexample =>
-            if x.preconditionsValid then
+            if x.preconditionsValid && x.runtimeEnvironmentFaithful then
               EpistemicState.provenRuntime
             else
               EpistemicState.unresolved
@@ -374,5 +375,17 @@ theorem witness_handoff_requires_runtime_replay_for_proven_runtime
   cases hp : w.preconditionsValid <;>
   cases hs : w.staticCounterexampleValid <;>
   simp_all
+
+/-- Theorem 16: Dynamic runtime tests executed in an unfaithful substitute runtime (e.g., plain Node.js `undici` instead of `workerd`) NEVER promote to PROVEN_RUNTIME. -/
+theorem substitute_runtime_never_proven_runtime
+    (x : VerifierGateInput)
+    (hc : x.vClass = VerifierClass.dynamicRuntimePbt)
+    (hUnfaithful : x.runtimeEnvironmentFaithful = false) :
+    deriveVerifierEpistemic x ≠ EpistemicState.provenRuntime := by
+  unfold deriveVerifierEpistemic
+  cases x.outcome <;> simp [hc, hUnfaithful]
+  all_goals
+    split <;> try simp
+    split <;> simp
 
 end RFCHunt.EvidenceVerifier
