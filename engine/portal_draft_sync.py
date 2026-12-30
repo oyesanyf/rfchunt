@@ -1989,7 +1989,7 @@ def collect_eligible_portal_draft_candidates(
     repo_root: Optional[Union[str, Path]] = None,
     enforce_lean4_gate: bool = True,
     dry_run: bool = True,
-    max_drafts: int = 25,
+    max_drafts: Optional[int] = 0,
 ) -> Dict[str, Any]:
     """
     Collects, filters, deduplicates, and validates eligible HackerOne Web Portal
@@ -1998,12 +1998,15 @@ def collect_eligible_portal_draft_candidates(
       b) `HackerOneTicketStore` SQLite tickets (`<reports_dir>/hackerone/hackerone_tickets.db`)
       c) Existing HackerOne API `report_intents` (when `include_api_intents=True`)
     """
+    if isinstance(max_drafts, bool):
+        raise TypeError("max_drafts must be an integer, not bool.")
     clean_handle = validate_hackerone_handle(program_handle) if program_handle else None
     reports_root = Path(reports_dir)
     h1_dir = reports_root / "hackerone"
     db_path = h1_dir / "hackerone_tickets.db"
     eff_repo_root = Path(repo_root).resolve(strict=False) if repo_root else None
-    cap = max(1, min(100, int(max_drafts or 25)))
+    parsed_cap = 0 if max_drafts is None else int(max_drafts)
+    cap: Optional[int] = None if parsed_cap <= 0 else parsed_cap
 
     staged_paths: List[Path] = []
     seen_path_strs: Set[str] = set()
@@ -3148,7 +3151,7 @@ def collect_eligible_portal_draft_candidates(
         advisory = f"[FLAGGED & SKIPPED #508128] {BLOCKED_508128_ADVISORY}"
 
     return {
-        "candidates": candidates[:cap],
+        "candidates": candidates if cap is None else candidates[:cap],
         "total_eligible_before_cap": len(candidates),
         "skipped": skipped,
         "skipped_noise_count": skipped_noise_count,
@@ -4193,7 +4196,7 @@ def save_portal_drafts_via_cdp(
     reports_dir: Union[str, Path] = "reports",
     cdp_url: str = "http://127.0.0.1:9222",
     include_api_intents: bool = True,
-    max_drafts: int = 5,
+    max_drafts: Optional[int] = 0,
     verify_in_portal: bool = True,
     dry_run: bool = True,
     api_client: Optional[Any] = None,
@@ -4216,12 +4219,15 @@ def save_portal_drafts_via_cdp(
         kwargs=kwargs,
     )
 
+    if isinstance(max_drafts, bool):
+        raise TypeError("max_drafts must be an integer, not bool.")
     clean_cdp_url = _validate_loopback_cdp_url(cdp_url)
     eff_dry_run = _parse_strict_bool(dry_run, field_name="dry_run")
     eff_include_intents = _parse_strict_bool(include_api_intents, field_name="include_api_intents")
     eff_verify = _parse_strict_bool(verify_in_portal, field_name="verify_in_portal")
     eff_lean4 = _parse_strict_bool(enforce_lean4_gate, field_name="enforce_lean4_gate")
-    eff_max = max(1, min(25, int(max_drafts if max_drafts is not None else 5)))
+    parsed_eff = 0 if max_drafts is None else int(max_drafts)
+    eff_max: Optional[int] = None if parsed_eff <= 0 else parsed_eff
 
     base_flags = {
         "submission_allowed": False,
@@ -4230,6 +4236,8 @@ def save_portal_drafts_via_cdp(
         "draft_only_hitl_enforced": True,
         "portal_drafts_url": PORTAL_DRAFTS_URL,
         "cdp_url": clean_cdp_url,
+        "max_drafts": 0 if eff_max is None else eff_max,
+        "unlimited_drafts": eff_max is None,
     }
 
     if eff_dry_run:
@@ -4243,7 +4251,7 @@ def save_portal_drafts_via_cdp(
             repo_root=repo_root,
             enforce_lean4_gate=eff_lean4,
             dry_run=True,
-            max_drafts=eff_max,
+            max_drafts=0 if eff_max is None else eff_max,
         )
         planned_results = [
             {
@@ -4357,10 +4365,10 @@ def save_portal_drafts_via_cdp(
             repo_root=repo_root,
             enforce_lean4_gate=eff_lean4,
             dry_run=False,
-            max_drafts=eff_max,
+            max_drafts=0 if eff_max is None else eff_max,
         )
 
-        for cand in collected["candidates"][:eff_max]:
+        for cand in (collected["candidates"] if eff_max is None else collected["candidates"][:eff_max]):
             cand_prog = str(cand.get("program_handle") or "").strip().lower()
             cand_title = str(cand.get("title") or "")
             dup_live = next(

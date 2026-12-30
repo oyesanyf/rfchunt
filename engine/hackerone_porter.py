@@ -1467,6 +1467,11 @@ def _load_dotenv_credentials(workspace_root: Optional[Path] = None) -> Tuple[str
         search_roots.append(Path(workspace_root))
     search_roots.append(Path.cwd())
     search_roots.append(repo_root)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        local_appdata = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_appdata:
+            search_roots.append(Path(local_appdata) / "HugOS IDE" / "rfchunt")
+        search_roots.append(Path.home() / ".rfchunt")
 
     seen_paths: set[Path] = set()
     candidates: List[Path] = []
