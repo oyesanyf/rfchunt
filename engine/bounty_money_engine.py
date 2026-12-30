@@ -854,6 +854,32 @@ class BountyMoneyEngine:
                 continue
 
             verdict_obj = DraftTriageVerdict(**v_dict)
+
+            # Upstream filter: route speculative LEAD [POE=1] narratives to noise_filtered
+            # before they hit DraftQualityGate so cycles don't waste time rejecting unverified leads.
+            raw_title = str(verdict_obj.title or raw_cand.get("title") or "")
+            raw_poe = raw_cand.get("poe_level", raw_cand.get("claimed_poe_level"))
+            is_speculative_lead = (
+                "LEAD [POE=1]" in raw_title
+                or "[ZERO_DAY_CANDIDATE]" in raw_title
+                or (
+                    raw_poe is not None
+                    and int(raw_poe) <= 1
+                    and not bool(raw_cand.get("poc_verified_runtime"))
+                    and not bool(raw_cand.get("formal_proof"))
+                )
+            )
+            if is_speculative_lead:
+                gate_records.append({
+                    "report_id": rid,
+                    "fingerprint": fp,
+                    "program": prog,
+                    "triage_tier": v_dict["triage_tier"],
+                    "status": "noise_filtered_speculative_poe1",
+                    "reason": "Filtered speculative LEAD [POE=1] narrative upstream before DraftQualityGate",
+                })
+                continue
+
             # Mandatory ProgramScopeSchema check
             schema = self._resolve_program_schema(prog, draft=raw_cand, dry_run=dry_run)
             schema_verdict = evaluate_finding_against_program_schema(
