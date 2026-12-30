@@ -188,6 +188,11 @@ class EvidenceStandardGate:
         if runtime_verified or (not is_flaky and poe_level >= 3 and has_runtime_output) or (
             not is_flaky and _LIVE_RUNTIME_TRACE_RX.search(evidence_blob)
         ):
+            from engine.runtime_fidelity_gate import RuntimeFidelityGate
+
+            rf_v = RuntimeFidelityGate.evaluate_runtime_fidelity(finding)
+            if not rf_v.runtime_environment_faithful:
+                return EvidenceLevel.LEVEL_2_MOCK_HARNESS
             return EvidenceLevel.LEVEL_3_LIVE_RUNTIME_POE
 
         # 3. Check for unit mock or symbolic harness (Level 2)
@@ -222,6 +227,21 @@ class EvidenceStandardGate:
                 rationale=ps_v.rationale,
                 recommended_route=ps_v.recommended_route,
                 target_ticket_state=ps_v.target_ticket_state,
+            )
+
+        from engine.runtime_fidelity_gate import RuntimeFidelityGate
+
+        rf_v = RuntimeFidelityGate.evaluate_runtime_fidelity(finding)
+        if not rf_v.runtime_environment_faithful:
+            return EvidenceStandardVerdict(
+                is_eligible=False,
+                verdict="EVIDENCE_STANDARD_UNMET",
+                finding_evidence_level=min(found_level, EvidenceLevel.LEVEL_2_MOCK_HARNESS),
+                required_evidence_level=req_level,
+                target_category=target_cat,
+                rationale=rf_v.rationale,
+                recommended_route="RUN_LIVE_POC_FIRST",
+                target_ticket_state="needs_live_poc",
             )
 
         if found_level >= req_level:

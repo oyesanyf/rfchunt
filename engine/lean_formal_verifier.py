@@ -3197,6 +3197,35 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     else:
         has_ai_usage_disclosure = True
 
+    raw_rt_faithful = _pick_first_present(
+        candidate,
+        "runtime_environment_faithful",
+        "runtimeEnvironmentFaithful",
+    )
+    if raw_rt_faithful is not None:
+        runtime_environment_faithful = _safe_bool_flag(raw_rt_faithful, True) and bool(
+            r3_res.get("runtime_environment_faithful", True)
+        )
+    else:
+        runtime_environment_faithful = bool(r3_res.get("runtime_environment_faithful", True))
+
+    raw_dev_misconfig = _pick_first_present(
+        candidate,
+        "requires_developer_policy_misconfig",
+        "requiresDeveloperPolicyMisconfig",
+        "policy_pattern_has_uppercase",
+    )
+    if raw_dev_misconfig is not None:
+        requires_developer_policy_misconfig = _safe_bool_flag(raw_dev_misconfig, False)
+    else:
+        po_w = (
+            candidate.get("proof_oracle", {}).get("witness", {})
+            if isinstance(candidate.get("proof_oracle"), Mapping)
+            and isinstance(candidate.get("proof_oracle", {}).get("witness"), Mapping)
+            else {}
+        )
+        requires_developer_policy_misconfig = bool(po_w.get("requires_developer_policy_misconfig") is True)
+
     return {
         "matched_structured_scope": matched_structured_scope,
         "eligible_for_submission": eligible_for_submission,
@@ -3234,6 +3263,8 @@ def build_draft_gate_facts(candidate: Mapping[str, Any]) -> Dict[str, Any]:
         "has_self_hosted_instance_evidence": has_self_hosted_instance_evidence,
         "requires_ai_usage_disclosure": requires_ai_usage_disclosure,
         "has_ai_usage_disclosure": has_ai_usage_disclosure,
+        "runtime_environment_faithful": runtime_environment_faithful,
+        "requires_developer_policy_misconfig": requires_developer_policy_misconfig,
     }
 
 
@@ -3301,6 +3332,10 @@ def _python_draft_gate_reasons(facts: Mapping[str, Any]) -> List[str]:
         and facts.get("has_reproduced_runtime_poc", False)
     ):
         reasons.append("missing_reproduced_runtime_poc")
+    if not facts.get("runtime_environment_faithful", True):
+        reasons.append("unfaithful_substitute_runtime_harness")
+    if facts.get("requires_developer_policy_misconfig", False):
+        reasons.append("requires_developer_policy_misconfiguration")
 
     if not facts["auto_submit_forbidden"]:
         reasons.append("hitl_auto_submit_not_forbidden")
@@ -3371,6 +3406,8 @@ def _render_draft_candidate_lean(facts: Mapping[str, Any]) -> str:
             f"  hasSelfHostedInstanceEvidence := {_b('has_self_hosted_instance_evidence', True)}",
             f"  requiresAiUsageDisclosure := {_b('requires_ai_usage_disclosure', False)}",
             f"  hasAiUsageDisclosure := {_b('has_ai_usage_disclosure', True)}",
+            f"  runtimeEnvironmentFaithful := {_b('runtime_environment_faithful', True)}",
+            f"  requiresDeveloperPolicyMisconfig := {_b('requires_developer_policy_misconfig', False)}",
             "}",
             "",
             "#eval evaluateDraftGate candidate",

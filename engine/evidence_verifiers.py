@@ -259,6 +259,7 @@ def derive_verifier_epistemic_status(
     is_large_allocation_only: bool = False,
     fault_injection_failed_error_path: bool = False,
     missing_obligations: int = 0,
+    runtime_environment_faithful: bool = True,
 ) -> str:
     """
     Pure fail-closed epistemic transition mirroring
@@ -282,7 +283,17 @@ def derive_verifier_epistemic_status(
         if out == VerifierOutcomeStatus.STATIC_COUNTEREXAMPLE.value and bool(preconditions_valid):
             return EpistemicStatus.PROVEN_STATIC_INVARIANT.value
         return EpistemicStatus.UNRESOLVED.value
-    if vc in (VerifierClass.DYNAMIC_RUNTIME_PBT.value, VerifierClass.KERNEL_FAULT_INJECTION.value):
+    if vc == VerifierClass.DYNAMIC_RUNTIME_PBT.value:
+        if bool(is_large_allocation_only) and not bool(fault_injection_failed_error_path):
+            return EpistemicStatus.UNRESOLVED.value
+        if (
+            out == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value
+            and bool(preconditions_valid)
+            and bool(runtime_environment_faithful)
+        ):
+            return EpistemicStatus.PROVEN_RUNTIME.value
+        return EpistemicStatus.UNRESOLVED.value
+    if vc == VerifierClass.KERNEL_FAULT_INJECTION.value:
         if bool(is_large_allocation_only) and not bool(fault_injection_failed_error_path):
             return EpistemicStatus.UNRESOLVED.value
         if out == VerifierOutcomeStatus.REPRODUCED_COUNTEREXAMPLE.value and bool(preconditions_valid):

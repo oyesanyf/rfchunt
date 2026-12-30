@@ -311,7 +311,17 @@ class ScanAccuracyGate:
 
         # ------------------------------------------------------------------
         # Gate 2: 4-Tier Program/Target Evidence Standard Classification
+        #         & Target-Platform Runtime Fidelity Check (#4337618 guard)
         # ------------------------------------------------------------------
+        from engine.runtime_fidelity_gate import RuntimeFidelityGate
+
+        rf_v = RuntimeFidelityGate.evaluate_runtime_fidelity(item)
+        item["runtime_environment_faithful"] = bool(rf_v.runtime_environment_faithful)
+        item["runtime_fidelity_verdict"] = rf_v.to_dict()
+        if not rf_v.runtime_environment_faithful:
+            flags.append("runtime_fidelity:substitute_runtime_mock_shim")
+            rationale_bits.append(rf_v.rationale)
+
         ev_v: EvidenceStandardVerdict = EvidenceStandardGate.evaluate(item, program_meta)
         if not ev_v.is_eligible:
             flags.append(
@@ -408,6 +418,52 @@ class ScanAccuracyGate:
                 item = dy_nl.apply_to_finding(item)
                 po_dict = item.get("proof_oracle") or {}
                 po_status = dy_nl.status
+
+        # Auto-check WHATWG `new URL().hostname` lowercasing upstream of case-sensitive host/glob matchers
+        # (Precedent: Cloudflare #4337618 `ContainerProxy.fetch` `simpleGlobMatch` vs `url.hostname`).
+        dev_policy_misconfig_only = bool(item.get("requires_developer_policy_misconfig") is True)
+        url_case_blob = " ".join(
+            str(item.get(k) or "")
+            for k in ("title", "description", "summary", "vulnerability_information", "code_snippet", "sink_expression")
+        )
+        claims_case_sensitive_host_bypass = bool(
+            item.get("claims_case_sensitive_url_hostname_bypass") is True
+            or (
+                any(k in url_case_blob.lower() for k in ("case-sensitive", "case sensitive", "simpleglobmatch", "uppercase"))
+                and any(k in url_case_blob.lower() for k in ("url.hostname", "new url(", "allowedhosts", "deniedhosts", "matchesHostList".lower()))
+            )
+        )
+        if claims_case_sensitive_host_bypass and not po_status:
+            explicit_mixed_policy = bool(
+                item.get("requires_developer_policy_misconfig") is True
+                or item.get("policy_pattern_has_uppercase") is True
+            )
+            if explicit_mixed_policy:
+                z3_url_cf = ProofOracleSuite.verify_string_encoder_reachability(
+                    "whatwg_url_hostname_case_fold",
+                    params={"policy_is_canonical_lowercase": False},
+                )
+                item = z3_url_cf.apply_to_finding(item)
+                po_dict = item.get("proof_oracle") or {}
+                po_status = z3_url_cf.status
+                dev_policy_misconfig_only = True
+                item["requires_developer_policy_misconfig"] = True
+                flags.append("signal_protection:requires_developer_policy_misconfig")
+                rationale_bits.append(z3_url_cf.rationale)
+            else:
+                z3_url_cf = ProofOracleSuite.verify_string_encoder_reachability(
+                    "whatwg_url_hostname_case_fold",
+                    params={"policy_is_canonical_lowercase": True},
+                )
+                item = z3_url_cf.apply_to_finding(item)
+                po_dict = item.get("proof_oracle") or {}
+                po_status = z3_url_cf.status
+        elif dev_policy_misconfig_only:
+            flags.append("signal_protection:requires_developer_policy_misconfig")
+            rationale_bits.append(
+                "Finding requires developer-authored policy misconfiguration (e.g., uppercase characters in "
+                "`deniedHosts` against WHATWG lowercased `url.hostname`); routed to GitHub hardening PR."
+            )
 
         if po_status in REFUTING_ORACLE_STATUSES:
             flags.append(f"proof_oracle:{po_status.lower()}")
@@ -599,12 +655,13 @@ class ScanAccuracyGate:
             or dos_filtered
             or parser_hardening_blocked
             or local_config_blocked
+            or dev_policy_misconfig_only
             or program_schema_blocked
             or below_h1_sev_floor
         ):
             tier = TIER_HARDENING_OR_NON_BOUNDARY
             rec_action = "github_hardening_pr"
-        elif ev_v.is_eligible and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
+        elif ev_v.is_eligible and rf_v.runtime_environment_faithful and ep_status == EpistemicStatus.PROVEN_RUNTIME.value:
             tier = TIER_HIGH_ACCURACY_VERIFIED
             rec_action = "verified_actionable"
         else:

@@ -415,6 +415,106 @@ class ProofOracleSuite:
                     rationale="Z3 proved decode-split path traversal is unreachable (UNSAT).",
                 )
 
+        elif template == "whatwg_url_hostname_case_fold":
+            # Models WHATWG `new URL(request.url).hostname` + `normalizeHostname` ASCII lowercasing
+            # upstream of a case-sensitive glob/hostname matcher (`simpleGlobMatch(pattern, hostname)`),
+            # calibrated on Cloudflare #4337618 (`@cloudflare/containers` `ContainerProxy.fetch`).
+            # Uses 8-bit ASCII BitVec codepoints so Z3 solves in <5 ms without seq-concat branching.
+            policy_is_canonical_lowercase = bool(p.get("policy_is_canonical_lowercase", True))
+            matcher_lowercases_pattern = bool(p.get("matcher_lowercases_pattern", False))
+            host_len = min(16, max(3, int(p.get("host_len", 6))))
+
+            bv_a, bv_z = z3.BitVecVal(ord("a"), 8), z3.BitVecVal(ord("z"), 8)
+            bv_A, bv_Z = z3.BitVecVal(ord("A"), 8), z3.BitVecVal(ord("Z"), 8)
+            bv_0, bv_9 = z3.BitVecVal(ord("0"), 8), z3.BitVecVal(ord("9"), 8)
+            bv_dot, bv_dash = z3.BitVecVal(ord("."), 8), z3.BitVecVal(ord("-"), 8)
+            bv_32 = z3.BitVecVal(32, 8)
+
+            def _z3_ascii_lower_byte(b_sym: Any) -> Any:
+                return z3.If(z3.And(z3.UGE(b_sym, bv_A), z3.ULE(b_sym, bv_Z)), b_sym + bv_32, b_sym)
+
+            def _constrain_dns_byte(b_sym: Any, *, allow_upper: bool) -> None:
+                is_lower_dns = z3.Or(
+                    z3.And(z3.UGE(b_sym, bv_a), z3.ULE(b_sym, bv_z)),
+                    z3.And(z3.UGE(b_sym, bv_0), z3.ULE(b_sym, bv_9)),
+                    b_sym == bv_dot,
+                    b_sym == bv_dash,
+                )
+                if allow_upper:
+                    solver.add(z3.Or(is_lower_dns, z3.And(z3.UGE(b_sym, bv_A), z3.ULE(b_sym, bv_Z))))
+                else:
+                    solver.add(is_lower_dns)
+
+            req_bytes = [z3.BitVec(f"req_h_{i}", 8) for i in range(host_len)]
+            pat_bytes = [z3.BitVec(f"pat_h_{i}", 8) for i in range(host_len)]
+            for rb in req_bytes:
+                _constrain_dns_byte(rb, allow_upper=True)
+            for pb in pat_bytes:
+                _constrain_dns_byte(pb, allow_upper=not policy_is_canonical_lowercase)
+
+            # WHATWG `new URL(url).hostname` lowercases every ASCII letter before `simpleGlobMatch` runs
+            norm_req_bytes = [_z3_ascii_lower_byte(rb) for rb in req_bytes]
+            eff_pat_bytes = (
+                [_z3_ascii_lower_byte(pb) for pb in pat_bytes]
+                if matcher_lowercases_pattern
+                else pat_bytes
+            )
+            ci_pat_bytes = [_z3_ascii_lower_byte(pb) for pb in pat_bytes]
+
+            # Intended policy target matches under RFC 4343 case-insensitive DNS semantics,
+            # while case-sensitive `simpleGlobMatch(eff_pattern, norm_url_hostname)` fails to match!
+            solver.add(z3.And(*[ci_pat_bytes[i] == norm_req_bytes[i] for i in range(host_len)]))
+            solver.add(z3.Or(*[eff_pat_bytes[i] != norm_req_bytes[i] for i in range(host_len)]))
+
+            res = solver.check()
+            elapsed = round((time.monotonic() - t0) * 1000, 2)
+            if res == z3.unsat:
+                return ProofOracleResult(
+                    oracle_kind="smt_string_witness",
+                    template=template,
+                    status=STATUS_UNSAT_REFUTED,
+                    epistemic_effect="FORCE_REFUTED",
+                    trace=[
+                        "1. WHATWG `new URL(request.url).hostname` folds all ASCII [A-Z] -> [a-z] prior to `matchesHostList`.",
+                        f"2. With canonical lowercase policy (or matcher_lowercases_pattern={matcher_lowercases_pattern}), `ci_pattern == norm_hostname ∧ eff_pattern != norm_hostname` is UNSAT.",
+                    ],
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale=(
+                        "Z3 proved no attacker-controlled URL casing can evade a canonical lowercase host pattern "
+                        "downstream of WHATWG `new URL(request.url).hostname` lowercasing (UNSAT)."
+                    ),
+                )
+            if res == z3.sat:
+                m = solver.model()
+                w_req = "".join(chr(m.eval(b, model_completion=True).as_long()) for b in req_bytes)
+                w_norm = "".join(chr(m.eval(b, model_completion=True).as_long()) for b in norm_req_bytes)
+                w_pat = "".join(chr(m.eval(b, model_completion=True).as_long()) for b in pat_bytes)
+                has_upper_in_policy = any("A" <= ch <= "Z" for ch in w_pat)
+                return ProofOracleResult(
+                    oracle_kind="smt_string_witness",
+                    template=template,
+                    status=STATUS_SAT_WITNESS,
+                    epistemic_effect="CAP_STATIC_INVARIANT",
+                    witness={
+                        "request_host": w_req,
+                        "normalized_url_hostname": w_norm,
+                        "policy_pattern": w_pat,
+                        "requires_developer_policy_misconfig": bool(has_upper_in_policy),
+                    },
+                    trace=[
+                        f"1. Developer policy pattern contains uppercase characters: {w_pat!r}.",
+                        f"2. WHATWG `new URL().hostname` normalizes request host {w_req!r} -> {w_norm!r}.",
+                        f"3. Case-sensitive matcher compares {w_pat!r} != {w_norm!r} -> requires developer policy misconfiguration.",
+                    ],
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale=(
+                        f"Z3 showed mismatch requires uppercase characters in developer-configured pattern {w_pat!r} "
+                        f"against lowercased `url.hostname` {w_norm!r} (developer-config hardening)."
+                    ),
+                )
+
         return ProofOracleResult(
             oracle_kind="smt_string_witness",
             template=template,
@@ -889,6 +989,61 @@ class ProofOracleSuite:
                     solver_version=z3_ver,
                     elapsed_ms=elapsed,
                     rationale="2-copy Z3 proved confidentiality non-interference holds (UNSAT).",
+                )
+
+        elif template == "developer_policy_pattern_casing":
+            # 2-Copy Integrity Non-Interference for case-sensitive host matcher downstream of
+            # WHATWG `new URL().hostname` lowercasing: fix canonical developer policy across both
+            # runs and vary only attacker URL casing between run 1 and run 2 (8-bit ASCII BitVec).
+            bv_a, bv_z = z3.BitVecVal(ord("a"), 8), z3.BitVecVal(ord("z"), 8)
+            bv_A, bv_Z = z3.BitVecVal(ord("A"), 8), z3.BitVecVal(ord("Z"), 8)
+            bv_0, bv_9 = z3.BitVecVal(ord("0"), 8), z3.BitVecVal(ord("9"), 8)
+            bv_dot, bv_dash = z3.BitVecVal(ord("."), 8), z3.BitVecVal(ord("-"), 8)
+            bv_32 = z3.BitVecVal(32, 8)
+
+            def _fold(b_sym: Any) -> Any:
+                return z3.If(z3.And(z3.UGE(b_sym, bv_A), z3.ULE(b_sym, bv_Z)), b_sym + bv_32, b_sym)
+
+            def _valid_dns(b_sym: Any, *, allow_upper: bool) -> Any:
+                lo = z3.Or(
+                    z3.And(z3.UGE(b_sym, bv_a), z3.ULE(b_sym, bv_z)),
+                    z3.And(z3.UGE(b_sym, bv_0), z3.ULE(b_sym, bv_9)),
+                    b_sym == bv_dot,
+                    b_sym == bv_dash,
+                )
+                return z3.Or(lo, z3.And(z3.UGE(b_sym, bv_A), z3.ULE(b_sym, bv_Z))) if allow_upper else lo
+
+            c1 = z3.BitVec("attacker_char_run1", 8)
+            c2 = z3.BitVec("attacker_char_run2", 8)
+            pat_c = z3.BitVec("canonical_policy_char", 8)
+            solver.add(_valid_dns(c1, allow_upper=True))
+            solver.add(_valid_dns(c2, allow_upper=True))
+            solver.add(_valid_dns(pat_c, allow_upper=False))
+            # Both attacker inputs refer to the same DNS label differing only in ASCII case
+            solver.add(_fold(c1) == _fold(c2))
+            decision_run1 = (_fold(c1) == pat_c)
+            decision_run2 = (_fold(c2) == pat_c)
+            solver.add(decision_run1 != decision_run2)
+
+            res = solver.check()
+            elapsed = round((time.monotonic() - t0) * 1000, 2)
+            if res == z3.unsat:
+                return ProofOracleResult(
+                    oracle_kind="non_interference",
+                    template=template,
+                    status=STATUS_NON_INTERFERING,
+                    epistemic_effect="FORCE_REFUTED",
+                    trace=[
+                        "1. Fix canonical developer host policy across both runs.",
+                        "2. Vary only attacker URL casing (`fold(u1) == fold(u2)`).",
+                        "3. `decision(run1) != decision(run2)` is UNSAT -> attacker URL casing has zero influence on policy decision.",
+                    ],
+                    solver_version=z3_ver,
+                    elapsed_ms=elapsed,
+                    rationale=(
+                        "2-copy Z3 proved attacker URL casing cannot alter policy enforcement downstream of "
+                        "WHATWG `new URL().hostname`; any mismatch stems solely from developer policy config."
+                    ),
                 )
 
         return ProofOracleResult(
