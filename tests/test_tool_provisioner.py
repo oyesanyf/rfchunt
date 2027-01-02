@@ -699,3 +699,145 @@ def test_run_unified_all_scans_provisioning_order_include_models_and_guards(
             assert len(prov_calls) == 0, f"Provisioner must be skipped under {env_overrides!r} / {extra_kw!r}"
     finally:
         db.close()
+
+
+def test_cisco_scanners_provision_via_base_tool_provisioner_and_py312_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "0")
+    monkeypatch.delenv("RFCHUNT_AUTO_INSTALL_TOOLS", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    # 1. Offline guard blocks Cisco scanner installs cleanly without subprocesses
+    offline_prov = ToolProvisioner(repo_root=tmp_path / "offline_repo", allow_in_tests=True)
+    with monkeypatch.context() as mp:
+        mp.setenv("RFCHUNT_OFFLINE", "1")
+        with patch("engine.tool_provisioner._run_quiet_subprocess") as mock_sub:
+            st_off_mcp = offline_prov.ensure_tool("cisco_mcp_scanner")
+            st_off_skill = offline_prov.ensure_tool("cisco_skill_scanner")
+        assert mock_sub.call_count == 0
+        assert st_off_mcp.installed is False
+        assert st_off_skill.installed is False
+
+    # 2. Primary uv isolated venv provisioning on base ToolProvisioner
+    uv_repo = tmp_path / "uv_repo"
+    uv_prov = ToolProvisioner(repo_root=uv_repo, allow_in_tests=True)
+    uv_cmds: list[list[str]] = []
+
+    def _fake_uv_subproc(argv, **kwargs):
+        uv_cmds.append(list(argv))
+        vbin = uv_prov.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
+        vpy = vbin / ("python.exe" if os.name == "nt" else "python")
+        if len(argv) >= 2 and argv[1] == "venv":
+            vbin.mkdir(parents=True, exist_ok=True)
+            vpy.write_bytes(b"PY312-STUB")
+        elif len(argv) >= 3 and argv[1] == "pip" and argv[2] == "install":
+            vbin.mkdir(parents=True, exist_ok=True)
+            for stem in ("mcp-scanner", "skill-scanner"):
+                exe_n = f"{stem}.exe" if os.name == "nt" else stem
+                p = vbin / exe_n
+                p.write_bytes(b"CISCO-SCANNER-STUB")
+                if os.name != "nt":
+                    p.chmod(0o755)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch.object(ToolProvisioner, "_resolve_or_bootstrap_uv", return_value="uv"), patch(
+        "engine.tool_provisioner._run_quiet_subprocess", side_effect=_fake_uv_subproc
+    ):
+        st_mcp = uv_prov.ensure_tool("cisco_mcp_scanner", force=True)
+        st_skill = uv_prov.ensure_tool("cisco_skill_scanner", force=True)
+
+    assert st_mcp.installed is True
+    assert st_mcp.installed_now is True
+    assert st_mcp.method == "isolated_uv_venv"
+    assert st_skill.installed is True
+    assert st_skill.method == "isolated_uv_venv"
+    assert any(c[:4] == ["uv", "venv", "--python", "3.12"] for c in uv_cmds)
+    assert any("cisco-ai-mcp-scanner" in c and "cisco-ai-skill-scanner" in c for c in uv_cmds)
+    assert uv_prov.find_binary("mcp-scanner") is not None
+    assert uv_prov.find_binary("skill-scanner") is not None
+
+    # 3. Fallback to native Python 3.12 -m venv + ensurepip + pip when uv is unavailable
+    py_repo = tmp_path / "py312_repo"
+    py_prov = ToolProvisioner(repo_root=py_repo, allow_in_tests=True)
+    py_cmds: list[list[str]] = []
+
+    def _fake_py312_subproc(argv, **kwargs):
+        py_cmds.append(list(argv))
+        vbin = py_prov.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
+        vpy = vbin / ("python.exe" if os.name == "nt" else "python")
+        if len(argv) >= 3 and argv[1] == "-m" and argv[2] == "venv":
+            vbin.mkdir(parents=True, exist_ok=True)
+            vpy.write_bytes(b"PY312-STUB")
+        elif len(argv) >= 3 and argv[1] == "-m" and argv[2] == "ensurepip":
+            (vbin / ("pip.exe" if os.name == "nt" else "pip")).write_bytes(b"PIP-STUB")
+        elif len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pip":
+            for stem in ("mcp-scanner", "skill-scanner"):
+                exe_n = f"{stem}.exe" if os.name == "nt" else stem
+                p = vbin / exe_n
+                p.write_bytes(b"CISCO-PY312-STUB")
+                if os.name != "nt":
+                    p.chmod(0o755)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch.object(ToolProvisioner, "_resolve_or_bootstrap_uv", return_value=None), patch.object(
+        ToolProvisioner, "_find_python312_executable", return_value=r"C:\Python312\python.exe" if os.name == "nt" else "/usr/bin/python3.12"
+    ), patch("engine.tool_provisioner._run_quiet_subprocess", side_effect=_fake_py312_subproc):
+        st_fb_mcp = py_prov.ensure_tool("cisco_mcp_scanner", force=True)
+        st_fb_skill = py_prov.ensure_tool("cisco_skill_scanner", force=True)
+
+    assert st_fb_mcp.installed is True
+    assert st_fb_mcp.installed_now is True
+    assert st_fb_mcp.method == "isolated_py312_venv"
+    assert st_fb_skill.installed is True
+    assert st_fb_skill.method == "isolated_py312_venv"
+    assert any(len(c) >= 4 and c[1:3] == ["-m", "venv"] for c in py_cmds)
+    assert any(len(c) >= 3 and c[1:3] == ["-m", "ensurepip"] for c in py_cmds)
+    assert any(
+        len(c) >= 3 and c[1:3] == ["-m", "pip"] and "cisco-ai-mcp-scanner" in c and "cisco-ai-skill-scanner" in c
+        for c in py_cmds
+    )
+
+
+def test_openpipe_art_falls_back_to_native_py312_venv_when_uv_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RFCHUNT_OFFLINE", "0")
+    monkeypatch.delenv("RFCHUNT_AUTO_INSTALL_TOOLS", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    prov = ToolProvisioner(repo_root=tmp_path / "art_repo", allow_in_tests=True)
+    venv_dir = prov.tools_dir / "openpipe-art-venv"
+    venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    venv_py = venv_bin / ("python.exe" if os.name == "nt" else "python")
+    recorded: list[list[str]] = []
+
+    def _fake_art_subproc(argv, **kwargs):
+        recorded.append(list(argv))
+        if len(argv) >= 3 and argv[1] == "-m" and argv[2] == "venv":
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            venv_py.write_bytes(b"PY312-ART-STUB")
+        elif len(argv) >= 3 and argv[1] == "-m" and argv[2] == "ensurepip":
+            (venv_bin / ("pip.exe" if os.name == "nt" else "pip")).write_bytes(b"PIP-STUB")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch.object(ToolProvisioner, "_resolve_or_bootstrap_uv", return_value=None), patch.object(
+        ToolProvisioner, "_find_python312_executable", return_value=r"C:\Python312\python.exe" if os.name == "nt" else "/usr/bin/python3.12"
+    ), patch("engine.tool_provisioner._run_quiet_subprocess", side_effect=_fake_art_subproc):
+        st = prov._install_openpipe_art()
+
+    assert st.installed is True
+    assert st.installed_now is True
+    assert st.method == "isolated_py312_venv"
+    assert venv_py.is_file()
+    assert any(len(c) >= 4 and c[1:3] == ["-m", "venv"] and str(venv_dir) in c for c in recorded)
+    assert any(len(c) >= 3 and c[1:3] == ["-m", "ensurepip"] for c in recorded)
+    assert any(
+        len(c) >= 4 and c[1:4] == ["-m", "pip", "install"] and any("openpipe-art" in tok for tok in c)
+        for c in recorded
+    )

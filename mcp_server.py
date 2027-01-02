@@ -1782,16 +1782,17 @@ class TerminatorMCPServer:
                 "description": (
                     "[Dynamic Tool Provisioner] Checks installation status or dynamically installs all external RFCHunt "
                     "dependencies into repo-local tools/ (D:\\harfile\\rfchunt\\tools) alongside core tools (aiscan, RAPTOR, "
-                    "ProjectDiscovery httpx/katana/nuclei, BaaRai/ARTEX, rea-agents, Semgrep, Python deps, Ollama runtime & "
-                    "abliterated models, RFC corpus cache) AND all 20 M7 Money Toolkit binaries/libraries "
+                    "ProjectDiscovery httpx/katana/nuclei, BaaRai/ARTEX, rea-agents, Semgrep, cisco_mcp_scanner, "
+                    "cisco_skill_scanner, openpipe_art in isolated venvs, Python deps, Ollama runtime & abliterated models, "
+                    "RFC corpus cache) AND all 20 M7 Money Toolkit binaries/libraries "
                     "(interactsh_client, subfinder, dnsx, naabu, alterx, gau, anew, notify, bbscope, ffuf, kiterunner, "
                     "x8, arjun, h2_single_packet, smap, dalfox, owasp_zap, frida_tools, objection, playwright_dom)."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "install_missing": {"type": "boolean", "default": False, "description": "If true (and online/allowed), dynamically install missing core and M7 Money Toolkit tools into tools/; if false, report status only"},
-                        "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of tool IDs (core: aiscan, raptor, httpx, katana, nuclei, artex, rea_agents, semgrep, python_deps, ollama, ollama_models, rfc_cache; M7 money toolkit: interactsh_client, subfinder, dnsx, naabu, alterx, gau, anew, notify, bbscope, ffuf, kiterunner, x8, arjun, h2_single_packet, smap, dalfox, owasp_zap, frida_tools, objection, playwright_dom)"},
+                        "install_missing": {"type": "boolean", "default": False, "description": "If true (and online/allowed), dynamically install missing core (including cisco_mcp_scanner, cisco_skill_scanner) and M7 Money Toolkit tools into tools/; if false, report status only"},
+                        "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of tool IDs (core: aiscan, raptor, httpx, katana, nuclei, artex, rea_agents, semgrep, cisco_mcp_scanner, cisco_skill_scanner, openpipe_art, python_deps, ollama, ollama_models, rfc_cache; M7 money toolkit: interactsh_client, subfinder, dnsx, naabu, alterx, gau, anew, notify, bbscope, ffuf, kiterunner, x8, arjun, h2_single_packet, smap, dalfox, owasp_zap, frida_tools, objection, playwright_dom)"},
                         "include_docker": {"type": "boolean", "default": True, "description": "Include Docker container images (danielcuthbert/raptor:latest, projectdiscovery/*)"},
                         "include_models": {"type": "boolean", "default": True, "description": "Include Ollama abliterated ModelFusion models"},
                         "include_formal_stack": {"type": "boolean", "default": False, "description": "Include multi-prover formal verification stack (lean4_ecosystem, scilean, dafny, verus, kani, aeneas_charon, rocq_mathcomp, isabelle_hol, fstar_hacl)"},
@@ -2066,7 +2067,11 @@ class TerminatorMCPServer:
                     "properties": {
                         "folder": {"type": "string", "description": "Local skill/repository folder path (alias for skill_or_repo_path)"},
                         "skill_or_repo_path": {"type": "string", "default": "."},
-                        "policy": {"type": "string", "enum": ["default", "strict", "permissive"], "default": "default"},
+                        "policy": {
+                            "type": "string",
+                            "enum": ["default", "balanced", "low-noise", "quiet", "strict", "permissive"],
+                            "default": "default",
+                        },
                         "use_behavioral": {"type": "boolean", "default": False},
                     },
                 },
