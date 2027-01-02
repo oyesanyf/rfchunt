@@ -44,8 +44,21 @@ logger = logging.getLogger("rfchunt.host_containment")
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 CREATE_NEW_CONSOLE: int = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+DETACHED_PROCESS: int = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 STARTF_USESHOWWINDOW: int = getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
 SW_HIDE: int = getattr(subprocess, "SW_HIDE", 0)
+
+
+def resolve_windowless_python(python_exe: Optional[str] = None) -> str:
+    """Resolve sibling ``pythonw.exe`` on Windows so background tasks never allocate a console window."""
+    cand = str(python_exe or sys.executable or "python").strip()
+    if sys.platform != "win32" and os.name != "nt":
+        return cand
+    if os.path.basename(cand).lower() == "python.exe":
+        sibling = os.path.join(os.path.dirname(cand), "pythonw.exe")
+        if os.path.isfile(sibling):
+            return sibling
+    return cand
 
 
 def get_silent_subprocess_kwargs(**overrides) -> Dict[str, Any]:
@@ -67,7 +80,7 @@ def get_silent_subprocess_kwargs(**overrides) -> Dict[str, Any]:
     if sys.platform == "win32" or os.name == "nt":
         kwargs["shell"] = False
         cf = int(kwargs.get("creationflags") or 0)
-        cf &= ~CREATE_NEW_CONSOLE
+        cf &= ~(CREATE_NEW_CONSOLE | DETACHED_PROCESS)
         kwargs["creationflags"] = cf | CREATE_NO_WINDOW
         si = kwargs.get("startupinfo")
         startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
