@@ -35,6 +35,7 @@ Full Pipeline (Single Run or Scheduled Continuous Loop):
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import errno
 import hashlib
@@ -77,7 +78,6 @@ from engine.hackerone_porter import (
     validate_hackerone_url,
 )
 from engine.host_containment import (
-    get_silent_subprocess_kwargs,
     resolve_windowless_python,
     silent_subprocess_popen,
     silent_subprocess_run,
@@ -6991,6 +6991,17 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_WINDOWLESS_STDIO_STACK = contextlib.ExitStack()
+atexit.register(_WINDOWLESS_STDIO_STACK.close)
+
+
+def _open_persistent_stdio(path: Path, mode: str, *, buffering: int = -1) -> Any:
+    """Open a process-lifetime stdio replacement handle tracked by ``atexit``."""
+    return _WINDOWLESS_STDIO_STACK.enter_context(
+        path.open(mode, encoding="utf-8", errors="replace", buffering=buffering)
+    )
+
+
 def _hide_standalone_console_if_owned(out_dir: Path) -> bool:
     """Hide and detach a standalone Windows console window owned solely by this process.
 
@@ -7017,13 +7028,13 @@ def _hide_standalone_console_if_owned(out_dir: Path) -> bool:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             log_path = out_dir / "autonomous_hunt_scheduled.log"
-            fh = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+            fh = _open_persistent_stdio(log_path, "a", buffering=1)
         except OSError:
-            fh = open(os.devnull, "a", encoding="utf-8", errors="replace")
+            fh = _open_persistent_stdio(Path(os.devnull), "a")
         sys.stdout = fh
         sys.stderr = fh
         with contextlib.suppress(OSError):
-            sys.stdin = open(os.devnull, "r", encoding="utf-8", errors="replace")
+            sys.stdin = _open_persistent_stdio(Path(os.devnull), "r")
         k32.FreeConsole()
         return True
     except Exception:  # noqa: BLE001
@@ -7044,16 +7055,16 @@ def _ensure_windowless_stdio(out_dir: Path) -> Path | None:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             log_path = out_dir / "autonomous_hunt_scheduled.log"
-            fh = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+            fh = _open_persistent_stdio(log_path, "a", buffering=1)
         except OSError:
-            fh = open(os.devnull, "a", encoding="utf-8", errors="replace")
+            fh = _open_persistent_stdio(Path(os.devnull), "a")
         if sys.stdout is None:
             sys.stdout = fh
         if sys.stderr is None:
             sys.stderr = fh
     if sys.stdin is None:
         with contextlib.suppress(OSError):
-            sys.stdin = open(os.devnull, "r", encoding="utf-8", errors="replace")
+            sys.stdin = _open_persistent_stdio(Path(os.devnull), "r")
     return log_path
 
 
