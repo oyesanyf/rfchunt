@@ -76,7 +76,12 @@ from engine.hackerone_porter import (
     validate_bug_hunt_url,
     validate_hackerone_url,
 )
-from engine.host_containment import silent_subprocess_popen, silent_subprocess_run
+from engine.host_containment import (
+    get_silent_subprocess_kwargs,
+    resolve_windowless_python,
+    silent_subprocess_popen,
+    silent_subprocess_run,
+)
 from engine.hunt_dedup_db import HuntDedupDB
 from engine.program_eligibility_db import ProgramEligibilityDB
 
@@ -6986,11 +6991,80 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _hide_standalone_console_if_owned(out_dir: Path) -> bool:
+    """Hide and detach a standalone Windows console window owned solely by this process.
+
+    When Windows Task Scheduler launches bare ``python.exe`` non-interactively, Windows
+    allocates a brand-new console window whose process list contains only this PID
+    (``GetConsoleProcessList == 1``). Interactive invocations inside PowerShell/CMD have
+    ``>= 2`` attached processes and are left untouched.
+    """
+    if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("RFCHUNT_KEEP_CONSOLE") == "1":
+        return False
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        pids = (ctypes.c_uint32 * 4)()
+        count = int(k32.GetConsoleProcessList(pids, 4))
+        if count != 1:
+            return False
+        hwnd = int(k32.GetConsoleWindow() or 0)
+        if hwnd:
+            u32.ShowWindow(hwnd, 0)  # SW_HIDE
+        # Redirect stdio to scheduled log before freeing the console handle
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            log_path = out_dir / "autonomous_hunt_scheduled.log"
+            fh = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            fh = open(os.devnull, "a", encoding="utf-8", errors="replace")
+        sys.stdout = fh
+        sys.stderr = fh
+        with contextlib.suppress(OSError):
+            sys.stdin = open(os.devnull, "r", encoding="utf-8", errors="replace")
+        k32.FreeConsole()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ensure_windowless_stdio(out_dir: Path) -> Path | None:
+    """Bind missing stdout/stderr/stdin when launched under Windows ``pythonw.exe`` (GUI subsystem).
+
+    Under ``pythonw.exe``, ``sys.stdout`` and ``sys.stderr`` are ``None``; binding them to a
+    UTF-8 log file under ``out_dir`` prevents ``AttributeError`` on ``.flush()`` and retains
+    complete scheduled-task diagnostics without ever allocating a console window.
+    """
+    if sys.stdout is not None and sys.stderr is not None and sys.stdin is not None:
+        return None
+    log_path: Path | None = None
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            log_path = out_dir / "autonomous_hunt_scheduled.log"
+            fh = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            fh = open(os.devnull, "a", encoding="utf-8", errors="replace")
+        if sys.stdout is None:
+            sys.stdout = fh
+        if sys.stderr is None:
+            sys.stderr = fh
+    if sys.stdin is None:
+        with contextlib.suppress(OSError):
+            sys.stdin = open(os.devnull, "r", encoding="utf-8", errors="replace")
+    return log_path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     global _ACTIVE_PAUSE_SENTINEL, _ACTIVE_STOP_CHECK
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+    out_dir_init = Path(str(args.out or "out/autonomous_hunt"))
+    _hide_standalone_console_if_owned(out_dir_init)
+    _ensure_windowless_stdio(out_dir_init)
 
     pause_sentinel = Path(str(args.out or "out/autonomous_hunt")) / ".pause_scheduled_hunt"
     _ACTIVE_PAUSE_SENTINEL = pause_sentinel
@@ -7044,27 +7118,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
             worker_argv = _build_isolated_worker_argv(raw_argv, cycle_num)
-            worker_cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *worker_argv]
+            worker_py = resolve_windowless_python(sys.executable) if os.name == "nt" else sys.executable
+            worker_cmd = [worker_py, "-u", str(Path(__file__).resolve()), *worker_argv]
             worker_timeout = compute_isolated_worker_timeout_sec(args)
-            win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-            win_startupinfo = None
-            if os.name == "nt":
-                startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
-                if startupinfo_cls is not None:
-                    win_startupinfo = startupinfo_cls()
-                    win_startupinfo.dwFlags = int(getattr(win_startupinfo, "dwFlags", 0) or 0) | int(
-                        getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
-                    )
-                    win_startupinfo.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
             worker_proc: subprocess.Popen[bytes] | None = None
             try:
-                worker_proc = subprocess.Popen(
+                worker_proc = silent_subprocess_popen(
                     worker_cmd,
                     cwd=str(RFCHUNT_ROOT),
-                    stdin=subprocess.DEVNULL,
-                    shell=False,
-                    creationflags=win_flags,
-                    startupinfo=win_startupinfo,
                 )
                 deadline_w = (time.monotonic() + worker_timeout) if worker_timeout is not None else None
                 while worker_proc.poll() is None:

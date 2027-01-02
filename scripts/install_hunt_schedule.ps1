@@ -70,12 +70,40 @@ if ($Embedded) {
 $argList += @("--out", "`"$(Join-Path $RfcHuntRoot 'out\autonomous_hunt')`"")
 $arguments = $argList -join " "
 
-$resolvedPython = $PythonExe
+$resolvedPython = $null
 if ($PythonExe -ieq "python" -or $PythonExe -ieq "python.exe" -or $PythonExe -ieq "pythonw.exe") {
     $pywCmd = Get-Command "pythonw.exe" -ErrorAction SilentlyContinue
     if ($pywCmd) {
         $resolvedPython = $pywCmd.Source
+    } else {
+        $pyCmd = Get-Command "python.exe" -ErrorAction SilentlyContinue
+        if ($pyCmd) {
+            $siblingPyw = Join-Path (Split-Path -Parent $pyCmd.Source) "pythonw.exe"
+            if (Test-Path -LiteralPath $siblingPyw) {
+                $resolvedPython = $siblingPyw
+            }
+        }
     }
+} else {
+    $candidatePath = $PythonExe
+    if ([System.IO.Path]::GetFileName($candidatePath) -ieq "python.exe") {
+        $siblingPyw = Join-Path (Split-Path -Parent $candidatePath) "pythonw.exe"
+        if (Test-Path -LiteralPath $siblingPyw) {
+            $candidatePath = $siblingPyw
+        }
+    }
+    if (Test-Path -LiteralPath $candidatePath) {
+        $resolvedPython = (Resolve-Path -LiteralPath $candidatePath).Path
+    }
+}
+if (-not $resolvedPython) {
+    $fallbackPyw = Get-ChildItem -Path "C:\Python*" -Filter "pythonw.exe" -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($fallbackPyw) {
+        $resolvedPython = $fallbackPyw.FullName
+    }
+}
+if (-not $resolvedPython) {
+    throw "pythonw.exe is required to register '$TaskName' without popping up a visible console window."
 }
 $action = New-ScheduledTaskAction -Execute $resolvedPython -Argument $arguments -WorkingDirectory $RfcHuntRoot
 $minutesClamped = [Math]::Max(5, $IntervalMinutes)
@@ -99,8 +127,8 @@ Register-ScheduledTask `
     -Description "RFCHunt + ModelFusion headless defensive security audit, violation checks, and draft QA." `
     -Force | Out-Null
 
-Write-Host "[OK] Registered Scheduled Task '$TaskName' (every $minutesClamped min, headless, zero /browser)."
-Write-Host "     Command: $PythonExe $arguments"
+Write-Host "[OK] Registered Scheduled Task '$TaskName' (every $minutesClamped min, windowless pythonw.exe, zero /browser)."
+Write-Host "     Command: $resolvedPython $arguments"
 
 if ($RunNow) {
     Start-ScheduledTask -TaskName $TaskName
