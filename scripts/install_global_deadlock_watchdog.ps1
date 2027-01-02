@@ -120,7 +120,8 @@ Write-Host "[+] Registered global Windows Scheduled Task '$TaskName' (every $int
 Write-Host "[+] Watchdog log: $LogPath" -ForegroundColor Cyan
 
 Write-Host "[*] Running initial global sweep now..." -ForegroundColor Cyan
-& $pythonwExe $hiddenLauncher --global-scan --include-stale-workers --min-age-minutes 3 --log-path $LogPath
-$rc = $LASTEXITCODE
+$sweepArgs = ('"{0}" --global-scan --include-stale-workers --min-age-minutes 3 --log-path "{1}"' -f $hiddenLauncher, $LogPath)
+$sweepProc = Start-Process -FilePath $pythonwExe -ArgumentList $sweepArgs -Wait -PassThru
+$rc = $sweepProc.ExitCode
 Write-Host ("[+] Initial sweep exited with code {0}. Task status:" -f $rc) -ForegroundColor Green
 Get-ScheduledTask -TaskName $TaskName | Select-Object TaskName, State | Format-Table -AutoSize
