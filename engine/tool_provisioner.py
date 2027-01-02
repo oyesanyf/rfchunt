@@ -807,6 +807,8 @@ ALL_TOOL_IDS: Tuple[str, ...] = tuple(spec.tool_id for spec in TOOL_CATALOG)
 ENSEMBLE_FREE_TOOL_IDS: Tuple[str, ...] = (
     "python_deps",
     "semgrep",
+    "cisco_mcp_scanner",
+    "cisco_skill_scanner",
     "aiscan",
     "raptor",
     "trivy",
@@ -1184,6 +1186,8 @@ class ToolProvisioner:
 
     _process_lock = threading.RLock()
     _mobile_venv_lock = threading.Lock()
+    _cisco_venv_lock = threading.Lock()
+    _uv_bootstrap_lock = threading.Lock()
     _attempted_installs: Dict[Tuple[str, str], ToolStatus] = {}
 
     def __init__(
@@ -1214,6 +1218,7 @@ class ToolProvisioner:
         self.afp_root = self.tools_dir / "afp"
         self.hacl_star_root = self.tools_dir / "hacl-star"
         self.wordlists_dir = self.tools_dir / "wordlists"
+        self.cisco_venv_dir = self.tools_dir / "cisco-scanner-venv"
         self.mobile_frida_venv = self.tools_dir / "mobile-frida-venv"
         self.on_trace = on_trace
         self.allow_in_tests = bool(allow_in_tests)
@@ -1224,6 +1229,7 @@ class ToolProvisioner:
         py_scripts_dir = py_bin_dir / ("Scripts" if os.name == "nt" else "bin")
         elan_home_env = os.environ.get("ELAN_HOME", "").strip()
         elan_bin_dir = (Path(elan_home_env) / "bin") if elan_home_env else (Path.home() / ".elan" / "bin")
+        cisco_venv_bin = self.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
         frida_venv_bin = self.mobile_frida_venv / ("Scripts" if os.name == "nt" else "bin")
         for existing_dir in (
             py_scripts_dir,
@@ -1234,6 +1240,7 @@ class ToolProvisioner:
             self.dafny_dir,
             self.dotnet_tools_dir,
             self.verus_dir,
+            cisco_venv_bin,
             frida_venv_bin,
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
@@ -1294,17 +1301,19 @@ class ToolProvisioner:
         resolved_stem = TOOL_BINARY_STEM_OVERRIDES.get(tool_stem, tool_stem)
         exe_names = (f"{resolved_stem}.exe", resolved_stem) if os.name == "nt" else (resolved_stem,)
         py_bin_dir = Path(sys.executable).resolve().parent
+        cisco_venv_bin = self.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
         frida_venv_bin = self.mobile_frida_venv / ("Scripts" if os.name == "nt" else "bin")
         search_dirs: List[Path] = [
             self.bin_dir,
             self.legacy_bin_dir,
+            cisco_venv_bin,
+            frida_venv_bin,
             py_bin_dir / ("Scripts" if os.name == "nt" else "bin"),
             py_bin_dir,
             self.tools_dir / "codeql",
             self.dafny_dir,
             self.dotnet_tools_dir,
             self.verus_dir,
-            frida_venv_bin,
             self.cargo_root / "bin",
             Path.home() / ".cargo" / "bin",
             self.go_root / "bin",
@@ -1650,32 +1659,42 @@ class ToolProvisioner:
                 detail=f"Playwright {ver} DOM/postMessage verifier ready" if has_pw else "playwright not installed",
             )
 
-        if tool_id == "cisco_mcp_scanner":
-            from engine.cisco_defense_bridge import CiscoDefenseBridge
-            bridge = CiscoDefenseBridge()
-            installed = bridge.is_mcp_scanner_available()
-            return ToolStatus(
-                tool_id="cisco_mcp_scanner",
-                display_name=spec.display_name,
-                category=spec.category,
-                installed=installed,
-                path_or_source=str(bridge.mcp_scanner_bin) if bridge.mcp_scanner_bin else None,
-                method="binary" if installed else "missing",
-                detail="Cisco AI Defense MCP Scanner CLI ready" if installed else "cisco-ai-mcp-scanner not installed",
-            )
+        if tool_id in ("cisco_mcp_scanner", "cisco_skill_scanner"):
+            venv_bin = self.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
+            exe_stem = "mcp-scanner" if tool_id == "cisco_mcp_scanner" else "skill-scanner"
+            exe_name = f"{exe_stem}.exe" if os.name == "nt" else exe_stem
+            venv_exe = venv_bin / exe_name
+            bin_exe = self.bin_dir / exe_name
+            found_bin: Optional[Path] = None
+            method = "missing"
+            if venv_exe.is_file():
+                found_bin = venv_exe
+                method = "isolated_uv_venv"
+            elif bin_exe.is_file():
+                found_bin = bin_exe
+                method = "binary"
+            elif self.repo_root.resolve() == REPO_ROOT.resolve():
+                from engine.cisco_defense_bridge import CiscoDefenseBridge
 
-        if tool_id == "cisco_skill_scanner":
-            from engine.cisco_defense_bridge import CiscoDefenseBridge
-            bridge = CiscoDefenseBridge()
-            installed = bridge.is_skill_scanner_available()
+                bridge = CiscoDefenseBridge(repo_root=self.repo_root)
+                found_bin = (
+                    bridge.mcp_scanner_bin
+                    if tool_id == "cisco_mcp_scanner"
+                    else bridge.skill_scanner_bin
+                )
+                if found_bin is not None:
+                    method = "binary"
+            installed = found_bin is not None and found_bin.is_file()
+            pkg_name = "cisco-ai-mcp-scanner" if tool_id == "cisco_mcp_scanner" else "cisco-ai-skill-scanner"
+            label = "MCP Scanner CLI" if tool_id == "cisco_mcp_scanner" else "Skill Scanner CLI"
             return ToolStatus(
-                tool_id="cisco_skill_scanner",
+                tool_id=tool_id,
                 display_name=spec.display_name,
                 category=spec.category,
                 installed=installed,
-                path_or_source=str(bridge.skill_scanner_bin) if bridge.skill_scanner_bin else None,
-                method="binary" if installed else "missing",
-                detail="Cisco AI Defense Skill Scanner CLI ready" if installed else "cisco-ai-skill-scanner not installed",
+                path_or_source=str(found_bin) if installed else None,
+                method=method if installed else "missing",
+                detail=f"Cisco AI Defense {label} ready" if installed else f"{pkg_name} not installed",
             )
 
         if tool_id == "skillspector":
@@ -4108,45 +4127,309 @@ class ToolProvisioner:
                 error=str(exc),
             )
 
+    def _resolve_or_bootstrap_uv(self) -> Optional[str]:
+        """
+        Resolves the `uv` binary across repo-local tools, system PATH, and common
+        user/Python Scripts directories; if missing and online, installs `uv` into
+        the active Python environment and re-resolves it.
+        """
+        from engine.standalone_runtime import resolve_python_script_executable
+
+        def _lookup_uv() -> Optional[str]:
+            found = self.find_binary("uv")
+            if found:
+                return str(found)
+            which_uv = shutil.which("uv")
+            if which_uv:
+                return str(which_uv)
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            extra_dirs: List[Path] = [
+                Path.home() / ".local" / "bin",
+                Path.home() / ".cargo" / "bin",
+                Path(r"C:\Python314\Scripts"),
+            ]
+            if local_app:
+                extra_dirs.extend([
+                    Path(local_app) / "Python" / "pythoncore-3.14-64" / "Scripts",
+                    Path(local_app) / "Programs" / "Python" / "Python312" / "Scripts",
+                ])
+            resolved = resolve_python_script_executable(
+                "uv",
+                repo_root=self.repo_root,
+                extra_dirs=tuple(extra_dirs),
+            )
+            return str(resolved) if resolved else None
+
+        existing = _lookup_uv()
+        if existing:
+            return existing
+        if self.is_offline_or_blocked():
+            return None
+
+        with self._uv_bootstrap_lock:
+            existing = _lookup_uv()
+            if existing:
+                return existing
+            self._trace("[*] Bootstrapping `uv` into active Python via pip...")
+            try:
+                proc = _run_quiet_subprocess(
+                    [sys.executable, "-m", "pip", "install", "-q", "uv"],
+                    timeout=180,
+                )
+                importlib.invalidate_caches()
+                if proc.returncode == 0:
+                    return _lookup_uv()
+            except Exception as exc:
+                self._trace(f"[!] `uv` bootstrap via pip failed: {exc}")
+            return _lookup_uv()
+
+    def _find_python312_executable(self) -> Optional[str]:
+        """Finds a Python 3.12 interpreter for isolated venv creation when `uv` is unavailable or fails."""
+        if sys.version_info[:2] == (3, 12):
+            return sys.executable
+        if os.name == "nt":
+            candidates: List[Path] = []
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app:
+                candidates.append(Path(local_app) / "Programs" / "Python" / "Python312" / "python.exe")
+            candidates.extend([
+                Path(r"C:\Python312\python.exe"),
+                Path(r"C:\Program Files\Python312\python.exe"),
+            ])
+            for cand in candidates:
+                if cand.is_file():
+                    return str(cand)
+            py_launcher = shutil.which("py")
+            if py_launcher:
+                try:
+                    proc = _run_quiet_subprocess(
+                        [py_launcher, "-3.12", "-c", "import sys; print(sys.executable)"],
+                        timeout=10,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        resolved = proc.stdout.strip().splitlines()[0].strip()
+                        if resolved and Path(resolved).is_file():
+                            return resolved
+                except Exception:
+                    pass
+            return None
+        return shutil.which("python3.12")
+
+    def _install_cisco_scanners(self, tool_id: str) -> ToolStatus:
+        """
+        Installs `cisco-ai-mcp-scanner` and `cisco-ai-skill-scanner` inside an isolated
+        Python 3.12 venv (`tools/cisco-scanner-venv/`), trying `uv` first and cleanly
+        falling back to native Python 3.12 `-m venv` + `pip` if `uv` is unavailable or fails.
+        """
+        spec_name = (
+            "Cisco AI Defense MCP Scanner"
+            if tool_id == "cisco_mcp_scanner"
+            else "Cisco AI Defense Skill Scanner"
+        )
+        exe_stem = "mcp-scanner" if tool_id == "cisco_mcp_scanner" else "skill-scanner"
+        exe_name = f"{exe_stem}.exe" if os.name == "nt" else exe_stem
+        venv_bin = self.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
+        venv_py = venv_bin / ("python.exe" if os.name == "nt" else "python")
+        pip_exe = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
+        pkgs = ("cisco-ai-mcp-scanner", "cisco-ai-skill-scanner")
+
+        self.tools_dir.mkdir(parents=True, exist_ok=True)
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+
+        with self._cisco_venv_lock:
+            src_exe = venv_bin / exe_name
+            dst_exe = self.bin_dir / exe_name
+            if src_exe.is_file():
+                register_process_bin_dir(venv_bin)
+                if not dst_exe.is_file():
+                    try:
+                        shutil.copy2(src_exe, dst_exe)
+                    except OSError:
+                        pass
+                register_process_bin_dir(self.bin_dir)
+                cached_method = getattr(self, "_cisco_venv_method", None) or (
+                    "isolated_uv_venv" if self._resolve_or_bootstrap_uv() else "isolated_py312_venv"
+                )
+                return ToolStatus(
+                    tool_id=tool_id,
+                    display_name=spec_name,
+                    category="python",
+                    installed=True,
+                    path_or_source=str(src_exe),
+                    method=cached_method,
+                    detail=(
+                        f"Installed {exe_stem} in isolated Python 3.12 venv "
+                        "(global mcp==1.30.0 & opentelemetry pins preserved)"
+                    ),
+                    installed_now=True,
+                )
+
+            install_method = "isolated_uv_venv"
+            installed_via_uv = False
+            last_error = ""
+
+            uv_bin = self._resolve_or_bootstrap_uv()
+            if uv_bin:
+                uv_venv_ok = venv_py.is_file()
+                if not uv_venv_ok:
+                    self._trace("[*] Creating isolated Python 3.12 venv at tools/cisco-scanner-venv/ via uv...")
+                    p_venv = _run_quiet_subprocess(
+                        [uv_bin, "venv", "--python", "3.12", str(self.cisco_venv_dir)],
+                        timeout=300,
+                    )
+                    uv_venv_ok = p_venv.returncode == 0 and venv_py.is_file()
+                    if not uv_venv_ok:
+                        last_error = (p_venv.stderr or p_venv.stdout or f"uv venv exited {p_venv.returncode}").strip()[-240:]
+                        if self.cisco_venv_dir.exists() and not venv_py.is_file():
+                            shutil.rmtree(self.cisco_venv_dir, ignore_errors=True)
+                if uv_venv_ok:
+                    self._trace("[*] Installing cisco-ai-mcp-scanner & cisco-ai-skill-scanner in isolated venv via uv...")
+                    p_ins = _run_quiet_subprocess(
+                        [uv_bin, "pip", "install", "--python", str(venv_py), "--upgrade", *pkgs],
+                        timeout=600,
+                    )
+                    if p_ins.returncode == 0:
+                        installed_via_uv = True
+                    else:
+                        last_error = (p_ins.stderr or p_ins.stdout or f"uv pip install exited {p_ins.returncode}").strip()[-240:]
+
+            if not installed_via_uv:
+                install_method = "isolated_py312_venv"
+                if not venv_py.is_file():
+                    py312 = self._find_python312_executable() or sys.executable
+                    self._trace(f"[*] Creating isolated Python 3.12 venv at tools/cisco-scanner-venv/ via {py312}...")
+                    if self.cisco_venv_dir.exists():
+                        shutil.rmtree(self.cisco_venv_dir, ignore_errors=True)
+                    p_venv = _run_quiet_subprocess([py312, "-m", "venv", str(self.cisco_venv_dir)], timeout=300)
+                    if p_venv.returncode != 0 or not venv_py.is_file():
+                        err_msg = (p_venv.stderr or p_venv.stdout or last_error or "python -m venv failed").strip()[-240:]
+                        return ToolStatus(
+                            tool_id=tool_id,
+                            display_name=spec_name,
+                            category="python",
+                            installed=False,
+                            method="venv_failed",
+                            error=err_msg,
+                        )
+
+                if not pip_exe.is_file():
+                    _run_quiet_subprocess([str(venv_py), "-m", "ensurepip", "--upgrade"], timeout=180)
+
+                self._trace("[*] Installing cisco-ai-mcp-scanner & cisco-ai-skill-scanner in isolated venv via pip...")
+                p_ins = _run_quiet_subprocess(
+                    [str(venv_py), "-m", "pip", "install", "-q", "--upgrade", *pkgs],
+                    timeout=600,
+                )
+                if p_ins.returncode != 0:
+                    err_msg = (p_ins.stderr or p_ins.stdout or last_error or "pip install failed").strip()[-240:]
+                    return ToolStatus(
+                        tool_id=tool_id,
+                        display_name=spec_name,
+                        category="python",
+                        installed=False,
+                        method="pip_failed",
+                        error=err_msg,
+                    )
+
+            self._cisco_venv_method = install_method
+            register_process_bin_dir(venv_bin)
+            if src_exe.is_file():
+                try:
+                    shutil.copy2(src_exe, dst_exe)
+                except OSError:
+                    pass
+                register_process_bin_dir(self.bin_dir)
+
+            final_bin = src_exe if src_exe.is_file() else (dst_exe if dst_exe.is_file() else None)
+
+        return ToolStatus(
+            tool_id=tool_id,
+            display_name=spec_name,
+            category="python",
+            installed=final_bin is not None,
+            path_or_source=str(final_bin) if final_bin else None,
+            method=install_method,
+            detail=(
+                f"Installed {exe_stem} in isolated Python 3.12 venv "
+                "(global mcp==1.30.0 & opentelemetry pins preserved)"
+            ),
+            installed_now=final_bin is not None,
+        )
+
     def _install_openpipe_art(self) -> ToolStatus:
         """
-        Provisions `openpipe-art` strictly inside an isolated repo-local `uv` Python 3.12 venv
-        (`tools/openpipe-art-venv/`) so global Python 3.14 and pinned `mcp==1.29.0` /
-        `opentelemetry-api==1.37.0` (`semgrep`) are never mutated. Automatically installs
-        `openpipe-art[backend]` on Linux CUDA GPU hosts (>=16GB VRAM) and lightweight client
-        `openpipe-art` elsewhere.
+        Provisions `openpipe-art` strictly inside an isolated repo-local Python 3.12 venv
+        (`tools/openpipe-art-venv/`) so global Python 3.14 and pinned `mcp==1.30.0` /
+        `opentelemetry-api>=1.37` (`semgrep`) are never mutated. Uses `uv` when available
+        and cleanly falls back to native Python 3.12 `-m venv` + `pip` if `uv` is
+        unavailable or fails.
         """
         from engine.openpipe_art_bridge import OpenPipeArtBridge, select_art_training_tier
 
         bridge = OpenPipeArtBridge(repo_root=self.repo_root)
         venv_dir = bridge.venv_dir
+        venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+        pip_exe = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
         try:
-            from engine.standalone_runtime import resolve_python_script_executable
-
-            uv_found = resolve_python_script_executable("uv", repo_root=self.repo_root)
-            uv_bin = str(uv_found) if uv_found else ""
-            if not uv_bin:
-                raise FileNotFoundError("`uv` executable not found; install `uv` to create isolated openpipe-art venv.")
-
             self.tools_dir.mkdir(parents=True, exist_ok=True)
-            if not bridge.find_venv_python():
-                self._trace("[*] Creating isolated Python 3.12 uv venv at tools/openpipe-art-venv/...")
-                p_venv = _run_quiet_subprocess([uv_bin, "venv", "--python", "3.12", str(venv_dir)])
-                if p_venv.returncode != 0:
-                    raise RuntimeError(f"uv venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
-
-            venv_py = bridge.find_venv_python()
-            if not venv_py:
-                raise RuntimeError("Isolated openpipe-art venv created but python binary not found.")
-
+            uv_bin = self._resolve_or_bootstrap_uv()
             tier = select_art_training_tier()
-            pkg_spec = "openpipe-art[backend]" if (tier.get("local_gpu_capable") and sys.platform.startswith("linux")) else "openpipe-art"
-            self._trace(f"[*] Installing `{pkg_spec}` inside isolated tools/openpipe-art-venv/...")
-            p_ins = _run_quiet_subprocess([uv_bin, "pip", "install", "--python", venv_py, pkg_spec])
-            if p_ins.returncode != 0:
-                raise RuntimeError(f"uv pip install {pkg_spec} failed: {(p_ins.stderr or p_ins.stdout).strip()[:240]}")
+            pkg_spec = (
+                "openpipe-art[backend]"
+                if (tier.get("local_gpu_capable") and sys.platform.startswith("linux"))
+                else "openpipe-art"
+            )
+
+            installed_via_uv = False
+            last_error = ""
+            if uv_bin:
+                uv_venv_ok = bool(bridge.find_venv_python())
+                if not uv_venv_ok:
+                    self._trace("[*] Creating isolated Python 3.12 uv venv at tools/openpipe-art-venv/...")
+                    p_venv = _run_quiet_subprocess(
+                        [uv_bin, "venv", "--python", "3.12", str(venv_dir)],
+                        timeout=300,
+                    )
+                    uv_venv_ok = p_venv.returncode == 0 and bool(bridge.find_venv_python())
+                    if not uv_venv_ok:
+                        last_error = (p_venv.stderr or p_venv.stdout or f"uv venv exited {p_venv.returncode}").strip()[:240]
+                        if venv_dir.exists() and not bridge.find_venv_python():
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                if uv_venv_ok:
+                    venv_py = bridge.find_venv_python()
+                    self._trace(f"[*] Installing `{pkg_spec}` inside isolated tools/openpipe-art-venv/ via uv...")
+                    p_ins = _run_quiet_subprocess(
+                        [uv_bin, "pip", "install", "--python", venv_py, pkg_spec],
+                        timeout=600,
+                    )
+                    if p_ins.returncode == 0:
+                        installed_via_uv = True
+                    else:
+                        last_error = (p_ins.stderr or p_ins.stdout or f"uv pip install exited {p_ins.returncode}").strip()[:240]
+
+            if not installed_via_uv:
+                venv_py = bridge.find_venv_python()
+                if not venv_py:
+                    py312 = self._find_python312_executable() or sys.executable
+                    self._trace(f"[*] Creating isolated Python 3.12 venv at tools/openpipe-art-venv/ via {py312}...")
+                    if venv_dir.exists():
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                    p_venv = _run_quiet_subprocess([py312, "-m", "venv", str(venv_dir)], timeout=300)
+                    if p_venv.returncode != 0:
+                        raise RuntimeError(f"python -m venv failed: {(p_venv.stderr or p_venv.stdout or last_error).strip()[:240]}")
+                    venv_py = bridge.find_venv_python()
+                if not venv_py:
+                    raise RuntimeError("Isolated openpipe-art venv created but python binary not found.")
+                if not pip_exe.is_file():
+                    _run_quiet_subprocess([venv_py, "-m", "ensurepip", "--upgrade"], timeout=180)
+                self._trace(f"[*] Installing `{pkg_spec}` inside isolated tools/openpipe-art-venv/ via pip...")
+                p_ins = _run_quiet_subprocess([venv_py, "-m", "pip", "install", "-q", pkg_spec], timeout=600)
+                if p_ins.returncode != 0:
+                    raise RuntimeError(f"pip install {pkg_spec} failed: {(p_ins.stderr or p_ins.stdout or last_error).strip()[:240]}")
 
             st = self.check_tool_status("openpipe_art", allow_probes=False)
+            if not installed_via_uv and st.installed:
+                st.method = "isolated_py312_venv"
             st.installed_now = st.installed
             return st
         except Exception as exc:
@@ -5268,12 +5551,10 @@ class ToolProvisioner:
 
     def _install_mobile_frida_tools(self, tool_id: str) -> ToolStatus:
         """
-        Provisions `frida-tools` and `objection` inside an isolated repo-local `uv` venv
-        (`tools/mobile-frida-venv/`) so Python 3.14 and pinned `mcp==1.30.0` / `opentelemetry-api>=1.45.2`
-        are never mutated.
+        Provisions `frida-tools` and `objection` inside an isolated repo-local venv
+        (`tools/mobile-frida-venv/`) so Python 3.14 and pinned `mcp==1.30.0` / `opentelemetry-api>=1.37`
+        are never mutated. Uses `uv` when available with clean `python -m venv` + `pip` fallback.
         """
-        from engine.standalone_runtime import resolve_python_script_executable
-
         spec_name = (
             "Frida Mobile Runtime Instrumentation (Isolated Venv)"
             if tool_id == "frida_tools"
@@ -5286,52 +5567,48 @@ class ToolProvisioner:
         try:
             with self._mobile_venv_lock:
                 self.tools_dir.mkdir(parents=True, exist_ok=True)
-                uv_found = resolve_python_script_executable(
-                    "uv",
-                    repo_root=self.repo_root,
-                    extra_dirs=(
-                        Path.home() / ".local" / "bin",
-                        Path.home() / ".cargo" / "bin",
-                        Path(r"C:\Users\oyesanyf\AppData\Local\Python\pythoncore-3.14-64\Scripts"),
-                    ),
-                )
-                uv_bin = str(uv_found) if uv_found else (shutil.which("uv") or "")
+                uv_bin = self._resolve_or_bootstrap_uv() or ""
                 if not venv_py.is_file():
+                    created_with_uv = False
                     if uv_bin:
                         self._trace("[*] Creating isolated uv venv at tools/mobile-frida-venv/...")
-                        p_venv = _run_quiet_subprocess([uv_bin, "venv", "--seed", str(venv_dir)])
-                        if p_venv.returncode != 0:
-                            raise RuntimeError(f"uv venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
-                    else:
-                        p_venv = _run_quiet_subprocess([sys.executable, "-m", "venv", str(venv_dir)])
+                        p_venv = _run_quiet_subprocess([uv_bin, "venv", "--seed", str(venv_dir)], timeout=300)
+                        created_with_uv = p_venv.returncode == 0 and venv_py.is_file()
+                        if not created_with_uv and venv_dir.exists() and not venv_py.is_file():
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                    if not created_with_uv:
+                        p_venv = _run_quiet_subprocess([sys.executable, "-m", "venv", str(venv_dir)], timeout=300)
                         if p_venv.returncode != 0:
                             raise RuntimeError(f"python -m venv failed: {(p_venv.stderr or p_venv.stdout).strip()[:240]}")
 
                 pkgs = ["frida-tools", "objection"]
+                installed_with_uv = False
                 if uv_bin:
                     self._trace("[*] Installing frida-tools & objection inside tools/mobile-frida-venv/ via uv...")
                     p_ins = _run_quiet_subprocess(
                         [uv_bin, "pip", "install", "--python", str(venv_py), *pkgs],
+                        timeout=600,
                     )
-                else:
-                    # Seed pip if an existing uv-created venv lacks pip
+                    installed_with_uv = p_ins.returncode == 0
+
+                if not installed_with_uv:
                     if not (venv_bin / f"pip{exe_s}").is_file():
-                        _run_quiet_subprocess([str(venv_py), "-m", "ensurepip", "--upgrade"])
+                        _run_quiet_subprocess([str(venv_py), "-m", "ensurepip", "--upgrade"], timeout=180)
                     constraint_file = self._build_pin_constraint_file()
                     try:
                         cmd = [str(venv_py), "-m", "pip", "install", "-q"]
                         if constraint_file is not None:
                             cmd.extend(["-c", str(constraint_file)])
                         cmd.extend(pkgs)
-                        p_ins = _run_quiet_subprocess(cmd)
+                        p_ins = _run_quiet_subprocess(cmd, timeout=600)
                     finally:
                         if constraint_file is not None:
                             try:
                                 constraint_file.unlink(missing_ok=True)
                             except OSError:
                                 pass
-                if p_ins.returncode != 0:
-                    raise RuntimeError((p_ins.stderr or p_ins.stdout).strip()[-240:])
+                    if p_ins.returncode != 0:
+                        raise RuntimeError((p_ins.stderr or p_ins.stdout).strip()[-240:])
                 register_process_bin_dir(venv_bin)
             st = self.check_tool_status(tool_id, allow_probes=False)
             st.installed_now = st.installed
@@ -5462,6 +5739,8 @@ class ToolProvisioner:
                     self._install_python_packages([(opt_mod, opt_spec)], opt_mod, opt_spec)
         elif tool_id == "semgrep":
             res = self._install_python_packages([("semgrep", "semgrep>=1.90.0")], "semgrep", "Semgrep SAST Engine")
+        elif tool_id in ("cisco_mcp_scanner", "cisco_skill_scanner"):
+            res = self._install_cisco_scanners(tool_id)
         elif tool_id == "aiscan":
             res = self._install_aiscan()
         elif tool_id == "raptor":

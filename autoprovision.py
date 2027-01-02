@@ -21,8 +21,6 @@ from tool_provisioner import (  # noqa: E402
     ALL_TOOL_IDS,
     TOOL_CATALOG,
     ToolProvisioner,
-    ToolStatus,
-    _run_quiet_subprocess,
     register_process_bin_dir,
 )
 
@@ -247,122 +245,9 @@ def start_parent_watchdog(
 
 
 class FullCatalogProvisioner(ToolProvisioner):
-    """Extends RFCHunt's ToolProvisioner with isolated Python 3.12 Cisco scanner support."""
+    """Backward-compatible alias; resilient Cisco/ART/mobile venv provisioning lives on ToolProvisioner."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.cisco_venv_dir = self.tools_dir / "cisco-scanner-venv"
-        venv_bin = self.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
-        if venv_bin.is_dir():
-            register_process_bin_dir(venv_bin)
-
-    def _resolve_uv_binary(self) -> Optional[str]:
-        found = self.find_binary("uv") or shutil.which("uv")
-        if found:
-            return str(found)
-        py_scripts = Path(sys.executable).resolve().parent / ("Scripts" if os.name == "nt" else "bin")
-        cand = py_scripts / ("uv.exe" if os.name == "nt" else "uv")
-        return str(cand) if cand.is_file() else None
-
-    def _install_cisco_scanners(self, tool_id: str) -> ToolStatus:
-        """Install cisco-ai-mcp-scanner and cisco-ai-skill-scanner in an isolated Python 3.12 uv venv."""
-        spec_name = (
-            "Cisco AI Defense MCP Scanner"
-            if tool_id == "cisco_mcp_scanner"
-            else "Cisco AI Defense Skill Scanner"
-        )
-        exe_stem = "mcp-scanner" if tool_id == "cisco_mcp_scanner" else "skill-scanner"
-        uv_bin = self._resolve_uv_binary()
-        if not uv_bin:
-            return ToolStatus(
-                tool_id=tool_id,
-                display_name=spec_name,
-                category="python",
-                installed=False,
-                method="uv_missing",
-                error="uv executable not found on PATH; cannot build isolated Python 3.12 venv",
-            )
-
-        venv_bin = self.cisco_venv_dir / ("Scripts" if os.name == "nt" else "bin")
-        venv_py = venv_bin / ("python.exe" if os.name == "nt" else "python")
-        self.tools_dir.mkdir(parents=True, exist_ok=True)
-        self.bin_dir.mkdir(parents=True, exist_ok=True)
-
-        with self._mobile_venv_lock:
-            if not venv_py.is_file():
-                self._trace("[*] Creating isolated Python 3.12 venv at tools/cisco-scanner-venv/...")
-                p_venv = _run_quiet_subprocess(
-                    [uv_bin, "venv", "--python", "3.12", str(self.cisco_venv_dir)],
-                    timeout=300,
-                )
-                if p_venv.returncode != 0:
-                    return ToolStatus(
-                        tool_id=tool_id,
-                        display_name=spec_name,
-                        category="python",
-                        installed=False,
-                        method="venv_failed",
-                        error=(p_venv.stderr or p_venv.stdout).strip()[-240:],
-                    )
-
-            self._trace("[*] Installing cisco-ai-mcp-scanner and cisco-ai-skill-scanner in isolated venv...")
-            p_ins = _run_quiet_subprocess(
-                [
-                    uv_bin,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(venv_py),
-                    "--upgrade",
-                    "cisco-ai-mcp-scanner",
-                    "cisco-ai-skill-scanner",
-                ],
-                timeout=600,
-            )
-            if p_ins.returncode != 0:
-                return ToolStatus(
-                    tool_id=tool_id,
-                    display_name=spec_name,
-                    category="python",
-                    installed=False,
-                    method="pip_failed",
-                    error=(p_ins.stderr or p_ins.stdout).strip()[-240:],
-                )
-
-            register_process_bin_dir(venv_bin)
-            exe_name = f"{exe_stem}.exe" if os.name == "nt" else exe_stem
-            src_exe = venv_bin / exe_name
-            dst_exe = self.bin_dir / exe_name
-            if src_exe.is_file():
-                shutil.copy2(src_exe, dst_exe)
-                register_process_bin_dir(self.bin_dir)
-
-        final_bin = dst_exe if dst_exe.is_file() else (src_exe if src_exe.is_file() else None)
-        return ToolStatus(
-            tool_id=tool_id,
-            display_name=spec_name,
-            category="python",
-            installed=final_bin is not None,
-            path_or_source=str(final_bin) if final_bin else None,
-            method="isolated_uv_venv",
-            detail=f"Installed {exe_stem} in isolated Python 3.12 venv (global mcp==1.30.0 preserved)",
-            installed_now=final_bin is not None,
-        )
-
-    def ensure_tool(self, tool_id: str, *, force: bool = False) -> ToolStatus:
-        if tool_id in ("cisco_mcp_scanner", "cisco_skill_scanner"):
-            cache_key = (str(self.repo_root.resolve()), tool_id)
-            if not force:
-                current = self.check_tool_status(tool_id, allow_probes=not self.is_offline_or_blocked())
-                if current.installed:
-                    return current
-            if self.is_offline_or_blocked():
-                return self.check_tool_status(tool_id, allow_probes=False)
-            res = self._install_cisco_scanners(tool_id)
-            with self._process_lock:
-                self._attempted_installs[cache_key] = res
-            return res
-        return super().ensure_tool(tool_id, force=force)
+    pass
 
 
 def ensure_host_toolchains(
@@ -484,6 +369,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tool_ids=ALL_TOOL_IDS,
             include_docker=not skip_docker,
             include_models=not skip_models,
+            include_formal_stack=True,
             auto_fix_docker=False,
             force=force,
         )

@@ -25,6 +25,9 @@ def test_cisco_skill_scanner_execution(tmp_path: Path):
     res = bridge.scan_agent_skill(tmp_path, policy="default")
     assert res["status"] == "completed"
     assert res["tool"] == "cisco-ai-skill-scanner"
+    assert res.get("installed") is True
+    assert res.get("policy_used") == "balanced"
+    assert res.get("raw_stderr") is None
     assert "findings" in res
     assert "is_safe" in res
 
@@ -43,9 +46,24 @@ def test_cisco_mcp_scanner_static_execution():
         }
     ]
     res = bridge.scan_mcp_server(sample_tools, mode="static")
-    assert res["status"] in ("completed", "warning")
+    assert res["status"] == "completed"
+    assert res.get("returncode") == 0
+    assert res.get("installed") is True
     assert res["tool"] == "cisco-ai-mcp-scanner"
     assert "analyzers_used" in res
+    results = res.get("results")
+    assert isinstance(results, (dict, list))
+    if isinstance(results, dict):
+        assert isinstance(results.get("scan_results"), list)
+        assert len(results["scan_results"]) >= 1
+
+
+def test_cisco_mcp_scanner_static_empty_directory(tmp_path: Path):
+    bridge = CiscoDefenseBridge()
+    res = bridge.scan_mcp_server(tmp_path, mode="static")
+    assert res["status"] == "completed"
+    assert res.get("installed") is True
+    assert res.get("findings") == []
 
 
 def test_tool_provisioner_cisco_catalog():
